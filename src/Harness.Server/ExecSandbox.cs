@@ -138,6 +138,21 @@ internal static class ExecSandbox
         return startInfo;
     }
 
+    internal static ProcessStartInfo BuildPlaywrightOwnerStartInfo(
+        string workingDirectory, string runtimeSession, string proofPath, bool maintenance = false)
+    {
+        var launcher = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
+        if (!string.Equals(launcher, TrustedLauncherPath, StringComparison.Ordinal)
+            || !File.Exists(TrustedLauncherPath))
+            throw new InvalidOperationException("Native browser ownership requires the trusted static launcher.");
+        var startInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
+        startInfo.ArgumentList.Add(maintenance ? PlaywrightOwnerProtocol.MaintenanceMode : PlaywrightOwnerProtocol.ManagedMode);
+        startInfo.ArgumentList.Add(proofPath);
+        startInfo.ArgumentList.Add(workingDirectory);
+        startInfo.ArgumentList.Add($"-s={runtimeSession}");
+        return startInfo;
+    }
+
     internal static int Run(string[] arguments)
     {
         if (arguments.Length < 3 || arguments[0] != InvocationArgument)

@@ -1,0 +1,104 @@
+#!/bin/sh
+# The caller owns the cache exclusively (BuildKit sharing=locked in the image).
+# At most one archive and one tiny pin receipt are retained at this fixed path.
+set -eu
+umask 077
+
+fail() { printf '%s\n' "$1" >&2; exit 65; }
+reject_archive() {
+    printf '%s\n' "$1" >&2
+    if ! rm -f -- "$archive_path"; then
+        printf '%s\n' 'Archive integrity rejection and owned-cache cleanup both failed; the cache remains unaccepted.' >&2
+        exit 74
+    fi
+    exit 65
+}
+[ "$#" -ge 4 ] && [ "$#" -le 5 ] || fail 'Expected URL, byte count, SHA256, cache path and optional attempt deadline.'
+archive_url=$1
+archive_bytes=$2
+archive_sha=$3
+archive_path=$4
+archive_timeout=${5:-300}
+case "$archive_url" in https://*) ;; *) fail 'Pinned archive downloads require HTTPS.' ;; esac
+case "$archive_bytes:$archive_timeout" in *[!0-9:]*|:*|*:) fail 'Archive sizes and deadlines must be positive integers.' ;; esac
+[ "$archive_bytes" -gt 0 ] && [ "$archive_timeout" -gt 0 ] || fail 'Archive sizes and deadlines must be positive integers.'
+[ "${#archive_sha}" -eq 64 ] || fail 'Expected a SHA256 digest.'
+case "$archive_sha" in *[!0-9a-f]*) fail 'Expected a lowercase SHA256 digest.' ;; esac
+case "$archive_path" in /*) ;; *) fail 'The private archive cache path must be absolute.' ;; esac
+archive_pin=$archive_path.pin
+for candidate in "$archive_path" "$archive_pin"; do
+    [ ! -L "$candidate" ] || fail 'Pinned archive cache entries must not be symbolic links.'
+    [ ! -e "$candidate" ] || [ -f "$candidate" ] || fail 'Pinned archive cache entries must be regular files.'
+done
+mkdir -p -- "$(dirname -- "$archive_path")"
+expected_pin="v1:$archive_sha:$archive_bytes"
+previous_pin=''
+if [ -f "$archive_pin" ]; then
+    [ "$(wc -c < "$archive_pin")" -le 128 ] || fail 'Pinned archive cache receipt exceeds its bound.'
+    previous_pin=$(cat -- "$archive_pin")
+fi
+case "$previous_pin" in
+    "$expected_pin:partial"|"$expected_pin:complete") ;;
+    *)
+    rm -f -- "$archive_path"
+    printf '%s\n' "$expected_pin:partial" > "$archive_pin"
+    previous_pin="$expected_pin:partial"
+    ;;
+esac
+verify_archive() {
+    [ -f "$archive_path" ] && [ "$(wc -c < "$archive_path")" -eq "$archive_bytes" ] \
+        && printf '%s  %s\n' "$archive_sha" "$archive_path" | sha256sum --check --strict --status
+}
+if [ "$previous_pin" = "$expected_pin:complete" ]; then
+    if verify_archive; then exit 0; fi
+    reject_archive 'Completed cached archive failed its pinned size or digest; no archive was accepted.'
+fi
+# A crash or rejected response can leave exact-length bytes without a completed
+# transfer receipt. Never promote those bytes into a warm-cache success.
+if [ -f "$archive_path" ] && [ "$(wc -c < "$archive_path")" -ge "$archive_bytes" ]; then
+    rm -f -- "$archive_path"
+fi
+# Unknown-length responses are capped during transfer starting with curl 8.4.
+curl_version_info=$(curl -q --version) || fail 'The pinned archive transport is unavailable.'
+case "$curl_version_info" in 'curl '*) ;; *) fail 'The pinned archive transport returned an invalid version.' ;; esac
+curl_version=${curl_version_info#curl }
+curl_version=${curl_version%% *}
+curl_major=${curl_version%%.*}
+curl_minor=${curl_version#*.}
+curl_minor=${curl_minor%%.*}
+case "$curl_major:$curl_minor" in *[!0-9:]*|:*|*:) fail 'The pinned archive transport returned an invalid version.' ;; esac
+if [ "$curl_major" -gt 8 ] || { [ "$curl_major" -eq 8 ] && [ "$curl_minor" -ge 4 ]; }; then :
+else fail 'Pinned downloads require curl 8.4 or newer for streaming response bounds.'; fi
+printf 'Pinned archive transport: curl %s\n' "$curl_version"
+
+attempt=0
+while [ "$attempt" -lt 3 ]; do
+    attempt=$((attempt + 1))
+    offset=0
+    if [ -f "$archive_path" ]; then offset=$(wc -c < "$archive_path"); fi
+    status=0
+    # HTTPS and the final exact digest remain mandatory on every attempt.
+    # curl bounds each response; a resumed corrupt response can temporarily
+    # retain at most twice the pinned bytes before the exact-size rejection.
+    curl -q --fail --location --silent --show-error --proto '=https' --tlsv1.2 \
+        --connect-timeout 10 --max-time "$archive_timeout" \
+        --max-filesize "$archive_bytes" --continue-at "$offset" \
+        --output "$archive_path" "$archive_url" || status=$?
+    if [ "$status" -eq 0 ]; then
+        if verify_archive; then
+            printf '%s\n' "$expected_pin:complete" > "$archive_pin"
+            exit 0
+        fi
+        reject_archive 'Downloaded archive failed its pinned size or digest; no archive was accepted.'
+    fi
+    if [ -f "$archive_path" ] && [ "$(wc -c < "$archive_path")" -ge "$archive_bytes" ]; then
+        rm -f -- "$archive_path"
+    fi
+    case "$status" in
+        33) rm -f -- "$archive_path" ;; # Server cannot resume; retry a full, still-pinned request.
+        5|6|7|16|18|28|35|52|55|56|92) ;; # Bounded transient transport recovery.
+        *) exit "$status" ;;
+    esac
+done
+printf '%s\n' 'Pinned archive transport did not complete; its bounded partial cache remains available for a later attempt.' >&2
+exit "$status"

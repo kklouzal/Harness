@@ -105,6 +105,11 @@ internal static class CronJobEndpoints
             {
                 error = "A scheduled job cannot be deleted while it or its delegated children have active work or process-unsettled background jobs. Wait for execution to settle or confirm stopped processes."
             });
+        if (result == CronMutationStatus.Unavailable)
+            return Results.Json(new { error = "Cannot delete until browser cleanup is confirmed. Data was retained; recover the execution runtime before retrying." },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        if (result == CronMutationStatus.Conflict)
+            return Results.Conflict(new { error = "The scheduled job changed before deletion was admitted. Refresh before retrying." });
         wakeSignal.Signal();
         return Results.NoContent();
     }

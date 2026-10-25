@@ -20,7 +20,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.NotNull(provider);
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
-            var store = new CronJobStore(configuration);
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var input = new CronJobInput(
                 "Initial prompt.", 60, 60, false, false, provider!, provider!.Model, null);
@@ -100,7 +100,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.NotNull(provider);
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
-            var store = new CronJobStore(configuration);
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var created = await store.CreateAsync(
                 owner.Id,
@@ -181,7 +181,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.NotNull(provider);
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
-            var store = new CronJobStore(configuration);
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var oneShot = await store.CreateAsync(
                 owner.Id,
@@ -200,6 +200,7 @@ public sealed partial class CronJobStorePostgreSqlTests
                 now,
                 TestContext.Current.CancellationToken);
             Assert.True(oneShot.Job!.OneShot);
+            var retirementCutoff = oneShot.Job.CreatedAt;
             await ForceDue(connectionString, oneShot.Job.Id, now.AddMinutes(-1));
 
             var queued = await store.ProcessOneAsync(now, TestContext.Current.CancellationToken);
@@ -207,6 +208,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             await ForceDue(connectionString, oneShot.Job.Id, now.AddMinutes(-1));
             Assert.False((await store.ProcessOneAsync(
                 now, TestContext.Current.CancellationToken)).Progressed);
+            Assert.Null(await store.RetireNextOneShotAsync(null, retirementCutoff, TestContext.Current.CancellationToken));
 
             await using (var connection = new NpgsqlConnection(connectionString))
             {
@@ -235,6 +237,7 @@ public sealed partial class CronJobStorePostgreSqlTests
 
             Assert.False((await store.ProcessOneAsync(
                 now, TestContext.Current.CancellationToken)).Progressed);
+            Assert.Null(await store.RetireNextOneShotAsync(null, retirementCutoff, TestContext.Current.CancellationToken));
 
             using var wakeSignal = new ConversationWakeSignal();
             var wakeStore = new ConversationWakeStore(configuration, wakeSignal);
@@ -244,6 +247,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.NotNull(continuation);
             Assert.False((await store.ProcessOneAsync(
                 now, TestContext.Current.CancellationToken)).Progressed);
+            Assert.Null(await store.RetireNextOneShotAsync(null, retirementCutoff, TestContext.Current.CancellationToken));
             Assert.Equal(TimeSpan.FromSeconds(30), await store.NextWakeDelayAsync(
                 now, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
             var continuationClaim = await RunWorker.ClaimAsync(
@@ -253,6 +257,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             Assert.True(continuationClaim.Isolated);
             Assert.False((await store.ProcessOneAsync(
                 now, TestContext.Current.CancellationToken)).Progressed);
+            Assert.Null(await store.RetireNextOneShotAsync(null, retirementCutoff, TestContext.Current.CancellationToken));
             Assert.Equal(TimeSpan.FromSeconds(30), await store.NextWakeDelayAsync(
                 now, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
             var goals = new GoalLedgerStore(configuration);
@@ -265,6 +270,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             // An already admitted observer owns its history until it settles.
             Assert.False((await store.ProcessOneAsync(
                 now, TestContext.Current.CancellationToken)).Progressed);
+            Assert.Null(await store.RetireNextOneShotAsync(null, retirementCutoff, TestContext.Current.CancellationToken));
             Assert.Equal(TimeSpan.FromSeconds(30), await store.NextWakeDelayAsync(
                 now, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
             // A waiting observer reaches admission after terminal persistence and
@@ -276,8 +282,43 @@ public sealed partial class CronJobStorePostgreSqlTests
             await goals.FailAsync(admitted, owner.Id, queued.ConversationId.Value,
                 "Expected held test failure.", TestContext.Current.CancellationToken);
 
-            Assert.True((await store.ProcessOneAsync(
+            var question = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var pendingQuestion = new NpgsqlCommand("""
+                    INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,
+                        sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,
+                        provider_result_content,command,status,exit_code,completed_at)
+                    VALUES(@question,@owner,@agent,@conversation,@run,1,1,'pending-question',gen_random_uuid(),
+                        'ask_user','{"prompt":"Continue?","choices":[{"label":"Yes"},{"label":"No"}]}',
+                        '{"status":"awaiting_user"}','ask_user','succeeded',0,clock_timestamp());
+                    INSERT INTO pending_user_questions(conversation_id,owner_user_id,run_id,tool_execution_id)
+                    VALUES(@conversation,@owner,@run,@question);
+                    """, connection);
+                pendingQuestion.Parameters.AddWithValue("question", question);
+                pendingQuestion.Parameters.AddWithValue("owner", owner.Id);
+                pendingQuestion.Parameters.AddWithValue("agent", agentId);
+                pendingQuestion.Parameters.AddWithValue("conversation", queued.ConversationId.Value);
+                pendingQuestion.Parameters.AddWithValue("run", continuation.RunId);
+                await pendingQuestion.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
+            Assert.Null(await store.RetireNextOneShotAsync(null, retirementCutoff, TestContext.Current.CancellationToken));
+            Assert.NotNull(Assert.Single((await store.ListAsync(owner.Id, agentId, TestContext.Current.CancellationToken))!,
+                job => job.Id == oneShot.Job.Id));
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                Assert.True(await PendingUserQuestionStore.ClearAsync(connection, null, owner.Id,
+                    queued.ConversationId.Value, question, TestContext.Current.CancellationToken));
+            }
+
+            Assert.False((await store.ProcessOneAsync(
                 now, TestContext.Current.CancellationToken)).Progressed);
+            var retired = Assert.IsType<CronRetirementAttempt>(await store.RetireNextOneShotAsync(
+                null, retirementCutoff, TestContext.Current.CancellationToken));
+            Assert.Equal(CronMutationStatus.Succeeded, retired.Outcome);
+            Assert.Equal(oneShot.Job.Id, retired.Cursor.Id);
 
             var deleted = await goals.BeginAsync(owner.Id, queued.ConversationId.Value,
                 continuation.RunId, true, provider, TestContext.Current.CancellationToken);
@@ -322,7 +363,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
 
-            var store = new CronJobStore(configuration);
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var created = await store.CreateAsync(
                 owner.Id, agentId,
@@ -403,7 +444,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             var agentId = Guid.NewGuid();
             await InsertAgent(connectionString, owner.Id, agentId);
 
-            var store = new CronJobStore(configuration);
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = new DateTime(2026, 8, 30, 1, 0, 0, DateTimeKind.Utc);
             var input = new CronJobInput(
                 "Check the workspace.", 60, 60, false, false, provider!, provider!.Model, null);

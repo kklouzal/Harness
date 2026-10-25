@@ -91,11 +91,6 @@ execution images at an authorized cutover. Mixed-version cleanup responses are
 rejected, not interpreted as confirmation. Source development does not alter the
 currently deployed runtime or recover existing production work.
 
-Deleting a scheduled job also deletes its private conversation history. It is
-therefore blocked while that conversation or a delegated child has active work
-or an occupied background-process lease, even when the scheduled parent run is
-already terminal. Deletion fences admission before rechecking those guards.
-
 `file_list` and `file_search` report actual bounded traversal/search progress. Discovery is budgeted before collecting arbitrarily many directory entries; hidden/skipped/failed metadata work does not provide unlimited free scanning. Truncation and permission limitations must not be interpreted as “no file exists.”
 
 Search bounds the read itself by the smaller of the per-file limit and the remaining aggregate allowance; a file growing after its initial length check cannot consume the full per-file budget again. One extra detection byte distinguishes exact-limit EOF from overflow. Invalid UTF-8 and failed/growing reads still consume scan work, and aggregate exhaustion remains an explicit truncated result.
@@ -148,6 +143,31 @@ Input is bounded to 16 KiB per action; result text to 32 KiB; retained output to
 
 The browser’s terminal inspector is read-only. It has an independent output cursor and cannot consume the model’s cursor or submit input. Ambiguous omitted session IDs reject rather than choose a terminal arbitrarily. A new run cannot adopt the preceding run’s PTY.
 
+## Deletion and browser retirement
+
+Agent, conversation and scheduled-job deletion retain ownership and active-work
+guards, including delegated children and unsettled background processes. They
+also require confirmed retirement of their protected managed browsers. An agent
+targets its own browser scopes; a conversation targets its actual delegated tree,
+preserving unrelated conversations on the same agent. Database locks are released
+during native cleanup, then ownership and eligibility are checked again before
+the delete commits.
+
+Deletion admission is bounded to eight active or unresolved scopes, including
+waiting acquisitions. Ambiguous cleanup retains an exact-scope quarantine and
+holds overlapping run claims; unrelated scopes remain eligible. `409` can report
+active/new work or changed state. `503` means cleanup or its acknowledgement is
+unavailable/unconfirmed; durable rows remain, although some targeted browsers may
+already have closed. Retry the same exact deletion after restoring availability:
+reconciliation settles only the saved old control before rechecking current
+eligibility, so it may still return `409` or `404`. It never reruns original tools.
+Persistent unproved ownership requires controlled server/execution-runtime startup
+recovery, not manually clearing guards.
+
+These confirmations cover only the selected owned managed resources. They do not
+certify model output, agent task success, application readiness, or cleanup of
+unrelated manually launched browser targets.
+
 ## Cron and isolated occurrences
 
 Cron jobs retain provider/model/thinking, cadence, maximum duration, isolation and one-shot policy. Their private conversations stay out of normal Chat lists. A continuous job reuses its ordinary scope; each isolated occurrence gets a new scope, including its authorized question answers and internal follow-ups. The audit transcript can remain conversation-wide while provider context is scope-specific.
@@ -158,7 +178,18 @@ For `cron_edit`, copy `job_id` and the listed `revision` (as `expected_revision`
 
 The Cron editor retains an acknowledged saved identity/revision or confirmed removal before refreshing the list. A failed follow-up read is reported separately from the successful change; it is not a reason to create the schedule again. Stale refresh failures cannot overwrite a newer list, and cancelling a one-shot does not create a recurring cadence.
 
-A one-shot admits once and cleans its schedule/private conversation only after its existing run and supported continuations settle. It does not synchronously run a final mining/goal pass just to save possible knowledge. Previously published generalized skills keep their own retention clock; unpublished work can lose unavailable evidence.
+A one-shot admits once and automatically removes its schedule/private conversation
+only after its run, supported continuations and required cleanup settle. An
+unanswered pending user question holds automatic retirement until answered or
+explicitly dismissed; completion alone does not expire it. A separate cleanup
+worker handles browser retirement and retained-control reconciliation, so the
+scheduler does not await native cleanup while admitting runs or checking maximum
+durations. Deferred jobs remain stored; a failed cleanup pass waits 30 seconds
+before another pass, without a per-job retry deadline. Fresh eligibility is checked
+again after reconciliation. Manual explicit removal follows the deletion guards
+above. No final mining/goal pass runs synchronously just to save possible knowledge.
+Previously published generalized skills keep their own retention clock; unpublished
+work can lose unavailable evidence.
 
 When responding to isolated work, the composer uses the originating question or an explicit `resumeRunId`. A `scope_selection_required` or `stale_question` conflict is not an ordinary busy-run condition to retry blindly. Duplicate request handling resolves existing receipts before attempting new work.
 
@@ -184,6 +215,6 @@ The durable wake queue does not silently discard its oldest events. Its receipts
 
 ## Implementation reference
 
-[`ExecTool.cs`](../src/Harness.Server/ExecTool.cs); [`ExecInteractiveTool.cs`](../src/Harness.Server/ExecInteractiveTool.cs); [`FileTools.cs`](../src/Harness.Server/FileTools.cs); [`ExecJobStore.cs`](../src/Harness.Server/ExecJobStore.cs); [`ConversationWakes.cs`](../src/Harness.Server/ConversationWakes.cs); [`CronJobStore.cs`](../src/Harness.Server/CronJobStore.cs); [`SubagentStore.cs`](../src/Harness.Server/SubagentStore.cs); [`RunExecutionSettlement.cs`](../src/Harness.Server/RunExecutionSettlement.cs).
+[`ExecTool.cs`](../src/Harness.Server/ExecTool.cs); [`ExecInteractiveTool.cs`](../src/Harness.Server/ExecInteractiveTool.cs); [`FileTools.cs`](../src/Harness.Server/FileTools.cs); [`ExecJobStore.cs`](../src/Harness.Server/ExecJobStore.cs); [`ConversationWakes.cs`](../src/Harness.Server/ConversationWakes.cs); [`CronJobStore.cs`](../src/Harness.Server/CronJobStore.cs); [`CronJobRetirementWorker.cs`](../src/Harness.Server/CronJobRetirementWorker.cs); [`SubagentStore.cs`](../src/Harness.Server/SubagentStore.cs); [`RunExecutionSettlement.cs`](../src/Harness.Server/RunExecutionSettlement.cs); [`ConversationDeletionSettlement.cs`](../src/Harness.Server/ConversationDeletionSettlement.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)

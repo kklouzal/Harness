@@ -19,7 +19,8 @@ internal sealed class InteractiveSessionManager(
         ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit,
         CancellationToken cancellationToken,
-        ExecFileFence? fence = null)
+        ExecFileFence? fence = null,
+        Func<string>? prepareWorkspace = null)
     {
         if (arguments.Action == "start")
         {
@@ -27,7 +28,7 @@ internal sealed class InteractiveSessionManager(
                 || !RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(limit))
                 return Error(null, "Interactive session limit is unavailable.");
             return await StartAsync(
-                agentId, runId, workspace, arguments, limit, cancellationToken, fence);
+                agentId, runId, workspace, arguments, limit, cancellationToken, fence, prepareWorkspace);
         }
 
         InteractiveSession? session;
@@ -167,7 +168,8 @@ internal sealed class InteractiveSessionManager(
         ExecInteractiveTool.Arguments arguments,
         int activeSessionLimit,
         CancellationToken cancellationToken,
-        ExecFileFence? fence)
+        ExecFileFence? fence,
+        Func<string>? prepareWorkspace)
     {
         InteractiveSession[] retired;
         string? admissionError = null;
@@ -213,6 +215,17 @@ internal sealed class InteractiveSessionManager(
             Process? process = null;
             try
             {
+                lock (_gate)
+                    if (start!.Closing)
+                        return Error(null, "The run closed before its interactive workspace was prepared; no command was dispatched.");
+                // Preparation belongs to the already registered start. A close
+                // observes its completion before returning, including filesystem
+                // work that has begun but has not created a process yet.
+                workspace = prepareWorkspace?.Invoke() ?? workspace;
+                cancellationToken.ThrowIfCancellationRequested();
+                lock (_gate)
+                    if (start!.Closing)
+                        return Error(null, "The run closed while its interactive workspace was being prepared; no command was dispatched.");
                 var startInfo = (startInfoFactory ?? ExecSandbox.BuildInteractiveStartInfo)(
                     workspace, arguments.Command!, rows, columns);
                 ExecTool.ApplyEnvironment(startInfo, workspace);
@@ -225,6 +238,10 @@ internal sealed class InteractiveSessionManager(
                 }
                 session = new InteractiveSession(
                     sessionId, agentId, runId, arguments.Command!, rows, columns, process);
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                throw;
             }
             catch (Exception exception)
             {
@@ -1224,4 +1241,6 @@ internal sealed record InteractiveRuntimeRequest(
 internal sealed record InteractiveCloseResponse(
     [property: System.Text.Json.Serialization.JsonRequired] int Closed,
     [property: System.Text.Json.Serialization.JsonRequired] int ForegroundClosed = 0,
-    [property: System.Text.Json.Serialization.JsonRequired] bool ForegroundSettlementConfirmed = true);
+    [property: System.Text.Json.Serialization.JsonRequired] bool ForegroundSettlementConfirmed = true,
+    bool PendingLiveOwner = false,
+    [property: System.Text.Json.Serialization.JsonRequired] int ControlProtocolVersion = ExecRuntimeClient.ControlProtocolVersion);

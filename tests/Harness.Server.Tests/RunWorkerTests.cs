@@ -4792,7 +4792,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     ["ConnectionStrings:Postgres"] = fixture.ConnectionString
                 })
                 .Build();
-            var store = new CronJobStore(configuration);
+            var store = new CronJobStore(configuration, new ConversationDeletionSettlement(configuration, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var registry = new ProviderRegistryStore(configuration);
             using var wakeSignal = new CronJobWakeSignal();
             var providerCalls = 0;
@@ -6646,7 +6646,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
-            Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
+            Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
             CancellationToken cancellationToken)
         {
             PlaywrightCalls.Add((agentId, conversationId, arguments));
@@ -6696,7 +6696,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
 
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
-            Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
+            Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ReadInteractiveAsync(

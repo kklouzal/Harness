@@ -30,4 +30,28 @@ internal static class CronSchedule
     };
 }
 
-internal sealed class CronJobWakeSignal : CoalescingWakeSignal;
+internal sealed class CronJobWakeSignal : IDisposable
+{
+    private sealed class ConsumerSignal : CoalescingWakeSignal;
+    private readonly ConsumerSignal _scheduler = new();
+    private readonly ConsumerSignal _retirement = new();
+
+    internal void Signal()
+    {
+        _scheduler.Signal();
+        _retirement.Signal();
+    }
+
+    internal Task<bool> WaitAsync(TimeSpan timeout, CancellationToken token) =>
+        _scheduler.WaitAsync(timeout, token);
+
+    internal Task<bool> WaitRetirementAsync(TimeSpan timeout, CancellationToken token) =>
+        _retirement.WaitAsync(timeout, token);
+
+    // The hosted consumers and their producers stop before DI retires this owner.
+    public void Dispose()
+    {
+        try { _scheduler.Dispose(); }
+        finally { _retirement.Dispose(); }
+    }
+}

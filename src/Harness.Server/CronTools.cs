@@ -256,7 +256,7 @@ internal static class CronTools
         var compact = CompactPrompt(prompt);
         return compact.Length <= PromptPreviewLength
             ? compact
-            : $"{compact[..(PromptPreviewLength - 1)]}…";
+            : $"{TextBounds.Truncate(compact, PromptPreviewLength - 1)}…";
     }
 
     internal static bool PromptPreviewIsTruncated(string prompt) =>

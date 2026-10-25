@@ -1,15 +1,19 @@
 import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { jsonRequest } from './appApi.ts'
+import { AcknowledgedResponseError, jsonRequest, type ApiResponseAcknowledgement } from './appApi.ts'
 import {
   CRON_MAXIMUM_DURATION_SECONDS,
   CRON_MAXIMUM_INTERVAL_SECONDS,
+  acknowledgedCronJobPath,
   cronAgentRequestIsCurrent,
   cronJobIsActive,
   cronJobStatus,
   cronPromptPreview,
+  decodeCronJob,
+  decodeCronJobs,
   durationParts,
   durationSeconds,
   formatCronDuration,
+  mergeCronJobSnapshot,
   validateCronDuration,
   type CronJob,
   type DurationParts,
@@ -58,7 +62,7 @@ function cronPollDelay(jobs: readonly CronJob[], now: number): number {
   })
 }
 
-type ApiRequest = <T,>(path: string, init?: RequestInit) => Promise<T>
+type ApiRequest = <T,>(path: string, init?: RequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void) => Promise<T>
 type AgentSummary = { id: string; name: string }
 
 type Props = {
@@ -119,6 +123,7 @@ export function CronJobsView({
   const [saveAttempted, setSaveAttempted] = useState(false)
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
+  const [unconfirmedWrite, setUnconfirmedWrite] = useState(false)
   const [mutatingJobId, setMutatingJobId] = useState<string | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -199,6 +204,7 @@ export function CronJobsView({
     setSelectedJobId(null)
     setFormMode('closed')
     setSaving(false)
+    setUnconfirmedWrite(false)
     setLoading(false)
     setMutatingJobId(null)
     setLoadError(null)
@@ -213,10 +219,10 @@ export function CronJobsView({
       if (announceLoading) setLoading(true)
       announceLoading = false
       try {
-        const loaded = await request<CronJob[]>(
-          `/api/agents/${encodeURIComponent(agent.id)}/cron-jobs`, { signal: controller.signal })
+        const loaded = decodeCronJobs(await request<unknown>(
+          `/api/agents/${encodeURIComponent(agent.id)}/cron-jobs`, { signal: controller.signal }), agent.id)
         if (!isCurrent()) return
-        setJobs(loaded)
+        setJobs(current => mergeCronJobSnapshot(current, loaded))
         jobsRef.current = loaded // read by the next poll delay before the commit
         setLoadError(null)
         if (selectedJobIdRef.current
@@ -280,6 +286,7 @@ export function CronJobsView({
 
   function openCreate() {
     editorGenerationRef.current += 1
+    setUnconfirmedWrite(false)
     setEditRevision(null)
     const provider = eligibleProviders.find((item) => item.isDefaultChat) ?? eligibleProviders[0]
     setSelectedJobId(null)
@@ -299,6 +306,7 @@ export function CronJobsView({
 
   function openEdit(job: CronJob) {
     editorGenerationRef.current += 1
+    setUnconfirmedWrite(false)
     setEditRevision(captureEditRevision(job))
     setSelectedJobId(job.id)
     setPrompt(job.prompt)
@@ -350,7 +358,7 @@ export function CronJobsView({
     const isCurrent = latestRequestGuard(loadGenerationRef)
     let loaded: CronJob[]
     try {
-      loaded = await request<CronJob[]>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`)
+      loaded = decodeCronJobs(await request<unknown>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`), agentId)
     } catch (reason) {
       // A poll may replace this refresh while it is in flight. Its older
       // failure must not overwrite the result of that newer read.
@@ -363,7 +371,7 @@ export function CronJobsView({
       return false
     }
     if (isCurrent()) {
-      setJobs(loaded)
+      setJobs(current => mergeCronJobSnapshot(current, loaded))
       setLoadError(null)
       setLoading(false)
     }
@@ -387,7 +395,7 @@ export function CronJobsView({
 
   async function save(event: FormEvent) {
     event.preventDefault()
-    if (!agent || saving) return
+    if (!agent || saving || unconfirmedWrite) return
     if (formMode === 'edit' && !editRevision) return
     if (formError || !selection) {
       setSaveAttempted(true)
@@ -424,15 +432,84 @@ export function CronJobsView({
     setError(null)
     setNotice(null)
     try {
-      const saved = formMode === 'edit'
-        ? await request<CronJob>(`/api/cron-jobs/${encodeURIComponent(editRevision!.id)}`, jsonRequest(body, 'PUT'))
-        : await request<CronJob>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`, jsonRequest(body, 'POST'))
+      const receipt: { value: ApiResponseAcknowledgement | null } = { value: null }
+      let received = false
+      let recoveredReceipt = false
+      let recoveryJobs: CronJob[] | null = null
+      let recoveryGeneration: number | null = null
+      let saved: CronJob
+      const expectedWriteRevision = formMode === 'edit' ? editRevision!.revision + 1 : 0
+      try {
+        const value = await request<unknown>(formMode === 'edit'
+          ? `/api/cron-jobs/${encodeURIComponent(editRevision!.id)}`
+          : `/api/agents/${encodeURIComponent(agentId)}/cron-jobs`, jsonRequest(body, formMode === 'edit' ? 'PUT' : 'POST'),
+        acknowledgement => { receipt.value = acknowledgement })
+        received = true
+        let expectedId = formMode === 'edit' ? editRevision!.id : undefined
+        if (formMode === 'create' && receipt.value?.status === 201 && receipt.value.location !== null) {
+          const location = acknowledgedCronJobPath(receipt.value.location)
+          if (!location) throw new Error('The created job resource URL was not an owned Cron identity.')
+          expectedId = location.split('/').at(-1)
+        }
+        saved = decodeCronJob(value, agentId, expectedId, expectedWriteRevision)
+      } catch (cause) {
+        if (!received && !(cause instanceof AcknowledgedResponseError)) throw cause
+        if (!cronAgentRequestIsCurrent(
+          agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) return
+        const acknowledgement = receipt.value ?? (cause instanceof AcknowledgedResponseError ? cause : null)
+        const path = formMode === 'edit'
+          ? `/api/cron-jobs/${encodeURIComponent(editRevision!.id)}`
+          : acknowledgement?.status === 201 ? acknowledgedCronJobPath(acknowledgement.location) : null
+        let confirmed: CronJob | null = null
+        let confirmationFailure: string | null = null
+        if (path) {
+          try {
+            recoveryGeneration = ++loadGenerationRef.current
+            // Location identifies the resource. The supplied API reads jobs
+            // through this agent-scoped list, not a per-job GET endpoint.
+            const loaded = decodeCronJobs(await request<unknown>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`), agentId)
+            const id = path.split('/').at(-1)!
+            recoveryJobs = loaded
+            confirmed = decodeCronJob(loaded.find(job => job.id === id), agentId, id, expectedWriteRevision)
+          } catch (failure) {
+            confirmationFailure = failure instanceof Error ? failure.message : 'The canonical job could not be read.'
+          }
+        }
+        if (!confirmed) {
+          const message = `Scheduled job ${formMode === 'edit' ? 'update' : 'creation'} was acknowledged, but its identity or current revision could not be verified. Review the refreshed job list and select the intended job before saving again.${confirmationFailure ? ` Readback failed: ${confirmationFailure}` : ''}`
+          if (editorGeneration === editorGenerationRef.current && cronAgentRequestIsCurrent(
+            agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
+            if (formMode === 'create' && draftGeneration === draftGenerationRef.current) {
+              setFormMode('closed'); setPrompt(''); setEditRevision(null); setSelectedJobId(null)
+            } else setUnconfirmedWrite(true)
+            setError(message)
+          }
+          // Cache publication is not permission to rebase the retained draft.
+          // A later external revision remains visible, without becoming this
+          // editor's expectedRevision for another full write.
+          if (recoveryJobs && recoveryGeneration === loadGenerationRef.current && cronAgentRequestIsCurrent(
+            agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current))
+            setJobs(current => mergeCronJobSnapshot(current, recoveryJobs!))
+          if (!path) await refreshAfterMutation(agentId, agentGeneration, message)
+          else if (recoveryGeneration === loadGenerationRef.current && cronAgentRequestIsCurrent(
+            agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current))
+            setLoadError(`The acknowledged job could not be reconciled from its agent's list: ${confirmationFailure ?? 'Its identity was unavailable.'}`)
+          return
+        }
+        saved = confirmed
+        recoveredReceipt = true
+      }
       if (!cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) return
-      setJobs((current) => current.some((job) => job.id === saved.id)
-        ? current.map((job) => job.id === saved.id ? saved : job)
+      if (recoveryJobs && recoveryGeneration === loadGenerationRef.current) {
+        setJobs(current => mergeCronJobSnapshot(current, recoveryJobs!))
+        jobsRef.current = recoveryJobs
+        setLoadError(null)
+      } else setJobs((current) => current.some((job) => job.id === saved.id)
+        ? current.map((job) => job.id === saved.id && job.revision <= saved.revision ? saved : job)
         : [...current, saved])
-      const success = formMode === 'edit' ? 'Scheduled job updated.' : 'Scheduled job created.'
+      const success = (formMode === 'edit' ? 'Scheduled job updated.' : 'Scheduled job created.')
+        + (recoveredReceipt ? ' The initial receipt was invalid or unreadable; the saved job was verified by its resource identity.' : '')
       if (editorGeneration === editorGenerationRef.current) {
         if (draftGeneration === draftGenerationRef.current) {
           openEdit(saved)
@@ -444,7 +521,7 @@ export function CronJobsView({
           setNotice(`${success} Newer edits remain unsaved.`)
         }
       }
-      await refreshAfterMutation(agentId, agentGeneration, success)
+      if (!recoveredReceipt) await refreshAfterMutation(agentId, agentGeneration, success)
     } catch (reason) {
       if (editorGeneration === editorGenerationRef.current && cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
@@ -573,7 +650,7 @@ export function CronJobsView({
             <WorkspaceHeader
               actions={<>
                 {selectedJob && cronJobIsActive(selectedJob) && <button disabled={mutatingJobId !== null || Boolean(selectedJob.lastRun?.cancellationRequestedAt)} onClick={() => void cancel(selectedJob)} type="button">{mutatingJobId === selectedJob.id || selectedJob.lastRun?.cancellationRequestedAt ? 'Cancelling…' : 'Cancel run'}</button>}
-                <button aria-describedby={selectedJob && cronJobIsActive(selectedJob) ? 'cron-active-note' : undefined} disabled={saving || Boolean(selectedJob && cronJobIsActive(selectedJob))} type="submit">{saving ? 'Saving…' : 'Save job'}</button>
+                <button aria-describedby={selectedJob && cronJobIsActive(selectedJob) ? 'cron-active-note' : undefined} disabled={saving || unconfirmedWrite || Boolean(selectedJob && cronJobIsActive(selectedJob))} type="submit">{saving ? 'Saving…' : 'Save job'}</button>
               </>}
               eyebrow={formMode === 'create' ? 'New schedule' : selectedJob ? cronJobStatus(selectedJob) : 'Schedule unavailable'}
               meta={selectedJob ? <>Next run {new Date(selectedJob.nextRunAt).toLocaleString()}{selectedJob.pending ? ' · one occurrence waiting' : ''}</> : undefined}

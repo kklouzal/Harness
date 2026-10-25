@@ -1,5 +1,5 @@
 import type { Dispatch, FormEvent, SetStateAction } from 'react'
-import { api as defaultApi, jsonRequest } from './appApi.ts'
+import { AcknowledgedResponseError, api as defaultApi, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import type { Conversation, GoalLedgerDeploymentStatus, ProviderStatus, RegistryProviderStatus, RuntimeSettings } from './appTypes.ts'
 import { decodeProviderDeletionPreview, providerDeletionBlocker, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
@@ -240,20 +240,28 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setProviderError(null)
     setProviderNotice(null)
     try {
-      if (editing) {
-        await api<void>(`/api/providers/${encodeURIComponent(editing.id)}`, jsonRequest(
-          providerRequest(providerForm, editing.displayOrder, providerPlugins), 'PUT',
-        ))
-      } else {
-        await api<unknown>('/api/providers', jsonRequest(
-          providerRequest(providerForm, providers.length, providerPlugins),
-        ))
+      let unreadableReceipt = false
+      try {
+        if (editing) {
+          await api<void>(`/api/providers/${encodeURIComponent(editing.id)}`, jsonRequest(
+            providerRequest(providerForm, editing.displayOrder, providerPlugins), 'PUT',
+          ))
+        } else {
+          await api<unknown>('/api/providers', jsonRequest(
+            providerRequest(providerForm, providers.length, providerPlugins),
+          ))
+        }
+      } catch (error) {
+        if (!(error instanceof AcknowledgedResponseError)) throw error
+        unreadableReceipt = true
       }
       // Acknowledgement belongs to this write; the list read is ancillary.
       acknowledgeContextControlChange()
       // Navigation may have opened another form while the request was pending.
       if (providerEditorGenerationRef.current === editorGeneration) closeProviderForm()
-      setProviderNotice(editing ? 'Provider saved.' : 'Provider added.')
+      setProviderNotice(unreadableReceipt
+        ? `${editing ? 'Provider update' : 'Provider creation'} for “${providerForm.name.trim()}” was acknowledged, but its response could not be read. Inspect the registry before making another change.`
+        : editing ? 'Provider saved.' : 'Provider added.')
       const refreshed = await Promise.allSettled([loadProviders(), refreshGoalLedgerDeployment()])
       if (refreshed.some((result) => result.status === 'rejected'))
         setProviderError('The provider was saved, but its status could not be refreshed. Refresh the registry; do not repeat the creation.')

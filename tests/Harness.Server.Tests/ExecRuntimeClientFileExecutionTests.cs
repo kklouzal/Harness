@@ -24,7 +24,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         foreach (var closeAll in new[] { false, true })
         {
             using var fixture = new RuntimeFixture(request => JsonResponse(
-                request.Method == HttpMethod.Get ? "{}" : reply));
+                request.Method == HttpMethod.Get ? "{}" : CleanupProtocolReply(reply)));
             await Assert.ThrowsAsync<JsonException>(() => closeAll
                 ? fixture.Client.CloseAllInteractiveSessionsAsync(CancellationToken.None)
                 : fixture.Client.CloseInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None));
@@ -39,7 +39,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
     public async Task InteractiveCleanupAcceptsExplicitBoundedReceipt(int count)
     {
         using var fixture = new RuntimeFixture(request => JsonResponse(
-            request.Method == HttpMethod.Get ? "{}" : $"{{\"closed\":{count},\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":true}}"));
+            request.Method == HttpMethod.Get ? "{}" : CleanupProtocolReply($"{{\"closed\":{count},\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":true}}")));
         await fixture.Client.CloseAllInteractiveSessionsAsync(CancellationToken.None);
         await fixture.Client.CloseInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None);
         Assert.Equal(2, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
@@ -54,9 +54,206 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
     [InlineData("{\"closed\":-1,\"Closed\":0,\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":true}")]
     public async Task OldOrUnconfirmedCleanupResponseIsNotForegroundSettlement(string reply)
     {
-        using var fixture = new RuntimeFixture(request => JsonResponse(request.Method == HttpMethod.Get ? "{}" : reply));
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Method == HttpMethod.Get ? "{}" : CleanupProtocolReply(reply)));
         await Assert.ThrowsAsync<JsonException>(() => fixture.Client.CloseAllInteractiveSessionsAsync(default));
         Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+    }
+
+    private static string CleanupProtocolReply(string json) => json == "{}"
+        ? "{\"controlProtocolVersion\":2}" : "{\"controlProtocolVersion\":2," + json[1..];
+
+    [Fact]
+    public async Task ManagedScopeCleanupMissingRecoveryIsNarrowAvailabilityFailureWithoutEffects()
+    {
+        using var fixture = new RuntimeFixture(_ => throw new Xunit.Sdk.XunitException("No request should be sent."));
+        await Assert.ThrowsAsync<PlaywrightCleanupUnavailableException>(() =>
+            fixture.Client.ClosePlaywrightSessionsAsync(Execution, null, BrowserCatalog(), default));
+        Assert.Empty(fixture.Handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ManagedScopeCleanupSeparatesUnavailableTransportFromMalformedProof(bool malformed)
+    {
+        using var fixture = new RuntimeFixture(request => request.Path switch
+        {
+            "/v1/file-executions/state" => JsonResponse(State()),
+            "/v1/file-executions/reset" => JsonResponse(Proof(Fence with { Generation = 8 })),
+            "/health/live" => JsonResponse("{}"),
+            "/v2/playwright/close" => malformed ? JsonResponse("{}")
+                : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable) { Content = new StringContent("unavailable") },
+            _ => throw new Xunit.Sdk.XunitException("Unexpected scope cleanup route")
+        });
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        if (malformed)
+            await Assert.ThrowsAsync<JsonException>(() => fixture.Client.ClosePlaywrightSessionsAsync(Execution, Instance, BrowserCatalog(), default));
+        else
+            await Assert.ThrowsAsync<PlaywrightCleanupUnavailableException>(() => fixture.Client.ClosePlaywrightSessionsAsync(Execution, Instance, BrowserCatalog(), default));
+        Assert.Single(fixture.Handler.Requests, request => request.Path == "/v2/playwright/close");
+    }
+
+    private static PlaywrightOwnershipCatalog BrowserCatalog() => new(Fence with { Generation = 8 },
+        [new(Execution, Instance, "", 1, 0, Open: true, HasNativeOwner: true, Preparing: false,
+            HasActiveOperations: false, HasUnsettledAction: false, CleanupInProgress: false,
+            HasOperationalFailure: false, SettlementConfirmed: false, ResourcesRetired: false)]);
+
+    [Theory]
+    [InlineData("\\ud800", false)]
+    [InlineData("\\udc00", false)]
+    [InlineData("\\ud800", true)]
+    [InlineData("\\udc00", true)]
+    public async Task ManagedOwnershipClassifiesRawEscapedUnpairedPropertyNamesAsJsonErrors(string escaped, bool nested)
+    {
+        // Keep the literal escape on the wire. JsonNode/string serialization
+        // could repair it before the deferred JsonProperty.Name decoder runs.
+        var valid = JsonSerializer.Serialize(BrowserCatalog(), JsonSerializerOptions.Web);
+        var name = "\"" + escaped + "\":0,";
+        var malformed = nested ? valid.Replace("\"agentId\":", name + "\"agentId\":", StringComparison.Ordinal)
+            : "{" + name + valid[1..];
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(),
+            "/v1/file-executions/reset" => Proof(Fence with { Generation = 8 }),
+            "/health/live" => "{}",
+            "/v2/playwright/owners" => malformed,
+            _ => throw new Xunit.Sdk.XunitException("Malformed ownership must never issue cleanup.")
+        }));
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        await Assert.ThrowsAsync<JsonException>(() => fixture.Client.GetPlaywrightOwnershipAsync(default));
+        Assert.Single(fixture.Handler.Requests, request => request.Path == "/v2/playwright/owners");
+        Assert.DoesNotContain(fixture.Handler.Requests, request => request.Path == "/v2/playwright/close");
+    }
+
+    [Theory]
+    [InlineData("missing-protocol")]
+    [InlineData("missing-fence")]
+    [InlineData("missing-owners")]
+    [InlineData("missing-state")]
+    [InlineData("unknown-field")]
+    [InlineData("unknown-owner-field")]
+    [InlineData("null-owners")]
+    [InlineData("null-owner")]
+    [InlineData("too-many")]
+    [InlineData("duplicate-key")]
+    [InlineData("duplicate-slot")]
+    [InlineData("wrong-fence")]
+    [InlineData("wrong-version")]
+    [InlineData("empty-agent")]
+    [InlineData("zero-slot")]
+    [InlineData("long-session")]
+    [InlineData("bad-session")]
+    [InlineData("false-absence")]
+    public async Task ManagedOwnershipRejectsMalformedOrUnboundedCatalogueBeforeAnyCleanup(string malformed)
+    {
+        var json = JsonSerializer.SerializeToNode(BrowserCatalog(), JsonSerializerOptions.Web)!.AsObject();
+        var owners = json["owners"]!.AsArray();
+        var owner = owners[0]!.AsObject();
+        switch (malformed)
+        {
+            case "missing-protocol": json.Remove("controlProtocolVersion"); break;
+            case "missing-fence": json.Remove("fence"); break;
+            case "missing-owners": json.Remove("owners"); break;
+            case "missing-state": owner.Remove("preparing"); break;
+            case "unknown-field": json["unknown"] = true; break;
+            case "unknown-owner-field": owner["unknown"] = true; break;
+            case "null-owners": json["owners"] = null; break;
+            case "null-owner": owners[0] = null; break;
+            case "too-many": for (var count = 1; count < 9; count++) owners.Add(owner.DeepClone()); break;
+            case "duplicate-key":
+                var duplicateKey = owner.DeepClone().AsObject(); duplicateKey["slotId"] = 2; owners.Add(duplicateKey); break;
+            case "duplicate-slot":
+                var duplicateSlot = owner.DeepClone().AsObject(); duplicateSlot["conversationId"] = Guid.NewGuid(); owners.Add(duplicateSlot); break;
+            case "wrong-fence": json["fence"]!["generation"] = 9; break;
+            case "wrong-version": json["controlProtocolVersion"] = 0; break;
+            case "empty-agent": owner["agentId"] = Guid.Empty; break;
+            case "zero-slot": owner["slotId"] = 0; break;
+            case "long-session": owner["session"] = new string('s', PlaywrightPageTool.MaxSessionLength + 1); break;
+            case "bad-session": owner["session"] = "-unsupported"; break;
+            case "false-absence": owner["hasNativeOwner"] = false; owner["settlementConfirmed"] = true; break;
+            default: throw new Xunit.Sdk.XunitException("Unknown catalogue fixture case.");
+        }
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(),
+            "/v1/file-executions/reset" => Proof(Fence with { Generation = 8 }),
+            "/health/live" => "{}",
+            "/v2/playwright/owners" => json.ToJsonString(),
+            _ => throw new Xunit.Sdk.XunitException("Malformed ownership must never issue cleanup.")
+        }));
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        await Assert.ThrowsAsync<JsonException>(() => fixture.Client.GetPlaywrightOwnershipAsync(default));
+        Assert.Single(fixture.Handler.Requests, request => request.Path == "/v2/playwright/owners");
+        Assert.DoesNotContain(fixture.Handler.Requests, request => request.Path == "/v2/playwright/close");
+    }
+
+    [Theory]
+    [InlineData("{\"settlementConfirmed\":true,\"resourcesRetired\":true,\"ownersObserved\":1,\"controlProtocolVersion\":2}")]
+    [InlineData("{\"settlementConfirmed\":true,\"resourcesRetired\":true,\"ownersObserved\":1,\"controlAdmitted\":false,\"controlProtocolVersion\":2}")]
+    [InlineData("{\"settlementConfirmed\":true,\"resourcesRetired\":true,\"ownersObserved\":0,\"controlAdmitted\":true,\"controlProtocolVersion\":2}")]
+    public async Task ManagedCleanupRequiresExplicitAdmissionAndTheCapturedOwnerCount(string reply)
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(),
+            "/v1/file-executions/reset" => Proof(Fence with { Generation = 8 }),
+            "/health/live" => "{}",
+            "/v2/playwright/close" => reply,
+            _ => throw new Xunit.Sdk.XunitException("Unexpected scope cleanup route.")
+        }));
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        await Assert.ThrowsAsync<JsonException>(() => fixture.Client.ClosePlaywrightSessionsAsync(
+            Execution, Instance, BrowserCatalog(), default));
+        Assert.Single(fixture.Handler.Requests, request => request.Path == "/v2/playwright/close");
+    }
+
+    [Fact]
+    public async Task ManagedOwnershipIsDeepReadonlyAndEmptyScopesNeverIssueClose()
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(),
+            "/v1/file-executions/reset" => Proof(Fence with { Generation = 8 }),
+            "/health/live" => "{}",
+            "/v2/playwright/owners" => JsonSerializer.Serialize(BrowserCatalog(), JsonSerializerOptions.Web),
+            _ => throw new Xunit.Sdk.XunitException("Empty ownership scope must never issue cleanup.")
+        }));
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        var captured = await fixture.Client.GetPlaywrightOwnershipAsync(default);
+        var mutableView = Assert.IsAssignableFrom<IList<PlaywrightOwnershipSlot>>(captured.Owners);
+        Assert.Throws<NotSupportedException>(() => mutableView.Clear());
+        await Assert.ThrowsAsync<ArgumentException>(() => fixture.Client.ClosePlaywrightSessionsAsync(
+            Execution, Guid.NewGuid(), captured, default));
+        var obsolete = captured with { Fence = captured.Fence with { Generation = 9 } };
+        await Assert.ThrowsAsync<JsonException>(() => fixture.Client.ClosePlaywrightSessionsAsync(
+            Execution, Instance, obsolete, default));
+        Assert.DoesNotContain(fixture.Handler.Requests, request => request.Path == "/v2/playwright/close");
+    }
+
+    [Fact]
+    public async Task CleanupReobservesOnlyExplicitPendingAndNeverTreatsItAsProof()
+    {
+        var observations = 0;
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Method == HttpMethod.Get ? "{}"
+            : JsonSerializer.Serialize(new InteractiveCloseResponse(0, 0, ++observations > 1,
+                PendingLiveOwner: observations == 1), JsonSerializerOptions.Web)));
+        await fixture.Client.CloseInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), default);
+        Assert.Equal(2, observations);
+        Assert.All(fixture.Handler.Requests.Where(request => request.Method == HttpMethod.Post), request =>
+        {
+            Assert.Equal("/v1/interactive", request.Path);
+            using var json = JsonDocument.Parse(request.Body!);
+            Assert.Equal("close_run", json.RootElement.GetProperty("action").GetString());
+        });
+    }
+
+    [Fact]
+    public async Task CleanupRejectsAnOlderRuntimeWithoutBrowserActionProofProtocol()
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Method == HttpMethod.Get ? "{}"
+            : "{\"closed\":0,\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":true}"));
+        await Assert.ThrowsAsync<JsonException>(() => fixture.Client.CloseAllInteractiveSessionsAsync(default));
+        Assert.Single(fixture.Handler.Requests, request => request.Method == HttpMethod.Post);
     }
 
     [Fact]

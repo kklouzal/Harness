@@ -4,7 +4,7 @@ import type { ErrorChannel, ErrorScope, RequestGuard } from './appState.ts'
 import type { ComposerSessionState } from './composerSession.ts'
 import type { QueuedTurn } from './composerQueue.ts'
 import type { PendingUserQuestion } from './notifications.ts'
-import type { UnsentNavigationRequest } from './unsentWork.ts'
+import type { PendingAttachmentWork, UnsentNavigationRequest } from './unsentWork.ts'
 import type { WorkspaceViewId } from './viewArchitecture.ts'
 
 /**
@@ -45,6 +45,7 @@ export type WorkspaceControls = Readonly<{
   setQueuedTurnsByConversation: Dispatch<SetStateAction<Record<string, QueuedTurn[]>>>
   setComposerConversations: Dispatch<SetStateAction<ComposerSessionState['conversations']>>
   setPendingQuestions: Dispatch<SetStateAction<PendingUserQuestion[]>>
+  setPendingAttachmentWork: Dispatch<SetStateAction<PendingAttachmentWork | null>>
   setProviderStatus: Dispatch<SetStateAction<ProviderStatus | null>>
   setRuntimeSettings: Dispatch<SetStateAction<RuntimeSettings | null>>
   setChannelError: (channel: ErrorChannel, error: string | null, scope?: ErrorScope) => void

@@ -17,6 +17,7 @@ import {
   summarizeUnsentWork,
   unsentNavigationMatchesLoad,
   type UnsentNavigationRequest,
+  type PendingAttachmentWork,
 } from './unsentWork.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import {
@@ -133,6 +134,7 @@ export function App() {
     initialWorkspaceNavigationRef.current?.wikiPageId ?? null)
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
   const [pendingQuestions, setPendingQuestions] = useState<PendingUserQuestion[]>([])
+  const [pendingAttachmentWork, setPendingAttachmentWork] = useState<PendingAttachmentWork | null>(null)
   const [toasts, setToasts] = useState<HarnessNotification[]>([])
   const [providers, setProviders] = useState<ProviderRecord[]>([])
   const [providerPlugins, setProviderPlugins] = useState<ProviderPluginDescriptor[]>([])
@@ -207,7 +209,7 @@ export function App() {
   ).map((item) => item.routeStatus === 'routable' ? { ...item, removalWarning: null } : {
     ...item,
     removalWarning: `Remove this orphaned local unsent work? ${describeLocalUnsentWork(
-      summarizeConversationUnsentWork(composerSession, item.conversationId))} Deletion is permanent for this tab and cannot be undone.`,
+      summarizeConversationUnsentWork(composerSession, item.conversationId, pendingAttachmentWork))} Deletion is permanent for this tab and cannot be undone.`,
   })
 
   const setChannelError = useCallback((
@@ -499,6 +501,9 @@ export function App() {
       .then((value) => {
         if (conversationListGenerationRef.current !== loadGeneration) return
         const items = decodeConversations(value, agentId)
+        // This is a current, successful, complete directory receipt. Empty UI
+        // state while navigating or after a failed read proves no deletion.
+        chatRef.current?.confirmConversationDirectory(agentId, items)
         setConversations(items)
         setReconciledConversationAgentId(selectedAgentId)
         const target = resolveUnsentNavigation(
@@ -616,6 +621,7 @@ export function App() {
   }
 
   function removeOrphanedUnsentWork(conversationId: string) {
+    chatRef.current?.discardPendingAttachments(conversationId)
     setComposerDrafts((current) => removeConversationsFromComposerSession(
       { ...composerSessionRef.current, drafts: current }, [conversationId],
     ).drafts)
@@ -652,7 +658,7 @@ export function App() {
     selectedAgentIdRef, selectedConversationIdRef, agentsRef, conversationsRef, composerSessionRef,
     explicitNavigationGenerationRef, pendingUnsentNavigationRef, unsentNavigationGenerationRef,
     setAgents, setSelectedAgentId, setConversations, setSelectedConversationId, setConversationListRevision,
-    setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, setPendingQuestions,
+    setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, setPendingQuestions, setPendingAttachmentWork,
     setProviderStatus, setRuntimeSettings, setChannelError, acknowledgeContextControlChange,
     tryAcquireAgentMutation, releaseAgentMutation,
     agentMutationsRef, selectView: stableSelectView, selectAgent: stableSelectAgent,
@@ -751,6 +757,7 @@ export function App() {
         controls={controls}
         conversations={conversations}
         loadingAgents={loadingAgents}
+        pendingAttachmentWork={pendingAttachmentWork}
       />
       <MemoryWikiWorkspace
         active={activeView === 'memory-wiki'}

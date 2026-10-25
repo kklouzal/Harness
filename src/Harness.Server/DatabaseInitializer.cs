@@ -28,6 +28,9 @@ internal sealed class DatabaseInitializer(
     private static readonly string AgentPromptBytesSql =
         FeatureEndpoints.MaxSystemPromptBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
+    private static readonly string AttachmentFileBytesSql =
+        AttachmentLimits.MaxFileBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
     // Shares the provider validators' timeout bound with stored providers and provider snapshots.
     internal static readonly string MaxRequestTimeoutSecondsSql =
         HarnessProviderLimits.MaxRequestTimeoutSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
@@ -3537,7 +3540,8 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS execution_runtime_generation bigint;
         DO $exec_runtime_fence$
         BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='exec_jobs_runtime_fence_check') THEN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='exec_jobs'::regclass AND conname='exec_jobs_runtime_fence_check') THEN
                 ALTER TABLE exec_jobs ADD CONSTRAINT exec_jobs_runtime_fence_check CHECK (
                     (execution_runtime_instance_id IS NULL) = (execution_runtime_generation IS NULL)
                     AND (execution_runtime_generation IS NULL OR execution_runtime_generation >= 0));
@@ -5267,7 +5271,7 @@ internal sealed class DatabaseInitializer(
             media_type text CHECK (
                 media_type IS NULL OR char_length(media_type) BETWEEN 1 AND 200),
             byte_length bigint NOT NULL CHECK (
-                byte_length BETWEEN 0 AND 10485760),
+                byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}}),
             sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32),
             content bytea NOT NULL CHECK (octet_length(content) = byte_length),
             workspace_relative_path text NOT NULL CHECK (
@@ -5280,6 +5284,70 @@ internal sealed class DatabaseInitializer(
                     AND ordinal >= 0 AND attached_at IS NOT NULL)),
             UNIQUE (message_id, ordinal)
         );
+
+        -- Compare parser-owned expressions, not guessed deparser text. Only the
+        -- known former bound may be widened; independent limits remain intact.
+        CREATE TEMPORARY TABLE expected_attachment_file_checks (
+            byte_length bigint,
+            content bytea,
+            CONSTRAINT expected_attachment_legacy_bytes_check
+                CHECK (byte_length BETWEEN 0 AND 10485760),
+            CONSTRAINT expected_attachment_current_bytes_check
+                CHECK (byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}}),
+            CONSTRAINT expected_attachment_content_check
+                CHECK (octet_length(content) = byte_length)
+        ) ON COMMIT DROP;
+        DO $attachment_file_bound$
+        DECLARE
+            actual record;
+            legacy_expression text;
+            current_expression text;
+            content_expression text;
+            independent_constraint text;
+            size_columns smallint[];
+        BEGIN
+            SELECT pg_get_expr(conbin,conrelid) INTO STRICT legacy_expression
+            FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
+                AND conname='expected_attachment_legacy_bytes_check';
+            SELECT pg_get_expr(conbin,conrelid) INTO STRICT current_expression
+            FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
+                AND conname='expected_attachment_current_bytes_check';
+            SELECT pg_get_expr(conbin,conrelid) INTO STRICT content_expression
+            FROM pg_constraint WHERE conrelid='pg_temp.expected_attachment_file_checks'::regclass
+                AND conname='expected_attachment_content_check';
+            SELECT array_agg(attnum) INTO size_columns FROM pg_attribute
+            WHERE attrelid='message_attachments'::regclass AND NOT attisdropped
+                AND attname IN ('byte_length','content');
+            SELECT oid,contype,pg_get_expr(conbin,conrelid) AS expression,convalidated,connoinherit
+            INTO actual FROM pg_constraint
+            WHERE conrelid='message_attachments'::regclass
+                AND conname='message_attachments_byte_length_check';
+            SELECT conname INTO independent_constraint FROM pg_constraint
+            WHERE conrelid='message_attachments'::regclass AND contype='c'
+                AND conkey && size_columns
+                AND conname<>'message_attachments_byte_length_check'
+                AND pg_get_expr(conbin,conrelid) NOT IN (current_expression,content_expression)
+            ORDER BY conname LIMIT 1;
+            IF independent_constraint IS NOT NULL THEN
+                RAISE EXCEPTION 'message_attachments has an unrecognized size-related constraint: %; reconcile it with the configured file limit before starting Harness',
+                    independent_constraint USING ERRCODE='23514';
+            END IF;
+            IF actual.oid IS NULL THEN
+                ALTER TABLE message_attachments ADD CONSTRAINT message_attachments_byte_length_check
+                    CHECK (byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}});
+            ELSIF actual.contype='c' AND NOT actual.connoinherit AND actual.expression=legacy_expression THEN
+                ALTER TABLE message_attachments DROP CONSTRAINT message_attachments_byte_length_check;
+                ALTER TABLE message_attachments ADD CONSTRAINT message_attachments_byte_length_check
+                    CHECK (byte_length BETWEEN 0 AND {{AttachmentFileBytesSql}});
+            ELSIF actual.contype='c' AND NOT actual.connoinherit AND actual.expression=current_expression THEN
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE message_attachments VALIDATE CONSTRAINT message_attachments_byte_length_check;
+                END IF;
+            ELSE
+                RAISE EXCEPTION 'message_attachments has an unrecognized file-size constraint; reconcile it with the configured file limit before starting Harness'
+                    USING ERRCODE='23514';
+            END IF;
+        END $attachment_file_bound$;
         ALTER TABLE message_attachments
             ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'file';
         UPDATE message_attachments

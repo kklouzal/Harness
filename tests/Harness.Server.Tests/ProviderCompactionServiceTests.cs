@@ -288,6 +288,95 @@ public sealed class ProviderCompactionServiceTests
         Assert.Contains("integrity sentinel", exception.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Theory]
+    [InlineData("next_byte")]
+    [InlineData("size_bytes")]
+    [InlineData("stdout_bytes")]
+    [InlineData("stderr_bytes")]
+    public async Task ReceiptLookalikeWithNonNumericSizeRemainsOrdinaryHistoricalSource(string field)
+    {
+        foreach (var value in new[] { "\"bad\"", "null", "true", "[]", "{}", "9223372036854775808", "1.5" })
+        {
+            var result = field switch
+            {
+                "next_byte" => "{\"content_truncated\":true,\"next_byte\":" + value
+                    + ",\"metadata\":{\"sha256\":\"abc\",\"size_bytes\":100}}",
+                "size_bytes" => "{\"content_truncated\":true,\"next_byte\":10,\"metadata\":{\"sha256\":\"abc\",\"size_bytes\":"
+                    + value + "}}",
+                _ => "{\"" + field[..^6] + "_spilled\":true,\"" + field[..^6]
+                    + "_spill_path\":\"output.log\",\"" + field + "\":" + value + "}"
+            };
+            var source = Source(result: result);
+            var prompt = ProviderCompactionService.BuildMessages(source)[1].Content!;
+            Assert.Contains(result, prompt, StringComparison.Ordinal);
+            Assert.DoesNotContain("Copy every HARNESS_TRUNCATED or HARNESS_SPILL", prompt, StringComparison.Ordinal);
+
+            var factory = SummaryFactory("Ordinary historical output was retained.", 4, 8);
+            Assert.Equal("Ordinary historical output was retained.", await CreateService(factory)
+                .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken));
+            Assert.Equal(result, source.ResultContent);
+            Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+        }
+    }
+
+    [Theory]
+    [InlineData("""{"content_truncated":true,"next_byte":10,"metadata":{"sha256":"\uD800","size_bytes":100}}""")]
+    [InlineData("""{"content_truncated":true,"next_byte":10,"metadata":{"sha256":"\uDC00","size_bytes":100}}""")]
+    [InlineData("""{"stdout_spilled":true,"stdout_spill_path":"\uD800","stdout_bytes":100}""")]
+    [InlineData("""{"stdout_spilled":true,"stdout_spill_path":"\uDC00","stdout_bytes":100}""")]
+    [InlineData("""{"stderr_spilled":true,"stderr_spill_path":"\uD800","stderr_bytes":100}""")]
+    [InlineData("""{"stderr_spilled":true,"stderr_spill_path":"\uDC00","stderr_bytes":100}""")]
+    public async Task ReceiptLookalikeWithInvalidEscapedTextRemainsOrdinaryHistoricalSource(string result)
+    {
+        var source = Source(result: result);
+        var prompt = ProviderCompactionService.BuildMessages(source)[1].Content!;
+        Assert.Contains(result, prompt, StringComparison.Ordinal);
+        Assert.DoesNotContain("Copy every HARNESS_TRUNCATED or HARNESS_SPILL", prompt, StringComparison.Ordinal);
+        Assert.Equal("Historical source was summarized.", await CreateService(
+            SummaryFactory("Historical source was summarized.", 4, 8))
+            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken));
+        Assert.Equal(result, source.ResultContent);
+    }
+
+    [Fact]
+    public async Task RetrievalTruncationSentinelStillRequiresExactPreservation()
+    {
+        var hash = new string('a', 64);
+        var sentinel = $"[HARNESS_TRUNCATED sha256={hash} next_start_byte=10 total_bytes=100]";
+        var result = JsonSerializer.Serialize(new
+        {
+            content = "prefix\n" + sentinel,
+            content_truncated = true,
+            next_byte = 10,
+            metadata = new { sha256 = hash, size_bytes = 100 }
+        });
+        var source = new ToolPairSummarySource(FileTools.ReadName, "succeeded", "{\"path\":\"output.txt\"}", result);
+        var accepted = await CreateService(SummaryFactory("Retrieved file was truncated. " + sentinel, 4, 8))
+            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken);
+        Assert.Contains(sentinel, accepted, StringComparison.Ordinal);
+        var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() => CreateService(
+            SummaryFactory("Retrieved file was truncated.", 4, 8))
+            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken));
+        Assert.Contains("integrity sentinel", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(result, source.ResultContent);
+    }
+
+    [Fact]
+    public async Task ValidSiblingSentinelSurvivesInvalidEscapedMetadata()
+    {
+        const string result = """{"stdout_spilled":true,"stdout_spill_path":"\uD800","stdout_bytes":100,"stderr_spilled":true,"stderr_spill_path":".harness/exec-output/id/\uD83D\uDE80.log","stderr_bytes":70000}""";
+        const string sentinel = "[HARNESS_SPILL path=.harness/exec-output/id/🚀.log offset=0 total_bytes=70000]";
+        var source = Source(result: result);
+        var accepted = await CreateService(SummaryFactory("Stderr was spilled. " + sentinel, 4, 8))
+            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken);
+        Assert.Contains(sentinel, accepted, StringComparison.Ordinal);
+        var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() => CreateService(
+            SummaryFactory("Stderr was spilled.", 4, 8))
+            .SummarizeToolPairAsync(source, TestContext.Current.CancellationToken));
+        Assert.Contains("integrity sentinel", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(result, source.ResultContent);
+    }
+
     [Fact]
     public void ToolPairPromptRepresentsEmptyArgumentsAndResultsExplicitly()
     {

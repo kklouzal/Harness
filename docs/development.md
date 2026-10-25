@@ -79,6 +79,8 @@ dotnet build Harness.slnx --no-restore
 dotnet test --solution Harness.slnx --no-build
 dotnet format Harness.slnx --verify-no-changes --no-restore
 bash scripts/test-exec-launcher
+node scripts/generate-playwright-owner-protocol.mjs --check
+node scripts/test-fetch-pinned-archive.mjs
 node scripts/test-upload-proxy.mjs
 node scripts/test-web-compression.mjs
 (cd web && npm ci && npm test && npm run build)
@@ -98,6 +100,12 @@ attachment persistence. Missing NGINX is a failed prerequisite, not a passing te
 `scripts/test-web-compression.mjs` uses the same isolated NGINX fixture to verify the web proxy's
 compression contract: build-time precompressed hashed assets (`gzip_static`), gzip for proxied API
 JSON, and uncompressed, incrementally delivered `text/event-stream` responses.
+
+The protocol generator checks managed constants against the authoritative native
+browser-owner header. The archive-fetch check requires curl8.4+ and OpenSSL;
+it uses generated loopback TLS certificates and private cache fixtures to verify
+resumption, pinned digests, response bounds and failure cleanup. It makes no
+public download or production trust-store change.
 
 The native runtime integration check needs Linux, Node24, a local Docker engine,
 permission to use it and set fixture UID1654 ownership (normally `sudo`), and a

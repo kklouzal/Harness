@@ -170,8 +170,19 @@ public sealed class ConversationWakePostgreSqlTests
                 setup.Parameters.AddWithValue("run", run);
                 await setup.ExecuteNonQueryAsync(token);
             }
-            var cron = new CronJobStore(config);
+            var cron = new CronJobStore(config, new ConversationDeletionSettlement(config, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
+            var scheduled = Assert.Single((await cron.ListAsync(owner.Id, agent, token))!);
+            Assert.Equal(job, scheduled.Id);
+            var retirementCutoff = scheduled.CreatedAt;
+            async Task AssertRetirementBlockedAsync()
+            {
+                Assert.Null(await cron.RetireNextOneShotAsync(null, retirementCutoff, token));
+                await using var retained = new NpgsqlCommand("SELECT count(*) FROM subagent_tasks WHERE id=@child", connection);
+                retained.Parameters.AddWithValue("child", child);
+                Assert.Equal(1L, await retained.ExecuteScalarAsync(token));
+            }
             Assert.False((await cron.ProcessOneAsync(DateTime.UtcNow, token)).Progressed);
+            await AssertRetirementBlockedAsync();
             Assert.Equal(CronMutationStatus.Active, await cron.DeleteAsync(owner.Id, job, token));
             await using (var finish = new NpgsqlCommand("""
                 UPDATE runs SET status='succeeded',started_at=created_at,completed_at=clock_timestamp() WHERE id=@child;
@@ -181,6 +192,7 @@ public sealed class ConversationWakePostgreSqlTests
                 await finish.ExecuteNonQueryAsync(token);
             }
             Assert.False((await cron.ProcessOneAsync(DateTime.UtcNow, token)).Progressed);
+            await AssertRetirementBlockedAsync();
             Assert.Equal(CronMutationStatus.Active, await cron.DeleteAsync(owner.Id, job, token));
             await using (var settle = new NpgsqlCommand("UPDATE subagent_tasks SET settled_at=clock_timestamp() WHERE id=@child", connection))
             {
@@ -188,6 +200,7 @@ public sealed class ConversationWakePostgreSqlTests
                 await settle.ExecuteNonQueryAsync(token);
             }
             Assert.False((await cron.ProcessOneAsync(DateTime.UtcNow, token)).Progressed);
+            await AssertRetirementBlockedAsync();
             // A consumed terminal report has no remaining autonomous consumer.
             await using (var report = new NpgsqlCommand("""
                 UPDATE subagent_tasks SET reported_at=clock_timestamp(),summary='Verified child outcome' WHERE id=@child;
@@ -196,10 +209,27 @@ public sealed class ConversationWakePostgreSqlTests
                 report.Parameters.AddWithValue("child", child);
                 await report.ExecuteNonQueryAsync(token);
             }
-            Assert.True((await cron.ProcessOneAsync(DateTime.UtcNow, token)).Progressed);
+            Assert.False((await cron.ProcessOneAsync(DateTime.UtcNow, token)).Progressed);
+            var retired = Assert.IsType<CronRetirementAttempt>(await cron.RetireNextOneShotAsync(null, retirementCutoff, token));
+            Assert.Equal(CronMutationStatus.Succeeded, retired.Outcome);
+            Assert.Equal(job, retired.Cursor.Id);
             await using var verify = new NpgsqlCommand("SELECT count(*) FROM subagent_tasks WHERE id=@child", connection);
             verify.Parameters.AddWithValue("child", child);
             Assert.Equal(0L, await verify.ExecuteScalarAsync(token));
+            await using var history = new NpgsqlCommand("""
+                SELECT (SELECT count(*) FROM conversations WHERE agent_id=@agent AND owner_user_id=@owner),
+                       (SELECT count(*) FROM runs WHERE id=ANY(@runs)),
+                       (SELECT count(*) FROM cron_jobs WHERE id=@job);
+                """, connection);
+            history.Parameters.AddWithValue("agent", agent);
+            history.Parameters.AddWithValue("owner", owner.Id);
+            history.Parameters.AddWithValue("runs", new[] { run, child });
+            history.Parameters.AddWithValue("job", job);
+            await using var reader = await history.ExecuteReaderAsync(token);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(0L, reader.GetInt64(0));
+            Assert.Equal(0L, reader.GetInt64(1));
+            Assert.Equal(0L, reader.GetInt64(2));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

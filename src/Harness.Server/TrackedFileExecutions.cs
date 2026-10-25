@@ -4,7 +4,10 @@ internal sealed record ExecFileFence(Guid RuntimeInstanceId, long Generation);
 internal sealed record ExecFileRuntimeState(ExecFileFence Fence, bool Resetting, int Occupied, int Retained, int Capacity);
 internal sealed record ForegroundExecutionScope(Guid AgentId, Guid RunId);
 internal sealed record ExecFileControlRequest(ExecFileFence Fence, Guid? ExecutionId = null);
-internal sealed record ExecFileControlResult(ExecFileFence Fence, bool SettlementConfirmed, Guid? ExecutionId = null, string? Error = null);
+internal sealed record ExecFileControlResult(ExecFileFence Fence, bool SettlementConfirmed, Guid? ExecutionId = null, string? Error = null,
+    bool PendingLiveOwner = false);
+internal sealed class ForegroundScopePendingException() : InvalidOperationException(
+    "Foreground work is still owned and pending; no settlement is being claimed.");
 
 // One authenticated server owns this generation. Retained IDs are never evicted:
 // a late dispatch or a duplicate must not recreate an already-cancelled command.
@@ -80,7 +83,8 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         ExecFileFence fence, Guid executionId,
         Func<FileProcessOwner, CancellationToken, Task<ExecFileResult>> execute,
         CancellationToken runtimeLifetime, ForegroundExecutionScope? scope = null,
-        CancellationToken caller = default)
+        CancellationToken caller = default, Task? externalSettlement = null,
+        Func<bool>? externalPendingLive = null, Func<Task>? externalRetry = null)
     {
         Entry entry;
         lock (_gate)
@@ -102,6 +106,13 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
                     : _foregroundOccupied >= ForegroundCapacity))
                 throw new InvalidOperationException("Background execution tracking capacity is exhausted; no command was dispatched. A controlled fenced recovery is required.");
             entry = new(executionId, fence.Generation, runtimeLifetime, scope, caller);
+            if (externalSettlement is not null)
+                entry.Process.BindExternalSettlement(externalSettlement, externalPendingLive, externalRetry);
+            else if (externalPendingLive is not null || externalRetry is not null)
+            {
+                entry.Dispose();
+                throw new ArgumentException("External work requires a positive settlement task before registration.");
+            }
             _entries.Add(executionId, entry);
             _occupied++;
             if (scope is not null) _foregroundOccupied++;
@@ -179,12 +190,20 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         }
         var cancellationError = entry.RequestCancellation();
         try { await entry.Completion.Task.WaitAsync(JoinDeadline, token); }
-        catch (TimeoutException) { return new(fence, false, executionId, "Cancellation is still draining; the execution lease remains held."); }
+        catch (TimeoutException)
+        {
+            return new(fence, false, executionId,
+            cancellationError ?? "Cancellation is still draining; the execution lease remains held.",
+            PendingLiveOwner: cancellationError is null && entry.Process.HasPendingExternalSettlement);
+        }
         if (!entry.Settled)
         {
             try { await entry.Process.RetryCleanupAsync().WaitAsync(JoinDeadline, token); }
             catch (Exception exception) when (exception is not OperationCanceledException)
-            { return new(fence, false, executionId, TextBounds.BoundDiagnostic(exception.Message, 1000)); }
+            {
+                return new(fence, false, executionId, cancellationError ?? TextBounds.BoundDiagnostic(exception.Message, 1000),
+                PendingLiveOwner: cancellationError is null && exception is TimeoutException && entry.Process.HasPendingExternalSettlement);
+            }
             lock (_gate)
             {
                 if (!entry.Settled && entry.Process.ConfirmSettlement()) SettleLocked(entry);
@@ -216,6 +235,14 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         entry.Settled = true;
         _occupied--;
         if (entry.Scope is not null) _foregroundOccupied--;
+    }
+
+    private void ConfirmCompletedEntries(Entry[] entries)
+    {
+        lock (_gate)
+            foreach (var entry in entries)
+                if (!entry.Settled && entry.Completion.Task.IsCompletedSuccessfully && entry.Process.ConfirmSettlement())
+                    SettleLocked(entry);
     }
 
     internal async Task<int> CloseForegroundScopeAsync(Guid agentId, Guid runId, CancellationToken token)
@@ -256,6 +283,10 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
     private async Task JoinForegroundAsync((Guid Id, ExecFileFence Fence)[] targets, CancellationToken token)
     {
         var joined = await Task.WhenAll(targets.Select(target => CancelAndJoinAsync(target.Fence, target.Id, token)));
+        if (joined.Any(result => !result.SettlementConfirmed)
+            && joined.All(result => result.SettlementConfirmed && result.Error is null
+                || !result.SettlementConfirmed && result.PendingLiveOwner))
+            throw new ForegroundScopePendingException();
         if (joined.Any(result => !result.SettlementConfirmed || result.Error is not null))
             throw new InvalidOperationException("Foreground process settlement is unconfirmed; run scope remains closed and quarantined. No command was replayed.");
     }
@@ -293,10 +324,22 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         {
             await Task.WhenAll(entries.Select(entry => entry.Completion.Task)).WaitAsync(JoinDeadline);
             foreach (var entry in entries.Where(entry => !entry.Settled))
+            {
                 await entry.Process.RetryCleanupAsync().WaitAsync(JoinDeadline);
+                lock (_gate)
+                    if (!entry.Settled && entry.Completion.Task.IsCompletedSuccessfully && entry.Process.ConfirmSettlement())
+                        SettleLocked(entry);
+            }
         }
         catch (Exception exception)
-        { return new(fence, false, Error: TextBounds.BoundDiagnostic(exception.Message, 1000)); }
+        {
+            ConfirmCompletedEntries(entries);
+            return new(fence, false, Error: TextBounds.BoundDiagnostic(cancellationError is null
+                ? exception.Message : cancellationError + " " + exception.Message, 1000),
+            PendingLiveOwner: cancellationError is null && exception is TimeoutException
+                && entries.Any(entry => !entry.Settled)
+                && entries.Where(entry => !entry.Settled).All(entry => entry.Process.HasPendingExternalSettlement));
+        }
         lock (_gate)
         {
             if (entries.Any(entry => !entry.Settled && !entry.Process.ConfirmSettlement()))
@@ -412,13 +455,47 @@ internal sealed class FileProcessOwner : IDisposable
     private bool _disposed;
     private bool _settlementConfirmed;
     private Task? _cleanup;
+    private Task? _externalSettlement;
+    private Func<bool>? _externalPendingLive;
+    private Func<Task>? _externalRetry;
+
+    // Registry registration binds this before its callback can admit effects.
+    // A successful task is an explicit external-owner proof, never just an
+    // observed callback result, cancellation or absence of a local Process.
+    internal void BindExternalSettlement(Task settlement, Func<bool>? pendingLive, Func<Task>? retry)
+    {
+        ArgumentNullException.ThrowIfNull(settlement);
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_externalSettlement is not null || _process is not null || _starting || _started)
+                throw new InvalidOperationException("Process ownership cannot be reused for external work.");
+            _settlementConfirmed = false;
+            _externalSettlement = settlement;
+            _externalPendingLive = pendingLive;
+            _externalRetry = retry;
+        }
+    }
+
+    internal bool HasPendingExternalSettlement
+    {
+        get
+        {
+            Task? settlement;
+            Func<bool>? pending;
+            lock (_gate) { settlement = _externalSettlement; pending = _externalPendingLive; }
+            // The owner predicate is invoked outside this monitor: it may take
+            // its own admission lock, but never supplies positive settlement.
+            return settlement is { IsCompleted: false } && pending?.Invoke() == true;
+        }
+    }
 
     internal string? Prepare(Process process, bool trusted)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_process is not null) throw new InvalidOperationException("Process ownership cannot be reused.");
+            if (_process is not null || _externalSettlement is not null) throw new InvalidOperationException("Process ownership cannot be reused.");
             _process = process;
             _trusted = trusted;
             if (!trusted) return null;
@@ -432,6 +509,7 @@ internal sealed class FileProcessOwner : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_externalSettlement is not null) throw new InvalidOperationException("External work cannot start an unrelated process owner.");
             if (_starting || _started) throw new InvalidOperationException("Process start ownership is already active.");
             _settlementConfirmed = false;
             _starting = true;
@@ -442,6 +520,7 @@ internal sealed class FileProcessOwner : IDisposable
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_externalSettlement is not null) throw new InvalidOperationException("External work cannot adopt an unrelated process.");
             _started = started;
             _starting = false;
             _settlementConfirmed = false;
@@ -457,6 +536,8 @@ internal sealed class FileProcessOwner : IDisposable
     {
         if (_settlementConfirmed) return true;
         if (_disposed) return false;
+        if (_externalSettlement is not null)
+            return _settlementConfirmed = _externalSettlement.IsCompletedSuccessfully;
         if (!_started) return _settlementConfirmed = !_starting;
         try
         {
@@ -475,9 +556,18 @@ internal sealed class FileProcessOwner : IDisposable
         lock (_gate)
         {
             if (_cleanup is { IsCompleted: false }) return _cleanup;
+            if (_externalSettlement is not null)
+                return _cleanup = RetryExternalAsync(_externalSettlement, _externalRetry);
             if (_disposed || _process is null || !_started || _process.HasExited) return Task.CompletedTask;
             return _cleanup = CleanupOwnedAsync(_process, _trusted);
         }
+    }
+
+    private static async Task RetryExternalAsync(Task settlement, Func<Task>? retry)
+    {
+        await Task.Yield();
+        if (retry is not null) await retry();
+        await settlement;
     }
 
     private static async Task CleanupOwnedAsync(Process process, bool trusted)
@@ -506,6 +596,9 @@ internal sealed class FileProcessOwner : IDisposable
             _process?.Dispose();
             _process = null;
             _cleanup = null;
+            _externalSettlement = null;
+            _externalPendingLive = null;
+            _externalRetry = null;
             if (_proofPath is not null)
             {
                 File.Delete(_proofPath);

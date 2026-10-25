@@ -8,10 +8,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 static pid_t review_waitpid(pid_t pid, int *status, int options);
+static int review_waitid(idtype_t type, id_t id, siginfo_t *state, int options);
 static int review_poll(struct pollfd *fds, nfds_t count, int timeout);
 static ssize_t review_read(int fd, void *buffer, size_t count);
 static DIR *review_opendir(const char *path);
 #define waitpid review_waitpid
+#define waitid review_waitid
 #define poll review_poll
 #define read review_read
 #define opendir review_opendir
@@ -23,9 +25,18 @@ static int poll_calls;
 static pid_t review_waitpid(pid_t pid, int *status, int options)
 {
     (void)options;
-    if (++wait_calls == 1) { *status = 0; return pid; }
+    if (++wait_calls == 2) { *status = 0; return pid; }
     errno = ECHILD;
     return -1;
+}
+static int review_waitid(idtype_t type, id_t id, siginfo_t *state, int options)
+{
+    (void)type; (void)options;
+    wait_calls++;
+    memset(state, 0, sizeof(*state));
+    state->si_pid = (pid_t)id;
+    state->si_code = CLD_EXITED;
+    return 0;
 }
 static int review_poll(struct pollfd *fds, nfds_t count, int timeout)
 {
@@ -62,6 +73,6 @@ int main(void)
     size_t size = fread(output, 1, sizeof(output) - 1, diagnostics);
     output[size] = '\0';
     fclose(diagnostics);
-    return result == 125 && wait_calls == 2 && poll_calls == 2
+    return result == 125 && wait_calls == 3 && poll_calls == 2
         && strstr(output, "\n" INTERACTIVE_CLEANUP_UNCONFIRMED "\n") != NULL ? 0 : 1;
 }

@@ -125,6 +125,7 @@ public sealed class ExecInteractiveToolTests
         var agent = Guid.NewGuid();
         var run = Guid.NewGuid();
         var fence = scopes.State().Fence;
+        var preparations = 0;
         if (closeThroughForeground)
             Assert.Equal(0, await scopes.CloseForegroundScopeAsync(agent, run, default));
         else
@@ -133,10 +134,83 @@ public sealed class ExecInteractiveToolTests
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ExecuteAsync(
             agent, run, Path.GetTempPath(),
             new ExecInteractiveTool.Arguments("start", "must not run", null, null, null, false, 0, null, null),
-            1, TestContext.Current.CancellationToken, fence));
+            1, TestContext.Current.CancellationToken, fence, () =>
+            {
+                preparations++;
+                throw new Xunit.Sdk.XunitException("Rejected admission must not prepare a workspace.");
+            }));
         Assert.Contains("scope is closed", failure.Message, StringComparison.Ordinal);
         Assert.Equal(0, starts);
+        Assert.Equal(0, preparations);
         Assert.Empty(manager.List(agent, run));
+    }
+
+    [Fact]
+    public async Task CloseRunJoinsAdmittedWorkspacePreparationBeforeAnyProcessStarts()
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        var processStarts = 0;
+        await using var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
+        {
+            Interlocked.Increment(ref processStarts);
+            throw new Xunit.Sdk.XunitException("A closed preparation must not start a process.");
+        });
+        var agent = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var workspace = Path.Combine(Path.GetTempPath(), "harness-pty-preparation-" + Guid.NewGuid().ToString("N"));
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        var starting = Task.Run(() => manager.ExecuteAsync(agent, run, workspace,
+            new ExecInteractiveTool.Arguments("start", "must not run", null, null, null, false, 0, null, null),
+            1, TestContext.Current.CancellationToken, scopes.State().Fence, () =>
+            {
+                entered.TrySetResult();
+                if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("Preparation fixture was not released.");
+                Directory.CreateDirectory(workspace);
+                return workspace;
+            }));
+        Task<int>? closing = null;
+        Exception? primary = null;
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            closing = manager.CloseRunAsync(agent, run);
+            Assert.False(closing.IsCompleted, "Scope closure returned while its admitted filesystem preparation was still active.");
+            Assert.False(Directory.Exists(workspace));
+            release.Set();
+            var result = await starting.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+            Assert.Equal("execution_failed", result.Status);
+            Assert.Contains("workspace was being prepared", result.Error, StringComparison.Ordinal);
+            Assert.Equal(0, await closing.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+            Assert.Equal(0, processStarts);
+            Assert.True(Directory.Exists(workspace));
+        }
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            release.Set();
+            using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var failures = new List<Exception>();
+            try { await starting.WaitAsync(cleanup.Token); }
+            catch (Exception failure) { failures.Add(failure); }
+            if (closing is not null)
+            {
+                try { await closing.WaitAsync(cleanup.Token); }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            // Faulted/cancelled tasks have settled; a timeout has not. Retire
+            // fixture paths only after both actual consumers are terminal.
+            if (starting.IsCompleted && closing?.IsCompleted != false)
+            {
+                try { if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true); }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            if (failures.Count != 0)
+            {
+                if (primary is not null) failures.Insert(0, primary);
+                throw new AggregateException("Workspace preparation fixture cleanup failed.", failures);
+            }
+        }
     }
 
     [Fact]

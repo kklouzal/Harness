@@ -42,7 +42,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             await Task.Delay(Timeout.InfiniteTimeSpan, token);
             throw new Xunit.Sdk.XunitException("Cancelled header wait continued.");
         }, clock);
-        if (operation is "foreground" or "interactive") await fixture.Client.RecoverFileExecutionsAsync(default);
+        if (operation is "foreground" or "interactive" or "browser") await fixture.Client.RecoverFileExecutionsAsync(default);
         fixture.Handler.Requests.Clear();
         armed = true;
         var call = InvokeDeadlineOperation(fixture.Client, operation, default);
@@ -115,7 +115,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
         "read" => client.ReadInteractiveAsync(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 0, 30, token),
         "interactive" => client.ExecuteInteractiveAsync(Guid.NewGuid(), Guid.NewGuid(),
             new ExecInteractiveTool.Arguments("start", "fixture-command", null, null, null, false, 15, 24, 80), null, token),
-        "browser" => client.ExecutePlaywrightAsync(Guid.NewGuid(), Guid.NewGuid(),
+        "browser" => client.ExecutePlaywrightAsync(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
             new PlaywrightPageTool.Arguments("list", null, null, null, null, null, null), token),
         "foreground" => client.ExecuteAsync(Guid.NewGuid(), Guid.NewGuid(), "fixture-command", TimeSpan.FromSeconds(1), Execution, token),
         "recovery_state" or "recovery_reset" => client.RecoverFileExecutionsAsync(token),

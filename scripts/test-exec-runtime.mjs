@@ -1,87 +1,16 @@
-// Node24; repository-root cwd. Requires Linux, Docker permission and a locally
-// built matching exec-runtime image explicitly selected below. Never mounts an
-// existing workspace/control volume, contacts a provider, or changes Kubernetes.
+// Node24; Linux/Docker matching-image execution regression gate.
+// Resource setup/retirement is shared; the original twenty assertions retain
+// their independent workloads and default 512MiB/one-CPU target. Admission
+// regressions additionally require rejection before any workspace preparation.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
-import { randomBytes, randomUUID } from 'node:crypto';
-import { chmod, chown, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
-import http from 'node:http';
-import { tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import { readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
+import { withRuntimeFixture } from './runtime-test-fixture.mjs';
 
-assert.equal(process.platform, 'linux', 'Native runtime test requires Linux');
-const image = process.env.HARNESS_TEST_EXEC_IMAGE;
-assert.ok(image && /^[a-zA-Z0-9][a-zA-Z0-9._/:@-]{0,255}$/.test(image),
-  'Set HARNESS_TEST_EXEC_IMAGE to a matching, locally built test image');
-const temporary = await mkdtemp(path.join(tmpdir(), 'harness-exec-runtime-'));
-await chmod(temporary, 0o700);
-const control = path.join(temporary, 'control');
-const workspace = path.join(temporary, 'workspaces');
-const name = `harness-exec-audit-${randomUUID()}`;
-const token = randomBytes(32).toString('hex');
-const uid = 1654; // Declared .NET image APP_UID; checked against the image below.
-let started = false;
-let primaryFailure;
 let stage = 'setup';
-let liveRequest;
-const outstanding = new Set();
-const overall = AbortSignal.timeout(180_000);
-
-async function docker(args, timeout = 30_000) {
-  return await new Promise((resolve, reject) => {
-    const child = spawn('docker', ['--host', 'unix:///var/run/docker.sock', ...args], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let output = '';
-    let failure = '';
-    const timer = setTimeout(() => { failure = 'Docker command exceeded deadline'; child.kill('SIGKILL'); }, timeout);
-    child.stdout.on('data', chunk => { output += chunk; if (output.length > 262_144) { failure = 'Docker output exceeded bound'; child.kill('SIGKILL'); } });
-    child.stderr.on('data', chunk => { failure = (failure + chunk).slice(-65_536); });
-    child.once('error', error => { clearTimeout(timer); reject(error); });
-    child.once('close', code => { clearTimeout(timer); code === 0 ? resolve(output.trim()) : reject(new Error(`Docker fixture failed (${code}): ${failure}`)); });
-  });
-}
-
-function request(route, body, selectedTimeout = 30_000, expose = false) {
-  const operation = new Promise((resolve, reject) => {
-    const wire = body === undefined ? undefined : JSON.stringify(body);
-    const call = http.request({ socketPath: path.join(control, 'runtime.sock'), path: route,
-      method: wire === undefined ? 'GET' : 'POST',
-      headers: { Authorization: `Bearer ${token}`, ...(wire === undefined ? {} : {
-        'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(wire) }) },
-      signal: AbortSignal.any([overall, AbortSignal.timeout(selectedTimeout)]) }, async response => {
-      try {
-        const chunks = [];
-        let count = 0;
-        for await (const chunk of response) {
-          count += chunk.length;
-          assert.ok(count <= 1_048_576, 'Runtime response exceeded wire bound');
-          chunks.push(chunk);
-        }
-        const text = Buffer.concat(chunks).toString('utf8');
-        resolve({ status: response.statusCode, value: text ? JSON.parse(text) : null });
-      } catch (error) { reject(error); }
-    });
-    call.once('error', error => reject(new Error(`${route}: ${error.message}`, { cause: error })));
-    if (expose) liveRequest = call;
-    call.end(wire);
-  });
-  outstanding.add(operation);
-  // Install a rejection observer immediately, including intentionally disconnected
-  // requests; the original promise still exposes its result to every assertion.
-  operation.then(() => outstanding.delete(operation), () => outstanding.delete(operation));
-  return operation;
-}
-
-async function marker(agent, file) {
-  const target = path.join(workspace, agent, file);
-  for (let attempt = 0; attempt < 200; attempt++) {
-    try { return await readFile(target, 'utf8'); }
-    catch (error) { if (error.code !== 'ENOENT') throw error; }
-    await delay(25, undefined, { signal: overall });
-  }
-  throw new Error(`Owned fixture marker did not appear: ${file}`);
-}
-
+await withRuntimeFixture(async fixture => {
+  const { image, name, workspace, proofs, tokenPath, token, docker, request, marker } = fixture;
 let fence;
 function command(agentId, runId, source, timeoutSeconds = 5, additional = {}) {
   return { agentId, runId, executionId: randomUUID(), command: source, timeoutSeconds,
@@ -100,46 +29,45 @@ function settled(result, status) {
   assert.deepEqual(result.value.fence, fence);
 }
 
-try {
-  const configuration = JSON.parse(await docker(['image', 'inspect', image, '--format', '{{json .Config}}']));
-  assert.equal(configuration.User, String(uid), 'Image user differs from the supported fixture target');
-  assert.deepEqual(configuration.Entrypoint, ['dotnet', 'Harness.Server.dll', '--harness-exec-runtime'],
-    'Image does not declare the native runtime PID1 entry point');
-  await mkdir(control, { mode: 0o700 });
-  await mkdir(workspace, { mode: 0o700 });
-  await chown(control, uid, uid);
-  await chown(workspace, uid, uid);
-  const tokenPath = path.join(control, 'token');
-  await writeFile(tokenPath, token, { mode: 0o600 });
-  await chown(tokenPath, uid, uid);
-  const proofs = path.join(control, 'process-proofs');
-  await mkdir(proofs, { mode: 0o700 });
-  await chown(proofs, uid, uid);
-  for (const bytes of [Buffer.alloc(0), Buffer.from([0]), Buffer.from([1])]) {
-    const stale = path.join(proofs, randomUUID().replaceAll('-', ''));
-    await writeFile(stale, bytes, { mode: 0o600 });
-    await chown(stale, uid, uid);
-  }
-  started = true; // A lost CLI acknowledgement still requires exact-name reconciliation.
-  await docker(['run', '--detach', '--name', name, '--pull', 'never', '--read-only', '--network', 'none',
-    '--cap-drop', 'ALL', '--security-opt', 'no-new-privileges', '--pids-limit', '512',
-    '--memory', '512m', '--cpus', '1', '--tmpfs', '/tmp:rw,size=67108864,mode=1777',
-    '--mount', `type=bind,source=${control},target=/run/harness-exec`,
-    '--mount', `type=bind,source=${workspace},target=/workspaces`, image]);
-  let ready = false;
-  for (let attempt = 0; attempt < 200; attempt++) {
-    try { ready = (await request('/health/live', undefined, 1000)).status === 200; }
-    catch (error) { if (overall.aborted) throw error; }
-    if (ready) break;
-    await delay(25, undefined, { signal: overall });
-  }
-  assert.ok(ready, 'Owned exec container did not become ready');
+
   assert.deepEqual(await readdir(proofs), [], 'Prior-lifetime proof cache was not reclaimed before admission');
   assert.equal(await readFile(tokenPath, 'utf8'), token, 'Startup touched non-cache control state');
   const state = (await request('/v1/file-executions/state')).value;
   const reset = await request('/v1/file-executions/reset', { fence: state.fence });
   assert.equal(reset.value.settlementConfirmed, true);
   fence = reset.value.fence;
+  stage = 'rejected admission has no filesystem effects';
+  const closedAgent = randomUUID();
+  const closedRun = randomUUID();
+  await close(closedAgent, closedRun);
+  assert.equal((await request('/v1/execute', command(closedAgent, closedRun, 'touch forbidden'))).status, 409);
+  assert.equal((await request('/v1/interactive', {
+    action: 'start', agentId: closedAgent, runId: closedRun, command: 'touch forbidden',
+    waitSeconds: 0, activeSessionLimit: 1, fileFence: fence
+  })).status, 409);
+  await assert.rejects(readdir(path.join(workspace, closedAgent)), { code: 'ENOENT' },
+    'A closed run prepared its workspace before rejecting foreground/PTY work');
+  const staleFence = { ...fence, generation: fence.generation - 1 };
+  for (const background of [false, true]) {
+    const rejectedAgent = randomUUID();
+    const executionId = randomUUID();
+    const logDirectory = `.harness/exec-jobs/${randomUUID()}/${executionId}`;
+    const result = await request('/v1/execute', command(rejectedAgent, randomUUID(), 'touch forbidden', 5, {
+      executionId, fileFence: staleFence,
+      ...(background ? { stdoutRelativePath: `${logDirectory}/stdout.log`, stderrRelativePath: `${logDirectory}/stderr.log` } : {})
+    }));
+    assert.equal(result.status, 409, JSON.stringify(result.value));
+    await assert.rejects(readdir(path.join(workspace, rejectedAgent)), { code: 'ENOENT' },
+      'An old-generation request prepared its workspace before runtime admission');
+  }
+  const absentAgent = randomUUID();
+  const absentTerminal = await request('/v1/interactive', {
+    action: 'close', agentId: absentAgent, runId: randomUUID(), sessionId: randomUUID()
+  });
+  assert.equal(absentTerminal.status, 200);
+  assert.equal(absentTerminal.value.status, 'execution_failed');
+  await assert.rejects(readdir(path.join(workspace, absentAgent)), { code: 'ENOENT' },
+    'Resolving a missing existing terminal unnecessarily created a workspace');
   const agent = randomUUID();
   stage = 'PID1 owner descriptor boundary';
   const ownerGuard = await request('/v1/execute', command(agent, randomUUID(),
@@ -256,7 +184,7 @@ try {
   const disconnected = request('/v1/execute', command(agent, disconnectedRun,
     'touch disconnected-started; sleep 120', 120), 30_000, true);
   await marker(agent, 'disconnected-started');
-  liveRequest.destroy(new Error('Intentional owned fixture disconnect'));
+  fixture.liveRequest.destroy(new Error('Intentional owned fixture disconnect'));
   await assert.rejects(disconnected, /Intentional owned fixture disconnect/);
   assert.equal((await close(agent, disconnectedRun)).foregroundClosed, 1);
 
@@ -309,37 +237,12 @@ try {
   assert.equal((await request('/v1/execute', command(agent, randomUUID(), 'touch never-during-recovery', 5,
     { fileFence: closedState.fence }))).status, 409);
   console.log(JSON.stringify({ image, imageId: await docker(['image', 'inspect', image, '--format', '{{.Id}}']),
-    passed: ['prior-proof-cache-only-reclamation', 'pid1-owner-descriptor-protection', 'workspace-child-dumpability', 'normal', 'exit-failure', 'timeout', 'scoped-close', 'unrelated-foreground', 'detached-background',
+    passed: ['prior-proof-cache-only-reclamation', 'closed-scope-no-workspace-effects', 'stale-foreground-no-workspace-effects',
+      'stale-background-no-workspace-effects', 'missing-terminal-no-workspace-effects',
+      'pid1-owner-descriptor-protection', 'workspace-child-dumpability', 'normal', 'exit-failure', 'timeout', 'scoped-close', 'unrelated-foreground', 'detached-background',
       'interactive-start-authority', 'interactive-pty-lifecycle', 'interactive-closed-scope-late-arrival',
       'interactive-startup-recovery-cutover', 'interactive-generation-fence',
       'duplicate-no-replay', 'closed-scope-late-arrival', 'disconnect-join', 'forced-supervisor-death-quarantine',
       'background-forced-supervisor-death-quarantine', 'failed-recovery-remains-closed'] }));
-} catch (error) {
-  console.error(`Owned native fixture failed during ${stage}`);
-  if (started) {
-    try { console.error(await docker(['logs', '--tail', '100', name])); }
-    catch (diagnosticFailure) { console.error(`Fixture log capture failed: ${diagnosticFailure.message}`); }
-  }
-  primaryFailure = error;
-} finally {
-  const failures = primaryFailure ? [primaryFailure] : [];
-  let containerSettled = !started;
-  if (started) {
-    try {
-      await docker(['rm', '--force', name]); // Exact generated, owned test container only.
-      containerSettled = true;
-    } catch (failure) {
-      failures.push(new Error(`Owned native fixture container settlement is unconfirmed: ${name}; retained mounts: ${temporary}`, { cause: failure }));
-    }
-  }
-  // Always join admitted observers. Expected disconnected calls were already
-  // asserted/joined before leaving the body. Unknown container lifetime retains
-  // its private mounts rather than unlinking resources underneath a live owner.
-  for (const result of await Promise.allSettled([...outstanding]))
-    if (result.status === 'rejected' && !failures.includes(result.reason)) failures.push(result.reason);
-  if (containerSettled) {
-    try { await rm(temporary, { recursive: true, force: false }); }
-    catch (failure) { failures.push(failure); }
-  }
-  if (failures.length) throw new AggregateError(failures, 'Native runtime verification or owned cleanup failed');
-}
+
+}, { stage: () => stage });

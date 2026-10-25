@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { api, ApiError } from './appApi.ts'
+import { AcknowledgedResponseError, api, ApiError } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { decodeHttpsAutomationStatus } from './httpsAutomation.ts'
 
@@ -16,7 +16,13 @@ test('HTTP acknowledgement occurs exactly once before JSON/204, never for reject
   response = new Response(null, { status: 204 })
   assert.equal(await api('/api/https', undefined, () => observed.push('204')), undefined)
   response = new Response('{invalid', { status: 200, headers: { 'Content-Type': 'application/json' } })
-  await assert.rejects(api('/api/https', undefined, () => observed.push('malformed')), SyntaxError)
+  await assert.rejects(api('/api/https', undefined, () => observed.push('malformed')), error => {
+    assert.ok(error instanceof AcknowledgedResponseError)
+    assert.equal(error.status, 200)
+    assert.ok(error.cause instanceof SyntaxError)
+    assert.equal(error instanceof ApiError, false)
+    return true
+  })
   response = Response.json({ error: 'Rejected' }, { status: 503 })
   await assert.rejects(api('/api/https', undefined, () => observed.push('rejected')), ApiError)
   response = new Error('Network unavailable')

@@ -102,9 +102,9 @@ public sealed class RawAudioInputTests
             Video: new(new string('A', 14 * 1024 * 1024)), Audio: new(new string('A', 15 * 1024 * 1024)))));
         var reservation = budget.Reserve(new HarnessToolResult("receipt", true,
             Audio: new(new string('A', HarnessProviderLimits.MaxMediaInputBytes))));
-        Assert.Throws<IOException>(() => budget.Reserve(new HarnessAudioInput("A")));
+        Assert.Throws<IOException>(() => budget.Reserve(new HarnessToolResult("receipt", true, Audio: new("A"))));
         budget.Release(reservation);
-        budget.Reserve(new HarnessAudioInput("AAAA"));
+        budget.Reserve(new HarnessToolResult("receipt", true, Audio: new("AAAA")));
     }
 
     [Theory]

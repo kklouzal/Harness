@@ -382,8 +382,11 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         {
             var options = new FileStreamOptions
             {
-                Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
-                BufferSize = 4_096, Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                BufferSize = 4_096,
+                Options = FileOptions.Asynchronous | FileOptions.WriteThrough
             };
             if (!OperatingSystem.IsWindows())
                 options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;

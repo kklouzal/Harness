@@ -47,11 +47,6 @@ internal static class ConversationEvents
             return;
         }
         var liveWindow = liveWindowValue == "true";
-        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
-            context.RequestAborted,
-            applicationLifetime.ApplicationStopping);
-        var cancellationToken = cancellation.Token;
-
         using var subscription = deltaBroadcaster.Subscribe(currentIdentity.User.Id, conversationId);
         if (subscription is null)
         {
@@ -62,56 +57,74 @@ internal static class ConversationEvents
             return;
         }
 
-        var queryPlan = PrepareSnapshotQuery(includeToolOutput, liveWindow);
-        ConversationStateSnapshot? snapshot;
+        // Keep the actual first cancellation receipt: a repeated CancelAsync
+        // can complete while the first invocation's callbacks still execute.
+        using var cancellation = new CancellationTokenSource();
+        var cancellationToken = cancellation.Token;
+        var cancellationGate = new object();
+        Task? firstCancellation = null;
+        Task RequestCancellation()
+        {
+            lock (cancellationGate)
+                return firstCancellation ??= cancellation.CancelAsync();
+        }
+        using var requestCancellation = context.RequestAborted.Register(() => { _ = RequestCancellation(); });
+        using var applicationCancellation = applicationLifetime.ApplicationStopping.Register(() => { _ = RequestCancellation(); });
+        Task<AssistantDeltaBroadcaster.DeltaEvent>? pendingDelta = null;
+        Task<AssistantDeltaBroadcaster.ToolCallStartedEvent>? pendingToolCall = null;
+        Task<AssistantDeltaBroadcaster.ProviderProgressEvent>? pendingProviderProgress = null;
+        Task<bool>? pendingDurableStateChange = null;
+        Task? heartbeatDelay = null;
+        Exception? primary = null;
+        var expectedPrimary = false;
+        var streaming = false;
         try
         {
-            snapshot = await ReadSnapshotAsync(
-            configuration.GetConnectionString("Postgres"),
-            conversationId,
-            currentIdentity.User.Id,
-            queryPlan,
-            execRuntime,
-            schedulingPolicy,
-            logger,
-            cancellationToken);
-        }
-        catch (SnapshotTransportLimitException)
-        {
-            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status413PayloadTooLarge,
-                "Conversation live state exceeds the transport limit. Reload Harness to use bounded live updates.");
-            return;
-        }
-        if (snapshot is null)
-        {
-            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
-            return;
-        }
+            var queryPlan = PrepareSnapshotQuery(includeToolOutput, liveWindow);
+            ConversationStateSnapshot? snapshot;
+            try
+            {
+                snapshot = await ReadSnapshotAsync(
+                    configuration.GetConnectionString("Postgres"),
+                    conversationId,
+                    currentIdentity.User.Id,
+                    queryPlan,
+                    execRuntime,
+                    schedulingPolicy,
+                    logger,
+                    cancellationToken);
+            }
+            catch (SnapshotTransportLimitException)
+            {
+                await ApiErrors.WriteAsync(context.Response, StatusCodes.Status413PayloadTooLarge,
+                    "Conversation live state exceeds the transport limit. Reload Harness to use bounded live updates.");
+                return;
+            }
+            if (snapshot is null)
+            {
+                await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
+                return;
+            }
 
-        ReadOnlyMemory<byte> serialized;
-        try { (snapshot, serialized) = PrepareSnapshot(snapshot); }
-        catch (SnapshotTransportLimitException)
-        {
-            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status413PayloadTooLarge,
-                "Conversation live state exceeds the transport limit. Reload Harness to use bounded live updates.");
-            return;
-        }
-        context.Response.StatusCode = StatusCodes.Status200OK;
-        context.Response.ContentType = "text/event-stream";
-        context.Response.Headers.CacheControl = "no-cache, no-store";
-        context.Response.Headers.Append("X-Accel-Buffering", "no");
-        await context.Response.StartAsync(cancellationToken);
+            ReadOnlyMemory<byte> serialized;
+            try { (snapshot, serialized) = PrepareSnapshot(snapshot); }
+            catch (SnapshotTransportLimitException)
+            {
+                await ApiErrors.WriteAsync(context.Response, StatusCodes.Status413PayloadTooLarge,
+                    "Conversation live state exceeds the transport limit. Reload Harness to use bounded live updates.");
+                return;
+            }
+            context.Response.StatusCode = StatusCodes.Status200OK;
+            context.Response.ContentType = "text/event-stream";
+            context.Response.Headers.CacheControl = "no-cache, no-store";
+            context.Response.Headers.Append("X-Accel-Buffering", "no");
+            await context.Response.StartAsync(cancellationToken);
+            streaming = true;
 
-        try
-        {
             await context.Response.WriteAsync("retry: 2000\n", cancellationToken);
             await WriteStateEventAsync(context.Response, serialized, baselineIds.Next(), cancellationToken);
 
-            Task<AssistantDeltaBroadcaster.DeltaEvent>? pendingDelta = null;
-            Task<AssistantDeltaBroadcaster.ToolCallStartedEvent>? pendingToolCall = null;
-            Task<AssistantDeltaBroadcaster.ProviderProgressEvent>? pendingProviderProgress = null;
-            Task<bool>? pendingDurableStateChange = null;
-            var heartbeatDelay = Task.Delay(TimeSpan.FromSeconds(HeartbeatIntervalSeconds), cancellationToken);
+            heartbeatDelay = Task.Delay(TimeSpan.FromSeconds(HeartbeatIntervalSeconds), cancellationToken);
             var lastResetRunId = Guid.Empty;
             var lastResetBoundary = -1L;
             var lastResetCount = 0;
@@ -133,6 +146,13 @@ internal static class ConversationEvents
                 progress.RunId == lastResetRunId
                 && progress.Boundary == lastResetBoundary
                 && lastResetCount >= progress.PrecedingDeltaResetCount;
+
+            // The hub's boundary increases across turns/runs for this subscription.
+            // A completed progress read can outlive a later reset that replaced
+            // its queued delta baselines. It must neither wait for those retired
+            // baselines nor restore an older sequence after the newer reset.
+            bool IsSuperseded(AssistantDeltaBroadcaster.ProviderProgressEvent progress) =>
+                progress.Boundary < lastResetBoundary;
 
             while (!cancellationToken.IsCancellationRequested)
             {
@@ -212,6 +232,7 @@ internal static class ConversationEvents
                 {
                     var progress = await pendingProviderProgress;
                     pendingProviderProgress = null;
+                    if (IsSuperseded(progress)) continue;
                     while (progress.Reset && !HasPrecedingResets(progress))
                     {
                         pendingDelta ??=
@@ -221,7 +242,9 @@ internal static class ConversationEvents
                         await WriteDeltaEventAsync(
                             context.Response, precedingReset, baselineIds, cancellationToken);
                         TrackReset(precedingReset);
+                        if (IsSuperseded(progress)) break;
                     }
+                    if (IsSuperseded(progress)) continue;
                     await WriteProviderProgressAsync(
                         context.Response, progress, cancellationToken);
                     continue;
@@ -275,18 +298,36 @@ internal static class ConversationEvents
                     TimeSpan.FromSeconds(HeartbeatIntervalSeconds), cancellationToken);
             }
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (Exception failure)
         {
-            // Expected when the browser disconnects or the application stops.
+            primary = failure;
+            // Classify before cleanup cancels this owner. Foreign cancellation
+            // and producer errors must not become ordinary disconnects afterward.
+            expectedPrimary = streaming && failure is IOException
+                || failure is ChannelClosedException { InnerException: null }
+                || failure is OperationCanceledException canceled
+                    && cancellationToken.IsCancellationRequested && canceled.CancellationToken == cancellationToken;
         }
-        catch (IOException)
+        finally
         {
-            // The client disconnected while a frame was being written.
+            var waits = new Task?[] { pendingDelta, pendingToolCall, pendingProviderProgress,
+                pendingDurableStateChange, heartbeatDelay }.OfType<Task>()
+                .Select(task => ObserveStreamWaitAsync(task, cancellationToken))
+                .Append(RequestCancellation());
+            try { await OwnedTaskSettlement.CancelAndJoinAsync(cancellation, waits, primary); }
+            catch (Exception outcome) when (expectedPrimary && ReferenceEquals(outcome, primary))
+            {
+                // Only this exact sole disconnect is quiet. Callback/wait faults
+                // retain the primary in the complete settlement outcome.
+            }
         }
-        catch (ChannelClosedException)
-        {
-            // The subscription was closed while the stream was waiting for an event.
-        }
+    }
+
+    private static async Task ObserveStreamWaitAsync(Task task, CancellationToken owner)
+    {
+        try { await task; }
+        catch (OperationCanceledException canceled) when (owner.IsCancellationRequested && canceled.CancellationToken == owner) { }
+        catch (ChannelClosedException closed) when (closed.InnerException is null) { }
     }
 
     // Reflection-based .NET 10 stream serialization flushes between properties
@@ -380,7 +421,8 @@ internal static class ConversationEvents
         var flush = await response.BodyWriter.FlushAsync(cancellationToken);
         if (flush.IsCanceled || flush.IsCompleted)
         {
-            throw new OperationCanceledException(cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new IOException("The conversation event stream closed while flushing.");
         }
     }
 
@@ -466,7 +508,10 @@ internal static class ConversationEvents
         await response.WriteAsync("\n\n", cancellationToken);
         var flush = await response.BodyWriter.FlushAsync(cancellationToken);
         if (flush.IsCanceled || flush.IsCompleted)
-            throw new OperationCanceledException(cancellationToken);
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new IOException("The conversation event stream closed while flushing.");
+        }
     }
 
     // Query policy is fixed by this connection's capability flags. Build once,

@@ -20,11 +20,23 @@ type UnsentWorkItem = {
 
 type KnownConversation = { id: string; agentId: string; title: string }
 
+/** Tab-local upload work only. File/Blob references never enter this metadata
+ * or the serializable composer session. At most one batch owns it. */
+export type PendingAttachmentWork = Readonly<{
+  agentId: string
+  conversationId: string
+  title: string
+  fileCount: number
+  byteLength: number
+}>
+
 type LocalUnsentWorkSummary = {
   conversationCount: number
   draftCount: number
   queuedTurnCount: number
   deliveryUnknownCount: number
+  pendingFileCount: number
+  pendingFileBytes: number
 }
 
 export type UnsentNavigationRequest = {
@@ -54,6 +66,8 @@ const emptySummary = (): LocalUnsentWorkSummary => ({
   draftCount: 0,
   queuedTurnCount: 0,
   deliveryUnknownCount: 0,
+  pendingFileCount: 0,
+  pendingFileBytes: 0,
 })
 
 export function canDeleteConversation(policy: ConversationDeletionPolicy): boolean {
@@ -64,18 +78,21 @@ export function canDeleteConversation(policy: ConversationDeletionPolicy): boole
     && !policy.deletionInProgress
 }
 
-function summarizeConversationIds(state: ComposerSessionState, conversationIds: string[]): LocalUnsentWorkSummary {
+function summarizeConversationIds(state: ComposerSessionState, conversationIds: string[], pendingAttachments: PendingAttachmentWork | null): LocalUnsentWorkSummary {
   const summary = emptySummary()
   for (const conversationId of conversationIds) {
     const draft = Object.hasOwn(state.drafts, conversationId) && Boolean(state.drafts[conversationId]?.trim())
     const queue = Object.hasOwn(state.queues, conversationId) ? state.queues[conversationId]! : []
-    if (!draft && queue.length === 0) continue
+    const pending = pendingAttachments?.conversationId === conversationId ? pendingAttachments : null
+    if (!draft && queue.length === 0 && !pending?.fileCount) continue
     summary.conversationCount += 1
     if (draft) summary.draftCount += 1
     summary.queuedTurnCount += queue.length
     summary.deliveryUnknownCount += queue.filter((turn) =>
       turn.phase === 'dispatching' || turn.error === AMBIGUOUS_DISPATCH_ERROR,
     ).length
+    summary.pendingFileCount += pending?.fileCount ?? 0
+    summary.pendingFileBytes += pending?.byteLength ?? 0
   }
   return summary
 }
@@ -98,15 +115,20 @@ export function summarizeAgentUnsentWork(
   state: ComposerSessionState,
   agentId: string,
   knownConversations: KnownConversation[] = [],
+  pendingAttachments: PendingAttachmentWork | null = null,
 ): LocalUnsentWorkSummary {
-  return summarizeConversationIds(state, knownConversationIdsForAgent(state, agentId, knownConversations))
+  const pending = pendingAttachments?.agentId === agentId ? pendingAttachments : null
+  const ids = knownConversationIdsForAgent(state, agentId, knownConversations)
+  if (pending && !ids.includes(pending.conversationId)) ids.push(pending.conversationId)
+  return summarizeConversationIds(state, ids, pending)
 }
 
 export function summarizeConversationUnsentWork(
   state: ComposerSessionState,
   conversationId: string,
+  pendingAttachments: PendingAttachmentWork | null = null,
 ): LocalUnsentWorkSummary {
-  return summarizeConversationIds(state, [conversationId])
+  return summarizeConversationIds(state, [conversationId], pendingAttachments)
 }
 
 export function describeLocalUnsentWork(summary: LocalUnsentWorkSummary): string {
@@ -116,7 +138,10 @@ export function describeLocalUnsentWork(summary: LocalUnsentWorkSummary): string
   const unknown = summary.deliveryUnknownCount > 0
     ? ` Delivery may be unknown for ${summary.deliveryUnknownCount} queued ${summary.deliveryUnknownCount === 1 ? 'turn' : 'turns'}.`
     : ''
-  return `${drafts}; ${summary.queuedTurnCount} queued ${summary.queuedTurnCount === 1 ? 'turn' : 'turns'}.${unknown}`
+  const files = summary.pendingFileCount > 0
+    ? ` ${summary.pendingFileCount} selected ${summary.pendingFileCount === 1 ? 'file is' : 'files are'} awaiting upload or verification (${summary.pendingFileBytes} bytes).`
+    : ''
+  return `${drafts}; ${summary.queuedTurnCount} queued ${summary.queuedTurnCount === 1 ? 'turn' : 'turns'}.${unknown}${files}`
 }
 
 export function removeConversationsFromComposerSession(

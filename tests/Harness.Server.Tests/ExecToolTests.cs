@@ -149,6 +149,71 @@ public sealed class WorkspaceSettingsTests : IDisposable
             settings.EnsureAgentWorkspace(Guid.Parse(Path.GetFileName(workspace)))).Message);
     }
 
+    [Theory]
+    [InlineData("workspace")]
+    [InlineData(".tools")]
+    public void WorkspaceSetupKeepsItsPinnedDirectoryWhenThePublicNameBecomesAnOutsideSymlink(string swapped)
+    {
+        var settings = Settings(_root);
+        var agent = Guid.NewGuid();
+        var workspace = Path.Combine(_root, agent.ToString("D"));
+        var outside = Path.Combine(_root, "outside-setup");
+        Directory.CreateDirectory(outside);
+        var publicPath = swapped == "workspace" ? workspace : Path.Combine(workspace, ".tools");
+        var heldPath = publicPath + "-held";
+        var swappedOnce = false;
+
+        settings.EnsureAgentWorkspace(agent, opened =>
+        {
+            if (opened != swapped) return;
+            Directory.Move(publicPath, heldPath);
+            Directory.CreateSymbolicLink(publicPath, outside);
+            swappedOnce = true;
+        });
+
+        Assert.True(swappedOnce);
+        Assert.Empty(Directory.EnumerateFileSystemEntries(outside));
+        Assert.Equal(outside, new DirectoryInfo(publicPath).LinkTarget);
+        var pinnedWorkspace = swapped == "workspace" ? heldPath : workspace;
+        var pinnedTools = swapped == "workspace" ? Path.Combine(heldPath, ".tools") : heldPath;
+        Assert.True(Directory.Exists(Path.Combine(pinnedWorkspace, ".home")));
+        Assert.True(Directory.Exists(Path.Combine(pinnedWorkspace, ".tmp")));
+        Assert.True(Directory.Exists(Path.Combine(pinnedTools, "bin")));
+        Assert.Contains("Harness-managed", File.ReadAllText(Path.Combine(pinnedWorkspace, ".gitignore")));
+        Assert.Contains("must not be a symbolic link", Assert.Throws<InvalidOperationException>(() =>
+            settings.EnsureAgentWorkspace(agent)).Message);
+    }
+
+    [Fact]
+    public void PortableToolLinkRepairUsesThePinnedBinAfterItsPublicNameBecomesAnOutsideSymlink()
+    {
+        var settings = Settings(_root);
+        var agent = Guid.NewGuid();
+        var workspace = settings.EnsureAgentWorkspace(agent);
+        var toolsBin = Path.Combine(workspace, ".tools", "bin");
+        var heldBin = toolsBin + "-held";
+        var outside = Path.Combine(_root, "outside-bin");
+        Directory.CreateDirectory(outside);
+        var oldTarget = Path.Combine("/old-mount", agent.ToString("D"), ".tools", "node", "bin", "node");
+        var outsideTarget = Path.Combine("/other-mount", agent.ToString("D"), ".tools", "untouched");
+        File.CreateSymbolicLink(Path.Combine(toolsBin, "node"), oldTarget);
+        File.CreateSymbolicLink(Path.Combine(outside, "node"), outsideTarget);
+        File.WriteAllText(Path.Combine(outside, "sentinel"), "outside bytes");
+
+        settings.EnsureAgentWorkspace(agent, opened =>
+        {
+            if (opened != ".tools/bin") return;
+            Directory.Move(toolsBin, heldBin);
+            Directory.CreateSymbolicLink(toolsBin, outside);
+        });
+
+        Assert.Equal(Path.Combine("..", "node", "bin", "node"), new FileInfo(Path.Combine(heldBin, "node")).LinkTarget);
+        Assert.Equal(outsideTarget, new FileInfo(Path.Combine(outside, "node")).LinkTarget);
+        Assert.Equal("outside bytes", File.ReadAllText(Path.Combine(outside, "sentinel")));
+        Assert.Equal(new[] { "node", "sentinel" }, Directory.GetFileSystemEntries(outside).Select(Path.GetFileName).Order().ToArray());
+        Assert.Equal(new[] { "node" }, Directory.GetFileSystemEntries(heldBin).Select(Path.GetFileName).ToArray());
+    }
+
     private static WorkspaceSettings Settings(string root) => WorkspaceSettings.FromConfiguration(
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
         {
@@ -817,6 +882,107 @@ public sealed class ExecToolTests : IDisposable
         Assert.True(Encoding.UTF8.GetByteCount(result.Stdout) <= ExecTool.MaxOutputBytes);
     }
 
+    [Theory]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task SpillFlushAndCloseFailuresAlwaysCloseAndRetainBothStageDiagnostics(bool failFlush, bool failClose)
+    {
+        var flush = failFlush ? new IOException("flush-marker " + new string('f', 2_000)) : null;
+        var close = failClose ? new IOException("close-marker " + new string('c', 2_000)) : null;
+        using var spill = new FaultingSpillFile(Path.Combine(_workspace, "faulted-spill.log"), flushFailure: flush, closeFailure: close);
+        var handle = spill.SafeFileHandle;
+        using var capture = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes,
+            _workspace, ".harness/exec-output/faulted", "stdout.log", _ => spill);
+        using var source = new MemoryStream(Enumerable.Repeat((byte)'x', ExecTool.MaxOutputBytes + 1).ToArray());
+
+        await capture.CopyFromAsync(source);
+        var result = capture.GetResult();
+
+        Assert.True(handle.IsClosed);
+        Assert.Equal(1, spill.CloseCalls);
+        Assert.Equal(ExecTool.MaxOutputBytes + 1, result.ByteCount);
+        Assert.False(result.Spilled);
+        Assert.Null(result.SpillPath);
+        Assert.Contains("full output was not preserved", result.Preview, StringComparison.Ordinal);
+        Assert.True(result.SpillError!.Length <= ExecTool.MaxErrorLength);
+        if (failFlush) Assert.Contains("flush-marker", result.SpillError, StringComparison.Ordinal);
+        if (failClose) Assert.Contains("close-marker", result.SpillError, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SpillWriteAndCloseFailuresPreserveExpectedReceiptOrUnexpectedAggregate(bool unexpectedWrite)
+    {
+        Exception write = unexpectedWrite ? new InvalidOperationException("write-marker") : new IOException("write-marker");
+        var close = new IOException("close-marker");
+        using var spill = new FaultingSpillFile(Path.Combine(_workspace, "write-fault-spill.log"), writeFailure: write, closeFailure: close);
+        var handle = spill.SafeFileHandle;
+        using var capture = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes,
+            _workspace, ".harness/exec-output/write-fault", "stdout.log", _ => spill);
+        using var source = new MemoryStream(new byte[ExecTool.MaxOutputBytes + 1]);
+
+        if (unexpectedWrite)
+        {
+            var failure = await Assert.ThrowsAsync<AggregateException>(() => capture.CopyFromAsync(source));
+            Assert.Contains(write, failure.Flatten().InnerExceptions);
+            Assert.Contains(close, failure.Flatten().InnerExceptions);
+        }
+        else
+        {
+            await capture.CopyFromAsync(source);
+            var result = capture.GetResult();
+            Assert.False(result.Spilled);
+            Assert.Contains("write-marker", result.SpillError!, StringComparison.Ordinal);
+            Assert.Contains("close-marker", result.SpillError!, StringComparison.Ordinal);
+        }
+        Assert.True(handle.IsClosed);
+        Assert.Equal(1, spill.CloseCalls);
+    }
+
+    [Fact]
+    public async Task ReplacementPreviewSpillClosesAfterFlushFailureAndRetainsCloseFailure()
+    {
+        using var spill = new FaultingSpillFile(Path.Combine(_workspace, "preview-fault-spill.log"),
+            flushFailure: new IOException("preview-flush-marker"), closeFailure: new IOException("preview-close-marker"));
+        var handle = spill.SafeFileHandle;
+        using var capture = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes,
+            _workspace, ".harness/exec-output/preview-fault", "stdout.log", _ => spill);
+        using var source = new MemoryStream(Enumerable.Repeat((byte)0xFF, 30_000).ToArray());
+        await capture.CopyFromAsync(source);
+
+        var result = capture.GetResult();
+
+        Assert.True(handle.IsClosed);
+        Assert.Equal(1, spill.CloseCalls);
+        Assert.False(result.Spilled);
+        Assert.Contains("preview-flush-marker", result.SpillError!, StringComparison.Ordinal);
+        Assert.Contains("preview-close-marker", result.SpillError!, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CaptureReadFailureRetainsBothFlushAndCloseFailuresAfterClosingTheFile()
+    {
+        var read = new IOException("read-marker");
+        var flush = new IOException("flush-marker");
+        var close = new IOException("close-marker");
+        using var spill = new FaultingSpillFile(Path.Combine(_workspace, "read-fault-spill.log"), flushFailure: flush, closeFailure: close);
+        var handle = spill.SafeFileHandle;
+        using var capture = new ExecTool.BoundedUtf8Capture(ExecTool.MaxOutputBytes,
+            _workspace, ".harness/exec-output/read-fault", "stdout.log", _ => spill);
+        using var source = new FaultingCaptureSource(new byte[ExecTool.MaxOutputBytes + 1], read);
+
+        var failure = await Assert.ThrowsAsync<AggregateException>(() => capture.CopyFromAsync(source));
+
+        var causes = failure.Flatten().InnerExceptions;
+        Assert.Contains(read, causes);
+        Assert.Contains(flush, causes);
+        Assert.Contains(close, causes);
+        Assert.True(handle.IsClosed);
+        Assert.Equal(1, spill.CloseCalls);
+    }
+
     [Fact]
     public async Task SpillDoesNotFollowSymlinkedOutputDirectoryOutsideWorkspace()
     {
@@ -1029,6 +1195,52 @@ public sealed class ExecToolTests : IDisposable
         {
             Directory.Delete(outside, recursive: true);
         }
+    }
+
+    private sealed class FaultingSpillFile(string path, Exception? writeFailure = null,
+        Exception? flushFailure = null, Exception? closeFailure = null)
+        : FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.Read, 4_096, useAsync: true)
+    {
+        private bool asyncClosing;
+        private bool closed;
+        internal int CloseCalls { get; private set; }
+        public override Task FlushAsync(CancellationToken cancellationToken) =>
+            flushFailure is null ? base.FlushAsync(cancellationToken) : Task.FromException(flushFailure);
+        public override void Flush()
+        {
+            if (flushFailure is not null) throw flushFailure;
+            base.Flush();
+        }
+        public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+            writeFailure is null ? base.WriteAsync(buffer, offset, count, cancellationToken) : Task.FromException(writeFailure);
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default) =>
+            writeFailure is null ? base.WriteAsync(buffer, cancellationToken) : ValueTask.FromException(writeFailure);
+        public override async ValueTask DisposeAsync()
+        {
+            if (closed) return;
+            asyncClosing = true;
+            CloseCalls++;
+            try { await base.DisposeAsync(); }
+            finally { asyncClosing = false; closed = true; }
+            if (closeFailure is not null) throw closeFailure;
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && closed) return;
+            base.Dispose(disposing);
+            if (disposing && !asyncClosing)
+            {
+                closed = true;
+                CloseCalls++;
+                if (closeFailure is not null) throw closeFailure;
+            }
+        }
+    }
+
+    private sealed class FaultingCaptureSource(byte[] bytes, Exception failure) : MemoryStream(bytes)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            Position == Length ? ValueTask.FromException<int>(failure) : base.ReadAsync(buffer, cancellationToken);
     }
 
     public void Dispose()

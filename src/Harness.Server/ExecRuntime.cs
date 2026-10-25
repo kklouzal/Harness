@@ -8,6 +8,9 @@ using System.Text;
 using System.Text.Json;
 using Microsoft.AspNetCore.Server.Kestrel.Core;
 
+internal sealed class PlaywrightCleanupUnavailableException(string message, Exception? failure = null)
+    : IOException(message, failure);
+
 internal interface IExecRuntime
 {
     ExecFileFence? FileExecutionFence => null;
@@ -45,6 +48,7 @@ internal interface IExecRuntime
 
     Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
+        Guid runId,
         Guid conversationId,
         PlaywrightPageTool.Arguments arguments,
         CancellationToken cancellationToken);
@@ -68,10 +72,19 @@ internal interface IExecRuntime
         CancellationToken cancellationToken);
 
     Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken);
+
+    Task<PlaywrightScopeCloseResult> ClosePlaywrightSessionsAsync(
+        Guid agentId, Guid? conversationId, PlaywrightOwnershipCatalog expectedCatalog,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Runtime does not implement managed browser scope settlement; no cleanup was requested.");
+
+    Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Runtime does not implement a current managed browser ownership catalogue.");
 }
 
 internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
 {
+    internal const int ControlProtocolVersion = 2;
     internal const string DefaultSocketPath = "/run/harness-exec/runtime.sock";
     internal const string DefaultTokenPath = "/run/harness-exec/token";
     private readonly HttpClient _client;
@@ -211,8 +224,20 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     {
         if (element.ValueKind == JsonValueKind.Object)
             foreach (var property in element.EnumerateObject())
-                if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) return property.Value;
+                if (string.Equals(RuntimePropertyName(property), name, StringComparison.OrdinalIgnoreCase)) return property.Value;
         throw new JsonException("Background runtime control response is missing required metadata.");
+    }
+
+    private static string RuntimePropertyName(JsonProperty property)
+    {
+        try { return property.Name; }
+        catch (InvalidOperationException failure) when (failure is not ObjectDisposedException)
+        {
+            // JsonDocument defers escaped UTF-16 name decoding until this
+            // getter. Invalid wire text is a JSON boundary failure; a disposed
+            // document still indicates an owner/lifetime programming error.
+            throw new JsonException("Runtime control metadata contains an invalid Unicode property name.", failure);
+        }
     }
 
     private static void ValidateFileControlProperties(JsonElement element)
@@ -222,7 +247,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             foreach (var property in element.EnumerateObject())
             {
-                if (!names.Add(property.Name)) throw new JsonException("Background runtime control response contains duplicate metadata.");
+                if (!names.Add(RuntimePropertyName(property))) throw new JsonException("Background runtime control response contains duplicate metadata.");
                 ValidateFileControlProperties(property.Value);
             }
         }
@@ -389,11 +414,15 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
 
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
+        Guid runId,
         Guid conversationId,
         PlaywrightPageTool.Arguments arguments,
         CancellationToken cancellationToken) =>
-        PostWithinDeadlineAsync<PlaywrightPageResult>("v1/playwright", new PlaywrightRuntimeRequest(
-            agentId, conversationId, arguments), PlaywrightPageTool.Timeout + RuntimeResponseGrace, cancellationToken);
+        PostWithinDeadlineAsync<PlaywrightPageResult>("v2/playwright", new PlaywrightRuntimeRequest(
+            agentId, conversationId, arguments,
+            FileExecutionFence ?? throw new InvalidOperationException(
+                "Native browser execution is unavailable until fenced runtime recovery completes; no action was sent."),
+            runId), PlaywrightPageTool.Timeout + RuntimeResponseGrace, cancellationToken);
 
     public Task<InteractiveResult> ReadInteractiveAsync(
         Guid agentId,
@@ -423,32 +452,135 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         Guid agentId,
         Guid runId,
         CancellationToken cancellationToken) =>
-        ValidateCloseResponse(await PostWithinDeadlineAsync<InteractiveCloseResponse>(
-            "v1/interactive",
-            new InteractiveRuntimeRequest(
-                "close_run", agentId, runId, null, null, null, null, null,
-                null, null, null, null, null),
-            ScopeCloseResponseTimeout, cancellationToken));
+        await ObserveScopeCloseAsync(new InteractiveRuntimeRequest(
+            "close_run", agentId, runId, null, null, null, null, null,
+            null, null, null, null, null), cancellationToken);
 
     public async Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
-        ValidateCloseResponse(await PostWithinDeadlineAsync<InteractiveCloseResponse>(
-            "v1/interactive",
-            new InteractiveRuntimeRequest(
-                "close_all", Guid.Empty, Guid.Empty, null, null, null, null, null,
-                null, null, null, null, null),
-            ScopeCloseResponseTimeout, cancellationToken));
+        await ObserveScopeCloseAsync(new InteractiveRuntimeRequest(
+            "close_all", Guid.Empty, Guid.Empty, null, null, null, null, null,
+            null, null, null, null, null), cancellationToken);
 
-    private static void ValidateCloseResponse(InteractiveCloseResponse response)
+    public async Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken)
     {
+        var fence = FileExecutionFence ?? throw new PlaywrightCleanupUnavailableException(
+            "Managed browser ownership requires confirmed runtime recovery.");
+        var catalog = await PostWithinDeadlineAsync<PlaywrightOwnershipCatalog>("v2/playwright/owners",
+            new PlaywrightOwnershipRequest(fence), MetadataResponseTimeout, cancellationToken,
+            availabilityFailure: static detail => new PlaywrightCleanupUnavailableException(
+                "Managed browser ownership runtime is unavailable.", new HttpRequestException(detail)),
+            validateResponse: ValidateOwnershipWire);
+        ValidateOwnershipCatalog(catalog, fence);
+        if (FileExecutionFence != fence)
+            throw new PlaywrightCleanupUnavailableException("Managed browser recovery changed during ownership observation.");
+        return catalog with { Owners = Array.AsReadOnly(catalog.Owners.ToArray()) };
+    }
+
+    private static void ValidateOwnershipWire(JsonElement root)
+    {
+        RequireKnownProperties(root, ["fence", "owners", "controlProtocolVersion"]);
+        var fence = RequireFileControlProperty(root, "fence");
+        RequireKnownProperties(fence, ["runtimeInstanceId", "generation"]);
+        RequireFileControlProperty(fence, "runtimeInstanceId");
+        RequireFileControlProperty(fence, "generation");
+        var owners = RequireFileControlProperty(root, "owners");
+        if (owners.ValueKind != JsonValueKind.Array || owners.GetArrayLength() > PlaywrightSessionManager.MaximumSessions)
+            throw new JsonException("Managed browser ownership exceeds its resident-slot bound.");
+        foreach (var owner in owners.EnumerateArray())
+            RequireKnownProperties(owner, ["agentId", "conversationId", "session", "slotId", "activityRevision", "open",
+                "hasNativeOwner", "preparing", "hasActiveOperations", "hasUnsettledAction", "cleanupInProgress",
+                "hasOperationalFailure", "settlementConfirmed", "resourcesRetired"]);
+    }
+
+    private static void RequireKnownProperties(JsonElement element, ReadOnlySpan<string> allowed)
+    {
+        if (element.ValueKind != JsonValueKind.Object) throw new JsonException("Runtime ownership metadata must be an object.");
+        foreach (var property in element.EnumerateObject())
+        {
+            var propertyName = RuntimePropertyName(property);
+            var known = false;
+            foreach (var name in allowed)
+                if (string.Equals(name, propertyName, StringComparison.OrdinalIgnoreCase)) { known = true; break; }
+            if (!known) throw new JsonException("Runtime ownership metadata contains an unsupported property.");
+        }
+    }
+
+    private static void ValidateOwnershipCatalog(PlaywrightOwnershipCatalog catalog, ExecFileFence fence)
+    {
+        if (catalog.Fence != fence || fence.RuntimeInstanceId == Guid.Empty || fence.Generation < 0
+            || catalog.ControlProtocolVersion != ControlProtocolVersion || catalog.Owners is null
+            || catalog.Owners.Count > PlaywrightSessionManager.MaximumSessions
+            || catalog.Owners.Any(item => item is null || item.AgentId == Guid.Empty || item.ConversationId == Guid.Empty
+                || item.Session is null || item.Session.Length > PlaywrightPageTool.MaxSessionLength || !TextBounds.IsPersistable(item.Session)
+                || item.Session.Length != 0 && (!char.IsAsciiLetterOrDigit(item.Session[0])
+                    || item.Session.Any(value => !char.IsAsciiLetterOrDigit(value) && value is not ('_' or '-')))
+                || item.SlotId == 0 || item.ResourcesRetired && !item.SettlementConfirmed
+                || !item.HasNativeOwner && (item.HasUnsettledAction || item.ResourcesRetired || item.SettlementConfirmed))
+            || catalog.Owners.Select(item => item.SlotId).Distinct().Count() != catalog.Owners.Count
+            || catalog.Owners.Select(item => (item.AgentId, item.ConversationId, item.Session)).Distinct().Count() != catalog.Owners.Count)
+            throw new JsonException("Runtime returned an invalid managed browser ownership catalogue.");
+    }
+
+    public async Task<PlaywrightScopeCloseResult> ClosePlaywrightSessionsAsync(
+        Guid agentId, Guid? conversationId, PlaywrightOwnershipCatalog expectedCatalog,
+        CancellationToken cancellationToken)
+    {
+        var fence = FileExecutionFence ?? throw new PlaywrightCleanupUnavailableException(
+            "Managed browser cleanup requires confirmed runtime recovery; no cleanup was requested.");
+        ValidateOwnershipCatalog(expectedCatalog, fence);
+        var expected = expectedCatalog.Owners.Where(item => item.AgentId == agentId
+            && (conversationId is null || item.ConversationId == conversationId)).ToArray();
+        if (agentId == Guid.Empty || conversationId == Guid.Empty || expected.Length == 0)
+            throw new ArgumentException("Browser cleanup requires its nonempty captured ownership scope; no request was sent.");
+        var result = await PostWithinDeadlineAsync<PlaywrightScopeCloseResult>("v2/playwright/close",
+            new PlaywrightScopeCloseRequest(agentId, conversationId, fence, expected), ScopeCloseResponseTimeout, cancellationToken,
+            availabilityFailure: static detail => new PlaywrightCleanupUnavailableException(
+                "Managed browser cleanup runtime is unavailable; no settlement was acknowledged.", new HttpRequestException(detail)));
+        if (result.ControlProtocolVersion != ControlProtocolVersion || result.OwnersObserved is < 0 or > PlaywrightSessionManager.MaximumSessions
+            || result.ResourcesRetired && !result.SettlementConfirmed
+            || !result.ControlAdmitted && (result.SettlementConfirmed || result.ResourcesRetired)
+            || result.SettlementConfirmed && result.OwnersObserved != expected.Length
+            || result.Error is not null && (!TextBounds.IsPersistable(result.Error) || result.Error.Length > ExecTool.MaxErrorLength))
+            throw new JsonException("Runtime returned invalid managed browser scope settlement metadata.");
+        if (FileExecutionFence != fence)
+            throw new PlaywrightCleanupUnavailableException("Managed browser recovery changed during scope cleanup; current settlement is unknown.");
+        return result;
+    }
+
+    private async Task ObserveScopeCloseAsync(InteractiveRuntimeRequest request, CancellationToken token)
+    {
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            var response = await PostWithinDeadlineAsync<InteractiveCloseResponse>(
+                "v1/interactive", request, ScopeCloseResponseTimeout, token);
+            if (ValidateCloseResponse(response)) return;
+            // Only an authenticated explicit live-owner observation permits
+            // another idempotent close/join. The runtime long-polls its actual
+            // participants; no command is ever replayed and caller cancellation
+            // remains effective between independently bounded observations.
+        }
+    }
+
+    private static bool ValidateCloseResponse(InteractiveCloseResponse response)
+    {
+        if (response.ControlProtocolVersion != ControlProtocolVersion)
+            throw new JsonException("Execution runtime cleanup protocol is incompatible with run-scoped browser ownership.");
         if (response.Closed is < 0 or > ExecInteractiveTool.MaxTotalSessions)
             throw new JsonException("Execution runtime returned invalid interactive cleanup metadata.");
-        if (!response.ForegroundSettlementConfirmed || response.ForegroundClosed is < 0 or > 65_536)
+        if (response.ForegroundClosed is < 0 or > 65_536
+            || response.ForegroundSettlementConfirmed && response.PendingLiveOwner)
+            throw new JsonException("Execution runtime returned inconsistent foreground cleanup metadata.");
+        if (response.ForegroundSettlementConfirmed) return true;
+        if (!response.PendingLiveOwner)
             throw new JsonException("Execution runtime did not confirm foreground scope settlement.");
+        return false;
     }
 
     private Task<T> PostWithinDeadlineAsync<T>(string path, object request, TimeSpan budget,
-        CancellationToken caller, bool waitForAvailability = true)
-        => WithinDeadlineAsync(token => PostJsonAsync<T>(path, request, token, waitForAvailability), budget, caller);
+        CancellationToken caller, bool waitForAvailability = true,
+        Func<string, Exception>? availabilityFailure = null, Action<JsonElement>? validateResponse = null)
+        => WithinDeadlineAsync(token => PostJsonAsync<T>(path, request, token, waitForAvailability, availabilityFailure, validateResponse), budget, caller);
 
     private async Task<T> WithinDeadlineAsync<T>(Func<CancellationToken, Task<T>> operation, TimeSpan budget,
         CancellationToken caller)
@@ -470,10 +602,12 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         string path,
         object request,
         CancellationToken cancellationToken,
-        bool waitForAvailability = true)
+        bool waitForAvailability = true,
+        Func<string, Exception>? availabilityFailure = null,
+        Action<JsonElement>? validateResponse = null)
     {
         if (waitForAvailability)
-            await WaitUntilAvailableAsync(cancellationToken);
+            await WaitUntilAvailableAsync(cancellationToken, availabilityFailure);
         else
             await EnsureTokenAsync(cancellationToken);
         using var response = await _client.PostAsJsonAsync(path, request, cancellationToken);
@@ -485,18 +619,21 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         {
             var detail = await response.Content.ReadAsStringAsync(cancellationToken);
             if (detail.Length > ExecTool.MaxErrorLength) detail = detail[..ExecTool.MaxErrorLength];
-            throw new InvalidOperationException(
-                $"Execution runtime returned HTTP {(int)response.StatusCode}: {detail}");
+            var failure = $"Execution runtime returned HTTP {(int)response.StatusCode}: {detail}";
+            throw availabilityFailure?.Invoke(failure) ?? new InvalidOperationException(failure);
         }
 
         using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
         ValidateFileControlProperties(document.RootElement);
+        validateResponse?.Invoke(document.RootElement);
         return document.RootElement.Deserialize<T>(RuntimeJson)
-               ?? throw new InvalidOperationException("Execution runtime returned an empty response.");
+               ?? throw (availabilityFailure is null ? (Exception)new InvalidOperationException("Execution runtime returned an empty response.")
+                   : new JsonException("Execution runtime returned an empty cleanup proof."));
     }
 
-    private async Task WaitUntilAvailableAsync(CancellationToken cancellationToken)
+    private async Task WaitUntilAvailableAsync(CancellationToken cancellationToken,
+        Func<string, Exception>? availabilityFailure = null)
     {
         await EnsureTokenAsync(cancellationToken);
         for (var attempt = 0; ; attempt++)
@@ -505,8 +642,8 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             {
                 using var response = await _client.GetAsync("health/live", cancellationToken);
                 if (response.IsSuccessStatusCode) return;
-                throw new InvalidOperationException(
-                    $"Execution runtime health check returned HTTP {(int)response.StatusCode}.");
+                var failure = $"Execution runtime health check returned HTTP {(int)response.StatusCode}.";
+                throw availabilityFailure?.Invoke(failure) ?? new InvalidOperationException(failure);
             }
             catch (HttpRequestException) when (attempt < 40)
             {
@@ -599,7 +736,8 @@ internal static class ExecRuntimeHost
         var lifecycle = new RuntimeLifecycleJournal();
         await using var interactiveSessions = new InteractiveSessionManager(fileExecutions);
         await using var playwrightSessions = new PlaywrightSessionManager(
-            workspaces, logger: app.Logger, sessionClosed: lifecycle.Add);
+            workspaces, logger: app.Logger, sessionClosed: lifecycle.Add,
+            admissionFence: fileExecutions.State().Fence, executionScopes: fileExecutions);
         app.Use(async (context, next) =>
         {
             if (!context.Request.Headers.TryGetValue("Authorization", out var authorization))
@@ -632,13 +770,13 @@ internal static class ExecRuntimeHost
             try
             {
                 Validate(request);
-                var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
                 if (request.StdoutRelativePath is null)
                 {
                     ExecTool.ExecResult? foreground = null;
                     var receipt = await fileExecutions.DispatchAsync(request.FileFence!, request.ExecutionId!.Value,
                         async (owner, token) =>
                         {
+                            var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
                             foreground = await ExecTool.ExecuteAsync(request.Command, workspace,
                                 TimeSpan.FromSeconds(request.TimeoutSeconds!.Value), token, request.ExecutionId,
                                 useTrustedLauncher: true, processOwner: owner);
@@ -661,10 +799,14 @@ internal static class ExecRuntimeHost
                 if (request.FileFence is null || request.ExecutionId is null || request.ExecutionId == Guid.Empty)
                     return Results.BadRequest(new { error = "Tracked file execution requires a runtime fence and execution ID." });
                 var fileResult = await fileExecutions.DispatchAsync(request.FileFence, request.ExecutionId.Value,
-                    (owner, token) => ExecFileExecution.ExecuteAsync(request.Command, workspace,
-                        request.StdoutRelativePath, request.StderrRelativePath!,
-                        request.TimeoutSeconds is null ? null : TimeSpan.FromSeconds(request.TimeoutSeconds.Value),
-                        token, useTrustedLauncher: true, processOwner: owner), app.Lifetime.ApplicationStopping);
+                    (owner, token) =>
+                    {
+                        var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
+                        return ExecFileExecution.ExecuteAsync(request.Command, workspace,
+                            request.StdoutRelativePath, request.StderrRelativePath!,
+                            request.TimeoutSeconds is null ? null : TimeSpan.FromSeconds(request.TimeoutSeconds.Value),
+                            token, useTrustedLauncher: true, processOwner: owner);
+                    }, app.Lifetime.ApplicationStopping);
                 return Results.Ok(fileResult);
             }
             catch (ArgumentException exception)
@@ -687,6 +829,7 @@ internal static class ExecRuntimeHost
                     // its proof. Independent startup workers must not leave a
                     // PTY admitted between their first close-all and this reset.
                     await interactiveSessions.CloseAllAsync();
+                    playwrightSessions.AdvanceAdmissionGeneration(recovery.Fence);
                 }
                 return Results.Ok(recovery);
             }
@@ -715,8 +858,7 @@ internal static class ExecRuntimeHost
                 {
                     var foreground = fileExecutions.CloseAllForegroundAsync(context.RequestAborted);
                     var interactive = interactiveSessions.CloseAllAsync();
-                    await Task.WhenAll(foreground, interactive);
-                    return Results.Ok(new InteractiveCloseResponse(interactive.Result, foreground.Result, true));
+                    return Results.Ok(await JoinScopeCleanupAsync(foreground, interactive));
                 }
 
                 if (request.Action == "list")
@@ -725,9 +867,7 @@ internal static class ExecRuntimeHost
                 {
                     var foreground = fileExecutions.CloseForegroundScopeAsync(request.AgentId, request.RunId, context.RequestAborted);
                     var interactive = interactiveSessions.CloseRunAsync(request.AgentId, request.RunId);
-                    await Task.WhenAll(foreground, interactive);
-                    return Results.Ok(new InteractiveCloseResponse(
-                        interactive.Result, foreground.Result, true));
+                    return Results.Ok(await JoinScopeCleanupAsync(foreground, interactive));
                 }
                 if (request.Action == "read")
                     return Results.Ok(await interactiveSessions.ReadAsync(
@@ -738,14 +878,15 @@ internal static class ExecRuntimeHost
                         request.WaitSeconds!.Value,
                         context.RequestAborted));
 
-                var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
+                var workspace = Path.Combine(workspaces.RootPath, request.AgentId.ToString("D"));
                 return Results.Ok(await interactiveSessions.ExecuteAsync(
                     request.AgentId,
                     request.RunId,
                     workspace,
                     arguments!,
                     request.ActiveSessionLimit,
-                    context.RequestAborted, request.FileFence));
+                    context.RequestAborted, request.FileFence,
+                    request.Action == "start" ? () => workspaces.EnsureAgentWorkspace(request.AgentId) : null));
             }
             catch (ArgumentException exception)
             {
@@ -756,23 +897,76 @@ internal static class ExecRuntimeHost
                 return Results.Conflict(new { error = exception.Message });
             }
         });
-        app.MapPost("/v1/playwright", async (
+        app.MapPost("/v2/playwright", async (
             PlaywrightRuntimeRequest request,
             HttpContext context) =>
         {
             try
             {
                 ValidatePlaywright(request);
-                return Results.Ok(await playwrightSessions.ExecuteAsync(
-                    request.AgentId,
-                    request.ConversationId,
-                    request.Arguments,
-                    context.RequestAborted));
+                if (request.FileFence is null || request.RunId is null || request.RunId == Guid.Empty)
+                    return Results.BadRequest(new { error = "Native browser execution requires a current runtime fence and originating run." });
+                var operation = new BrowserOperationContext(request.RunId.Value);
+                var admission = playwrightSessions.CaptureAdmission(request.AgentId, request.ConversationId,
+                    request.FileFence, request.RunId.Value);
+                var reply = new TaskCompletionSource<PlaywrightPageResult>(TaskCreationOptions.RunContinuationsAsynchronously);
+                var observerCancellation = context.RequestAborted;
+                // The registry binds the explicit external proof under its own
+                // admission lock before this callback or any owner/CLI starts.
+                // It owns/joins the returned task after an HTTP observer leaves.
+                _ = fileExecutions.DispatchAsync(request.FileFence, Guid.NewGuid(), async (owned, scopeToken) =>
+                {
+                    using var observer = CancellationTokenSource.CreateLinkedTokenSource(
+                        observerCancellation, scopeToken);
+                    try
+                    {
+                        var result = await playwrightSessions.ExecuteAsync(request.AgentId,
+                            request.ConversationId, request.Arguments, observer.Token,
+                            request.FileFence, request.RunId, operation, admission);
+                        reply.TrySetResult(result);
+                    }
+                    catch (Exception failure)
+                    {
+                        reply.TrySetException(failure);
+                        _ = reply.Task.Exception; // Also observe abandoned HTTP calls; no failure is turned into proof.
+                    }
+                    finally
+                    {
+                        // A cancelled observer, lost receipt or exception cannot
+                        // finish the foreground lease before actual participants.
+                        await operation.SealAndWaitAsync();
+                    }
+                    return new ExecFileResult("succeeded", 0, null, 0, 0);
+                }, app.Lifetime.ApplicationStopping,
+                    new ForegroundExecutionScope(request.AgentId, request.RunId.Value),
+                    externalSettlement: operation.Settlement,
+                    externalPendingLive: () => operation.PendingLive,
+                    externalRetry: operation.SealAndWaitAsync);
+                return Results.Ok(await reply.Task.WaitAsync(observerCancellation));
             }
             catch (ArgumentException exception)
             {
                 return Results.BadRequest(new { error = exception.Message });
             }
+            catch (InvalidOperationException exception)
+            {
+                return Results.Conflict(new { error = exception.Message });
+            }
+        });
+        app.MapPost("/v2/playwright/owners", (PlaywrightOwnershipRequest request) =>
+        {
+            try { return Results.Ok(playwrightSessions.GetOwnership(request.FileFence)); }
+            catch (InvalidOperationException failure) { return Results.Conflict(new { error = failure.Message }); }
+        });
+        app.MapPost("/v2/playwright/close", async (PlaywrightScopeCloseRequest request, HttpContext context) =>
+        {
+            try
+            {
+                return Results.Ok(await playwrightSessions.CloseManagedScopeAsync(
+                    request.AgentId, request.ConversationId, request.FileFence, request.ExpectedOwners, context.RequestAborted));
+            }
+            catch (ArgumentException failure) { return Results.BadRequest(new { error = failure.Message }); }
+            catch (InvalidOperationException failure) { return Results.Conflict(new { error = failure.Message }); }
         });
 
         await app.StartAsync();
@@ -876,6 +1070,26 @@ internal static class ExecRuntimeHost
                 serialized, out var arguments, out var error))
             throw new ArgumentException(error);
         return arguments;
+    }
+
+    internal static async Task<InteractiveCloseResponse> JoinScopeCleanupAsync(Task<int> foreground, Task<int> interactive)
+    {
+        var joined = Task.WhenAll(foreground, interactive);
+        try
+        {
+            await joined;
+            return new(interactive.Result, foreground.Result, true);
+        }
+        catch (Exception failure)
+        {
+            var failures = joined.Exception?.Flatten().InnerExceptions.ToArray() ?? [failure];
+            if (interactive.IsCompletedSuccessfully && failures.Length > 0
+                && failures.All(item => item is ForegroundScopePendingException))
+                return new(interactive.Result, 0, false, PendingLiveOwner: true);
+            if (failures.Length == 1)
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+            throw new AggregateException("Foreground and interactive scope cleanup failed; no settlement was acknowledged.", failures);
+        }
     }
 
     internal static void ValidatePlaywright(PlaywrightRuntimeRequest request)

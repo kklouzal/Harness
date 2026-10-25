@@ -15,6 +15,7 @@ internal sealed class RunWorker(
     CronJobStore cronJobStore,
     IProviderRegistryReader providerRegistry,
     RunCancellationCoordinator cancellationCoordinator,
+    RunExecutionSettlement settlement,
     RunSteeringCoordinator steeringCoordinator,
     ConversationWakeStore conversationWakeStore,
     ConversationWakeSignal conversationWakeSignal,
@@ -51,7 +52,7 @@ internal sealed class RunWorker(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly int _maxConcurrency = ReadMaxConcurrency(configuration);
-    private readonly RunExecutionSettlement _settlement = new();
+    private readonly RunExecutionSettlement _settlement = settlement;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -71,7 +72,9 @@ internal sealed class RunWorker(
             Exception? workerFailure = null;
             try
             {
-                var completed = await Task.WhenAny(workers);
+                var completed = await Task.WhenAny(workers.Append(_settlement.RetirementFailure));
+                if (ReferenceEquals(completed, _settlement.RetirementFailure))
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(await _settlement.RetirementFailure).Throw();
                 if (!stoppingToken.IsCancellationRequested)
                 {
                     await completed;
@@ -84,7 +87,18 @@ internal sealed class RunWorker(
             {
                 // Callback failures are observable, but cannot skip joining the
                 // owned workers or dispose their lifetime while work is active.
-                await OwnedTaskSettlement.CancelAndJoinAsync(workersLifetime, workers, workerFailure);
+                Exception? settlementFailure = null;
+                try { await OwnedTaskSettlement.CancelAndJoinAsync(workersLifetime, workers, workerFailure); }
+                catch (Exception exception) { settlementFailure = exception; }
+                try { await _settlement.DrainRetirementsAsync(); }
+                catch (Exception exception)
+                {
+                    if (settlementFailure is not null)
+                        throw new AggregateException("Run workers and deferred cleanup settlement failed.", settlementFailure, exception);
+                    throw;
+                }
+                if (settlementFailure is not null)
+                    System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(settlementFailure).Throw();
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -102,7 +116,10 @@ internal sealed class RunWorker(
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            using var execution = await _settlement.ClaimAsync(_connectionString, wakeSignal.Signal, stoppingToken);
+            using var execution = await _settlement.ClaimAsync(_connectionString, wakeSignal.Signal, stoppingToken,
+                capacityBlocked: () => logger.LogWarning(
+                    "Run admission is waiting because all {GuardCapacity} foreground cleanup guards are occupied; verified outstanding cleanup or controlled server/runtime recovery is required, and no guard was evicted",
+                    RunExecutionSettlement.MaximumConversationGuards));
             if (execution is null)
             {
                 await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
@@ -202,30 +219,48 @@ internal sealed class RunWorker(
                 activityTracker.Complete(claim.Id);
                 cronJobWakeSignal.Signal();
                 conversationWakeSignal.Signal();
-                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(7));
-                try
-                {
-                    await execRuntime.CloseInteractiveSessionsAsync(
-                        claim.AgentId, claim.Id, cleanup.Token);
-                    if (claim.IsSubagent && subagents is not null) await subagents.SettleAsync(claim.Id, cleanup.Token);
-                }
-                catch (Exception exception)
-                {
-                    execution.RetainAfterCleanupFailure();
-                    if (logger.IsEnabled(LogLevel.Error)) logger.LogError(
-                        exception,
-                        "Could not confirm foreground command/interactive cleanup for run {RunId}; conversation remains blocked until server restart and runtime recovery",
-                        claim.Id);
-                    using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
-                    if (await TryRecordCleanupFailureAsync(_connectionString, claim.Id, logger, diagnostic.Token))
+                await _settlement.RetireAsync(execution,
+                    token => CloseRunResourcesAsync(claim, token), TimeSpan.FromSeconds(7), stoppingToken,
+                    pending: () =>
+                    {
+                        if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
+                            "Foreground cleanup for run {RunId} exceeded its initial observation window; ownership remains held while actual scope settlement is verified",
+                            claim.Id);
+                    },
+                    confirmed: () =>
+                    {
+                        if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
+                            "Deferred foreground cleanup for run {RunId} is now positively confirmed",
+                            claim.Id);
                         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
-                    if (claim.IsSubagent && subagents is not null)
-                        await CleanupDiagnostic.TryPersistAsync(
-                            token => subagents.RecordCleanupFailureAsync(claim.Id, token),
-                            claim.Id, logger, diagnostic.Token);
-                }
+                    },
+                    failed: exception => RecordRunCleanupFailureAsync(claim, exception));
             }
         }
+    }
+
+    private async Task CloseRunResourcesAsync(RunClaim claim, CancellationToken stoppingToken)
+    {
+        await execRuntime.CloseInteractiveSessionsAsync(claim.AgentId, claim.Id, stoppingToken);
+        if (claim.IsSubagent && subagents is not null)
+        {
+            using var settlement = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+            settlement.CancelAfter(TimeSpan.FromSeconds(7));
+            await subagents.SettleAsync(claim.Id, settlement.Token);
+        }
+    }
+
+    private async Task RecordRunCleanupFailureAsync(RunClaim claim, Exception exception)
+    {
+        if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception,
+            "Could not confirm foreground command/interactive cleanup for run {RunId}; conversation remains blocked until server restart and runtime recovery",
+            claim.Id);
+        using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        if (await TryRecordCleanupFailureAsync(_connectionString, claim.Id, logger, diagnostic.Token))
+            deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+        if (claim.IsSubagent && subagents is not null)
+            await CleanupDiagnostic.TryPersistAsync(token => subagents.RecordCleanupFailureAsync(claim.Id, token),
+                claim.Id, logger, diagnostic.Token);
     }
 
     internal static Task<bool> TryRecordCleanupFailureAsync(
@@ -236,7 +271,7 @@ internal sealed class RunWorker(
             await connection.OpenAsync(token);
             await using var command = new NpgsqlCommand("""
                 UPDATE runs
-                SET error = LEFT(@error || COALESCE(E'\n' || error, ''), 1000)
+                SET error = LEFT(COALESCE(NULLIF(error, '') || E'\n', '') || @error, 1000)
                 WHERE id = @id;
                 """, connection);
             command.Parameters.AddWithValue("id", runId);
@@ -354,7 +389,9 @@ internal sealed class RunWorker(
     internal static async Task<RunClaim?> ClaimAsync(
         string connectionString,
         CancellationToken cancellationToken = default,
-        Guid[]? unsettledConversations = null)
+        Guid[]? unsettledConversations = null,
+        Guid[]? deletingAgents = null,
+        Guid[]? deletingConversationRoots = null)
     {
         const string sql = """
             WITH candidate AS (
@@ -366,6 +403,17 @@ internal sealed class RunWorker(
                     AND scope.kind<>'legacy_unknown'
                 WHERE r.status = 'queued'
                   AND NOT (r.conversation_id = ANY(@unsettled_conversations))
+                  AND NOT (c.agent_id = ANY(@deleting_agents))
+                  AND (cardinality(@deleting_roots)=0 OR NOT EXISTS (
+                      WITH RECURSIVE ancestors(id) AS (
+                          SELECT r.conversation_id
+                          UNION
+                          SELECT task.parent_conversation_id
+                          FROM subagent_tasks task JOIN ancestors ancestor
+                            ON task.child_conversation_id=ancestor.id
+                          WHERE task.owner_user_id=r.owner_user_id
+                      )
+                      SELECT 1 FROM ancestors WHERE id=ANY(@deleting_roots)))
                   AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN runs parent ON parent.id=child.parent_run_id
                       JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
                       WHERE child.child_conversation_id=r.conversation_id AND
@@ -391,6 +439,10 @@ internal sealed class RunWorker(
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("unsettled_conversations",
             NpgsqlDbType.Array | NpgsqlDbType.Uuid, unsettledConversations ?? []);
+        command.Parameters.AddWithValue("deleting_agents",
+            NpgsqlDbType.Array | NpgsqlDbType.Uuid, deletingAgents ?? []);
+        command.Parameters.AddWithValue("deleting_roots",
+            NpgsqlDbType.Array | NpgsqlDbType.Uuid, deletingConversationRoots ?? []);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
@@ -2779,6 +2831,7 @@ internal sealed class RunWorker(
                     throw new InvalidOperationException("Playwright execution runtime is unavailable.");
                 var result = await context.ExecRuntime.ExecutePlaywrightAsync(
                     context.AgentId,
+                    context.Claim.Id,
                     context.Claim.ConversationId,
                     call.Playwright,
                     cancellationToken);
@@ -3244,9 +3297,28 @@ internal sealed class RunWorker(
                 question,
                 question is null ? null : AskUserTool.AssistantContent(question));
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException exception)
         {
-            await TryPersistCancelledToolAsync(context, call.ExecutionId);
+            const string cancelled = "Tool execution was cancelled.";
+            var cleanup = call.MediaViewPath is not null || call.Cloak is not null
+                ? MediaPreparationFailure.ReadCleanup(exception) : null;
+            var error = cleanup is null ? cancelled : MediaPreparationFailure.WithCleanup(exception, cancelled);
+            var recorded = await TryPersistCancelledToolAsync(context, call.ExecutionId, error);
+            if (!recorded && cleanup is { } diagnostic && context.Logger is { } logger)
+            {
+                try
+                {
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(
+                            "Media tool {ToolExecutionId} was cancelled and snapshot cleanup failed ({CleanupErrorType}); its cancellation receipt could not be recorded: {CleanupError}",
+                            call.ExecutionId, diagnostic.ErrorType, diagnostic.Error);
+                }
+                catch (Exception warningFailure)
+                {
+                    // Logging must not replace the owned cancellation/token.
+                    exception.Data["MediaSnapshotWarningFailure"] = warningFailure;
+                }
+            }
             throw;
         }
         catch (ForegroundSettlementException)
@@ -3276,7 +3348,9 @@ internal sealed class RunWorker(
         catch (Exception exception)
         {
             var publicError = exception.Message;
-            if (call.Call.Name == WebSearchTool.Name)
+            if (call.MediaViewPath is not null)
+                publicError = MediaPreparationFailure.WithCleanup(exception, publicError);
+            else if (call.Call.Name == WebSearchTool.Name)
                 publicError = "Web Search could not complete or record its result. A remote request may have occurred; no usable result is being claimed.";
             else if (call.Call.Name == SkillLookupTool.Name)
                 publicError = "Skill retrieval is unavailable; continue the task without procedural guidance.";
@@ -3496,6 +3570,8 @@ internal sealed class RunWorker(
             CronMutationStatus.Conflict =>
                 "The scheduled job changed since it was listed; call cron_list with this job_id to read its current " +
                 "definition and revision, then decide whether the change is still needed.",
+            CronMutationStatus.Unavailable =>
+                "Browser cleanup is unavailable or unconfirmed. The scheduled job was retained; recover the execution runtime before retrying removal.",
             _ => "Scheduled job mutation failed."
         };
     }
@@ -3516,11 +3592,11 @@ internal sealed class RunWorker(
                 "Interactive execution returned an invalid terminal state.")
         };
 
-    private static async Task TryPersistCancelledToolAsync(
+    private static async Task<bool> TryPersistCancelledToolAsync(
         ToolExecutionContext context,
-        Guid executionId)
+        Guid executionId,
+        string error)
     {
-        const string error = "Tool execution was cancelled.";
         try
         {
             using var persistenceTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
@@ -3534,11 +3610,13 @@ internal sealed class RunWorker(
                 persistenceTimeout.Token);
             context.DeltaBroadcaster?.NotifyDurableStateChanged(
                 context.Claim.OwnerUserId, context.Claim.ConversationId);
+            return true;
         }
         catch
         {
             // Owner cancellation may already have made the run/tool terminal. Preserve the
             // original cancellation; startup/run recovery remains the fallback for a live row.
+            return false;
         }
     }
 

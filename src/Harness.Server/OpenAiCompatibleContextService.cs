@@ -150,12 +150,20 @@ internal sealed class OpenAiCompatibleContextService
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         await using var bounded = new BoundedReadStream(
             stream, MaxTemplateResponseBytes, static () => new ResponseTooLargeException());
-        return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
+        var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
         {
             AllowTrailingCommas = false,
+            AllowDuplicateProperties = false,
             CommentHandling = JsonCommentHandling.Disallow,
             MaxDepth = 32
         }, cancellationToken);
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            document.Dispose();
+            throw new ProviderContextDiagnosticException(
+                $"{providerLabel} returned invalid runtime-system-message capability data.");
+        }
+        return document;
     }
 
     private static IReadOnlyList<long> ParseVllmProbeTokens(JsonElement root)
@@ -352,10 +360,13 @@ internal sealed class OpenAiCompatibleContextService
         }
         catch (ProviderContextUnavailableException exception)
         {
+            var incompatibilityProven = exception is ProviderContextDiagnosticException diagnostic
+                && diagnostic.StatusCode is HttpStatusCode status && IsDefinitiveTemplateRejection(status);
             return new(
                 new ProviderContextCapability(ProviderContextState.Available, context),
                 new ProviderCompatibility(
-                    ProviderCompatibilityState.Incompatible, exception.Message));
+                    incompatibilityProven ? ProviderCompatibilityState.Incompatible
+                        : ProviderCompatibilityState.Unavailable, exception.Message));
         }
     }
 

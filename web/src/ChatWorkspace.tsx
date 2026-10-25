@@ -23,6 +23,8 @@ import { CompactionSnapshotProtocolError, compareCompactions, loadSuccessfulComp
 import { decodeExecJobsScheduling } from './execJobScheduling.ts'
 import { createExecJobActions } from './execJobActions.ts'
 import { stagedAttachmentRetirementConfirmed } from './attachmentRetirement.ts'
+import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploadInventory, MAX_UPLOAD_BATCH_BYTES, MAX_UPLOAD_FILE_BYTES, MAX_UPLOAD_FILES,
+  uploadedAttachmentId, uploadFileLabel } from './attachmentUploads.ts'
 import {
   appendQueuedTurn,
   removeDispatchedHead,
@@ -41,13 +43,14 @@ import {
 import { prepareTranscript } from './transcriptView.ts'
 import { hasRunDiagnostic } from './transcript.ts'
 import type { ComposerSessionState } from './composerSession.ts'
-import { decodeConversation } from './workspaceContracts.ts'
+import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
 import { dispatchQueuedHead } from './queuedTurnDispatch.ts'
 import {
   canDeleteConversation,
   describeLocalUnsentWork,
   removeConversationsFromComposerSession,
   summarizeConversationUnsentWork,
+  type PendingAttachmentWork,
 } from './unsentWork.ts'
 import {
   candidateMessageLabel,
@@ -94,8 +97,8 @@ import {
   type ProviderModelCatalog,
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
-import { ApiError, api, createRequestId, jsonRequest, mergeOrdered } from './appApi.ts'
-import { WorkspaceContent, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
+import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
+import { compactByteCount, WorkspaceContent, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
 import type {
   Agent,
   Attachment,
@@ -104,6 +107,7 @@ import type {
   MaintenanceFailure,
   ConversationGoalLedger,
   ConversationState,
+  ExecutionScopes,
   Message,
   ReasoningMessage,
   Run,
@@ -142,7 +146,7 @@ import {
   type RequestGuard,
 } from './appState.ts'
 import { TurnTimer } from './TurnTimer.tsx'
-import { ChatComposer, type ExecutionScopes } from './ChatComposer.tsx'
+import { ChatComposer } from './ChatComposer.tsx'
 import { ChatLiveTail, GoalLedgerInspector } from './ChatLiveTail.tsx'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { ConversationRail } from './ConversationRail.tsx'
@@ -150,6 +154,7 @@ import { useStableCallback, type WorkspaceControls } from './workspaceControls.t
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
+const EMPTY_ATTACHMENTS: Attachment[] = []
 const ChatRuntimeInspector = memo(RuntimeInspector)
 /** Consecutive invalid conversation snapshots tolerated before live updates stop. */
 const INVALID_SNAPSHOT_RECONNECTS = 3
@@ -160,7 +165,43 @@ export type ChatWorkspaceHandle = {
   reloadConversation(): void
   resetConversationState(): void
   setContextEstimate(value: null): void
+  /** Called only for a successful complete directory receipt, never empty UI state. */
+  confirmConversationDirectory(agentId: string, conversations: readonly { id: string }[]): void
+  discardPendingAttachments(conversationId: string): void
 }
+
+type PendingUploadIdentity = { id: string; label: string; byteLength: number; attempt: number; warning: string }
+type AttachmentUploadBatch = {
+  agentId: string
+  conversationId: string
+  title: string
+  pending: File[]
+  selectedIds: string[]
+  started: boolean
+  paused: boolean
+  attempted: number
+  notices: string[]
+  problem: string | null
+  unresolved: PendingUploadIdentity | null
+}
+type AttachmentUploadOperation = {
+  batch: AttachmentUploadBatch
+  controller: AbortController
+  scopeEpoch: number
+  attachmentId: string | null
+  selectionChangedBeforeIdentity: boolean
+  excluded: boolean
+  current: { label: string; byteLength: number; attempt: number } | null
+  acknowledgement: ApiResponseAcknowledgement | null
+  resolved: boolean
+}
+type AttachmentUploadView = PendingAttachmentWork & {
+  remainingNames: string[]
+  active: boolean
+  problem: string | null
+  unresolved: boolean
+}
+type StagedUploadReview = { token: number; scopeEpoch: number; rows: Attachment[] | null; loading: boolean; error: string | null; visibleCount: number }
 
 type ChatWorkspaceProps = {
   /** Whether the chat view is shown. The owner stays mounted while hidden: a
@@ -203,7 +244,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
     pendingUnsentNavigationRef, unsentNavigationGenerationRef, setConversations, setSelectedConversationId,
     setConversationListRevision, setSelectedAgentId, setComposerDrafts, setQueuedTurnsByConversation,
-    setComposerConversations, setPendingQuestions, setChannelError, tryAcquireAgentMutation,
+    setComposerConversations, setPendingQuestions, setPendingAttachmentWork, setChannelError, tryAcquireAgentMutation,
     releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation,
   } = controls
   const [switchingProvider, setSwitchingProvider] = useState(false)
@@ -219,20 +260,30 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [messages, setMessages] = useState<Message[]>([])
   const [stagedAttachments, setStagedAttachmentState] = useState<Attachment[]>([])
   const stagedAttachmentsRef = useRef<Attachment[]>([])
+  const stagedOwnerRef = useRef<string | null>(null)
+  const stagedChoiceRef = useRef<{ scope: string | null; edited: boolean; ids: string[] }>({ scope: null, edited: false, ids: [] })
   // Staging mutations include removals of rows first inserted during a read.
   // Array identity versions the whole small collection, including those absences.
   const setStagedAttachments = (update: Attachment[] | ((current: Attachment[]) => Attachment[])) => {
     const next = typeof update === 'function' ? update(stagedAttachmentsRef.current) : update
     stagedAttachmentsRef.current = next
+    stagedOwnerRef.current = JSON.stringify([selectedAgentIdRef.current, selectedConversationIdRef.current])
     setStagedAttachmentState(next)
   }
   const [uploadingAttachments, setUploadingAttachments] = useState(false)
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
+  const [attachmentAdmissionError, setAttachmentAdmissionError] = useState<string | null>(null)
+  const [pendingUploadView, setPendingUploadView] = useState<AttachmentUploadView | null>(null)
   const attachmentInputRef = useRef<HTMLInputElement>(null)
-  const attachmentUploadRef = useRef<{
-    conversationId: string
-    controller: AbortController
-  } | null>(null)
+  const attachmentUploadRef = useRef<AttachmentUploadOperation | null>(null)
+  const pendingAttachmentBatchRef = useRef<AttachmentUploadBatch | null>(null)
+  const pendingAttachmentRemovalsRef = useRef<string[]>([])
+  const attachmentScopeEpochRef = useRef(0)
+  const stagedChoiceEpochRef = useRef(0)
+  const stagedReviewReadRef = useRef<AbortController | null>(null)
+  const stagedReviewTokenRef = useRef(0)
+  const stagedReviewRef = useRef<StagedUploadReview | null>(null)
+  const [stagedReview, setStagedReviewState] = useState<StagedUploadReview | null>(null)
   const [reasoningMessages, setReasoningMessages] = useState<ReasoningMessage[]>([])
   // Reasoning text and older succeeded tool output are read on demand, per loaded
   // conversation lifecycle (see the load effect).
@@ -273,6 +324,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     return null
   })
   const [executionScopes, setExecutionScopes] = useState<ExecutionScopes | null>(null)
+  const executionScopeReadGenerationRef = useRef(0)
+  const [executionScopeReload, setExecutionScopeReload] = useState(0)
+  const [executionScopeRead, setExecutionScopeRead] = useState<{
+    conversationId: string; loading: boolean; error: string | null
+  } | null>(null)
   const [resumeRuns, setResumeRuns] = useState<Record<string, string>>({})
   const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
   const dispatchingConversationIdsRef = useRef(new Set<string>())
@@ -404,6 +460,41 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setLiveConversationId(selectedConversationId)
   const conversationLoadEnabled = selectedConversationId !== null && liveConversationId === selectedConversationId
   const conversationObserved = selectedConversationId !== null && settledConversationId === selectedConversationId
+  const currentExecutionScopes = executionScopes?.conversationId === selectedConversationId ? executionScopes : null
+  const currentExecutionScopeRead = executionScopeRead?.conversationId === selectedConversationId ? executionScopeRead : null
+  const attachmentScope = JSON.stringify([selectedAgentId, selectedConversationId])
+  const visibleStagedAttachments = stagedOwnerRef.current === attachmentScope ? stagedAttachments : EMPTY_ATTACHMENTS
+
+  useLayoutEffect(() => {
+    attachmentScopeEpochRef.current++
+    closeStagedReview()
+    const batch = pendingAttachmentBatchRef.current
+    if (stagedChoiceRef.current.scope !== attachmentScope) {
+      const matching = batch?.agentId === selectedAgentId && batch.conversationId === selectedConversationId
+      stagedChoiceRef.current = { scope: attachmentScope, edited: Boolean(matching), ids: matching ? [...batch.selectedIds] : [] }
+    }
+    if (batch && (batch.agentId !== selectedAgentId || batch.conversationId !== selectedConversationId)) {
+      batch.paused = true
+      attachmentUploadRef.current?.controller.abort()
+      setUploadingAttachments(false)
+      publishAttachmentBatch(batch)
+    }
+  }, [selectedAgentId, selectedConversationId])
+
+  useEffect(() => {
+    const batch = pendingAttachmentBatchRef.current
+    if (!loadingAgents && batch && !agents.some(agent => agent.id === batch.agentId))
+      discardAttachmentBatch()
+  }, [agents, loadingAgents])
+
+  useEffect(() => {
+    const batch = pendingAttachmentBatchRef.current
+    if (batch && !batch.started && !batch.paused && conversationObserved
+        && batch.agentId === selectedAgentId && batch.conversationId === selectedConversationId)
+      void runAttachmentBatch(batch)
+  }, [conversationObserved, selectedAgentId, selectedConversationId, editingQueuedTurn])
+
+  useEffect(() => () => discardAttachmentBatch(), [])
   const presentedQuestionIds = useMemo(
     () => projectedQuestionExecutionIds(toolExecutions, runs),
     [runs, toolExecutions],
@@ -512,7 +603,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         : null,
     )
   const selectedConversationUnsentWork = selectedConversationId
-    ? summarizeConversationUnsentWork(composerSession, selectedConversationId)
+    ? summarizeConversationUnsentWork(composerSession, selectedConversationId, pendingUploadView)
     : null
   const conversationDeletionAriaLabel = selectedConversation
     ? conversationDeletionArmed
@@ -679,14 +770,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   useEffect(() => {
     conversationReloadingRef.current = false
-    attachmentUploadRef.current?.controller.abort()
-    attachmentUploadRef.current = null
+    if (attachmentUploadRef.current) {
+      attachmentUploadRef.current.batch.paused = true
+      attachmentUploadRef.current.controller.abort()
+    }
     setUploadingAttachments(false)
-    if (attachmentInputRef.current) attachmentInputRef.current.value = ''
     setMessages([])
     setReasoningMessages([])
     setStagedAttachments([])
     setAttachmentError(null)
+    setAttachmentAdmissionError(null)
     setRuns([])
     setToolExecutions([])
     setCompactions([])
@@ -1075,7 +1168,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               .flatMap((turn) => turn.attachmentIds ?? []),
           )
           if (stagedAttachmentsRef.current === stagedAtStart) {
-            setStagedAttachments(loadedAttachments.filter(attachment => !queuedAttachmentIds.has(attachment.id)))
+            const choice = stagedChoiceRef.current
+            const available = loadedAttachments.filter(attachment => !queuedAttachmentIds.has(attachment.id))
+            const selected = choice.edited ? available.filter(attachment => choice.ids.includes(attachment.id)) : available
+            choice.ids = selected.map(attachment => attachment.id)
+            const batch = pendingAttachmentBatchRef.current
+            if (batch?.conversationId === conversationId) batch.selectedIds = [...choice.ids]
+            setStagedAttachments(selected)
           } else {
             // A local upload/removal/queue ACK changed staging after this read
             // began. Keep that receipt and coalesce a fresh canonical read.
@@ -1330,9 +1429,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         else setSelectedAgentId(navigation.agentId)
       }
     } catch (reason) {
+      if (reason instanceof AcknowledgedResponseError) setConversationTitle('')
       setChannelError(
         'mutation',
-        reason instanceof Error ? reason.message : 'Could not create conversation.',
+        reason instanceof AcknowledgedResponseError
+          ? 'The conversation was created, but its response could not be read. Reload Harness to open it; do not create it again.'
+          : reason instanceof Error ? reason.message : 'Could not create conversation.',
       )
     } finally {
       releaseAgentMutation(agentId)
@@ -1419,6 +1521,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setChannelError('mutation', null)
     try {
       await api<void>(`/api/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE' })
+      if (pendingAttachmentBatchRef.current?.conversationId === conversationId
+          && pendingAttachmentBatchRef.current.agentId === agentId) discardAttachmentBatch()
       setComposerDrafts((current) => removeConversationsFromComposerSession(
         { ...composerSessionRef.current, drafts: current }, [conversationId],
       ).drafts)
@@ -1462,91 +1566,380 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (transition.shouldDelete) void deleteConversation()
   }
 
-  async function uploadAttachments(files: Iterable<File> | null) {
-    const conversationId = selectedConversationId
-    if (!conversationId || !files || uploadingAttachments) return
-    const selected = Array.from(files)
-    if (selected.length === 0) return
-    if (stagedAttachments.length + selected.length > 6) {
-      setAttachmentError('A turn can include at most 6 files.')
+  function currentAttachmentScope() {
+    return JSON.stringify([selectedAgentIdRef.current, selectedConversationIdRef.current])
+  }
+
+  function chooseStagedAttachments(update: Attachment[] | ((current: Attachment[]) => Attachment[])) {
+    const current = stagedOwnerRef.current === currentAttachmentScope() ? stagedAttachmentsRef.current : []
+    const next = typeof update === 'function' ? update(current) : update
+    stagedChoiceEpochRef.current++
+    const operation = attachmentUploadRef.current
+    if (operation && current.some(attachment => !next.some(item => item.id === attachment.id))) {
+      if (operation.attachmentId === null) operation.selectionChangedBeforeIdentity = true
+      else if (current.some(attachment => attachment.id === operation.attachmentId)
+          && !next.some(attachment => attachment.id === operation.attachmentId)) operation.excluded = true
+    }
+    const choice = stagedChoiceRef.current
+    choice.edited = true
+    choice.ids = next.map(attachment => attachment.id)
+    const batch = pendingAttachmentBatchRef.current
+    if (batch?.agentId === selectedAgentIdRef.current && batch.conversationId === selectedConversationIdRef.current)
+      batch.selectedIds = [...choice.ids]
+    setStagedAttachments(next)
+  }
+
+  function publishStagedReview(review: StagedUploadReview | null) {
+    stagedReviewRef.current = review
+    setStagedReviewState(review)
+  }
+
+  function closeStagedReview() {
+    stagedReviewTokenRef.current++
+    stagedReviewReadRef.current?.abort()
+    publishStagedReview(null)
+  }
+
+  async function reviewStagedUploads() {
+    const batch = pendingAttachmentBatchRef.current
+    if (!batch || stagedReviewReadRef.current || batch.agentId !== selectedAgentIdRef.current
+        || batch.conversationId !== selectedConversationIdRef.current) return
+    const controller = new AbortController()
+    stagedReviewReadRef.current = controller
+    const token = ++stagedReviewTokenRef.current
+    const scopeEpoch = attachmentScopeEpochRef.current
+    const choices = stagedChoiceEpochRef.current
+    publishStagedReview({ token, scopeEpoch, rows: null, loading: true, error: null, visibleCount: MAX_UPLOAD_FILES })
+    const current = () => !controller.signal.aborted && pendingAttachmentBatchRef.current === batch
+      && stagedReviewTokenRef.current === token && attachmentScopeEpochRef.current === scopeEpoch
+      && selectedAgentIdRef.current === batch.agentId && selectedConversationIdRef.current === batch.conversationId
+    try {
+      const rows = decodeUploadInventory(await api<unknown>(`/api/conversations/${encodeURIComponent(batch.conversationId)}/attachments`,
+        { signal: controller.signal, cache: 'no-store' }))
+      if (!current()) return
+      publishStagedReview({ token, scopeEpoch, rows: choices === stagedChoiceEpochRef.current ? rows : null, loading: false,
+        error: choices === stagedChoiceEpochRef.current ? null : 'File choices changed while the list was loading. Refresh it before selecting a file.', visibleCount: MAX_UPLOAD_FILES })
+    } catch (cause) {
+      if (current()) publishStagedReview({ token, scopeEpoch, rows: null, loading: false,
+        error: cause instanceof Error ? cause.message : 'Staged files could not be read.', visibleCount: MAX_UPLOAD_FILES })
+    } finally {
+      if (stagedReviewReadRef.current === controller) stagedReviewReadRef.current = null
+    }
+  }
+
+  function addReviewedAttachment(attachment: Attachment, review: StagedUploadReview) {
+    const batch = pendingAttachmentBatchRef.current
+    if (!batch || stagedReviewRef.current !== review || review.loading || review.scopeEpoch !== attachmentScopeEpochRef.current
+        || batch.agentId !== selectedAgentIdRef.current || batch.conversationId !== selectedConversationIdRef.current
+        || !review.rows?.some(row => row === attachment) || pendingAttachmentRemovalsRef.current.includes(attachment.id)) return
+    const queued = (composerSessionRef.current.queues[batch.conversationId] ?? []).some(turn => turn.attachmentIds?.includes(attachment.id))
+    const linked = conversationRowsRef.current.messages.some(message => message.conversationId === batch.conversationId
+      && message.attachments?.some(row => row.id === attachment.id))
+    if (queued || linked || stagedAttachmentsRef.current.some(row => row.id === attachment.id)) return
+    if (stagedAttachmentsRef.current.length >= MAX_UPLOAD_FILES
+        || stagedAttachmentsRef.current.reduce((sum, row) => sum + row.byteLength, 0) + attachment.byteLength > MAX_UPLOAD_BATCH_BYTES) {
+      publishStagedReview({ ...review, error: 'Ready files may include at most 6 files and 150 MiB. Remove a selected file first.' })
       return
     }
-    if (selected.some((file) => file.size > 25 * 1024 * 1024)) {
-      setAttachmentError('Each file must be no larger than 25 MiB.')
-      return
+    chooseStagedAttachments(current => [...current, attachment])
+    if (batch.unresolved?.id === attachment.id) {
+      batch.notices[batch.unresolved.attempt] = batch.unresolved.warning
+      batch.unresolved = null
+      batch.problem = null
+      publishAttachmentBatch(batch)
+      if (batch.pending.length) void runAttachmentBatch(batch)
     }
-    const currentBytes = stagedAttachments.reduce((sum, attachment) => sum + attachment.byteLength, 0)
-    if (currentBytes + selected.reduce((sum, file) => sum + file.size, 0) > 150 * 1024 * 1024) {
-      setAttachmentError('Files in one turn can total at most 150 MiB.')
-      return
+  }
+
+  function publishAttachmentBatch(batch: AttachmentUploadBatch) {
+    if (pendingAttachmentBatchRef.current !== batch) return
+    const operation = attachmentUploadRef.current?.batch === batch ? attachmentUploadRef.current : null
+    const current = batch.unresolved ?? operation?.current
+    const work: PendingAttachmentWork = {
+      agentId: batch.agentId, conversationId: batch.conversationId, title: batch.title,
+      fileCount: batch.pending.length + (current ? 1 : 0),
+      byteLength: batch.pending.reduce((sum, file) => sum + file.size, 0) + (current?.byteLength ?? 0),
     }
-    attachmentUploadRef.current?.controller.abort()
-    const operation = { conversationId, controller: new AbortController() }
+    const notices = batch.notices.filter(Boolean).join(' ')
+    const problem = batch.problem ?? batch.unresolved?.warning ?? null
+    setPendingUploadView({ ...work, remainingNames: batch.pending.map(file => uploadFileLabel(file.name)),
+      active: operation !== null, problem: [notices, problem && !notices.includes(problem) ? problem : null].filter(Boolean).join(' ') || null, unresolved: batch.unresolved !== null })
+    setPendingAttachmentWork(previous => previous?.agentId === work.agentId && previous.conversationId === work.conversationId
+      && previous.title === work.title && previous.fileCount === work.fileCount && previous.byteLength === work.byteLength ? previous : work)
+  }
+
+  function discardAttachmentBatch() {
+    const batch = pendingAttachmentBatchRef.current
+    if (!batch) return
+    batch.pending = [] // Release never-sent File/Blob references immediately.
+    batch.unresolved = null
+    pendingAttachmentBatchRef.current = null
+    closeStagedReview()
+    if (attachmentUploadRef.current?.batch === batch) attachmentUploadRef.current.controller.abort()
+    setPendingUploadView(null)
+    setPendingAttachmentWork(null)
+  }
+
+  function ownsAttachmentOperation(operation: AttachmentUploadOperation) {
+    return attachmentUploadRef.current === operation && pendingAttachmentBatchRef.current === operation.batch
+      && !operation.controller.signal.aborted && operation.scopeEpoch === attachmentScopeEpochRef.current
+      && selectedAgentIdRef.current === operation.batch.agentId
+      && selectedConversationIdRef.current === operation.batch.conversationId
+  }
+
+  function selectUploadedAttachment(operation: AttachmentUploadOperation, uploaded: Attachment) {
+    if (!ownsAttachmentOperation(operation) || operation.excluded || pendingAttachmentRemovalsRef.current.includes(uploaded.id)) return
+    const queued = (composerSessionRef.current.queues[operation.batch.conversationId] ?? []).some(turn => turn.attachmentIds?.includes(uploaded.id))
+    const linked = conversationRowsRef.current.messages.some(message => message.conversationId === operation.batch.conversationId
+      && message.attachments?.some(attachment => attachment.id === uploaded.id))
+    if (queued || linked || stagedAttachmentsRef.current.some(attachment => attachment.id === uploaded.id)) return
+    if (stagedAttachmentsRef.current.length >= MAX_UPLOAD_FILES)
+      throw new Error('The file was uploaded, but six files are already selected. Remove a selected file before verifying this upload again.')
+    chooseStagedAttachments(current => [...current, uploaded])
+  }
+
+  async function readUploadedAttachment(operation: AttachmentUploadOperation, identity: PendingUploadIdentity) {
+    operation.attachmentId = identity.id
+    operation.excluded ||= pendingAttachmentRemovalsRef.current.includes(identity.id)
+    const choiceEpoch = stagedChoiceEpochRef.current
+    const value = await api<unknown>(`/api/conversations/${encodeURIComponent(operation.batch.conversationId)}/attachments`,
+      { signal: operation.controller.signal, cache: 'no-store' })
+    if (!ownsAttachmentOperation(operation)) return
+    const rows = decodeUploadInventory(value)
+    const review = stagedReviewRef.current
+    if (review && !review.loading && review.scopeEpoch === attachmentScopeEpochRef.current
+        && choiceEpoch === stagedChoiceEpochRef.current) publishStagedReview({ ...review, rows, error: null })
+    const uploaded = rows.find(row => row.id === identity.id) ?? null
+    if (uploaded) selectUploadedAttachment(operation, uploaded)
+    operation.batch.notices[identity.attempt] = uploaded
+      ? identity.warning ? identity.warning + ' Its exact stored attachment was verified; the original warning remains.' : ''
+      : `${identity.label}: it is no longer staged in this conversation and was not uploaded again. ${identity.warning}`
+    operation.batch.unresolved = null
+    operation.resolved = true
+  }
+
+  async function runAttachmentBatch(batch: AttachmentUploadBatch) {
+    if (pendingAttachmentBatchRef.current !== batch || attachmentUploadRef.current || !conversationObserved
+        || editedQueuedTurn
+        || selectedAgentIdRef.current !== batch.agentId || selectedConversationIdRef.current !== batch.conversationId) return
+    batch.started = true
+    batch.paused = false
+    batch.problem = null
+    const operation: AttachmentUploadOperation = { batch, controller: new AbortController(), scopeEpoch: attachmentScopeEpochRef.current,
+      attachmentId: null, selectionChangedBeforeIdentity: false, excluded: false, current: null, acknowledgement: null, resolved: false }
     attachmentUploadRef.current = operation
     setUploadingAttachments(true)
-    setAttachmentError(null)
+    setAttachmentAdmissionError(null)
+    publishAttachmentBatch(batch)
     try {
-      for (const file of selected) {
+      if (batch.unresolved) {
+        await readUploadedAttachment(operation, batch.unresolved)
+        if (!ownsAttachmentOperation(operation)) return
+      }
+      while (batch.pending.length && ownsAttachmentOperation(operation)) {
+        const chosen = stagedAttachmentsRef.current
+        const nextFile = batch.pending[0]!
+        if (chosen.length >= MAX_UPLOAD_FILES
+            || chosen.reduce((sum, attachment) => sum + attachment.byteLength, 0) + nextFile.size > MAX_UPLOAD_BATCH_BYTES) {
+          batch.problem = 'Ready files already reach this turn’s capacity. Remove a selected file before continuing; remaining files have not been sent.'
+          batch.paused = true
+          return
+        }
+        // Once dispatched, this File is never put back in the remaining list.
+        // Losing a fetch/receipt cannot authorize another POST for it.
+        const file = batch.pending[0]!
+        batch.pending = batch.pending.slice(1)
+        operation.current = { label: uploadFileLabel(file.name), byteLength: file.size, attempt: batch.attempted++ }
+        operation.attachmentId = null
+        operation.acknowledgement = null
+        operation.selectionChangedBeforeIdentity = false
+        operation.excluded = false
+        operation.resolved = false
+        publishAttachmentBatch(batch)
+        const item = operation.current
         const form = new FormData()
         form.append('file', file, file.name)
-        const [uploaded] = decodeStagedAttachments([await api<unknown>(
-          `/api/conversations/${encodeURIComponent(conversationId)}/attachments`,
-          { method: 'POST', body: form, signal: operation.controller.signal },
-        )]) as [Attachment]
-        if (attachmentUploadRef.current === operation &&
-            selectedConversationIdRef.current === conversationId) {
-          setStagedAttachments((current) => [...current, uploaded])
+        try {
+          const value = await api<unknown>(`/api/conversations/${encodeURIComponent(batch.conversationId)}/attachments`,
+            { method: 'POST', body: form, signal: operation.controller.signal }, acknowledgement => {
+              operation.acknowledgement = acknowledgement
+              operation.attachmentId = acknowledgement.status === 201 ? uploadedAttachmentId(acknowledgement.location, batch.conversationId) : null
+              operation.excluded ||= operation.attachmentId !== null && pendingAttachmentRemovalsRef.current.includes(operation.attachmentId)
+            })
+          if (!ownsAttachmentOperation(operation)) return
+          if (!operation.attachmentId) throw new Error('The upload was acknowledged, but it supplied no usable resource identity for this conversation.')
+          const identity: PendingUploadIdentity = { id: operation.attachmentId, ...item, warning: '' }
+          batch.unresolved = identity
+          const uploaded = decodeUploadedAttachment(value, identity.id)
+          if (operation.selectionChangedBeforeIdentity) await readUploadedAttachment(operation, identity)
+          else { selectUploadedAttachment(operation, uploaded); batch.unresolved = null; operation.resolved = true }
+        } catch (cause) {
+          const confirmedId = confirmedAttachmentPublicationId(cause)
+          const id = operation.attachmentId ?? confirmedId
+          const acknowledged = operation.acknowledgement !== null || cause instanceof AcknowledgedResponseError
+          const warning = `${item.label}: ${cause instanceof ApiError ? `HTTP ${cause.status}: ` : ''}${cause instanceof Error ? cause.message : 'The upload outcome could not be confirmed.'}`
+          batch.notices[item.attempt] = warning
+          if (!id) {
+            batch.problem = (acknowledged ? 'The upload request was acknowledged, but its attachment identity is unverified. '
+              : cause instanceof ApiError ? 'The upload was not confirmed. ' : 'The dispatched file outcome is unknown. ')
+              + 'The dispatched file was not retried. Only never-sent files remain available to continue.'
+            batch.paused = true
+            return
+          }
+          batch.unresolved = { id, ...item, warning }
+          if (!ownsAttachmentOperation(operation)) return
+          await readUploadedAttachment(operation, batch.unresolved)
         }
+        if (!ownsAttachmentOperation(operation)) return
+        operation.current = null
+        publishAttachmentBatch(batch)
       }
-    } catch (reason) {
-      if (attachmentUploadRef.current === operation && !operation.controller.signal.aborted &&
-          selectedConversationIdRef.current === conversationId) {
-        setAttachmentError(reason instanceof Error ? reason.message : 'File upload failed.')
-      }
+    } catch (cause) {
+      batch.problem = `${cause instanceof Error ? cause.message : 'Uploaded attachment verification failed.'} The dispatched file was not uploaded again.`
+      batch.paused = true
     } finally {
+      if (pendingAttachmentBatchRef.current === batch && operation.current && operation.attachmentId && !operation.resolved && !batch.unresolved) {
+        batch.unresolved = { id: operation.attachmentId, ...operation.current,
+          warning: `${operation.current.label}: the upload was acknowledged before this conversation changed; verify its exact stored identity before continuing.` }
+      }
       if (attachmentUploadRef.current === operation) {
         attachmentUploadRef.current = null
         setUploadingAttachments(false)
-        if (attachmentInputRef.current) attachmentInputRef.current.value = ''
+      }
+      operation.current = null
+      if (pendingAttachmentBatchRef.current === batch) {
+        if (selectedAgentIdRef.current === batch.agentId && selectedConversationIdRef.current === batch.conversationId)
+          setAttachmentError(batch.notices.filter(Boolean).join(' ') || null)
+        if (!batch.pending.length && !batch.unresolved && !batch.problem) discardAttachmentBatch()
+        else {
+          batch.paused = true
+          if (selectedAgentIdRef.current === batch.agentId && selectedConversationIdRef.current === batch.conversationId) setAttachmentError(null)
+          publishAttachmentBatch(batch)
+        }
       }
     }
   }
 
+  function resumeAttachmentBatch() {
+    const batch = pendingAttachmentBatchRef.current
+    if (batch) void runAttachmentBatch(batch)
+  }
+
+  function uploadAttachments(files: Iterable<File> | null) {
+    const conversationId = selectedConversationId
+    const agentId = selectedAgentId
+    if (!conversationId || !agentId || !files) return
+    if (editedQueuedTurn) {
+      setAttachmentAdmissionError('Finish or cancel queued-message editing before attaching files.')
+      return
+    }
+    if (pendingAttachmentBatchRef.current || attachmentUploadRef.current) {
+      setAttachmentAdmissionError('These files were not added. Finish or discard the existing upload batch before selecting another batch.')
+      if (attachmentInputRef.current) attachmentInputRef.current.value = ''
+      return
+    }
+    const selected: File[] = []
+    for (const file of files) {
+      if (selected.length === MAX_UPLOAD_FILES) { setAttachmentAdmissionError('A turn can include at most 6 files.'); return }
+      selected.push(file)
+    }
+    if (selected.length === 0) return
+    const current = stagedOwnerRef.current === currentAttachmentScope() ? stagedAttachmentsRef.current : []
+    if (current.length + selected.length > MAX_UPLOAD_FILES) {
+      setAttachmentAdmissionError('A turn can include at most 6 files.')
+      return
+    }
+    if (selected.some((file) => file.size > MAX_UPLOAD_FILE_BYTES)) {
+      setAttachmentAdmissionError('Each file must be no larger than 25 MiB.')
+      return
+    }
+    const currentBytes = current.reduce((sum, attachment) => sum + attachment.byteLength, 0)
+    if (currentBytes + selected.reduce((sum, file) => sum + file.size, 0) > MAX_UPLOAD_BATCH_BYTES) {
+      setAttachmentAdmissionError('Files in one turn can total at most 150 MiB.')
+      return
+    }
+    const batch: AttachmentUploadBatch = { agentId, conversationId, title: selectedConversation?.title ?? 'Selected conversation', pending: selected,
+      selectedIds: current.map(attachment => attachment.id), started: false, paused: false, attempted: 0, notices: [], problem: null, unresolved: null }
+    pendingAttachmentBatchRef.current = batch
+    stagedChoiceRef.current.edited = true
+    stagedChoiceRef.current.ids = [...batch.selectedIds]
+    if (attachmentInputRef.current) attachmentInputRef.current.value = ''
+    setAttachmentError(null)
+    setAttachmentAdmissionError(null)
+    publishAttachmentBatch(batch)
+    if (conversationObserved) void runAttachmentBatch(batch)
+  }
+
   async function removeStagedAttachment(attachmentId: string) {
     const conversationId = selectedConversationId
-    if (!conversationId) return
+    const agentId = selectedAgentId
+    if (!conversationId || !agentId || pendingAttachmentRemovalsRef.current.includes(attachmentId)) return
+    if (pendingAttachmentRemovalsRef.current.length >= MAX_UPLOAD_FILES) {
+      setAttachmentAdmissionError('Wait for the current file removals to finish before removing more files.')
+      return
+    }
+    pendingAttachmentRemovalsRef.current = [...pendingAttachmentRemovalsRef.current, attachmentId]
+    const epoch = attachmentScopeEpochRef.current
+    const operation = attachmentUploadRef.current
+    if (operation?.batch.conversationId === conversationId && operation.batch.agentId === agentId) {
+      if (operation.attachmentId === attachmentId) operation.excluded = true
+      else if (operation.attachmentId === null) operation.selectionChangedBeforeIdentity = true
+    }
     try {
       await api<void>(
         `/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
         { method: 'DELETE' },
       )
-      if (selectedConversationIdRef.current === conversationId) {
-        setStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
-        setAttachmentError(null)
+      if (selectedConversationIdRef.current === conversationId && selectedAgentIdRef.current === agentId) {
+        chooseStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
+        const review = stagedReviewRef.current
+        if (review?.rows && review.scopeEpoch === attachmentScopeEpochRef.current)
+          publishStagedReview({ ...review, rows: review.rows.filter(row => row.id !== attachmentId) })
+        if (epoch === attachmentScopeEpochRef.current) setAttachmentError(null)
       }
     } catch (reason) {
-      if (selectedConversationIdRef.current === conversationId) {
+      if (selectedConversationIdRef.current === conversationId && selectedAgentIdRef.current === agentId) {
         if (stagedAttachmentRetirementConfirmed(reason, attachmentId))
-          setStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
-        setAttachmentError(reason instanceof Error ? reason.message : 'Could not remove file.')
+          chooseStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
+        if (epoch === attachmentScopeEpochRef.current) setAttachmentError(reason instanceof Error ? reason.message : 'Could not remove file.')
       }
+    } finally {
+      pendingAttachmentRemovalsRef.current = pendingAttachmentRemovalsRef.current.filter(id => id !== attachmentId)
     }
   }
 
   // Read once the selected conversation's runs are observed (not with the
   // previous conversation's or an empty run list), then again per new run.
+  // Invalidate at commit before passive cleanup: a fully read response can
+  // otherwise publish after its fetch has already completed, including ABA.
+  useLayoutEffect(() => {
+    executionScopeReadGenerationRef.current += 1
+  }, [selectedAgentId, selectedConversationId, conversationObserved, latestRun?.id, executionScopeReload])
+
   useEffect(() => {
     if (!selectedConversationId || !conversationObserved) return
     const controller = new AbortController()
-    void api<{ selectionRequired: boolean; scopes: { resumeRunId: string; createdAt: string; kind: 'ordinary' | 'isolated' }[] }>(
-      `/api/conversations/${encodeURIComponent(selectedConversationId)}/execution-scopes`,
+    const conversationId = selectedConversationId
+    const agentId = selectedAgentId
+    const generation = executionScopeReadGenerationRef.current
+    const current = () => !controller.signal.aborted && executionScopeReadGenerationRef.current === generation
+      && selectedConversationIdRef.current === conversationId && selectedAgentIdRef.current === agentId
+    setExecutionScopeRead({ conversationId, loading: true, error: null })
+    void api<unknown>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/execution-scopes`,
       { signal: controller.signal },
-    ).then((result) => setExecutionScopes({ conversationId: selectedConversationId, ...result }))
+    ).then((result) => {
+      if (!current()) return
+      const scopes = decodeExecutionScopes(result, conversationId)
+      setExecutionScopes(scopes)
+      setExecutionScopeRead({ conversationId, loading: false, error: null })
+    })
       .catch((reason: unknown) => {
-        if (!controller.signal.aborted) setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not load scheduled occurrences.')
+        if (current()) setExecutionScopeRead({ conversationId, loading: false,
+          error: reason instanceof Error ? reason.message : 'Conversation contexts could not be loaded.' })
       })
     return () => controller.abort()
-  }, [selectedConversationId, conversationObserved, latestRun?.id])
+  }, [selectedAgentId, selectedConversationId, conversationObserved, latestRun?.id, executionScopeReload])
 
   function enqueueTurn(
     conversationId: string,
@@ -1597,19 +1990,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       return
     }
     if (!selectedConversationId || clearingContext || manualCompacting || pendingCompaction || uploadingAttachments
-        || (!content.trim() && stagedAttachments.length === 0)) return
+        || attachmentUploadRef.current?.batch.conversationId === selectedConversationId
+        || (!content.trim() && visibleStagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
-    if (executionScopes?.conversationId === conversationId && executionScopes.selectionRequired && !resumeRuns[conversationId]) {
+    if (!currentExecutionScopes) return
+    if (currentExecutionScopes.selectionRequired && !resumeRuns[conversationId]) {
       setChannelError('mutation', 'Choose the conversation or scheduled occurrence to continue.')
       return
     }
     enqueueTurn(
       conversationId,
       content,
-      stagedAttachments.map((attachment) => attachment.id),
+      visibleStagedAttachments.map((attachment) => attachment.id),
     )
     setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
-    setStagedAttachments([])
+    chooseStagedAttachments([])
   }
 
   function compactConversation() {
@@ -2026,6 +2421,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // The shell clears the selected conversation's state in the same commit that
   // changes or removes the agent selection, before the new list loads.
   const resetConversationState = () => {
+    if (attachmentUploadRef.current) {
+      attachmentUploadRef.current.batch.paused = true
+      attachmentUploadRef.current.controller.abort()
+    }
     setMessages([])
     setStagedAttachments([])
     setAttachmentError(null)
@@ -2054,11 +2453,20 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   }
   const stableReloadConversation = useStableCallback(reloadConversation)
   const stableResetConversationState = useStableCallback(resetConversationState)
+  const stableConfirmConversationDirectory = useStableCallback((agentId: string, items: readonly { id: string }[]) => {
+    const batch = pendingAttachmentBatchRef.current
+    if (batch?.agentId === agentId && !items.some(item => item.id === batch.conversationId)) discardAttachmentBatch()
+  })
+  const stableDiscardPendingAttachments = useStableCallback((conversationId: string) => {
+    if (pendingAttachmentBatchRef.current?.conversationId === conversationId) discardAttachmentBatch()
+  })
   useImperativeHandle(ref, () => ({
     reloadConversation: stableReloadConversation,
     resetConversationState: stableResetConversationState,
+    confirmConversationDirectory: stableConfirmConversationDirectory,
+    discardPendingAttachments: stableDiscardPendingAttachments,
     setContextEstimate: (value: null) => setContextEstimate(value),
-  }), [stableReloadConversation, stableResetConversationState])
+  }), [stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
@@ -2316,9 +2724,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             />
           </div>
         </div>
+        {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p role="status">Loading conversation contexts…</p>}
+        {selectedConversation && currentExecutionScopeRead?.error && <p role="status">
+          Conversation contexts unavailable. {currentExecutionScopes ? 'Showing the last verified choices. ' : ''}{currentExecutionScopeRead.error}{' '}
+          <button type="button" onClick={() => setExecutionScopeReload(revision => revision + 1)}>Retry contexts</button>
+        </p>}
         {selectedConversation && <ChatComposer
           activeRun={activeRun}
-          attachmentError={attachmentError}
+          attachmentError={[attachmentError, attachmentAdmissionError].filter(Boolean).join(' ') || null}
           attachmentInputRef={attachmentInputRef}
           beginQueuedTurnEdit={stableBeginQueuedTurnEdit}
           cancelQueuedTurnEdit={stableCancelQueuedTurnEdit}
@@ -2329,7 +2742,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           contextStatus={contextStatus}
           discardQueuedTurn={stableDiscardQueuedTurn}
           editedQueuedTurn={editedQueuedTurn}
-          executionScopes={executionScopes}
+          executionScopes={currentExecutionScopes}
+          executionScopesReady={currentExecutionScopes !== null}
           expandReasoningBlocks={expandReasoningBlocks}
           failedQueuedTurn={failedQueuedTurn}
           latestRun={latestRun}
@@ -2346,12 +2760,56 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           setComposerDrafts={setComposerDrafts}
           setExpandReasoningBlocks={setExpandReasoningBlocks}
           setResumeRuns={setResumeRuns}
-          stagedAttachments={stagedAttachments}
+          stagedAttachments={visibleStagedAttachments}
           steerQueuedHead={stableSteerQueuedHead}
           steeringQueuedTurnId={steeringQueuedTurnId}
           uploadAttachments={stableUploadAttachments}
           uploadingAttachments={uploadingAttachments}
         />}
+        {pendingUploadView && <section className="attachment-controls" aria-label="Pending file uploads" tabIndex={0}
+          style={{ minWidth: 0, maxHeight: '45dvh', overflow: 'auto', flexShrink: 0 }}>
+          <div style={{ minWidth: 0, overflowWrap: 'anywhere' }}>
+            <p role="status">{pendingUploadView.active ? 'File upload in progress' : 'File uploads paused'} for “{pendingUploadView.title}”.</p>
+            {pendingUploadView.remainingNames.length > 0 && <>
+              <p>{pendingUploadView.remainingNames.length} selected {pendingUploadView.remainingNames.length === 1 ? 'file has' : 'files have'} not been sent:</p>
+              <ul>{pendingUploadView.remainingNames.map((name, index) => <li key={index}>{name}</li>)}</ul>
+            </>}
+            {pendingUploadView.problem && <p role="alert">{pendingUploadView.problem}</p>}
+            {pendingUploadView.agentId !== selectedAgentId || pendingUploadView.conversationId !== selectedConversationId
+              ? <button type="button" onClick={() => openChannelConversation(pendingUploadView.agentId, pendingUploadView.conversationId)}>Return to upload conversation</button>
+              : (pendingUploadView.remainingNames.length > 0 || pendingUploadView.unresolved) && <button type="button" disabled={pendingUploadView.active || !conversationObserved || Boolean(editedQueuedTurn)}
+                onClick={resumeAttachmentBatch}>{pendingUploadView.unresolved ? 'Verify uploaded file and continue' : 'Upload remaining files'}</button>}
+            <button type="button" onClick={() => { discardAttachmentBatch(); setAttachmentAdmissionError(null) }}>{pendingUploadView.fileCount > 0 ? 'Discard remaining files' : 'Dismiss upload status'}</button>
+            {pendingUploadView.agentId === selectedAgentId && pendingUploadView.conversationId === selectedConversationId && <>
+              <button type="button" disabled={stagedReview?.loading || !conversationObserved} onClick={() => { void reviewStagedUploads() }}>Review staged files</button>
+              {stagedReview && stagedReview.scopeEpoch === attachmentScopeEpochRef.current && <section aria-label="Staged file review">
+                <p>Files returned by the last complete staged-file read. Select a specific file to add it to your ready files.</p>
+                {stagedReview.loading && <p role="status">Loading staged files…</p>}
+                {stagedReview.error && <p role="alert">{stagedReview.error}</p>}
+                {stagedReview.rows && <>
+                  {stagedReview.rows.length === 0 && <p role="status">No files are currently staged.</p>}
+                  <ul>{stagedReview.rows.slice(0, stagedReview.visibleCount).map(attachment => {
+                    const selected = visibleStagedAttachments.some(row => row.id === attachment.id)
+                    const queued = (composerSessionRef.current.queues[selectedConversationId!] ?? []).some(turn => turn.attachmentIds?.includes(attachment.id))
+                    const linked = messages.some(message => message.attachments?.some(row => row.id === attachment.id))
+                    const removing = pendingAttachmentRemovalsRef.current.includes(attachment.id)
+                    return <li key={attachment.id} data-staged-upload-id={attachment.id}>
+                      <strong>{attachment.fileName}</strong><small>{compactByteCount(attachment.byteLength)} · {attachment.mediaType ?? 'type unknown'}</small>
+                      <a href={`/api/attachments/${encodeURIComponent(attachment.id)}/content?download=true`} download>Inspect file</a>
+                      <button type="button" aria-label={`Add ${attachment.fileName} to ready files`}
+                        disabled={selected || queued || linked || removing || stagedReview.loading}
+                        onClick={() => addReviewedAttachment(attachment, stagedReview)}>{selected ? 'Already selected' : queued || linked ? 'Queued or sent' : removing ? 'Removal pending' : 'Add to ready files'}</button>
+                    </li>
+                  })}</ul>
+                  {stagedReview.visibleCount < stagedReview.rows.length && <button type="button" onClick={() => publishStagedReview({ ...stagedReview, visibleCount: stagedReview.visibleCount + MAX_UPLOAD_FILES })}>Show more staged files</button>}
+                </>}
+                <button type="button" disabled={stagedReview.loading} onClick={() => { void reviewStagedUploads() }}>Refresh staged list</button>
+                <button type="button" onClick={closeStagedReview}>Close staged review</button>
+              </section>}
+            </>}
+            <small>Unsent files stay only in this tab. Discarding stops further uploads; files already uploaded are kept.</small>
+          </div>
+        </section>}
       </WorkspaceContent>
       <ChatRuntimeInspector
         cancellingJobId={cancellingExecJobId}

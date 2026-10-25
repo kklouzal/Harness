@@ -27,4 +27,34 @@ public sealed class ExecHistoryToolTests
         Assert.False(ExecHistoryTool.TryParseArguments("{\"extra\":true}", out _, out _));
         Assert.False(ExecHistoryTool.TryParseArguments("{\"limit\":1,\"limit\":2}", out _, out _));
     }
+
+    [Theory]
+    [InlineData("2026-08-29T12:00:00Z", "2026-08-29T12:00:00Z")]
+    [InlineData("2026-08-29T12:00:00.1234567Z", "2026-08-29T12:00:00.1234567Z")]
+    [InlineData("2026-08-29T12:00:00+05:30", "2026-08-29T06:30:00Z")]
+    [InlineData("2026-08-29T12:00:00.1234567-07:00", "2026-08-29T19:00:00.1234567Z")]
+    [InlineData("2026-08-29T12:00:00-00:00", "2026-08-29T12:00:00Z")]
+    [InlineData("2026-08-29T12:00:00+0530", "2026-08-29T06:30:00Z")]
+    [InlineData("2026-08-29T12:00:00+5:30", "2026-08-29T06:30:00Z")]
+    [InlineData("2026-08-29T12:00:00.1234567-0730", "2026-08-29T19:30:00.1234567Z")]
+    public void ExplicitZonesPreserveTheRequestedInstant(string since, string expectedUtc)
+    {
+        Assert.True(ExecHistoryTool.TryParseArguments(
+            System.Text.Json.JsonSerializer.Serialize(new { since }), out var arguments, out var error), error);
+        var expected = DateTimeOffset.Parse(expectedUtc, System.Globalization.CultureInfo.InvariantCulture);
+        Assert.Equal(expected.UtcTicks, arguments!.Since!.Value.UtcTicks);
+    }
+
+    [Theory]
+    [InlineData("2026-08-29T12:00:00")]
+    [InlineData("2026-08-29T12:00:00.1234567")]
+    [InlineData("2026-08-29T12:00:00+05")]
+    [InlineData("2026-08-29T12:00:00+25:00")]
+    [InlineData("2026-08-29T12:00:00Zjunk")]
+    public void MissingOrMalformedZoneIsRejected(string since)
+    {
+        Assert.False(ExecHistoryTool.TryParseArguments(
+            System.Text.Json.JsonSerializer.Serialize(new { since }), out _, out var error));
+        Assert.Equal("exec_history since must be an RFC 3339 date-time string.", error);
+    }
 }

@@ -12,7 +12,7 @@ case "$launcher_repository/" in
 esac
 launcher_test_dir=$(mktemp -d)
 launcher_proof_dir=''
-trap 'launcher_exit=$?; rm -f -- "$launcher_test_dir/relay-lifecycle" "$launcher_test_dir/command-lifecycle" "$launcher_test_dir/proof-lifecycle" "$launcher_test_dir/supervisor-boundary" "$launcher_test_dir/workspace-file-type-layout" "$launcher_test_dir/process-handle-lifecycle" || launcher_exit=1; rmdir -- "$launcher_test_dir" || launcher_exit=1; if [[ -n "$launcher_proof_dir" ]]; then rm -f -- "$launcher_proof_dir/proof" || launcher_exit=1; rmdir -- "$launcher_proof_dir" || launcher_exit=1; fi; exit "$launcher_exit"' EXIT
+trap 'launcher_exit=$?; rm -f -- "$launcher_test_dir/relay-lifecycle" "$launcher_test_dir/command-lifecycle" "$launcher_test_dir/proof-lifecycle" "$launcher_test_dir/supervisor-boundary" "$launcher_test_dir/workspace-file-type-layout" "$launcher_test_dir/process-handle-lifecycle" "$launcher_test_dir/playwright-owner-lifecycle" "$launcher_test_dir/browser-owner-daemon.pid" "$launcher_test_dir/browser-owner-child.pid" || launcher_exit=1; rmdir -- "$launcher_test_dir" || launcher_exit=1; if [[ -n "$launcher_proof_dir" ]]; then rm -f -- "$launcher_proof_dir/proof" "$launcher_proof_dir/browser-proof" || launcher_exit=1; rmdir -- "$launcher_proof_dir" || launcher_exit=1; fi; exit "$launcher_exit"' EXIT
 launcher_proof_dir=$(mktemp -d "$launcher_repository/.launcher-proof-XXXXXX")
 gcc -O2 -Wall -Wextra -Werror \
   -o "$launcher_test_dir/workspace-file-type-layout" \
@@ -24,6 +24,11 @@ gcc -O2 -Wall -Wextra -Werror \
   "$launcher_repository/tests/Harness.ExecLauncher.Tests/process-handle-lifecycle.c"
 "$launcher_test_dir/process-handle-lifecycle"
 echo 'Launcher pinned-process signal lifecycle passed.'
+gcc -O2 -Wall -Wextra -Werror \
+  -o "$launcher_test_dir/playwright-owner-lifecycle" \
+  "$launcher_repository/tests/Harness.ExecLauncher.Tests/playwright-owner-lifecycle.c"
+"$launcher_test_dir/playwright-owner-lifecycle" "$launcher_proof_dir" "$launcher_test_dir"
+echo 'Launcher persistent browser descendant ownership passed.'
 gcc -O2 -Wall -Wextra -Werror \
   -o "$launcher_test_dir/relay-lifecycle" \
   "$launcher_repository/tests/Harness.ExecLauncher.Tests/relay-lifecycle.c"

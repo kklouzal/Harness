@@ -148,7 +148,7 @@ try {
           derivedOutputTokensPerSecond: 999 } } })
     }
     if (pathname === `/api/conversations/${conversationId}/execution-scopes`) return route.fulfill({ json: {
-      selectionRequired: false, scopes: [{ resumeRunId: 'run-a', createdAt: stamp, kind: 'ordinary' }],
+      selectionRequired: false, scopes: [{ resumeRunId: '50000000-0000-4000-8000-000000000001', createdAt: stamp, kind: 'ordinary' }],
     } })
     if (pathname === '/api/providers/provider-a/models') return route.fulfill({ json: {
       providerId: 'provider-a', providerType: 'tensorfold', availability: 'available', error: null,

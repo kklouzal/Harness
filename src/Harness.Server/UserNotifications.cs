@@ -356,15 +356,40 @@ internal static class UserNotificationEndpoints
         context.Response.Headers.CacheControl = "no-cache, no-store";
         context.Response.Headers.Append("X-Accel-Buffering", "no");
         await context.Response.StartAsync(cancellationToken);
+        await StreamEventsAsync(context.Response, subscription,
+            token => ReadPendingQuestionsAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, token),
+            cancellationToken, TimeProvider.System);
+    }
+
+    // The HTTP owner retains the subscription/signal until this task returns.
+    // Only this loop can cancel its private source, retaining the first receipt.
+    internal static async Task StreamEventsAsync(HttpResponse response,
+        UserNotificationBroadcaster.Subscription subscription,
+        Func<CancellationToken, Task<IReadOnlyList<PendingUserQuestion>>> readAttention,
+        CancellationToken cancellationSignal, TimeProvider clock)
+    {
+        using var cancellation = new CancellationTokenSource();
+        var cancellationToken = cancellation.Token;
+        var cancellationGate = new object();
+        Task? firstCancellation = null;
+        Task RequestCancellation()
+        {
+            lock (cancellationGate)
+                return firstCancellation ??= cancellation.CancelAsync();
+        }
+        using var signalRegistration = cancellationSignal.Register(() => { _ = RequestCancellation(); });
+        PeriodicTimer? heartbeatTimer = null;
+        Task<UserNotificationBroadcaster.Event>? read = null;
+        Task<bool>? heartbeat = null;
+        Exception? primary = null;
+        var expectedPrimary = false;
         try
         {
-            await context.Response.WriteAsync("retry: 2000\n\n", cancellationToken);
-            await WriteAttentionAsync(context.Response, await ReadPendingQuestionsAsync(
-                configuration.GetConnectionString("Postgres"), currentIdentity.User.Id,
-                cancellationToken), cancellationToken);
-            using var heartbeatTimer = new PeriodicTimer(TimeSpan.FromSeconds(15));
-            var read = subscription.Reader.ReadAsync(cancellationToken).AsTask();
-            var heartbeat = heartbeatTimer.WaitForNextTickAsync(cancellationToken).AsTask();
+            await response.WriteAsync("retry: 2000\n\n", cancellationToken);
+            await WriteAttentionAsync(response, await readAttention(cancellationToken), cancellationToken);
+            heartbeatTimer = new PeriodicTimer(TimeSpan.FromSeconds(15), clock);
+            read = subscription.Reader.ReadAsync(cancellationToken).AsTask();
+            heartbeat = heartbeatTimer.WaitForNextTickAsync(cancellationToken).AsTask();
             while (!cancellationToken.IsCancellationRequested)
             {
                 _ = await Task.WhenAny(read, heartbeat);
@@ -372,12 +397,9 @@ internal static class UserNotificationEndpoints
                 {
                     var item = await read;
                     if (item.Notification is not null)
-                        await WriteEventAsync(context.Response, "notification",
-                            item.Notification, cancellationToken);
+                        await WriteEventAsync(response, "notification", item.Notification, cancellationToken);
                     if (subscription.ShouldRefreshAttention(item))
-                        await WriteAttentionAsync(context.Response, await ReadPendingQuestionsAsync(
-                            configuration.GetConnectionString("Postgres"), currentIdentity.User.Id,
-                            cancellationToken), cancellationToken);
+                        await WriteAttentionAsync(response, await readAttention(cancellationToken), cancellationToken);
                     read = subscription.Reader.ReadAsync(cancellationToken).AsTask();
                 }
                 if (heartbeat.IsCompleted)
@@ -386,20 +408,57 @@ internal static class UserNotificationEndpoints
                     // A drop callback can finish after the reader has drained the
                     // queue. Recover that invalidation even if no more events arrive.
                     if (subscription.ConsumeDroppedAttention())
-                        await WriteAttentionAsync(context.Response, await ReadPendingQuestionsAsync(
-                            configuration.GetConnectionString("Postgres"), currentIdentity.User.Id,
-                            cancellationToken), cancellationToken);
-                    await context.Response.WriteAsync(": keepalive\n\n", cancellationToken);
-                    await context.Response.BodyWriter.FlushAsync(cancellationToken);
+                        await WriteAttentionAsync(response, await readAttention(cancellationToken), cancellationToken);
+                    await response.WriteAsync(": keepalive\n\n", cancellationToken);
+                    var flush = await response.BodyWriter.FlushAsync(cancellationToken);
+                    if (flush.IsCanceled || flush.IsCompleted)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        throw new IOException("The notification event stream closed while flushing.");
+                    }
                     heartbeat = heartbeatTimer.WaitForNextTickAsync(cancellationToken).AsTask();
                 }
             }
         }
-        catch (Exception exception) when (
-            exception is OperationCanceledException or IOException or ChannelClosedException)
+        catch (Exception failure)
         {
-            // Expected when a browser disconnects or the application stops.
+            primary = failure;
+            expectedPrimary = failure is IOException
+                || failure is ChannelClosedException { InnerException: null }
+                || failure is OperationCanceledException canceled
+                    && cancellationToken.IsCancellationRequested && canceled.CancellationToken == cancellationToken;
         }
+        finally
+        {
+            var waits = new Task?[] { read, heartbeat }.OfType<Task>()
+                .Select(task => ObserveStreamWaitAsync(task, cancellationToken))
+                // A repeated raw CancelAsync can finish before earlier callbacks.
+                // Join the retained first receipt, including callback failures.
+                .Append(RequestCancellation());
+            Exception? outcome = null;
+            try { await OwnedTaskSettlement.CancelAndJoinAsync(cancellation, waits, primary); }
+            catch (Exception failure) { outcome = failure; }
+            try { heartbeatTimer?.Dispose(); }
+            catch (Exception cleanup)
+            {
+                outcome = outcome is null ? cleanup : new AggregateException(
+                    "Notification event stream settlement and timer cleanup failed.", outcome, cleanup);
+                expectedPrimary = false;
+            }
+            // A sole expected disconnect is quiet. Unexpected wait/callback or
+            // timer failures retain this exact primary as part of their outcome.
+            if (outcome is not null && !(expectedPrimary && ReferenceEquals(outcome, primary)))
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(outcome).Throw();
+        }
+    }
+
+    private static async Task ObserveStreamWaitAsync(Task task, CancellationToken cancellationToken)
+    {
+        try { await task.ConfigureAwait(false); }
+        catch (OperationCanceledException failure) when (cancellationToken.IsCancellationRequested
+            && failure.CancellationToken == cancellationToken)
+        { }
+        catch (ChannelClosedException failure) when (failure.InnerException is null) { }
     }
 
     private static async Task<IResult> DismissQuestionAsync(
@@ -607,7 +666,10 @@ internal static class UserNotificationEndpoints
         await response.WriteAsync("\n\n", cancellationToken);
         var flush = await response.BodyWriter.FlushAsync(cancellationToken);
         if (flush.IsCanceled || flush.IsCompleted)
-            throw new OperationCanceledException(cancellationToken);
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new IOException("The notification event stream closed while flushing.");
+        }
     }
 }
 

@@ -22,7 +22,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, default));
             var agent = Guid.NewGuid();
             await InsertAgent(cs, owner.Id, agent);
-            var store = new CronJobStore(config);
+            var store = new CronJobStore(config, new ConversationDeletionSettlement(config, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var created = await store.CreateAsync(owner.Id, agent,
                 new("Synthetic scheduled fixture; never executed", 60, 60, false, false, provider, provider.Model, null), now, default);
@@ -90,7 +90,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, deadline.Token));
             var agent = Guid.NewGuid();
             await InsertAgent(cs, owner.Id, agent);
-            var store = new CronJobStore(config);
+            var store = new CronJobStore(config, new ConversationDeletionSettlement(config, new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             var now = DateTime.UtcNow;
             var created = await store.CreateAsync(owner.Id, agent,
                 new("Synthetic scheduled race; never executed", 60, 60, false, false, provider, provider.Model, null), now, deadline.Token);
@@ -112,7 +112,7 @@ public sealed partial class CronJobStorePostgreSqlTests
             }
             var application = $"cron-deletion-wait-{Guid.NewGuid():N}";
             var deleteCs = new NpgsqlConnectionStringBuilder(cs) { ApplicationName = application }.ConnectionString;
-            var deleteStore = new CronJobStore(PostgresTestSupport.Configuration(deleteCs, application, "Deletion waiter"));
+            var deleteStore = new CronJobStore(PostgresTestSupport.Configuration(deleteCs, application, "Deletion waiter"), new ConversationDeletionSettlement(PostgresTestSupport.Configuration(deleteCs, application, "Deletion waiter"), new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(), Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance));
             deletion = deleteStore.DeleteAsync(owner.Id, cron, deadline.Token);
             await using var monitor = new NpgsqlConnection(cs);
             await monitor.OpenAsync(deadline.Token);

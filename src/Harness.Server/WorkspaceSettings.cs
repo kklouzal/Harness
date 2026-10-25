@@ -32,7 +32,7 @@ internal sealed record WorkspaceSettings(string RootPath)
         return new WorkspaceSettings(root);
     }
 
-    internal string EnsureAgentWorkspace(Guid agentId)
+    internal string EnsureAgentWorkspace(Guid agentId, Action<string>? afterDirectoryOpened = null)
     {
         var path = Path.GetFullPath(Path.Combine(RootPath, agentId.ToString("D")));
         var expectedPrefix = RootPath + Path.DirectorySeparatorChar;
@@ -41,42 +41,32 @@ internal sealed record WorkspaceSettings(string RootPath)
             throw new InvalidOperationException("Derived agent workspace escaped the configured workspace root.");
         }
 
-        EnsureDirectory(path, "workspace");
-        EnsureDirectory(Path.Combine(path, ".home"), "home");
-        EnsureDirectory(Path.Combine(path, ".tmp"), "temporary");
-        EnsureDirectory(Path.Combine(path, ".tools"), "tools");
-        var toolsBin = Path.Combine(path, ".tools", "bin");
-        EnsureDirectory(toolsBin, "tools bin");
+        using var workspace = WorkspaceFileSystem.OpenAgentWorkspace(RootPath, agentId);
+        afterDirectoryOpened?.Invoke("workspace");
+        using var home = workspace.EnsureDirectory(".home", "home");
+        using var temporary = workspace.EnsureDirectory(".tmp", "temporary");
+        using var tools = workspace.EnsureDirectory(".tools", "tools");
+        afterDirectoryOpened?.Invoke(".tools");
+        using var toolsBin = tools.EnsureDirectory("bin", "tools bin");
+        afterDirectoryOpened?.Invoke(".tools/bin");
         MakeWorkspaceToolLinksPortable(path, toolsBin);
-        WorkspaceFileSystem.EnsureNewWorkspaceFile(".gitignore", path,
+        workspace.EnsureNewFile(".gitignore",
             "# Harness-managed workspace runtime directories\n/.harness/\n/.tools/\n/.home/\n/.tmp/\n/.playwright*/\n"u8);
         return path;
     }
 
-    private static void EnsureDirectory(string path, string label)
+    private static void MakeWorkspaceToolLinksPortable(string workspace, WorkspaceFileSystem.DirectoryHandle toolsBin)
     {
-        if (File.Exists(path))
-            throw new InvalidOperationException($"Derived agent {label} path points to a file.");
-
-        Directory.CreateDirectory(path);
-        if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0)
-            throw new InvalidOperationException(
-                $"Derived agent {label} path must not be a symbolic link or reparse point.");
-    }
-
-    private static void MakeWorkspaceToolLinksPortable(string workspace, string toolsBin)
-    {
-        foreach (var entry in Directory.EnumerateFileSystemEntries(
-                     toolsBin, "*", SearchOption.TopDirectoryOnly))
+        foreach (var name in toolsBin.EnumerateEntryNames())
         {
-            var linkTarget = new FileInfo(entry).LinkTarget;
+            var linkTarget = toolsBin.ReadSymbolicLink(name);
             if (linkTarget is null || !Path.IsPathFullyQualified(linkTarget)
                                    || !TryGetWorkspaceToolTarget(linkTarget, out var toolTarget))
                 continue;
 
             var remountedTarget = Path.Combine(workspace, ".tools", toolTarget);
-            var relativeTarget = Path.GetRelativePath(toolsBin, remountedTarget);
-            ReplaceSymbolicLink(entry, relativeTarget);
+            var relativeTarget = Path.GetRelativePath(Path.Combine(workspace, ".tools", "bin"), remountedTarget);
+            toolsBin.ReplaceSymbolicLink(name, relativeTarget);
         }
     }
 
@@ -106,21 +96,5 @@ internal sealed record WorkspaceSettings(string RootPath)
         }
 
         return false;
-    }
-
-    private static void ReplaceSymbolicLink(string path, string relativeTarget)
-    {
-        var temporaryLink = Path.Combine(
-            Path.GetDirectoryName(path)!,
-            $".{Path.GetFileName(path)}.harness-{Guid.NewGuid():N}");
-        try
-        {
-            File.CreateSymbolicLink(temporaryLink, relativeTarget);
-            File.Move(temporaryLink, path, overwrite: true);
-        }
-        finally
-        {
-            File.Delete(temporaryLink);
-        }
     }
 }

@@ -1,6 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
 using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
@@ -10,6 +14,378 @@ namespace Harness.Server.Tests;
 
 public sealed partial class ConversationEventsTests
 {
+    [PostgreSqlTheory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task CapturedProgressFromAnOlderBoundaryCannotBlockOrOverwriteTheNewerTurn(bool oldWasReset)
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            cs, $"sse-captured-progress-{Guid.NewGuid():N}", "SSE captured progress"));
+        var barrier = new CapturedProgressWriteBarrier();
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(cs, user, configureServices: services =>
+                services.AddSingleton<IStartupFilter>(new CapturedProgressStartupFilter(barrier)));
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = Guid.NewGuid();
+            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+            Assert.True(broadcaster.Start(user.Id, conversation.Id, run));
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            cancellation.CancelAfter(TimeSpan.FromSeconds(30));
+            try
+            {
+                using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/events?liveWindow=true",
+                    HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+                response.EnsureSuccessStatusCode();
+                using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation.Token));
+                await ReadStateEvent(reader, cancellation.Token);
+                await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
+                if (!oldWasReset)
+                    for (var sequence = 1; sequence <= 2; sequence++)
+                    {
+                        broadcaster.PublishProviderProgress(user.Id, conversation.Id, run,
+                            new(HarnessProviderProgressPhase.InputProcessing, 100, 0, sequence, 1));
+                        Assert.Equal(sequence, (await ReadNamedFrame(reader, "provider-progress", cancellation.Token))
+                            .Data.GetProperty("sequence").GetInt64());
+                    }
+
+                // Tool-write admission occurs only after all four pending reads
+                // exist. Hold actual HTTP output while an earlier progress read
+                // consumes its item, then replace its queued delta baselines.
+                var progress = ExactSseProgressStream(broadcaster, user.Id, conversation.Id);
+                broadcaster.PublishToolCallStarted(user.Id, conversation.Id, run, new("held-tool", "exec"));
+                await barrier.Entered.Task.WaitAsync(cancellation.Token);
+                if (oldWasReset) broadcaster.ResetProviderTurn(user.Id, conversation.Id, run);
+                else broadcaster.PublishProviderProgress(user.Id, conversation.Id, run,
+                    new(HarnessProviderProgressPhase.InputProcessing, 100, 0, 3, 1));
+                await WaitForCapturedProgressAsync(progress, oldWasReset, cancellation.Token);
+                broadcaster.ResetProviderTurn(user.Id, conversation.Id, run);
+                broadcaster.PublishProviderProgress(user.Id, conversation.Id, run,
+                    new(HarnessProviderProgressPhase.InputProcessing, 200, 0, 1, 1));
+                barrier.Release.TrySetResult();
+
+                var reset = (await ReadNamedFrame(reader, "provider-progress", cancellation.Token)).Data;
+                Assert.True(reset.GetProperty("reset").GetBoolean());
+                Assert.Equal(0, reset.GetProperty("sequence").GetInt64());
+                var fresh = (await ReadNamedFrame(reader, "provider-progress", cancellation.Token)).Data;
+                Assert.False(fresh.GetProperty("reset").GetBoolean());
+                Assert.Equal(1, fresh.GetProperty("sequence").GetInt64());
+                Assert.Equal(200, fresh.GetProperty("totalInputTokens").GetInt64());
+
+                using var saved = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/messages",
+                    new { content = "Durable state after superseded progress." }, cancellation.Token);
+                saved.EnsureSuccessStatusCode();
+                var durable = (await ReadNamedFrame(reader, "conversation-state", cancellation.Token)).Data;
+                Assert.Contains(durable.GetProperty("messages").EnumerateArray(),
+                    item => item.GetProperty("content").GetString() == "Durable state after superseded progress.");
+                if (oldWasReset)
+                {
+                    string? line;
+                    do { line = await reader.ReadLineAsync(cancellation.Token); Assert.NotNull(line); }
+                    while (line != ": heartbeat");
+                }
+            }
+            finally { barrier.Release.TrySetResult(); cancellation.Cancel(); }
+        }
+        finally { barrier.Release.TrySetResult(); await PostgresTestSupport.DeleteUsers(cs, user.Id); }
+    }
+
+    [PostgreSqlTheory]
+    [InlineData("io-held")]
+    [InlineData("already-canceled-callback-fault")]
+    [InlineData("foreign-cancellation")]
+    [InlineData("producer-fault")]
+    public async Task ActualConversationStreamJoinsItsReadsTimerAndFirstCancellationReceipt(string scenario)
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            cs, $"sse-retirement-{Guid.NewGuid():N}", "SSE retirement"));
+        using var probe = new ConversationRetirementProbe();
+        using var foreign = new CancellationTokenSource();
+        var primary = scenario == "foreign-cancellation"
+            ? (Exception)new OperationCanceledException(foreign.Token)
+            : new IOException("Controlled conversation socket failure.");
+        var callbackFailure = new InvalidOperationException("Controlled conversation cancellation callback failure.");
+        var producerFailure = new InvalidOperationException("Controlled conversation activity producer failure.");
+        probe.Primary = primary;
+        if (scenario == "io-held") probe.Callback = () => Assert.True(probe.ReleaseCancellation.Wait(TimeSpan.FromSeconds(10)));
+        if (scenario == "already-canceled-callback-fault") probe.Callback = () => throw callbackFailure;
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(cs, user, configureServices: services =>
+                services.AddSingleton<IStartupFilter>(new ConversationRetirementStartupFilter(probe)));
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = Guid.NewGuid();
+            var broadcaster = factory.Services.GetRequiredService<AssistantDeltaBroadcaster>();
+            Assert.True(broadcaster.Start(user.Id, conversation.Id, run));
+            using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+            cancellation.CancelAfter(TimeSpan.FromSeconds(20));
+            try
+            {
+                using var response = await client.GetAsync($"/api/conversations/{conversation.Id}/events?liveWindow=true",
+                    HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+                response.EnsureSuccessStatusCode();
+                using var reader = new StreamReader(await response.Content.ReadAsStreamAsync(cancellation.Token));
+                await ReadStateEvent(reader, cancellation.Token);
+                await ReadNamedFrame(reader, "assistant-reset", cancellation.Token);
+                var subscriber = ExactSseSubscriber(broadcaster, user.Id, conversation.Id);
+                const System.Reflection.BindingFlags memberFlags = System.Reflection.BindingFlags.Instance
+                    | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public;
+                object SubscriberProperty(string name) => subscriber.GetType().GetProperty(name, memberFlags)!.GetValue(subscriber)!;
+                var delta = (System.Threading.Channels.Channel<AssistantDeltaBroadcaster.DeltaEvent>)SubscriberProperty("Channel");
+                var tools = (System.Threading.Channels.Channel<AssistantDeltaBroadcaster.ToolCallStartedEvent>)SubscriberProperty("ToolCalls");
+                var durable = (System.Threading.Channels.Channel<bool>)SubscriberProperty("DurableStateChanges");
+                var progress = (AssistantDeltaBroadcaster.ProviderProgressStream)SubscriberProperty("ProviderProgress");
+                var progressAvailable = (System.Threading.Channels.Channel<bool>)progress.GetType()
+                    .GetField("_available", memberFlags)!.GetValue(progress)!;
+                broadcaster.PublishToolCallStarted(user.Id, conversation.Id, run, new("retiring-tool", "exec"));
+                await probe.WriteEntered.Task.WaitAsync(cancellation.Token);
+                Assert.NotEqual(probe.Context!.RequestAborted, probe.OwnerToken);
+                if (scenario == "already-canceled-callback-fault")
+                {
+                    probe.Context.Abort();
+                    await probe.CancellationEntered.Task.WaitAsync(cancellation.Token);
+                }
+                if (scenario == "producer-fault")
+                    Assert.True(delta.Writer.TryComplete(producerFailure));
+                probe.ReleaseWrite.TrySetResult();
+                await probe.CancellationEntered.Task.WaitAsync(cancellation.Token);
+                if (scenario == "io-held")
+                {
+                    Assert.False(probe.Finished.Task.IsCompleted);
+                    probe.ReleaseCancellation.Set();
+                }
+                var outcome = await probe.Finished.Task.WaitAsync(cancellation.Token);
+                Assert.True(probe.OwnerToken.IsCancellationRequested);
+                if (scenario == "io-held") Assert.Null(outcome);
+                else if (scenario == "foreign-cancellation") Assert.Same(primary, outcome);
+                else
+                {
+                    var causes = Assert.IsType<AggregateException>(outcome).Flatten().InnerExceptions;
+                    Assert.Contains(primary, causes);
+                    if (scenario == "already-canceled-callback-fault") Assert.Contains(callbackFailure, causes);
+                    else Assert.Contains(causes, error => error is System.Threading.Channels.ChannelClosedException closed
+                        && ReferenceEquals(closed.InnerException, producerFailure));
+                }
+                // The request returns after the actual subscriber's four channel
+                // owners retire; no replacement channel is used as an oracle.
+                Task[] completions = [delta.Reader.Completion, tools.Reader.Completion,
+                    durable.Reader.Completion, progressAvailable.Reader.Completion];
+                for (var index = 0; index < completions.Length; index++)
+                {
+                    var completion = completions[index];
+                    if (scenario == "producer-fault" && index == 0)
+                        Assert.Same(producerFailure, await Assert.ThrowsAsync<InvalidOperationException>(
+                            () => completion.WaitAsync(cancellation.Token)));
+                    else await completion.WaitAsync(cancellation.Token);
+                    Assert.True(completion.IsCompleted);
+                }
+            }
+            finally { probe.ReleaseWrite.TrySetResult(); probe.ReleaseCancellation.Set(); cancellation.Cancel(); }
+        }
+        finally { probe.ReleaseWrite.TrySetResult(); probe.ReleaseCancellation.Set(); await PostgresTestSupport.DeleteUsers(cs, user.Id); }
+    }
+
+    // Read-only scheduling barrier on the exact actual subscription. No receipt
+    // is acknowledged or invented, and all acceptance assertions use SSE/REST.
+    private static AssistantDeltaBroadcaster.ProviderProgressStream ExactSseProgressStream(
+        AssistantDeltaBroadcaster broadcaster, Guid owner, Guid conversation)
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var subscriber = ExactSseSubscriber(broadcaster, owner, conversation);
+        return (AssistantDeltaBroadcaster.ProviderProgressStream)subscriber.GetType()
+            .GetProperty("ProviderProgress", flags | System.Reflection.BindingFlags.Public)!.GetValue(subscriber)!;
+    }
+
+    private static object ExactSseSubscriber(AssistantDeltaBroadcaster broadcaster, Guid owner, Guid conversation)
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var hubs = (System.Collections.Concurrent.ConcurrentDictionary<AssistantDeltaBroadcaster.ConversationKey, AssistantDeltaBroadcaster.Hub>)
+            typeof(AssistantDeltaBroadcaster).GetField("_hubs", flags)!.GetValue(broadcaster)!;
+        var hub = hubs[new(owner, conversation)];
+        var gate = typeof(AssistantDeltaBroadcaster.Hub).GetField("_gate", flags)!.GetValue(hub)!;
+        lock (gate)
+        {
+            var subscribers = (System.Collections.IDictionary)typeof(AssistantDeltaBroadcaster.Hub)
+                .GetField("_subscribers", flags)!.GetValue(hub)!;
+            return Assert.Single(subscribers.Values.Cast<object>());
+        }
+    }
+
+    private static async Task WaitForCapturedProgressAsync(AssistantDeltaBroadcaster.ProviderProgressStream progress,
+        bool reset, CancellationToken token)
+    {
+        const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+        var gate = typeof(AssistantDeltaBroadcaster.ProviderProgressStream).GetField("_gate", flags)!.GetValue(progress)!;
+        var field = typeof(AssistantDeltaBroadcaster.ProviderProgressStream).GetField(reset ? "_reset" : "_latest", flags)!;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            lock (gate) if (field.GetValue(progress) is null) return;
+            await Task.Yield();
+        }
+    }
+
+    private sealed class CapturedProgressWriteBarrier
+    {
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int blocked;
+        internal async ValueTask WriteAsync(Stream destination, ReadOnlyMemory<byte> bytes, CancellationToken token)
+        {
+            if (bytes.Span.IndexOf("event: tool-call-started\n"u8) >= 0 && Interlocked.Exchange(ref blocked, 1) == 0)
+            {
+                Entered.TrySetResult();
+                await Release.Task.WaitAsync(token);
+            }
+            await destination.WriteAsync(bytes, token);
+        }
+    }
+
+    private sealed class CapturedProgressStartupFilter(CapturedProgressWriteBarrier barrier) : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use(async (context, continuation) =>
+            {
+                if (!context.Request.Path.Value!.EndsWith("/events", StringComparison.Ordinal))
+                { await continuation(context); return; }
+                var original = context.Response.Body;
+                context.Response.Body = new CapturedProgressStream(original, barrier.WriteAsync);
+                try { await continuation(context); }
+                finally { context.Response.Body = original; }
+            });
+            next(app);
+        };
+    }
+
+    private sealed class CapturedProgressStream(Stream inner,
+        Func<Stream, ReadOnlyMemory<byte>, CancellationToken, ValueTask> write) : Stream
+    {
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override void Flush() => inner.Flush();
+        public override Task FlushAsync(CancellationToken token) => inner.FlushAsync(token);
+        public override void Write(byte[] bytes, int offset, int count) => inner.Write(bytes, offset, count);
+        public override Task WriteAsync(byte[] bytes, int offset, int count, CancellationToken token) =>
+            WriteAsync(bytes.AsMemory(offset, count), token).AsTask();
+        public override ValueTask WriteAsync(ReadOnlyMemory<byte> bytes, CancellationToken token = default) =>
+            write(inner, bytes, token);
+        public override int Read(byte[] bytes, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        // The response server owns inner; restoring the feature must not close it.
+    }
+
+    private sealed class ConversationRetirementProbe : IDisposable
+    {
+        internal TaskCompletionSource WriteEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource ReleaseWrite { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource CancellationEntered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource<Exception?> Finished { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal ManualResetEventSlim ReleaseCancellation { get; } = new(initialState: false);
+        internal Exception Primary { get; set; } = new IOException("Controlled conversation response failure.");
+        internal Action? Callback;
+        internal HttpContext? Context;
+        internal CancellationToken OwnerToken;
+        private CancellationTokenRegistration registration;
+        private int registered;
+        internal void ObserveOwnerToken(CancellationToken token)
+        {
+            if (Interlocked.Exchange(ref registered, 1) == 0)
+            {
+                Assert.True(token.CanBeCanceled);
+                OwnerToken = token;
+                // Register before activity reads/timer, so their cancellation
+                // can settle while this actual first callback remains held.
+                registration = token.Register(() => { CancellationEntered.TrySetResult(); Callback?.Invoke(); });
+            }
+        }
+        internal async ValueTask WriteAsync(Stream destination, ReadOnlyMemory<byte> bytes, CancellationToken token)
+        {
+            if (bytes.Span.IndexOf("event: tool-call-started\n"u8) >= 0)
+            {
+                WriteEntered.TrySetResult();
+                await ReleaseWrite.Task;
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(Primary).Throw();
+            }
+            await destination.WriteAsync(bytes, token);
+        }
+        public void Dispose() { ReleaseWrite.TrySetResult(); ReleaseCancellation.Set(); registration.Dispose(); ReleaseCancellation.Dispose(); }
+    }
+
+    private sealed class ConversationRetirementResponseBody(
+        Stream stream, IHttpResponseBodyFeature prior, ConversationRetirementProbe probe)
+        : StreamResponseBodyFeature(stream, prior)
+    {
+        public override Task StartAsync(CancellationToken token = default)
+        {
+            // StreamPipeWriter forwards a temporary adapter token to Stream.
+            // Observe the caller's actual owner before that boundary instead.
+            probe.ObserveOwnerToken(token);
+            return base.StartAsync(token);
+        }
+    }
+
+    private sealed class ConversationRetirementStartupFilter(ConversationRetirementProbe probe) : IStartupFilter
+    {
+        public Action<IApplicationBuilder> Configure(Action<IApplicationBuilder> next) => app =>
+        {
+            app.Use(async (context, continuation) =>
+            {
+                if (!context.Request.Path.Value!.EndsWith("/events", StringComparison.Ordinal))
+                { await continuation(context); return; }
+                probe.Context = context;
+                var original = context.Features.Get<IHttpResponseBodyFeature>()!;
+                var body = new ConversationRetirementResponseBody(
+                    new CapturedProgressStream(original.Stream, probe.WriteAsync), original, probe);
+                context.Features.Set<IHttpResponseBodyFeature>(body);
+                Exception? outcome = null;
+                try { await continuation(context); }
+                catch (Exception failure) { outcome = failure; throw; }
+                finally
+                {
+                    Exception? cleanupFailure = null;
+                    try
+                    {
+                        // Retire failed-write buffers without retrying the
+                        // injected write, leaving the server's stream open.
+                        body.Writer.Complete(probe.Primary);
+                    }
+                    catch (Exception cleanup)
+                    {
+                        cleanupFailure = cleanup;
+                    }
+                    try { body.Dispose(); }
+                    catch (Exception cleanup)
+                    {
+                        cleanupFailure = cleanupFailure is null ? cleanup
+                            : new AggregateException("Conversation borrowed writer cleanup failed.", cleanupFailure, cleanup);
+                    }
+                    finally
+                    {
+                        if (cleanupFailure is not null)
+                            outcome = outcome is null ? cleanupFailure
+                                : new AggregateException("Conversation fixture and borrowed writer cleanup failed.", outcome, cleanupFailure);
+                        try { context.Features.Set(original); }
+                        finally { probe.Finished.TrySetResult(outcome); }
+                    }
+                    if (cleanupFailure is not null)
+                        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(outcome!).Throw();
+                }
+            });
+            next(app);
+        };
+    }
+
     [PostgreSqlFact]
     public async Task SnapshotCarriesRealUnsettledLeaseAndPreSummaryFailureContracts()
     {
@@ -1346,7 +1722,7 @@ public sealed partial class ConversationEventsTests
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
-            Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
+            Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ReadInteractiveAsync(

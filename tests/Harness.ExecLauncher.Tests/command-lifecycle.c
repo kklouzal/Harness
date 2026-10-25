@@ -4,11 +4,13 @@
 #include <sys/types.h>
 #include <sys/wait.h>
 static pid_t lifecycle_waitpid(pid_t pid, int *status, int options);
+static int lifecycle_waitid(idtype_t type, id_t id, siginfo_t *state, int options);
 static pid_t lifecycle_fork(void);
 static DIR *lifecycle_opendir(const char *path);
 static FILE *lifecycle_fopen(const char *path, const char *mode);
 static struct dirent *lifecycle_readdir(DIR *directory);
 #define waitpid lifecycle_waitpid
+#define waitid lifecycle_waitid
 #define fork lifecycle_fork
 #define opendir lifecycle_opendir
 #define fopen lifecycle_fopen
@@ -17,6 +19,7 @@ static struct dirent *lifecycle_readdir(DIR *directory);
 #include "../../src/Harness.ExecLauncher/launcher.c"
 #undef main
 #undef waitpid
+#undef waitid
 #undef fork
 #undef opendir
 #undef fopen
@@ -27,6 +30,7 @@ static int inspection_failure;
 static int forbid_command_start;
 static int entry_inspection_failure;
 static int directory_iteration_failure;
+static int reap_override;
 static FILE *lifecycle_fopen(const char *path, const char *mode)
 {
     if (entry_inspection_failure) {
@@ -59,8 +63,17 @@ static DIR *lifecycle_opendir(const char *path)
 }
 static pid_t lifecycle_waitpid(pid_t pid, int *status, int options)
 {
-    pid_t result = waitpid(pid, status, options);
-    if (shutdown_after_empty_wait && result == 0) {
+    if (pid == -1 && (options & __WALL) != 0 && reap_override != 0) {
+        if (reap_override == 1) { reap_override = 0; errno = EINTR; return -1; }
+        if (reap_override == 2) { errno = EIO; return -1; }
+        return 0;
+    }
+    return waitpid(pid, status, options);
+}
+static int lifecycle_waitid(idtype_t type, id_t id, siginfo_t *state, int options)
+{
+    int result = waitid(type, id, state, options);
+    if (shutdown_after_empty_wait && result == 0 && state->si_pid == 0) {
         shutdown_after_empty_wait = 0;
         // Precisely the former lost-wakeup boundary: the child is still live,
         // and shutdown arrives after the reap but before waiting for a signal.
@@ -164,6 +177,13 @@ int main(void)
 {
     // Bounded, benign child lifecycle checks; no live Harness processes used.
     alarm(20);
+    reap_override = 1;
+    if (!reap_owned_children()) return 1; // An interrupted read retries actual authority.
+    reap_override = 2;
+    if (reap_owned_children()) return 1; // Unknown wait errors never mean no children.
+    reap_override = 3;
+    if (reap_owned_children()) return 1; // WNOHANG zero remains unconfirmed.
+    reap_override = 0;
     if (check_no_child_cleanup_acknowledgment(1) || check_no_child_cleanup_acknowledgment(0)
         || check_no_child_cleanup_acknowledgment(2))
         return 1;

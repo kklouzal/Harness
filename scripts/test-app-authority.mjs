@@ -7,6 +7,7 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
 import { isConversationState } from '../web/src/appState.ts'
 
@@ -109,8 +110,9 @@ try {
     semanticIndexCount: 0, semanticIndexBytes: 0, eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0,
     wikiPageCount: 0, wikiBytes: 0, dreamBacklog: 0, channelPayloadCount: 0, channelPayloadBytes: 0,
     eligibleChannelPayloadCount: 0, canonicalHistoryAutomaticDeletion: false, pendingManagedCopyRetirements: 2, blockedManagedCopyRetirements: 1 }
+  const attachmentBytes = Buffer.from('a')
   const attachment = { id: '55555555-5555-4555-8555-555555555555', fileName: 'retirement-fixture.txt', kind: 'file',
-    mediaType: 'text/plain', previewable: false, byteLength: 1, sha256: '0'.repeat(64),
+    mediaType: 'text/plain', previewable: false, byteLength: attachmentBytes.length, sha256: createHash('sha256').update(attachmentBytes).digest('hex'),
     workspacePath: 'inbox/55555555-5555-4555-8555-555555555555/retirement-fixture.txt', createdAt: stamp }
   let staged = [], holdStagingRead = false, heldStagingRead = null
   await page.route('**/*', async route => {
@@ -145,7 +147,7 @@ try {
       conversation = { ...conversation, providerId: selected.providerId, providerName: selected.providerId === codexProviderId ? 'Fixture Codex' : 'Fixture provider', selectedModel: selected.model, reasoningEffort: selected.reasoningEffort }
       return route.fulfill({ json: conversation })
     }
-    if (pathname === `/api/conversations/${conversationId}/execution-scopes`) return route.fulfill({ json: { selectionRequired: false, scopes: [{ resumeRunId: 'run-a', kind: 'ordinary', createdAt: stamp }] } })
+    if (pathname === `/api/conversations/${conversationId}/execution-scopes`) return route.fulfill({ json: { selectionRequired: false, scopes: [{ resumeRunId: '50000000-0000-4000-8000-000000000001', kind: 'ordinary', createdAt: stamp }] } })
     if (pathname === `/api/conversations/${conversationId}/context-estimate`) {
       counts.push(request.postDataJSON())
       if (conversation.providerId === codexProviderId) return route.fulfill({ status: 503, json: { error: 'Native Codex exact counting is unavailable' } })
@@ -188,7 +190,16 @@ try {
       return route.fulfill({ json: invalidStorage ? { ...storage, canonicalHistoryAutomaticDeletion: true } : storage })
     }
     if (pathname === `/api/conversations/${conversationId}/attachments`) {
-      if (request.method() === 'POST') { staged = [attachment]; return route.fulfill({ status: 201, json: attachment }) }
+      if (request.method() === 'POST') {
+        const form = await new Request('http://owned-fixture.invalid/upload', { method: 'POST',
+          headers: { 'Content-Type': request.headers()['content-type'] }, body: request.postDataBuffer() }).formData()
+        const file = form.get('file')
+        assert.equal(file.name, attachment.fileName)
+        assert.equal(file.size, attachment.byteLength)
+        assert.equal(createHash('sha256').update(Buffer.from(await file.arrayBuffer())).digest('hex'), attachment.sha256)
+        staged = [attachment]
+        return route.fulfill({ status: 201, headers: { Location: `/api/conversations/${conversationId}/attachments/${attachment.id}` }, json: attachment })
+      }
       if (holdStagingRead) { holdStagingRead = false; heldStagingRead = route; return }
       return route.fulfill({ json: staged })
     }
@@ -214,7 +225,7 @@ try {
   await page.waitForTimeout(750)
   assert.equal(counts.length, before)
   checks.push('Identical durable SSE snapshots do not cancel or repeat exact counting')
-  await page.locator('.attachment-controls input[type="file"]').setInputFiles({ name: attachment.fileName, mimeType: 'text/plain', buffer: Buffer.from('a') })
+  await page.locator('.attachment-controls input[type="file"]').setInputFiles({ name: attachment.fileName, mimeType: 'text/plain', buffer: attachmentBytes })
   await page.getByRole('button', { name: 'Remove ' + attachment.fileName, exact: true }).click()
   await page.getByRole('alert').filter({ hasText: 'retirement acknowledgement unavailable' }).waitFor()
   assert.equal(await page.getByRole('button', { name: 'Remove ' + attachment.fileName, exact: true }).count(), 1)
@@ -416,7 +427,7 @@ try {
   // including an attachment inserted and removed after that read began.
   const staging = page.getByRole('list', { name: 'Files ready to send' })
   const upload = () => page.locator('input[type="file"]').setInputFiles({ name: attachment.fileName,
-    mimeType: 'text/plain', buffer: Buffer.from('x') })
+    mimeType: 'text/plain', buffer: attachmentBytes })
   holdStagingRead = true
   assert.ok(await page.evaluate(id => window.__invalidateConversation(id), conversationId) > 0)
   await assertEventually(() => Boolean(heldStagingRead))

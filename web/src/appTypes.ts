@@ -205,6 +205,14 @@ export type Conversation = {
   reasoningEffort: string | null
 }
 
+/** Canonical context choices for one owned conversation, read independently
+ * from its transcript. A missing read is not an empty or ordinary scope. */
+export type ExecutionScopes = {
+  conversationId: string
+  selectionRequired: boolean
+  scopes: { resumeRunId: string; createdAt: string; kind: 'ordinary' | 'isolated' }[]
+}
+
 export type Attachment = {
   id: string
   fileName: string

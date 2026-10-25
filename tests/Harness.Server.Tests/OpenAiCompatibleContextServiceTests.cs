@@ -730,6 +730,32 @@ public sealed class OpenAiCompatibleContextServiceTests
                 .Select(message => message.GetProperty("role").GetString()));
     }
 
+    [Theory]
+    [InlineData(400, "incompatible")]
+    [InlineData(422, "incompatible")]
+    [InlineData(500, "unavailable")]
+    [InlineData(503, "unavailable")]
+    [InlineData(200, "unavailable")]
+    [InlineData(0, "unavailable")]
+    public async Task VllmCompatibilityDoesNotPresentUnknownTransportOrMalformedDataAsUnsupported(int status, string expected)
+    {
+        var handler = new RecordingHandler((request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/v1/models")
+                return Task.FromResult(Json("""{"data":[{"id":"selected","max_model_len":8192}]}"""));
+            Assert.Equal("/prefix/tokenize", request.RequestUri.AbsolutePath);
+            if (status == 0) throw new HttpRequestException("Private transport details");
+            return Task.FromResult(status == 200 ? Json("""{"count":"invalid"}""")
+                : new HttpResponseMessage((HttpStatusCode)status));
+        });
+        var metadata = await CreateService(handler).GetVllmMetadataAsync(
+            Provider() with { Type = ProviderTypes.Vllm }, CancellationToken.None);
+        Assert.Equal(expected, metadata.Compatibility.Status);
+        Assert.Equal(8192, metadata.Capability.ContextMaximum);
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.DoesNotContain("Private transport details", metadata.Compatibility.Detail ?? "", StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task RuntimeSystemProbeUsesVllmTokenizeAndTreatsTemplateRejectionAsUnsupported()
     {
@@ -790,6 +816,54 @@ public sealed class OpenAiCompatibleContextServiceTests
         await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
             service.ProbeRuntimeSystemMessageAsync(
                 Provider(), isVllm: false, "llama.cpp", CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RuntimeSystemProbeRejectsNonObjectResponses(bool vllm, bool detokenize)
+    {
+        foreach (var json in new[] { "[]", "null", "true", "42", "\"provider data\"" })
+            await AssertInvalidProbeResponseAsync(vllm, detokenize, json);
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task RuntimeSystemProbeRejectsDuplicateFieldsBeforeCapabilityDecision(bool vllm, bool detokenize)
+    {
+        // This otherwise-valid response would attest either protocol. Duplicate
+        // fields must fail instead of granting or denying capability by order.
+        var prompt = "Harness runtime-system-message capability probe base instruction. "
+            + "[Harness runtime-system-message capability probe: late instruction] "
+            + "[Harness runtime-system-message capability probe: completed-tool instruction]";
+        var valid = JsonSerializer.Serialize(new { prompt, count = 1, tokens = new[] { 1 } });
+        foreach (var duplicate in new[]
+                 {
+                     ",\"prompt\":" + JsonSerializer.Serialize(prompt),
+                     ",\"count\":1", ",\"tokens\":[1]"
+                 })
+            await AssertInvalidProbeResponseAsync(vllm, detokenize, valid[..^1] + duplicate + "}");
+    }
+
+    private static async Task AssertInvalidProbeResponseAsync(bool vllm, bool detokenize, string json)
+    {
+        var paths = new List<string>();
+        var service = CreateService(new RecordingHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            paths.Add(path);
+            return Task.FromResult(Json(detokenize && path == "/prefix/tokenize"
+                ? "{\"count\":1,\"tokens\":[1]}" : json));
+        }));
+        var failure = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            service.ProbeRuntimeSystemMessageAsync(
+                Provider(), vllm, vllm ? "vLLM" : "llama.cpp", CancellationToken.None));
+        Assert.Contains("runtime-system-message capability", failure.Message);
+        Assert.Equal(detokenize ? ["/prefix/tokenize", "/prefix/detokenize"]
+            : new[] { vllm ? "/prefix/tokenize" : "/prefix/apply-template" }, paths);
     }
 
     [Fact]

@@ -177,6 +177,8 @@ builder.Services.AddSingleton<IHttpsAutomation>(sp =>
     sp.GetRequiredService<KubernetesHttpsAutomation>());
 builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
+builder.Services.AddSingleton<RunExecutionSettlement>();
+builder.Services.AddSingleton<ConversationDeletionSettlement>();
 builder.Services.AddSingleton<ConversationTurnAdmissionService>();
 builder.Services.AddSingleton<ConversationWakeSignal>();
 builder.Services.AddSingleton<ConversationWakeStore>();
@@ -191,6 +193,7 @@ builder.Services.AddHostedService<SubagentWorker>();
 builder.Services.AddHostedService<GoalLedgerPendingWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();
 builder.Services.AddHostedService<CronJobWorker>();
+builder.Services.AddHostedService<CronJobRetirementWorker>();
 builder.Services.AddHostedService<UserNotificationWorker>();
 builder.Services.AddSingleton<ExecJobWakeSignal>();
 var execScheduling = ExecJobSchedulingPolicy.Read(builder.Configuration);

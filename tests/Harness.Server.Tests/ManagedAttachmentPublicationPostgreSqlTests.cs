@@ -5,6 +5,7 @@ using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using NpgsqlTypes;
 using Xunit;
@@ -65,6 +66,310 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
             Assert.Equal(HttpStatusCode.OK, download.StatusCode);
             Assert.Equal(Fixture.Bytes, await download.Content.ReadAsByteArrayAsync());
         }
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FullSizeMultipartUploadSurvivesFreshOrKnownLegacyBoundAndRestart(bool legacyBound)
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"harness_attachment_limit_{Guid.NewGuid():N}";
+        await using var administrative = new NpgsqlConnection(administrativeConnectionString);
+        await administrative.OpenAsync(TestContext.Current.CancellationToken);
+        await using (var create = new NpgsqlCommand($"CREATE SCHEMA \"{schema}\"", administrative))
+            await create.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        try
+        {
+            var connectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+            { SearchPath = $"{schema},public", Pooling = false }.ConnectionString;
+            var identityKey = $"attachment-limit-{Guid.NewGuid():N}";
+            await using var fixture = await Fixture.CreateAsync("upload", connectionString, identityKey);
+            if (legacyBound)
+            {
+                await using var legacy = await fixture.OpenAsync();
+                await using var oldBound = new NpgsqlCommand("""
+                    ALTER TABLE message_attachments DROP CONSTRAINT message_attachments_byte_length_check;
+                    ALTER TABLE message_attachments ADD CONSTRAINT message_attachments_byte_length_check
+                        CHECK (byte_length BETWEEN 0 AND 10485760);
+                    """, legacy);
+                await oldBound.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
+            var configuration = PostgresTestSupport.Configuration(connectionString, identityKey, "Attachment limit fixture");
+            await DatabaseInitializer.InitializeAsync(configuration, TestContext.Current.CancellationToken);
+            await DatabaseInitializer.InitializeAsync(configuration, TestContext.Current.CancellationToken);
+            await using var factory = new DatabaseApplicationFactory(connectionString,
+                new(fixture.Identity.OwnerUserId, "Attachment limit fixture"), fixture.Workspace);
+            using var client = factory.CreateClient();
+            var payload = new byte[checked((int)AttachmentLimits.MaxFileBytes)];
+            Array.Fill(payload, (byte)0x5a);
+            payload[0] = 0;
+            payload[^1] = 0xff;
+            var expectedHash = SHA256.HashData(payload);
+            using var body = new MultipartFormDataContent();
+            using var content = new ByteArrayContent(payload);
+            content.Headers.ContentType = new("application/octet-stream");
+            body.Add(content, "file", "full-size.bin");
+            using var response = await client.PostAsync(
+                $"/api/conversations/{fixture.Identity.ConversationId}/attachments", body,
+                TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+            var receipt = (await response.Content.ReadFromJsonAsync<AttachmentResponse>(
+                TestContext.Current.CancellationToken))!;
+            Assert.Equal(AttachmentLimits.MaxFileBytes, receipt.ByteLength);
+            Assert.Equal(Convert.ToHexString(expectedHash).ToLowerInvariant(), receipt.Sha256);
+            Assert.Equal($"/api/conversations/{fixture.Identity.ConversationId}/attachments/{receipt.Id}",
+                response.Headers.Location?.OriginalString);
+            var workspace = factory.Services.GetRequiredService<WorkspaceSettings>()
+                .EnsureAgentWorkspace(fixture.Identity.AgentId);
+            await using (var saved = File.OpenRead(System.IO.Path.Combine(workspace, receipt.WorkspacePath)))
+            {
+                Assert.Equal(AttachmentLimits.MaxFileBytes, saved.Length);
+                Assert.Equal(expectedHash, await SHA256.HashDataAsync(saved, TestContext.Current.CancellationToken));
+            }
+            await using var verify = await fixture.OpenAsync();
+            await using (var beyond = new NpgsqlCommand("""
+                UPDATE message_attachments SET byte_length=byte_length+1,
+                    content=content||decode('00','hex'), sha256=sha256(content||decode('00','hex'))
+                WHERE id=@id;
+                """, verify))
+            {
+                beyond.Parameters.AddWithValue("id", receipt.Id);
+                var failure = await Assert.ThrowsAsync<PostgresException>(() => beyond.ExecuteNonQueryAsync());
+                Assert.Equal(PostgresErrorCodes.CheckViolation, failure.SqlState);
+                Assert.Equal("message_attachments_byte_length_check", failure.ConstraintName);
+            }
+            await using var persisted = new NpgsqlCommand("""
+                SELECT byte_length,octet_length(content),sha256,sha256(content)
+                FROM message_attachments WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation;
+                """, verify);
+            persisted.Parameters.AddWithValue("id", receipt.Id);
+            persisted.Parameters.AddWithValue("owner", fixture.Identity.OwnerUserId);
+            persisted.Parameters.AddWithValue("conversation", fixture.Identity.ConversationId);
+            await using var reader = await persisted.ExecuteReaderAsync(TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(AttachmentLimits.MaxFileBytes, reader.GetInt64(0));
+            Assert.Equal(payload.Length, reader.GetInt32(1));
+            Assert.Equal(expectedHash, reader.GetFieldValue<byte[]>(2));
+            Assert.Equal(expectedHash, reader.GetFieldValue<byte[]>(3));
+            Assert.False(await reader.ReadAsync(TestContext.Current.CancellationToken));
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE", administrative);
+            await drop.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task MultipartUploadAndAgentDeletionSerializeWithoutReversingParentLocks(
+        bool deleteFirst, bool abortUpload)
+    {
+        await using var fixture = await Fixture.CreateAsync("upload");
+        await using (var setup = await fixture.OpenAsync())
+        await using (var idle = new NpgsqlCommand("""
+            UPDATE runs SET status='succeeded',completed_at=clock_timestamp()
+            WHERE conversation_id=@conversation;
+            """, setup))
+        {
+            idle.Parameters.AddWithValue("conversation", fixture.Identity.ConversationId);
+            Assert.Equal(1, await idle.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
+        }
+        var application = $"upload-delete-order-{Guid.NewGuid():N}";
+        // Keep the fixture's two named HTTP sessions bounded to this test.
+        var requestConnection = new NpgsqlConnectionStringBuilder(fixture.ConnectionString)
+        { ApplicationName = application, Pooling = false }.ConnectionString;
+        var nativeBoundary = new PublicationOrderRuntime(deleteFirst);
+        await using var factory = new DatabaseApplicationFactory(requestConnection,
+            new(fixture.Identity.OwnerUserId, "Upload deletion fixture"), fixture.Workspace, services =>
+            {
+                services.RemoveAll<IExecRuntime>();
+                services.AddSingleton<IExecRuntime>(nativeBoundary);
+            });
+        using var client = factory.CreateClient();
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        using var uploadCancellation = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+        await using var holding = await fixture.OpenAsync();
+        await using var gate = await holding.BeginTransactionAsync(deadline.Token);
+        if (!deleteFirst)
+        {
+            await using var block = new NpgsqlCommand("SELECT id FROM conversations WHERE id=@id FOR UPDATE", holding, gate);
+            block.Parameters.AddWithValue("id", fixture.Identity.ConversationId);
+            Assert.IsType<Guid>(await block.ExecuteScalarAsync(deadline.Token));
+        }
+        using var body = new MultipartFormDataContent();
+        using var bytes = new ByteArrayContent(Fixture.Bytes);
+        bytes.Headers.ContentType = new("text/plain");
+        body.Add(bytes, "file", "ordered-upload.txt");
+        Task<HttpResponseMessage>? upload = null;
+        Task<HttpResponseMessage>? deletion = null;
+        var released = false;
+        Exception? primary = null;
+        try
+        {
+            int uploadPid;
+            if (deleteFirst)
+            {
+                deletion = client.DeleteAsync($"/api/agents/{fixture.Identity.AgentId}", deadline.Token);
+                // The native handoff follows phase one's committed/disposed
+                // transaction. Block phase TWO's agent admission before the
+                // upload queues behind it; a phase-one lock does not order the
+                // eventual DELETE after the intentional unlocked native gap.
+                await nativeBoundary.Entered.Task.WaitAsync(deadline.Token);
+                await using (var block = new NpgsqlCommand("SELECT id FROM agents WHERE id=@id FOR UPDATE", holding, gate))
+                {
+                    block.Parameters.AddWithValue("id", fixture.Identity.AgentId);
+                    Assert.IsType<Guid>(await block.ExecuteScalarAsync(deadline.Token));
+                }
+                nativeBoundary.Release.TrySetResult();
+                var deletingPid = await WaitForPublicationLockAsync(fixture.ConnectionString, application, 0, deadline.Token);
+                upload = client.PostAsync($"/api/conversations/{fixture.Identity.ConversationId}/attachments", body, uploadCancellation.Token);
+                uploadPid = await WaitForPublicationLockAsync(fixture.ConnectionString, application, deletingPid, deadline.Token);
+            }
+            else
+            {
+                upload = client.PostAsync($"/api/conversations/{fixture.Identity.ConversationId}/attachments", body, uploadCancellation.Token);
+                uploadPid = await WaitForPublicationLockAsync(fixture.ConnectionString, application, 0, deadline.Token);
+                deletion = client.DeleteAsync($"/api/agents/{fixture.Identity.AgentId}", deadline.Token);
+                _ = await WaitForPublicationLockAsync(fixture.ConnectionString, application, uploadPid, deadline.Token);
+            }
+            if (abortUpload)
+            {
+                uploadCancellation.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => upload.WaitAsync(deadline.Token));
+                // A cancelled client receipt is insufficient: wait until the
+                // server's transaction has actually released its row locks.
+                await WaitForPublicationTransactionsEndAsync(fixture.ConnectionString, application, deadline.Token, uploadPid);
+            }
+            await gate.RollbackAsync(deadline.Token);
+            released = true;
+            using var deleted = await deletion.WaitAsync(deadline.Token);
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+            if (!abortUpload)
+            {
+                using var uploaded = await upload.WaitAsync(deadline.Token);
+                Assert.Equal(deleteFirst ? HttpStatusCode.NotFound : HttpStatusCode.Created, uploaded.StatusCode);
+                if (deleteFirst) Assert.Null(uploaded.Headers.Location);
+                else
+                {
+                    var receipt = (await uploaded.Content.ReadFromJsonAsync<AttachmentResponse>(deadline.Token))!;
+                    Assert.Equal($"/api/conversations/{fixture.Identity.ConversationId}/attachments/{receipt.Id}",
+                        uploaded.Headers.Location?.OriginalString);
+                    Assert.Equal(Fixture.Bytes.LongLength, receipt.ByteLength);
+                    Assert.Equal(Convert.ToHexString(SHA256.HashData(Fixture.Bytes)).ToLowerInvariant(), receipt.Sha256);
+                    Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(System.IO.Path.Combine(
+                        fixture.Workspace, fixture.Identity.AgentId.ToString("D"), receipt.WorkspacePath), deadline.Token));
+                }
+            }
+            Assert.Equal(0L, await fixture.ConversationAttachmentCountAsync());
+            if (abortUpload || deleteFirst)
+                Assert.DoesNotContain(Directory.EnumerateFiles(fixture.Workspace, "*", SearchOption.AllDirectories),
+                    path => path.Contains(System.IO.Path.DirectorySeparatorChar + "inbox" + System.IO.Path.DirectorySeparatorChar,
+                        StringComparison.Ordinal));
+        }
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            nativeBoundary.Release.TrySetResult();
+            var failures = new List<Exception>();
+            if (!released)
+            {
+                try
+                {
+                    using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                    await gate.RollbackAsync(cleanup.Token);
+                }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            try { uploadCancellation.Cancel(); }
+            catch (Exception failure) { failures.Add(failure); }
+            foreach (var request in new[] { upload, deletion }.OfType<Task<HttpResponseMessage>>())
+            {
+                try { using var response = await request.WaitAsync(TimeSpan.FromSeconds(15)); }
+                catch (OperationCanceledException) when (ReferenceEquals(request, upload) && uploadCancellation.IsCancellationRequested) { }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            try
+            {
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                await WaitForPublicationTransactionsEndAsync(fixture.ConnectionString, application, cleanup.Token);
+            }
+            catch (Exception failure) { failures.Add(failure); }
+            if (failures.Count > 0)
+            {
+                if (primary is not null) failures.Insert(0, primary);
+                throw new AggregateException("Upload/deletion fixture and owned request cleanup failed.",
+                    failures);
+            }
+        }
+    }
+
+    private sealed class PublicationOrderRuntime(bool holdCatalogue) : IExecRuntime
+    {
+        private readonly IExecRuntime noAdmission = new NoopExecRuntime();
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ExecFileFence? FileExecutionFence => noAdmission.FileExecutionFence;
+        public async Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken token)
+        {
+            Entered.TrySetResult();
+            if (holdCatalogue) await Release.Task.WaitAsync(token);
+            return await noAdmission.GetPlaywrightOwnershipAsync(token);
+        }
+        public Task<ExecTool.ExecResult> ExecuteAsync(Guid agent, Guid run, string command, TimeSpan timeout,
+            Guid execution, CancellationToken token) => noAdmission.ExecuteAsync(agent, run, command, timeout, execution, token);
+        public Task<InteractiveResult> ExecuteInteractiveAsync(Guid agent, Guid run, ExecInteractiveTool.Arguments args,
+            int? limit, CancellationToken token) => noAdmission.ExecuteInteractiveAsync(agent, run, args, limit, token);
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agent, Guid run, Guid conversation,
+            PlaywrightPageTool.Arguments args, CancellationToken token) => noAdmission.ExecutePlaywrightAsync(agent, run, conversation, args, token);
+        public Task<InteractiveResult> ReadInteractiveAsync(Guid agent, Guid run, Guid session, long offset,
+            int seconds, CancellationToken token) => noAdmission.ReadInteractiveAsync(agent, run, session, offset, seconds, token);
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agent, Guid run,
+            CancellationToken token) => noAdmission.ListInteractiveSessionsAsync(agent, run, token);
+        public Task CloseInteractiveSessionsAsync(Guid agent, Guid run, CancellationToken token) => noAdmission.CloseInteractiveSessionsAsync(agent, run, token);
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken token) => noAdmission.CloseAllInteractiveSessionsAsync(token);
+    }
+
+    private static async Task<int> WaitForPublicationLockAsync(string connectionString,
+        string application, int excludedPid, CancellationToken token)
+    {
+        await using var observer = new NpgsqlConnection(connectionString);
+        await observer.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+              AND application_name=@application AND pid<>@excluded AND wait_event_type='Lock'
+              AND (query LIKE '%FROM agents%' OR query LIKE '%FROM conversations%'
+                   OR query LIKE '%INSERT INTO message_attachments%')
+            ORDER BY pid LIMIT 1;
+            """, observer);
+        command.Parameters.AddWithValue("application", application);
+        command.Parameters.AddWithValue("excluded", excludedPid);
+        while (true)
+        {
+            if (await command.ExecuteScalarAsync(token) is int pid) return pid;
+            await Task.Delay(10, token);
+        }
+    }
+
+    private static async Task WaitForPublicationTransactionsEndAsync(string connectionString,
+        string application, CancellationToken token, int? pid = null)
+    {
+        await using var observer = new NpgsqlConnection(connectionString);
+        await observer.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT NOT EXISTS(SELECT 1 FROM pg_stat_activity
+              WHERE application_name=@application AND (@pid IS NULL OR pid=@pid)
+              AND (state='active' OR state LIKE 'idle in transaction%'));
+            """, observer);
+        command.Parameters.AddWithValue("application", application);
+        command.Parameters.Add(new NpgsqlParameter("pid", NpgsqlDbType.Integer)
+        { Value = pid.HasValue ? pid.Value : DBNull.Value });
+        while (await command.ExecuteScalarAsync(token) is not true) await Task.Delay(10, token);
     }
 
     [PostgreSqlTheory]
@@ -271,11 +576,12 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
         internal string Path => System.IO.Path.Combine(Workspace, Identity.WorkspacePath);
         internal AttachmentPublicationIdentity Identity => identity;
 
-        internal static async Task<Fixture> CreateAsync(string source)
+        internal static async Task<Fixture> CreateAsync(string source,
+            string? isolatedConnectionString = null, string? identityKey = null)
         {
-            var cs = PostgreSqlFactAttribute.ConnectionString!;
+            var cs = isolatedConnectionString ?? PostgreSqlFactAttribute.ConnectionString!;
             var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
-                cs, $"managed-publication-{Guid.NewGuid():N}", "Managed publication fixture"));
+                cs, identityKey ?? $"managed-publication-{Guid.NewGuid():N}", "Managed publication fixture"));
             var root = Directory.CreateTempSubdirectory("harness-managed-publication-");
             var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
             var tool = Guid.NewGuid(); var channelEvent = Guid.NewGuid(); var attachment = Guid.NewGuid();

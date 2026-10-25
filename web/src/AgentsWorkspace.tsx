@@ -11,6 +11,7 @@ import {
   removeAgentFromComposerSession,
   removeConversationsFromComposerSession,
   summarizeAgentUnsentWork,
+  type PendingAttachmentWork,
 } from './unsentWork.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
@@ -36,11 +37,12 @@ type AgentsWorkspaceProps = {
   /** Read for the deletion warning only while the view is shown. */
   conversations: Conversation[]
   composerSession: ComposerSessionState
+  pendingAttachmentWork: PendingAttachmentWork | null
 }
 
 /** Agent directory, creation and editing. Drafts survive switching views. */
 export const AgentsWorkspace = memo(function AgentsWorkspace({
-  active, controls, agents, loadingAgents, agentMutations, conversations, composerSession,
+  active, controls, agents, loadingAgents, agentMutations, conversations, composerSession, pendingAttachmentWork,
 }: AgentsWorkspaceProps) {
   const {
     selectedAgentIdRef: chatAgentIdRef, conversationsRef, composerSessionRef, agentMutationsRef, setAgents,
@@ -252,12 +254,12 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const agentDeletionWarning = useMemo(() => {
     if (!active || !editingAgent) return ''
     const localSummary = summarizeAgentUnsentWork(composerSession, editingAgent.id,
-      conversations.filter((conversation) => conversation.agentId === editingAgent.id))
+      conversations.filter((conversation) => conversation.agentId === editingAgent.id), pendingAttachmentWork)
     const localDescription = localSummary.conversationCount === 0
       ? 'No local drafts or queued turns are known for this agent.'
       : `${localSummary.conversationCount} ${localSummary.conversationCount === 1 ? 'conversation has' : 'conversations have'} local unsent work: ${describeLocalUnsentWork(localSummary)} That local unsent work will also be permanently deleted from this tab.`
     return `Permanently delete agent “${editingAgent.name}” and all of its conversations and history? ${localDescription} This cannot be undone.`
-  }, [active, composerSession, conversations, editingAgent])
+  }, [active, composerSession, conversations, editingAgent, pendingAttachmentWork])
 
   if (!active) return null
   return (

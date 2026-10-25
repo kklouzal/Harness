@@ -1,22 +1,17 @@
 import { memo, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
-import type { Attachment, Run } from './appTypes.ts'
+import type { Attachment, ExecutionScopes, Run } from './appTypes.ts'
 import { shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
 import { AttachmentInlineMedia, ConfirmButton, attachmentKindLabel, compactByteCount } from './AppPrimitives.tsx'
 
-export type ExecutionScopes = {
-  conversationId: string
-  selectionRequired: boolean
-  scopes: { resumeRunId: string; createdAt: string; kind: 'ordinary' | 'isolated' }[]
-}
-
 type ChatComposerProps = {
   selectedConversationId: string | null
   messageLabel: string
   messageContent: string
   executionScopes: ExecutionScopes | null
+  executionScopesReady: boolean
   resumeRuns: Record<string, string>
   editedQueuedTurn: QueuedTurn | null
   queuedTurns: QueuedTurn[]
@@ -53,7 +48,7 @@ type ChatComposerProps = {
 /** The selected conversation's composer and local turn queue. Memoized so
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
-  selectedConversationId, messageLabel, messageContent, executionScopes, resumeRuns, editedQueuedTurn,
+  selectedConversationId, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
   queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
   attachmentError, attachmentInputRef, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
@@ -258,7 +253,7 @@ export const ChatComposer = memo(function ChatComposer({
           title="Summarize older conversation history using the current provider settings."
           type="button"
         >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
-        <button className="message-submit" disabled={clearingContext || manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+        <button className="message-submit" disabled={!executionScopesReady && !editedQueuedTurn || clearingContext || manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
           {editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
         </button>
       </div>

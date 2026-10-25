@@ -282,7 +282,7 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
 
     internal static object PreparationFailure(string path, Exception exception)
     {
-        var cleanup = exception.Data["VideoSnapshotCleanupFailure"] as Exception;
+        var cleanup = MediaPreparationFailure.ReadCleanup(exception);
         return new
         {
             workspace_path = path,
@@ -290,8 +290,8 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
             error_type = exception.GetType().Name,
             error = TextBounds.BoundDiagnostic(exception.Message, 500),
             captured_file_retained = true,
-            cleanup_error_type = cleanup?.GetType().Name,
-            cleanup_error = cleanup is null ? null : TextBounds.BoundDiagnostic(cleanup.Message, 500)
+            cleanup_error_type = cleanup?.ErrorType,
+            cleanup_error = cleanup?.Error
         };
     }
 

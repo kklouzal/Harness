@@ -594,16 +594,18 @@ internal sealed class ProviderCompactionService
             if (root.TryGetProperty("content_truncated", out var truncated)
                 && truncated.ValueKind == JsonValueKind.True
                 && root.TryGetProperty("next_byte", out var nextByte)
+                && nextByte.ValueKind == JsonValueKind.Number
                 && nextByte.TryGetInt64(out var next)
                 && root.TryGetProperty("metadata", out var metadata)
                 && metadata.ValueKind == JsonValueKind.Object
                 && metadata.TryGetProperty("sha256", out var sha)
-                && sha.ValueKind == JsonValueKind.String
+                && TryReadSentinelText(sha, out var hash)
                 && metadata.TryGetProperty("size_bytes", out var size)
+                && size.ValueKind == JsonValueKind.Number
                 && size.TryGetInt64(out var total))
             {
                 sentinels.Add(
-                    $"[HARNESS_TRUNCATED sha256={sha.GetString()} " +
+                    $"[HARNESS_TRUNCATED sha256={hash} " +
                     $"next_start_byte={next} total_bytes={total}]");
             }
             AddSpill("stdout", root, sentinels);
@@ -620,11 +622,30 @@ internal sealed class ProviderCompactionService
             if (!root.TryGetProperty($"{stream}_spilled", out var spilled)
                 || spilled.ValueKind != JsonValueKind.True
                 || !root.TryGetProperty($"{stream}_spill_path", out var path)
-                || path.ValueKind != JsonValueKind.String
+                || !TryReadSentinelText(path, out var relativePath)
                 || !root.TryGetProperty($"{stream}_bytes", out var bytes)
+                || bytes.ValueKind != JsonValueKind.Number
                 || !bytes.TryGetInt64(out var total)) return;
             sentinels.Add(
-                $"[HARNESS_SPILL path={path.GetString()} offset=0 total_bytes={total}]");
+                $"[HARNESS_SPILL path={relativePath} offset=0 total_bytes={total}]");
+        }
+
+        static bool TryReadSentinelText(JsonElement value, out string? text)
+        {
+            text = null;
+            if (value.ValueKind != JsonValueKind.String) return false;
+            try
+            {
+                text = value.GetString();
+                return true;
+            }
+            catch (InvalidOperationException)
+            {
+                // Historical stdout can be arbitrary JSON. Parsing may defer an
+                // invalid escaped surrogate until this string is decoded; that
+                // receipt lookalike stays source data, not an integrity marker.
+                return false;
+            }
         }
     }
 

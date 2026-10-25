@@ -451,7 +451,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             _workspaceRoot,
             Guid.NewGuid(),
             Parse("{\"action\":\"upload\",\"paths\":[\"missing.txt\"]}"),
-            default);
+            default, () => throw new InvalidOperationException("Owner factory must not run for missing input."));
 
         Assert.Equal("execution_failed", result.Status);
         Assert.Contains("safely open workspace path", result.Error,
@@ -744,6 +744,136 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal("succeeded", (await perConversation.ExecuteAsync(
             firstAgent, firstConversation,
             Parse("{\"action\":\"open\",\"session\":\"three\"}"), default)).Status);
+    }
+
+    [Fact]
+    public async Task ScopedBrowserCleanupFencesOldAdmissionsAndPreservesOtherConversations()
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        var calls = new List<(Guid Conversation, string Action)>();
+        Task<PlaywrightPageResult> Run(string _, Guid conversation, PlaywrightPageTool.Arguments arguments, CancellationToken __)
+        {
+            calls.Add((conversation, arguments.Action));
+            return Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments), null, null));
+        }
+        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+            startSweeper: false, runner: Run, executionScopes: scopes);
+        var agent = Guid.NewGuid();
+        var selected = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var fence = scopes.State().Fence;
+        await manager.ExecuteAsync(agent, selected, Parse("{\"action\":\"open\"}"), default, fence, run);
+        await manager.ExecuteAsync(agent, other, Parse("{\"action\":\"open\"}"), default, fence, run);
+        var stale = manager.CaptureAdmission(agent, selected, fence, run);
+        var captured = manager.GetOwnership(fence);
+        var closed = await manager.CloseManagedScopeAsync(agent, selected, fence,
+            captured.Owners.Where(item => item.ConversationId == selected).ToArray(), default);
+        Assert.True(closed.ControlAdmitted);
+        Assert.True(closed.SettlementConfirmed);
+        Assert.True(closed.ResourcesRetired);
+        Assert.Equal(1, closed.OwnersObserved);
+        Assert.Null(closed.Error);
+        Assert.Single(calls, item => item.Conversation == selected && item.Action == "close");
+        Assert.DoesNotContain(calls, item => item.Conversation == other && item.Action == "close");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ExecuteAsync(agent, selected,
+            Parse("{\"action\":\"open\"}"), default, fence, run, admission: stale));
+        manager.AdvanceAdmissionGeneration(fence); // An idempotent generation read cannot revive old admissions.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ExecuteAsync(agent, selected,
+            Parse("{\"action\":\"open\"}"), default, fence, run, admission: stale));
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, other,
+            Parse("{\"action\":\"reload\"}"), default, fence, run)).Status);
+        Assert.DoesNotContain(manager.GetOwnership(fence).Owners, item => item.ConversationId == selected);
+        await Assert.ThrowsAsync<ArgumentException>(() => manager.CloseManagedScopeAsync(
+            agent, Guid.NewGuid(), fence, [], default));
+    }
+
+    [Fact]
+    public async Task ScopeCleanupJoinsARegisteredOperationAndBlocksRacingAdmissions()
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        async Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken token)
+        {
+            if (arguments.Action == "open") { entered.TrySetResult(); await release.Task.WaitAsync(token); }
+            return new("succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null);
+        }
+        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+            startSweeper: false, runner: Run, executionScopes: scopes);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var fence = scopes.State().Fence;
+        var opening = manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"open\"}"), default, fence, run);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var captured = manager.GetOwnership(fence);
+        var reserved = Assert.Single(captured.Owners);
+        Assert.True(reserved.HasActiveOperations);
+        Assert.False(reserved.HasNativeOwner);
+        Assert.False(reserved.SettlementConfirmed);
+        var closing = manager.CloseManagedScopeAsync(agent, conversation, fence, captured.Owners, default);
+        try
+        {
+            Assert.False(closing.IsCompleted);
+            Assert.True(Assert.Single(manager.GetOwnership(fence).Owners).CleanupInProgress);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ExecuteAsync(agent, conversation,
+                Parse("{\"action\":\"open\",\"session\":\"racing\"}"), default, fence, run));
+        }
+        finally { release.TrySetResult(); }
+        await opening;
+        var result = await closing;
+        Assert.True(result.SettlementConfirmed);
+        Assert.True(result.ResourcesRetired);
+        Assert.True(result.ControlAdmitted);
+        Assert.Equal(1, result.OwnersObserved);
+        var status = await manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"status\"}"), default, fence, run);
+        Assert.False(status.Result!.Value.GetProperty("open").GetBoolean());
+    }
+
+    [Fact]
+    public async Task OwnershipSnapshotRejectsNewTargetActivityAndSlotReplacementWithoutBlockingOtherConversations()
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        var closes = new List<Guid>();
+        Task<PlaywrightPageResult> Run(string _, Guid conversation, PlaywrightPageTool.Arguments arguments, CancellationToken __)
+        {
+            if (arguments.Action == "close") closes.Add(conversation);
+            return Task.FromResult(new PlaywrightPageResult("succeeded", arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments), null, null));
+        }
+        await using var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+            startSweeper: false, runner: Run, executionScopes: scopes);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var fence = scopes.State().Fence;
+        await manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"open\"}"), default, fence, run);
+        var original = manager.GetOwnership(fence);
+        // Capture invalidates a pending old close even before the new alias or
+        // action has acquired a resident slot or sent a CLI request.
+        var admitted = manager.CaptureAdmission(agent, conversation, fence, run);
+        var rejected = await manager.CloseManagedScopeAsync(agent, conversation, fence, original.Owners, default);
+        Assert.False(rejected.ControlAdmitted);
+        Assert.False(rejected.SettlementConfirmed);
+        Assert.Empty(closes);
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"reload\"}"), default, fence, run, admission: admitted)).Status);
+        var fresh = manager.GetOwnership(fence);
+        await manager.ExecuteAsync(agent, other, Parse("{\"action\":\"open\"}"), default, fence, run);
+        var closed = await manager.CloseManagedScopeAsync(agent, conversation, fence, fresh.Owners, default);
+        Assert.True(closed.ControlAdmitted);
+        Assert.True(closed.ResourcesRetired);
+        Assert.Equal([conversation], closes);
+        await manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"open\"}"), default, fence, run);
+        var replacement = manager.GetOwnership(fence).Owners.Single(item => item.ConversationId == conversation);
+        Assert.NotEqual(Assert.Single(original.Owners).SlotId, replacement.SlotId);
+        var obsolete = await manager.CloseManagedScopeAsync(agent, conversation, fence, fresh.Owners, default);
+        Assert.False(obsolete.ControlAdmitted);
+        Assert.Single(closes);
+        Assert.Contains(manager.GetOwnership(fence).Owners, item => item.ConversationId == other);
     }
 
     [Fact]

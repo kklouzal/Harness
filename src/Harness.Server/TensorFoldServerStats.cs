@@ -128,6 +128,7 @@ internal sealed class TensorFoldServerStatsReader(
         ArgumentNullException.ThrowIfNull(provider);
         if (provider.Type != ProviderTypes.TensorFold)
             throw new ArgumentException("Server statistics are read only from TensorFold providers.", nameof(provider));
+        cancellationToken.ThrowIfCancellationRequested();
         var root = TensorFoldEndpoint.Root(provider);
         var key = root.AbsoluteUri;
         Task<Fetched> fetch;
@@ -144,18 +145,25 @@ internal sealed class TensorFoldServerStatsReader(
             }
             else
             {
+                if (existing is null && entries.Count >= MaximumEndpoints)
+                {
+                    // Pending shared requests own their slot through completion,
+                    // even after every caller stops observing. Evict only a
+                    // completed reading; saturation is unknown advisory state.
+                    var victim = order.First;
+                    while (victim is not null && !entries[victim.Value].Fetch.IsCompleted)
+                        victim = victim.Next;
+                    if (victim is null)
+                        return new(TensorFoldStatsAvailability.Unavailable, clock.GetUtcNow());
+                    order.Remove(victim);
+                    entries.Remove(victim.Value);
+                }
                 if (existing is not null) order.Remove(existing.OrderNode);
                 var previous = existing?.Fetch is { IsCompletedSuccessfully: true } completed
                     ? completed.Result.Reading.Availability : (TensorFoldStatsAvailability?)null;
                 // Shared by every waiter: a cancelled caller must not cancel it.
                 fetch = FetchAsync(root, previous);
                 entries[key] = new(fetch, order.AddLast(key));
-                while (entries.Count > MaximumEndpoints)
-                {
-                    var oldest = order.First!;
-                    order.RemoveFirst();
-                    entries.Remove(oldest.Value);
-                }
             }
         }
         return (await fetch.WaitAsync(cancellationToken)).Reading;
@@ -249,9 +257,13 @@ internal sealed class TensorFoldServerStatsReader(
     private static (TensorFoldStatsAvailability, TensorFoldServerStats?, string?) ParseCore(JsonElement root)
     {
         if (root.ValueKind != JsonValueKind.Object) throw new StatsFormatException("not a JSON object");
-        if (Optional(root, "object") is { } kind
-            && (kind.ValueKind != JsonValueKind.String || kind.GetString() != "tensorfold.stats"))
-            throw new StatsFormatException("unexpected object type");
+        if (Optional(root, "object") is { } kind)
+        {
+            string? name = null;
+            try { if (kind.ValueKind == JsonValueKind.String) name = kind.GetString(); }
+            catch (InvalidOperationException) { } // malformed escaped text is an invalid reading
+            if (name != "tensorfold.stats") throw new StatsFormatException("unexpected object type");
+        }
         if (Optional(root, "schema_version") is not { ValueKind: JsonValueKind.Number } version
             || !version.TryGetInt32(out var schema))
             throw new StatsFormatException("missing schema_version");

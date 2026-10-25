@@ -148,7 +148,7 @@ public sealed class RuntimeLifecyclePostgreSqlTests
         }
         public Task<ExecTool.ExecResult> ExecuteAsync(Guid a, Guid runId, string c, TimeSpan t, Guid e, CancellationToken token) => throw new NotSupportedException();
         public Task<InteractiveResult> ExecuteInteractiveAsync(Guid a, Guid r, ExecInteractiveTool.Arguments args, int? limit, CancellationToken token) => throw new NotSupportedException();
-        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid a, Guid c, PlaywrightPageTool.Arguments args, CancellationToken token) => throw new NotSupportedException();
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid a, Guid runId, Guid c, PlaywrightPageTool.Arguments args, CancellationToken token) => throw new NotSupportedException();
         public Task<InteractiveResult> ReadInteractiveAsync(Guid a, Guid r, Guid s, long o, int w, CancellationToken token) => throw new NotSupportedException();
         public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid a, Guid r, CancellationToken token) => throw new NotSupportedException();
         public Task CloseInteractiveSessionsAsync(Guid a, Guid r, CancellationToken token) => throw new NotSupportedException();

@@ -831,11 +831,12 @@ internal static class ExecTool
         string Tmpdir,
         string TmuxTmpdir);
 
-    private sealed class BoundedUtf8Capture(
+    internal sealed class BoundedUtf8Capture(
         int maxBytes,
         string workspace,
         string outputDirectory,
-        string fileName) : IDisposable
+        string fileName,
+        Func<WorkspaceFileSystem.DirectoryHandle, FileStream>? spillFactory = null) : IDisposable
     {
         private readonly MemoryStream _bytes = new(maxBytes);
         private FileStream? _spill;
@@ -850,6 +851,7 @@ internal static class ExecTool
             CancellationToken cancellationToken = default)
         {
             var buffer = new byte[8_192];
+            Exception? copyFailure = null;
             try
             {
                 while (true)
@@ -873,7 +875,7 @@ internal static class ExecTool
                         {
                             using var parent = WorkspaceFileSystem.OpenParent(
                                 workspace, RelativePath, createParents: true);
-                            _spill = parent.CreateNewFile(parent.FileName, bufferSize: 8_192);
+                            _spill = CreateSpill(parent);
                             _bytes.Position = 0;
                             await _bytes.CopyToAsync(_spill, CancellationToken.None);
                             if (read > remaining)
@@ -887,12 +889,8 @@ internal static class ExecTool
                         }
                         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                         {
-                            _spillError = Bound($"Full output could not be preserved: {exception.Message}", MaxErrorLength);
-                            if (_spill is not null)
-                            {
-                                await _spill.DisposeAsync();
-                                _spill = null;
-                            }
+                            RecordSpillFailure("Full output could not be preserved", exception,
+                                await CloseSpillAsync());
                         }
                     }
                     else if (_spill is not null)
@@ -904,30 +902,39 @@ internal static class ExecTool
                         }
                         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                         {
-                            _spillError = Bound($"Full output preservation failed: {exception.Message}", MaxErrorLength);
-                            await _spill.DisposeAsync();
-                            _spill = null;
+                            RecordSpillFailure("Full output preservation failed", exception,
+                                await CloseSpillAsync());
                         }
                     }
                 }
+            }
+            catch (Exception exception)
+            {
+                copyFailure = exception;
+                throw;
             }
             finally
             {
                 if (_spill is not null)
                 {
+                    Exception? flushFailure = null;
                     try
                     {
                         await _spill.FlushAsync(CancellationToken.None);
-                        await _spill.DisposeAsync();
                     }
-                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    catch (Exception exception)
                     {
-                        _spillError = Bound($"Full output finalization failed: {exception.Message}", MaxErrorLength);
+                        flushFailure = exception;
                     }
-                    finally
+                    var closeFailure = await CloseSpillAsync();
+                    if (copyFailure is not null && (flushFailure is not null || closeFailure is not null))
                     {
-                        _spill = null;
+                        var failures = new List<Exception> { copyFailure };
+                        if (flushFailure is not null) failures.Add(flushFailure);
+                        if (closeFailure is not null) failures.Add(closeFailure);
+                        throw new AggregateException("Output capture and spill finalization failed.", failures);
                     }
+                    RecordSpillFailure("Full output finalization failed", flushFailure, closeFailure);
                 }
             }
         }
@@ -947,18 +954,27 @@ internal static class ExecTool
                 if (!_previewSpillAttempted)
                 {
                     _previewSpillAttempted = true;
+                    Exception? writeFailure = null;
+                    Exception? closeFailure = null;
+                    FileStream? spill = null;
                     try
                     {
                         using var parent = WorkspaceFileSystem.OpenParent(
                             workspace, RelativePath, createParents: true);
-                        using var spill = parent.CreateNewFile(parent.FileName, bufferSize: 8_192);
+                        spill = CreateSpill(parent);
                         spill.Write(bytes);
                         spill.Flush();
                     }
-                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    catch (Exception exception)
                     {
-                        _spillError = Bound($"Full output could not be preserved: {exception.Message}", MaxErrorLength);
+                        writeFailure = exception;
                     }
+                    finally
+                    {
+                        try { spill?.Dispose(); }
+                        catch (Exception exception) { closeFailure = exception; }
+                    }
+                    RecordSpillFailure("Full output could not be preserved", writeFailure, closeFailure);
                 }
             }
 
@@ -990,6 +1006,40 @@ internal static class ExecTool
             _spill?.Dispose();
             _spill = null;
             _bytes.Dispose();
+        }
+
+        private FileStream CreateSpill(WorkspaceFileSystem.DirectoryHandle parent) =>
+            spillFactory is null
+                ? parent.CreateNewFile(parent.FileName, bufferSize: 8_192)
+                : spillFactory(parent);
+
+        private async Task<Exception?> CloseSpillAsync()
+        {
+            var spill = _spill;
+            _spill = null;
+            if (spill is null) return null;
+            try { await spill.DisposeAsync(); }
+            catch (Exception exception) { return exception; }
+            return null;
+        }
+
+        private void RecordSpillFailure(string context, Exception? primary, Exception? cleanup)
+        {
+            if (primary is null && cleanup is null) return;
+            if ((primary is null or IOException or UnauthorizedAccessException)
+                && (cleanup is null or IOException or UnauthorizedAccessException))
+            {
+                // Each stage gets its own diagnostic budget, so a long write/flush
+                // failure cannot hide the independent close failure.
+                var detail = primary is null ? "" : Bound(primary.Message, MaxErrorLength / 2);
+                if (cleanup is not null)
+                    detail += $"{(primary is null ? "" : "; ")}File close failed: {Bound(cleanup.Message, MaxErrorLength / 3)}";
+                _spillError = Bound($"{context}: {detail}", MaxErrorLength);
+                return;
+            }
+            if (primary is not null && cleanup is not null)
+                throw new AggregateException("Output spill operation and file close failed.", primary, cleanup);
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(primary ?? cleanup!).Throw();
         }
 
         private static string DecodeUtf8Prefix(
@@ -1056,7 +1106,7 @@ internal static class ExecTool
         }
     }
 
-    private sealed record StreamResult(
+    internal sealed record StreamResult(
         string Preview,
         long ByteCount,
         bool Truncated,

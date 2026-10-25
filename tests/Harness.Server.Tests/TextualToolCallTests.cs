@@ -98,6 +98,26 @@ public sealed class TextualToolCallTests
     public void LeavesOrdinaryAnswersAndUnadvertisedCallsAlone(string content) =>
         Assert.Null(Detect(content));
 
+    [Theory]
+    [InlineData("""<tool_call>{"name":"\uD800","arguments":{}}</tool_call>""")]
+    [InlineData("""<tool_call>{"name":"\uDFFF","arguments":{}}</tool_call>""")]
+    [InlineData("""<tool_call>{"\uD800":"exec","arguments":{}}</tool_call>""")]
+    [InlineData("""<tool_call>{"name":"exec","\uDFFF":{}}</tool_call>""")]
+    [InlineData("""<tool_call>{"name":"\uD800","name":"exec","arguments":{}}</tool_call>""")]
+    public void MalformedEscapedUnicodeLeavesTheTextUnrecognized(string content) =>
+        Assert.Null(Detect(content));
+
+    [Fact]
+    public void TextualNamesRespectTheStructuredCallTransportBound()
+    {
+        var oversized = ExecTool.Name + new string(' ', HarnessProviderLimits.MaxToolNameLength);
+        Assert.Null(Detect("<tool_call>" + System.Text.Json.JsonSerializer.Serialize(new
+        {
+            name = oversized,
+            arguments = new { command = "printf sentinel" }
+        }) + "</tool_call>"));
+    }
+
     [Fact]
     public void OnlyToolsAdvertisedToTheRunCount()
     {

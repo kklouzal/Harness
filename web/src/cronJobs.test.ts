@@ -3,13 +3,17 @@ import test from 'node:test'
 import {
   CRON_MAXIMUM_DURATION_SECONDS,
   CRON_MAXIMUM_INTERVAL_SECONDS,
+  acknowledgedCronJobPath,
   cronAgentRequestIsCurrent,
   cronJobIsActive,
   cronJobStatus,
   cronPromptPreview,
+  decodeCronJob,
+  decodeCronJobs,
   durationParts,
   durationSeconds,
   formatCronDuration,
+  mergeCronJobSnapshot,
   validateCronDuration,
   type CronJob,
 } from './cronJobs.ts'
@@ -74,4 +78,52 @@ test('cron request completions remain scoped to the agent that started them', ()
   assert.equal(cronAgentRequestIsCurrent('agent-a', 1, 'agent-b', 2), false)
   assert.equal(cronAgentRequestIsCurrent('agent-a', 1, null, 2), false)
   assert.equal(cronAgentRequestIsCurrent('agent-a', 1, 'agent-a', 3), false)
+})
+
+const wireJob = (overrides: Record<string, unknown> = {}) => ({
+  id: 'job-a', ownerUserId: 'user-a', agentId: 'agent-a', prompt: 'Check the system.',
+  intervalSeconds: 3600, maxRunDurationSeconds: 600, isolated: false, oneShot: false,
+  nextRunAt: '2026-10-25T13:00:00Z', pending: false, revision: 7,
+  createdAt: '2026-10-25T12:00:00Z', updatedAt: '2026-10-25T12:00:00Z',
+  providerId: 'provider-a', providerName: 'Provider A', selectedModel: 'model-a', reasoningEffort: null,
+  lastRun: null, ...overrides,
+})
+
+test('cron DTO admission validates the full owned row, nullable run, identity and exact write revision', () => {
+  assert.deepEqual(decodeCronJob(wireJob(), 'agent-a', 'job-a', 7), wireJob())
+  const lastRun = { id: 'run-a', status: 'running', createdAt: '2026-10-25T12:00:00Z', scheduledFor: '2026-10-25T12:00:00Z',
+    startedAt: '2026-10-25T12:00:00Z', completedAt: null, cancellationRequestedAt: null, timedOutAt: null, error: null }
+  assert.deepEqual(decodeCronJob(wireJob({ lastRun }), 'agent-a').lastRun, lastRun)
+  for (const invalid of [null, {}, wireJob({ agentId: 'another-agent' }), wireJob({ id: 'another-job' }),
+    wireJob({ revision: 6 }), wireJob({ revision: 8 }), wireJob({ revision: Number.MAX_SAFE_INTEGER + 1 }), wireJob({ prompt: ' ' }),
+    wireJob({ prompt: 'x'.repeat(20_001) }), wireJob({ intervalSeconds: 59 }), wireJob({ maxRunDurationSeconds: Infinity }),
+    wireJob({ isolated: null }), wireJob({ pending: undefined }), wireJob({ nextRunAt: 'not-a-date' }),
+    wireJob({ providerId: null }), wireJob({ selectedModel: '' }), wireJob({ reasoningEffort: 1 }),
+    wireJob({ lastRun: undefined }), wireJob({ lastRun: { ...lastRun, status: {} } }),
+    wireJob({ lastRun: { ...lastRun, completedAt: 1 } })])
+    assert.throws(() => decodeCronJob(invalid, 'agent-a', 'job-a', 7), /Scheduled job/)
+})
+
+test('canonical Cron cache snapshots retain newer observed data without changing editor authority', () => {
+  const current = decodeCronJob(wireJob({ revision: 5, prompt: 'External revision' }), 'agent-a')
+  const delayed = decodeCronJob(wireJob({ revision: 4, prompt: 'Older own revision' }), 'agent-a')
+  assert.deepEqual(mergeCronJobSnapshot([current], [delayed]), [current])
+  assert.deepEqual(mergeCronJobSnapshot([delayed], [current]), [current])
+  assert.deepEqual(mergeCronJobSnapshot([current], []), [])
+})
+
+test('cron lists reject malformed rows, duplicate IDs and foreign-agent rows before publishing', () => {
+  assert.deepEqual(decodeCronJobs([], 'agent-a'), [])
+  assert.deepEqual(decodeCronJobs([wireJob()], 'agent-a'), [wireJob()])
+  for (const invalid of [{}, [{}], [wireJob(), wireJob()], [wireJob({ agentId: 'another-agent' })]])
+    assert.throws(() => decodeCronJobs(invalid, 'agent-a'), /Scheduled job/)
+})
+
+test('cron acknowledgement locations admit only exact relative owned UUID resources', () => {
+  const path = '/api/cron-jobs/10000000-0000-4000-8000-0000000000ab'
+  assert.equal(acknowledgedCronJobPath(path), path)
+  assert.equal(acknowledgedCronJobPath(path.toUpperCase()), path)
+  for (const invalid of [null, '', '/api/cron-jobs/job-a', `${path}?edit=true`, `${path}#fragment`, `${path}/`,
+    `https://external.example${path}`, `//external.example${path}`, path.replace('/cron-jobs/', '/providers/'), `${path}/../other`])
+    assert.equal(acknowledgedCronJobPath(invalid), null)
 })

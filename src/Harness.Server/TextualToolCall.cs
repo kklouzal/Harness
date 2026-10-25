@@ -112,6 +112,7 @@ internal static class TextualToolCall
 
     private static string? AdvertisedName(string name, IReadOnlyList<HarnessToolDefinition> advertised)
     {
+        if (name.Length > HarnessProviderLimits.MaxToolNameLength) return null;
         // The normalizer resolves exact names (including known tools outside this
         // role) and unique near misses within the advertised catalog; only a tool
         // this run actually advertises counts.
@@ -184,10 +185,10 @@ internal static class TextualToolCall
             if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return null;
             while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
             {
-                var property = reader.GetString();
+                var property = ReadJsonText(ref reader);
                 if (!reader.Read()) return null;
                 if (property == "name" && name is null && reader.TokenType == JsonTokenType.String)
-                    name = reader.GetString();
+                    name = ReadJsonText(ref reader);
                 else if (property == "arguments" && !hasArguments
                          && reader.TokenType is JsonTokenType.StartObject or JsonTokenType.String)
                 {
@@ -209,6 +210,17 @@ internal static class TextualToolCall
         utf8.Offset += consumed;
         utf8.Chars = position;
         return name;
+    }
+
+    private static string? ReadJsonText(ref Utf8JsonReader reader)
+    {
+        try { return reader.GetString(); }
+        catch (InvalidOperationException failure)
+        {
+            // Escaped malformed Unicode can fail only when decoded. It is an
+            // unrecognized text envelope, never a reason to execute or fail a run.
+            throw new JsonException("Textual tool envelope contains invalid JSON text.", failure);
+        }
     }
 
     private static int SkipRepeated(ReadOnlySpan<char> text, ref int position, string tag)

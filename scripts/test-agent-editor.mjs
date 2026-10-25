@@ -35,6 +35,7 @@ function Fixture() {
     agentMutationsRef, setAgents,
     setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
     setComposerConversations() {}, resetConversationState() {},
+    setPendingAttachmentWork() {},
     acknowledgeContextControlChange() { setAcknowledgements(value => value + 1) },
     tryAcquireAgentMutation(id) {
       if (agentMutationsRef.current.has(id)) return false
@@ -52,7 +53,7 @@ function Fixture() {
     h('pre', { id: 'fixture-agents', hidden: true }, JSON.stringify(agents)),
     h('output', { id: 'fixture-acknowledgements', hidden: true }, acknowledgements),
     h('main', { id: 'workspace' }, h(AgentsWorkspace, { active, controls, agents, loadingAgents: false, agentMutations,
-      conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} } })))
+      conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} }, pendingAttachmentWork: null })))
 }
 createRoot(document.getElementById('root')).render(h(StrictMode, null, h(Fixture)))
 </script></body></html>`

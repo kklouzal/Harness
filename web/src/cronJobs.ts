@@ -1,3 +1,5 @@
+import { hasServerText, isRecord } from './jsonValues.ts'
+
 const CRON_MINIMUM_SECONDS = 60
 export const CRON_MAXIMUM_INTERVAL_SECONDS = 365 * 24 * 60 * 60
 export const CRON_MAXIMUM_DURATION_SECONDS = 30 * 24 * 60 * 60
@@ -35,6 +37,58 @@ export type CronJob = {
   selectedModel: string
   reasoningEffort: string | null
   lastRun: CronRun | null
+}
+
+/** The owned create endpoint supplies this exact relative resource Location.
+ * No absolute/external URL, query, fragment or name-based ID inference is used. */
+export function acknowledgedCronJobPath(location: string | null): string | null {
+  const match = location && /^\/api\/cron-jobs\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i.exec(location)
+  return match ? `/api/cron-jobs/${match[1]!.toLowerCase()}` : null
+}
+
+export function decodeCronJob(value: unknown, agentId: string, expectedId?: string, expectedRevision?: number): CronJob {
+  const text = (item: unknown, maximum: number): item is string => typeof item === 'string' && item.length <= maximum && hasServerText(item)
+  const timestamp = (item: unknown): boolean => typeof item === 'string' && Number.isFinite(Date.parse(item))
+  const optionalTimestamp = (item: unknown): boolean => item === null || timestamp(item)
+  const integer = (item: unknown, minimum: number, maximum: number): boolean => Number.isSafeInteger(item) && (item as number) >= minimum && (item as number) <= maximum
+  if (!isRecord(value) || !text(value.id, 100) || expectedId !== undefined && value.id !== expectedId
+      || !text(value.ownerUserId, 100) || value.agentId !== agentId || !text(value.prompt, 20_000)
+      || !integer(value.intervalSeconds, CRON_MINIMUM_SECONDS, CRON_MAXIMUM_INTERVAL_SECONDS)
+      || !integer(value.maxRunDurationSeconds, CRON_MINIMUM_SECONDS, CRON_MAXIMUM_DURATION_SECONDS)
+      || typeof value.isolated !== 'boolean' || typeof value.oneShot !== 'boolean' || typeof value.pending !== 'boolean'
+      || !integer(value.revision, 0, Number.MAX_SAFE_INTEGER)
+      || !timestamp(value.nextRunAt) || !timestamp(value.createdAt) || !timestamp(value.updatedAt)
+      || !text(value.providerId, 100) || !text(value.providerName, 100) || !text(value.selectedModel, 500)
+      || !(value.reasoningEffort === null || text(value.reasoningEffort, 100)))
+    throw new Error('Scheduled job data is invalid, stale, or belongs to another agent. Refresh the job list.')
+  if (expectedRevision !== undefined && value.revision !== expectedRevision)
+    throw new Error('Scheduled job changed after this write. Review the current server revision before saving this draft.')
+  const lastRun = value.lastRun
+  if (lastRun !== null && (!isRecord(lastRun) || !text(lastRun.id, 100)
+      || typeof lastRun.status !== 'string' || !['queued', 'running', 'succeeded', 'failed', 'cancelled'].includes(lastRun.status)
+      || !timestamp(lastRun.createdAt) || !timestamp(lastRun.scheduledFor)
+      || !optionalTimestamp(lastRun.startedAt) || !optionalTimestamp(lastRun.completedAt)
+      || !optionalTimestamp(lastRun.cancellationRequestedAt) || !optionalTimestamp(lastRun.timedOutAt)
+      || !(lastRun.error === null || typeof lastRun.error === 'string')))
+    throw new Error('Scheduled job run data is invalid. Refresh the job list.')
+  return value as CronJob
+}
+
+export function decodeCronJobs(value: unknown, agentId: string): CronJob[] {
+  if (!Array.isArray(value)) throw new Error('Scheduled job list is invalid.')
+  const jobs = value.map(item => decodeCronJob(item, agentId))
+  if (new Set(jobs.map(job => job.id)).size !== jobs.length) throw new Error('Scheduled job list contains duplicate IDs.')
+  return jobs
+}
+
+/** A canonical list owns membership; already observed newer revisions retain
+ * their data when a delayed snapshot contains an older version of that ID. */
+export function mergeCronJobSnapshot(current: readonly CronJob[], loaded: CronJob[]): CronJob[] {
+  const byId = new Map(current.map(job => [job.id, job]))
+  return loaded.map(job => {
+    const observed = byId.get(job.id)
+    return observed && observed.revision > job.revision ? observed : job
+  })
 }
 
 export function cronAgentRequestIsCurrent(

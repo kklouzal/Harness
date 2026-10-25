@@ -99,6 +99,14 @@ internal sealed class DatabaseApplicationFactory(
 
 internal sealed class NoopExecRuntime : IExecRuntime
 {
+    // Every native admission below throws before effects. This fixture owns no
+    // browser processes; its empty-scope proof is explicit rather than a
+    // production fallback for a runtime with unknown capabilities.
+    private readonly ExecFileFence _browserFixtureFence = new(Guid.NewGuid(), 0);
+    public ExecFileFence? FileExecutionFence => _browserFixtureFence;
+    public Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(new PlaywrightOwnershipCatalog(_browserFixtureFence, []));
+
     public Task<ExecTool.ExecResult> ExecuteAsync(
         Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId,
         CancellationToken cancellationToken) => throw new NotSupportedException();
@@ -109,7 +117,7 @@ internal sealed class NoopExecRuntime : IExecRuntime
         CancellationToken cancellationToken) => throw new NotSupportedException();
 
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
-        Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
+        Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
         CancellationToken cancellationToken) => throw new NotSupportedException();
 
     public Task<InteractiveResult> ReadInteractiveAsync(

@@ -297,8 +297,11 @@ try {
           return json((tools[id] ?? []).filter((tool) => ids.has(tool.id)).map(({ id, stdout, stderr }) => ({ id, stdout, stderr })))
         }
         if (['exec-jobs', 'attachments'].includes(tail) && request.method() === 'GET') return json([])
-        if (tail === 'attachments') return json({ id: uuid(500), fileName: 'pasted.txt', mediaType: 'text/plain', kind: 'file',
-          previewable: false, byteLength: 5, sha256: 'a'.repeat(64), workspacePath: '/workspace/pasted.txt', createdAt: stamp(9) })
+        if (tail === 'attachments') return route.fulfill({ status: 201,
+          headers: { Location: `/api/conversations/${id}/attachments/${uuid(500)}` },
+          json: { id: uuid(500), fileName: 'pasted.txt', mediaType: 'text/plain', kind: 'file', previewable: false,
+            byteLength: 5, sha256: createHash('sha256').update('hello').digest('hex'),
+            workspacePath: `inbox/${uuid(500)}/pasted.txt`, createdAt: stamp(9) } })
         if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
         if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
           candidateMessageTokens: 0, availableTokens: 262044 })
@@ -419,11 +422,11 @@ try {
           channels.writes.push({ method: request.method(), body })
           const saved = { ...previous, ...body, id: match[1] ?? uuid(805), accountName: owner.name,
             agentName: agents.find(agent => agent.id === body.agentId)?.name, selectedModel: body.model,
-            revision: (body.expectedRevision ?? 0) + 1,
+            revision: request.method() === 'POST' ? 0 : body.expectedRevision + 1,
             allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: uuid(850 + index), createdAt: stamp(0), updatedAt: stamp(0) })) }
           if (match[1]) channels.bindings = channels.bindings.map(binding => binding.id === saved.id ? saved : binding)
           else channels.bindings.push(saved)
-          return json(saved)
+          return json(saved, request.method() === 'POST' ? 201 : 200)
         }
       }
       if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(p)) return json([])
@@ -2024,7 +2027,17 @@ try {
       await page.getByLabel('Display name', { exact: true }).fill('New room')
       await page.getByLabel('Server ID', { exact: true }).fill('server')
       const directory = page.locator('.channel-directory-picker')
-      await directory.getByRole('button', { name: 'Load channels', exact: true }).click()
+      try { await directory.getByRole('button', { name: 'Load channels', exact: true }).click() }
+      catch (error) {
+        const form = await page.locator('.channel-binding-form').evaluateAll(forms => forms.map(form => ({
+          hidden: form.closest('#channel-binding-panel')?.hidden,
+          fields: [...form.querySelectorAll('input,select,textarea')].map(field => ({ label: field.getAttribute('aria-label') || field.id,
+            value: field.value, disabled: field.disabled })),
+          buttons: [...form.querySelectorAll('button')].map(button => ({ label: button.textContent, disabled: button.disabled })),
+        })))
+        throw new Error(`${error.message}\nDirectory admission diagnostics: ${JSON.stringify({ form, errors: state.errors,
+          alerts: await page.getByRole('alert').allTextContents(), writes: channels.writes })}`)
+      }
       await directory.getByText('Showing 200 of 210 matching channels · 210 total.', { exact: true }).waitFor()
       assert.equal(await directory.getByRole('button', { name: /^Select channel / }).count(), 200)
       await directory.getByRole('button', { name: 'Show more channels', exact: true }).click()

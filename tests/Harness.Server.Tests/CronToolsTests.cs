@@ -159,4 +159,29 @@ public sealed class CronToolsTests
         Assert.Equal(CronTools.PromptPreviewLength, preview.Length);
         Assert.EndsWith("…", preview, StringComparison.Ordinal);
     }
+
+    [Theory]
+    [InlineData(237, true)]
+    [InlineData(238, false)]
+    public void PromptPreviewKeepsSupplementaryCharactersWholeAtTheTruncationBoundary(int prefixLength, bool keepsEmoji)
+    {
+        var prefix = new string('x', prefixLength);
+        var prompt = prefix + "🚀" + "after";
+
+        var preview = CronTools.PromptPreview(prompt);
+
+        Assert.Equal(prefix + (keepsEmoji ? "🚀" : "") + "…", preview);
+        Assert.InRange(preview.Length, 1, CronTools.PromptPreviewLength);
+        Assert.True(CronTools.PromptPreviewIsTruncated(prompt));
+        _ = new System.Text.UTF8Encoding(false, true).GetBytes(preview);
+    }
+
+    [Fact]
+    public void ExactBoundSupplementaryPromptRemainsCompleteWithoutAnEllipsis()
+    {
+        var prompt = new string('x', CronTools.PromptPreviewLength - 2) + "🚀";
+
+        Assert.Equal(prompt, CronTools.PromptPreview(prompt));
+        Assert.False(CronTools.PromptPreviewIsTruncated(prompt));
+    }
 }

@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
 import { captureEditRevision, latestRequestGuard } from './appState.ts'
-import { cronAgentRequestIsCurrent, durationParts, durationSeconds } from './cronJobs.ts'
+import { acknowledgedCronJobPath, cronAgentRequestIsCurrent, decodeCronJob, decodeCronJobs, durationParts, durationSeconds, mergeCronJobSnapshot } from './cronJobs.ts'
+import { AcknowledgedResponseError, ApiError, type ApiResponseAcknowledgement } from './appApi.ts'
 
 const source = readFileSync(new URL('./CronJobsView.tsx', import.meta.url), 'utf8')
 const start = source.indexOf('  async function refreshJobs(')
@@ -12,14 +13,15 @@ const editStart = source.indexOf('  function openEdit(')
 const editEnd = source.indexOf('\n  function chooseProvider(', editStart)
 assert.ok(start >= 0 && end > start && editStart >= 0 && editEnd > editStart)
 const names = [
-  'agent', 'saving', 'formMode', 'editRevision', 'formError', 'selection', 'promptError',
+  'agent', 'saving', 'unconfirmedWrite', 'formMode', 'editRevision', 'formError', 'selection', 'promptError',
   'cadenceError', 'maximumDurationError', 'selectionErrorTarget', 'prompt', 'cadence',
   'maximumDuration', 'isolated', 'oneShot', 'mutatingJobId', 'request',
   'currentAgentIdRef', 'currentAgentGenerationRef', 'editorGenerationRef', 'draftGenerationRef',
-  'loadGenerationRef', 'selectedJobIdRef', 'defaultSelectionOnCatalog',
+  'loadGenerationRef', 'selectedJobIdRef', 'defaultSelectionOnCatalog', 'jobsRef',
   'durationSeconds', 'durationParts', 'cronAgentRequestIsCurrent', 'jsonRequest',
+  'AcknowledgedResponseError', 'acknowledgedCronJobPath', 'decodeCronJob', 'decodeCronJobs', 'mergeCronJobSnapshot',
   'captureEditRevision', 'latestRequestGuard', 'window', 'document',
-  'setSaving', 'setError', 'setNotice', 'setJobs', 'setLoadError', 'setLoading',
+  'setSaving', 'setUnconfirmedWrite', 'setError', 'setNotice', 'setJobs', 'setLoadError', 'setLoading',
   'setMutatingJobId', 'setSelectedJobId', 'setFormMode', 'setEditRevision', 'setPrompt',
   'setCadence', 'setMaximumDuration', 'setIsolated', 'setOneShot', 'setSelection',
   'setPromptEdited', 'setSaveAttempted',
@@ -37,21 +39,24 @@ const create = new Function(js + '\nreturn create;')() as (env: Record<string, u
 }
 
 const job = (id: string, revision = 1, oneShot = false) => ({
-  id, revision, oneShot, prompt: 'Check the system', intervalSeconds: 3600,
+  id, revision, oneShot, ownerUserId: 'user-a', agentId: 'agent-a', pending: false,
+  createdAt: '2026-10-25T12:00:00Z', updatedAt: '2026-10-25T12:00:00Z', nextRunAt: '2026-10-25T13:00:00Z',
+  providerName: 'Provider', lastRun: null, prompt: 'Check the system', intervalSeconds: 3600,
   maxRunDurationSeconds: 600, isolated: false, providerId: 'provider', selectedModel: 'model',
   reasoningEffort: null,
 })
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
 function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
-  const pending: Array<{ path: string; init?: RequestInit | undefined; resolve(value: unknown): void; reject(error: Error): void }> = []
+  const pending: Array<{ path: string; init?: RequestInit | undefined; acknowledgement: ApiResponseAcknowledgement; resolve(value: unknown): void; reject(error: Error): void }> = []
   const events: string[] = []
   const refs = {
     currentAgentIdRef: { current: 'agent-a' as string | null }, currentAgentGenerationRef: { current: 1 },
     editorGenerationRef: { current: 1 }, draftGenerationRef: { current: 0 }, loadGenerationRef: { current: 0 },
     selectedJobIdRef: { current: mode === 'edit' ? selected : null }, defaultSelectionOnCatalog: { current: false },
+    jobsRef: { current: mode === 'edit' ? [job(selected)] : [] },
   }
   const state: Record<string, any> = {
-    saving: false, error: null, notice: null, jobs: mode === 'edit' ? [job(selected)] : [],
+    saving: false, unconfirmedWrite: false, error: null, notice: null, jobs: mode === 'edit' ? [job(selected)] : [],
     loadError: null, loading: false, mutatingJobId: null,
     selectedJobId: mode === 'edit' ? selected : null, formMode: mode,
     editRevision: mode === 'edit' ? { id: selected, revision: 1 } : null,
@@ -63,8 +68,17 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     ...state, ...refs, agent: { id: 'agent-a' }, formError: null, promptError: null, cadenceError: null,
     maximumDurationError: null, selectionErrorTarget: 'cron-provider',
     durationSeconds, durationParts, cronAgentRequestIsCurrent, captureEditRevision, latestRequestGuard,
+    AcknowledgedResponseError, acknowledgedCronJobPath, decodeCronJob, decodeCronJobs, mergeCronJobSnapshot,
     jsonRequest: (body: unknown, method: string) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
-    request: (path: string, init?: RequestInit) => new Promise((resolve, reject) => pending.push({ path, init, resolve, reject })),
+    request: (path: string, init?: RequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void) => new Promise((resolve, reject) => {
+      const call = { path, init, acknowledgement: { status: init?.method === 'POST' ? 201 : 200, location: null } as ApiResponseAcknowledgement,
+        resolve(value: unknown) { onAcknowledged?.(call.acknowledgement); resolve(value) },
+        reject(error: Error) {
+          if (error instanceof AcknowledgedResponseError) onAcknowledged?.({ status: error.status, location: error.location })
+          reject(error)
+        } }
+      pending.push(call)
+    }),
     window: { requestAnimationFrame: (fn: () => void) => fn() },
     document: { getElementById: () => ({ focus() {} }) },
   }
@@ -73,20 +87,21 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     state[key] = typeof value === 'function' ? value(state[key]) : value
     if (key === 'selectedJobId') refs.selectedJobIdRef.current = state[key]
   }
-  return { pending, events, refs, state, handlers: create(env) }
+  return { pending, events, refs, state, handlers: create(env), render: () => create({ ...env, ...state }) }
 }
 
 for (const mode of ['create', 'edit'] as const) {
   test(`cron ${mode}: accepted identity and revision survive a failed post-save refresh`, async () => {
     const f = fixture(mode)
     const work = f.handlers.save({ preventDefault() {} })
-    const accepted = job(mode === 'create' ? 'new-job' : 'job-a', 7)
+    // SQL creation starts at0; full PUT advances the submitted revision once.
+    const accepted = job(mode === 'create' ? 'new-job' : 'job-a', mode === 'create' ? 0 : 2)
     assert.equal(f.pending[0].init?.method, mode === 'create' ? 'POST' : 'PUT')
     f.pending[0].resolve(accepted)
     await flush()
     // The response identity must be retained before the list refresh succeeds.
     assert.equal(f.state.selectedJobId, accepted.id)
-    assert.deepEqual(f.state.editRevision, { id: accepted.id, revision: 7 })
+    assert.deepEqual(f.state.editRevision, { id: accepted.id, revision: accepted.revision })
     assert.equal(f.state.formMode, 'edit')
     assert.deepEqual(f.state.jobs, [accepted])
     assert.equal(f.pending.length, 2)
@@ -99,6 +114,25 @@ for (const mode of ['create', 'edit'] as const) {
     assert.equal(f.pending.filter(p => p.init?.method === 'POST' || p.init?.method === 'PUT').length, 1)
   })
 }
+
+test('Cron creation reconciles the authoritative Location when a valid same-agent body names another revision0 job', async () => {
+  const f = fixture()
+  const existingId = '10000000-0000-4000-8000-000000000001'
+  const createdId = '10000000-0000-4000-8000-000000000002'
+  const work = f.handlers.save({ preventDefault() {} })
+  f.refs.draftGenerationRef.current++
+  f.state.prompt = 'Newer local draft'
+  f.pending[0].acknowledgement = { status: 201, location: `/api/cron-jobs/${createdId}` }
+  f.pending[0].resolve(job(existingId, 0))
+  await flush()
+  assert.equal(f.pending[1].path, '/api/agents/agent-a/cron-jobs')
+  f.pending[1].resolve([job(existingId, 0), job(createdId, 0)])
+  await work
+  assert.deepEqual(f.state.editRevision, { id: createdId, revision: 0 })
+  assert.equal(f.state.selectedJobId, createdId)
+  assert.equal(f.state.prompt, 'Newer local draft')
+  assert.equal(f.pending.filter(call => call.init?.method === 'POST').length, 1)
+})
 
 test('cron delete: confirmed removal survives a failed refresh', async () => {
   const f = fixture('edit')
@@ -180,13 +214,13 @@ test('cron save: an independently opened editor survives the earlier save result
   f.refs.selectedJobIdRef.current = 'other'
   f.state.selectedJobId = 'other'
   f.state.prompt = 'A different unsaved task'
-  f.pending[0].resolve(job('new-job', 1))
+  f.pending[0].resolve(job('new-job', 0))
   await flush()
-  f.pending[1].resolve([job('new-job', 1)])
+  f.pending[1].resolve([job('new-job', 0)])
   await work
   assert.equal(f.state.selectedJobId, 'other')
   assert.equal(f.state.prompt, 'A different unsaved task')
-  assert.deepEqual(f.state.jobs, [job('new-job', 1)])
+  assert.deepEqual(f.state.jobs, [job('new-job', 0)])
 })
 
 test('cron refresh: an older failed read cannot overwrite a newer successful poll', async () => {
@@ -221,3 +255,126 @@ test('cron refresh: agent departure suppresses errors after a confirmed mutation
 test('cron empty-state claim is suppressed when the list failed to load', () => {
   assert.match(source, /agent && !loading && !loadError && jobs\.length === 0 &&/)
 })
+
+for (const malformedJson of [true, false]) {
+  test(`cron accepted creation ${malformedJson ? 'unreadable body' : 'invalid DTO'} reconciles only its authoritative Location and retains newer edits`, async () => {
+    const f = fixture()
+    const id = '10000000-0000-4000-8000-000000000001'
+    const path = `/api/cron-jobs/${id}`
+    const work = f.handlers.save({ preventDefault() {} })
+    f.refs.draftGenerationRef.current++
+    f.state.prompt = 'Newer draft'
+    if (malformedJson) f.pending[0].reject(new AcknowledgedResponseError(201, new SyntaxError('Controlled body failure.'), path))
+    else { f.pending[0].acknowledgement = { status: 201, location: path }; f.pending[0].resolve({}) }
+    await flush()
+    assert.equal(f.pending[1].path, '/api/agents/agent-a/cron-jobs')
+    assert.equal(f.pending[1].init?.method, undefined)
+    f.pending[1].resolve([job(id, 0)])
+    await flush()
+    assert.equal(f.state.selectedJobId, id)
+    assert.deepEqual(f.state.editRevision, { id, revision: 0 })
+    assert.equal(f.state.prompt, 'Newer draft')
+    assert.match(f.state.notice, /initial receipt.*verified.*Newer edits remain unsaved/)
+    await work
+    assert.equal(f.pending.length, 2)
+    assert.equal(f.pending.filter(call => call.init?.method === 'POST').length, 1)
+  })
+}
+
+test('cron accepted creation without usable identity retains a newer draft and blocks replay until explicit selection', async () => {
+  const f = fixture()
+  const work = f.handlers.save({ preventDefault() {} })
+  f.refs.draftGenerationRef.current++
+  f.state.prompt = 'Newer draft'
+  f.pending[0].reject(new AcknowledgedResponseError(201, new SyntaxError('Controlled body failure.'), 'https://external.example/job'))
+  await flush()
+  assert.equal(f.pending[1].path, '/api/agents/agent-a/cron-jobs')
+  assert.equal(f.state.unconfirmedWrite, true)
+  assert.equal(f.state.prompt, 'Newer draft')
+  assert.match(f.state.error, /creation was acknowledged.*could not be verified/)
+  f.pending[1].resolve([job('server-job', 0)])
+  await work
+  await f.render().save({ preventDefault() {} })
+  assert.equal(f.pending.filter(call => call.init?.method === 'POST').length, 1)
+})
+
+test('cron accepted creation with unchanged draft consumes that creation instead of offering another POST', async () => {
+  const f = fixture()
+  const work = f.handlers.save({ preventDefault() {} })
+  f.pending[0].resolve({})
+  await flush()
+  assert.equal(f.state.formMode, 'closed')
+  assert.equal(f.state.prompt, '')
+  assert.match(f.state.error, /creation was acknowledged/)
+  f.pending[1].resolve([job('server-job', 0)])
+  await work
+})
+
+test('cron canonical readback rejects foreign agent/identity instead of adopting its resource', async () => {
+  const f = fixture()
+  const path = '/api/cron-jobs/10000000-0000-4000-8000-000000000001'
+  const work = f.handlers.save({ preventDefault() {} })
+  f.pending[0].reject(new AcknowledgedResponseError(201, new SyntaxError('Controlled body failure.'), path))
+  await flush()
+  f.pending[1].resolve([{ ...job('foreign-job'), agentId: 'other-agent' }])
+  await flush()
+  assert.equal(f.state.selectedJobId, null)
+  assert.match(f.state.error, /Readback failed.*invalid.*another agent/)
+  await work
+  assert.equal(f.pending.length, 2)
+  assert.deepEqual(f.state.jobs, [])
+})
+
+for (const mode of ['create', 'edit'] as const) {
+  for (const malformedBody of [false, true]) {
+    test(`cron ${mode}: ${malformedBody ? 'unreadable' : 'later valid'} receipt never rebases a newer draft onto another writer revision`, async () => {
+      const f = fixture(mode)
+      const id = mode === 'create' ? '10000000-0000-4000-8000-000000000001' : 'job-a'
+      const ownRevision = mode === 'create' ? 0 : 2
+      const previousAuthority = f.state.editRevision
+      const external = { ...job(id, ownRevision + 1), prompt: 'Other writer prompt' }
+      const work = f.handlers.save({ preventDefault() {} })
+      f.refs.draftGenerationRef.current++
+      f.state.prompt = 'Retained local draft'
+      if (malformedBody) f.pending[0].reject(new AcknowledgedResponseError(mode === 'create' ? 201 : 200,
+        new SyntaxError('Controlled body failure.'), mode === 'create' ? `/api/cron-jobs/${id}` : null))
+      else {
+        f.pending[0].acknowledgement = { status: mode === 'create' ? 201 : 200, location: mode === 'create' ? `/api/cron-jobs/${id}` : null }
+        f.pending[0].resolve(external)
+      }
+      await flush()
+      f.pending[1].resolve([external])
+      await work
+      assert.deepEqual(f.state.jobs, [external])
+      assert.deepEqual(f.state.editRevision, previousAuthority)
+      assert.equal(f.state.prompt, 'Retained local draft')
+      assert.equal(f.state.unconfirmedWrite, true)
+      assert.match(f.state.error, /acknowledged.*changed after this write/)
+      await f.render().save({ preventDefault() {} })
+      assert.equal(f.pending.length, 2)
+    })
+  }
+
+  test(`cron ${mode}: an exact own receipt followed by a later canonical revision keeps the original write authority`, async () => {
+    const f = fixture(mode)
+    const id = mode === 'create' ? 'new-job' : 'job-a'
+    const ownRevision = mode === 'create' ? 0 : 2
+    const external = { ...job(id, ownRevision + 1), prompt: 'Other writer prompt' }
+    const work = f.handlers.save({ preventDefault() {} })
+    f.refs.draftGenerationRef.current++
+    f.state.prompt = 'Retained local draft'
+    f.pending[0].resolve(job(id, ownRevision))
+    await flush()
+    f.pending[1].resolve([external])
+    await work
+    assert.deepEqual(f.state.jobs, [external])
+    assert.deepEqual(f.state.editRevision, { id, revision: ownRevision })
+    const next = f.render().save({ preventDefault() {} })
+    assert.equal(JSON.parse(f.pending[2].init!.body as string).expectedRevision, ownRevision)
+    f.pending[2].reject(new ApiError('Controlled revision conflict.', 409))
+    await next
+    assert.equal(f.state.prompt, 'Retained local draft')
+    assert.deepEqual(f.state.jobs, [external])
+    assert.match(f.state.error, /revision conflict/)
+  })
+}

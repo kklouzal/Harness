@@ -107,9 +107,16 @@ internal static class ExecHistoryTool
             DateTimeOffset? since = null;
             if (root.TryGetProperty("since", out var sinceValue))
             {
-                if (sinceValue.ValueKind != JsonValueKind.String
+                var sinceText = sinceValue.ValueKind == JsonValueKind.String
+                    ? sinceValue.GetString()
+                    : null;
+                // K also accepts an absent zone, which would use the host's local offset.
+                var explicitZone = sinceText is { Length: > 19 }
+                    && (sinceText.EndsWith('Z')
+                        || sinceText.AsSpan(19).IndexOfAny('+', '-') >= 0);
+                if (!explicitZone
                     || !DateTimeOffset.TryParseExact(
-                        sinceValue.GetString(), "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK",
+                        sinceText, "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK",
                         CultureInfo.InvariantCulture, DateTimeStyles.None,
                         out var parsedSince))
                 {

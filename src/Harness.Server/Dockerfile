@@ -61,6 +61,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && npm install --global --ignore-scripts --registry=https://registry.npmjs.org "npm@${NPM_VERSION}" \
     && test "$(npm --version)" = "${NPM_VERSION}"
 COPY src/Harness.BrowserRuntime/package.json src/Harness.BrowserRuntime/package-lock.json ./
+COPY src/Harness.BrowserRuntime/owned-cli-client.cjs ./owned-cli-client.cjs
 RUN npm ci --ignore-scripts --omit=dev \
     && ./node_modules/.bin/esbuild --version \
     && ./node_modules/.bin/playwright install --no-shell chromium \
@@ -142,6 +143,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS language-tools
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
+COPY --chmod=0755 scripts/fetch-pinned-archive /usr/local/bin/harness-fetch-pinned-archive
 ARG RUST_VERSION=1.99.0
 ARG RUST_RELEASE_DATE=2026-10-01
 ARG RUST_ARCHIVE_BYTES=210462232
@@ -149,24 +151,22 @@ ARG RUST_SHA256=891c6366d7100feda0bca4c03ce63f3c9ac827cbebbc283e7433061d42c6a376
 ARG GO_VERSION=1.27.2
 ARG GO_ARCHIVE_BYTES=70590635
 ARG GO_SHA256=ecbadb99091a3f46e31f5f934b068b1864eafa7995211b39eaddf76996045fe5
-RUN apt-get -o APT::Update::Error-Mode=any update \
+RUN --mount=type=cache,id=harness-language-archives,target=/var/cache/harness-language-archives,sharing=locked \
+    apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
     && mkdir /tmp/rust \
-    && curl --fail --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 300 \
-        --max-filesize "${RUST_ARCHIVE_BYTES}" --output /tmp/rust.tar.xz \
+    && harness-fetch-pinned-archive \
         "https://static.rust-lang.org/dist/${RUST_RELEASE_DATE}/rust-${RUST_VERSION}-x86_64-unknown-linux-gnu.tar.xz" \
-    && echo "${RUST_SHA256}  /tmp/rust.tar.xz" | sha256sum --check --strict \
-    && tar -xJf /tmp/rust.tar.xz --strip-components=1 -C /tmp/rust \
+        "${RUST_ARCHIVE_BYTES}" "${RUST_SHA256}" /var/cache/harness-language-archives/rust.tar.xz 900 \
+    && tar -xJf /var/cache/harness-language-archives/rust.tar.xz --strip-components=1 -C /tmp/rust \
     && /tmp/rust/install.sh --prefix=/opt/harness-rust --disable-ldconfig \
         --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu,rustfmt-preview,clippy-preview \
-    && curl --fail --location --proto '=https' --tlsv1.2 --connect-timeout 10 --max-time 300 \
-        --max-filesize "${GO_ARCHIVE_BYTES}" --output /tmp/go.tar.gz \
-        "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
-    && echo "${GO_SHA256}  /tmp/go.tar.gz" | sha256sum --check --strict \
-    && tar -xzf /tmp/go.tar.gz -C /opt \
+    && harness-fetch-pinned-archive "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
+        "${GO_ARCHIVE_BYTES}" "${GO_SHA256}" /var/cache/harness-language-archives/go.tar.gz \
+    && tar -xzf /var/cache/harness-language-archives/go.tar.gz -C /opt \
     && /opt/harness-rust/bin/rustc --version && /opt/go/bin/go version \
     && harness-record-container-packages apt \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /tmp/rust /var/lib/apt/lists/*
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS exec-runtime
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
@@ -244,9 +244,11 @@ RUN apt-get purge -y --allow-remove-essential apt \
         > /usr/share/harness/package-audit/final-dpkg-query.txt
 COPY --chmod=0755 src/Harness.BrowserRuntime/playwright-cli /usr/local/bin/playwright-cli
 COPY src/Harness.ExecLauncher/launcher.c /tmp/harness-exec-launcher.c
+COPY src/Harness.ExecLauncher/playwright-owner.h /tmp/playwright-owner.h
+COPY src/Harness.ExecLauncher/playwright-owner-protocol.h /tmp/playwright-owner-protocol.h
 RUN gcc -O2 -Wall -Wextra -Werror -static -s \
         -o /app/harness-exec-launcher /tmp/harness-exec-launcher.c \
-    && rm /tmp/harness-exec-launcher.c
+    && rm /tmp/harness-exec-launcher.c /tmp/playwright-owner.h /tmp/playwright-owner-protocol.h
 RUN mkdir -p /workspaces /run/harness-exec \
     && for tool in cargo rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy; do \
         ln -s "/opt/harness-rust/bin/$tool" "/usr/local/bin/$tool"; done \

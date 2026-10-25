@@ -224,7 +224,7 @@ public sealed class MediaViewToolTests
         Assert.InRange(rawBytes, 1, MediaViewTool.MaxBytes);
         var bytes = Enumerable.Repeat((byte)251, rawBytes).ToArray();
         var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(bytes));
-        new MediaViewBudget().Reserve(image);
+        new MediaViewBudget().Reserve(new HarnessToolResult("receipt", true, Image: image));
         var items = CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromResult(new("receipt", true, Image: image));
         var wire = JsonSerializer.SerializeToUtf8Bytes(new CodexAppServerProtocol.DynamicToolCallResponse(items, true),
             CodexAppServerConnection.ImageJsonOptions);

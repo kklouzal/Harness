@@ -72,6 +72,7 @@ static void terminate_session(pid_t session_id);
 static int confirm_interactive_cleanup(pid_t session_id);
 static int signal_session(pid_t session_id, int signal_number);
 static int signal_children(pid_t parent_pid, int signal_number);
+static int reap_owned_children(void);
 
 static void write_process_proof(int confirmed)
 {
@@ -106,8 +107,9 @@ static void fail(const char *operation)
         fprintf(stderr, INTERACTIVE_CLEANUP_CONFIRMED "\n");
     }
     fprintf(stderr, "Harness execution sandbox failed: %s (errno %d).\n", operation, error);
-    write_process_proof(owned_session <= 0 ||
-        (signal_session(owned_session, 0) == 0 && signal_children(getpid(), 0) == 0));
+    int inspected = owned_session <= 0 ||
+        (signal_session(owned_session, 0) == 0 && signal_children(getpid(), 0) == 0);
+    write_process_proof(inspected && reap_owned_children());
     exit(125);
 }
 
@@ -418,6 +420,25 @@ static int signal_children(pid_t parent_pid, int signal_number)
         parent_pid, signal_number, is_live_child, "child ");
 }
 
+// Admission must already be closed. ECHILD with __WALL includes children whose
+// clone exit signal is not SIGCHLD; neither WNOHANG's zero nor a /proc census
+// proves that a subreaper has no remaining child capable of creating work.
+static int reap_owned_children(void)
+{
+    const struct timespec delay = { .tv_sec = 0, .tv_nsec = 10000000L };
+    for (int attempt = 0; attempt < 20; attempt++) {
+        for (int reaped = 0; reaped < 4096; reaped++) {
+            int status;
+            pid_t child = waitpid(-1, &status, WNOHANG | __WALL);
+            if (child > 0 || (child < 0 && errno == EINTR)) continue;
+            if (child < 0) return errno == ECHILD;
+            break;
+        }
+        nanosleep(&delay, NULL);
+    }
+    return 0;
+}
+
 static void terminate_session(pid_t session_id)
 {
     if (signal_session(session_id, SIGTERM) < 0 || signal_children(getpid(), SIGTERM) < 0)
@@ -447,11 +468,10 @@ static void terminate_session(pid_t session_id)
 // Child stderr is attached to the PTY; this marker is launcher-owned stderr.
 static int confirm_interactive_cleanup(pid_t session_id)
 {
-    int adopted_status;
-    while (waitpid(-1, &adopted_status, WNOHANG) > 0) { }
     int session_live = signal_session(session_id, 0);
     int child_live = signal_children(getpid(), 0);
-    if (session_live == 0 && child_live == 0) {
+    int reaped = reap_owned_children();
+    if (session_live >= 0 && child_live >= 0 && reaped) {
         fprintf(stderr, INTERACTIVE_CLEANUP_CONFIRMED "\n");
         return 1;
     }
@@ -596,15 +616,21 @@ static int run_supervised_command(const char *command_text)
         // Keep child/shutdown signals blocked from the nonblocking reap through
         // the atomic signal wait: a shutdown arriving between them stays pending.
         // Reap adopted children while the command is still running as well.
-        pid_t waited = waitpid(-1, &status, WNOHANG);
-        if (waited == child) {
+        siginfo_t observed = { 0 };
+        int inspected = waitid(P_ALL, 0, &observed, WEXITED | WNOHANG | WNOWAIT | __WALL);
+        if (inspected == 0 && observed.si_pid == child) {
             child_exited = 1;
             break;
         }
-        if (waited < 0 && errno != EINTR)
+        if (inspected < 0 && errno != EINTR)
             fail("could not wait for command");
-        if (waited != 0)
+        if (inspected < 0) continue;
+        if (observed.si_pid > 0) {
+            int adopted;
+            if (waitpid(observed.si_pid, &adopted, WNOHANG | __WALL) < 0 && errno != EINTR)
+                fail("could not reap adopted command child");
             continue;
+        }
         int received = sigwaitinfo(&shutdown_mask, NULL);
         if (received == SIGTERM || received == SIGINT || received == SIGHUP)
             request_stop(received);
@@ -617,16 +643,17 @@ static int run_supervised_command(const char *command_text)
     int leftovers = child_exited &&
         (signal_session(child, 0) != 0 || signal_children(getpid(), 0) != 0);
     terminate_session(child);
-    if (!child_exited) {
-        while (waitpid(child, &status, 0) < 0) {
-            if (errno != EINTR)
-                fail("could not reap command");
-        }
+    // Keep the root zombie's PID reserved through signaling, then retrieve its
+    // exact status before a generic reap can consume it.
+    int session_inspection = signal_session(child, 0);
+    int child_inspection = signal_children(getpid(), 0);
+    while (waitpid(child, &status, 0) < 0) {
+        if (errno != EINTR)
+            fail("could not reap command");
     }
-    int adopted_status;
-    while (waitpid(-1, &adopted_status, WNOHANG) > 0) { }
+    int reaped = reap_owned_children();
     cleanup_child = -1;
-    int unresolved = signal_session(child, 0) != 0 || signal_children(getpid(), 0) != 0;
+    int unresolved = !reaped || session_inspection < 0 || child_inspection < 0;
     write_process_proof(!unresolved);
     if (unresolved)
         fprintf(stderr, "Harness command cleanup could not confirm all owned descendants stopped.\n");
@@ -656,10 +683,11 @@ static int relay_interactive(pid_t child, int master)
 
     while (!master_closed || !child_exited) {
         if (!child_exited) {
-            pid_t waited = waitpid(child, &child_status, WNOHANG);
-            if (waited == child)
+            siginfo_t observed = { 0 };
+            int inspected = waitid(P_PID, (id_t)child, &observed, WEXITED | WNOHANG | WNOWAIT | __WALL);
+            if (inspected == 0 && observed.si_pid == child)
                 child_exited = 1;
-            else if (waited < 0 && errno != EINTR)
+            else if (inspected < 0 && errno != EINTR)
                 fail("could not inspect interactive command");
         }
 
@@ -791,11 +819,9 @@ static int relay_interactive(pid_t child, int master)
 
     close(master);
     cleanup_master = -1;
-    if (!child_exited) {
-        while (waitpid(child, &child_status, 0) < 0) {
-            if (errno != EINTR)
-                fail("could not reap interactive command");
-        }
+    while (waitpid(child, &child_status, 0) < 0) {
+        if (errno != EINTR)
+            fail("could not reap interactive command");
     }
     int settled = confirm_interactive_cleanup(child);
     cleanup_child = -1;
@@ -892,10 +918,14 @@ static int run_interactive(const char *workspace, const char *rows_text,
     return relay_interactive(child, master);
 }
 
+#include "playwright-owner.h"
+
 int main(int argc, char **argv)
 {
     int proof_mode = argc == 5 && strcmp(argv[1], "--settlement-proof") == 0;
-    if (proof_mode) {
+    int browser_owner = argc == 5 && strcmp(argv[1], HPO_MANAGED_MODE) == 0;
+    int browser_maintenance = argc == 5 && strcmp(argv[1], HPO_MAINTENANCE_MODE) == 0;
+    if (proof_mode || browser_owner || browser_maintenance) {
         const char *prefix = "/run/harness-exec/process-proofs/";
         const char *path = argv[2];
         if (strncmp(path, prefix, strlen(prefix)) != 0 || strlen(path + strlen(prefix)) != 32) {
@@ -913,17 +943,28 @@ int main(int argc, char **argv)
     if (interactive)
         interactive_owner = getpid();
     int playwright = argc >= 4 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0;
-    if ((!interactive && !playwright && !proof_mode && argc != 3) ||
+    if ((!interactive && !playwright && !proof_mode && !browser_owner && !browser_maintenance && argc != 3) ||
         (argc > 1 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0 && !interactive) ||
-        (argc > 1 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0 && !playwright)) {
+        (argc > 1 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0 && !playwright) ||
+        (argc > 1 && strcmp(argv[1], HPO_MANAGED_MODE) == 0 && !browser_owner) ||
+        (argc > 1 && strcmp(argv[1], HPO_MAINTENANCE_MODE) == 0 && !browser_maintenance)) {
         errno = EINVAL;
         fail("invalid invocation");
     }
 
-    const char *requested_workspace = proof_mode ? argv[3] : interactive || playwright ? argv[2] : argv[1];
+    const char *requested_workspace = proof_mode || browser_owner || browser_maintenance ? argv[3] : interactive || playwright ? argv[2] : argv[1];
     const char *command_text = proof_mode ? argv[4] : interactive ? argv[5] : argv[2];
     char workspace[4096];
     enter_workspace(requested_workspace, workspace);
+
+    if (browser_owner || browser_maintenance) {
+        if ((browser_owner && (strncmp(argv[4], "-s=conversation-", 16) != 0 || strlen(argv[4]) > 128))
+            || (browser_maintenance && (strncmp(argv[4], "-s=", 3) != 0 || strlen(argv[4]) < 4
+                || strlen(argv[4]) > 250 || strchr(argv[4] + 3, '/') != NULL))) {
+            errno = EINVAL; fail("invalid owned browser session identity");
+        }
+        return run_playwright_owner(workspace, argv[4], browser_maintenance);
+    }
 
     if (interactive)
         return run_interactive(workspace, argv[3], argv[4], command_text);

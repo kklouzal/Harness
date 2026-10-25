@@ -119,6 +119,8 @@ test('local removal description reports counts and ambiguous delivery without me
     draftCount: 1,
     queuedTurnCount: 1,
     deliveryUnknownCount: 1,
+    pendingFileCount: 0,
+    pendingFileBytes: 0,
   })
   assert.equal(description, 'Draft present; 1 queued turn. Delivery may be unknown for 1 queued turn.')
   assert.equal(description.includes('secret'), false)
@@ -146,6 +148,8 @@ test('agent cleanup and summary use only live or stored ownership evidence', () 
     draftCount: 3,
     queuedTurnCount: 1,
     deliveryUnknownCount: 0,
+    pendingFileCount: 0,
+    pendingFileBytes: 0,
   })
 
   const cleaned = removeAgentFromComposerSession(withUnknownOrphan, 'a', known)
@@ -178,6 +182,8 @@ test('modeled successful deletion counts failed and ambiguous work, then removes
     draftCount: 1,
     queuedTurnCount: 2,
     deliveryUnknownCount: 1,
+    pendingFileCount: 0,
+    pendingFileBytes: 0,
   })
   assert.equal(describeLocalUnsentWork(summary),
     'Draft present; 2 queued turns. Delivery may be unknown for 1 queued turn.')
@@ -189,4 +195,18 @@ test('modeled successful deletion counts failed and ambiguous work, then removes
   assert.equal(cleaned.drafts.preserve, 'keep')
   assert.equal(cleaned.queues.preserve?.length, 1)
   assert.deepEqual(cleaned.conversations.preserve, { agentId: 'a', title: 'Preserve' })
+})
+
+test('pending upload metadata prevents deletion warnings from claiming no local work without serializing files', () => {
+  const empty = decodeComposerSession(null)
+  const pending = { agentId: 'a', conversationId: 'new-conversation', title: 'Pending scope', fileCount: 2, byteLength: 25 }
+  const summary = summarizeAgentUnsentWork(empty, 'a', [], pending)
+  assert.equal(summary.conversationCount, 1)
+  assert.equal(summary.pendingFileCount, 2)
+  assert.equal(summary.pendingFileBytes, 25)
+  assert.match(describeLocalUnsentWork(summary), /2 selected files are awaiting upload or verification \(25 bytes\)/)
+  assert.equal(summarizeAgentUnsentWork(empty, 'b', [], pending).pendingFileCount, 0)
+  assert.equal(summarizeConversationUnsentWork(empty, 'other', pending).pendingFileCount, 0)
+  assert.deepEqual(empty, decodeComposerSession(null))
+  assert.equal(JSON.stringify(empty).includes('Pending scope'), false)
 })

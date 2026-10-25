@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodeAgent, decodeAgents, decodeConversation, decodeConversations, decodeCurrentUser } from './workspaceContracts.ts'
+import { decodeAgent, decodeAgents, decodeConversation, decodeConversations, decodeCurrentUser, decodeExecutionScopes } from './workspaceContracts.ts'
 
 const agent = { id: 'a1', ownerUserId: 'u1', name: 'Builder', systemPrompt: '' }
 const conversation = { id: 'c1', ownerUserId: 'u1', agentId: 'a1', title: 'Plan', providerId: 'p1',
@@ -29,4 +29,30 @@ test('the current user needs an id and a display name', () => {
   assert.deepEqual(decodeCurrentUser({ id: 'u1', displayName: 'Owner' }), { id: 'u1', displayName: 'Owner' })
   assert.throws(() => decodeCurrentUser({ id: 'u1', displayName: '' }), /Current user data is invalid/)
   assert.throws(() => decodeCurrentUser([]), /Current user data is invalid/)
+})
+
+const scope = { resumeRunId: '10000000-0000-4000-8000-000000000001', createdAt: '2026-10-25T12:00:00Z', kind: 'isolated' }
+
+test('execution scope choices preserve the endpoint101-row contract and captured conversation identity', () => {
+  const value = { selectionRequired: true, scopes: [scope] }
+  assert.deepEqual(decodeExecutionScopes({ ...value, conversationId: 'foreign', extra: true }, 'current'), {
+    conversationId: 'current', selectionRequired: true, scopes: [scope],
+  })
+  assert.deepEqual(decodeExecutionScopes({ selectionRequired: false, scopes: [] }, 'current'), {
+    conversationId: 'current', selectionRequired: false, scopes: [],
+  })
+  const full = Array.from({ length: 101 }, (_, i) => ({ ...scope, resumeRunId: `10000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}` }))
+  assert.equal(decodeExecutionScopes({ selectionRequired: true, scopes: full }, 'current').scopes.length, 101)
+  assert.throws(() => decodeExecutionScopes({ selectionRequired: true, scopes: [...full, { ...scope, resumeRunId: '20000000-0000-4000-8000-000000000001' }] }, 'current'), /invalid data/)
+})
+
+test('execution scope choices reject malformed roots, fields and duplicate UUID selectors', () => {
+  for (const invalid of [null, [], {}, { scopes: [] }, { selectionRequired: 'false', scopes: [] },
+    { selectionRequired: false, scopes: null }, { selectionRequired: false, scopes: {} }])
+    assert.throws(() => decodeExecutionScopes(invalid, 'current'), /invalid data/)
+  for (const invalid of [null, [], {}, { ...scope, resumeRunId: '' }, { ...scope, resumeRunId: 'run-a' },
+    { ...scope, createdAt: null }, { ...scope, createdAt: 'invalid' }, { ...scope, createdAt: 'x'.repeat(34) },
+    { ...scope, kind: 'legacy_unknown' }])
+    assert.throws(() => decodeExecutionScopes({ selectionRequired: false, scopes: [invalid] }, 'current'), /invalid data/)
+  assert.throws(() => decodeExecutionScopes({ selectionRequired: false, scopes: [scope, { ...scope, resumeRunId: scope.resumeRunId.toUpperCase() }] }, 'current'), /invalid data/)
 })

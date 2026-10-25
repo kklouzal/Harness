@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { latestRequestGuard } from './appState.ts'
-import { jsonRequest } from './appApi.ts'
+import { AcknowledgedResponseError, jsonRequest } from './appApi.ts'
 import { reservePercentage } from './runtimeSettings.ts'
 import {
   decodeProviderPlugins, decodeProviders, providerDraft, providerRequest, providerSupports,
@@ -96,6 +96,40 @@ function fixture(editing: string | null = idA) {
 }
 
 for (const editing of [null, idA]) {
+  test(`acknowledged provider ${editing ? 'update' : 'creation'} consumes its editor and never repeats a write after body failure`, async () => {
+    const f = fixture(editing)
+    const work = f.render().saveProvider(event)
+    f.pending[0].reject(new AcknowledgedResponseError(201, new SyntaxError('Controlled body failure.')))
+    await flush()
+    assert.equal(f.state.providerFormMode, 'closed')
+    assert.equal(f.state.contextControlRevision, 1)
+    assert.match(f.state.providerNotice, /was acknowledged.*response could not be read/)
+    assert.equal(f.pending.filter(call => call.init?.method).length, 1)
+    await f.finishReads(true)
+    await work
+    assert.match(f.state.providerNotice, /was acknowledged/)
+    assert.equal(f.state.providerMutation, null)
+    assert.equal(f.refs.providerMutationPendingRef.current, false)
+  })
+
+  test(`acknowledged provider ${editing ? 'update' : 'creation'} cannot consume another editor generation`, async () => {
+    const f = fixture(editing)
+    const handlers = f.render()
+    const work = handlers.saveProvider(event)
+    handlers.openProviderForm(provider(idB, 1))
+    f.pending[0].reject(new AcknowledgedResponseError(201, new SyntaxError('Controlled body failure.')))
+    await flush()
+    assert.equal(f.state.editingProviderId, idB)
+    assert.equal(f.state.providerForm.name, 'Provider B')
+    assert.equal(f.state.providerFormMode, 'edit')
+    assert.match(f.state.providerNotice, /was acknowledged/)
+    assert.equal(f.state.contextControlRevision, 1)
+    await f.finishReads()
+    await work
+    assert.equal(f.state.editingProviderId, idB)
+    assert.equal(f.pending.filter(call => call.init?.method).length, 1)
+  })
+
   test(`provider ${editing ? 'update' : 'create'} does not close a different editor opened during the write`, async () => {
     const f = fixture(editing)
     const work = f.render().saveProvider(event)

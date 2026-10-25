@@ -219,7 +219,7 @@ internal static class InteractiveTerminalEvents
         }
     }
 
-    private static async Task WriteEventAsync(
+    internal static async Task WriteEventAsync(
         HttpResponse response,
         string eventName,
         InteractiveResult result,
@@ -232,7 +232,8 @@ internal static class InteractiveTerminalEvents
         await response.Body.WriteAsync(serialized, cancellationToken);
         await response.WriteAsync("\n\n", cancellationToken);
         var flush = await response.BodyWriter.FlushAsync(cancellationToken);
+        cancellationToken.ThrowIfCancellationRequested();
         if (flush.IsCanceled || flush.IsCompleted)
-            throw new OperationCanceledException(cancellationToken);
+            throw new IOException("The terminal event stream writer closed.");
     }
 }

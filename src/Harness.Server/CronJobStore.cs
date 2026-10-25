@@ -47,12 +47,15 @@ internal enum CronMutationStatus
     Succeeded,
     NotFound,
     Conflict,
-    Active
+    Active,
+    Unavailable
 }
 
 internal sealed record CronMutationResult(CronMutationStatus Status, CronJobRecord? Job = null);
 
 internal sealed record CronToolPage(IReadOnlyList<CronJobRecord> Jobs, bool HasMore);
+internal sealed record CronRetirementCursor(DateTime CreatedAt, Guid Id);
+internal sealed record CronRetirementAttempt(CronRetirementCursor Cursor, CronMutationStatus Outcome);
 
 internal sealed record CronSchedulerAction(
     bool Progressed,
@@ -61,7 +64,7 @@ internal sealed record CronSchedulerAction(
     Guid? OwnerUserId = null,
     Guid? ConversationId = null);
 
-internal sealed class CronJobStore(IConfiguration configuration)
+internal sealed class CronJobStore(IConfiguration configuration, ConversationDeletionSettlement deletion)
 {
     private const int ScheduleLockNamespace = 1_214_715;
     private const int ScheduleLockKey = 1;
@@ -266,51 +269,109 @@ internal sealed class CronJobStore(IConfiguration configuration)
             : new(CronMutationStatus.Succeeded, updated);
     }
 
-    internal async Task<CronMutationStatus> DeleteAsync(
-        Guid ownerUserId,
-        Guid jobId,
-        CancellationToken cancellationToken,
-        long? expectedRevision = null,
-        Guid? expectedAgentId = null)
+    internal async Task<CronMutationStatus> DeleteAsync(Guid ownerUserId, Guid jobId, CancellationToken cancellationToken,
+        long? expectedRevision = null, Guid? expectedAgentId = null)
     {
+        Guid? conversation = null;
+        long revision = 0;
+        await using (var connection = new NpgsqlConnection(_connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand(
+                "SELECT conversation_id,agent_id,revision FROM cron_jobs WHERE id=@job AND owner_user_id=@owner", connection);
+            command.Parameters.AddWithValue("job", jobId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                if (expectedAgentId is { } expected && reader.GetGuid(1) != expected) return CronMutationStatus.NotFound;
+                conversation = reader.GetGuid(0);
+                revision = reader.GetInt64(2);
+            }
+        }
+        var alias = new RunExecutionSettlement.DeletionAlias(RunExecutionSettlement.DeletionAliasNamespace.CronJob, jobId);
+        if (conversation is null)
+            return MutationStatus(await deletion.RecoverMissingAliasAsync(ownerUserId, alias, cancellationToken));
+        var target = conversation.Value;
+        var result = await deletion.ExecuteConversationAsync(ownerUserId, target,
+            (lease, commit, token) => DeletePhaseAsync(lease, ownerUserId, jobId, target,
+                expectedRevision ?? revision, commit, false, token), cancellationToken,
+            alias);
+        return MutationStatus(result);
+    }
+
+    internal async Task<CronRetirementAttempt?> RetireNextOneShotAsync(CronRetirementCursor? afterCursor,
+        DateTime utcNow, CancellationToken cancellationToken)
+    {
+        Guid job;
+        Guid owner;
+        Guid conversation;
+        long revision;
+        CronRetirementCursor cursor;
+        await using (var connection = new NpgsqlConnection(_connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand($$"""
+                SELECT j.id,j.owner_user_id,j.conversation_id,j.revision,j.created_at FROM cron_jobs j
+                WHERE {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}}
+                  AND j.created_at<=@cutoff
+                  AND (@after_created IS NULL OR (j.created_at,j.id)>(@after_created,@after_id))
+                ORDER BY j.created_at,j.id LIMIT 1;
+                """, connection);
+            command.Parameters.AddWithValue("cutoff", NpgsqlDbType.TimestampTz, utcNow);
+            command.Parameters.Add("after_created", NpgsqlDbType.TimestampTz).Value = (object?)afterCursor?.CreatedAt ?? DBNull.Value;
+            command.Parameters.Add("after_id", NpgsqlDbType.Uuid).Value = (object?)afterCursor?.Id ?? DBNull.Value;
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            job = reader.GetGuid(0); owner = reader.GetGuid(1); conversation = reader.GetGuid(2);
+            revision = reader.GetInt64(3); cursor = new(reader.GetDateTime(4), job);
+        }
+        var result = await deletion.ExecuteConversationAsync(owner, conversation,
+            (lease, commit, token) => DeletePhaseAsync(lease, owner, job, conversation, revision, commit, true, token),
+            cancellationToken, new(RunExecutionSettlement.DeletionAliasNamespace.CronJob, job));
+        return new(cursor, MutationStatus(result));
+    }
+
+    internal IReadOnlyList<RunExecutionSettlement.DeletionAliasRecovery> SnapshotRetirementRecoveries() =>
+        deletion.SnapshotCronRecoveries();
+
+    internal async Task<CronMutationStatus> RecoverRetirementAsync(RunExecutionSettlement.DeletionAliasRecovery recovery,
+        CancellationToken token)
+    {
+        // This is old-control settlement only. It never authorizes deleting a
+        // changed/current job; canonical eligibility is a separate operation.
+        var result = await deletion.RecoverAliasOnlyAsync(recovery, token);
+        return result == ConversationDeletionStatus.NotFound ? CronMutationStatus.Succeeded : MutationStatus(result);
+    }
+
+    private async Task<ConversationDeletionStatus> DeletePhaseAsync(RunExecutionSettlement.DeletionLease lease,
+        Guid ownerUserId, Guid jobId, Guid conversationId, long expectedRevision,
+        bool commitDeletion, bool requireFinished, CancellationToken cancellationToken)
+    {
+        if (lease.RootConversationId != conversationId) return ConversationDeletionStatus.Conflict;
+        var expectedAgentId = lease.AgentId;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockScheduleAsync(connection, transaction, cancellationToken);
-        Guid conversationId;
-        await using (var command = new NpgsqlCommand("""
-            SELECT conversation_id, agent_id, revision
-            FROM cron_jobs
-            WHERE id=@id AND owner_user_id=@owner_user_id
-            FOR UPDATE;
+        var eligibility = requireFinished ? $"{FinishedOneShotSql} AND {NoPendingGoalObservationSql}" : "TRUE";
+        await using (var command = new NpgsqlCommand($$"""
+            SELECT j.conversation_id,j.agent_id,j.revision,{{eligibility}}
+            FROM cron_jobs j WHERE j.id=@job AND j.owner_user_id=@owner FOR UPDATE OF j;
             """, connection, transaction))
         {
-            command.Parameters.AddWithValue("id", jobId);
-            command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            command.Parameters.AddWithValue("job", jobId); command.Parameters.AddWithValue("owner", ownerUserId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken)) return CronMutationStatus.NotFound;
-            conversationId = reader.GetGuid(0);
-            if (expectedAgentId is not null && reader.GetGuid(1) != expectedAgentId)
-                return CronMutationStatus.NotFound;
-            if (expectedRevision is not null && reader.GetInt64(2) != expectedRevision)
-                return CronMutationStatus.Conflict;
+            if (!await reader.ReadAsync(cancellationToken)) return ConversationDeletionStatus.NotFound;
+            if (reader.GetGuid(0) != conversationId || reader.GetGuid(1) != expectedAgentId || reader.GetInt64(2) != expectedRevision)
+                return ConversationDeletionStatus.Conflict;
+            if (requireFinished && !reader.GetBoolean(3)) return ConversationDeletionStatus.Active;
         }
-
-        // Match scheduler/admission lock order: job before conversation. Read
-        // active work only after this admission fence, using a fresh snapshot;
-        // a terminal parent run does not settle its detached background children.
-        await using (var conversation = new NpgsqlCommand("""
-            SELECT id FROM conversations WHERE id=@id AND owner_user_id=@owner FOR UPDATE;
-            """, connection, transaction))
-        {
-            conversation.Parameters.AddWithValue("id", conversationId);
-            conversation.Parameters.AddWithValue("owner", ownerUserId);
-            if (await conversation.ExecuteScalarAsync(cancellationToken) is null)
-                return CronMutationStatus.NotFound;
-        }
+        var admission = await deletion.LockRootAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        if (admission.Status != ConversationDeletionStatus.Confirmed) return admission.Status;
+        if (admission.AgentId != expectedAgentId) return ConversationDeletionStatus.Conflict;
         await using (var active = new NpgsqlCommand("""
-            SELECT EXISTS (
-                SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner
+            SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner
                     AND status IN ('queued','running'))
                 OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND owner_user_id=@owner
                     AND (status IN ('queued','running') OR (started_at IS NOT NULL AND process_settled_at IS NULL)))
@@ -323,22 +384,38 @@ internal sealed class CronJobStore(IConfiguration configuration)
                                         OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))));
             """, connection, transaction))
         {
-            active.Parameters.AddWithValue("conversation", conversationId);
-            active.Parameters.AddWithValue("owner", ownerUserId);
-            if (await active.ExecuteScalarAsync(cancellationToken) is true) return CronMutationStatus.Active;
+            active.Parameters.AddWithValue("conversation", conversationId); active.Parameters.AddWithValue("owner", ownerUserId);
+            if (await active.ExecuteScalarAsync(cancellationToken) is true) return ConversationDeletionStatus.Active;
         }
-
-        await using (var command = new NpgsqlCommand(
-            "DELETE FROM conversations WHERE id=@id AND owner_user_id=@owner_user_id",
-            connection, transaction))
+        // Retirement eligibility can change while row-lock admission waited.
+        if (requireFinished)
         {
-            command.Parameters.AddWithValue("id", conversationId);
-            command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await using var ready = new NpgsqlCommand($$"""
+                SELECT {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}} FROM cron_jobs j WHERE j.id=@job;
+                """, connection, transaction);
+            ready.Parameters.AddWithValue("job", jobId);
+            if (await ready.ExecuteScalarAsync(cancellationToken) is not true) return ConversationDeletionStatus.Active;
+        }
+        if (commitDeletion)
+        {
+            await using var command = new NpgsqlCommand("DELETE FROM conversations WHERE id=@id AND owner_user_id=@owner", connection, transaction);
+            command.Parameters.AddWithValue("id", conversationId); command.Parameters.AddWithValue("owner", ownerUserId);
+            if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("Admitted scheduled conversation disappeared before deletion.");
         }
         await transaction.CommitAsync(cancellationToken);
-        return CronMutationStatus.Succeeded;
+        return ConversationDeletionStatus.Confirmed;
     }
+
+    private static CronMutationStatus MutationStatus(ConversationDeletionStatus outcome) => outcome switch
+    {
+        ConversationDeletionStatus.Confirmed => CronMutationStatus.Succeeded,
+        ConversationDeletionStatus.NotFound => CronMutationStatus.NotFound,
+        ConversationDeletionStatus.Conflict => CronMutationStatus.Conflict,
+        ConversationDeletionStatus.Active => CronMutationStatus.Active,
+        ConversationDeletionStatus.Unavailable => CronMutationStatus.Unavailable,
+        _ => throw new ArgumentOutOfRangeException(nameof(outcome))
+    };
 
     internal async Task<CronToolPage?> ListForToolAsync(
         Guid ownerUserId,
@@ -508,6 +585,10 @@ internal sealed class CronJobStore(IConfiguration configuration)
                        WHERE continuation.cron_job_id=j.id
                          AND active_run.status IN ('queued','running'))
                    AND NOT EXISTS (
+                       SELECT 1 FROM pending_user_questions question
+                       WHERE question.conversation_id=j.conversation_id
+                         AND question.owner_user_id=j.owner_user_id)
+                   AND NOT EXISTS (
                        SELECT 1 FROM exec_jobs execution
                        WHERE execution.conversation_id=j.conversation_id
                          AND execution.owner_user_id=j.owner_user_id
@@ -554,8 +635,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
                 ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
             INNER JOIN providers p
                 ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
-            WHERE ({{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}})
-               OR EXISTS (
+            WHERE EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
                     INNER JOIN runs r ON r.id=cr.run_id
@@ -676,40 +756,11 @@ internal sealed class CronJobStore(IConfiguration configuration)
 
         if (oneShotRunId is not null)
         {
-            // BeginAsync takes this same row lock before admitting an attempt.
-            // Recheck after locking: wakes/runs may have changed since selection.
-            await using (var fence = new NpgsqlCommand("""
-                SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE;
-                """, connection, transaction))
-            {
-                fence.Parameters.AddWithValue("conversation", conversationId);
-                fence.Parameters.AddWithValue("owner", ownerUserId);
-                await fence.ExecuteScalarAsync(cancellationToken);
-            }
-            await using (var ready = new NpgsqlCommand($$"""
-                SELECT {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}}
-                FROM cron_jobs j WHERE j.id=@job;
-                """, connection, transaction))
-            {
-                ready.Parameters.AddWithValue("job", jobId);
-                if (await ready.ExecuteScalarAsync(cancellationToken) is not true)
-                {
-                    await transaction.CommitAsync(cancellationToken);
-                    return new(false);
-                }
-            }
-            await using (var command = new NpgsqlCommand(
-                "DELETE FROM conversations WHERE id=@id AND owner_user_id=@owner_user_id",
-                connection, transaction))
-            {
-                command.Parameters.AddWithValue("id", conversationId);
-                command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-                if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-                    throw new InvalidOperationException(
-                        "Completed one-shot conversation could not be removed.");
-            }
+            // The run may have become terminal after candidate selection. The
+            // independent retirement owner handles it; never queue a second
+            // occurrence or await browser cleanup in this deadline worker.
             await transaction.CommitAsync(cancellationToken);
-            return new(true);
+            return new(false);
         }
 
         await using (var command = new NpgsqlCommand("""
@@ -836,11 +887,6 @@ internal sealed class CronJobStore(IConfiguration configuration)
                     INNER JOIN runs r ON r.id=cr.run_id
                     WHERE cr.cron_job_id=j.id
                       AND r.status IN ('queued','running')))
-                UNION ALL
-                SELECT r.completed_at AS wake_at
-                FROM cron_jobs j
-                INNER JOIN runs r ON r.id=j.one_shot_run_id
-                WHERE {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}}
                 UNION ALL
                 SELECT r.started_at
                     + make_interval(secs => j.max_run_duration_seconds) AS wake_at

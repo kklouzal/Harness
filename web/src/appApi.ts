@@ -18,7 +18,24 @@ export class ApiError extends Error {
   }
 }
 
-export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: () => void): Promise<T> {
+/** A successful HTTP response arrived, but its body could not be read. This is
+ * separate from ApiError (a non2xx rejection) and from losing the fetch itself.
+ * Only the operation owner can interpret the acknowledgement's business effect. */
+export type ApiResponseAcknowledgement = Readonly<{ status: number; location: string | null }>
+
+export class AcknowledgedResponseError extends Error {
+  readonly status: number
+  readonly location: string | null
+
+  constructor(status: number, cause: unknown, location: string | null = null) {
+    super('The server acknowledged the request, but its response could not be read.', { cause })
+    this.name = 'AcknowledgedResponseError'
+    this.status = status
+    this.location = location
+  }
+}
+
+export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: (receipt: ApiResponseAcknowledgement) => void): Promise<T> {
   const response = await fetch(path, init)
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`
@@ -36,9 +53,13 @@ export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: 
   }
   // Local, nonthrowing receipt bookkeeping only: 2xx acknowledges the HTTP
   // request, not parsed configuration, certificate readiness or another effect.
-  onAcknowledged?.()
+  onAcknowledged?.({ status: response.status, location: response.headers.get('Location') })
   if (response.status === 204) return undefined as T
-  return response.json() as Promise<T>
+  try {
+    return await response.json() as T
+  } catch (cause) {
+    throw new AcknowledgedResponseError(response.status, cause, response.headers.get('Location'))
+  }
 }
 
 type RequestIdCrypto = { randomUUID?: () => string; getRandomValues?: (array: Uint8Array<ArrayBuffer>) => Uint8Array<ArrayBuffer> }

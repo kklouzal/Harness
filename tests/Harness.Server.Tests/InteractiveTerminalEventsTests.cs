@@ -1,7 +1,10 @@
+using System.IO.Pipelines;
 using System.Net;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Npgsql;
 using Xunit;
 
@@ -9,6 +12,63 @@ namespace Harness.Server.Tests;
 
 public sealed class InteractiveTerminalEventsTests
 {
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    public async Task CompletedOrCanceledWriterIsIoClosureWithoutForgingCancellation(bool canceled, bool completed)
+    {
+        using var body = new MemoryStream();
+        var writer = new ControlledPipeWriter(body) { Result = new FlushResult(canceled, completed) };
+        var context = new DefaultHttpContext();
+        context.Features.Set<IHttpResponseBodyFeature>(new TerminalResponseBody(body, writer));
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            await Assert.ThrowsAsync<IOException>(() => InteractiveTerminalEvents.WriteEventAsync(
+                context.Response, "terminal-state", Result(Guid.NewGuid(), "succeeded", DateTime.UtcNow), cancellation.Token));
+            Assert.False(cancellation.IsCancellationRequested);
+        }
+        finally { writer.Complete(); }
+    }
+
+    [Fact]
+    public async Task CallerCancellationAndUnexpectedWriterFailuresPreserveTheirOutcomes()
+    {
+        using var body = new MemoryStream();
+        var writer = new ControlledPipeWriter(body);
+        var context = new DefaultHttpContext();
+        context.Features.Set<IHttpResponseBodyFeature>(new TerminalResponseBody(body, writer));
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            var original = new InvalidOperationException("Controlled terminal writer failure.");
+            writer.Failure = original;
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => InteractiveTerminalEvents.WriteEventAsync(
+                context.Response, "terminal-state", Result(Guid.NewGuid(), "succeeded", DateTime.UtcNow), cancellation.Token));
+            Assert.Same(original, failure);
+            using var foreign = new CancellationTokenSource();
+            foreign.Cancel();
+            var foreignFailure = new OperationCanceledException(foreign.Token);
+            writer.Failure = foreignFailure;
+            var observedForeign = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => InteractiveTerminalEvents.WriteEventAsync(
+                context.Response, "terminal-state", Result(Guid.NewGuid(), "succeeded", DateTime.UtcNow), cancellation.Token));
+            Assert.Same(foreignFailure, observedForeign);
+            Assert.False(cancellation.IsCancellationRequested);
+            writer.Failure = null;
+            writer.OnFlush = token =>
+            {
+                // StreamPipeWriter may subsequently expose its private adapter
+                // token in an exception; observe the actual caller at this handoff.
+                Assert.Equal(cancellation.Token, token);
+                cancellation.Cancel();
+            };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => InteractiveTerminalEvents.WriteEventAsync(
+                context.Response, "terminal-state", Result(Guid.NewGuid(), "succeeded", DateTime.UtcNow), cancellation.Token));
+            Assert.True(cancellation.IsCancellationRequested);
+        }
+        finally { writer.Complete(); }
+    }
+
     [PostgreSqlFact]
     public async Task Stream_HidesMissingAndAnotherUsersSessionsBeforeCallingTheRuntime()
     {
@@ -271,7 +331,7 @@ public sealed class InteractiveTerminalEventsTests
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
-            Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
+            Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ReadInteractiveAsync(
@@ -299,5 +359,35 @@ public sealed class InteractiveTerminalEventsTests
 
         public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
             Task.CompletedTask;
+    }
+
+    private sealed class TerminalResponseBody(Stream stream, PipeWriter writer) : IHttpResponseBodyFeature
+    {
+        public Stream Stream => stream;
+        public PipeWriter Writer => writer;
+        public void DisableBuffering() { }
+        public Task StartAsync(CancellationToken cancellationToken = default) => Task.CompletedTask;
+        public Task CompleteAsync() => Task.CompletedTask;
+        public Task SendFileAsync(string path, long offset, long? count, CancellationToken cancellationToken = default) =>
+            Task.FromException(new NotSupportedException());
+    }
+
+    private sealed class ControlledPipeWriter(Stream stream) : PipeWriter
+    {
+        private readonly PipeWriter inner = PipeWriter.Create(stream, new StreamPipeWriterOptions(leaveOpen: true));
+        internal FlushResult? Result;
+        internal Exception? Failure;
+        internal Action<CancellationToken>? OnFlush;
+        public override void Advance(int bytes) => inner.Advance(bytes);
+        public override Memory<byte> GetMemory(int sizeHint = 0) => inner.GetMemory(sizeHint);
+        public override Span<byte> GetSpan(int sizeHint = 0) => inner.GetSpan(sizeHint);
+        public override void CancelPendingFlush() => inner.CancelPendingFlush();
+        public override void Complete(Exception? exception = null) => inner.Complete(exception);
+        public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
+        {
+            OnFlush?.Invoke(cancellationToken);
+            return Failure is { } failure ? ValueTask.FromException<FlushResult>(failure)
+                : Result is { } result ? ValueTask.FromResult(result) : inner.FlushAsync(cancellationToken);
+        }
     }
 }

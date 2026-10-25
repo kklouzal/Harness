@@ -12,7 +12,7 @@ public sealed class TensorFoldLiveProviderTests(ITestOutputHelper output)
     {
         var provider = ConfiguredProvider();
         using var factory = new RealHttpClientFactory();
-        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(60));
         var received = new List<string>();
@@ -59,7 +59,7 @@ public sealed class TensorFoldLiveProviderTests(ITestOutputHelper output)
     {
         var provider = ConfiguredProvider();
         using var factory = new RealHttpClientFactory();
-        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(60));
         var function = new HarnessFunctionDefinition("submit_result", "Submit the test result.",

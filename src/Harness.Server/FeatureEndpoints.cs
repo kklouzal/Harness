@@ -1115,12 +1115,31 @@ internal static class FeatureEndpoints
     }
 
     private static async Task<IResult> DeleteAgentAsync(
+        Guid agentId, IConfiguration configuration, CurrentIdentity currentIdentity,
+        ConversationDeletionSettlement deletion, CronJobStore cronJobStore,
+        CronJobWakeSignal cronJobWakeSignal, UserNotificationBroadcaster notificationBroadcaster,
+        CancellationToken cancellationToken)
+    {
+        IResult? refusal = null;
+        var outcome = await deletion.ExecuteAgentAsync(currentIdentity.User.Id, agentId,
+            async (_, commit, token) =>
+            {
+                refusal = await DeleteAgentPhaseAsync(agentId, configuration, currentIdentity, commit,
+                    cronJobStore, token);
+                return refusal is null ? ConversationDeletionStatus.Confirmed : ConversationDeletionStatus.Conflict;
+            }, cancellationToken);
+        if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome);
+        cronJobWakeSignal.Signal();
+        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult?> DeleteAgentPhaseAsync(
         Guid agentId,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
+        bool commitDeletion,
         CronJobStore cronJobStore,
-        CronJobWakeSignal cronJobWakeSignal,
-        UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
         const string lockBindingsSql = "SELECT id FROM channel_bindings WHERE agent_id = @agent_id AND owner_user_id = @owner_user_id ORDER BY id FOR UPDATE";
@@ -1172,6 +1191,11 @@ internal static class FeatureEndpoints
             if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
                 return Results.Conflict(new { error = "Cannot delete an agent while a conversation has an active run or queued, running, or process-unsettled background exec job." });
         }
+        if (!commitDeletion)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return null;
+        }
         await using (var command = new NpgsqlCommand("DELETE FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
             command.Parameters.AddWithValue("agent_id", agentId);
@@ -1179,9 +1203,7 @@ internal static class FeatureEndpoints
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        cronJobWakeSignal.Signal();
-        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
-        return Results.NoContent();
+        return null;
     }
 
     private static async Task<IResult> CreateConversationAsync(
@@ -1753,11 +1775,30 @@ internal static class FeatureEndpoints
     }
 
     private static async Task<IResult> DeleteConversationAsync(
+        Guid conversationId, IConfiguration configuration, CurrentIdentity currentIdentity,
+        ConversationDeletionSettlement deletion, AssistantDeltaBroadcaster deltaBroadcaster,
+        UserNotificationBroadcaster notificationBroadcaster, CancellationToken cancellationToken)
+    {
+        IResult? refusal = null;
+        var outcome = await deletion.ExecuteConversationAsync(currentIdentity.User.Id, conversationId,
+            async (lease, commit, token) =>
+            {
+                refusal = await DeleteConversationPhaseAsync(conversationId, configuration, currentIdentity,
+                    deletion, lease.AgentId, commit, token);
+                return refusal is null ? ConversationDeletionStatus.Confirmed : ConversationDeletionStatus.Conflict;
+            }, cancellationToken);
+        if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome);
+        deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
+        return Results.NoContent();
+    }
+
+    private static async Task<IResult?> DeleteConversationPhaseAsync(
         Guid conversationId,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
-        AssistantDeltaBroadcaster deltaBroadcaster,
-        UserNotificationBroadcaster notificationBroadcaster,
+        ConversationDeletionSettlement deletion,
+        Guid expectedAgent, bool commitDeletion,
         CancellationToken cancellationToken)
     {
         const string boundSql = """
@@ -1771,7 +1812,6 @@ internal static class FeatureEndpoints
                       AND sc.conversation_id=@conversation_id))
             FOR UPDATE OF b;
             """;
-        const string lockSql = "SELECT 1 FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id FOR UPDATE";
         const string activeSql = """
             SELECT EXISTS (
                 SELECT 1 FROM runs
@@ -1803,12 +1843,11 @@ internal static class FeatureEndpoints
                     error = "Cannot delete a conversation while it is active for a channel binding. Start a fresh channel conversation or remove the binding first."
                 });
         }
-        await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
-        {
-            command.Parameters.AddWithValue("conversation_id", conversationId);
-            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
-            if (await command.ExecuteScalarAsync(cancellationToken) is null) return Results.NotFound();
-        }
+        var admission = await deletion.LockRootAsync(
+            connection, transaction, currentIdentity.User.Id, conversationId, cancellationToken);
+        if (admission.Status == ConversationDeletionStatus.NotFound) return Results.NotFound();
+        if (admission.Status != ConversationDeletionStatus.Confirmed || admission.AgentId != expectedAgent)
+            return Results.Conflict(new { error = "The conversation's agent changed before deletion was admitted. Reload before deleting again." });
         await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -1819,6 +1858,11 @@ internal static class FeatureEndpoints
             if (reader.GetBoolean(1))
                 return Results.Conflict(new { error = "Delegated task transcripts are retained with their parent. Parent deletion requires all child execution and background jobs to be settled." });
         }
+        if (!commitDeletion)
+        {
+            await transaction.CommitAsync(cancellationToken);
+            return null;
+        }
         await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -1826,10 +1870,20 @@ internal static class FeatureEndpoints
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
-        notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
-        return Results.NoContent();
+        return null;
     }
+
+    private static IResult DeletionFailure(ConversationDeletionStatus status) => status switch
+    {
+        ConversationDeletionStatus.NotFound => Results.NotFound(),
+        ConversationDeletionStatus.Active => Results.Conflict(new { error = "Cannot delete while foreground execution cleanup remains owned. Wait for confirmed cleanup or recover the execution runtime." }),
+        ConversationDeletionStatus.Conflict => Results.Conflict(new { error = "The deletion target changed. Refresh before retrying." }),
+        _ => BrowserDeletionUnavailable()
+    };
+
+    private static IResult BrowserDeletionUnavailable() => Results.Problem(
+        "Cannot delete until browser cleanup is confirmed. Data was retained; recover the execution runtime before retrying.",
+        statusCode: StatusCodes.Status503ServiceUnavailable);
 
     private static async Task<IResult> CreateMessageAsync(
         Guid conversationId,

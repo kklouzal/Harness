@@ -31,6 +31,44 @@ internal static class WorkspaceFileSystem
     private const ulong ResolveNoSymbolicLinks = 0x04;
     private const ulong ResolveBeneath = 0x08;
 
+    // RootPath is operator configuration and may itself be a symlink. Once
+    // opened, all agent-controlled names are resolved relative to owned fds.
+    internal static DirectoryHandle OpenAgentWorkspace(string root, Guid agentId)
+    {
+        RequireLinux();
+        Directory.CreateDirectory(root);
+        using var parent = new DirectoryHandle(OpenHandle(root, OPath | ODirectory | OCloexec), ".");
+        return parent.EnsureDirectory(agentId.ToString("D"), "workspace");
+    }
+
+    private static SafeFileHandle OpenOrCreateDirectory(SafeFileHandle parent, string name)
+    {
+        ValidateEntryName(name);
+        try
+        {
+            return OpenAt2Handle(parent, name, OPath | ODirectory | ONoFollow | OCloexec, 0,
+                preventMountTraversal: false);
+        }
+        catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound)
+        {
+            if (MkdirAt(parent, name, Convert.ToUInt32("777", 8)) != 0)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                if (error != ErrorAlreadyExists)
+                    throw NativeIOException("Could not create workspace directory", error);
+            }
+            return OpenAt2Handle(parent, name, OPath | ODirectory | ONoFollow | OCloexec, 0,
+                preventMountTraversal: false);
+        }
+    }
+
+    private static void ValidateEntryName(string name)
+    {
+        if (name is "" or "." or ".." || name.Contains(Path.DirectorySeparatorChar)
+            || !TextBounds.IsPersistable(name))
+            throw new IOException("Workspace entry name is invalid.");
+    }
+
     internal static DirectoryHandle OpenParent(
         string workspace,
         string relativePath,
@@ -170,15 +208,8 @@ internal static class WorkspaceFileSystem
         }
     }
 
-    internal static void EnsureNewWorkspaceFile(string relativePath, string workspace, ReadOnlySpan<byte> content)
+    private static void EnsureNewFile(DirectoryHandle parent, string fileName, ReadOnlySpan<byte> content)
     {
-        // Existing files/directories remain entirely user-owned. Publication is create-only
-        // as well, covering concurrent creation and dangling symlinks without following them.
-        var normalized = NormalizeRelativePath(relativePath, workspace, allowWorkspaceRoot: false);
-        var path = Path.Combine(workspace, normalized);
-        if (File.Exists(path) || Directory.Exists(path))
-            return;
-        using var parent = OpenParent(workspace, normalized, createParents: false);
         var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
         var published = false;
         try
@@ -188,7 +219,7 @@ internal static class WorkspaceFileSystem
                 stream.Write(content);
                 stream.Flush();
             }
-            try { parent.Publish(temporaryName, overwrite: false); published = true; }
+            try { parent.Publish(temporaryName, fileName, overwrite: false); published = true; }
             catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorAlreadyExists) { }
         }
         catch (Exception operationFailure)
@@ -265,6 +296,63 @@ internal static class WorkspaceFileSystem
 
         internal string FileName { get; } = fileName;
 
+        // Setup historically permits mounted reserved directories. Preserve that
+        // envelope while rejecting symbolic/magic links at each owned component.
+        internal DirectoryHandle EnsureDirectory(string name, string label)
+        {
+            try { return new(OpenOrCreateDirectory(_handle, name), "."); }
+            catch (WorkspaceIOException exception) when (
+                exception.NativeErrorCode is ErrorSymlinkLoop or ErrorNotDirectory)
+            {
+                throw new InvalidOperationException(
+                    $"Derived agent {label} path must not be a symbolic link or reparse point, and must be a directory.", exception);
+            }
+        }
+
+        // The caller keeps this descriptor alive through lazy enumeration. The
+        // kernel fd link names the pinned directory even if its public path moves.
+        internal IEnumerable<string> EnumerateEntryNames()
+        {
+            foreach (var entry in Directory.EnumerateFileSystemEntries(DescriptorPath(_handle)))
+                yield return Path.GetFileName(entry);
+        }
+
+        internal string? ReadSymbolicLink(string name)
+        {
+            ValidateEntryName(name);
+            // Reuse the existing BCL decoding/size policy. Only the private
+            // kernel fd path is followed; no agent-controlled ancestor reopens.
+            return new FileInfo(Path.Combine(DescriptorPath(_handle), name)).LinkTarget;
+        }
+
+        internal void ReplaceSymbolicLink(string name, string relativeTarget)
+        {
+            ValidateEntryName(name);
+            var temporaryName = $".{name}.harness-{Guid.NewGuid():N}";
+            var created = false;
+            try
+            {
+                if (SymlinkAt(relativeTarget, _handle, temporaryName) != 0)
+                    throw NativeIOException("Could not create workspace symbolic link");
+                created = true;
+                Publish(temporaryName, name, overwrite: true);
+            }
+            catch (Exception failure)
+            {
+                if (created) CleanupTemporaryFile(this, temporaryName, failure);
+                throw;
+            }
+            // A successful rename consumed the owned staging name. Never unlink
+            // a new entry that another writer may subsequently create there.
+        }
+
+        internal void EnsureNewFile(string name, ReadOnlySpan<byte> content)
+        {
+            ValidateEntryName(name);
+            if (EntryExists(name, preventMountTraversal: false)) return;
+            WorkspaceFileSystem.EnsureNewFile(this, name, content);
+        }
+
         internal FileStream OpenFileForRead() =>
             OpenFile(FileName, flags: ONonBlock | OCloexec, FileAccess.Read);
 
@@ -295,11 +383,14 @@ internal static class WorkspaceFileSystem
         // Existence only, including nonregular/symlink leaf artifacts. Used by
         // service-private retirement capture; reading still requires a regular
         // file. FileName is one validated leaf, so ELOOP cannot name an ancestor.
-        internal bool EntryExists()
+        internal bool EntryExists() => EntryExists(FileName);
+
+        private bool EntryExists(string name, bool preventMountTraversal = true)
         {
             try
             {
-                using var entry = OpenAt2Handle(_handle, FileName, OPath | ONoFollow | OCloexec, 0);
+                using var entry = OpenAt2Handle(_handle, name, OPath | ONoFollow | OCloexec, 0,
+                    preventMountTraversal);
                 return true;
             }
             catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return false; }
@@ -320,11 +411,13 @@ internal static class WorkspaceFileSystem
             }
         }
 
-        internal void Publish(string temporaryName, bool overwrite)
+        internal void Publish(string temporaryName, bool overwrite) => Publish(temporaryName, FileName, overwrite);
+
+        internal void Publish(string temporaryName, string destinationName, bool overwrite)
         {
             if (RenameAt2(
                     _handle, temporaryName,
-                    _handle, FileName,
+                    _handle, destinationName,
                     overwrite ? 0 : RenameNoReplace) != 0)
                 throw NativeIOException("Could not atomically publish workspace file");
         }
@@ -573,6 +666,11 @@ internal static class WorkspaceFileSystem
         SafeFileHandle newDirectoryFileDescriptor,
         string newPath,
         uint flags);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "symlinkat", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int SymlinkAt(string target, SafeFileHandle directory, string path);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "unlinkat", SetLastError = true, CharSet = CharSet.Ansi,

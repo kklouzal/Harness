@@ -196,6 +196,12 @@ internal static class AttachmentEndpoints
         }
         if (bytes.LongLength != file.Length) return Invalid("Uploaded file length changed during transfer.");
 
+        const string agentSql = """
+            SELECT a.id FROM conversations c
+            JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
+            WHERE c.id=@conversation AND c.owner_user_id=@owner
+            FOR KEY SHARE OF a;
+            """;
         const string conversationSql = """
             SELECT agent_id FROM conversations
             WHERE id=@conversation AND owner_user_id=@owner
@@ -205,13 +211,25 @@ internal static class AttachmentEndpoints
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         Guid agentId;
+        // Match agent deletion's agent→conversation order. This parent key lock
+        // also admits the later attachment FK check without waiting behind a
+        // deletion that is itself waiting for our conversation lock.
+        await using (var command = new NpgsqlCommand(agentSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            command.Parameters.AddWithValue("owner", identity.User.Id);
+            var value = await command.ExecuteScalarAsync(cancellationToken);
+            if (value is not Guid agent) return Results.NotFound();
+            agentId = agent;
+        }
         await using (var command = new NpgsqlCommand(conversationSql, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
             command.Parameters.AddWithValue("owner", identity.User.Id);
             var value = await command.ExecuteScalarAsync(cancellationToken);
-            if (value is null) return Results.NotFound();
-            agentId = (Guid)value;
+            if (value is not Guid currentAgent) return Results.NotFound();
+            if (currentAgent != agentId)
+                return Results.Conflict(new { error = "The conversation's agent changed before the upload was admitted. Reload before uploading again." });
         }
         await using (var command = new NpgsqlCommand("""
             SELECT count(*), COALESCE(sum(byte_length), 0)

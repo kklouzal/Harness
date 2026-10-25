@@ -2,6 +2,8 @@ using System.Runtime.ExceptionServices;
 
 // Policy owners pass a stable snapshot of their admitted work and retain its
 // resources through this join. Cancellation requests are not completion proof.
+// If cancellation may already have begun elsewhere, that first cancellation
+// task belongs in the snapshot: a repeated CTS.CancelAsync is not its receipt.
 internal static class OwnedTaskSettlement
 {
     internal static async Task CancelAndJoinAsync(CancellationTokenSource lifetime,

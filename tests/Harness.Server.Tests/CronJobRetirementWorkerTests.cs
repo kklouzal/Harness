@@ -1,0 +1,557 @@
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class CronJobRetirementWorkerTests
+{
+    [Fact]
+    public async Task OneSignalWakesBothConsumersWithoutStealingEitherReceipt()
+    {
+        using var wake = new CronJobWakeSignal();
+        var scheduler = wake.WaitAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+        var retirement = wake.WaitRetirementAsync(TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken);
+
+        wake.Signal();
+
+        Assert.All(await Task.WhenAll(scheduler, retirement), value => Assert.True(value));
+        Assert.False(await wake.WaitAsync(TimeSpan.Zero, TestContext.Current.CancellationToken));
+        Assert.False(await wake.WaitRetirementAsync(TimeSpan.Zero, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task BurstsCoalesceOnePendingReceiptForEachIndependentConsumer()
+    {
+        using var wake = new CronJobWakeSignal();
+        for (var index = 0; index < 100; index++) wake.Signal();
+
+        Assert.True(await wake.WaitAsync(TimeSpan.Zero, TestContext.Current.CancellationToken));
+        Assert.True(await wake.WaitRetirementAsync(TimeSpan.Zero, TestContext.Current.CancellationToken));
+        Assert.False(await wake.WaitAsync(TimeSpan.Zero, TestContext.Current.CancellationToken));
+        Assert.False(await wake.WaitRetirementAsync(TimeSpan.Zero, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task CancelledConsumerRetiresBeforeItsReplacementAndDoesNotConsumeTheOtherLane()
+    {
+        using var wake = new CronJobWakeSignal();
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var removed = wake.WaitAsync(TimeSpan.FromSeconds(5), lifetime.Token);
+        await lifetime.CancelAsync();
+        var failure = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => removed);
+        Assert.Equal(lifetime.Token, failure.CancellationToken);
+
+        wake.Signal();
+
+        Assert.True(await wake.WaitRetirementAsync(TimeSpan.Zero, TestContext.Current.CancellationToken));
+        Assert.True(await wake.WaitAsync(TimeSpan.Zero, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task DisposalRetiresBothLanesAfterAllActualWaitersHaveJoined()
+    {
+        using var wake = new CronJobWakeSignal();
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        var scheduler = wake.WaitAsync(TimeSpan.FromSeconds(5), lifetime.Token);
+        var retirement = wake.WaitRetirementAsync(TimeSpan.FromSeconds(5), lifetime.Token);
+        await lifetime.CancelAsync();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => scheduler);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => retirement);
+
+        wake.Dispose();
+
+        Assert.Throws<ObjectDisposedException>(() => wake.Signal());
+        Assert.Throws<ObjectDisposedException>(() => { _ = wake.WaitAsync(TimeSpan.Zero, CancellationToken.None); });
+        Assert.Throws<ObjectDisposedException>(() => { _ = wake.WaitRetirementAsync(TimeSpan.Zero, CancellationToken.None); });
+    }
+
+    [PostgreSqlFact]
+    public Task HeldNativeRetirementDoesNotBlockAnotherJobsDeadlineOrDueAdmission() => WithFixtureAsync(async fixture =>
+    {
+        var retired = await fixture.SeedCompletedAsync(1);
+        fixture.Runtime.SetOwner(fixture.Agent, retired.Conversation);
+        fixture.Runtime.HoldClose = true;
+        var running = await fixture.SeedScheduledAsync(running: true);
+        var due = await fixture.SeedScheduledAsync(running: false);
+        using var registration = fixture.Cancellations.Register(running.Run, CancellationToken.None);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var callback = registration.Token.Register(() => cancelled.TrySetResult());
+        await fixture.StartRetirementAsync();
+        await fixture.Runtime.FirstClose.Task.WaitAsync(fixture.Deadline.Token);
+        await fixture.StartSchedulerAsync();
+
+        await cancelled.Task.WaitAsync(fixture.Deadline.Token);
+        Assert.True(await fixture.RunWake.WaitAsync(TimeSpan.FromSeconds(10), fixture.Deadline.Token));
+        Assert.False(fixture.Runtime.ReleaseClose.Task.IsCompleted);
+        await using (var connection = await fixture.OpenAsync())
+        await using (var proof = new NpgsqlCommand("""
+            SELECT EXISTS(SELECT 1 FROM cron_job_runs WHERE run_id=@running
+                    AND cancellation_requested_at IS NOT NULL AND timed_out_at IS NOT NULL),
+                EXISTS(SELECT 1 FROM cron_job_runs cr JOIN runs r ON r.id=cr.run_id
+                    WHERE cr.cron_job_id=@due AND r.status='queued');
+            """, connection))
+        {
+            proof.Parameters.AddWithValue("running", running.Run);
+            proof.Parameters.AddWithValue("due", due.Job);
+            await using var reader = await proof.ExecuteReaderAsync(fixture.Deadline.Token);
+            Assert.True(await reader.ReadAsync(fixture.Deadline.Token));
+            Assert.True(reader.GetBoolean(0));
+            Assert.True(reader.GetBoolean(1));
+        }
+        // The native wait must hold neither the global schedule gate nor the
+        // captured job/conversation row locks from its initial database phase.
+        await using (var connection = await fixture.OpenAsync())
+        await using (var unlocked = new NpgsqlCommand("""
+            UPDATE cron_jobs SET prompt=prompt WHERE id=@job;
+            UPDATE conversations SET title=title WHERE id=@conversation;
+            """, connection))
+        {
+            unlocked.Parameters.AddWithValue("job", retired.Job);
+            unlocked.Parameters.AddWithValue("conversation", retired.Conversation);
+            Assert.Equal(2, await unlocked.ExecuteNonQueryAsync(fixture.Deadline.Token));
+        }
+        fixture.Runtime.ReleaseClose.TrySetResult();
+        await fixture.WaitForAsync(async () => !await fixture.JobExistsAsync(retired.Job));
+        Assert.True(await fixture.JobExistsAsync(running.Job));
+        Assert.True(await fixture.JobExistsAsync(due.Job));
+    });
+
+    [PostgreSqlFact]
+    public Task FailedHeadDoesNotStarveMoreThanOneBatchAndWakeOrUtcChangesCannotEraseCooldown() => WithFixtureAsync(async fixture =>
+    {
+        var first = await fixture.SeedCompletedAsync(CronJobRetirementWorker.MaximumActionsPerSweep + 1);
+        fixture.Runtime.SetOwner(fixture.Agent, first.Conversation);
+        await fixture.StartRetirementAsync();
+        await fixture.Clock.FirstDelay.Task.WaitAsync(fixture.Deadline.Token);
+
+        Assert.Equal(1L, await fixture.JobCountAsync());
+        Assert.True(await fixture.JobExistsAsync(first.Job));
+        Assert.Equal(1, fixture.Runtime.CloseCalls);
+        fixture.Clock.MoveUtc(TimeSpan.FromDays(1));
+        for (var index = 0; index < 100; index++) fixture.CronWake.Signal();
+        Assert.False(fixture.Clock.FirstDelay.Task.Result.Fired);
+        Assert.Equal(1, fixture.Runtime.CloseCalls);
+
+        fixture.Clock.Advance(TimeSpan.FromSeconds(30));
+        await fixture.Runtime.SecondClose.Task.WaitAsync(fixture.Deadline.Token);
+        Assert.Equal(2, fixture.Runtime.CloseCalls);
+        Assert.True(await fixture.JobExistsAsync(first.Job));
+    });
+
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public Task AutomaticRecoverySettlesOldOwnershipWhenNewInputOrMissingJobRemovesNormalEligibility(bool missingJob) => WithFixtureAsync(async fixture =>
+    {
+        var original = await fixture.SeedCompletedAsync(1);
+        fixture.Runtime.SetOwner(fixture.Agent, original.Conversation);
+        fixture.Runtime.AmbiguousClose = true;
+        await fixture.StartRetirementAsync();
+        await fixture.Clock.FirstDelay.Task.WaitAsync(fixture.Deadline.Token);
+        var queued = Guid.NewGuid();
+        await using (var connection = await fixture.OpenAsync())
+        await using (var input = new NpgsqlCommand("""
+            INSERT INTO runs(id,owner_user_id,conversation_id,status)
+                SELECT @run,owner_user_id,conversation_id,'queued' FROM cron_jobs WHERE id=@job;
+            INSERT INTO cron_job_runs(cron_job_id,run_id,owner_user_id,agent_id,conversation_id,scheduled_for)
+                SELECT id,@run,owner_user_id,agent_id,conversation_id,clock_timestamp() FROM cron_jobs WHERE id=@job;
+            """, connection))
+        {
+            input.Parameters.AddWithValue("run", queued);
+            input.Parameters.AddWithValue("job", original.Job);
+            Assert.Equal(2, await input.ExecuteNonQueryAsync(fixture.Deadline.Token));
+        }
+        if (missingJob)
+        {
+            await using var connection = await fixture.OpenAsync();
+            await using var remove = new NpgsqlCommand("DELETE FROM cron_jobs WHERE id=@job", connection);
+            remove.Parameters.AddWithValue("job", original.Job);
+            Assert.Equal(1, await remove.ExecuteNonQueryAsync(fixture.Deadline.Token));
+        }
+        Assert.Null(await fixture.Store.RetireNextOneShotAsync(null,
+            fixture.Clock.GetUtcNow().UtcDateTime, fixture.Deadline.Token));
+        using (var blocked = await fixture.Settlement.ClaimAsync(fixture.ConnectionString,
+                   fixture.RunWake.Signal, fixture.Deadline.Token))
+            Assert.Null(blocked);
+
+        fixture.Runtime.RemoveOwner(); // Later exact same-fence catalogue proof of old slot retirement.
+        fixture.Clock.Advance(TimeSpan.FromSeconds(30));
+        RunExecutionSettlement.Execution? execution;
+        while ((execution = await fixture.Settlement.ClaimAsync(fixture.ConnectionString,
+                   fixture.RunWake.Signal, fixture.Deadline.Token)) is null)
+            await Task.Yield();
+        using (execution)
+        {
+            Assert.Equal(queued, execution.Claim.Id);
+            Assert.Equal(original.Conversation, execution.Claim.ConversationId);
+            Assert.Equal(!missingJob, await fixture.JobExistsAsync(original.Job));
+            Assert.Equal(1, fixture.Runtime.CloseCalls); // Recovery did not close fresh targets or replay work.
+            await using var connection = await fixture.OpenAsync();
+            await using var history = new NpgsqlCommand("SELECT count(*) FROM runs WHERE conversation_id=@conversation", connection);
+            history.Parameters.AddWithValue("conversation", original.Conversation);
+            Assert.Equal(2L, await history.ExecuteScalarAsync(fixture.Deadline.Token));
+        }
+    });
+
+    private static async Task WithFixtureAsync(Func<Fixture, Task> body)
+    {
+        var fixture = await Fixture.CreateAsync();
+        Exception? primary = null;
+        try { await body(fixture); }
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            try { await fixture.DisposeAsync(); }
+            catch (Exception cleanup) when (primary is not null)
+            { throw new AggregateException("Cron retirement test and owned fixture cleanup failed.", primary, cleanup); }
+        }
+    }
+
+    private sealed record Seed(Guid Job, Guid Conversation, Guid Run);
+
+    private sealed class ControlledRuntime : IExecRuntime
+    {
+        private readonly IExecRuntime noAdmission = new NoopExecRuntime();
+        private readonly object gate = new();
+        private PlaywrightOwnershipSlot? owner;
+        private int closeCalls;
+        internal bool HoldClose;
+        internal bool AmbiguousClose;
+        internal int CloseCalls => Volatile.Read(ref closeCalls);
+        internal TaskCompletionSource FirstClose { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource SecondClose { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource ReleaseClose { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public ExecFileFence? FileExecutionFence => noAdmission.FileExecutionFence;
+
+        internal void SetOwner(Guid agent, Guid conversation)
+        {
+            lock (gate) owner = new(agent, conversation, "", 1, 1,
+                true, true, false, false, false, false, false, false, false);
+        }
+        internal void RemoveOwner() { lock (gate) owner = null; }
+
+        public Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            lock (gate) return Task.FromResult(new PlaywrightOwnershipCatalog(FileExecutionFence!,
+                owner is null ? [] : [owner]));
+        }
+
+        public async Task<PlaywrightScopeCloseResult> ClosePlaywrightSessionsAsync(Guid agent, Guid? conversation,
+            PlaywrightOwnershipCatalog expected, CancellationToken token)
+        {
+            PlaywrightOwnershipSlot? captured;
+            lock (gate) captured = owner;
+            Assert.NotNull(captured);
+            Assert.Equal(agent, captured.AgentId);
+            Assert.Equal(conversation, captured.ConversationId);
+            Assert.Equal(FileExecutionFence!, expected.Fence);
+            Assert.Equal(captured, Assert.Single(expected.Owners));
+            var count = Interlocked.Increment(ref closeCalls);
+            FirstClose.TrySetResult();
+            if (count == 2) SecondClose.TrySetResult();
+            if (AmbiguousClose)
+                return new(false, false, 1, true, "Controlled admitted close whose physical outcome is not yet confirmed.");
+            if (!HoldClose)
+                return new(false, false, 1, false, "Controlled no-admission receipt; no native action occurred.");
+            await ReleaseClose.Task.WaitAsync(token);
+            lock (gate) owner = null;
+            return new(true, true, 1, true);
+        }
+
+        public Task<ExecTool.ExecResult> ExecuteAsync(Guid agent, Guid run, string command, TimeSpan timeout,
+            Guid execution, CancellationToken token) => noAdmission.ExecuteAsync(agent, run, command, timeout, execution, token);
+        public Task<InteractiveResult> ExecuteInteractiveAsync(Guid agent, Guid run, ExecInteractiveTool.Arguments args,
+            int? limit, CancellationToken token) => noAdmission.ExecuteInteractiveAsync(agent, run, args, limit, token);
+        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agent, Guid run, Guid conversation,
+            PlaywrightPageTool.Arguments args, CancellationToken token) => noAdmission.ExecutePlaywrightAsync(agent, run, conversation, args, token);
+        public Task<InteractiveResult> ReadInteractiveAsync(Guid agent, Guid run, Guid session, long offset,
+            int seconds, CancellationToken token) => noAdmission.ReadInteractiveAsync(agent, run, session, offset, seconds, token);
+        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agent, Guid run,
+            CancellationToken token) => noAdmission.ListInteractiveSessionsAsync(agent, run, token);
+        public Task CloseInteractiveSessionsAsync(Guid agent, Guid run, CancellationToken token) =>
+            noAdmission.CloseInteractiveSessionsAsync(agent, run, token);
+        public Task CloseAllInteractiveSessionsAsync(CancellationToken token) => noAdmission.CloseAllInteractiveSessionsAsync(token);
+    }
+
+    private sealed class ControlledClock : TimeProvider
+    {
+        private readonly object gate = new();
+        private DateTimeOffset utc = DateTimeOffset.UtcNow.AddHours(1);
+        private long timestamp;
+        private DelayTimer? timer;
+        internal TaskCompletionSource<DelayTimer> FirstDelay { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override DateTimeOffset GetUtcNow() { lock (gate) return utc; }
+        public override long GetTimestamp() { lock (gate) return timestamp; }
+        internal void MoveUtc(TimeSpan amount) { lock (gate) utc += amount; }
+        internal void Advance(TimeSpan amount)
+        {
+            DelayTimer? current;
+            long now;
+            lock (gate)
+            {
+                utc += amount;
+                timestamp = checked(timestamp + amount.Ticks);
+                now = timestamp;
+                current = timer;
+            }
+            current?.Tick(now);
+        }
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            Assert.Equal(TimeSpan.FromSeconds(30), dueTime);
+            Assert.Equal(Timeout.InfiniteTimeSpan, period);
+            DelayTimer created;
+            lock (gate) timer = created = new(this, callback, state, checked(timestamp + dueTime.Ticks));
+            FirstDelay.TrySetResult(created);
+            return created;
+        }
+
+        internal sealed class DelayTimer(ControlledClock owner, TimerCallback callback, object? state, long dueAt) : ITimer
+        {
+            private long due = dueAt;
+            private int disposed;
+            private int fired;
+            internal bool Fired => Volatile.Read(ref fired) != 0;
+            internal void Tick(long now)
+            {
+                lock (owner.gate)
+                {
+                    if (Volatile.Read(ref disposed) != 0 || fired != 0 || now < due) return;
+                    Volatile.Write(ref fired, 1);
+                }
+                callback(state);
+            }
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                Assert.Equal(Timeout.InfiniteTimeSpan, period);
+                lock (owner.gate)
+                {
+                    if (Volatile.Read(ref disposed) != 0) return false;
+                    due = dueTime == Timeout.InfiniteTimeSpan ? long.MaxValue : checked(owner.timestamp + dueTime.Ticks);
+                    fired = 0;
+                    return true;
+                }
+            }
+            public void Dispose() => Interlocked.Exchange(ref disposed, 1);
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
+    }
+
+    private sealed class Fixture(string administrativeConnection, string schema,
+        string connectionString, IConfiguration configuration, CurrentUser owner) : IAsyncDisposable
+    {
+        private readonly List<BackgroundService> workers = [];
+        internal Guid Agent { get; } = Guid.NewGuid();
+        internal ControlledClock Clock { get; } = new();
+        internal ControlledRuntime Runtime { get; } = new();
+        internal CronJobWakeSignal CronWake { get; } = new();
+        internal RunWorkerWakeSignal RunWake { get; } = new();
+        internal RunCancellationCoordinator Cancellations { get; } = new();
+        private readonly AssistantDeltaBroadcaster broadcaster = new();
+        private readonly DatabaseInitializationReadiness readiness = new();
+        internal RunExecutionSettlement Settlement { get; } = new();
+        internal string ConnectionString => connectionString;
+        internal CancellationTokenSource Deadline { get; } =
+            CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        private CronJobStore store = null!;
+        internal CronJobStore Store => store;
+
+        internal static async Task<Fixture> CreateAsync()
+        {
+            var administrative = PostgreSqlFactAttribute.ConnectionString!;
+            var schema = $"harness_cron_retirement_{Guid.NewGuid():N}";
+            await using (var connection = new NpgsqlConnection(administrative))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var create = new NpgsqlCommand($"CREATE SCHEMA \"{schema}\"", connection);
+                await create.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
+            Fixture? fixture = null;
+            try
+            {
+                var cs = new NpgsqlConnectionStringBuilder(administrative)
+                { SearchPath = $"{schema},public", Pooling = false }.ConnectionString;
+                var configuration = PostgresTestSupport.Configuration(cs, $"cron-retirement-{Guid.NewGuid():N}", "Cron retirement");
+                var owner = await DatabaseInitializer.InitializeAsync(configuration, TestContext.Current.CancellationToken);
+                fixture = new(administrative, schema, cs, configuration, owner);
+                fixture.Deadline.CancelAfter(TimeSpan.FromSeconds(60));
+                fixture.store = new(configuration, new ConversationDeletionSettlement(configuration,
+                    fixture.Settlement, fixture.Runtime, fixture.RunWake, NullLogger<ConversationDeletionSettlement>.Instance));
+                await using var connection = await fixture.OpenAsync();
+                await using var agent = new NpgsqlCommand("""
+                    INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Retirement','');
+                    """, connection);
+                agent.Parameters.AddWithValue("agent", fixture.Agent);
+                agent.Parameters.AddWithValue("owner", owner.Id);
+                await agent.ExecuteNonQueryAsync(fixture.Deadline.Token);
+                fixture.readiness.MarkReady();
+                return fixture;
+            }
+            catch (Exception primary)
+            {
+                try
+                {
+                    if (fixture is not null) await fixture.DisposeAsync();
+                    else
+                    {
+                        await using var connection = new NpgsqlConnection(administrative);
+                        await connection.OpenAsync();
+                        await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE", connection);
+                        await drop.ExecuteNonQueryAsync();
+                    }
+                }
+                catch (Exception cleanup) { throw new AggregateException("Cron fixture initialization and cleanup failed.", primary, cleanup); }
+                throw;
+            }
+        }
+
+        internal async Task<NpgsqlConnection> OpenAsync()
+        {
+            var connection = new NpgsqlConnection(connectionString);
+            try { await connection.OpenAsync(Deadline.Token); return connection; }
+            catch { await connection.DisposeAsync(); throw; }
+        }
+
+        internal async Task<Seed> SeedCompletedAsync(int count)
+        {
+            await using var connection = await OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync(Deadline.Token);
+            await using (var seed = new NpgsqlCommand("""
+                CREATE TEMP TABLE retirement_seed(ordinal integer,job uuid,conversation uuid,run uuid) ON COMMIT DROP;
+                INSERT INTO retirement_seed SELECT ordinal,gen_random_uuid(),gen_random_uuid(),gen_random_uuid()
+                    FROM generate_series(0,@count-1) ordinal;
+                INSERT INTO conversations(id,owner_user_id,agent_id,title)
+                    SELECT conversation,@owner,@agent,'Retirement' FROM retirement_seed;
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,started_at,completed_at)
+                    SELECT run,@owner,conversation,'succeeded',@created,@created,@created FROM retirement_seed;
+                INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,
+                    max_run_duration_seconds,isolated,one_shot,one_shot_run_id,schedule_offset_seconds,
+                    next_run_at,created_at,updated_at)
+                    SELECT job,@owner,@agent,conversation,'Done',60,60,false,true,run,0,@created,
+                        @created+CASE WHEN ordinal=0 THEN interval '0' ELSE interval '1 microsecond' END,
+                        @created+CASE WHEN ordinal=0 THEN interval '0' ELSE interval '1 microsecond' END
+                    FROM retirement_seed;
+                INSERT INTO cron_job_runs(cron_job_id,run_id,owner_user_id,agent_id,conversation_id,scheduled_for,created_at)
+                    SELECT job,run,@owner,@agent,conversation,@created,@created FROM retirement_seed;
+                """, connection, transaction))
+            {
+                seed.Parameters.AddWithValue("count", count);
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("agent", Agent);
+                seed.Parameters.AddWithValue("created", DateTime.UtcNow.AddHours(-1));
+                await seed.ExecuteNonQueryAsync(Deadline.Token);
+            }
+            Seed first;
+            await using (var read = new NpgsqlCommand("SELECT job,conversation,run FROM retirement_seed WHERE ordinal=0", connection, transaction))
+            await using (var reader = await read.ExecuteReaderAsync(Deadline.Token))
+            {
+                Assert.True(await reader.ReadAsync(Deadline.Token));
+                first = new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2));
+            }
+            await transaction.CommitAsync(Deadline.Token);
+            return first;
+        }
+
+        internal async Task<Seed> SeedScheduledAsync(bool running)
+        {
+            var provider = await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, Deadline.Token);
+            Assert.NotNull(provider);
+            var created = await store.CreateAsync(owner.Id, Agent,
+                new("Still authorized", 60, 60, false, false, provider, provider.Model, null),
+                Clock.GetUtcNow().UtcDateTime.AddMinutes(-2), Deadline.Token);
+            Assert.Equal(CronMutationStatus.Succeeded, created.Status);
+            await using var connection = await OpenAsync();
+            Guid conversation;
+            await using (var lookup = new NpgsqlCommand("SELECT conversation_id FROM cron_jobs WHERE id=@id", connection))
+            {
+                lookup.Parameters.AddWithValue("id", created.Job!.Id);
+                conversation = Assert.IsType<Guid>(await lookup.ExecuteScalarAsync(Deadline.Token));
+            }
+            var run = Guid.NewGuid();
+            if (running)
+            {
+                await using var seed = new NpgsqlCommand("""
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at,started_at)
+                        VALUES(@run,@owner,@conversation,'running',@started,@started);
+                    INSERT INTO cron_job_runs(cron_job_id,run_id,owner_user_id,agent_id,conversation_id,scheduled_for)
+                        VALUES(@job,@run,@owner,@agent,@conversation,@started);
+                    """, connection);
+                seed.Parameters.AddWithValue("run", run); seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("job", created.Job!.Id);
+                seed.Parameters.AddWithValue("agent", Agent); seed.Parameters.AddWithValue("started", Clock.GetUtcNow().UtcDateTime.AddSeconds(-61));
+                await seed.ExecuteNonQueryAsync(Deadline.Token);
+            }
+            return new(created.Job!.Id, conversation, run);
+        }
+
+        internal async Task StartRetirementAsync()
+        {
+            var worker = new CronJobRetirementWorker(store, CronWake, readiness, Clock, NullLogger<CronJobRetirementWorker>.Instance);
+            workers.Add(worker);
+            await worker.StartAsync(CancellationToken.None);
+        }
+
+        internal async Task StartSchedulerAsync()
+        {
+            var worker = new CronJobWorker(store, CronWake, RunWake, Cancellations, broadcaster,
+                readiness, Clock, NullLogger<CronJobWorker>.Instance);
+            workers.Add(worker);
+            await worker.StartAsync(CancellationToken.None);
+        }
+
+        internal async Task<bool> JobExistsAsync(Guid job)
+        {
+            await using var connection = await OpenAsync();
+            await using var query = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM cron_jobs WHERE id=@job)", connection);
+            query.Parameters.AddWithValue("job", job);
+            return (bool)(await query.ExecuteScalarAsync(Deadline.Token))!;
+        }
+
+        internal async Task<long> JobCountAsync()
+        {
+            await using var connection = await OpenAsync();
+            await using var query = new NpgsqlCommand("SELECT count(*) FROM cron_jobs WHERE owner_user_id=@owner", connection);
+            query.Parameters.AddWithValue("owner", owner.Id);
+            return (long)(await query.ExecuteScalarAsync(Deadline.Token))!;
+        }
+
+        internal async Task WaitForAsync(Func<Task<bool>> predicate)
+        {
+            while (!await predicate()) { Deadline.Token.ThrowIfCancellationRequested(); await Task.Yield(); }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            Runtime.ReleaseClose.TrySetResult();
+            var failures = new List<Exception>();
+            foreach (var worker in workers.AsEnumerable().Reverse())
+            {
+                try { await worker.StopAsync(CancellationToken.None); }
+                catch (Exception failure) { failures.Add(failure); }
+                if (worker.ExecuteTask is { } execution)
+                    try { await execution; }
+                    catch (Exception failure)
+                    { if (!failures.Any(existing => ReferenceEquals(existing, failure))) failures.Add(failure); }
+                try { worker.Dispose(); }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            foreach (var resource in new IDisposable[] { CronWake, RunWake, Cancellations, broadcaster, Deadline })
+                try { resource.Dispose(); }
+                catch (Exception failure) { failures.Add(failure); }
+            try
+            {
+                await using var connection = new NpgsqlConnection(administrativeConnection);
+                await connection.OpenAsync();
+                await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE", connection);
+                await drop.ExecuteNonQueryAsync();
+            }
+            catch (Exception failure) { failures.Add(failure); }
+            if (failures.Count != 0) throw new AggregateException("Cron retirement fixture resources failed to retire.", failures);
+        }
+    }
+}

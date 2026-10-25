@@ -20,4 +20,7 @@ export PLAYWRIGHT_MCP_BROWSER="${PLAYWRIGHT_MCP_BROWSER:-chromium}"
 # container profile. The outer non-root container and Landlock sandbox remain
 # the execution boundary.
 export PLAYWRIGHT_MCP_SANDBOX="${PLAYWRIGHT_MCP_SANDBOX:-false}"
+if [ "${HARNESS_PLAYWRIGHT_OWNED_CLI:-}" = "1" ]; then
+    exec /usr/local/bin/node /opt/harness-browser/owned-cli-client.cjs "$@"
+fi
 exec /usr/local/bin/node /opt/harness-browser/node_modules/@playwright/cli/playwright-cli.js "$@"

@@ -1,5 +1,5 @@
 import { FormEvent, ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
-import { createRequestId, jsonRequest } from './appApi.ts'
+import { AcknowledgedResponseError, createRequestId, jsonRequest } from './appApi.ts'
 import {
   accountAuthenticationReady,
   applyChannelAuthentication,
@@ -244,6 +244,7 @@ export function ChannelSettings({
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null)
   const [loading, setLoading] = useState(false)
   const [mutation, setMutation] = useState(false)
+  const mutationPendingRef = useRef(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [runtime, setRuntime] = useState<ChannelRuntime | null>(null)
@@ -254,9 +255,11 @@ export function ChannelSettings({
   const [voiceError, setVoiceError] = useState<string | null>(null)
   const [showAccountForm, setShowAccountForm] = useState(false)
   const [accountDraft, setAccountDraft] = useState<AccountDraft>({ name: '', type: '', values: {} })
+  const accountDraftGenerationRef = useRef(0)
   const [credentialValues, setCredentialValues] = useState<Record<string, string | boolean>>({})
   const [voiceFollowTargetUserId, setVoiceFollowTargetUserId] = useState('')
   const [bindingEditRevision, setBindingEditRevision] = useState<EditRevision | null>(null)
+  const [bindingWriteUnconfirmed, setBindingWriteUnconfirmed] = useState(false)
   const editingBindingId = bindingEditRevision?.id ?? null
   const [showBindingForm, setShowBindingForm] = useState(false)
   // A null directory selection can mean an intentional creation draft, not an
@@ -270,14 +273,31 @@ export function ChannelSettings({
   const bindingDraftGenerationRef = useRef(0)
   const [bindingDraft, setBindingDraftState] = useState<BindingDraft>(() =>
     emptyBinding(agents, providers, providerPlugins))
+  const bindingDraftRef = useRef(bindingDraft)
   function setBindingDraft(value: SetStateAction<BindingDraft>) {
+    // All draft writes come through this owner. Resolve once before enqueueing
+    // React state, so replayed state updaters cannot mutate the ownership epoch.
+    const current = bindingDraftRef.current
+    const next = typeof value === 'function' ? value(current) : value
+    if (next === current) return
+    bindingDraftRef.current = next
     bindingDraftGenerationRef.current += 1
-    setBindingDraftState(value)
+    setBindingDraftState(next)
   }
   const [providerCatalog, setProviderCatalog] = useState<ProviderModelCatalog | null>(null)
   const [providerCatalogLoading, setProviderCatalogLoading] = useState(false)
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null)
   const loadGenerationRef = useRef(0)
+
+  function publishBindingSnapshot(loaded: ChannelBinding[]) {
+    setBindings(current => {
+      const byId = new Map(current.map(binding => [binding.id, binding]))
+      return loaded.map(binding => {
+        const observed = byId.get(binding.id)
+        return observed && observed.revision > binding.revision ? observed : binding
+      })
+    })
+  }
 
   async function load(signal?: AbortSignal) {
     const isCurrent = latestRequestGuard(loadGenerationRef, signal)
@@ -302,7 +322,7 @@ export function ChannelSettings({
           return existing && existing.revision > account.revision ? existing : account
         })
       })
-      setBindings(nextBindings)
+      publishBindingSnapshot(nextBindings)
       const preserveCreation = newBindingActiveRef.current
       setSelectedBindingId((current) => current === null && preserveCreation ? null
         : nextBindings.some((binding) => binding.id === current) ? current : nextBindings[0]?.id ?? null)
@@ -394,6 +414,7 @@ export function ChannelSettings({
     setVoiceError(null)
     setShowBindingForm(false)
     setBindingEditRevision(null)
+    setBindingWriteUnconfirmed(false)
     setBindingDraft(emptyBinding(agents, providers, providerPlugins))
   }, [selectedAccountId, selectedPlugin?.type])
 
@@ -443,7 +464,8 @@ export function ChannelSettings({
           model: current.model,
           reasoningEffort: current.reasoningEffort,
         })
-        return selection ? { ...current, ...selection } : current
+        return selection && (selection.providerId !== current.providerId || selection.model !== current.model
+          || selection.reasoningEffort !== current.reasoningEffort) ? { ...current, ...selection } : current
       })
     }).catch((reason) => {
       if (!controller.signal.aborted) {
@@ -535,7 +557,8 @@ export function ChannelSettings({
   }, [accountsActive, request, selectedAccountId, supportsAuthentication])
 
   async function mutate(action: () => Promise<void>, success: string) {
-    if (mutation) return false
+    if (mutationPendingRef.current) return false
+    mutationPendingRef.current = true
     loadGenerationRef.current += 1
     setMutation(true)
     setError(null)
@@ -553,6 +576,7 @@ export function ChannelSettings({
       setError(message)
       return false
     } finally {
+      mutationPendingRef.current = false
       setMutation(false)
     }
   }
@@ -567,31 +591,70 @@ export function ChannelSettings({
     if (!draftPlugin || mutation) return
     // Navigation belongs to this explicit submission, never its late receipt.
     onSelectAccount()
-    void mutate(async () => {
-      const created = decodeChannelAccounts([await request<unknown>('/api/channel-accounts', jsonRequest({
-        name: accountDraft.name,
-        type: accountDraft.type,
-        configuration: configurationPayload(draftPlugin.configurationFields, accountDraft.values),
-      }, 'POST'))])[0]
-      if (!created) throw new Error('Channel account creation returned no account.')
-      if (accountsActiveRef.current) setSelectedAccountId(created.id)
+    const draftGeneration = accountDraftGenerationRef.current
+    const submittedName = accountDraft.name
+    let retainedNewerDraft = false
+    const consumeSubmittedDraft = () => {
+      if (accountDraftGenerationRef.current !== draftGeneration) return false
+      accountDraftGenerationRef.current += 1
       setShowAccountForm(false)
-      window.requestAnimationFrame(() => document.getElementById('channel-account-toggle')?.focus())
       setAccountDraft({ name: '', type: draftPlugin.type, values: accountValues(draftPlugin) })
+      return true
+    }
+    void mutate(async () => {
+      let received = false
+      let created: ChannelAccount | undefined
+      try {
+        const value = await request<unknown>('/api/channel-accounts', jsonRequest({
+          name: accountDraft.name,
+          type: accountDraft.type,
+          configuration: configurationPayload(draftPlugin.configurationFields, accountDraft.values),
+        }, 'POST'))
+        received = true
+        // The accepted account selection must outlive any precommit core list
+        // admitted during this write, before the outer refresh can start.
+        loadGenerationRef.current += 1
+        created = decodeChannelAccounts([value])[0]
+        if (!created || created.type !== draftPlugin.type)
+          throw new Error('Channel account creation returned no account for the submitted adapter.')
+      } catch (cause) {
+        if (!received && !(cause instanceof AcknowledgedResponseError)) throw cause
+        if (!received) loadGenerationRef.current += 1
+        const consumed = consumeSubmittedDraft()
+        throw new Error(`Channel account creation for “${submittedName}” was acknowledged, but its returned account data is unavailable or invalid. Inspect the account list; do not repeat this creation.${consumed ? '' : ' Your newer account draft remains unsaved.'}`, { cause })
+      }
+      if (consumeSubmittedDraft()) {
+        if (accountsActiveRef.current) setSelectedAccountId(created.id)
+        const focusGeneration = accountDraftGenerationRef.current
+        window.requestAnimationFrame(() => {
+          if (accountsActiveRef.current && accountDraftGenerationRef.current === focusGeneration)
+            document.getElementById('channel-account-toggle')?.focus()
+        })
+      } else retainedNewerDraft = true
     }, draftPlugin.capabilityNames.includes('authentication')
       ? 'Channel account created. Configure authentication before enabling it.'
-      : 'Channel account created. Enable it before adding routing.')
+      : 'Channel account created. Enable it before adding routing.').then((saved) => {
+      if (saved && retainedNewerDraft)
+        setNotice(`Channel account “${submittedName}” created. Your newer account draft remains unsaved.`)
+    })
   }
 
   function configureAuthentication(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAccount || !selectedPlugin) return
+    if (!selectedAccount || !selectedPlugin || selectedAccount.enabled || mutationPendingRef.current) return
     void mutate(async () => {
-      await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}/authentication`, jsonRequest({
+      const init = jsonRequest({
         credentials: credentialPayload(selectedPlugin.configurationFields, credentialValues),
-      }, 'PUT'))
-    }, 'Channel authentication verified. You may now enable the account.')
-      .finally(() => setCredentialValues(accountValues(selectedPlugin, {}, true)))
+      }, 'PUT')
+      // Consume only the admitted, serialized submission. Later typing belongs
+      // to a new draft; completion must not clear it or another account's input.
+      setCredentialValues(accountValues(selectedPlugin, {}, true))
+      try {
+        await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}/authentication`, init)
+      } catch (cause) {
+        throw new Error(`Authentication for “${selectedAccount.name}” was not confirmed: ${cause instanceof Error ? cause.message : 'The request failed.'}`, { cause })
+      }
+    }, `Channel authentication verified for “${selectedAccount.name}”. You may now enable that account.`)
   }
 
   function setAccountEnabled(enabled: boolean) {
@@ -637,6 +700,7 @@ export function ChannelSettings({
   }
 
   function openNewBinding() {
+    setBindingWriteUnconfirmed(false)
     setSelectedBindingId(null)
     setBindingQuery('')
     bindingEditorGenerationRef.current += 1
@@ -658,6 +722,7 @@ export function ChannelSettings({
   }
 
   function openEditBinding(binding: ChannelBinding) {
+    setBindingWriteUnconfirmed(false)
     setSelectedBindingId(binding.id)
     bindingEditorGenerationRef.current += 1
     bindingReturnFocusRef.current = document.activeElement instanceof HTMLElement
@@ -687,6 +752,7 @@ export function ChannelSettings({
   }
 
   function closeBindingForm() {
+    setBindingWriteUnconfirmed(false)
     bindingEditorGenerationRef.current += 1
     const returnFocus = bindingReturnFocusRef.current
     bindingReturnFocusRef.current = null
@@ -747,7 +813,7 @@ export function ChannelSettings({
 
   function saveBinding(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAccount) return
+    if (!selectedAccount || bindingWriteUnconfirmed) return
     const editing = bindingEditRevision
     const editorGeneration = bindingEditorGenerationRef.current
     const draftGeneration = bindingDraftGenerationRef.current
@@ -765,6 +831,7 @@ export function ChannelSettings({
       setError(reason instanceof Error ? reason.message : 'Allowed users are invalid.')
       return
     }
+    let recoveredReceipt = false
     void mutate(async () => {
       const body = {
         accountId: selectedAccount.id,
@@ -788,12 +855,52 @@ export function ChannelSettings({
         requireAgentName: bindingDraft.channelMode === 'voice' && bindingDraft.requireAgentName,
         expectedRevision: editing?.revision ?? null,
       }
-      const saved = await request<unknown>(editing
-        ? `/api/channel-bindings/${encodeURIComponent(editing.id)}`
-        : '/api/channel-bindings', jsonRequest(body, editing ? 'PUT' : 'POST'))
-      const savedBinding = decodeChannelBindings([saved])[0]
-      if (!savedBinding || savedBinding.accountId !== selectedAccount.id || editing && savedBinding.id !== editing.id)
-        throw new Error('The binding was saved, but its returned identity could not be confirmed. Refresh before making another change.')
+      const validateSavedBinding = (value: unknown) => {
+        const saved = decodeChannelBindings([value])[0]
+        if (!saved || saved.accountId !== selectedAccount.id
+            || editing && saved.id !== editing.id)
+          throw new Error('The binding was saved, but its returned identity or revision could not be confirmed.')
+        if (saved.revision !== (editing ? editing.revision + 1 : 0))
+          throw new Error('The binding changed after this write. Review the current server revision before saving this draft.')
+        return saved
+      }
+      let received = false
+      let savedBinding: ChannelBinding
+      try {
+        const value = await request<unknown>(editing
+          ? `/api/channel-bindings/${encodeURIComponent(editing.id)}`
+          : '/api/channel-bindings', jsonRequest(body, editing ? 'PUT' : 'POST'))
+        received = true
+        // A read admitted while this write awaited its receipt can still
+        // contain precommit membership. Retire it before publishing the ID or
+        // changing editor selection, not after the outer action's await.
+        loadGenerationRef.current += 1
+        savedBinding = validateSavedBinding(value)
+      } catch (cause) {
+        if (!received && !(cause instanceof AcknowledgedResponseError)) throw cause
+        if (!received) loadGenerationRef.current += 1
+        let confirmed: ChannelBinding | null = null
+        let confirmationFailure: string | null = null
+        if (editing) {
+          try {
+            const generation = ++loadGenerationRef.current
+            const rows = decodeChannelBindings(await request<unknown>('/api/channel-bindings'))
+            if (generation === loadGenerationRef.current) publishBindingSnapshot(rows)
+            confirmed = validateSavedBinding(rows.find(binding => binding.id === editing.id))
+          } catch (failure) {
+            confirmationFailure = failure instanceof Error ? failure.message : 'The canonical binding could not be read.'
+          }
+        }
+        if (!confirmed) {
+          if (editorGeneration === bindingEditorGenerationRef.current) {
+            if (!editing && draftGeneration === bindingDraftGenerationRef.current) closeBindingForm()
+            else setBindingWriteUnconfirmed(true)
+          }
+          throw new Error(`Channel binding ${editing ? 'update' : 'creation'} was acknowledged, but its identity or current revision could not be verified. Inspect the refreshed binding list; do not repeat this write. Any newer draft is retained.${confirmationFailure ? ` Readback failed: ${confirmationFailure}` : ''}`, { cause })
+        }
+        savedBinding = confirmed
+        recoveredReceipt = true
+      }
       // Publish accepted resource state even when the editor has moved on.
       setBindings((current) => {
         const existing = current.find((binding) => binding.id === savedBinding.id)
@@ -810,7 +917,10 @@ export function ChannelSettings({
     }, editing ? 'Channel binding updated.' : 'Channel binding created.').then((saved) => {
       if (saved && editorGeneration === bindingEditorGenerationRef.current
           && draftGeneration !== bindingDraftGenerationRef.current)
-        setNotice('Submitted binding settings saved. Newer edits remain unsaved.')
+        setNotice('Submitted binding settings saved. Newer edits remain unsaved.'
+          + (recoveredReceipt ? ' The initial receipt was invalid or unreadable; the saved binding was reloaded.' : ''))
+      else if (saved && recoveredReceipt)
+        setNotice('Channel binding updated. The initial receipt was invalid or unreadable; the saved binding was reloaded.')
     })
   }
 
@@ -862,7 +972,7 @@ export function ChannelSettings({
       <span className="row-arrow" aria-hidden="true">{showAccountForm ? '−' : '›'}</span>
     </button>
     <div className="rail-form" hidden={!showAccountForm} id="channel-account-panel">
-      {draftPlugin && <form className={workspaceClasses.form} onSubmit={saveAccount}>
+      {draftPlugin && <form className={workspaceClasses.form} onChangeCapture={() => { accountDraftGenerationRef.current += 1 }} onSubmit={saveAccount}>
         <label><span>Name</span><input id="channel-account-name" maxLength={100} onChange={(event) => setAccountDraft({ ...accountDraft, name: event.target.value })} required value={accountDraft.name} /></label>
         <label><span>Adapter</span><select onChange={(event) => selectDraftPlugin(event.target.value)} value={accountDraft.type}>{plugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>
         <ConfigurationFields fields={draftPlugin.configurationFields.filter((field) => field.kind !== 'secret')} values={accountDraft.values} onChange={(key, value) => setAccountDraft({ ...accountDraft, values: { ...accountDraft.values, [key]: value } })} />
@@ -1048,7 +1158,7 @@ export function ChannelSettings({
                 <label className="checkbox-label"><input aria-describedby="channel-binding-usage-embed-help" aria-label="Token usage embed" checked={bindingDraft.showTokenUsage} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showTokenUsage: event.target.checked })} /><span>Token usage embed<small id="channel-binding-usage-embed-help">Include context and token utilization at the bottom of rich responses.</small></span></label>
               </>}
               <label className="checkbox-label"><input checked={bindingDraft.enabled} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, enabled: event.target.checked })} /><span>Binding enabled</span></label>
-              <div className={workspaceClasses.toolbar}><button disabled={!canBind || mutation || supportedKinds.length === 0 || providerCatalogLoading || !providerSelectionReady} type="submit">{editingBindingId ? 'Save binding' : 'Create binding'}</button><button onClick={closeBindingForm} type="button">Cancel</button></div>
+              <div className={workspaceClasses.toolbar}><button disabled={!canBind || mutation || bindingWriteUnconfirmed || supportedKinds.length === 0 || providerCatalogLoading || !providerSelectionReady} type="submit">{editingBindingId ? 'Save binding' : 'Create binding'}</button><button onClick={closeBindingForm} type="button">Cancel</button></div>
             </form>}
             </div>
             <div className="channel-binding-list">

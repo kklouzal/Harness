@@ -10,9 +10,6 @@ internal sealed record HarnessImageInput(string DataUrl);
 internal sealed class MediaViewBudget
 {
     private int _characters;
-    internal void Reserve(HarnessImageInput image) => Reserve(image.DataUrl);
-    internal void Reserve(HarnessVideoInput video) => Reserve(video.DataUrl);
-    internal void Reserve(HarnessAudioInput audio) => Reserve(audio.Data);
     internal int Reserve(HarnessToolResult result)
     {
         var length = (long)(result.Image?.DataUrl.Length ?? 0) + (result.Video?.DataUrl.Length ?? 0)
@@ -23,15 +20,6 @@ internal sealed class MediaViewBudget
         return (int)length;
     }
     internal void Release(int reservedCharacters) => _characters -= reservedCharacters;
-    private void Reserve(string dataUrl)
-    {
-        // Reserve the existing text envelope rather than imposing an invented
-        // model image count. Provider multimodal tokenization owns model admission.
-        const int maximumCharacters = HarnessProviderLimits.MaxMediaInputBytes;
-        if (dataUrl.Length > maximumCharacters - _characters)
-            throw new IOException("Harness media-request transport safety budget exceeded (28 MiB encoded image/video/audio data plus text allowance). This is not a model limit; inspect media in separate steps.");
-        _characters += dataUrl.Length;
-    }
 }
 
 internal static class MediaViewTool

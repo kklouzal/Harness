@@ -1,4 +1,4 @@
-import type { Agent, Conversation, CurrentUser } from './appTypes.ts'
+import type { Agent, Conversation, CurrentUser, ExecutionScopes } from './appTypes.ts'
 import { hasServerText, isRecord } from './jsonValues.ts'
 
 // Workspace entity DTOs (FeatureEndpoints AgentResponse/ConversationResponse,
@@ -49,4 +49,25 @@ export function decodeConversations(value: unknown, agentId: string): Conversati
 export function decodeCurrentUser(value: unknown): CurrentUser {
   if (!isRecord(value) || !id(value.id) || !text(value.displayName)) throw new Error('Current user data is invalid.')
   return { id: value.id, displayName: value.displayName }
+}
+
+/** ExecutionScopeEndpoints selects at most101 canonical scope selectors. Keep
+ * this endpoint's bound and identities; never infer an ordinary-context default
+ * from a malformed or missing response. */
+export function decodeExecutionScopes(value: unknown, conversationId: string): ExecutionScopes {
+  const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+  if (!isRecord(value) || typeof value.selectionRequired !== 'boolean'
+      || !Array.isArray(value.scopes) || value.scopes.length > 101)
+    throw new Error('Conversation context choices returned invalid data.')
+  const seen = new Set<string>()
+  const scopes = value.scopes.map((scope): ExecutionScopes['scopes'][number] => {
+    if (!isRecord(scope) || typeof scope.resumeRunId !== 'string' || !uuid.test(scope.resumeRunId)
+        || typeof scope.createdAt !== 'string' || scope.createdAt.length > 33 || !Number.isFinite(Date.parse(scope.createdAt))
+        || !(scope.kind === 'ordinary' || scope.kind === 'isolated')
+        || seen.has(scope.resumeRunId.toLowerCase()))
+      throw new Error('Conversation context choices returned invalid data.')
+    seen.add(scope.resumeRunId.toLowerCase())
+    return { resumeRunId: scope.resumeRunId, createdAt: scope.createdAt, kind: scope.kind }
+  })
+  return { conversationId, selectionRequired: value.selectionRequired, scopes }
 }

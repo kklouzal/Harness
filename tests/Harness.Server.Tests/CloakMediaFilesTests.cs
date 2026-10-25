@@ -14,13 +14,40 @@ public sealed class CloakMediaFilesTests
     public void CapturePreparationReportsPrimaryAndSnapshotCleanupFailureTogether()
     {
         var primary = new IOException("Decoder could not process the captured video.");
-        primary.Data["VideoSnapshotCleanupFailure"] = new UnauthorizedAccessException("Temporary snapshot retirement failed.");
+        var cleanup = new UnauthorizedAccessException("FOREIGN_CLEANUP_DIAGNOSTIC credentials-must-not-escape");
+        primary.Data["VideoSnapshotCleanupFailure"] = cleanup;
         var receipt = JsonSerializer.SerializeToElement(CloakToolService.PreparationFailure("captures/video.mp4", primary));
         Assert.Equal("IOException", receipt.GetProperty("error_type").GetString());
         Assert.Equal(primary.Message, receipt.GetProperty("error").GetString());
         Assert.Equal("UnauthorizedAccessException", receipt.GetProperty("cleanup_error_type").GetString());
-        Assert.Equal("Temporary snapshot retirement failed.", receipt.GetProperty("cleanup_error").GetString());
+        Assert.Contains("filesystem permissions", receipt.GetProperty("cleanup_error").GetString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("FOREIGN_CLEANUP_DIAGNOSTIC", receipt.GetRawText(), StringComparison.Ordinal);
+        Assert.Same(cleanup, primary.Data["VideoSnapshotCleanupFailure"]);
         Assert.True(receipt.GetProperty("captured_file_retained").GetBoolean());
+    }
+
+    [Fact]
+    public void SharedMediaFailureDescriptionBoundsTextAndPreservesCancellationAndOriginalCauses()
+    {
+        using var lifetime = new CancellationTokenSource();
+        lifetime.Cancel();
+        var inner = new IOException("FOREIGN_DECODER_STDERR credentials-must-not-escape");
+        var primary = new OperationCanceledException(new string('界', 1_000) + "\0\ud800", inner, lifetime.Token);
+        var cleanup = new IOException("FOREIGN_CLEANUP_DIAGNOSTIC credentials-must-not-escape");
+        primary.Data["VideoSnapshotCleanupFailure"] = cleanup;
+
+        var description = MediaPreparationFailure.WithCleanup(primary, primary.Message);
+        var receipt = JsonSerializer.SerializeToElement(CloakToolService.PreparationFailure("captures/video.mp4", primary));
+
+        Assert.InRange(description.Length, 1, ExecTool.MaxErrorLength);
+        Assert.True(TextBounds.IsPersistable(description));
+        Assert.Contains("Snapshot cleanup also failed (IOException)", description, StringComparison.Ordinal);
+        Assert.DoesNotContain("FOREIGN_", description, StringComparison.Ordinal);
+        Assert.DoesNotContain("FOREIGN_", receipt.GetRawText(), StringComparison.Ordinal);
+        Assert.InRange(receipt.GetProperty("error").GetString()!.Length, 1, 500);
+        Assert.Same(inner, primary.InnerException);
+        Assert.Same(cleanup, primary.Data["VideoSnapshotCleanupFailure"]);
+        Assert.Equal(lifetime.Token, primary.CancellationToken);
     }
 
     internal static byte[] Wave(int seconds)

@@ -1372,7 +1372,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
-            Guid agentId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
+            Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ReadInteractiveAsync(

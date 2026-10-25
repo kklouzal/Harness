@@ -70,6 +70,9 @@ public sealed class TensorFoldServerStatsTests
     [InlineData("""{"schema_version":"1"}""", "missing schema_version")]
     [InlineData("""{"load":{}}""", "missing schema_version")]
     [InlineData("""{"object":"list","schema_version":1}""", "unexpected object type")]
+    [InlineData("""{"object":"\uD800","schema_version":1}""", "unexpected object type")]
+    [InlineData("""{"object":"\uDC00","schema_version":1}""", "unexpected object type")]
+    [InlineData("""{"object":[],"schema_version":1}""", "unexpected object type")]
     [InlineData("""[]""", "not a JSON object")]
     public void WrongTypesAndRangesRejectTheWholeReading(string json, string diagnostic)
     {
@@ -255,6 +258,25 @@ public sealed class TensorFoldServerStatsTests
     }
 
     [Fact]
+    public async Task MalformedObjectTextIsAnInvalidCachedReadingWithoutAProviderException()
+    {
+        var clock = new ManualClock();
+        var logger = new RecordingLogger<TensorFoldServerStatsReader>();
+        var handler = new Handler(_ => Json("""{"object":"\uD800","schema_version":1}"""));
+        var reader = new TensorFoldServerStatsReader(handler, logger, clock);
+        var provider = TensorFoldContextServiceTests.Provider();
+
+        var first = await reader.ReadAsync(provider, TestContext.Current.CancellationToken);
+        var second = await reader.ReadAsync(provider, TestContext.Current.CancellationToken);
+
+        Assert.Equal(TensorFoldStatsAvailability.Invalid, first.Availability);
+        Assert.Null(first.Stats);
+        Assert.Same(first, second);
+        Assert.Single(handler.Paths);
+        Assert.Contains("unexpected object type", Assert.Single(logger.Entries).Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task ConcurrentReadersShareOneRequestAndACancelledWaiterDoesNotCancelIt()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -278,6 +300,109 @@ public sealed class TensorFoldServerStatsTests
 
         Assert.Equal(TensorFoldStatsAvailability.Available, (await waiting).Availability);
         Assert.Single(handler.Paths);
+    }
+
+    [Fact]
+    public async Task PendingFetchesKeepTheirSlotsAndSaturationStaysUnknownUntilARealCompletion()
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var token = deadline.Token;
+        var gates = Enumerable.Range(0, TensorFoldServerStatsReader.MaximumEndpoints + 1)
+            .Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        var started = new SemaphoreSlim(0);
+        var handler = new Handler(async (request, requestToken) =>
+        {
+            var id = int.Parse(request.RequestUri!.Segments[1].TrimEnd('/'), CultureInfo.InvariantCulture);
+            started.Release();
+            await gates[id].Task.WaitAsync(requestToken);
+            return Json(StatsV1);
+        });
+        var reader = new TensorFoldServerStatsReader(handler, NullLogger<TensorFoldServerStatsReader>.Instance,
+            new PausedFetchClock());
+        ProviderConfig Server(int id) => TensorFoldContextServiceTests.Provider($"http://provider.invalid/{id}/");
+        var pending = new List<Task<TensorFoldStatsReading>>();
+        Exception? primary = null;
+        try
+        {
+            for (var i = 0; i < TensorFoldServerStatsReader.MaximumEndpoints; i++)
+            {
+                pending.Add(reader.ReadAsync(Server(i), CancellationToken.None));
+                await started.WaitAsync(token);
+            }
+            var saturation = reader.ReadAsync(Server(TensorFoldServerStatsReader.MaximumEndpoints), CancellationToken.None);
+            pending.Add(saturation);
+            var saturated = await saturation.WaitAsync(token);
+            Assert.Equal(TensorFoldStatsAvailability.Unavailable, saturated.Availability);
+            Assert.Null(saturated.Stats);
+            Assert.Equal(TensorFoldServerStatsReader.MaximumEndpoints, handler.Paths.Count);
+
+            using var cancelled = new CancellationTokenSource();
+            var abandoned = reader.ReadAsync(Server(0), cancelled.Token);
+            cancelled.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
+            Assert.Equal(TensorFoldServerStatsReader.MaximumEndpoints, handler.Paths.Count);
+            Assert.False(pending[0].IsCompleted);
+
+            gates[1].TrySetResult();
+            Assert.Equal(TensorFoldStatsAvailability.Available, (await pending[1].WaitAsync(token)).Availability);
+            var admitted = reader.ReadAsync(Server(TensorFoldServerStatsReader.MaximumEndpoints), CancellationToken.None);
+            pending.Add(admitted);
+            await started.WaitAsync(token);
+            Assert.Equal(TensorFoldServerStatsReader.MaximumEndpoints + 1, handler.Paths.Count);
+            gates[0].TrySetResult();
+            Assert.Equal(TensorFoldStatsAvailability.Available, (await pending[0].WaitAsync(token)).Availability);
+            Assert.Equal(TensorFoldServerStatsReader.MaximumEndpoints + 1, handler.Paths.Count);
+            gates[^1].TrySetResult();
+            Assert.Equal(TensorFoldStatsAvailability.Available, (await admitted.WaitAsync(token)).Availability);
+        }
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            foreach (var gate in gates) gate.TrySetResult();
+            try { await Task.WhenAll(pending); }
+            catch (Exception cleanup) when (primary is not null) { throw new AggregateException(primary, cleanup); }
+            finally { started.Dispose(); }
+        }
+    }
+
+    [Fact]
+    public async Task AlreadyCancelledReaderDoesNotStartUnobservedSharedWork()
+    {
+        var handler = new Handler(_ => Json(StatsV1));
+        var reader = new TensorFoldServerStatsReader(handler, NullLogger<TensorFoldServerStatsReader>.Instance);
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            reader.ReadAsync(TensorFoldContextServiceTests.Provider(), cancelled.Token));
+        Assert.Empty(handler.Paths);
+    }
+
+    // This ownership oracle does not advance logical time. Deadline firing has
+    // independent real-timer coverage in ASilentServerIsUnavailableAfterTheFetchDeadline.
+    private sealed class PausedFetchClock : TimeProvider
+    {
+        public override long GetTimestamp() => 0;
+        public override DateTimeOffset GetUtcNow() => DateTimeOffset.UnixEpoch;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new PausedTimer();
+            timer.Change(dueTime, period);
+            return timer;
+        }
+
+        private sealed class PausedTimer : ITimer
+        {
+            private int disposed;
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                Assert.Equal(Timeout.InfiniteTimeSpan, period);
+                Assert.True(dueTime == TensorFoldServerStatsReader.FetchTimeout || dueTime == Timeout.InfiniteTimeSpan);
+                return Volatile.Read(ref disposed) == 0;
+            }
+            public void Dispose() => Interlocked.Exchange(ref disposed, 1);
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
     }
 
     [Fact]
