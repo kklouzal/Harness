@@ -167,6 +167,23 @@ public sealed class ProjectInstructionsTests : IDisposable
             _root, ProjectInstructions.NestedDirectories(_root, path, false), CancellationToken.None);
     }
 
+    [Fact]
+    public async Task SubmodulesAndNestedRepositoriesAreNotTheUsersProject()
+    {
+        // A submodule checkout has a .git file; a nested clone has a .git directory.
+        Directory.CreateDirectory(Path.Combine(_root, "third_party", "lib", "src"));
+        await File.WriteAllTextAsync(Path.Combine(_root, "third_party", "lib", ".git"), "gitdir: ../../.git/modules/lib\n");
+        Directory.CreateDirectory(Path.Combine(_root, "tools", "clone", ".git"));
+        Directory.CreateDirectory(Path.Combine(_root, "tools", "clone", "x"));
+
+        Assert.Equal(["third_party"], await Owned("third_party/lib/src/a.c"));
+        Assert.Equal(["tools"], await Owned("tools/clone/x/a.c"));
+        Assert.Equal(["third_party"], await Owned("third_party/b.c"));
+
+        Task<IReadOnlyList<string>> Owned(string path) => ProjectInstructions.ProjectOwnedDirectoriesAsync(
+            _root, ProjectInstructions.NestedDirectories(_root, path, false), CancellationToken.None);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

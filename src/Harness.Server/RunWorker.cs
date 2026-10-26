@@ -3240,7 +3240,7 @@ internal sealed class RunWorker(
             else if (call.ReadFile is not null)
             {
                 var result = await FileTools.ReadAsync(
-                    call.ReadFile, context.Workspace, cancellationToken);
+                    call.ReadFile, context.Workspace, cancellationToken, hiddenPath: hiddenPath);
                 content = FileTools.ProviderContent(result);
                 instructionTarget = (result.Path, false);
                 status = result.Outcome is "success" ? "succeeded" : "execution_failed";
@@ -3599,7 +3599,7 @@ internal sealed class RunWorker(
                     ?? throw new InvalidOperationException("Project instructions require this run's context session.");
                 content = await ProjectInstructions.AppendNestedAsync(context.ConnectionString, context.Claim,
                     session.Context.ScopeId, session.Context.DurableTools, call.ExecutionId, context.Workspace,
-                    target.Path, target.Directory, content, cancellationToken);
+                    target.Path, target.Directory, content, cancellationToken, hiddenPath);
             }
             EnsureProviderToolResultBound(content);
             await PersistStructuredToolCompletedAsync(
@@ -3749,7 +3749,9 @@ internal sealed class RunWorker(
         var paths = new List<ToolPathAccess>();
         if (call.ReadFile is not null) paths.Add(new(call.ReadFile.Path, PathAccess.Read));
         if (call.EditFile is not null) paths.Add(new(call.EditFile.Path, PathAccess.ReadWrite));
-        if (call.CreateFile is not null) paths.Add(new(call.CreateFile.Path, PathAccess.Write));
+        // A replacement (expected_sha256) also reads: its result diff shows the old content.
+        if (call.CreateFile is not null)
+            paths.Add(new(call.CreateFile.Path, call.CreateFile.ExpectedSha256 is null ? PathAccess.Write : PathAccess.ReadWrite));
         if (call.FileList is not null) paths.Add(new(call.FileList.Path, PathAccess.Read));
         if (call.FileSearch is not null) paths.Add(new(call.FileSearch.Path, PathAccess.Read));
         if (call.Attachment is not null) paths.Add(new(call.Attachment.Path, PathAccess.Read));

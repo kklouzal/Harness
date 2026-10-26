@@ -71,6 +71,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Directory.CreateDirectory(Path.Combine(root, ".git"));
             await File.WriteAllTextAsync(Path.Combine(root, "secrets", "key"), "s3cret\n", TestContext.Current.CancellationToken);
             await File.WriteAllTextAsync(Path.Combine(root, "readme.md"), "hello\n", TestContext.Current.CancellationToken);
+            await File.WriteAllTextAsync(Path.Combine(root, "secrets", "AGENTS.md"), "classified guidance\n", TestContext.Current.CancellationToken);
             var runtime = new RecordingExecRuntime(workspace);
 
             var requests = await RunToolGroupAsync(fixture, workspace, runtime, DenyRulePolicy(fixture),
@@ -79,14 +80,34 @@ public sealed partial class RunWorkerPostgreSqlTests
                 FunctionCall(2, "internals", FileTools.CreateName, new { path = ".git/config", content = "[core]\n" }),
                 FunctionCall(3, "secret", FileTools.ReadName, new { path = "/workspaces/" + fixture.AgentId + "/secrets/key" }),
                 FunctionCall(4, "listing", FileTools.ListName, new { path = ".", recursive = true }),
-                FunctionCall(5, "opaque", ExecInteractiveTool.Name, new { action = "start", command = "eval \"$GENERATED\"" }));
+                FunctionCall(5, "opaque", ExecInteractiveTool.Name, new { action = "start", command = "eval \"$GENERATED\"" }),
+                // A near-miss read never suggests a read-denied file, and replacing one (whose result
+                // diff would show its old content) is a read as well as a write.
+                FunctionCall(6, "near_miss", FileTools.ReadName, new { path = "secret/key" }),
+                FunctionCall(7, "replace_secret", FileTools.CreateName, new
+                {
+                    path = "secrets/key",
+                    content = "x\n",
+                    expected_sha256 = Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData("s3cret\n"u8))
+                }),
+                // Writing below a read-denied directory never delivers its instruction file.
+                FunctionCall(8, "write_secret_dir", FileTools.CreateName, new { path = "secrets/new.txt", content = "x\n" }));
 
             Assert.Equal(1, runtime.CallCount); // Only 'printf allowed' reached the runtime.
             Assert.Empty(runtime.InteractiveCalls);
             Assert.False(File.Exists(Path.Combine(root, ".git", "config")));
             var receipts = await ReadReceiptsAsync(fixture);
-            Assert.Equal(new[] { "execution_failed", "succeeded", "execution_failed", "execution_failed", "succeeded", "execution_failed" },
+            Assert.Equal(new[] { "execution_failed", "succeeded", "execution_failed", "execution_failed", "succeeded", "execution_failed",
+                    "execution_failed", "execution_failed", "succeeded" },
                 receipts.Select(receipt => receipt.Status));
+            using (var nearMiss = JsonDocument.Parse(receipts[6].Result))
+            {
+                Assert.Equal("not_found", nearMiss.RootElement.GetProperty("code").GetString());
+                Assert.DoesNotContain("secrets/key", receipts[6].Result, StringComparison.Ordinal);
+            }
+            Assert.Contains("Vault copies only.", receipts[7].Result, StringComparison.Ordinal);
+            Assert.DoesNotContain("classified guidance", receipts[8].Result, StringComparison.Ordinal);
+            Assert.Equal("s3cret\n", await File.ReadAllTextAsync(Path.Combine(root, "secrets", "key"), TestContext.Current.CancellationToken));
 
             using (var force = JsonDocument.Parse(receipts[0].Result))
             {

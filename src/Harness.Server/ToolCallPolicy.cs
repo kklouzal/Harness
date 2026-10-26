@@ -23,7 +23,8 @@ internal sealed record ToolPolicyOperation(string ToolName, string? ShellCommand
 /// <summary>A refused call: <paramref name="Error"/> is the bounded audit error, <paramref name="Content"/> the model-facing receipt.</summary>
 internal sealed record ToolPolicyRefusal(string Policy, string Error, string Content);
 
-/// <param name="HiddenPath">For listing and search tools: workspace-relative entries to omit from results.</param>
+/// <param name="HiddenPath">For the file tools: workspace-relative paths the call must not reveal (listing and
+/// search entries, <c>file_read</c> suggestions, nested project-instruction files).</param>
 internal sealed record ToolPolicyDecision(ToolPolicyRefusal? Refusal, Func<string, bool>? HiddenPath = null)
 {
     internal static readonly ToolPolicyDecision Allowed = new(Refusal: null);
@@ -118,7 +119,8 @@ internal sealed class DenyRuleToolPolicy(DenyRuleStore store, BashParserLibrary 
             subject.ProjectId is null ? null : subject.WorkspaceRoot, cancellationToken);
         var evaluation = Evaluate(rules, subject.WorkspaceRoot, operation);
         if (evaluation.Denials.Count > 0) return new(Refusal(Name, evaluation.Denials));
-        if (operation.ToolName is FileTools.ListName or FileTools.SearchName && HasReadPathDenies(rules))
+        if (operation.ToolName is FileTools.ListName or FileTools.SearchName or FileTools.ReadName or FileTools.EditName
+                or FileTools.CreateName && HasReadPathDenies(rules))
             return new(null, path => DenyRuleEvaluator.Evaluate(rules, new(null, null, [(path, PathAccess.Read)]),
                 () => throw new InvalidOperationException("Path checks do not analyse shell text."), null).Denials.Count > 0);
         return ToolPolicyDecision.Allowed;
@@ -151,22 +153,45 @@ internal sealed class DenyRuleToolPolicy(DenyRuleStore store, BashParserLibrary 
         IReadOnlyList<DenyRule>? fileRules = null;
         string? fileError = null;
         if (projectId is not null && projectRoot is not null)
-        {
-            var read = new WorkspaceShellScriptReader(projectRoot).Read(ProjectRulesFile.RelativePath, ProjectRulesFile.MaxBytes);
-            switch (read.Status)
-            {
-                case ShellScriptReadStatus.Found:
-                    fileRules = ProjectRulesFile.Parse(read.Content!, projectId, out fileError);
-                    break;
-                case ShellScriptReadStatus.TooLarge:
-                    fileError = $"{ProjectRulesFile.RelativePath} exceeds {ProjectRulesFile.MaxBytes / 1024} KiB.";
-                    break;
-                case ShellScriptReadStatus.Unreadable:
-                    fileError = $"{ProjectRulesFile.RelativePath} could not be read ({read.Error}); it must be a regular file, not a symbolic link.";
-                    break;
-            }
-        }
+            fileRules = ReadProjectRulesFile(projectRoot, projectId.Value, out fileError);
         return DenyRuleSet.Create(stored, fileRules, fileError);
+    }
+
+    /// <summary>
+    /// The root's <c>.harness/rules</c>: null rules without error when absent. The file is
+    /// opened like a file-tool read (openat2 beneath the root, no symbolic link in any
+    /// component, regular files only), so a link, inside or outside the root, fails closed.
+    /// </summary>
+    internal static IReadOnlyList<DenyRule>? ReadProjectRulesFile(string projectRoot, Guid projectId, out string? error)
+    {
+        error = null;
+        byte[] content;
+        try
+        {
+            using var stream = WorkspaceFileSystem.OpenFileForRead(ProjectRulesFile.RelativePath, projectRoot);
+            var buffer = new byte[ProjectRulesFile.MaxBytes + 1];
+            var total = 0;
+            int read;
+            while (total < buffer.Length && (read = stream.Read(buffer, total, buffer.Length - total)) > 0)
+                total += read;
+            if (total > ProjectRulesFile.MaxBytes)
+            {
+                error = $"{ProjectRulesFile.RelativePath} exceeds {ProjectRulesFile.MaxBytes / 1024} KiB.";
+                return null;
+            }
+            content = buffer[..total];
+        }
+        catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception))
+        {
+            return null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            error = $"{ProjectRulesFile.RelativePath} could not be read ({TextBounds.BoundDiagnostic(exception.Message, 200)}); " +
+                    "it must be a regular file, not a symbolic link.";
+            return null;
+        }
+        return ProjectRulesFile.Parse(content, projectId, out error);
     }
 
     internal static ToolPolicyRefusal Refusal(string policy, IReadOnlyList<DenyRuleDenial> denials)
