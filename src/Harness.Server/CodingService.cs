@@ -929,11 +929,14 @@ internal sealed class CodingService(
         await engine.RestorePathsAsync(root, safetyCommit, changed, cancellationToken);
     }
 
+    /// <summary>The run worker still holds the conversation: a run is executing or settling (its turn commit pending).</summary>
+    internal bool IsSettling(Guid conversationId) => settlement?.HoldsConversation(conversationId) == true;
+
     // The run's settlement (its turn commit included) follows its terminal status. A rewind, redo
     // or edit in that window would race the turn commit on the conversation's files and branch.
     private void RequireSettled(Guid conversationId, string operation)
     {
-        if (settlement?.HoldsConversation(conversationId) == true)
+        if (IsSettling(conversationId))
             throw new CodingConflictException(
                 $"Cannot {operation} while the conversation's last turn is still settling (its changes are being committed); retry in a moment.");
     }

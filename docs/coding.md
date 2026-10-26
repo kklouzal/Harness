@@ -83,7 +83,7 @@ The user can open up to **two terminals per coding conversation** (Coding inspec
 
 | Task | Interval | Effect |
 |---|---|---|
-| `reconcile` | hourly | A branch whose conversation no longer exists (deleted, or its agent deleted) becomes `abandoned`; for abandoned and merged branches, after their background jobs and terminals settle, the worktree is removed and the branch moved to `refs/harness/archive/<conversation>`. Worktree directories that no branch owns are removed. |
+| `reconcile` | hourly | A branch whose conversation no longer exists (deleted, or its agent deleted) becomes `abandoned`; for abandoned and merged branches, once nothing works in them (checked under the conversation row lock turn and terminal admission take: no queued or running turn, background command, unsettled subagent, open terminal, or run still settling its turn commit), the worktree is removed and the branch moved to `refs/harness/archive/<conversation>`. Worktree directories that no branch owns are removed. |
 | `retention` | daily | 30 days after abandonment or merge, the branch's snapshot, checkpoint, safety and archive refs are deleted and its checkpoints marked unavailable. |
 | `pack` | daily, or after 200 snapshots | `git gc --prune=2.weeks.ago`. |
 | `reclaim` | daily | In worktrees idle for 14 days, ignored content of `node_modules`, `.venv`, `bin`, `obj`, `build`, `target`, `dist` and `__pycache__` directories is deleted (`git clean -ffdX`): only files the project's ignore rules declare, never tracked files; branch and history stay. |

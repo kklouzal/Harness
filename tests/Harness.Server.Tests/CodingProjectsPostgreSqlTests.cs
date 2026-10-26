@@ -496,6 +496,50 @@ public sealed class CodingProjectsPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AMergedConversationKeepsItsWorktreeWhileAnythingStillWorksInIt()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-merged-reconcile");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
+        var projectRoot = ExecRootDescriptor.Project(agent, project);
+        var now = harness.Clock.GetUtcNow().UtcDateTime;
+        await ExecuteAsync("UPDATE project_branches SET status = 'merged' WHERE conversation_id = @conversation;");
+
+        // A turn still running in the merged conversation, then an open terminal: the worktree stays.
+        var run = await AdmitTurnAsync(harness, conversation, "One more change after the merge");
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "late.txt"), "uncommitted\n", Token);
+        Assert.Equal(0, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.True(File.Exists(Path.Combine(worktree.ServerPath, "late.txt")));
+        await FinishRunAsync(harness, run);
+        var terminal = Guid.NewGuid();
+        await ExecuteAsync($"""
+            INSERT INTO coding_terminals(id, owner_user_id, conversation_id, agent_id, mode)
+            VALUES ('{terminal:D}', '{harness.Owner.Id:D}', @conversation, '{agent:D}', 'build');
+            """);
+        Assert.Equal(0, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.True(Directory.Exists(worktree.ServerPath));
+
+        // Idle: removed and archived.
+        await ExecuteAsync($"DELETE FROM coding_terminals WHERE id = '{terminal:D}';");
+        Assert.Equal(1, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.False(Directory.Exists(worktree.ServerPath));
+        Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
+
+        async Task ExecuteAsync(string sql)
+        {
+            await using var connection = new NpgsqlConnection(harness.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            await command.ExecuteNonQueryAsync(Token);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task TurnCommitsRewindsAcrossThemAndRedoRestoresFilesAndBranch()
     {
         SkipWithoutGit();
