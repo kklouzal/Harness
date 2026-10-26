@@ -29,6 +29,7 @@ import { HelpView } from '/src/HelpView.tsx'
 import { WebSearchSettings } from '/src/WebSearchSettings.tsx'
 import { LanguagePackSettings } from '/src/LanguagePackSettings.tsx'
 import { RulesSettings } from '/src/RulesSettings.tsx'
+import { CommandTemplateSettings } from '/src/CommandTemplateSettings.tsx'
 import { ConversationCompactionBubble, ToolGroupBubble, UserQuestionCard } from '/src/AppPrimitives.tsx'
 import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
 const fixture = window.viewFixture
@@ -61,6 +62,7 @@ const views = {
   'web-search': () => h(WebSearchSettings),
   'language-packs': () => h(LanguagePackSettings),
   rules: () => h(RulesSettings, { agents: fixture.agents }),
+  'command-templates': () => h(CommandTemplateSettings),
   question: () => h('div', { className: 'messages' }, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
     h(MaintenanceFailureNotices, { failures: fixture.failures }),
     fixture.compactions.map((compaction) => h(ConversationCompactionBubble, { key: compaction.id, compaction })),
@@ -858,6 +860,111 @@ try {
       await result.getByText('git push -f', { exact: true }).first().waitFor()
       assert.match(await result.textContent(), /Commands that would run/)
       assert.match(await result.textContent(), /release\.sh/)
+    })
+  })
+
+  // Settings → Command templates against the /api/command-templates contract (docs/api.md): create,
+  // a refused parse, an edit with a stale revision, and a revision-checked delete.
+  const templateId = '40000000-0000-4000-8000-000000000001'
+  const templateState = {
+    templates: [{ id: templateId, name: 'review', content: '---\ndescription: Review the changes\nargument-hint: [focus]\n---\nReview $ARGUMENTS',
+      revision: 1, description: 'Review the changes', argumentHint: '[focus]', agent: null, model: null, subagent: false, createdAt: stamp, updatedAt: stamp }],
+    bodies: [], deletes: [],
+  }
+  const parsedTemplate = (id, body, revision) => {
+    const description = /^description: (.*)$/m.exec(body.content)?.[1] ?? null
+    return { id, name: body.name, content: body.content, revision, description, argumentHint: null, agent: null, model: null, subagent: false,
+      createdAt: stamp, updatedAt: stamp }
+  }
+  await scenario('Command template settings', 'command-templates', {}, (request, raw) => {
+    if (request.path === '/api/command-templates' && request.method === 'GET') return { json: templateState.templates }
+    if (request.path === '/api/command-templates' && request.method === 'POST') {
+      const body = raw.postDataJSON()
+      templateState.bodies.push(['POST', body])
+      if (body.content.startsWith('---\nagent: [')) return { status: 400, json: { error: "Frontmatter line 2: 'agent' must be a single value." } }
+      const created = parsedTemplate('40000000-0000-4000-8000-000000000002', body, 1)
+      templateState.templates = [...templateState.templates, created].sort((left, right) => left.name < right.name ? -1 : 1)
+      return { status: 201, json: created }
+    }
+    if (request.path === `/api/command-templates/${templateId}` && request.method === 'PUT') {
+      const body = raw.postDataJSON()
+      templateState.bodies.push(['PUT', body])
+      const current = templateState.templates.find((template) => template.id === templateId)
+      if (body.expectedRevision !== current.revision)
+        return { status: 409, json: { error: 'The template changed since it was read.', code: 'stale_revision' } }
+      const saved = parsedTemplate(templateId, body, current.revision + 1)
+      templateState.templates = templateState.templates.map((template) => template.id === templateId ? saved : template)
+      return { json: saved }
+    }
+    if (request.path.startsWith('/api/command-templates/') && request.method === 'DELETE') {
+      const id = request.path.split('/').at(-1)
+      const current = templateState.templates.find((template) => template.id === id)
+      templateState.deletes.push([id, request.search])
+      if (!current) return { status: 404, json: { error: 'The template was not found.' } }
+      if (request.search !== `?expectedRevision=${current.revision}`) return { status: 409, json: { error: 'Stale.', code: 'stale_revision' } }
+      templateState.templates = templateState.templates.filter((template) => template.id !== id)
+      return { status: 204 }
+    }
+    return null
+  }, async ({ page, check }) => {
+    const editor = page.locator('form.settings-form')
+    await check('templates are listed with their argument hint, description and target', async () => {
+      await page.getByRole('heading', { name: 'Command templates', exact: true }).waitFor()
+      await page.locator('.command-template-list h3', { hasText: '/review' }).waitFor()
+      await page.getByText('[focus]', { exact: true }).waitFor()
+      await page.getByText('Review the changes', { exact: true }).waitFor()
+      await page.getByText(/Agent: the conversation’s · Model: the conversation’s · Revision 1/).waitFor()
+    })
+    await check('a refused parse shows the server diagnostic and keeps the draft open', async () => {
+      await page.getByRole('button', { name: 'New template', exact: true }).click()
+      await page.getByLabel('Name', { exact: true }).fill('explain')
+      await page.getByLabel('Content (Markdown)').fill('---\nagent: [a, b]\n---\nExplain $1')
+      await editor.getByRole('button', { name: 'Create template', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: "'agent' must be a single value" }).waitFor()
+      assert.equal(await page.getByLabel('Name', { exact: true }).inputValue(), 'explain')
+      assert.equal(await editor.getByRole('group', { name: 'New template' }).count(), 1)
+    })
+    await check('an invalid name is refused in the page without a request', async () => {
+      const before = templateState.bodies.length
+      await page.getByLabel('Name', { exact: true }).fill('Bad Name')
+      await editor.getByRole('button', { name: 'Create template', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'Command names are 1 to 32 lowercase letters' }).waitFor()
+      assert.equal(templateState.bodies.length, before)
+    })
+    await check('a valid template is created, listed in name order, and announced', async () => {
+      await page.getByLabel('Name', { exact: true }).fill('explain')
+      await page.getByLabel('Content (Markdown)').fill('---\ndescription: Explain a file\n---\nExplain $1')
+      await editor.getByRole('button', { name: 'Create template', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Template /explain saved.' }).waitFor()
+      assert.equal(await editor.count(), 0)
+      assert.deepEqual(await page.locator('.command-template-list h3 code').allTextContents(), ['/explain', '/review'])
+      assert.deepEqual(templateState.bodies.at(-1), ['POST', { name: 'explain', content: '---\ndescription: Explain a file\n---\nExplain $1' }])
+    })
+    await check('an edit against a stale revision explains how to recover and keeps the edits', async () => {
+      // Another tab saved /review meanwhile (revision 2); this page still holds revision 1.
+      templateState.templates = templateState.templates.map((template) => template.id === templateId ? { ...template, revision: 2 } : template)
+      await page.getByRole('button', { name: 'Edit /review', exact: true }).click()
+      await page.getByLabel('Content (Markdown)').fill('Review $ARGUMENTS carefully')
+      await editor.getByRole('button', { name: 'Save template', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'This template was changed or deleted since it was loaded.' }).waitFor()
+      assert.deepEqual(templateState.bodies.at(-1), ['PUT', { name: 'review', content: 'Review $ARGUMENTS carefully', expectedRevision: 1 }])
+      assert.equal(await page.getByLabel('Content (Markdown)').inputValue(), 'Review $ARGUMENTS carefully')
+      await editor.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await page.getByRole('button', { name: 'Reload templates', exact: true }).click()
+      await page.getByText(/Revision 2/).waitFor()
+      await page.getByRole('button', { name: 'Edit /review', exact: true }).click()
+      await page.getByLabel('Content (Markdown)').fill('Review $ARGUMENTS carefully')
+      await editor.getByRole('button', { name: 'Save template', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Template /review saved.' }).waitFor()
+      assert.deepEqual(templateState.bodies.at(-1), ['PUT', { name: 'review', content: 'Review $ARGUMENTS carefully', expectedRevision: 2 }])
+      await page.getByText(/Revision 3/).waitFor()
+    })
+    await check('delete asks for confirmation and sends the current revision', async () => {
+      await page.getByRole('button', { name: 'Delete /explain', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Template /explain deleted.' }).waitFor()
+      assert.deepEqual(templateState.deletes, [['40000000-0000-4000-8000-000000000002', '?expectedRevision=1']])
+      assert.deepEqual(await page.locator('.command-template-list h3 code').allTextContents(), ['/review'])
     })
   })
 
