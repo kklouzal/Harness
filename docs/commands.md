@@ -126,6 +126,6 @@ builder.Services.AddSingleton<ICommandModule, PlanCommands>();
 - The handler receives a `CommandInvocation`: the authorized `CommandRoute` (owner, conversation, agent, provider and selection, label), the arguments, the surface's `ICommandRouteAuthority` (re-read it with `lockRows: true` inside a mutating transaction and compare it with the planned route), the channel origin and the request key. It returns a `CommandResult`: a reply (`Completed`/`Failed` with a stable disposition and message), `TurnRequested(CommandTurn)` for a turn the surface admits with its own provenance, or `Denied`. Tones derive from the disposition (`*_unavailable`/`*failed*` error; `*rejected*`/`*busy*`/`*changed*` warning).
 - Built-ins are registered natively on Cloak (at most 40 names and aliases in total, within Cloak's 50-command cap).
 
-Commands for later features (`/pr`, `/review`) are registered by those features' modules.
+Feature modules register their own commands: `/pr` (open or update this coding conversation's pull request; available when its project has a GitHub upstream, see [GitHub upstream](upstream.md#pull-requests)) is registered by `UpstreamCommands`, and the coding commands above by `CodingCommands`. `/review` is registered by its feature's module.
 
 [Documentation index](README.md)

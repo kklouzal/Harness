@@ -69,14 +69,6 @@ internal static class CodingOverlay
             : null;
     }
 
-    internal static async Task<CodingOverlayContext?> LoadAsync(string connectionString, Guid conversationId,
-        CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        return await LoadAsync(connection, null, conversationId, cancellationToken);
-    }
-
     // Mode frames ----------------------------------------------------------------------------------
 
     internal const string PlanDirectory = ".harness/plans";

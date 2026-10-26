@@ -40,6 +40,7 @@
 | `WebPush:PublicKey` | `HARNESS_WEB_PUSH_PUBLIC_KEY` | optional URL-safe base64 VAPID P-256 public key; configure all three Web Push values together |
 | `WebPush:PrivateKey` | `HARNESS_WEB_PUSH_PRIVATE_KEY` | matching URL-safe base64 32-byte VAPID private scalar; server-only secret |
 | `WebPush:Subject` | `HARNESS_WEB_PUSH_SUBJECT` | absolute `https:` or `mailto:` VAPID contact URI |
+| `Upstream:CredentialKeyPath` | not in Compose by default | optional absolute path of the server-only key file that encrypts GitHub upstream tokens; see [GitHub upstream](#github-upstream) |
 | `HttpsAutomation:Enabled` | Kubernetes manifest only | opt-in cert-manager/ingress reconciliation; disabled outside a prepared Kubernetes deployment |
 | `HttpsAutomation:ApiBaseUrl` | Kubernetes manifest only | Kubernetes API HTTPS origin; defaults to the in-cluster service |
 | `HttpsAutomation:Namespace` | Kubernetes manifest only | namespace containing Harness and its fixed-name TLS resources; defaults to `harness` |
@@ -158,3 +159,7 @@ the actual subsequent-call activation policy remain unchanged.
 ## Web Search
 
 `WebSearch:StatePath` / `WebSearch__StatePath` selects the server-only credential directory, default `/var/lib/harness/web-search`. The owner saves enablement, key, SafeSearch and locale defaults together through **Settings → Web Search**. This is independent of model-provider and runtime settings and starts disabled. The new persistent volume is not mounted in the execution sidecar. See [Web Search](web-search.md) for storage, deployment, query and quota boundaries.
+
+## GitHub upstream
+
+`Upstream:CredentialKeyPath` / `Upstream__CredentialKeyPath` names a file holding base64 of 32 random bytes (for example `openssl rand -base64 32`). Harness reads it once and uses it to encrypt project upstream tokens (AES-256-GCM) in PostgreSQL; the key never enters the database, the environment of child processes or the execution sidecar. The path must be outside `Workspaces:RootPath` and the execution-control directory, and the file must not be readable by other users; a symbolic link (a Kubernetes Secret mount) is followed. Without it, upstreams still work for public repositories (fetch only), but tokens cannot be saved or used. Replacing the key makes saved tokens unreadable (`credential_key_changed`) until they are entered again; back the key up with the database if tokens should survive a restore. Kubernetes mounts it from the optional `harness-upstream-credential-key` Secret ([runbook](../deploy/kubernetes/README.md#github-upstream-credential-key)); with Compose, bind-mount a private key file read-only into the server service and set the variable. The server needs outbound HTTPS to `github.com` and `api.github.com`. See [GitHub upstream and pull requests](upstream.md).
