@@ -33,6 +33,7 @@ internal static class CodingEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/diff", DiffAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/rewind", RewindAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/rewind/redo", RedoAsync);
+        app.MapCodingTerminals();
     }
 
     internal sealed record ImportRequest(Guid? AgentId, string? Path);
@@ -75,7 +76,10 @@ internal static class CodingEndpoints
     private static async Task<IResult> GuardAsync(Func<Task<IResult>> action)
     {
         try { return await action(); }
-        catch (CodingRunningJobsException exception) { return Results.Conflict(new { error = exception.Message, runningJobs = exception.Jobs }); }
+        catch (CodingRunningJobsException exception)
+        {
+            return Results.Conflict(new { error = exception.Message, runningJobs = exception.Jobs, openTerminals = exception.Terminals });
+        }
         catch (CodingConflictException exception) { return Results.Conflict(new { error = exception.Message }); }
         catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }
         catch (ProjectImport.ImportException exception) { return Invalid(exception.Message); }
@@ -691,7 +695,10 @@ internal static class CodingStateSnapshot
 {
     internal sealed record State(Guid ProjectId, string ProjectName, string Branch, string Base, string Mode, long ModeRevision,
         string WorktreeState, string? SyncOperation, int CheckpointCount, object? LatestCheckpoint, bool RedoAvailable,
-        IReadOnlyList<CodingDiagnostic> Diagnostics);
+        IReadOnlyList<CodingDiagnostic> Diagnostics, IReadOnlyList<Terminal> Terminals);
+
+    /// <summary>An open (or cleanup-unconfirmed) project terminal; its live state comes from the terminal API.</summary>
+    internal sealed record Terminal(Guid Id, string Mode, DateTime CreatedAt, string? CleanupError);
 
     internal static async Task<State?> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
         Guid conversationId, CancellationToken cancellationToken)
@@ -743,6 +750,18 @@ internal static class CodingStateSnapshot
         }
         var diagnostics = await CodingStore.ListOpenDiagnosticsAsync(connection, transaction, projectId, conversationId, 10,
             cancellationToken);
-        return new(projectId, projectName, branch, baseBranch, mode, revision, worktree, sync, count, latest, redo, diagnostics);
+        var terminals = new List<Terminal>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT id, mode, created_at, cleanup_error FROM coding_terminals
+            WHERE conversation_id = @conversation AND owner_user_id = @owner ORDER BY created_at, id;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                terminals.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetDateTime(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
+        }
+        return new(projectId, projectName, branch, baseBranch, mode, revision, worktree, sync, count, latest, redo, diagnostics, terminals);
     }
 }

@@ -1,7 +1,7 @@
 import { isRecord } from './jsonValues.ts'
 export const maxInteractiveTerminalOutputBytes = 1_048_576
 
-const interactiveTerminalStatuses = [
+export const interactiveTerminalStatuses = [
   'running',
   'succeeded',
   'failed',
@@ -11,9 +11,9 @@ const interactiveTerminalStatuses = [
   'execution_failed',
 ] as const
 
-type InteractiveTerminalStatus = typeof interactiveTerminalStatuses[number]
+export type InteractiveTerminalStatus = typeof interactiveTerminalStatuses[number]
 
-type InteractiveTerminalEvent = {
+export type InteractiveTerminalEvent = {
   sessionId: string
   status: InteractiveTerminalStatus
   exitCode: number | null
@@ -37,20 +37,28 @@ const isNullableString = (value: unknown): value is string | null =>
 const isNullableTimestamp = (value: unknown): value is string | null =>
   value === null || (typeof value === 'string' && Number.isFinite(Date.parse(value)))
 
+/**
+ * Validates one terminal frame at the reader's cursor. A `windowed` session (a project terminal,
+ * docs/coding.md) keeps only its newest output at absolute offsets: a frame may then start past
+ * the cursor, which reports that older output was dropped, and the stream may exceed 1 MiB.
+ */
 export function isInteractiveTerminalEvent(
   value: unknown,
   sessionId: string,
   expectedOffset: number,
+  windowed = false,
 ): value is InteractiveTerminalEvent {
   if (!isRecord(value) || value.sessionId !== sessionId ||
       typeof value.status !== 'string' || !statuses.has(value.status) ||
       !isNullableInteger(value.exitCode) || typeof value.output !== 'string' ||
       typeof value.startOffset !== 'number' || !Number.isSafeInteger(value.startOffset) ||
-      value.startOffset !== expectedOffset || typeof value.nextOffset !== 'number' ||
+      (windowed ? value.startOffset < expectedOffset : value.startOffset !== expectedOffset) ||
+      typeof value.nextOffset !== 'number' ||
       !Number.isSafeInteger(value.nextOffset) || value.nextOffset < value.startOffset ||
       (value.output.length === 0) !== (value.nextOffset === value.startOffset) ||
       typeof value.outputBytes !== 'number' || !Number.isSafeInteger(value.outputBytes) ||
-      value.outputBytes < value.nextOffset || value.outputBytes > maxInteractiveTerminalOutputBytes ||
+      value.outputBytes < value.nextOffset ||
+      (!windowed && value.outputBytes > maxInteractiveTerminalOutputBytes) ||
       typeof value.hasMore !== 'boolean' || value.hasMore !== (value.nextOffset < value.outputBytes) ||
       typeof value.rows !== 'number' || !Number.isInteger(value.rows) ||
       value.rows < 1 || value.rows > 500 || typeof value.columns !== 'number' ||

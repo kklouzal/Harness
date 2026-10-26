@@ -123,7 +123,8 @@ sudo env HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:local-audit \
 
 It checks native owner-descriptor isolation, foreground timeout/disconnect/scope
 joins, detached background isolation, duplicate and delayed-request fencing,
-worktree build/plan policies (commands, background logs, a terminal), the
+worktree build/plan policies (commands, background logs, a terminal, and user
+project terminals with window retention), the
 sandboxed git runner (project setup, worktree commit, plan-mode read-only history,
 subcommand/root admission), and deliberately killed supervisor quarantine. Destroying that exact test container
 is required cleanup; it never treats killing a supervisor as child settlement.

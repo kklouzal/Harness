@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   codingConversationBody, codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
-  decodeCodingSnapshot, decodeCodingState, decodeFileContent, decodeFileListing, decodeModeResult, decodeProject, decodeProjectCreated,
+  decodeCodingSnapshot, decodeCodingState, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProject, decodeProjectCreated,
   decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
-  runningJobsRefusal, upstreamDraft, upstreamRequestBody,
+  MAX_TERMINAL_INPUT_BYTES, runningJobsRefusal, terminalInputBody, upstreamDraft, upstreamRequestBody,
 } from './codingApi.ts'
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -32,7 +32,7 @@ const diagnostic = (overrides: Record<string, unknown> = {}) => ({
 const snapshot = (overrides: Record<string, unknown> = {}) => ({
   projectId: id(1), projectName: 'Harness', branch: 'harness/add-tests-0000', base: 'main', mode: 'plan', modeRevision: 2,
   worktreeState: 'present', syncOperation: null, checkpointCount: 3, latestCheckpoint: checkpoint(3), redoAvailable: false,
-  diagnostics: [diagnostic()], ...overrides,
+  diagnostics: [diagnostic()], terminals: [{ id: id(400), mode: 'build', createdAt: stamp, cleanupError: null }], ...overrides,
 })
 
 test('projects decode with their invariants', () => {
@@ -111,8 +111,11 @@ test('the snapshot coding section is strict and bounded', () => {
   assert.equal(isCodingSnapshot(snapshot({ checkpointCount: 0, latestCheckpoint: null })), true)
   for (const change of [{ checkpointCount: 0 }, { latestCheckpoint: null }, { diagnostics: Array.from({ length: 11 }, (_, n) => diagnostic({ id: id(300 + n) })) },
     { diagnostics: [diagnostic({ kind: 'unknown' })] }, { diagnostics: [diagnostic({ code: 'Bad-Code' })] }, { mode: 'Plan' },
-    { worktreeState: 'deleted' }, { branch: 'main' }])
+    { worktreeState: 'deleted' }, { branch: 'main' }, { terminals: undefined }, { terminals: [{ id: 'x', mode: 'build', createdAt: stamp, cleanupError: null }] },
+    { terminals: [1, 2, 3].map(n => ({ id: id(400 + n), mode: 'build', createdAt: stamp, cleanupError: null })) },
+    { terminals: [{ id: id(400), mode: 'review', createdAt: stamp, cleanupError: null }] }])
     assert.equal(isCodingSnapshot(snapshot(change)), false, JSON.stringify(change))
+  assert.deepEqual(decodeCodingSnapshot(snapshot()).terminals, [{ id: id(400), mode: 'build', createdAt: stamp, cleanupError: null }])
   assert.throws(() => decodeCodingSnapshot(snapshot({ latestCheckpoint: checkpoint(1, { kind: 'stash' }) })))
 })
 
@@ -135,9 +138,12 @@ test('the live coding state names its conversation and plan path', () => {
 test('mode results and running-job refusals', () => {
   assert.deepEqual(decodeModeResult({ mode: 'plan', revision: 4 }), { mode: 'plan', revision: 4 })
   assert.throws(() => decodeModeResult({ mode: 'plan', revision: 0 }))
-  assert.deepEqual(runningJobsRefusal({ error: 'x', runningJobs: [id(7)] }), [id(7)])
+  assert.deepEqual(runningJobsRefusal({ error: 'x', runningJobs: [id(7)] }), { jobs: [id(7)], terminals: [] })
+  assert.deepEqual(runningJobsRefusal({ error: 'x', runningJobs: [], openTerminals: [id(8)] }), { jobs: [], terminals: [id(8)] })
   assert.equal(runningJobsRefusal({ error: 'A turn is running.' }), null)
   assert.equal(runningJobsRefusal({ runningJobs: ['job'] }), null)
+  assert.equal(runningJobsRefusal({ runningJobs: [], openTerminals: [] }), null)
+  assert.equal(runningJobsRefusal({ runningJobs: [], openTerminals: ['terminal'] }), null)
 })
 
 test('checkpoint pages are newest first', () => {
@@ -231,6 +237,25 @@ test('pull requests', () => {
   assert.throws(() => decodePullRequestRead({ pullRequest: pullRequest({ conversationId: id(11) }) }, id(10)))
   assert.equal(decodePullRequestOpened({ pullRequest: pullRequest(), created: true, push: 'created' }, id(10)).created, true)
   assert.throws(() => decodePullRequestOpened({ pullRequest: pullRequest(), created: true, push: 'rejected' }, id(10)))
+})
+
+test('project terminals decode their open session and encode bounded input', () => {
+  const session = { sessionId: id(501), status: 'running', exitCode: null, outputBytes: 2_500_000, rows: 30, columns: 120,
+    startedAt: stamp, completedAt: null, error: null }
+  const terminal = (overrides: Record<string, unknown> = {}) => ({ id: id(500), mode: 'plan', readOnly: true, state: 'open',
+    createdAt: stamp, cleanupError: null, session, ...overrides })
+  assert.equal(decodeCodingTerminal(terminal()).session?.outputBytes, 2_500_000, 'window offsets exceed the retained 1 MiB')
+  assert.equal(decodeCodingTerminal(terminal({ state: 'unsettled', session: null, cleanupError: 'Cleanup is unconfirmed.' })).session, null)
+  for (const change of [{ readOnly: false }, { state: 'open', session: null }, { state: 'starting' }, { mode: 'review' },
+    { session: { ...session, status: 'paused' } }, { session: { ...session, columns: 501 } }, { session: { ...session, sessionId: 'x' } }])
+    assert.throws(() => decodeCodingTerminal(terminal(change)), JSON.stringify(change))
+  assert.throws(() => decodeCodingTerminals([terminal(), terminal()]), 'duplicate terminals')
+  assert.deepEqual(terminalInputBody(new TextEncoder().encode('ls -la\r')), { data: 'bHMgLWxhDQ==' })
+  assert.equal(atob(terminalInputBody(new Uint8Array([0, 255, 3])).data), '\u0000\u00ff\u0003')
+  assert.throws(() => terminalInputBody(new Uint8Array(0)))
+  assert.throws(() => terminalInputBody(new Uint8Array(MAX_TERMINAL_INPUT_BYTES + 1)))
+  assert.equal(codingPaths.terminalEvents(id(10), id(500), 1_048_577),
+    `/api/conversations/${id(10)}/terminals/${id(500)}/events?offset=1048577`)
 })
 
 test('paths encode their parameters', () => {

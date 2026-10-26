@@ -57,8 +57,13 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
         try { return await action(route); }
         catch (CodingRunningJobsException exception)
         {
+            var busy = string.Join(" and ", new[]
+            {
+                exception.Jobs.Count > 0 ? $"{exception.Jobs.Count} background command(s)" : null,
+                exception.Terminals.Count > 0 ? $"{exception.Terminals.Count} terminal(s)" : null
+            }.Where(part => part is not null));
             return CommandResult.Failed("coding_mode_busy",
-                $"{exception.Jobs.Count} background command(s) are running with write access. Use /plan cancel to cancel them and switch.");
+                $"{busy} are running with write access. Use /plan cancel to stop them and switch.");
         }
         catch (CodingConflictException exception) { return CommandResult.Failed("coding_busy", exception.Message); }
         catch (Exception exception) when (exception is KeyNotFoundException or ArgumentException or GitOperationException

@@ -79,9 +79,17 @@ function fixture() {
       checkpoint(5, 'snapshot', runB, null, 28, 2, 31, 4), checkpoint(4, 'turn', runA, 'Coder: Add the coding rail', 20, 2, 18, 2),
       checkpoint(3, 'snapshot', runA, null, 18), checkpoint(2, 'snapshot', runA, null, 15), checkpoint(1, 'base', null, null, 1, 0, 0, 0)] },
     redo: { [c1]: false },
+    terminals: {},
     bodies: [],
   }
 }
+
+// Project terminals of the fixture: GET/POST .../terminals views (CodingTerminalView).
+const terminalView = (terminal) => ({ id: terminal.id, mode: terminal.mode, readOnly: terminal.mode === 'plan', state: 'open', createdAt: terminal.createdAt,
+  cleanupError: null, session: { sessionId: terminal.sessionId, status: 'running', exitCode: null, outputBytes: 0, rows: terminal.rows,
+    columns: terminal.columns, startedAt: terminal.createdAt, completedAt: null, error: null } })
+const terminalInput = (state, terminalId) => state.bodies.filter(item => item.path.endsWith(`/terminals/${terminalId}/input`))
+  .map(item => Buffer.from(item.body.data, 'base64').toString('utf8')).join('')
 
 const upstreamView = (state, projectId) => {
   const configured = state.upstreams[projectId]
@@ -99,6 +107,7 @@ const codingSection = (state, conversationId) => {
   return { projectId: entry.projectId, projectName: state.projects.find(item => item.id === entry.projectId).name, branch: entry.branchName,
     base: 'main', mode: mode.mode, modeRevision: mode.revision, worktreeState: 'present', syncOperation: null, checkpointCount: items.length,
     latestCheckpoint: items[0] ?? null, redoAvailable: state.redo[conversationId] ?? false,
+    terminals: (state.terminals[conversationId] ?? []).map(item => ({ id: item.id, mode: item.mode, createdAt: item.createdAt, cleanupError: null })),
     diagnostics: entry.projectId === p1 ? [{ id: uuid(71), projectId: p1, conversationId: null, runId: null, kind: 'storage_warning',
       code: 'project_quota', message: 'The project uses 10.4 GiB, above its soft quota of 10.0 GiB. Remove finished conversations or raise the quota.',
       occurrences: 1, createdAt: stamp(4), lastSeenAt: stamp(4) }] : [] }
@@ -254,12 +263,38 @@ async function route(state, request) {
     }
     if (tail === 'coding/mode') {
       const request = body()
-      if (request.mode === 'plan' && !request.cancelRunning)
+      const buildTerminals = (state.terminals[id] ?? []).filter(item => item.mode === 'build')
+      if (request.mode === 'plan' && !request.cancelRunning && buildTerminals.length > 0)
+        return json({ error: 'Terminals of this conversation are still running with write access; switching to Plan mode needs them stopped.',
+          runningJobs: [], openTerminals: buildTerminals.map(item => item.id) }, 409)
+      if (request.mode === 'plan' && request.cancelRunning) state.terminals[id] = (state.terminals[id] ?? []).filter(item => item.mode !== 'build')
+      else if (request.mode === 'plan' && !request.cancelRunning)
         return json({ error: 'Background commands of this conversation are still running with write access; switching to Plan mode needs them cancelled.',
-          runningJobs: [job] }, 409)
+          runningJobs: [job], openTerminals: [] }, 409)
       const current = state.modes[id] ?? { mode: entry.mode, revision: entry.modeRevision }
       state.modes[id] = { mode: request.mode, revision: current.revision + 1 }
       return json(state.modes[id])
+    }
+    if (tail === 'terminals' && method === 'GET') return json((state.terminals[id] ?? []).map(terminalView))
+    if (tail === 'terminals' && method === 'POST') {
+      const request = body()
+      const items = state.terminals[id] ??= []
+      if (items.length >= 2) return json({ error: 'This conversation already has 2 open terminals; close one before opening another.' }, 409)
+      const n = 600 + state.bodies.filter(item => item.method === 'POST' && item.path.endsWith('/terminals')).length
+      const mode = (state.modes[id] ?? { mode: entry.mode }).mode
+      const terminal = { id: uuid(n), sessionId: uuid(n + 50), mode, createdAt: stamp(40), columns: request.columns, rows: request.rows }
+      items.push(terminal)
+      return json(terminalView(terminal), 201)
+    }
+    const terminalMatch = /^terminals\/([^/]+)(?:\/(input|resize))?$/.exec(tail)
+    if (terminalMatch) {
+      const items = state.terminals[id] ?? []
+      const terminal = items.find(item => item.id === terminalMatch[1])
+      if (!terminal) return json({ error: 'Terminal was not found in this conversation.' }, 404)
+      if (method === 'DELETE') { state.bodies.push({ method, path: p, body: null }); state.terminals[id] = items.filter(item => item !== terminal); return { status: 204 } }
+      const request = body()
+      if (terminalMatch[2] === 'resize') Object.assign(terminal, { columns: request.columns, rows: request.rows })
+      return { status: 204 }
     }
     if (tail === 'checkpoints') return json({ checkpoints: state.checkpoints[id] ?? [], more: false })
     if (/^checkpoints\/[^/]+\/diff$/.test(tail)) {
@@ -328,9 +363,11 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
   await page.goto(origin + '/#/chat')
+  // The conversation's own stream (/api/conversations/{id}/events), not a terminal's under it.
   const emitState = async (conversationId, agentId) => {
-    await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(id)), conversationId)
-    await page.evaluate(([id, data]) => window.__emit(id, 'conversation-state', data), [conversationId, snapshot(state, conversationId, agentId)])
+    const match = `/conversations/${conversationId}/events`
+    await page.waitForFunction((value) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(value)), match)
+    await page.evaluate(([value, data]) => window.__emit(value, 'conversation-state', data), [match, snapshot(state, conversationId, agentId)])
   }
   const shot = async (name) => { if (screenshots) await page.screenshot({ path: `${screenshots}/${name}.png`, fullPage: false }) }
   const overflow = () => page.evaluate(() => {
@@ -596,6 +633,114 @@ try {
     await context.close()
   }
 
+  // 4. Project terminals: open, stream, type, resize, reconnect by offset, dropped output, exit, Plan refusal, read-only.
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding })
+    const bar = page.locator('.coding-bar')
+    const inspector = page.locator('.coding-inspector')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    const frame = (terminal, overrides) => ({ sessionId: terminal.sessionId, status: 'running', exitCode: null, output: '', startOffset: 0,
+      nextOffset: 0, outputBytes: 0, hasMore: false, rows: 30, columns: 120, startedAt: stamp(40), completedAt: null, error: null, ...overrides })
+    const emitFrame = (terminal, type, data) => page.evaluate(([match, kind, value]) => window.__emit(match, kind, value),
+      [`/terminals/${terminal.id}/events`, type, data])
+    const screen = () => inspector.locator('.coding-terminal-view:not([hidden]) .xterm-rows').textContent()
+    let first
+    await check('Terminal pane: a new Build terminal connects, shows its output and fits its container', async () => {
+      await inspector.getByRole('tab', { name: /^Terminal/ }).click()
+      await inspector.getByText(/No terminal is open/).waitFor()
+      await inspector.getByRole('button', { name: 'New terminal' }).click()
+      await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
+      first = state.terminals[c1][0]
+      await emitState(c1, agentA)
+      assert.deepEqual(state.bodies.find(item => item.path === `/api/conversations/${c1}/terminals`).body, { columns: 120, rows: 30 })
+      await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.endsWith(`/terminals/${id}/events?offset=0`)), first.id)
+      const prompt = '\x1b[1;32m. $\x1b[0m '
+      assert.equal(await emitFrame(first, 'terminal-output', frame(first, { output: prompt, nextOffset: 18, outputBytes: 18 })), true)
+      await inspector.getByText('Connected · worktree writable').waitFor()
+      await page.waitForFunction(() => document.querySelector('.coding-terminal-view .xterm-rows')?.textContent?.includes('. $'))
+      await page.waitForFunction((id) => true, first.id)
+      await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
+      const resizes = () => state.bodies.filter(item => item.path.endsWith(`/terminals/${first.id}/resize`)).map(item => item.body)
+      await page.waitForFunction(() => true)
+      for (let attempt = 0; attempt < 50 && resizes().length === 0; attempt++) await page.waitForTimeout(100)
+      const size = resizes().at(-1)
+      assert.ok(size && Number.isInteger(size.columns) && Number.isInteger(size.rows) && size.columns >= 20 && size.rows >= 5
+        && (size.columns !== 120 || size.rows !== 30), `the PTY follows the pane (${JSON.stringify(resizes())})`)
+      await shot('desktop-terminal')
+    })
+    await check('typing sends ordered input; Esc then Tab moves focus out of the terminal', async () => {
+      await inspector.locator('.interactive-terminal-scroll.interactive').click()
+      await page.keyboard.type('ls -la')
+      await page.keyboard.press('Enter')
+      const paste = (text) => page.evaluate((value) => {
+        const data = new DataTransfer()
+        data.setData('text/plain', value)
+        document.querySelector('.coding-terminal-view:not([hidden]) .xterm-helper-textarea')
+          .dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+      }, text)
+      await paste('é€')
+      for (let attempt = 0; attempt < 50 && terminalInput(state, first.id) !== 'ls -la\ré€'; attempt++) await page.waitForTimeout(100)
+      assert.equal(terminalInput(state, first.id), 'ls -la\ré€', 'keys and a UTF-8 paste arrive in order')
+      await paste('x'.repeat(70_000))
+      await inspector.getByText(/That paste is larger than the 64 KiB the terminal accepts at once; nothing was sent/).waitFor()
+      assert.equal(terminalInput(state, first.id), 'ls -la\ré€')
+      await page.keyboard.press('Escape')
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => !!document.activeElement?.closest('.xterm')), false, 'Tab after Escape leaves the terminal')
+      for (let attempt = 0; attempt < 30 && !terminalInput(state, first.id).endsWith('\x1b'); attempt++) await page.waitForTimeout(100)
+      assert.equal(terminalInput(state, first.id), 'ls -la\ré€\x1b', 'Escape still reaches the shell, the Tab does not')
+    })
+    await check('a dropped connection reattaches from its output offset; skipped output is marked', async () => {
+      await page.evaluate((id) => window.__sources.find(source => source.readyState !== 2 && source.url.includes(`/terminals/${id}/events`)).onerror(new Event('error')), first.id)
+      await inspector.getByText('Reconnecting…').waitFor()
+      await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.endsWith(`/terminals/${id}/events?offset=18`)), first.id, { timeout: 5000 })
+      await emitFrame(first, 'terminal-output', frame(first, { output: 'total 48\r\n', startOffset: 2_000_000, nextOffset: 2_000_010, outputBytes: 2_000_010 }))
+      await page.waitForFunction(() => document.querySelector('.coding-terminal-view .xterm-rows')?.textContent?.includes('earlier output is no longer retained'))
+      await inspector.getByText('Connected · worktree writable').waitFor()
+    })
+    await check('the shell exiting is shown; after the server closes it the screen stays until dismissed', async () => {
+      await emitFrame(first, 'terminal-state', frame(first, { status: 'failed', exitCode: 3, startOffset: 2_000_010, nextOffset: 2_000_010,
+        outputBytes: 2_000_010, completedAt: stamp(41) }))
+      await inspector.getByText('Shell exited with code 3').waitFor()
+      state.terminals[c1] = []
+      await emitState(c1, agentA)
+      await inspector.getByRole('tab', { name: /Terminal 1.*Ended/ }).waitFor()
+      assert.ok((await screen()).includes('total 48'))
+      await inspector.getByRole('button', { name: 'Dismiss' }).click()
+      await inspector.getByText(/No terminal is open/).waitFor()
+      assert.equal(state.bodies.filter(item => item.method === 'DELETE').length, 0, 'an already closed terminal is dismissed locally')
+    })
+    await check('Plan refuses while a Build terminal is open, closes it on request, and new terminals are read-only', async () => {
+      await inspector.getByRole('button', { name: 'New terminal' }).click()
+      await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
+      await emitState(c1, agentA)
+      await bar.getByRole('button', { name: 'Plan', exact: true }).click()
+      const notice = bar.getByRole('alert')
+      await notice.getByText('1 terminal is open with write access.', { exact: false }).waitFor()
+      await shot('desktop-plan-refusal-terminal')
+      await notice.getByRole('button', { name: 'Close 1 terminal and switch' }).click()
+      await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'plan')
+      await emitState(c1, agentA)
+      await inspector.getByText('Plan mode: new terminals have a read-only worktree.').waitFor()
+      await inspector.getByRole('button', { name: 'New terminal' }).click()
+      await inspector.getByRole('tab', { name: /Terminal 1/ }).waitFor()
+      const planTerminal = state.terminals[c1][0]
+      assert.equal(planTerminal.mode, 'plan')
+      await emitState(c1, agentA)
+      await inspector.getByRole('tab', { name: /Terminal 1.*Read-only/ }).waitFor()
+      await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(`/terminals/${id}/events`)), planTerminal.id)
+      await emitFrame(planTerminal, 'terminal-output', frame(planTerminal, { output: '. $ ', nextOffset: 4, outputBytes: 4 }))
+      await inspector.getByText('Connected · read-only worktree (started in Plan mode)').waitFor()
+      await shot('desktop-terminal-plan')
+      await inspector.getByRole('button', { name: 'Close', exact: true }).click()
+      await inspector.getByText(/No terminal is open/).waitFor()
+      assert.deepEqual(state.bodies.filter(item => item.method === 'DELETE').map(item => item.path), [`/api/conversations/${c1}/terminals/${planTerminal.id}`])
+    })
+    await check('terminals: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
   // 3. Phone layouts and the forced-colors palette.
   for (const width of [390, 320]) {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding })
@@ -624,6 +769,9 @@ try {
       await inspector.locator('.file-diff-row').first().waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`phone-${width}-changes`)
+      await inspector.getByRole('tab', { name: /^Terminal/ }).click()
+      await inspector.getByText(/No terminal is open/).waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await inspector.getByRole('button', { name: 'Back to the conversation' }).click()
       await page.locator('[data-view="chat"] > .workspace-content').waitFor()
       await page.locator('.coding-bar').getByRole('button', { name: 'Settings for Harness web' }).click()

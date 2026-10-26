@@ -50,6 +50,17 @@ internal interface IExecRuntime
         int? activeSessionLimit,
         CancellationToken cancellationToken);
 
+    // Starts the one PTY of a non-run scope (a user's coding terminal, docs/coding.md) with
+    // window retention. Other actions use the ordinary interactive calls with the scope ID.
+    Task<InteractiveResult> StartWindowedInteractiveAsync(
+        ExecRootDescriptor root,
+        Guid scopeId,
+        string command,
+        int rows,
+        int columns,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Runtime does not implement window-retained terminals; no command was sent.");
+
     Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
         Guid runId,
@@ -419,6 +430,21 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             arguments.Columns,
             activeSessionLimit, fence, arguments.Action == "start" ? root : null),
             TimeSpan.FromSeconds(arguments.WaitSeconds) + RuntimeResponseGrace, cancellationToken);
+    }
+
+    public Task<InteractiveResult> StartWindowedInteractiveAsync(
+        ExecRootDescriptor root,
+        Guid scopeId,
+        string command,
+        int rows,
+        int columns,
+        CancellationToken cancellationToken)
+    {
+        var fence = FileExecutionFence ?? throw new InvalidOperationException(
+            "Interactive execution is unavailable until fenced runtime recovery completes; no command was sent.");
+        return PostWithinDeadlineAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
+            "start", root.AgentId, scopeId, command, null, null, null, null, null, 0, rows, columns, 1, fence, root,
+            InteractiveRetention.Window), RuntimeResponseGrace, cancellationToken);
     }
 
     // GitRunnerClient validates requests before transport; the sidecar
@@ -945,7 +971,8 @@ internal static class ExecRuntimeHost
                     arguments!,
                     request.ActiveSessionLimit,
                     context.RequestAborted, request.FileFence,
-                    request.Action == "start" ? () => ExecSandboxRoots.Prepare(workspaces, request.Root!) : null));
+                    request.Action == "start" ? () => ExecSandboxRoots.Prepare(workspaces, request.Root!) : null,
+                    request.Retention ?? InteractiveRetention.Bounded));
             }
             catch (ArgumentException exception)
             {
@@ -1092,12 +1119,17 @@ internal static class ExecRuntimeHost
         }
         else if (request.Root is not null)
             throw new ArgumentException("An execution root is accepted only when starting a session.");
+        if (request.Retention is not null
+            && (request.Action != "start" || !InteractiveRetention.IsValid(request.Retention)))
+            throw new ArgumentException("Interactive retention is 'bounded' or 'window' and is accepted only when starting a session.");
         if (request.Action is "list" or "close_run")
             return null;
         if (request.Action == "read")
         {
+            // Window-retained sessions have absolute offsets beyond the retained size; the
+            // session itself rejects an offset past its stream end.
             if (request.SessionId is null || request.SessionId == Guid.Empty
-                || request.Offset is < 0 or > ExecInteractiveTool.MaxSessionOutputBytes
+                || request.Offset is < 0
                 || request.WaitSeconds is < 0 or > ExecInteractiveTool.MaximumWaitSeconds
                 || request.Offset is null || request.WaitSeconds is null
                 || request.Command is not null || request.Input is not null

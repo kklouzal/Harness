@@ -236,8 +236,8 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
       dispatchModeSwitch({ type: 'succeeded' })
     } catch (failure) {
       if (conversationRef.current !== conversationId) return
-      const jobs = failure instanceof ApiError && failure.status === 409 ? runningJobsRefusal(failure.details) : null
-      dispatchModeSwitch(jobs ? { type: 'running_jobs', jobs } : { type: 'failed', message: failureText(failure, 'The mode could not be changed.') })
+      const busy = failure instanceof ApiError && failure.status === 409 ? runningJobsRefusal(failure.details) : null
+      dispatchModeSwitch(busy ? { type: 'running_jobs', ...busy } : { type: 'failed', message: failureText(failure, 'The mode could not be changed.') })
     }
   }, [conversationId, mode])
 

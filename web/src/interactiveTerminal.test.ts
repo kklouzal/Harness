@@ -45,6 +45,17 @@ test('terminal event validation enforces session, cursor, bounds, and lifecycle'
   }), 'session-a', 0), true)
 })
 
+test('a windowed terminal frame may skip dropped output and exceed the bounded stream size', () => {
+  const skipped = event({ startOffset: 2_000_000, nextOffset: 2_000_008, outputBytes: 2_000_008 })
+  assert.equal(isInteractiveTerminalEvent(skipped, 'session-a', 1_500_000, true), true)
+  assert.equal(isInteractiveTerminalEvent(skipped, 'session-a', 1_500_000), false, 'bounded sessions never skip')
+  assert.equal(isInteractiveTerminalEvent(event({ outputBytes: maxInteractiveTerminalOutputBytes + 1, nextOffset: 8, hasMore: true }),
+    'session-a', 0, true), true)
+  assert.equal(isInteractiveTerminalEvent(event({ startOffset: 4, nextOffset: 12, outputBytes: 12 }), 'session-a', 8, true), false,
+    'a frame never starts before the cursor')
+  assert.equal(isInteractiveTerminalEvent(event({ outputBytes: Number.MAX_SAFE_INTEGER + 2 }), 'session-a', 0, true), false)
+})
+
 test('terminal completion waits until all retained output has been delivered', () => {
   const terminal = event({
     status: 'succeeded',

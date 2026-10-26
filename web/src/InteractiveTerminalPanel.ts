@@ -5,10 +5,12 @@ import {
   interactiveTerminalEventIsComplete,
   interactiveTerminalEventsPath,
   isInteractiveTerminalEvent,
+  type InteractiveTerminalEvent,
 } from './interactiveTerminal.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
-
-type ConnectionState = 'connecting' | 'live' | 'reconnecting' | 'ended' | 'unavailable'
+import {
+  terminalBinaryBytes, terminalTabLeavesFocus, terminalTextBytes, type TerminalStatus,
+} from './codingTerminal.ts'
 
 export function InteractiveTerminalPanel({
   conversationId,
@@ -18,7 +20,17 @@ export function InteractiveTerminalPanel({
   session: SnapshotInteractiveSession
 }) {
   const [open, setOpen] = useState(false)
+  const [connectionState, setConnectionState] = useState<TerminalStatus>('connecting')
   const surfaceId = useId()
+  const label = connectionState === 'live'
+    ? 'Live · model controlled'
+    : connectionState === 'ended'
+      ? 'Terminal ended'
+      : connectionState === 'unavailable'
+        ? 'Terminal output unavailable'
+        : connectionState === 'reconnecting'
+          ? 'Reconnecting terminal output…'
+          : 'Connecting terminal output…'
   // The enclosing card names the terminal; the button name is its visible text.
   return createElement('section', { className: 'interactive-terminal-panel' },
     createElement('button', {
@@ -28,39 +40,82 @@ export function InteractiveTerminalPanel({
       onClick: () => setOpen((current) => !current),
       type: 'button',
     }, open ? 'Hide live terminal' : 'Show live terminal'),
-    open && createElement(InteractiveTerminalSurface, { conversationId, id: surfaceId, session }),
+    open && createElement('div', { className: 'interactive-terminal-view', id: surfaceId },
+      createElement('p', {
+        'aria-live': 'polite',
+        className: `interactive-terminal-state ${connectionState}`,
+      }, label),
+      createElement(TerminalSurface, {
+        columns: session.columns,
+        eventsPath: (cursor: number) => interactiveTerminalEventsPath(conversationId, session.runId, session.sessionId, cursor),
+        onStatus: (status: TerminalStatus) => setConnectionState(status),
+        regionLabel: 'Read-only live terminal output',
+        rows: session.rows,
+        sessionId: session.sessionId,
+      })),
   )
 }
 
-function InteractiveTerminalSurface({
-  conversationId,
-  id,
-  session,
-}: {
-  conversationId: string
-  id: string
-  session: SnapshotInteractiveSession
-}) {
+/** Keyboard input and PTY sizing of an interactive surface (project terminals). */
+export type TerminalInput = {
+  send: (bytes: Uint8Array) => void
+  resize: (columns: number, rows: number) => void
+}
+
+export type TerminalSurfaceProps = {
+  sessionId: string
+  columns: number
+  rows: number
+  /** The SSE path of the session's frames from an output cursor. */
+  eventsPath: (cursor: number) => string
+  /** Window-retained output: a frame may start past the cursor because older output was dropped. */
+  windowed?: boolean
+  /**
+   * Present for a terminal the user types into: xterm takes keyboard input, and the PTY follows
+   * the container's size. Absent, the surface is the read-only observer at the session's size.
+   */
+  input?: TerminalInput
+  regionLabel: string
+  onStatus: (status: TerminalStatus, final: InteractiveTerminalEvent | null) => void
+}
+
+const FIT_DEBOUNCE_MILLISECONDS = 120
+const DROPPED_OUTPUT_NOTICE = '\r\n\x1b[2m[earlier output is no longer retained]\x1b[0m\r\n'
+
+/**
+ * One xterm bound to a session's event stream (InteractiveTerminalEvents frames), reconnecting
+ * from its cursor. The read-only observer of a run's PTY and the project terminal share it.
+ */
+export function TerminalSurface({ sessionId, columns, rows, eventsPath, windowed = false, input, regionLabel, onStatus }: TerminalSurfaceProps) {
   const containerRef = useRef<HTMLDivElement>(null)
   const terminalRef = useRef<Terminal | null>(null)
-  const dimensionsRef = useRef({ columns: session.columns, rows: session.rows })
-  const [connectionState, setConnectionState] = useState<ConnectionState>('connecting')
+  const dimensionsRef = useRef({ columns, rows })
+  const callbacks = useRef({ eventsPath, input, onStatus })
+  callbacks.current = { eventsPath, input, onStatus }
+  const interactive = input !== undefined
 
   useEffect(() => {
-    dimensionsRef.current = { columns: session.columns, rows: session.rows }
-    terminalRef.current?.resize(session.columns, session.rows)
-  }, [session.columns, session.rows])
+    dimensionsRef.current = { columns, rows }
+    // An interactive surface owns its size (the container decides); the observer follows the PTY.
+    if (!interactive) terminalRef.current?.resize(columns, rows)
+  }, [columns, rows, interactive])
 
   useEffect(() => {
     let disposed = false
     let cursor = 0
     let stopEvents = () => {}
+    let stopFit = () => {}
     let terminal: Terminal | null = null
+    const report = (status: TerminalStatus, final: InteractiveTerminalEvent | null = null) => {
+      if (!disposed) callbacks.current.onStatus(status, final)
+    }
+    report('connecting')
 
     const start = async () => {
       try {
-        const [{ Terminal: XtermTerminal }] = await Promise.all([
+        const [{ Terminal: XtermTerminal }, fitModule] = await Promise.all([
           import('@xterm/xterm'),
+          interactive ? import('@xterm/addon-fit') : Promise.resolve(null),
           import('@xterm/xterm/css/xterm.css'),
         ])
         if (disposed || !containerRef.current) return
@@ -70,8 +125,8 @@ function InteractiveTerminalSurface({
           allowTransparency: false,
           cols: dimensionsRef.current.columns,
           convertEol: false,
-          cursorBlink: false,
-          disableStdin: true,
+          cursorBlink: interactive,
+          disableStdin: !interactive,
           fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace',
           fontSize: 11,
           rows: dimensionsRef.current.rows,
@@ -87,6 +142,52 @@ function InteractiveTerminalSurface({
         terminal.open(containerRef.current)
         terminalRef.current = terminal
 
+        if (interactive) {
+          const current = terminal
+          let lastEscapeAt: number | null = null
+          current.attachCustomKeyEventHandler((event) => {
+            if (event.type !== 'keydown') return true
+            if (event.key === 'Escape') { lastEscapeAt = Date.now(); return true }
+            if (event.key === 'Tab' && terminalTabLeavesFocus(lastEscapeAt, Date.now())) {
+              lastEscapeAt = null
+              return false
+            }
+            lastEscapeAt = null
+            return true
+          })
+          current.onData((data) => callbacks.current.input?.send(terminalTextBytes(data)))
+          current.onBinary((data) => callbacks.current.input?.send(terminalBinaryBytes(data)))
+          if (fitModule) {
+            const fit = new fitModule.FitAddon()
+            current.loadAddon(fit)
+            let timer: ReturnType<typeof setTimeout> | null = null
+            const apply = () => {
+              timer = null
+              // A hidden surface (another terminal is selected) keeps its size until shown again.
+              const container = containerRef.current
+              if (!container || container.clientWidth === 0 || container.clientHeight === 0) return
+              const proposed = fit.proposeDimensions()
+              if (!proposed || !Number.isFinite(proposed.cols) || !Number.isFinite(proposed.rows)) return
+              const next = { columns: Math.min(500, Math.max(2, proposed.cols)), rows: Math.min(500, Math.max(1, proposed.rows)) }
+              if (next.columns === current.cols && next.rows === current.rows) return
+              current.resize(next.columns, next.rows)
+              callbacks.current.input?.resize(next.columns, next.rows)
+            }
+            const observer = typeof ResizeObserver === 'function'
+              ? new ResizeObserver(() => {
+                if (timer !== null) clearTimeout(timer)
+                timer = setTimeout(apply, FIT_DEBOUNCE_MILLISECONDS)
+              })
+              : null
+            observer?.observe(containerRef.current)
+            apply()
+            stopFit = () => {
+              observer?.disconnect()
+              if (timer !== null) clearTimeout(timer)
+            }
+          }
+        }
+
         const consume = (rawEvent: Event) => {
           if (disposed) return
           let parsed: unknown
@@ -95,39 +196,36 @@ function InteractiveTerminalSurface({
           } catch {
             parsed = null
           }
-          if (!isInteractiveTerminalEvent(parsed, session.sessionId, cursor)) {
-            setConnectionState('unavailable')
+          if (!isInteractiveTerminalEvent(parsed, sessionId, cursor, windowed)) {
+            report('unavailable')
             stopEvents()
             return
           }
+          if (parsed.startOffset > cursor) terminal?.write(DROPPED_OUTPUT_NOTICE)
           if (parsed.output.length > 0) terminal?.write(parsed.output)
           cursor = parsed.nextOffset
           if (interactiveTerminalEventIsComplete(parsed)) {
-            setConnectionState('ended')
+            report('ended', parsed)
             stopEvents()
           }
         }
 
         stopEvents = openReconnectingEventSource(
-          () => new EventSource(interactiveTerminalEventsPath(
-            conversationId,
-            session.runId,
-            session.sessionId,
-            cursor,
-          )),
+          () => new EventSource(callbacks.current.eventsPath(cursor)),
           (events) => {
             events.addEventListener('terminal-output', consume)
             events.addEventListener('terminal-state', consume)
           },
-          () => setConnectionState('live'),
-          () => setConnectionState('reconnecting'),
+          () => report('live'),
+          () => report('reconnecting'),
         )
       } catch {
         stopEvents()
+        stopFit()
         if (terminalRef.current === terminal) terminalRef.current = null
         terminal?.dispose()
         terminal = null
-        if (!disposed) setConnectionState('unavailable')
+        report('unavailable')
       }
     }
 
@@ -135,33 +233,20 @@ function InteractiveTerminalSurface({
     return () => {
       disposed = true
       stopEvents()
+      stopFit()
       terminalRef.current = null
       terminal?.dispose()
     }
-  }, [conversationId, session.runId, session.sessionId])
+  }, [sessionId, windowed, interactive])
 
-  const label = connectionState === 'live'
-    ? 'Live · model controlled'
-    : connectionState === 'ended'
-      ? 'Terminal ended'
-      : connectionState === 'unavailable'
-        ? 'Terminal output unavailable'
-        : connectionState === 'reconnecting'
-          ? 'Reconnecting terminal output…'
-          : 'Connecting terminal output…'
-
-  return createElement('div', { className: 'interactive-terminal-view', id },
-    createElement('p', {
-      'aria-live': 'polite',
-      className: `interactive-terminal-state ${connectionState}`,
-    }, label),
-    createElement('div', {
-      'aria-label': 'Read-only live terminal output',
-      className: 'interactive-terminal-scroll',
-      role: 'region',
-    }, createElement('div', {
-      className: 'interactive-terminal-surface',
-      ref: containerRef,
-    })),
-  )
+  return createElement('div', {
+    'aria-label': regionLabel,
+    className: `interactive-terminal-scroll${interactive ? ' interactive' : ''}`,
+    // Clicking anywhere in the region focuses the terminal for typing.
+    onClick: interactive ? () => terminalRef.current?.focus() : undefined,
+    role: 'region',
+  }, createElement('div', {
+    className: 'interactive-terminal-surface',
+    ref: containerRef,
+  }))
 }

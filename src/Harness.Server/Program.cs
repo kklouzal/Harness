@@ -36,6 +36,9 @@ builder.Services.AddSingleton<IPendingConversationRewindSource>(sp => sp.GetRequ
 builder.Services.AddSingleton<CodingConversationGates>();
 builder.Services.AddSingleton<GitEngine>();
 builder.Services.AddSingleton<CodingService>();
+// Project terminals (docs/coding.md#project-terminals): user PTYs in coding worktrees.
+builder.Services.AddSingleton<CodingTerminalService>();
+builder.Services.AddHostedService<CodingTerminalSweeper>();
 builder.Services.AddSingleton<CodingRunHooks>();
 builder.Services.AddSingleton<CodingMaintenance>();
 // Channel replies of coding runs carry the turn's change summary (docs/channels.md#coding-bindings).
