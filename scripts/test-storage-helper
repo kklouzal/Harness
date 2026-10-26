@@ -65,11 +65,11 @@ control=$fixture/control
 install -d -o 1654 -g 1654 -m 0750 "$workspaces" "$workspaces/projects"
 install -d -m 0755 "$control"
 
-docker build -q -t "$run-nfs-image" "$repository/tests/storage-fixtures/nfs-server" >/dev/null
-docker build -q -t "$run-smb-image" "$repository/tests/storage-fixtures/smb-server" >/dev/null
+docker build -q -t harness-storage-test-nfs-server "$repository/tests/storage-fixtures/nfs-server" >/dev/null
+docker build -q -t harness-storage-test-smb-server "$repository/tests/storage-fixtures/smb-server" >/dev/null
 docker network create "$run" >/dev/null
-docker run -d --name "$run-nfs" --network "$run" --privileged "$run-nfs-image" >/dev/null
-docker run -d --name "$run-smb" --network "$run" -e SMB_PASSWORD="$smb_password" "$run-smb-image" >/dev/null
+docker run -d --name "$run-nfs" --network "$run" --privileged harness-storage-test-nfs-server >/dev/null
+docker run -d --name "$run-smb" --network "$run" -e SMB_PASSWORD="$smb_password" harness-storage-test-smb-server >/dev/null
 nfs_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$run-nfs")
 smb_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$run-smb")
 for _ in $(seq 1 60); do

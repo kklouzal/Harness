@@ -191,8 +191,8 @@ timing decisions are covered by `ProjectStorageTests` with a manual clock.
 | | NFS v4.2 | SMB 3.1.1 |
 |---|---|---|
 | Probe of the silent share (child killed at 5 s) | unresponsive after 4.2–5.5 s; the helper kept answering other requests | unresponsive after about 5 s |
-| Forced detach of the silent share | 20–279 ms | 13–17 ms |
-| Operations blocked in the share when it was detached (`cat`, `touch`, `statfs`) | all failed within 10 ms of the detach (`EIO`) | not aborted by the detach; the blocked read failed after 61.5, 61.6, 82.9 and 104.3 s in four runs (`echo_interval=15`; 186 s at the kernel default of 60 s) |
+| Forced detach of the silent share | 20–279 ms | 13–150 ms |
+| Operations blocked in the share when it was detached (`cat`, `touch`, `statfs`) | all failed within 10 ms of the detach (`EIO`) | not aborted by the detach; the blocked read failed after 61.5, 61.6, 82.9 and 104.3 s in four runs, 61.3 s in a fifth (`echo_interval=15`; 186 s at the kernel default of 60 s) |
 | New access to the project path after the detach | refused (`EACCES` at the guard) | refused |
 | After the server returned | remounted; data written before the stall and the git repository (`git fsck --strict`) intact | — |
 
