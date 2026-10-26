@@ -170,7 +170,7 @@ import { ChatTranscript } from './ChatTranscript.tsx'
 import { ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
-import { decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
+import { codingPaths, decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
 import { rewindSummary } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
@@ -2130,6 +2130,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     chooseStagedAttachments([])
   }
 
+  /** Publishes a turn admission (`{ message, run }`) of the selected conversation. */
+  function acceptTurn(conversationId: string, value: unknown) {
+    applyAcceptedTurn({
+      forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
+      setToolCallStarts, setProviderProgress, setChannelError,
+    }, conversationId, value)
+  }
+
   /** Runs a draft that names a listed slash command; false sends the draft as a message. */
   function submitSlashCommand(conversationId: string, content: string,
     loaded: { conversationId: string; listing: CommandListing } | null): boolean {
@@ -2198,10 +2206,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         // A template may name another agent, so the response chooses the agent to open.
         openCreatedConversation({ agentId: result.conversation.agentId, explicitNavigationGeneration }, result.conversation)
       } else if (result.outcome === 'turn' && selectedConversationIdRef.current === conversationId) {
-        applyAcceptedTurn({
-          forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
-          setToolCallStarts, setProviderProgress, setChannelError,
-        }, conversationId, result.turn)
+        acceptTurn(conversationId, result.turn)
       }
       notice = commandResultNotice(conversationId, result, invocation)
     } catch (reason) {
@@ -2338,7 +2343,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setComposerDrafts((current) => setComposerDraft(current, conversationId, message.content))
     setChannelError('mutation', null)
     // Coding conversations also restore files; the notice says so once this is known.
-    void api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/coding`).then(
+    void api<unknown>(codingPaths.coding(conversationId)).then(
       () => true,
       (reason) => reason instanceof ApiError && reason.status === 404 ? false : null,
     ).then((coding) => setEditingTurn((current) => current?.requestId === edit.requestId ? { ...current, coding } : current))
@@ -2363,10 +2368,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         : current)
       setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
       if (selectedConversationIdRef.current === conversationId)
-        applyAcceptedTurn({
-          forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
-          setToolCallStarts, setProviderProgress, setChannelError,
-        }, conversationId, value)
+        acceptTurn(conversationId, value)
     } catch (reason) {
       if (reason instanceof AcknowledgedResponseError) setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
       setChannelError('mutation', reason instanceof AcknowledgedResponseError

@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState, type FormEvent, type InputHTMLAttributes, type ReactNode } from 'react'
-import { api, jsonRequest } from './appApi.ts'
+import { api, failureText, jsonRequest } from './appApi.ts'
 import type { Agent } from './appTypes.ts'
 import {
   codingConversationBody, codingPaths, decodeCodingConversationCreated, defaultBranchBody, decodeProject, decodeProjectCreated, decodeStorageReport,
@@ -16,10 +16,10 @@ import {
   credentialDraftErrors, smbEchoInterval, smbVersions, storageCredentialBody, StorageDraftError, storageChoiceLabel, storageDraftErrors,
   storageErrorField, type CredentialDraft, type IntegerOption, type RemoteStorageKind, type StorageDraft, type StorageErrors, type StorageField,
 } from './remoteStorage.ts'
-import { failureText, type Loadable } from './codingHooks.ts'
+import type { Loadable } from './codingHooks.ts'
 import { decodeProviderModelCatalog, providerModelLabel, type ProviderModelCatalog } from './providerSelection.ts'
 import type { ProviderRecord } from './providerRegistry.ts'
-import type { ProjectSettingsTab } from './CodingBar.tsx'
+import { PaneError, type ProjectSettingsTab } from './CodingBar.tsx'
 import { ConfirmButton, Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { readLanguagePackCatalog, type LanguagePackCatalog } from './languagePacks.ts'
@@ -59,6 +59,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
   // The field to focus once the form is enabled again (a refused request re-enables it in the same update).
   const focusTarget = useRef<StorageField | null>(null)
   const focusField = (field: StorageField) => { focusTarget.current = field; setFocusRequest(value => value + 1) }
+  const openMountOptions = () => form.current?.querySelector<HTMLDetailsElement>('.storage-options')?.setAttribute('open', '')
   const [focusRequest, setFocusRequest] = useState(0)
   useEffect(() => {
     if (busy || focusTarget.current === null) return
@@ -73,7 +74,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
     let body: ReturnType<typeof projectCreateBody>
     try { body = projectCreateBody(draft) } catch (failure) {
       if (failure instanceof StorageDraftError) {
-        if (failure.field.startsWith('option.')) (form.current?.querySelector('.storage-options') as HTMLDetailsElement | null)?.setAttribute('open', '')
+        if (failure.field.startsWith('option.')) openMountOptions()
         focusField(failure.field)
       } else setError(failureText(failure, 'Check the project.'))
       return
@@ -99,7 +100,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, storageOb
       // A field without an input of the chosen kind (kind, an NFS credential) cannot come from this form; it is shown whole.
       if (field && field !== 'kind' && !(field.startsWith('credential') && draft.storage.kind !== 'smb')) {
         setServerError({ field, message: failureText(failure, 'The share settings were refused.') })
-        if (field === 'options') (form.current?.querySelector('.storage-options') as HTMLDetailsElement | null)?.setAttribute('open', '')
+        if (field === 'options') openMountOptions()
         focusField(field)
       } else if (remote && isStorageOffline(failure)) {
         setError(`The share could not be mounted or did not answer, so no project was created. ${failure.message}`)
@@ -693,8 +694,7 @@ function UpstreamSettings({ project, upstream, changed, reload }: {
   reload: () => void
 }) {
   if (!upstream || upstream.status === 'loading') return <p className="muted" role="status">Reading the GitHub upstream…</p>
-  if (upstream.status === 'failed') return <div className="pane-error" role="alert"><p>{upstream.error}</p>
-    <button className="secondary-button" onClick={reload} type="button">Retry</button></div>
+  if (upstream.status === 'failed') return <PaneError message={upstream.error} retry={reload} />
   return <UpstreamForm changed={changed} key={upstream.value.revision ?? 'new'} project={project} view={upstream.value} />
 }
 
@@ -833,8 +833,7 @@ function StorageSettings({ project, draft, setDraft, saving, saved, observed }: 
       : value && <ShareLocation checking={probing} check={() => reread(true)}
         location={value.location} project={project} reread={() => reread(false)} saved={saved} />}
     {report.status === 'loading' && <p className="muted" role="status">Reading storage…</p>}
-    {report.status === 'failed' && <div className="pane-error" role="alert"><p>{report.error}</p>
-      <button className="secondary-button" onClick={() => reread(false)} type="button">Retry</button></div>}
+    {report.status === 'failed' && <PaneError message={report.error} retry={() => reread(false)} />}
     {value && <>
       <h3 className="storage-subheading">Usage</h3>
       {usage?.usedBytes !== null && usage && <div className={`quota-meter${usage.overQuota ? ' over' : usage.ratio !== null && usage.ratio > 0.8 ? ' near' : ''}`}>

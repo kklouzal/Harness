@@ -19,7 +19,7 @@ export const MAX_SMB_PASSWORD_LENGTH = 512
 export const MAX_STORAGE_OPTIONS = 16
 export const MAX_STORAGE_OPTION_LENGTH = 64
 /** The fixed workspace identity (server, sidecar and agent commands all run as 1654). */
-export const WORKSPACE_UID = 1654
+const WORKSPACE_UID = 1654
 
 export const nfsVersions = ['4.2', '4.1', '3'] as const
 /** `3.11` is the same dialect as `3.1.1`; the form offers one spelling. */
@@ -193,9 +193,7 @@ export function storageDraftErrors(draft: StorageDraft): StorageErrors {
     put('option.file_mode', modeError(draft.smb.fileMode.trim(), 'file_mode', 6, 'read and write'))
     put('option.dir_mode', modeError(draft.smb.dirMode.trim(), 'dir_mode', 7, 'read, write and search'))
     put('option.echo_interval', integerError(draft.smb.echoInterval.trim(), 'echo_interval', smbEchoInterval))
-    put('credential.username', usernameError(draft.username))
-    put('credential.password', passwordError(draft.password))
-    put('credential.domain', domainError(draft.domain.trim()))
+    Object.assign(errors, credentialDraftErrors(draft))
   }
   return errors
 }
@@ -250,10 +248,7 @@ export function storageRequestBody(draft: StorageDraft): StorageRequest | undefi
   if (subdirectory !== '') body.subdirectory = subdirectory
   const options = storageOptions(draft)
   if (options.length > 0) body.options = options
-  if (draft.kind === 'smb') {
-    const domain = draft.domain.trim()
-    body.credential = { username: draft.username, password: draft.password, ...domain === '' ? {} : { domain } }
-  }
+  if (draft.kind === 'smb') body.credential = credentialFields(draft)
   return body
 }
 
@@ -270,12 +265,17 @@ export function credentialDraftErrors(draft: CredentialDraft): StorageErrors {
   return errors
 }
 
+/** The credential as both requests send it: the password and username untrimmed, an empty domain omitted. */
+function credentialFields(draft: CredentialDraft): { username: string; password: string; domain?: string } {
+  const domain = draft.domain.trim()
+  return { username: draft.username, password: draft.password, ...domain === '' ? {} : { domain } }
+}
+
 /** `storageCredential` of PUT /api/projects/{id}: replaces the SMB credential (write-only). */
 export function storageCredentialBody(draft: CredentialDraft) {
   const first = Object.entries(credentialDraftErrors(draft))[0]
   if (first) throw new StorageDraftError(first[0] as StorageField, first[1])
-  const domain = draft.domain.trim()
-  return { action: 'replace' as const, username: draft.username, password: draft.password, ...domain === '' ? {} : { domain } }
+  return { action: 'replace' as const, ...credentialFields(draft) }
 }
 
 // Presentation --------------------------------------------------------------------------------

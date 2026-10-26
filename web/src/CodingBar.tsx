@@ -1,5 +1,5 @@
 import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react'
-import { ApiError, api } from './appApi.ts'
+import { ApiError, api, failureText } from './appApi.ts'
 import {
   codingPaths, decodeFileContent, type CodingDiagnostic, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
@@ -7,7 +7,7 @@ import {
 import {
   aheadBehindLabel, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
 } from './codingModel.ts'
-import { failureText, STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
+import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
@@ -67,10 +67,7 @@ export const CodingBar = memo(function CodingBar({
         <span className="branch-chip" title={`Branch ${snapshot.branch}, based on ${snapshot.base}`}>
           <Icon name="branch" />
           <code>{snapshot.branch}</code>
-          {git && <span className="ahead-behind" title={aheadBehindLabel(git.ahead, git.behind, snapshot.base)}>
-            <span aria-hidden="true">↑{git.ahead} ↓{git.behind}</span>
-            <span className="visually-hidden">{aheadBehindLabel(git.ahead, git.behind, snapshot.base)}</span>
-          </span>}
+          {git && <AheadBehind ahead={git.ahead} base={snapshot.base} behind={git.behind} />}
         </span>
         <SegmentedControl
           className="mode-toggle"
@@ -128,6 +125,20 @@ export const CodingBar = memo(function CodingBar({
     </section>
   )
 })
+
+/** Commits ahead of and behind the base branch: arrows on screen, the sentence for assistive technology. */
+export function AheadBehind({ ahead, behind, base }: { ahead: number; behind: number; base: string }) {
+  const label = aheadBehindLabel(ahead, behind, base)
+  return <span className="ahead-behind" title={label}>
+    <span aria-hidden="true">↑{ahead} ↓{behind}</span>
+    <span className="visually-hidden">{label}</span>
+  </span>
+}
+
+/** A pane's or settings tab's failed read, with its retry. */
+export function PaneError({ message, retry }: { message: string; retry: () => void }) {
+  return <div className="pane-error" role="alert"><p>{message}</p><button className="secondary-button" onClick={retry} type="button">Retry</button></div>
+}
 
 /**
  * The offline state of a project's share: why, when it was last checked and what waits for it.

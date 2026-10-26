@@ -1,4 +1,4 @@
-import { ApiError } from './appApi.ts'
+import { ApiError, failureText } from './appApi.ts'
 import { hasServerText, isRecord } from './jsonValues.ts'
 import { COMMAND_NAME_PATTERN } from './slashCommands.ts'
 
@@ -78,7 +78,7 @@ export function commandTemplateSaveBody(draft: { name: string; content: string }
 export function commandTemplateFailure(reason: unknown, fallback: string): string {
   if (reason instanceof ApiError && reason.code === 'stale_revision')
     return 'This template was changed or deleted since it was loaded. Reload the templates and try again on the current version; copy any unsaved edits first.'
-  return reason instanceof Error ? reason.message : fallback
+  return failureText(reason, fallback)
 }
 
 /** The template's agent, model and subagent frontmatter, for its listing row. */

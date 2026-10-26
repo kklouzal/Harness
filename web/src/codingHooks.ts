@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
-import { ApiError, api, jsonRequest } from './appApi.ts'
+import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import {
   codingPaths, decodeCodingConversations, decodeCodingState, decodeModeResult, decodeProjects, decodePullRequestOpened,
   decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageReport, decodeUpstream, runningJobsRefusal,
@@ -9,8 +9,6 @@ import {
 import { effectiveMode, modeSwitchReducer, observeStorage, type ProjectStorageView, type StorageObservation } from './codingModel.ts'
 import { isStorageOffline } from './remoteStorage.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
-
-export const failureText = (failure: unknown, fallback: string) => failure instanceof Error ? failure.message : fallback
 
 export type Loadable<T> = { status: 'loading' } | { status: 'loaded'; value: T } | { status: 'failed'; error: string }
 
@@ -391,5 +389,3 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     revision,
   }
 }
-
-export type CodingConversationState = ReturnType<typeof useCodingConversation>

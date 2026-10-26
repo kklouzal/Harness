@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, jsonRequest } from './appApi.ts'
+import { api, failureText, jsonRequest } from './appApi.ts'
 import {
   codingPaths, decodeCodingTerminal, decodeCodingTerminals, MAX_CODING_TERMINALS, terminalInputBody,
   type CodingMode, type CodingTerminal, type CodingTerminalEntry,
 } from './codingApi.ts'
-import { failureText } from './codingHooks.ts'
 import { MAX_TERMINAL_PENDING_BYTES, TerminalInputQueue, terminalStatusText, type TerminalStatus } from './codingTerminal.ts'
 import type { InteractiveTerminalEvent } from './interactiveTerminal.ts'
 import { TerminalSurface, type TerminalInput } from './InteractiveTerminalPanel.ts'
+import { PaneError } from './CodingBar.tsx'
 import { Icon } from './icons.tsx'
 
 type TerminalPaneProps = {
@@ -109,8 +109,7 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
         <Icon name="close" />{endedCurrent && !(views ?? []).some(view => view.id === current.id) ? 'Dismiss' : 'Close'}
       </button>}
     </div>
-    {error && <div className="pane-error" role="alert"><p>{error}</p>
-      <button className="secondary-button" onClick={() => { setError(null); setAttempt(value => value + 1) }} type="button">Retry</button></div>}
+    {error && <PaneError message={error} retry={() => { setError(null); setAttempt(value => value + 1) }} />}
     {views === null && !error && <p className="muted pane-status" role="status">Reading terminals…</p>}
     {views !== null && shown.length === 0 && <div className="coding-terminal-empty">
       <p>No terminal is open. A terminal runs Bash in this conversation's worktree with the agent's command environment.</p>

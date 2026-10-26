@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord } from './jsonValues.ts'
 
 for (const value of [null, undefined, true, false, 0, 1, NaN, Infinity, '', 'text', [], [1], () => ({}), Symbol('key'), 1n]) {
   test(`rejects non-record ${typeof value}: ${String(value)}`, () => assert.equal(isRecord(value), false))
@@ -32,4 +32,10 @@ test('server text checks follow .NET Char.IsWhiteSpace rather than String.protot
   }
   assert.equal(hasServerText(''), false)
   assert.equal(isServerTrimmed(''), true)
+})
+
+test('enum membership accepts only the listed strings', () => {
+  const modes = ['plan', 'build'] as const
+  assert.equal(isOneOf(modes, 'plan'), true)
+  for (const value of ['Plan', 'plan ', '', 'toString', null, undefined, 0, ['plan'], { plan: true }]) assert.equal(isOneOf(modes, value), false)
 })
