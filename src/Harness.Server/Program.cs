@@ -145,12 +145,15 @@ builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
 builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
 builder.Services.AddSingleton<ICommandInterpolationPolicy, SandboxCommandInterpolationPolicy>();
 builder.Services.AddSingleton<CommandInterpolationRunner>();
-builder.Services.AddSingleton<CommandExecutionRoots>();
+builder.Services.AddSingleton(sp => new CommandExecutionRoots(
+    new Lazy<WorkspaceSettings>(sp.GetRequiredService<WorkspaceSettings>)));
 builder.Services.AddSingleton<CommandTemplateStore>();
 builder.Services.AddSingleton<CommandTemplateExpander>();
 builder.Services.AddSingleton<CommandTemplateCatalog>();
 builder.Services.AddSingleton<CommandRegistry>();
-builder.Services.AddSingleton(sp => sp.GetRequiredService<CommandRegistry>().NativeChannelCommands);
+// Read when a bridge starts: adapter discovery at startup must not build the registry graph.
+builder.Services.AddSingleton(sp => new Lazy<ChannelNativeCommandSet>(
+    () => sp.GetRequiredService<CommandRegistry>().NativeChannelCommands));
 builder.Services.AddSingleton<ChannelCommandService>();
 builder.Services.AddSingleton<CloakRuntimeControl>();
 builder.Services.AddSingleton<CloakRuntimeHost>();

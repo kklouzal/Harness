@@ -94,7 +94,14 @@ expiry logs that messages may have been missed. Binding changes, disconnect and
 shutdown retire pending recovery and fence late results; ordinary message delivery
 and Core's authorization/deduplication checks remain authoritative.
 
-`/new` rotates the exact authorized route’s conversation atomically, with duplicate-request handling and active-work checks. A child route is rotated in that native child so the target is unambiguous. Other commands use the installed command table and shared Core turn/state paths; registering a command must not also admit its message as ordinary text. No history import or remote administrative privilege is implied.
+Commands come from the shared [command registry](commands.md); anyone on the binding's allowed-user list can use them, and access is otherwise limited on the channel side. Adapters deliver them in two forms:
+
+- **Control commands** (`/new`, `/stop`, `/cancel`, `/model`, `/think`, `/status`, `/help`, `/compact`, and controls of later features) become one generic `command` inbound event carrying the command name and an optional argument of at most 500 characters. Like the former per-command kinds, these events do not wait behind queued messages, so `/stop` acts while a message waits for the active run. Core rechecks the route and resolves the name; an unknown name, an argument for a command without one, or a turn command sent this way is answered with `/help`. Registering a command must not also admit its message as ordinary text.
+- **Turn commands and templates** (`/init`, `.harness/commands`, global templates) are message text `/name args`. When the text names a turn command available in that conversation, Core admits the expanded turn instead of the text, keeping the message's provenance, FIFO position, edits and reply routing; shell interpolation waits until the conversation is free. Text naming nothing (for example `/usr/local is full`) stays an ordinary message. Templates that need a separate conversation (`agent`, `subagent`) are refused with a reply because a binding shows one conversation.
+
+Cloak registers commands natively once per bot client, not per binding, so the bridge registers the built-ins the server lists at startup (name, description, kind and optional single string option, at most 40) and parses the same names in direct-message text. A native turn command callback (for example `/init`) emits the message `/init args`. Templates are never registered natively; they work as message text in every binding. History-recovered command text in server channels reproduces the same control or help reply.
+
+`/new` rotates the exact authorized route’s conversation atomically, with duplicate-request handling and active-work checks. A child route is rotated in that native child so the target is unambiguous. No history import or remote administrative privilege is implied.
 
 `/model` lists models using the conversation's current selection; `/model exact-model-id`
 checks the requested model and resets thinking to **Provider default**. `/think` lists the

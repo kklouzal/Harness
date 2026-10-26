@@ -1,0 +1,120 @@
+# Commands and templates
+
+Harness has one server-side command registry for the web composer and channel adapters. A command is either a **control** command, which acts immediately and replies (`/stop`, `/model`), or a **turn** command, which becomes the user's next turn (`/init`, every template). Both surfaces resolve names through the same registry, check the same availability, and run the same handlers. Source: [`CommandRegistry.cs`](../src/Harness.Server/CommandRegistry.cs), [`BuiltInCommands.cs`](../src/Harness.Server/BuiltInCommands.cs), [`CommandTemplates.cs`](../src/Harness.Server/CommandTemplates.cs), [`CommandExpansion.cs`](../src/Harness.Server/CommandExpansion.cs).
+
+## Built-in commands
+
+| Command | Kind | Effect |
+|---|---|---|
+| `/new` | control | Web: opens a new conversation for the same agent with the current provider, model and thinking selection; the old one is kept. Channel: rotates the binding's conversation (see [Channels](channels.md#inbound-text-threads-and-controls)). |
+| `/stop`, `/cancel` | control | Cancels the conversation's queued or running response. When nothing is active it stops pending autonomous follow-ups (timers, job wakes) without stopping processes. |
+| `/model [exact-model-id]` | control | Lists the provider's models, or selects one exactly and resets thinking to the provider default. Refused while work is queued or running. |
+| `/think [level\|default]` | control | Lists or selects the current model's thinking level; `default` clears the saved level. |
+| `/status` | control | Conversation, provider, model, thinking and run state. |
+| `/help` | control | The commands available in this conversation, including its templates. |
+| `/compact` | control | Starts the same manual compaction as the Compact button (idle conversations only). |
+| `/init [focus]` | turn | Asks the agent to inspect the workspace and create or improve the root `AGENTS.md` (build/test commands, layout, conventions, gotchas), using only facts it verified. The prompt matches how [project instructions](context.md#project-instructions) are delivered. |
+
+Built-in names and aliases are reserved: no template can replace them. In a delegated (subagent) transcript only `/stop`, `/status` and `/help` are available.
+
+## Templates
+
+A template is a markdown file: optional frontmatter, then the prompt body.
+
+```markdown
+---
+description: Review a pull request
+argument-hint: <number> [focus]
+---
+Review pull request $1 with focus on $2.
+Current branch: !`git branch --show-current`
+```
+
+**Sources and precedence** (highest first; a shadowed or invalid entry is listed as a diagnostic, never dropped silently):
+
+1. Built-ins.
+2. **Global** templates the owner saves in Settings → Commands (`command_templates`, revisioned; see the [API](api.md#commands-and-templates)).
+3. **Workspace** templates: `.harness/commands/*.md` in the conversation's execution root (today the agent workspace).
+4. Read-only imports from the same root: `.opencode/command/*.md`, then `.claude/commands/*.md`.
+
+Global templates outrank workspace files because the workspace is agent-writable and may come from a cloned repository: a file there must not silently replace a command the owner relies on. A workspace that needs different behaviour uses another name.
+
+**Files.** The command name is the file name without `.md`. Names are 1–32 lowercase letters, digits, `_` or `-`, starting with a letter or digit (Cloak's command grammar). Files are read with the file tools' confinement: beneath the root, no symbolic links, regular UTF-8 files of at most 32 KiB. Each directory is read non-recursively, at most 100 entries by name. Subdirectories, non-`.md` files, symbolic links, oversized or non-UTF-8 files, bad names and invalid frontmatter are reported in `GET /api/commands` diagnostics and in the composer menu.
+
+**Frontmatter** is a strict YAML subset: `key: value` lines between `---` lines; blank and `#` lines are skipped; values are plain (a trailing ` #` starts a comment), `'single-quoted'` (`''` is a quote) or `"double-quoted"` (only `\"` and `\\` escapes). Multi-line, nested, flow and anchored values are rejected. Keys:
+
+| Key | Value |
+|---|---|
+| `description` | 1–100 characters, shown in autocomplete and `/help`. |
+| `argument-hint` | 1–100 characters, for example `<number> [focus]`. |
+| `agent` | An agent name (exact) or ID of the owner. |
+| `model` | An exact model ID from the conversation's provider catalog. |
+| `subagent` | `true` or `false`. |
+
+Unknown keys make a global or workspace template invalid. In imported files, unknown keys (Claude Code's `allowed-tools`, ...) are ignored with a warning, and OpenCode's `subtask: true` means `subagent: true`.
+
+### Expansion
+
+The body is scanned once; substituted text is never scanned again, so arguments cannot add placeholders or shell commands.
+
+- **Arguments** are split on whitespace. A token that starts with `"` or `'` runs to the next matching quote that is followed by whitespace or the end, and the quotes are removed: `a "b c" 'it's'` is `a`, `b c`, `it's`. A quote anywhere else, or without such a closing quote, is an ordinary character (`don't` stays one token). There are no escapes.
+- `$ARGUMENTS` is the whole argument text, trimmed.
+- `$1` … `$99` is the n-th token; the highest-numbered placeholder in the template takes that token and all later ones, joined by single spaces. A missing token is empty. `$0`, `$100` and longer digit runs are literal text; `$5.00` is placeholder `$5` followed by `.00`.
+- A body without placeholders that receives arguments gets them appended after a blank line.
+- `` !`command` `` (one line, no backticks inside; at most 8 per template, 2,000 characters each) runs the command and is replaced by a delimited record on its own lines:
+
+  ```text
+  [Harness command output: `git branch --show-current` · exit 0]
+  main
+  [/Harness command output]
+  ```
+
+  The record names the command and its exit code, `timed out after N s`, `cancelled`, `could not run: …`, or `not run: the 60 s interpolation budget was used up`. Output is stdout followed by `[stderr]` and stderr, cut at 8,000 characters with the total byte counts stated. A non-zero exit is recorded, not an error.
+- The turn starts with a header line naming the command and its source, for example `[Harness command /review · .harness/commands/review.md]`. The expanded turn (at most 60,000 characters) is the user message the transcript shows and the model receives.
+
+### Shell interpolation
+
+Interpolated commands run in the sandbox through the execution runtime, like the `exec` tool: the same Landlock confinement, environment (`HOME`, `TMPDIR`, `PATH` of the root) and working directory, with a 30 s timeout per command and 60 s for the whole template. Commands run one after another and share one foreground scope, which Harness always closes and joins afterwards; an unconfirmed settlement fails the command instead of admitting a turn. Cancelling the request (closing the page, a channel shutdown) cancels the running command.
+
+Inside `` !`…` `` the placeholders are not substituted. The arguments are the shell's positional parameters (`"$1"`, `"$@"`) and `$ARGUMENTS` is a shell variable, so argument text is always data to the shell: quote them as in any script. Before anything runs, every interpolated command of the template is checked by the interpolation policy (`ICommandInterpolationPolicy`, the seam for deny rules); one denial refuses the whole command with its reason and nothing runs. Until deny rules are connected, the sandbox is the only boundary.
+
+Interpolation is not run while the conversation is busy (an active or queued run, pending compaction or a due internal wake): the web returns the turn-admission conflict, and a channel message waits in its queue and expands when the conversation is free. A retried web request with the same `requestId` returns the turn it already admitted without running the commands again.
+
+### `agent`, `model` and `subagent`
+
+Harness selects the provider model per conversation, and a model or agent change starts a new context window (dropping prompt caches and native threads), so templates do not switch for one turn and back:
+
+- `model` switches the conversation's model, exactly like `/model` (thinking returns to the provider default), atomically with admitting the turn: a refused admission leaves the selection unchanged, and a selection changed meanwhile refuses the command. The model must be in the current provider's catalog. The switch persists; use `/model` to change back.
+- A conversation belongs to one agent. A template whose `agent` names another agent, or that sets `subagent: true`, runs in a **new conversation** of that agent (or the same agent) with this conversation's provider and the template's model, leaving the current conversation's context untouched. Harness subagents are delegations owned by an active parent run, so a command cannot start one; the new conversation gives the same isolation, and the web opens it. Channel bindings show one conversation, so such templates are refused there with a reply.
+
+## Surfaces
+
+**Web.** Typing `/` at the start of the composer opens the command menu (`GET /api/commands?conversation_id=`), re-read each time it opens so edited workspace files appear. Up/Down move, Enter or Tab complete, Escape closes. Submitting `/name args` runs the command when `name` is listed for the conversation (`POST /api/conversations/{id}/commands`); any other text, including other text that starts with `/`, is sent as a message. Commands do not take attachments and are not queued: a turn command while the conversation is busy returns `409`. Replies appear as a dismissible notice; `/model` and `/think` update the header selection, `/new` and separate-conversation templates open the new conversation. Global templates are edited in Settings → Commands.
+
+**Channels.** See [Channels](channels.md#inbound-text-threads-and-controls): control commands are a generic `command` event; turn commands and templates are message text.
+
+## Extending the registry
+
+A feature module adds commands without editing the registry:
+
+```csharp
+internal sealed class PlanCommands(...) : ICommandModule
+{
+    public IEnumerable<CommandDefinition> Commands =>
+    [
+        new("plan", "Switch this coding conversation to plan mode", CommandKind.Control, PlanAsync,
+            Availability: (route, surface, token) => IsCodingConversationAsync(route, token)),
+    ];
+}
+// Program.cs
+builder.Services.AddSingleton<ICommandModule, PlanCommands>();
+```
+
+- `CommandDefinition(Name, Description, Kind, Handler, Argument?, Aliases?, Availability?, HelpSummary?, Authorization)`: name and alias grammar as above, description 1–100 characters (it is also the native Cloak description), at most one free-text `CommandArgument(Name, Description, Hint)`. The registry validates every definition and rejects duplicate names or aliases at startup.
+- `Availability(route, surface, token)` decides per conversation and surface (for example "coding conversations only"); unavailable commands are not listed and are refused when invoked.
+- The handler receives a `CommandInvocation`: the authorized `CommandRoute` (owner, conversation, agent, provider and selection, label), the arguments, the surface's `ICommandRouteAuthority` (re-read it with `lockRows: true` inside a mutating transaction and compare it with the planned route), the channel origin and the request key. It returns a `CommandResult`: a reply (`Completed`/`Failed` with a stable disposition and message), `TurnRequested(CommandTurn)` for a turn the surface admits with its own provenance, or `Denied`. Tones derive from the disposition (`*_unavailable`/`*failed*` error; `*rejected*`/`*busy*`/`*changed*` warning).
+- Built-ins are registered natively on Cloak (at most 40 names and aliases in total, within Cloak's 50-command cap).
+
+Commands for later features (`/plan`, `/build`, `/undo`, `/redo`, `/checkpoints`, `/diff`, `/pr`, `/review`) are registered by those features' modules.
+
+[Documentation index](README.md)

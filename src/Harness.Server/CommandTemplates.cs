@@ -389,13 +389,15 @@ internal sealed record CommandExecutionRoot(Guid AgentId, string ServerPath);
 
 // The one place a command's execution root is derived: today the conversation's
 // agent workspace. Phase 2 execution roots (ExecutionRootResolver) replace this body.
-internal sealed class CommandExecutionRoots(WorkspaceSettings workspaces)
+// The workspace configuration is read on first use, so command paths that never reach
+// a root (control commands) do not depend on it.
+internal sealed class CommandExecutionRoots(Lazy<WorkspaceSettings> workspaces)
 {
     internal Task<CommandExecutionRoot> ResolveAsync(CommandRoute route, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         return Task.FromResult(new CommandExecutionRoot(
-            route.AgentId, workspaces.EnsureAgentWorkspace(route.AgentId)));
+            route.AgentId, workspaces.Value.EnsureAgentWorkspace(route.AgentId)));
     }
 }
 
@@ -478,11 +480,11 @@ internal sealed class CommandTemplateCatalog(
             diagnostics, expander);
     }
 
-    private sealed record TemplateFile(string Name, string Path, string Content);
+    internal sealed record TemplateFile(string Name, string Path, string Content);
 
     // Reads <root>/<directory>/*.md with the file tools' confinement: beneath the root,
     // no symbolic links, regular files only. A missing directory is not a diagnostic.
-    private static List<TemplateFile> ReadDirectory(
+    internal static List<TemplateFile> ReadDirectory(
         string root, string source, string directory, List<CommandDiagnostic> diagnostics,
         CancellationToken cancellationToken)
     {

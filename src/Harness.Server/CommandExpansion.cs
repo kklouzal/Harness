@@ -184,8 +184,11 @@ internal sealed class CommandInterpolationRunner(
     ICommandInterpolationPolicy policy,
     ILogger<CommandInterpolationRunner> logger)
 {
-    internal static readonly TimeSpan CommandTimeout = TimeSpan.FromSeconds(30);
-    internal static readonly TimeSpan TotalBudget = TimeSpan.FromSeconds(60);
+    internal static readonly TimeSpan DefaultCommandTimeout = TimeSpan.FromSeconds(30);
+    internal static readonly TimeSpan DefaultTotalBudget = TimeSpan.FromSeconds(60);
+    // Per-command timeout and total budget; the Cloak inbox lease (2 minutes) bounds the total.
+    internal TimeSpan CommandTimeout { get; init; } = DefaultCommandTimeout;
+    internal TimeSpan TotalBudget { get; init; } = DefaultTotalBudget;
     internal static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(35);
     internal const int MaximumOutputCharacters = 8_000;
 
@@ -412,6 +415,8 @@ internal sealed class CommandTemplateExpander(
 
     private static void AppendRecord(StringBuilder builder, CommandInterpolationRecord record)
     {
+        // A record starts its own line; text before it on that line keeps no trailing blanks.
+        while (builder.Length > 0 && builder[^1] is ' ' or '\t') builder.Length--;
         if (builder.Length > 0 && builder[^1] != '\n') builder.Append('\n');
         builder.Append("[Harness command output: `").Append(record.Command).Append("` · ").Append(record.Status).Append("]\n");
         if (record.Output.Length > 0) builder.Append(record.Output).Append('\n');
