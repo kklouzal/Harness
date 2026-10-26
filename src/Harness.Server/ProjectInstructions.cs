@@ -296,7 +296,8 @@ internal static class ProjectInstructions
             rules.Add(GitIgnoreRules.Parse(StrictUtf8.GetString(buffer), directory == "." ? "" : directory));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-                                              or DecoderFallbackException) { }
+                                              or DecoderFallbackException)
+        { }
     }
 
     // Appends nested instructions that are not in the current context to a
