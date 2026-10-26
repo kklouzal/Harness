@@ -178,7 +178,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                         @base = branch.DefaultBranch,
                         ahead,
                         behind,
-                        mode = Mode == CodingMode.Plan ? "plan" : "build",
+                        mode = CodingModes.Name(Mode),
                         changed = entries.Select(entry => new { status = entry.Status, path = entry.Path }),
                         changed_truncated = truncated,
                         sync = branch.SyncOperation is null ? null : new { operation = branch.SyncOperation, conflicts },

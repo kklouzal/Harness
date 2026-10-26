@@ -125,7 +125,7 @@ internal static class CodingOverlay
     internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
         IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null)
     {
-        var current = mode == CodingMode.Plan ? "plan" : "build";
+        var current = CodingModes.Name(mode);
         var modeDue = current != (lastNoticedMode ?? "build");
         if (!modeDue && rewinds.Count == 0 && fork is null) return null;
         var builder = new StringBuilder();
@@ -254,7 +254,7 @@ internal static class CodingOverlay
         command.Parameters.AddWithValue("scope", scopeId);
         command.Parameters.AddWithValue("window", windowKey);
         command.Parameters.AddWithValue("anchor", anchorMessageId);
-        command.Parameters.AddWithValue("mode", mode == CodingMode.Plan ? "plan" : "build");
+        command.Parameters.AddWithValue("mode", CodingModes.Name(mode));
         command.Parameters.AddWithValue("content", content);
         command.Parameters.AddWithValue("rewinds", notedRewinds.ToArray());
         command.Parameters.AddWithValue("fork", forkNoted);
