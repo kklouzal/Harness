@@ -48,7 +48,20 @@ public sealed class StorageHelperTests : IDisposable
         GuardUserId = (int)Native.EffectiveUserId,
         GuardGroupId = (int)Native.EffectiveGroupId,
         WorkspaceGroupId = (int)Native.EffectiveGroupId,
-        GuardMode = UnixFileMode.UserRead | UnixFileMode.UserExecute
+        GuardMode = UnixFileMode.UserRead | UnixFileMode.UserExecute,
+        Resolve = (host, _) => Task.FromResult(Hosts.TryGetValue(host, out var addresses) ? addresses
+            : throw new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.HostNotFound))
+    };
+
+    // Fixture DNS: the shares live on the LAN (allowed); the others exercise the address policy.
+    private static readonly Dictionary<string, System.Net.IPAddress[]> Hosts = new(StringComparer.Ordinal)
+    {
+        ["nas.lan"] = [System.Net.IPAddress.Parse("192.168.10.5")],
+        ["files.lan"] = [System.Net.IPAddress.Parse("192.168.10.6")],
+        ["dual.lan"] = [System.Net.IPAddress.Parse("fd12::5"), System.Net.IPAddress.Parse("192.168.10.7")],
+        ["v6only.lan"] = [System.Net.IPAddress.Parse("fd12::6")],
+        ["mixed.lan"] = [System.Net.IPAddress.Parse("192.168.10.8"), System.Net.IPAddress.Parse("127.0.0.1")],
+        ["cluster.lan"] = [System.Net.IPAddress.Parse("10.96.0.10")]
     };
 
     private const UnixFileMode SharedMode = UnixFileMode.StickyBit | UnixFileMode.UserRead | UnixFileMode.UserWrite
@@ -116,9 +129,10 @@ public sealed class StorageHelperTests : IDisposable
         Assert.True(status.Mounted);
         Assert.True(status.Responsive);
         Assert.Equal("nfs4", status.FileSystemType);
-        Assert.Equal("nas.lan:/exports/code", status.Source);
+        // Mounted by the address the helper resolved and checked, never by the name (DNS cannot swap it).
+        Assert.Equal("192.168.10.5:/exports/code", status.Source);
         var mount = Assert.Single(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
-        Assert.Equal(["/fake/mount.nfs", "nas.lan:/exports/code", Target, "-n", "-o",
+        Assert.Equal(["/fake/mount.nfs", "192.168.10.5:/exports/code", Target, "-n", "-o",
             "vers=4.2,hard,proto=tcp,timeo=100,retrans=3,retry=0,nosuid,nodev"], mount);
         Assert.Equal(["/fake/stat", "--file-system", "--format=%t", "--", Target], _mounts.Calls[^1]);
         Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserExecute, File.GetUnixFileMode(Target));
@@ -136,6 +150,55 @@ public sealed class StorageHelperTests : IDisposable
         var listed = Assert.Single(manager.List().Mounts);
         Assert.Equal(_project, listed.ProjectId);
         Assert.Null(listed.Responsive);
+    }
+
+    [Theory]
+    [InlineData("nfs", "dual.lan", "192.168.10.7:/exports/code")]
+    [InlineData("nfs", "v6only.lan", "[fd12::6]:/exports/code")]
+    [InlineData("smb", "files.lan", "//192.168.10.6/code")]
+    [InlineData("smb", "dual.lan", "//192.168.10.7/code")]
+    public async Task HostnamesAreResolvedOnceCheckedAndMountedByTheChosenAddress(string kind, string server, string source)
+    {
+        var request = kind == "nfs"
+            ? new StorageMountRequest(new("nfs", server, Export: "/exports/code"), null)
+            : new StorageMountRequest(new("smb", server, Share: "code"), new SmbCredential("harness", "secret"));
+        var status = await Manager().MountAsync(_project, request, TestContext.Current.CancellationToken);
+        Assert.Equal(source, status.Source);
+        Assert.Equal(source, Assert.Single(_mounts.Calls, call => call[0].StartsWith("/fake/mount.", StringComparison.Ordinal))[1]);
+    }
+
+    [Theory]
+    [InlineData("nfs", "mixed.lan", "127.0.0.1")]
+    [InlineData("nfs", "cluster.lan", "10.96.0.0/12")]
+    [InlineData("nfs", "unknown.lan", "does not resolve")]
+    [InlineData("nfs", "127.0.0.1", "loopback")]
+    [InlineData("smb", "v6only.lan", "no IPv4 address")]
+    public async Task RefusedAddressesAreNeverMounted(string kind, string server, string reason)
+    {
+        var request = kind == "nfs"
+            ? new StorageMountRequest(new("nfs", server, Export: "/exports/code"), null)
+            : new StorageMountRequest(new("smb", server, Share: "code"), new SmbCredential("harness", "secret"));
+        var refused = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            Manager().MountAsync(_project, request, TestContext.Current.CancellationToken));
+        Assert.Equal("server", refused.Field);
+        Assert.Contains(reason, refused.Message);
+        Assert.DoesNotContain(_mounts.Calls, call => call[0].StartsWith("/fake/mount.", StringComparison.Ordinal));
+        Assert.False(Directory.Exists(Target), "A refused request must not prepare a mount point.");
+    }
+
+    [Fact]
+    public async Task AConfiguredDenyListIsAuthoritativeAndAMountMadeByNameIsStillRecognised()
+    {
+        var denyLan = Options with { DeniedNetworks = RemoteStorageAddressPolicy.ParseNetworks("192.168.10.0/24", "test") };
+        var refused = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            Manager(denyLan).MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken));
+        Assert.Contains("192.168.10.0/24", refused.Message);
+
+        // A share mounted by name before addresses were pinned is the same mount, not a conflict.
+        _mounts.Add(_project, "nfs4", "nas.lan:/exports/code");
+        var status = await Manager().MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        Assert.True(status.Mounted);
+        Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
     }
 
     [Fact]

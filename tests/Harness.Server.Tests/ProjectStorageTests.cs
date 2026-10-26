@@ -168,6 +168,24 @@ public sealed class ProjectStorageTests : IDisposable
     }
 
     [Fact]
+    public async Task AProjectWithUnreadableStoredSettingsIsOfflineWithItsReasonAndOthersStillMount()
+    {
+        var damaged = Guid.NewGuid();
+        _helper.Mounted = false;
+        // The fake helper's mount state is shared by all projects, so each pass names one project.
+        await _storage.MonitorAsync([new(damaged, null, "'$.kind' is not a string")], TestContext.Current.CancellationToken);
+        var status = _storage.GetStatus(damaged);
+        Assert.Equal(ProjectStorageStatus.Offline, status.State);
+        Assert.Contains("stored storage settings could not be read", status.Reason, StringComparison.Ordinal);
+        Assert.Contains("'$.kind' is not a string", status.Reason, StringComparison.Ordinal);
+        Assert.Equal(0, _helper.Mounts);
+
+        await _storage.MonitorAsync([new(_project, Nfs)], TestContext.Current.CancellationToken);
+        Assert.Equal(1, _helper.Mounts);
+        Assert.True(_storage.GetStatus(_project).IsOnline);
+    }
+
+    [Fact]
     public async Task AProjectWhoseMountPointIsBeingRemovedIsNotRemountedByAStalePass()
     {
         var source = new ListedSource([new(_project, Nfs)]);

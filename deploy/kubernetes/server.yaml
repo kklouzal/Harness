@@ -248,6 +248,10 @@ spec:
               value: /run/harness-storage/token
             - name: ProjectStorage__CredentialPath
               value: /var/lib/harness/storage-credentials
+            # This cluster's pod (--cluster-cidr) and service (--service-cluster-ip-range) networks;
+            # must equal the storage helper's HARNESS_STORAGE_DENIED_NETWORKS (docs/remote-storage.md).
+            - name: ProjectStorage__DeniedNetworks
+              value: 172.16.64.0/18,10.96.0.0/12
             - name: CODEX_HOME
               value: /var/lib/harness/codex
             - name: Codex__ExecutablePath

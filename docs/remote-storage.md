@@ -133,7 +133,7 @@ credential (`username`, `password`, optional `domain`). Every field uses a posit
 
 | Field | Grammar |
 |---|---|
-| `server` | DNS hostname (labels of `[a-z0-9-]`, not all-numeric TLD, at most 253), dotted-quad IPv4 (no octal or short forms), or IPv6 literal (NFS only; no zone). Unspecified, broadcast and multicast addresses are refused. |
+| `server` | DNS hostname (labels of `[a-z0-9-]`, not all-numeric TLD, at most 253), dotted-quad IPv4 (no octal or short forms), or IPv6 literal (NFS only; no zone). Which addresses are allowed: [Server addresses](#server-addresses). |
 | `export` | `/` or an absolute path of components `[A-Za-z0-9._~+-]` (no `.`/`..`, no empty components), at most 1024. |
 | `share` | one name of `[A-Za-z0-9._$-]`, at most 80 (subfolders go in `subdirectory`). |
 | `subdirectory` | relative path with the export's component grammar. |
@@ -152,6 +152,30 @@ Options (at most 16, no duplicates) and what Harness always sets:
 v3 export must not be shared with other writers. `echo_interval` is an addition to the report's SMB
 list, because it is what bounds an in-flight SMB operation on a silent server (below). Kerberos
 (`sec=krb5`), SMB guest access and SMB over IPv6 literals are not supported.
+
+### Server addresses
+
+The helper mounts as root on the node's host network, so a share address could otherwise reach the
+node itself or networks a pod cannot reach. A share server is refused when an address is
+loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), unspecified
+(`0.0.0.0/8`, `::`), multicast (`224.0.0.0/4`, `ff00::/8`) or the broadcast address (IPv4-mapped
+IPv6 is judged by its IPv4 address), or inside a configured deny list. The deny list defaults to this
+cluster's pod network `172.16.64.0/18` (kube-controller-manager `--cluster-cidr`; nodes hold
+172.16.64.0/24, 172.16.65.0/24 and 172.16.67.0/24) and service network `10.96.0.0/12` (kube-apiserver
+`--service-cluster-ip-range`), both read from the cluster on 2026-10-26; it is set as
+`ProjectStorage:DeniedNetworks` on the server and `HARNESS_STORAGE_DENIED_NETWORKS` on the helper
+(the same comma-separated CIDRs; `none` for no extra networks). RFC 1918 LAN addresses outside those
+networks (a NAS) are allowed.
+
+- **Literal addresses** are checked by the shared grammar, so the project form reports the `server`
+  field before anything is created.
+- **Hostnames** are resolved by the helper (the node's resolver, 5 s deadline) once per mount. Every
+  resolved address must pass; one refused address refuses the name. The helper then mounts by the
+  chosen address literal (IPv4 first; NFS may use IPv6 as `[addr]:/path`; SMB needs an IPv4
+  address), so a DNS answer cannot change between the check and the mount. mountinfo and the
+  project's storage view show that address. A share mounted by name before this rule is still
+  recognised as the same mount.
+- The helper is authoritative: the server's check only gives early field errors.
 
 ## Projects integration
 
@@ -200,7 +224,10 @@ opening files of a project.
 The monitor (`ProjectStorageMonitor`) lists ready remote projects from the projects store every
 probe interval, remounts them after restarts and node reboots, and force-detaches a silent share.
 A failure of one project (an unreadable credential, settings that no longer validate, a helper
-refusal) makes that project offline with its reason and backoff, never the whole pass. A project
+refusal) makes that project offline with its reason and backoff, never the whole pass. Stored
+settings that cannot be read do not fail the listing either: that project alone is reported offline
+("stored storage settings could not be read") and is not mounted, while a share already mounted for
+it is still probed and force-detached when it stalls. A project
 whose mount point is being removed (deletion, failed setup) is not remounted by a pass that listed
 it earlier; if it still exists two minutes later (its deletion was refused), monitoring resumes.
 Concurrent availability checks of one project share a single helper probe, and a probe the helper

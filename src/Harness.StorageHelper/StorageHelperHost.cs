@@ -51,7 +51,12 @@ internal static class StorageHelperHost
         // Sockets and files are created group-accessible at most; the client group is set below.
         Native.SetUmask(0x7); // 007
 
-        var options = new StorageHelperOptions(workspaceRoot);
+        var options = new StorageHelperOptions(workspaceRoot)
+        {
+            // Authoritative address policy (docs/remote-storage.md "Server addresses").
+            DeniedNetworks = RemoteStorageAddressPolicy.ParseNetworks(
+                Environment.GetEnvironmentVariable("HARNESS_STORAGE_DENIED_NETWORKS"), "HARNESS_STORAGE_DENIED_NETWORKS")
+        };
         // The workspace root is the host's /srv/harness/workspaces (Bidirectional propagation).
         WorkspaceLayout.Secure(options);
         var token = PublishControlFiles(socketPath, tokenPath, RemoteStorageValidation.WorkspaceGid);

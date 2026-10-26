@@ -8,6 +8,13 @@ internal sealed record ProjectStorageSettings(
     TimeSpan ProbeInterval,
     TimeSpan StallAbortAfter)
 {
+    /// <summary>
+    /// <c>ProjectStorage:DeniedNetworks</c>: CIDRs no share may use, checked here for IP literals so
+    /// the form reports the field; the helper (same list, <c>HARNESS_STORAGE_DENIED_NETWORKS</c>) is
+    /// authoritative and also checks resolved hostnames.
+    /// </summary>
+    internal IReadOnlyList<System.Net.IPNetwork> DeniedNetworks { get; init; } = RemoteStorageAddressPolicy.DefaultDeniedNetworks;
+
     internal const int DefaultProbeIntervalSeconds = 10;
     internal const int DefaultStallAbortSeconds = 30;
 
@@ -19,7 +26,11 @@ internal sealed record ProjectStorageSettings(
             throw new InvalidOperationException("ProjectStorage:HelperSocketPath and ProjectStorage:HelperTokenPath must be absolute paths.");
         return new(socket, token,
             TimeSpan.FromSeconds(Seconds(configuration, "ProjectStorage:ProbeIntervalSeconds", DefaultProbeIntervalSeconds, 2, 300)),
-            TimeSpan.FromSeconds(Seconds(configuration, "ProjectStorage:StallAbortSeconds", DefaultStallAbortSeconds, 10, 600)));
+            TimeSpan.FromSeconds(Seconds(configuration, "ProjectStorage:StallAbortSeconds", DefaultStallAbortSeconds, 10, 600)))
+        {
+            DeniedNetworks = RemoteStorageAddressPolicy.ParseNetworks(configuration["ProjectStorage:DeniedNetworks"],
+                "ProjectStorage:DeniedNetworks")
+        };
     }
 
     private static int Seconds(IConfiguration configuration, string key, int fallback, int minimum, int maximum)
@@ -33,14 +44,19 @@ internal sealed record ProjectStorageSettings(
     }
 }
 
-/// <summary>A project that lives on a remote share, as the projects store supplies it.</summary>
-internal sealed record RemoteProject(Guid ProjectId, RemoteStorageSettings Settings);
+/// <summary>
+/// A project that lives on a remote share, as the projects store supplies it: its settings, or (when
+/// the stored settings cannot be read) <see cref="SettingsError"/> instead, so one damaged row is that
+/// project's problem only (it reports offline with the reason) and never fails a whole listing.
+/// </summary>
+internal sealed record RemoteProject(Guid ProjectId, RemoteStorageSettings? Settings, string? SettingsError = null);
 
 /// <summary>
 /// Source of remote projects. Contract: <see cref="ListAsync"/> returns every ready project whose
 /// <c>storage_kind</c> is <c>nfs</c> or <c>smb</c> with its current settings (the monitor keeps
 /// them mounted); <see cref="FindAsync"/> returns one project's remote settings in any state, or
-/// null for a local or absent project. Failures propagate. The projects store implements it.
+/// null for a local or absent project. A row whose settings cannot be read is returned with
+/// <see cref="RemoteProject.SettingsError"/>; database failures propagate. The projects store implements it.
 /// </summary>
 internal interface IRemoteProjectSource
 {
@@ -113,6 +129,9 @@ internal sealed class ProjectStorage(
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _retiring = new();
     // A project's storage kind never changes after creation, so it is cached (true = remote).
     private readonly ConcurrentDictionary<Guid, bool> _remote = new();
+
+    /// <summary>The configured address deny list, for field validation before a project is created.</summary>
+    internal IReadOnlyList<System.Net.IPNetwork> DeniedNetworks => settings.DeniedNetworks;
 
     /// <summary><see cref="IProjectTreeGate"/>: local projects pass; remote ones must be online.</summary>
     public async Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken)
@@ -278,6 +297,11 @@ internal sealed class ProjectStorage(
             entry.MountedIdentity = null;
             if (await RetiringAsync(project.ProjectId, cancellationToken))
                 Publish(entry, project.ProjectId, ProjectStorageStatus.Offline, "The project is being deleted.", null, null);
+            else if (project.Settings is null)
+                // Damaged stored settings: nothing to mount from, but a share mounted earlier is still
+                // probed (and force-detached when it stalls) by the mounted branch below.
+                Publish(entry, project.ProjectId, ProjectStorageStatus.Offline,
+                    $"The project's stored storage settings could not be read ({project.SettingsError}); edit or recreate the project.", null, null);
             else if (time.GetUtcNow() >= entry.NextMountAttempt)
                 await MountCoreAsync(entry, project.ProjectId, project.Settings, cancellationToken);
             else if (Volatile.Read(ref entry.Status).IsOnline)
@@ -326,7 +350,7 @@ internal sealed class ProjectStorage(
     {
         var kind = RemoteStorageValidation.ParseKind(storage.Kind);
         var credential = kind == RemoteStorageKind.Smb ? await credentials.ReadAsync(projectId, cancellationToken) : null;
-        var validated = RemoteStorageValidation.Validate(storage, credential);
+        var validated = RemoteStorageValidation.Validate(storage, credential, settings.DeniedNetworks);
         var current = Volatile.Read(ref entry.Status);
         if (current.IsOnline && entry.MountedIdentity == validated.Identity && Fresh(current)) return current;
         StorageMountStatus mounted;

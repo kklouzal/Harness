@@ -82,9 +82,14 @@ for _ in $(seq 1 60); do
 done
 docker logs "$run-nfs" 2>&1 | grep -q 'NFS SERVER INITIALIZED' || fail 'NFS fixture did not start'
 
+# Fixture names for the helper's resolver (server address policy): the shares by name, a name for
+# loopback and one inside the cluster's service network.
+printf '127.0.0.1 localhost\n::1 localhost\n%s nfs-fixture.test\n%s smb-fixture.test\n127.0.0.1 loop.test\n10.96.0.10 cluster.test\n' \
+    "$nfs_ip" "$smb_ip" > "$fixture/hosts"
 start_helper() {
     local previous=${1:-}
     docker run -d --name "$run-helper" --network host --privileged --read-only \
+        -v "$fixture/hosts:/etc/hosts:ro" \
         -v "$workspaces:/srv/harness/workspaces:rshared" -v "$control:/run/harness-storage" \
         --mount type=tmpfs,destination=/run/harness-storage-helper/credentials \
         --mount type=tmpfs,destination=/tmp "$helper_image" >/dev/null
@@ -131,6 +136,29 @@ response=$(api POST "/v1/mounts/$(uuid)" "$(jq -cn '{settings:{kind:"nfs",server
 check 'invalid server is refused with its field' test "$(status_of "$response") $(field "$response" .field)" = '400 server'
 response=$(api POST "/v1/mounts/$(uuid)" "$(nfs_request / '["soft"]')")
 check 'soft NFS is refused' test "$(status_of "$response") $(field "$response" .field)" = '400 options'
+
+echo "== server addresses"
+named_request() { jq -cn --arg s "$1" '{settings:{kind:"nfs",server:$s,export:"/"},credential:null}'; }
+response=$(api POST "/v1/mounts/$(uuid)" "$(named_request 127.0.0.1)")
+check 'a loopback literal is refused with its field' test "$(status_of "$response") $(field "$response" .field)" = '400 server'
+response=$(api POST "/v1/mounts/$(uuid)" "$(named_request loop.test)")
+check 'a name resolving to loopback is refused' test "$(status_of "$response") $(field "$response" .field)" = '400 server'
+response=$(api POST "/v1/mounts/$(uuid)" "$(named_request cluster.test)")
+check 'a name inside the cluster service network is refused' bash -c \
+    "[[ \"$(status_of "$response") $(field "$response" .field)\" == '400 server' && \"$(field "$response" .message)\" == *10.96.0.0/12* ]]"
+named=$(uuid)
+response=$(api POST "/v1/mounts/$named" "$(named_request nfs-fixture.test)")
+check 'a share named by host is mounted by its checked address' test \
+    "$(status_of "$response") $(field "$response" .source)" = "200 $nfs_ip:/"
+check 'mountinfo names the address, not the host' bash -c \
+    "grep ' /srv/harness/workspaces/projects/$named ' <(docker exec $run-helper cat /proc/self/mountinfo) | grep -q ' $nfs_ip:/ '"
+api DELETE "/v1/mounts/$named?removeMountPoint=true" >/dev/null
+named=$(uuid)
+response=$(api POST "/v1/mounts/$named" "$(jq -cn --arg p "$smb_password" \
+    '{settings:{kind:"smb",server:"smb-fixture.test",share:"code"},credential:{username:"harnesssmb",password:$p}}')")
+check 'an SMB share named by host is mounted by its checked address' test \
+    "$(status_of "$response") $(field "$response" .source)" = "200 //$smb_ip/code"
+api DELETE "/v1/mounts/$named?removeMountPoint=true" >/dev/null
 
 echo "== workspace layout (no rename can redirect a mount)"
 # The fixture starts with the server-created 1654:1654 0750 layout; the helper takes it over.

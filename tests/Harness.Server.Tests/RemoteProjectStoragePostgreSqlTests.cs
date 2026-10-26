@@ -447,4 +447,39 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             Assert.Equal(HttpStatusCode.OK, files.StatusCode);
         Assert.Equal(CodingMode.Build, (await resolver.ResolveAsync(agent, conversationId, Token)).Mode);
     }
+    [PostgreSqlFact]
+    public async Task OneUnreadableStoredSettingsRowDoesNotFailTheRemoteProjectListing()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("remote-damaged");
+        var agent = await CreateAgentAsync(harness.Client);
+        var ids = new List<Guid>();
+        foreach (var name in new[] { "Damaged", "Healthy" })
+        {
+            using var created = await harness.Client.PostAsJsonAsync("/api/projects", Nfs(name, agent), Token);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            ids.Add((await Json(created)).GetProperty("project").GetProperty("id").GetGuid());
+        }
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            // Valid JSON object, wrong shape (kind is a number): deserialization fails for this row only.
+            await using var damage = new NpgsqlCommand(
+                "UPDATE projects SET storage_settings = '{\"kind\":5,\"server\":\"nas.lan\"}'::jsonb WHERE id = @id;", connection);
+            damage.Parameters.AddWithValue("id", ids[0]);
+            Assert.Equal(1, await damage.ExecuteNonQueryAsync(Token));
+        }
+
+        var store = harness.Get<CodingStore>();
+        var listed = (await store.ListAsync(Token)).Where(project => ids.Contains(project.ProjectId)).ToDictionary(p => p.ProjectId);
+        Assert.Equal(2, listed.Count);
+        Assert.Null(listed[ids[0]].Settings);
+        Assert.False(string.IsNullOrEmpty(listed[ids[0]].SettingsError));
+        Assert.NotNull(listed[ids[1]].Settings);
+        Assert.Null(listed[ids[1]].SettingsError);
+        // The tree gate still knows the damaged project is remote (and so never treats it as local).
+        var found = await store.FindAsync(ids[0], Token);
+        Assert.NotNull(found);
+        Assert.NotNull(found.SettingsError);
+    }
 }
