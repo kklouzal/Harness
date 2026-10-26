@@ -874,7 +874,10 @@ internal sealed class ChannelInboxWorker(
               AND origin.native_scope_id IS NOT DISTINCT FROM @scope_id
               AND origin.native_conversation_id=@native_conversation
               AND origin.native_thread_id IS NOT DISTINCT FROM @thread_id
-              AND NOT EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id);
+              AND NOT EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id)
+              AND NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
+              AND EXISTS (SELECT 1 FROM execution_scopes scope
+                  WHERE scope.id=r.execution_scope_id AND scope.kind='ordinary');
             """, connection, transaction);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);

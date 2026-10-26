@@ -395,36 +395,91 @@ public sealed class RunSteeringPostgreSqlTests
             var next = await ScalarAsync<Guid>(cs, "SELECT id FROM runs WHERE conversation_id=@id AND status='queued'", conversation.Id);
             Assert.Equal("Use the staging database", await ScalarAsync<string>(cs,
                 "SELECT content FROM messages WHERE run_id=@id AND role='user'", next));
+            var owned = Guid.NewGuid();
 
             // A queued run is steerable too; when the client had already sent that
             // request as an ordinary turn, promotion resolves to it rather than duplicating.
             Assert.Equal("pending", await SteerAsync(client, next, "Second thought", "steer-owned"));
+            Assert.Equal("pending", await SteerAsync(client, next, "Third thought", "steer-moved"));
             await using (var connection = new NpgsqlConnection(cs))
             {
                 await connection.OpenAsync();
+                await using var transaction = await connection.BeginTransactionAsync();
                 await using var command = new NpgsqlCommand("""
                     UPDATE runs SET status='failed', completed_at=clock_timestamp(), error='Provider failed.' WHERE id=@run;
-                    """, connection);
-                command.Parameters.AddWithValue("run", next);
-                await using var transaction = await connection.BeginTransactionAsync();
-                command.Transaction = transaction;
-                await command.ExecuteNonQueryAsync();
-                // Same transaction, before the deferred promotion runs at commit.
-                await using var owned = new NpgsqlCommand("""
-                    INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status)
-                    VALUES (gen_random_uuid(), @owner, @conversation, 'steer-owned', 'queued');
+                    INSERT INTO runs (id, owner_user_id, conversation_id, request_id, request_content_sha256, status)
+                    VALUES (@owned, @owner, @conversation, 'steer-owned', sha256(convert_to('Second thought', 'UTF8')), 'queued');
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (gen_random_uuid(), @owner, @conversation, @owned, 0, 'user', 'Second thought');
                     """, connection, transaction);
-                owned.Parameters.AddWithValue("owner", owner.Id);
-                owned.Parameters.AddWithValue("conversation", conversation.Id);
-                await owned.ExecuteNonQueryAsync();
+                command.Parameters.AddWithValue("run", next);
+                command.Parameters.AddWithValue("owned", owned);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                // Same transaction, before the deferred promotion runs at commit.
+                await command.ExecuteNonQueryAsync();
                 await transaction.CommitAsync();
             }
             Assert.Equal(1L, await ScalarAsync<long>(cs,
                 "SELECT count(*) FROM runs WHERE conversation_id=@id AND status='queued'", conversation.Id));
-            Assert.Equal(await ScalarAsync<Guid>(cs,
-                    "SELECT id FROM runs WHERE conversation_id=@id AND request_id='steer-owned'", conversation.Id),
-                await ScalarAsync<Guid>(cs,
-                    "SELECT promoted_run_id FROM run_steering_requests WHERE request_id='steer-owned' AND run_id=@id", next));
+            Assert.Equal(owned, await ScalarAsync<Guid>(cs,
+                "SELECT promoted_run_id FROM run_steering_requests WHERE request_id='steer-owned' AND run_id=@id", next));
+            // The unexpected active run does not make that terminal transition fail: it
+            // takes the other request at its own boundary, or end, instead.
+            Assert.Equal("boundary:pending", await ScalarAsync<string>(cs, """
+                SELECT disposition || ':' || delivery_status FROM run_steering_requests
+                WHERE request_id='steer-moved' AND run_id=@id;
+                """, owned));
+
+            // An ID that names an existing turn belongs to it: the same content resolves
+            // to that turn, other content conflicts.
+            Assert.Equal("next_turn", await SteerAsync(client, owned, "Second thought", "steer-owned"));
+            using (var conflict = await client.PostAsJsonAsync($"/api/runs/{owned}/steer",
+                       new { content = "Not the same", requestId = "steer-owned" }))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+                using var body = await JsonDocument.ParseAsync(await conflict.Content.ReadAsStreamAsync());
+                Assert.Equal("request_content_conflict", body.RootElement.GetProperty("code").GetString());
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task IsolatedOccurrencesKeepTheRestartPolicyOnHarnessLoopProviders()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            cs, $"boundary-isolated-{Guid.NewGuid():N}", "Boundary Isolated"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(cs, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO execution_scopes (id, owner_user_id, conversation_id, kind, root_run_id)
+                    VALUES (@run, @owner, @conversation, 'isolated', @run);
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, execution_scope_id)
+                    VALUES (@run, @owner, @conversation, 'running', clock_timestamp(), @run);
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', 'Scheduled work');
+                    """, connection);
+                command.Parameters.AddWithValue("run", run);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                await command.ExecuteNonQueryAsync();
+            }
+            Assert.Equal(ProviderTypes.LlamaCpp, await ScalarAsync<string>(cs, "SELECT provider_type FROM runs WHERE id=@id", run));
+            // No ordinary next turn exists to fall back to, so the run is not left
+            // with an instruction it might never receive.
+            Assert.Equal("restart", await SteerAsync(client, run, "Change the schedule output", "steer-isolated"));
+            Assert.Equal("cancelled", await ScalarAsync<string>(cs, "SELECT status FROM runs WHERE id=@id", run));
+            Assert.Equal(0L, await ScalarAsync<long>(cs,
+                "SELECT count(*) FROM runs WHERE conversation_id=@id AND status='queued'", conversation.Id));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

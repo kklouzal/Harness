@@ -58,6 +58,9 @@ internal sealed class RunSteeringService(
                     WHERE question.owner_user_id=r.owner_user_id
                       AND question.conversation_id=r.conversation_id),
                    EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id)
+                   OR EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
+                   OR EXISTS (SELECT 1 FROM execution_scopes scope
+                       WHERE scope.id=r.execution_scope_id AND scope.kind<>'ordinary')
             FROM runs r
             INNER JOIN conversations c
               ON c.id=r.conversation_id AND c.owner_user_id=r.owner_user_id
@@ -70,7 +73,7 @@ internal sealed class RunSteeringService(
         string runStatus;
         string providerType;
         Guid? pendingQuestionExecutionId;
-        bool subagentConversation;
+        bool restartOnly;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("run", runId);
@@ -82,7 +85,7 @@ internal sealed class RunSteeringService(
             runStatus = reader.GetString(1);
             providerType = reader.GetString(2);
             pendingQuestionExecutionId = reader.IsDBNull(3) ? null : reader.GetGuid(3);
-            subagentConversation = reader.GetBoolean(4);
+            restartOnly = reader.GetBoolean(4);
         }
 
         const string replaySql = """
@@ -149,12 +152,20 @@ internal sealed class RunSteeringService(
         var known = providerPlugins.TryGet(providerType, out var descriptor);
         var canSteer = runStatus == "running" && known
             && descriptor!.Supports(ProviderCapabilities.RunSteering);
-        // A delegated child conversation accepts no direct user turns, so a
-        // request could not become its next turn; it keeps the restart policy.
-        if (!canSteer && replayDisposition is null && known && !subagentConversation
+        // Boundary steering needs an ordinary next turn to fall back to. A delegated
+        // child conversation accepts no direct user turns, and a scheduled
+        // invocation (or another isolated occurrence) owns its conversation's
+        // admission through the scheduler, so those keep the restart policy.
+        if (!canSteer && replayDisposition is null && known && !restartOnly
             && descriptor!.Supports(ProviderCapabilities.DeferredToolExecution)
             && !descriptor.Supports(ProviderCapabilities.RunSteering))
         {
+            // A request ID already used for a turn of this conversation belongs to that turn.
+            if (await ExistingTurnAsync(connection, transaction, conversationId, requestId, content,
+                    cancellationToken) is { } existing)
+                return existing.SameContent
+                    ? new(RunSteeringRequestStatus.NextTurn, conversationId, existing.RunId)
+                    : new(RunSteeringRequestStatus.ContentConflict, conversationId);
             if (await ExceedsBudgetAsync(connection, transaction, runId, content, cancellationToken))
                 return new(RunSteeringRequestStatus.TranscriptLimit, conversationId);
             await InsertRequestAsync(
@@ -232,6 +243,25 @@ internal sealed class RunSteeringService(
         if (clearedPendingQuestion)
             notificationBroadcaster.NotifyAttentionChanged(ownerUserId);
         return new(RunSteeringRequestStatus.Steered, conversationId);
+    }
+
+    private static async Task<(Guid RunId, bool SameContent)?> ExistingTurnAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid conversationId,
+        string requestId,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT id, request_content_sha256 IS NOT DISTINCT FROM sha256(convert_to(@content, 'UTF8'))
+            FROM runs WHERE conversation_id=@conversation AND request_id=@request_id;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("request_id", requestId);
+        command.Parameters.AddWithValue("content", content);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? (reader.GetGuid(0), reader.GetBoolean(1)) : null;
     }
 
     // Pending native and boundary requests, and reserved wake steering, share

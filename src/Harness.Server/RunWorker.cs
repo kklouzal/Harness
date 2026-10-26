@@ -1077,9 +1077,10 @@ internal sealed class RunWorker(
                             cancellationToken);
                         deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
                         deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
-                        throw new InvalidOperationException(finalStep
-                            ? RunStepLimit.TextualToolCallFailure(providerLabel, claim.StepLimit!.Value)
-                            : TextualToolCall.ExhaustedMessage(providerLabel, textualCall));
+                        throw finalStep
+                            ? await StepLimitFailureAsync(connectionString, claim,
+                                RunStepLimit.TextualToolCallFailure(providerLabel, claim.StepLimit!.Value), cancellationToken)
+                            : new InvalidOperationException(TextualToolCall.ExhaustedMessage(providerLabel, textualCall));
                     }
                     nonterminalNotice = TextualToolCall.Correction(textualCall);
                     nonterminalReceipt = messageId => $"textual_tool_call_correction:{messageId:D}";
@@ -1125,7 +1126,8 @@ internal sealed class RunWorker(
                 if (ledgerRefresh is not null) await ledgerRefresh.DisposeAsync();
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.AssistantContent,
-                    null, cancellationToken, voiceOutboxWakeSignal);
+                    null, cancellationToken, voiceOutboxWakeSignal,
+                    finalStep ? RunStepLimit.StopReason : null);
                 await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
                 return;
             }
@@ -1189,8 +1191,8 @@ internal sealed class RunWorker(
                 claim.OwnerUserId, claim.ConversationId);
             // The final step's calls are durable failed receipts; nothing runs.
             if (finalStep)
-                throw new InvalidOperationException(RunStepLimit.ToolCallsFailure(
-                    providerLabel, claim.StepLimit!.Value, acceptedCalls.Select(call => call.Call.Name)));
+                throw await StepLimitFailureAsync(connectionString, claim, RunStepLimit.ToolCallsFailure(
+                    providerLabel, claim.StepLimit!.Value, acceptedCalls.Select(call => call.Call.Name)), cancellationToken);
 
             var replays = acceptedCalls.Select(call => ToolCallReplay.Create(ProviderCall(call))).ToArray();
             messages.Add(HarnessMessage.Assistant(
@@ -5276,11 +5278,13 @@ internal sealed class RunWorker(
         AddActiveRunParameters(append, claim);
         append.Parameters.AddWithValue("addition", addition);
         append.Parameters.AddWithValue("maximum_message_bytes", ConversationWakeStore.MaximumMessageBytes);
-        return await append.ExecuteNonQueryAsync(cancellationToken) == 1;
+        if (await append.ExecuteNonQueryAsync(cancellationToken) == 1) return true;
+        await ConversationInputMutation.ClearAppendAsync(connection, transaction, cancellationToken);
+        return false;
     }
 
-    // Records the step-limit notice and the run's stop reason together, before the
-    // final provider call. A run that cannot record its notice stops explicitly.
+    // Records the step-limit notice before the final provider call. A run that
+    // cannot record its notice stops explicitly.
     private static async Task<string> PersistStepLimitNoticeAsync(
         string connectionString,
         RunClaim claim,
@@ -5290,15 +5294,15 @@ internal sealed class RunWorker(
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using (var stop = new NpgsqlCommand("""
-            UPDATE runs SET stop_reason=@stop_reason
+        await using (var runLock = new NpgsqlCommand("""
+            SELECT 1 FROM runs
             WHERE id=@run_id AND owner_user_id=@owner_user_id
-              AND conversation_id=@conversation_id AND status='running';
+              AND conversation_id=@conversation_id AND status='running'
+            FOR UPDATE;
             """, connection, transaction))
         {
-            AddActiveRunParameters(stop, claim);
-            stop.Parameters.AddWithValue("stop_reason", RunStepLimit.StopReason);
-            if (await stop.ExecuteNonQueryAsync(cancellationToken) != 1)
+            AddActiveRunParameters(runLock, claim);
+            if (await runLock.ExecuteScalarAsync(cancellationToken) is null)
                 throw new InvalidOperationException("Run was no longer active while recording its step limit.");
         }
         var appended = await AppendHarnessNoticeAsync(connection, transaction, claim,
@@ -5309,6 +5313,27 @@ internal sealed class RunWorker(
                 $"This run reached its step limit of {claim.StepLimit.Value} provider calls, and Harness could not " +
                 "record the final summary notice because the run's input message is at its size limit.");
         return notice;
+    }
+
+    // The final step-limit reply asked for tools: record why the run ends before
+    // the explicit failure that ends it.
+    private static async Task<InvalidOperationException> StepLimitFailureAsync(
+        string connectionString,
+        RunClaim claim,
+        string message,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var stop = new NpgsqlCommand("""
+            UPDATE runs SET stop_reason=@stop_reason
+            WHERE id=@run_id AND owner_user_id=@owner_user_id
+              AND conversation_id=@conversation_id AND status='running';
+            """, connection);
+        AddActiveRunParameters(stop, claim);
+        stop.Parameters.AddWithValue("stop_reason", RunStepLimit.StopReason);
+        await stop.ExecuteNonQueryAsync(cancellationToken);
+        return new InvalidOperationException(message);
     }
 
     internal static async Task<int> PersistPartialProviderTurnAsync(
@@ -5381,7 +5406,8 @@ internal sealed class RunWorker(
         string content,
         Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken,
-        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal,
+        string? stopReason = null)
     {
         const string insertSql = """
             INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
@@ -5395,7 +5421,8 @@ internal sealed class RunWorker(
             """;
         const string completeSql = """
             UPDATE runs
-            SET status = 'succeeded', completed_at = GREATEST(clock_timestamp(), started_at), error = NULL
+            SET status = 'succeeded', completed_at = GREATEST(clock_timestamp(), started_at), error = NULL,
+                stop_reason = @stop_reason
             WHERE id = @run_id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running';
             """;
@@ -5430,6 +5457,7 @@ internal sealed class RunWorker(
 
         await using (var complete = new NpgsqlCommand(completeSql, connection, transaction))
         {
+            complete.Parameters.Add("stop_reason", NpgsqlDbType.Text).Value = (object?)stopReason ?? DBNull.Value;
             complete.Parameters.AddWithValue("run_id", claim.Id);
             complete.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
             complete.Parameters.AddWithValue("conversation_id", claim.ConversationId);

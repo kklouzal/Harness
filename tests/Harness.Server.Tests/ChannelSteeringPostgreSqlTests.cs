@@ -98,6 +98,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("Refactor the parser\n\n[User steering follow-up]\n" + projected, await ScalarAsync<string>(cs,
                 "SELECT content FROM messages WHERE run_id=@id AND role='user'", run));
 
+            // The inbox copy of a delivered message is a duplicate of the run's input:
+            // storage governance prunes it like an admitted turn's payload.
+            await ExecuteAsync(cs, "UPDATE channel_inbound_events SET created_at=clock_timestamp() - interval '200 days', updated_at=clock_timestamp() WHERE id=@id", waiting.Id, owner.Id);
+            await new StorageGovernanceStore(cs, new WorkspaceSettings(Path.GetTempPath()), TimeProvider.System)
+                .PruneDuplicateChannelPayloadsAsync(token);
+            Assert.True(await ScalarAsync<bool>(cs,
+                "SELECT content IS NULL AND payload_pruned_at IS NOT NULL FROM channel_inbound_events WHERE id=@id", waiting.Id));
+
             // A run started elsewhere (here the Web: no channel origin) is not steered from
             // the channel; the message stays queued and becomes the next turn when it ends.
             await ExecuteAsync(cs, "UPDATE runs SET channel_origin_event_id=NULL WHERE id=@id", run, owner.Id);

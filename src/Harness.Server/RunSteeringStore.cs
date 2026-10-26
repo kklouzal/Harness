@@ -63,8 +63,10 @@ internal static class RunSteeringStore
         DECLARE
             ended record;
             pending record;
-            scope_kind text;
+            active_run uuid;
             owner_run uuid;
+            same_content boolean;
+            request_taken boolean;
             next_run uuid;
             next_message uuid;
         BEGIN
@@ -73,26 +75,41 @@ internal static class RunSteeringStore
             SELECT id, owner_user_id, conversation_id, execution_scope_id, status INTO ended
             FROM runs WHERE id=NEW.id;
             IF NOT FOUND OR ended.status IN ('queued','running') THEN RETURN NULL; END IF;
+            -- The ended run held the conversation's single active slot, and other
+            -- writers saw it active until this commit, so normally none exists.
+            -- Defensively, a run that is active anyway takes the requests at its
+            -- own boundary (or end) instead of failing this terminal transition.
+            SELECT id INTO active_run FROM runs
+            WHERE conversation_id=ended.conversation_id AND status IN ('queued','running') AND id<>ended.id;
             FOR pending IN
                 SELECT id, request_id, content FROM run_steering_requests
                 WHERE run_id=ended.id AND disposition='boundary' AND delivery_status='pending'
                 ORDER BY created_at, id FOR UPDATE
             LOOP
                 -- A client that already sent this request as an ordinary turn owns it.
-                SELECT id INTO owner_run FROM runs
+                -- The same ID with other content cannot claim it; the new turn then
+                -- carries no request ID rather than collide with that turn's.
+                SELECT id, request_content_sha256 IS NOT DISTINCT FROM sha256(convert_to(pending.content, 'UTF8'))
+                INTO owner_run, same_content FROM runs
                 WHERE owner_user_id=ended.owner_user_id AND conversation_id=ended.conversation_id
                   AND request_id=pending.request_id;
+                request_taken := owner_run IS NOT NULL;
+                IF NOT COALESCE(same_content, FALSE) THEN owner_run := NULL; END IF;
+                IF owner_run IS NULL AND active_run IS NOT NULL THEN
+                    UPDATE run_steering_requests moved SET run_id=active_run
+                    WHERE moved.id=pending.id AND NOT EXISTS (SELECT 1 FROM run_steering_requests taken
+                        WHERE taken.run_id=active_run AND taken.request_id=pending.request_id);
+                    CONTINUE;
+                END IF;
                 IF owner_run IS NULL AND next_run IS NULL THEN
-                    -- The ended run held the conversation's single active slot until
-                    -- this transaction; no other run can be active here.
                     next_run := gen_random_uuid();
                     next_message := gen_random_uuid();
-                    SELECT kind INTO scope_kind FROM execution_scopes WHERE id=ended.execution_scope_id;
+                    -- Acceptance admits only ordinary-scope, non-scheduled runs.
                     INSERT INTO runs (id, owner_user_id, conversation_id, request_id,
-                        request_content_sha256, request_resume_run_id, execution_scope_id, status)
-                    VALUES (next_run, ended.owner_user_id, ended.conversation_id, pending.request_id,
-                        sha256(convert_to(pending.content, 'UTF8')),
-                        CASE WHEN scope_kind='isolated' THEN ended.id END,
+                        request_content_sha256, execution_scope_id, status)
+                    VALUES (next_run, ended.owner_user_id, ended.conversation_id,
+                        CASE WHEN request_taken THEN NULL ELSE pending.request_id END,
+                        CASE WHEN request_taken THEN NULL ELSE sha256(convert_to(pending.content, 'UTF8')) END,
                         ended.execution_scope_id, 'queued');
                     INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
                     VALUES (next_message, ended.owner_user_id, ended.conversation_id, next_run, 0, 'user',
@@ -145,13 +162,15 @@ internal static class RunSteeringStore
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        Guid scopeId;
         await using (var run = new NpgsqlCommand("""
-            SELECT 1 FROM runs WHERE id=@run AND owner_user_id=@owner
+            SELECT execution_scope_id FROM runs WHERE id=@run AND owner_user_id=@owner
                 AND conversation_id=@conversation AND status='running' FOR UPDATE;
             """, connection, transaction))
         {
             AddRun(run, claim);
-            if (await run.ExecuteScalarAsync(cancellationToken) is null) return null;
+            if (await run.ExecuteScalarAsync(cancellationToken) is not Guid scope) return null;
+            scopeId = scope;
         }
         var pending = new List<(Guid Id, DateTime CreatedAt, string RequestId, string Content)>();
         await using (var select = new NpgsqlCommand("""
@@ -233,7 +252,11 @@ internal static class RunSteeringStore
             append.Parameters.AddWithValue("addition", Addition + request.Content);
             append.Parameters.AddWithValue("maximum", ConversationWakeStore.MaximumMessageBytes);
             // Keep order rather than skip ahead; what does not fit stays queued.
-            if (await append.ExecuteNonQueryAsync(cancellationToken) != 1) break;
+            if (await append.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                await ConversationInputMutation.ClearAppendAsync(connection, transaction, cancellationToken);
+                break;
+            }
             await using var mark = new NpgsqlCommand(request.Web is not null
                 ? """
                   UPDATE run_steering_requests SET delivery_status='delivered', delivered_at=clock_timestamp()
@@ -257,9 +280,10 @@ internal static class RunSteeringStore
             await transaction.RollbackAsync(cancellationToken);
             return null;
         }
-        // Delivered user input supersedes an open question, as for native steering.
+        // Delivered user input supersedes an open question of this run's scope, as
+        // for native steering and admitted turns.
         var cleared = await PendingUserQuestionStore.ClearAsync(connection, transaction,
-            claim.OwnerUserId, claim.ConversationId, null, cancellationToken);
+            claim.OwnerUserId, claim.ConversationId, null, cancellationToken, scopeId);
         await transaction.CommitAsync(cancellationToken);
         return new(string.Join("\n\n", delivered.Select(content => Addition.TrimStart('\n') + content)), cleared);
     }
