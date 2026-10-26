@@ -14,7 +14,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private static ChannelInboxWorker SteeringInboxWorker(DatabaseApplicationFactory factory) => new(
         factory.Services.GetRequiredService<ChannelInboxStore>(),
         factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-        factory.Services.GetRequiredService<IChannelConversationControl>(),
         factory.Services.GetRequiredService<ChannelCommandService>(),
         factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
         factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),

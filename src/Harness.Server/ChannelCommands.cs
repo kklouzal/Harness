@@ -1,23 +1,27 @@
 using Npgsql;
-using NpgsqlTypes;
 
+// Status is the inbox outcome: "admitted" (the command ran and replied) or "failed".
 internal sealed record ChannelCommandOutcome(
     bool Authorized,
     string Disposition,
-    string? Response);
+    string? Response,
+    string Status = "admitted");
 
-// Channel adapters translate native command syntax into an ingress kind. This
-// service owns the provider-neutral authorization and conversation operations.
-internal sealed class ChannelCommandService(
-    IConfiguration configuration,
-    ProviderAdapterCatalog providerAdapters,
-    RunCancellationCoordinator cancellationCoordinator,
-    AssistantDeltaBroadcaster broadcaster,
-    ChannelTypingWakeSignal typingWakeSignal,
-    ChannelActivityWakeSignal activityWakeSignal)
+// A text message that names a turn command: Turn is the expanded user turn to admit
+// instead of the text, or Failure is the reply that replaces it. Contention defers it.
+internal sealed record ChannelMessageCommand(
+    CommandTurn? Turn,
+    ChannelCommandOutcome? Failure,
+    ConversationTurnAdmissionStatus? Contention = null);
+
+// The channel surface of the command registry. Adapters translate native command
+// syntax into a generic `command` inbound event (control commands: name and optional
+// argument) or deliver "/name args" as message text (turn commands, templates); this
+// service owns the provider-neutral authorization and the mapping of results.
+internal sealed class ChannelCommandService(CommandRegistry registry)
 {
     private const string AuthorizedRouteSql = """
-        SELECT b.id, b.display_name, c.id, c.title, c.provider_id,
+        SELECT b.display_name, c.id, c.agent_id, ag.name,
                c.selected_model, c.reasoning_effort,
                p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
                p.request_timeout_seconds, p.enabled, p.display_order,
@@ -34,6 +38,8 @@ internal sealed class ChannelCommandService(
         INNER JOIN conversations c
           ON c.id=COALESCE(sc.conversation_id,b.conversation_id)
          AND c.owner_user_id=b.owner_user_id
+        INNER JOIN agents ag
+          ON ag.id=c.agent_id AND ag.owner_user_id=c.owner_user_id
         INNER JOIN providers p
           ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
         WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
@@ -50,371 +56,114 @@ internal sealed class ChannelCommandService(
           AND u.native_user_id=@user_id AND u.enabled
         """;
 
-    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
-        ?? throw new InvalidOperationException(
-            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-
     internal async Task<ChannelCommandOutcome> ExecuteAsync(
         ChannelInboundReceipt receipt,
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(receipt);
-        return receipt.Kind switch
+        if (receipt.Kind != "command" || receipt.CommandName is null)
+            throw new ArgumentOutOfRangeException(nameof(receipt), receipt.Kind,
+                "Unsupported channel command kind.");
+        var authority = new RouteAuthority(receipt);
+        var execution = await registry.ExecuteAsync(authority,
+            Request(receipt, receipt.CommandName, receipt.Content), cancellationToken, CommandKind.Control);
+        // An unknown name, arguments for a command without one, or a turn command sent
+        // as a control event is answered with help, as native argument errors are.
+        if (execution.Status is CommandExecutionStatus.Unknown or CommandExecutionStatus.ArgumentsRejected)
+            execution = await registry.ExecuteAsync(authority,
+                Request(receipt, "help", null), cancellationToken, CommandKind.Control);
+        return execution.Status switch
         {
-            "cancel" => await CancelAsync(receipt, cancellationToken),
-            "status" => await StatusAsync(receipt, cancellationToken),
-            "model" => await ModelAsync(receipt, cancellationToken),
-            "think" => await ThinkAsync(receipt, cancellationToken),
-            "help" => await HelpAsync(receipt, cancellationToken),
-            _ => throw new ArgumentOutOfRangeException(nameof(receipt), receipt.Kind,
-                "Unsupported channel command kind.")
+            CommandExecutionStatus.Denied => Denied(),
+            CommandExecutionStatus.Unavailable => new(true, "command_unavailable",
+                $"/{execution.Definition!.Name} is not available in this conversation."),
+            CommandExecutionStatus.Executed => Map(execution.Result!),
+            var status => throw new InvalidOperationException($"Unexpected command execution '{status}'.")
         };
     }
 
-    private async Task<ChannelCommandOutcome> HelpAsync(
+    // Null when the text is an ordinary message: it does not name a command, or names
+    // one that is not a turn command here (control names stay ordinary text, as before).
+    internal async Task<ChannelMessageCommand?> ResolveMessageAsync(
         ChannelInboundReceipt receipt,
         CancellationToken cancellationToken)
     {
-        if (await ReadAuthorizedRouteAsync(receipt, cancellationToken) is null)
-            return Denied();
-        return Completed("command_help",
-            "Harness commands\n" +
-            "/new — start a fresh conversation\n" +
-            "/stop or /cancel — stop the active response\n" +
-            "/model [exact-model-id] — show or select the model\n" +
-            "/think [level|default] — show or select the thinking level\n" +
-            "/status — show the current binding state\n" +
-            "/help — show this message");
-    }
-
-    private async Task<ChannelCommandOutcome> StatusAsync(
-        ChannelInboundReceipt receipt,
-        CancellationToken cancellationToken)
-    {
-        var route = await ReadAuthorizedRouteAsync(receipt, cancellationToken);
-        if (route is null) return Denied();
-        var runStatus = await ReadActiveRunStatusAsync(
-            route.OwnerUserId, route.ConversationId, cancellationToken) ?? "idle";
-        return Completed("command_status",
-            "Harness status\n" +
-            $"Conversation: {route.BindingDisplayName}\n" +
-            $"Provider: {route.Provider.Name}\n" +
-            $"Model: {route.SelectedModel}\n" +
-            $"Thinking: {DisplayReasoning(route.ReasoningEffort)}\n" +
-            $"Run: {runStatus}");
-    }
-
-    private async Task<ChannelCommandOutcome> ModelAsync(
-        ChannelInboundReceipt receipt,
-        CancellationToken cancellationToken)
-    {
-        var discovered = await ReadAuthorizedRouteAsync(receipt, cancellationToken);
-        if (discovered is null) return Denied();
-        if (!discovered.Provider.Enabled)
-            return Completed("command_provider_unavailable",
-                $"The selected Harness provider \"{discovered.Provider.Name}\" is disabled.");
-
-        var models = await TryListModelsAsync(discovered.Provider with
-        {
-            Model = receipt.Content ?? discovered.SelectedModel
-        }, cancellationToken);
-        if (models is null)
-            return Completed("command_provider_unavailable",
-                $"Current model: \"{discovered.SelectedModel}\". The provider model catalog is temporarily unavailable.");
-        if (receipt.Content is null)
-            return Completed("command_model_listed",
-                $"Current model: \"{discovered.SelectedModel}\". Available: {DisplayValues(models.Select(model => model.Id))}.");
-
-        var selected = models.SingleOrDefault(model => string.Equals(
-            model.Id, receipt.Content, StringComparison.Ordinal));
-        if (selected is null)
-            return Completed("command_model_rejected",
-                $"Unknown model \"{receipt.Content}\". Available: {DisplayValues(models.Select(model => model.Id))}.");
-
-        var outcome = await UpdateSelectionAsync(receipt, discovered, selected.Id,
-            null, cancellationToken);
-        return outcome switch
-        {
-            SelectionUpdateStatus.Updated => Completed("command_model_selected",
-                $"Harness model set to \"{selected.Id}\"; thinking {DisplayReasoning(null)}."),
-            SelectionUpdateStatus.Busy => Completed("command_conversation_busy",
-                "The Harness conversation is still running. Stop it or wait before changing models."),
-            SelectionUpdateStatus.Changed => Completed("command_selection_changed",
-                "The Harness provider or conversation changed while models were loading. Try /model again."),
-            _ => Denied()
-        };
-    }
-
-    private async Task<ChannelCommandOutcome> ThinkAsync(
-        ChannelInboundReceipt receipt,
-        CancellationToken cancellationToken)
-    {
-        var discovered = await ReadAuthorizedRouteAsync(receipt, cancellationToken);
-        if (discovered is null) return Denied();
-        if (!discovered.Provider.Enabled)
-            return Completed("command_provider_unavailable",
-                $"The selected Harness provider \"{discovered.Provider.Name}\" is disabled.");
-        var models = await TryListModelsAsync(
-            discovered.Provider with { Model = discovered.SelectedModel }, cancellationToken);
-        if (models is null)
-            return Completed("command_provider_unavailable",
-                $"Current thinking: {DisplayReasoning(discovered.ReasoningEffort)}. The provider model catalog is temporarily unavailable.");
-        var model = models.SingleOrDefault(item => string.Equals(
-            item.Id, discovered.SelectedModel, StringComparison.Ordinal));
-        if (model is null)
-            return Completed("command_model_unavailable",
-                $"The current model \"{discovered.SelectedModel}\" is no longer present in the provider catalog.");
-        var supported = model.SupportedReasoningEfforts ?? [];
-        if (receipt.Content is null)
-            return Completed("command_thinking_listed",
-                $"Current thinking: {DisplayReasoning(model.CanonicalReasoningEffort(discovered.ReasoningEffort))}. " +
-                $"Available: {(supported.Count == 0 ? "default only" : DisplayValues(supported.Append("default")))}.");
-
-        var requestedReasoning = model.CanonicalReasoningEffort(receipt.Content);
-        var reasoning = string.Equals(receipt.Content, "default", StringComparison.OrdinalIgnoreCase)
-            ? null
-            : supported.SingleOrDefault(value => string.Equals(
-                value, requestedReasoning, StringComparison.Ordinal));
-        if (reasoning is null
-            && !string.Equals(receipt.Content, "default", StringComparison.OrdinalIgnoreCase))
-            return Completed("command_thinking_rejected",
-                $"Unsupported thinking level \"{receipt.Content}\". Available: " +
-                $"{(supported.Count == 0 ? "default" : DisplayValues(supported.Append("default")))}.");
-
-        var outcome = await UpdateSelectionAsync(receipt, discovered,
-            discovered.SelectedModel, reasoning, cancellationToken);
-        return outcome switch
-        {
-            SelectionUpdateStatus.Updated => Completed("command_thinking_selected",
-                $"Harness thinking set to {DisplayReasoning(reasoning)}."),
-            SelectionUpdateStatus.Busy => Completed("command_conversation_busy",
-                "The Harness conversation is still running. Stop it or wait before changing thinking."),
-            SelectionUpdateStatus.Changed => Completed("command_selection_changed",
-                "The Harness provider or conversation changed while thinking levels were loading. Try /think again."),
-            _ => Denied()
-        };
-    }
-
-    private async Task<ChannelCommandOutcome> CancelAsync(
-        ChannelInboundReceipt receipt,
-        CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await LockOwnerAsync(connection, transaction, receipt.OwnerUserId, cancellationToken);
-        var route = await ReadAuthorizedRouteAsync(
-            receipt, connection, transaction, true, cancellationToken);
-        if (route is null) return Denied();
-
-        Guid? runId = null;
-        await using (var active = new NpgsqlCommand("""
-            SELECT id FROM runs
-            WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
-              AND status IN ('queued','running')
-            ORDER BY created_at, id LIMIT 1 FOR UPDATE;
-            """, connection, transaction))
-        {
-            active.Parameters.AddWithValue("owner_user_id", route.OwnerUserId);
-            active.Parameters.AddWithValue("conversation_id", route.ConversationId);
-            await using var reader = await active.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
-                runId = reader.GetGuid(0);
-        }
-        if (runId is null)
-        {
-            // An idle conversation can still have timers or detached jobs. Stop
-            // their authority without deleting results or stopping the processes.
-            await using var revoke = new NpgsqlCommand("""
-                UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch + 1
-                WHERE owner_user_id=@owner AND conversation_id=@conversation AND kind='ordinary';
-                """, connection, transaction);
-            revoke.Parameters.AddWithValue("owner", route.OwnerUserId);
-            revoke.Parameters.AddWithValue("conversation", route.ConversationId);
-            await revoke.ExecuteNonQueryAsync(cancellationToken);
-            await transaction.CommitAsync(cancellationToken);
-            return Completed("command_no_active_run",
-                "No Harness response is currently active. Pending autonomous follow-ups were stopped.");
-        }
-
-        var mutation = await RunCancellationPersistence.CancelInTransactionAsync(
-            connection, transaction, route.OwnerUserId, runId.Value, cancellationToken, suppressAutonomousWakes: true)
-            ?? throw new InvalidOperationException(
-                "The locked active channel run could not be cancelled.");
-        await transaction.CommitAsync(cancellationToken);
-        if (mutation.StartedAt is not null) cancellationCoordinator.Cancel(runId.Value);
-        broadcaster.NotifyDurableStateChanged(route.OwnerUserId, route.ConversationId);
-        broadcaster.Complete(route.OwnerUserId, route.ConversationId, runId.Value);
-        typingWakeSignal.Signal();
-        activityWakeSignal.Signal();
-        return Completed("command_run_cancelled", "Stopped the active Harness response.");
-    }
-
-    private async Task<SelectionUpdateStatus> UpdateSelectionAsync(
-        ChannelInboundReceipt receipt,
-        AuthorizedRoute discovered,
-        string model,
-        string? reasoning,
-        CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await LockOwnerAsync(connection, transaction, receipt.OwnerUserId, cancellationToken);
-        var current = await ReadAuthorizedRouteAsync(
-            receipt, connection, transaction, true, cancellationToken);
-        if (current is null) return SelectionUpdateStatus.Denied;
-        if (current.ConversationId != discovered.ConversationId
-            || current.Provider != discovered.Provider
-            || current.SelectedModel != discovered.SelectedModel
-            || current.ReasoningEffort != discovered.ReasoningEffort)
-            return SelectionUpdateStatus.Changed;
-        if (await HasActiveRunAsync(
-                connection, transaction, current.OwnerUserId,
-                current.ConversationId, cancellationToken))
-            return SelectionUpdateStatus.Busy;
-
-        await using var update = new NpgsqlCommand("""
-            UPDATE conversations SET
-                selected_model=@model, reasoning_effort=@reasoning
-            WHERE id=@conversation_id AND owner_user_id=@owner_user_id;
-            """, connection, transaction);
-        update.Parameters.AddWithValue("model", model);
-        update.Parameters.Add("reasoning", NpgsqlDbType.Text).Value =
-            (object?)reasoning ?? DBNull.Value;
-        update.Parameters.AddWithValue("conversation_id", current.ConversationId);
-        update.Parameters.AddWithValue("owner_user_id", current.OwnerUserId);
-        await update.ExecuteNonQueryAsync(cancellationToken);
-        await transaction.CommitAsync(cancellationToken);
-        broadcaster.NotifyDurableStateChanged(current.OwnerUserId, current.ConversationId);
-        return SelectionUpdateStatus.Updated;
-    }
-
-    private async Task<AuthorizedRoute?> ReadAuthorizedRouteAsync(
-        ChannelInboundReceipt receipt,
-        CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        return await ReadAuthorizedRouteAsync(
-            receipt, connection, null, false, cancellationToken);
-    }
-
-    private static async Task<AuthorizedRoute?> ReadAuthorizedRouteAsync(
-        ChannelInboundReceipt receipt,
-        NpgsqlConnection connection,
-        NpgsqlTransaction? transaction,
-        bool lockRows,
-        CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand(
-            AuthorizedRouteSql + (lockRows ? " FOR UPDATE OF b, c, p" : string.Empty),
-            connection, transaction);
-        AddRouteParameters(command, receipt);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return null;
-        return new(receipt.OwnerUserId, reader.GetGuid(0), reader.GetString(1),
-            reader.GetGuid(2), reader.GetString(3), reader.GetGuid(4),
-            reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6),
-            ProviderConfig.Read(reader, 7));
-    }
-
-    private async Task<IReadOnlyList<ProviderModel>?> TryListModelsAsync(
-        ProviderConfig provider,
-        CancellationToken cancellationToken)
-    {
-        try { return await providerAdapters.ListModelsAsync(provider, cancellationToken); }
-        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
-        {
+        if (receipt.Kind != "message" || receipt.ChannelMode != "text"
+            || !CommandNames.TryParseInvocation(receipt.Content, out var name, out var arguments)
+            || registry.FindBuiltIn(name) is { Kind: CommandKind.Control })
             return null;
+        if (arguments is { Length: > CommandNames.MaximumArgumentsLength })
+            return new(null, new(true, "command_arguments_rejected",
+                $"/{name} arguments exceed {CommandNames.MaximumArgumentsLength} characters.", "failed"));
+        var execution = await registry.ExecuteAsync(new RouteAuthority(receipt),
+            Request(receipt, name, arguments), cancellationToken, CommandKind.Turn);
+        switch (execution.Status)
+        {
+            case CommandExecutionStatus.Unknown:
+            case CommandExecutionStatus.Denied:
+                return null;
+            case CommandExecutionStatus.Unavailable:
+                return new(null, new(true, "command_unavailable",
+                    $"/{name} is not available in this conversation.", "failed"));
+            case CommandExecutionStatus.Executed when execution.Result!.Turn is { } turn:
+                return new(turn, null);
+            case CommandExecutionStatus.Executed when execution.Result!.Contention is { } contention:
+                return new(null, null, contention);
+            case CommandExecutionStatus.Executed:
+                return new(null, Map(execution.Result!) with { Status = "failed" });
+            default:
+                throw new InvalidOperationException($"Unexpected command execution '{execution.Status}'.");
         }
     }
 
-    private async Task<string?> ReadActiveRunStatusAsync(
-        Guid ownerUserId,
-        Guid conversationId,
-        CancellationToken cancellationToken)
+    private static CommandRequest Request(ChannelInboundReceipt receipt, string name, string? arguments) =>
+        new(name, arguments,
+            new(receipt.AccountId, receipt.Address, receipt.NativeUserId, receipt.EventKey),
+            receipt.EventKey);
+
+    private static ChannelCommandOutcome Map(CommandResult result) => result.Status switch
     {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT status FROM runs
-            WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
-              AND status IN ('queued','running')
-            ORDER BY created_at, id LIMIT 1;
-            """, connection);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        command.Parameters.AddWithValue("conversation_id", conversationId);
-        return (string?)await command.ExecuteScalarAsync(cancellationToken);
-    }
+        CommandStatus.Denied => Denied(),
+        CommandStatus.Failed => new(true, result.Disposition, result.Message, "failed"),
+        _ => new(true, result.Disposition, result.Message
+            ?? throw new InvalidOperationException("A completed channel command must reply."))
+    };
 
-    private static async Task<bool> HasActiveRunAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        Guid ownerUserId,
-        Guid conversationId,
-        CancellationToken cancellationToken)
+    private static ChannelCommandOutcome Denied() => new(false, "not_authorized", null);
+
+    // The exact binding route of the invoking native user (allowed, enabled, text mode).
+    private sealed class RouteAuthority(ChannelInboundReceipt receipt) : ICommandRouteAuthority
     {
-        await using var command = new NpgsqlCommand("""
-            SELECT EXISTS(SELECT 1 FROM runs
-              WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
-                AND status IN ('queued','running'));
-            """, connection, transaction);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        command.Parameters.AddWithValue("conversation_id", conversationId);
-        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+        public CommandSurface Surface => CommandSurface.Channel;
+
+        public async Task<CommandRoute?> ReadAsync(
+            NpgsqlConnection connection,
+            NpgsqlTransaction? transaction,
+            bool lockRows,
+            CancellationToken cancellationToken)
+        {
+            if (lockRows)
+            {
+                await using var owner = new NpgsqlCommand(
+                    "SELECT 1 FROM users WHERE id=@owner_user_id FOR UPDATE", connection, transaction);
+                owner.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
+                await owner.ExecuteScalarAsync(cancellationToken);
+            }
+            await using var command = new NpgsqlCommand(
+                AuthorizedRouteSql + (lockRows ? " FOR UPDATE OF b, c, p" : string.Empty),
+                connection, transaction);
+            command.Parameters.AddWithValue("account_id", receipt.AccountId);
+            command.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
+            command.Parameters.AddWithValue("conversation_kind", receipt.ConversationKind);
+            ChannelInboxStore.AddNullableText(command, "scope_id", receipt.Address.ScopeId);
+            command.Parameters.AddWithValue("conversation_id", receipt.Address.ConversationId);
+            ChannelInboxStore.AddNullableText(command, "thread_id", receipt.Address.ThreadId);
+            command.Parameters.AddWithValue("user_id", receipt.NativeUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            return new(receipt.OwnerUserId, reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
+                reader.GetString(0), ProviderConfig.Read(reader, 6), reader.GetString(4),
+                reader.IsDBNull(5) ? null : reader.GetString(5), IsSubagentChild: false);
+        }
     }
-
-    private static async Task LockOwnerAsync(
-        NpgsqlConnection connection,
-        NpgsqlTransaction transaction,
-        Guid ownerUserId,
-        CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand(
-            "SELECT 1 FROM users WHERE id=@owner_user_id FOR UPDATE", connection, transaction);
-        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        await command.ExecuteScalarAsync(cancellationToken);
-    }
-
-    private static void AddRouteParameters(
-        NpgsqlCommand command,
-        ChannelInboundReceipt receipt)
-    {
-        command.Parameters.AddWithValue("account_id", receipt.AccountId);
-        command.Parameters.AddWithValue("owner_user_id", receipt.OwnerUserId);
-        command.Parameters.AddWithValue("conversation_kind", receipt.ConversationKind);
-        ChannelInboxStore.AddNullableText(command, "scope_id", receipt.Address.ScopeId);
-        command.Parameters.AddWithValue("conversation_id", receipt.Address.ConversationId);
-        ChannelInboxStore.AddNullableText(command, "thread_id", receipt.Address.ThreadId);
-        command.Parameters.AddWithValue("user_id", receipt.NativeUserId);
-    }
-
-    private static string DisplayReasoning(string? value) =>
-        value is null ? "provider default" : $"\"{value}\"";
-
-    private static string DisplayValues(IEnumerable<string> values)
-    {
-        var listed = values.Take(20).Select(value => $"\"{value}\"").ToArray();
-        return listed.Length == 0 ? "none" : string.Join(", ", listed);
-    }
-
-    private static ChannelCommandOutcome Denied() =>
-        new(false, "not_authorized", null);
-
-    private static ChannelCommandOutcome Completed(string disposition, string response) =>
-        new(true, disposition, response);
-
-    private enum SelectionUpdateStatus { Updated, Denied, Busy, Changed }
-
-    private sealed record AuthorizedRoute(
-        Guid OwnerUserId,
-        Guid BindingId,
-        string BindingDisplayName,
-        Guid ConversationId,
-        string ConversationTitle,
-        Guid ProviderId,
-        string SelectedModel,
-        string? ReasoningEffort,
-        ProviderConfig Provider);
 }

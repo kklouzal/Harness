@@ -2,7 +2,7 @@ import { workspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
 
 export const WORKSPACE_NAVIGATION_KEY = 'harness.workspace-navigation.v1'
 
-export type SettingsSectionId = 'connections' | 'channels' | 'runtime' | 'storage' | 'web-search' | 'rules'
+export type SettingsSectionId = 'connections' | 'channels' | 'runtime' | 'storage' | 'web-search' | 'rules' | 'commands'
 export type SettingsRegistryId = 'providers' | 'channels'
 
 export type WorkspaceNavigation = {
@@ -17,7 +17,7 @@ export type WorkspaceNavigation = {
 type StorageReader = Pick<Storage, 'getItem'>
 type StorageWriter = Pick<Storage, 'setItem'>
 
-const settingsSections: readonly SettingsSectionId[] = ['connections', 'channels', 'runtime', 'storage', 'web-search', 'rules']
+const settingsSections: readonly SettingsSectionId[] = ['connections', 'channels', 'runtime', 'storage', 'web-search', 'rules', 'commands']
 const settingsRegistries: readonly SettingsRegistryId[] = ['providers', 'channels']
 
 function optionalId(value: unknown): string | null {

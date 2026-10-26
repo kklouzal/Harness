@@ -52,9 +52,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 conversation.AgentId, conversation.Id);
             var commands = factory.Services.GetRequiredService<ChannelCommandService>();
             var receipt = new ChannelInboundReceipt(
-                Guid.NewGuid(), owner.Id, accountId, "command:fixture", "think", "group",
+                Guid.NewGuid(), owner.Id, accountId, "command:fixture", "command", "group",
                 new("server", "channel", null), "allowed", "Allowed", "command-fixture",
-                "group", null, null, "text", null, [], [], 1, 0);
+                "group", null, null, "text", null, [], [], 1, 0, CommandName: "think");
 
             var thinkingList = await commands.ExecuteAsync(receipt, TestContext.Current.CancellationToken);
             Assert.Equal("command_thinking_listed", thinkingList.Disposition);
@@ -89,14 +89,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT reasoning_effort FROM conversations WHERE id=@id", conversation.Id));
             plugin.DiscoveredProviders.Clear();
 
-            var modelList = await commands.ExecuteAsync(receipt with { Kind = "model" },
+            var modelList = await commands.ExecuteAsync(receipt with { CommandName = "model" },
                 TestContext.Current.CancellationToken);
             Assert.Equal("command_model_listed", modelList.Disposition);
             Assert.Equal("secondary/model", Assert.Single(plugin.DiscoveredProviders).Model);
             plugin.DiscoveredProviders.Clear();
             foreach (var model in new[] { "configured-model", "secondary/model" })
             {
-                var changed = await commands.ExecuteAsync(receipt with { Kind = "model", Content = model },
+                var changed = await commands.ExecuteAsync(receipt with { CommandName = "model", Content = model },
                     TestContext.Current.CancellationToken);
                 Assert.Equal("command_model_selected", changed.Disposition);
                 Assert.Equal(model, Assert.Single(plugin.DiscoveredProviders).Model);

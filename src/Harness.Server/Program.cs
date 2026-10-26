@@ -145,6 +145,20 @@ builder.Services.AddSingleton<ChannelVoiceOutboxStore>();
 builder.Services.AddSingleton<ChannelVoiceIngressQueue>();
 builder.Services.AddSingleton<ChannelVoiceContextStore>();
 builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
+// One command registry for web and channels. Feature modules add commands with
+// AddSingleton<ICommandModule, ...>(); the interpolation policy is the deny-rule seam.
+builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
+builder.Services.AddSingleton<ICommandInterpolationPolicy, ToolPolicyCommandInterpolationPolicy>();
+builder.Services.AddSingleton<CommandInterpolationRunner>();
+builder.Services.AddSingleton(sp => new CommandExecutionRoots(
+    new Lazy<ExecutionRootResolver>(sp.GetRequiredService<ExecutionRootResolver>)));
+builder.Services.AddSingleton<CommandTemplateStore>();
+builder.Services.AddSingleton<CommandTemplateExpander>();
+builder.Services.AddSingleton<CommandTemplateCatalog>();
+builder.Services.AddSingleton<CommandRegistry>();
+// Read when a bridge starts: adapter discovery at startup must not build the registry graph.
+builder.Services.AddSingleton(sp => new Lazy<ChannelNativeCommandSet>(
+    () => sp.GetRequiredService<CommandRegistry>().NativeChannelCommands));
 builder.Services.AddSingleton<ChannelCommandService>();
 builder.Services.AddSingleton<CloakRuntimeControl>();
 builder.Services.AddSingleton<CloakRuntimeHost>();
@@ -478,6 +492,7 @@ app.MapPut("/api/settings", async (
 });
 
 app.MapHarnessFeatures();
+app.MapCommandEndpoints();
 app.MapToolCallDetails();
 app.MapGoalLedger();
 app.MapSkills();

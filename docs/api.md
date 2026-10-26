@@ -260,6 +260,19 @@ Rule semantics, defaults and `.harness/rules` are described in [Execution](execu
 | `GET /api/agents/{agentId}/memory-wiki/page` | `path` | Read an owned normalized Wiki path; no direct mutation. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs) |
 | `GET /api/agents/{agentId}/memory-wiki/pages/{pageId}` | — | Read an owned Wiki page by stable identity. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs) |
 
+### Commands and templates
+
+Command semantics, template format, precedence and expansion are in [Commands and templates](commands.md).
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/commands` | `conversation_id` (required owned conversation UUID) | `{ commands: [{ name, description, argumentHint, source, kind, aliases, path }], diagnostics: [{ source, path, name, severity, message }] }`: the built-ins (registry order) and effective templates (by name) available in that conversation. `source` is `builtin`, `global`, `workspace`, `opencode` or `claude`; `kind` is `control` or `turn`; diagnostics list invalid, ignored and shadowed template files. `400` without a valid ID, `404` for a missing or foreign conversation. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `POST /api/conversations/{conversationId}/commands` | `{ name, arguments?, requestId? }`; name or alias without `/`; arguments trimmed, at most 4,000 characters | `{ command, outcome, disposition, tone, message, conversation, turn }`. `200` `outcome: "reply"` for control results (soft failures included, with `tone` `info`/`success`/`warning`/`error`; `conversation` is the updated selection after `/model`/`/think`); `202` `"turn"` with the admitted `{ message, run }` (and the updated conversation when a template switched the model); `201` `"conversation"` for `/new`; `202` `"conversation"` with the new conversation and its turn for `agent`/`subagent` templates. `400` invalid body or arguments for a command without one (`command_arguments_rejected`); `404` conversation, or `unknown_command`; `409` `command_unavailable`, turn-admission codes as for `/turns` (`conversation_busy`, ...) or `selection_changed`; `422` with `code` `command_template_invalid`, `command_interpolation_denied`, `command_interpolation_failed`, `command_expansion_too_large`, `command_model_unavailable` or `command_agent_unavailable`. A `requestId` that already admitted a turn returns it without running the command again. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `GET /api/command-templates` | — | The owner's global templates by name: `[{ id, name, content, revision, description, argumentHint, agent, model, subagent, createdAt, updatedAt }]`. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `POST /api/command-templates` | `{ name, content }` | `201` validated template (content at most 32 KiB, parsed strictly); `400` with the parse diagnostic; `409` `command_name_reserved` (built-in name or alias), `command_name_conflict` or `command_template_limit` (200). | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `PUT /api/command-templates/{templateId}` | `{ name, content, expectedRevision }` | Revision-checked replacement (`revision` + 1); `409` `stale_revision`, reserved or conflicting names; `404` missing or foreign. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `DELETE /api/command-templates/{templateId}` | `expectedRevision` query | `204`; `409` `stale_revision`; `404` missing or foreign. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+
 ### Channels and voice
 
 | Method and path | Input | Behavior | Source |

@@ -1114,7 +1114,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var worker = new ChannelInboxWorker(
                 inbox,
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-                factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
                 factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
@@ -1472,7 +1471,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var inboxWorker = new ChannelInboxWorker(
                 inbox,
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-                factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
                 factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
@@ -1692,7 +1690,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var inboxWorker = new ChannelInboxWorker(
                 inbox,
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-                factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
                 factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
@@ -1868,7 +1865,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var worker = new ChannelInboxWorker(
                 inbox,
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-                factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
                 factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
@@ -2071,7 +2067,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var worker = new ChannelInboxWorker(
                 inbox,
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-                factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
                 factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
@@ -2087,7 +2082,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 System.Text.Json.JsonSerializer.SerializeToElement(new { }));
             var command = Envelope("new-1", "allowed", null) with
             {
-                Kind = "start_fresh"
+                Kind = "command",
+                CommandName = "new"
             };
             await inbox.ReceiveAsync(account, command, CancellationToken.None);
             var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
@@ -2133,7 +2129,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var worker = new ChannelInboxWorker(
                 inbox,
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-                factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
                 factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
@@ -2156,7 +2151,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT run_id FROM channel_inbound_events WHERE id=@id", message.Id);
 
             await inbox.ReceiveAsync(account,
-                Envelope("status", "allowed", null) with { Kind = "status" },
+                Envelope("status", "allowed", null) with { Kind = "command", CommandName = "status" },
                 CancellationToken.None);
             var status = Require(await inbox.ClaimAsync(CancellationToken.None));
             await worker.ProcessAsync(status, CancellationToken.None);
@@ -2164,7 +2159,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT disposition FROM channel_inbound_events WHERE id=@id", status.Id));
 
             await inbox.ReceiveAsync(account,
-                Envelope("denied-command", "stranger", null) with { Kind = "help" },
+                Envelope("denied-command", "stranger", null) with { Kind = "command", CommandName = "help" },
                 CancellationToken.None);
             var denied = Require(await inbox.ClaimAsync(CancellationToken.None));
             await worker.ProcessAsync(denied, CancellationToken.None);
@@ -2172,7 +2167,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT status FROM channel_inbound_events WHERE id=@id", denied.Id));
 
             await inbox.ReceiveAsync(account,
-                Envelope("cancel", "allowed", null) with { Kind = "cancel" },
+                Envelope("cancel", "allowed", null) with { Kind = "command", CommandName = "cancel" },
                 CancellationToken.None);
             var cancel = Require(await inbox.ClaimAsync(CancellationToken.None));
             await worker.ProcessAsync(cancel, CancellationToken.None);
@@ -2182,7 +2177,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT disposition FROM channel_inbound_events WHERE id=@id", cancel.Id));
 
             await inbox.ReceiveAsync(account,
-                Envelope("model", "allowed", "alternate-model") with { Kind = "model" },
+                Envelope("model", "allowed", "alternate-model") with { Kind = "command", CommandName = "model" },
                 CancellationToken.None);
             var model = Require(await inbox.ClaimAsync(CancellationToken.None));
             await worker.ProcessAsync(model, CancellationToken.None);
@@ -2192,7 +2187,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT selected_model FROM conversations WHERE id=@id", conversation.Id));
 
             await inbox.ReceiveAsync(account,
-                Envelope("think", "allowed", "default") with { Kind = "think" },
+                Envelope("think", "allowed", "default") with { Kind = "command", CommandName = "think" },
                 CancellationToken.None);
             var think = Require(await inbox.ClaimAsync(CancellationToken.None));
             await worker.ProcessAsync(think, CancellationToken.None);
@@ -2232,7 +2227,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var worker = new ChannelInboxWorker(
                 inbox,
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-                factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
                 factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
@@ -2273,7 +2267,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
             var command = Envelope("post-a-new", "allowed", null) with
             {
-                Kind = "start_fresh",
+                Kind = "command",
+                CommandName = "new",
                 Address = new("server", "channel", "post-a")
             };
             await inbox.ReceiveAsync(account, command, CancellationToken.None);
@@ -2333,7 +2328,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var worker = new ChannelInboxWorker(
                 inbox,
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-                factory.Services.GetRequiredService<IChannelConversationControl>(),
                 factory.Services.GetRequiredService<ChannelCommandService>(),
                 attachmentIngress,
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
@@ -3483,7 +3477,6 @@ public sealed partial class ChannelTransportPostgreSqlTests
         ChannelAttachmentIngressService? attachmentIngress = null) => new(
         inbox,
         factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
-        factory.Services.GetRequiredService<IChannelConversationControl>(),
         factory.Services.GetRequiredService<ChannelCommandService>(),
         attachmentIngress ?? factory.Services.GetRequiredService<ChannelAttachmentIngressService>(),
         factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),

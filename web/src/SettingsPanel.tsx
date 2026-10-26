@@ -3,6 +3,7 @@ import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
 import { RulesSettings } from './RulesSettings.tsx'
+import { CommandTemplateSettings } from './CommandTemplateSettings.tsx'
 import { SkillModeSettings } from './SkillModeSettings.tsx'
 import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength, providerAccountDetails } from './providerAuth.ts'
 import {
@@ -92,6 +93,10 @@ function SettingsRail({ settings, channelSettings }: { settings: SettingsControl
       </button>
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'rules' ? 'true' : undefined} onClick={() => openSettingsSection('rules')} type="button">
         <span><strong>Rules</strong><small>Tool, shell and path deny rules</small></span>
+        <span className="row-arrow" aria-hidden="true">›</span>
+      </button>
+      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'commands' ? 'true' : undefined} onClick={() => openSettingsSection('commands')} type="button">
+        <span><strong>Commands</strong><small>Slash-command templates</small></span>
         <span className="row-arrow" aria-hidden="true">›</span>
       </button>
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'storage' ? 'true' : undefined} onClick={() => openSettingsSection('storage')} type="button">
@@ -188,6 +193,7 @@ function SettingsContent({ settings, channelSettings }: { settings: SettingsCont
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && channelSettings.detail}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'web-search' && <WebSearchSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'rules' && <RulesSettings agents={settings.agents} />}
+        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'commands' && <CommandTemplateSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'runtime' && <RuntimeSettingsForm settings={settings} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'storage' && <StorageGovernanceCard settings={settings} />}
       </WorkspaceBody>

@@ -493,7 +493,14 @@ internal sealed record ChannelInboundEnvelope(
     ChannelNativeReply? RepliedTo = null,
     IReadOnlyList<ChannelMentionTarget>? Mentions = null,
     IReadOnlyList<ChannelAttachmentReference>? Attachments = null,
-    Guid? QuestionId = null);
+    Guid? QuestionId = null,
+    string? CommandName = null);
+
+internal static class ChannelCommandArgument
+{
+    // Native command options are short; turn commands with long text arrive as messages.
+    internal const int MaximumLength = 500;
+}
 
 internal static class ChannelInboundContract
 {
@@ -505,9 +512,13 @@ internal static class ChannelInboundContract
             throw new ChannelProtocolException("Channel adapter returned an invalid question correlation.");
         var eventKey = ChannelManagementValidation.ValidateRequiredText(
             input.EventKey, "Channel event key", 500);
-        if (input.Kind is not ("message" or "start_fresh" or "cancel" or "status"
-                or "model" or "think" or "help"))
+        // Commands are one generic kind: the adapter names the command and passes its
+        // optional single argument; the registry decides what the name means.
+        if (input.Kind is not ("message" or "command"))
             throw new ChannelProtocolException("Channel adapter returned an unknown event kind.");
+        if (input.Kind == "command" != (input.CommandName is not null)
+            || input.CommandName is not null && !CommandNames.IsValid(input.CommandName))
+            throw new ChannelProtocolException("Channel adapter returned an invalid command name.");
         if (input.ConversationKind is not ("direct" or "group"))
             throw new ChannelProtocolException(
                 "Channel adapter returned an unknown conversation kind.");
@@ -528,14 +539,12 @@ internal static class ChannelInboundContract
             input.NativeUserDisplayName, "Native user display name", 500);
         var groupId = ChannelManagementValidation.ValidateOptionalText(
             input.NativeGroupId, "Native group ID", 500);
-        var acceptsArgument = input.Kind is "model" or "think";
         if (input.Content is not null && !TextBounds.IsPersistable(input.Content)
             || input.Kind == "message"
             && (string.IsNullOrWhiteSpace(input.Content) || input.Content.Length > 20_000)
-            || !acceptsArgument && input.Kind != "message" && input.Content is not null
-            || acceptsArgument && input.Content is { Length: > 500 }
-            || acceptsArgument && input.Content is not null
-                && (string.IsNullOrWhiteSpace(input.Content)
+            || input.Kind == "command" && input.Content is not null
+                && (input.Content.Length > ChannelCommandArgument.MaximumLength
+                    || string.IsNullOrWhiteSpace(input.Content)
                     || input.Content != input.Content.Trim()))
             throw new ChannelProtocolException("Channel adapter returned invalid event content.");
         if (input.OccurredAt?.Kind == DateTimeKind.Unspecified)
