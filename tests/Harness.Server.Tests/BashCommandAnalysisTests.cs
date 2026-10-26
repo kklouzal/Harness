@@ -108,6 +108,7 @@ public sealed class BashCommandAnalysisTests
     // Long options whose value is the next word must not be mistaken for the real command.
     [InlineData("timeout --signal KILL 5 rm -rf .", "rm -rf .")]
     [InlineData("timeout --kill-after 1 5 rm -rf .", "rm -rf .")]
+    [InlineData("timeout --sig KILL 5 rm -rf .", "rm -rf .")]
     [InlineData("nice --adjustment 5 rm -rf .", "rm -rf .")]
     [InlineData("stdbuf --output L rm -rf .", "rm -rf .")]
     [InlineData("ionice --class 2 rm -rf .", "rm -rf .")]
@@ -168,6 +169,14 @@ public sealed class BashCommandAnalysisTests
         // A definition without expansion enabled is not opaque (aliases do not expand then).
         Assert.DoesNotContain(Analyze("alias ll='ls -la'; ll").Opaque,
             opaque => opaque.Construct == "alias expansion enabled");
+    }
+
+    [Fact]
+    public void TheBracketTestCommandIsNotAGlobCommandName()
+    {
+        var analysis = Analyze("[ -f a ] && make; [ \"$x\" = y ] || exit 1");
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains("make", Commands(analysis));
     }
 
     [Fact]

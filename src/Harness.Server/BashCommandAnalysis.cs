@@ -770,7 +770,10 @@ internal sealed class BashCommandAnalyzer
             {
                 var equals = literal.IndexOf('=');
                 var name = equals >= 0 ? literal[..equals] : literal;
-                index += equals < 0 && longValued.Contains(name) ? 2 : 1;
+                // GNU getopt_long also accepts an unambiguous prefix (--sig for --signal).
+                var takesValue = longValued.Contains(name)
+                    || (name.Length > 2 && longValued.Any(option => option.StartsWith(name, StringComparison.Ordinal)));
+                index += equals < 0 && takesValue ? 2 : 1;
                 continue;
             }
             if (char.IsAsciiDigit(literal[1])) { index++; continue; } // nice -10
