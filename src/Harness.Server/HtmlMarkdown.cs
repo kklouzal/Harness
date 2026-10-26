@@ -29,28 +29,11 @@ internal static class HtmlMarkdown
         var (root, rootIsPage) = SelectRoot(parsed.Root);
         var writer = new MarkdownWriter(maxChars);
         new Walker(baseUrl, writer, token, rootIsPage).Children(root);
-        var markdown = Sanitize(writer.ToString());
+        // Fetched text is external data: repair NUL and malformed UTF-16 (for example a
+        // lone-surrogate numeric reference) so it is persistable model input.
+        var markdown = TextBounds.Repair(writer.ToString());
         return new(markdown, parsed.Title, parsed.Truncated || writer.Truncated,
             LittleText: markdown.Length < 200 && parsed.HasScripts);
-    }
-
-    // Fetched text is external data: repair NUL and malformed UTF-16 (for example a
-    // lone-surrogate numeric reference) so it is persistable model input.
-    internal static string Sanitize(string value)
-    {
-        if (TextBounds.IsPersistable(value)) return value;
-        var result = new StringBuilder(value.Length);
-        for (var index = 0; index < value.Length; index++)
-        {
-            var character = value[index];
-            if (char.IsHighSurrogate(character) && index + 1 < value.Length && char.IsLowSurrogate(value[index + 1]))
-            {
-                result.Append(character).Append(value[++index]);
-                continue;
-            }
-            result.Append(character == '\0' || char.IsSurrogate(character) ? '�' : character);
-        }
-        return result.ToString();
     }
 
     private sealed class Node(string? tag)
@@ -240,7 +223,7 @@ internal static class HtmlMarkdown
                 if (name == "title" && _title is null && !_open.Any(open => open.Tag == "svg"))
                 {
                     var title = Collapse(WebUtility.HtmlDecode(html[position..close.ContentEnd]));
-                    if (title.Length > 0) _title = Sanitize(TextBounds.Truncate(title, MaxTitleLength));
+                    if (title.Length > 0) _title = TextBounds.Repair(TextBounds.Truncate(title, MaxTitleLength));
                 }
                 return close.Next;
             }

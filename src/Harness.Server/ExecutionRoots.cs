@@ -218,7 +218,8 @@ internal static class ExecutionRootLayout
             : null;
     }
 
-    private static bool IsCanonicalGuid(string text) =>
+    // A layout ID component: the lower-case hyphenated form, exactly as the layout writes it.
+    internal static bool IsCanonicalGuid(string text) =>
         Guid.TryParseExact(text, "D", out var value) && value.ToString("D") == text;
 }
 

@@ -96,11 +96,11 @@ internal sealed record ExecSandboxPolicy(
         if (!IsCanonicalAbsolute(workspace)) return null;
         var segments = workspace.Split('/');
         int projectIndex;
-        if (segments.Length >= 4 && segments[^2] == ExecutionRootLayout.ProjectsDirectory && IsCanonicalGuid(segments[^1]))
+        if (segments.Length >= 4 && segments[^2] == ExecutionRootLayout.ProjectsDirectory && ExecutionRootLayout.IsCanonicalGuid(segments[^1]))
             projectIndex = segments.Length - 1;
         else if (segments.Length >= 6 && segments[^4] == ExecutionRootLayout.ProjectsDirectory
-                 && IsCanonicalGuid(segments[^3]) && segments[^2] == ExecutionRootLayout.WorktreesDirectory
-                 && IsCanonicalGuid(segments[^1]))
+                 && ExecutionRootLayout.IsCanonicalGuid(segments[^3]) && segments[^2] == ExecutionRootLayout.WorktreesDirectory
+                 && ExecutionRootLayout.IsCanonicalGuid(segments[^1]))
             projectIndex = segments.Length - 3;
         else
             return null;
@@ -118,9 +118,6 @@ internal sealed record ExecSandboxPolicy(
     private static bool IsCanonicalAbsolute(string path) =>
         path.Length is > 1 and < 4096 && path[0] == '/' && path[^1] != '/' && TextBounds.IsPersistable(path)
         && path[1..].Split('/').All(segment => segment is not ("" or "." or ".."));
-
-    private static bool IsCanonicalGuid(string text) =>
-        Guid.TryParseExact(text, "D", out var value) && value.ToString("D") == text;
 }
 
 /// <summary>A sidecar-prepared root: where commands start, and the policy that confines them.</summary>
