@@ -90,4 +90,4 @@ Database-backed tests require the **isolated `harness_test` database**, never th
 
 Prior implementation proposals, incident records, deployment logs, and original documentation snapshots are preserved in the [indexed documentation archive](review/documentation-history/README.md). They are historical evidence, **not** additional active instructions or proof that the present source passed those earlier tests. The [review index](review/README.md) identifies package verification and historical reports; their checksums and test results apply only to the revisions each report names.
 
-Brave-backed [`web_search`](docs/web-search.md) is available to parent and child agents after configuration in **Settings → Web Search**. Search starts disabled; the key stays in server-only state.
+Brave-backed [`web_search`](docs/web-search.md) is available to parent and child agents after configuration in **Settings → Web Search**. Search starts disabled; the key stays in server-only state. [`web_fetch`](docs/web-fetch.md) reads one public page as markdown or text without configuration; private, loopback and link-local destinations are refused.

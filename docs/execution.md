@@ -8,6 +8,7 @@
 | Independent long-running command | `exec` with `background: true`; a durable job and later result, not a detached foreground descendant. |
 | Program requiring stdin/terminal state | `exec_interactive`; a PTY owned by the current run. |
 | Browser work across turns | `playwright_page`; conversation-scoped managed browser, subject to idle expiry. |
+| Read one public web page as text | `web_fetch`; Core-executed, private-network guarded, no browser or JavaScript ([Web Fetch](web-fetch.md)). |
 | Files | `file_list`, `file_search`, `file_read`, `file_create`, `file_edit`; confined to the agent workspace. |
 | Scheduled independent work | `cron_list` / `cron_edit` or the Cron UI. |
 | Resume this work after a delay | `yield_until`; persist a wake and end the current turn. |
@@ -49,7 +50,7 @@ reclaimed by a periodic scan or mistaken for persistent execution authority.
 
 ## Output and file operations
 
-Foreground stdout/stderr have separate 65,536-byte inline previews. Exact captured bytes that exceed the inline representation are spilled to `.harness/exec-output/<execution-id>/`; the result provides a deterministic marker/path and counts. UTF-8 replacement in a readable preview is not proof of original binary identity. Read the spill or use binary file modes when exact bytes matter. A spill failure is explicit rather than a successful truncated result.
+Foreground stdout/stderr have separate 65,536-byte inline previews. Exact captured bytes that exceed the inline representation are spilled to `.harness/exec-output/<execution-id>/{stdout,stderr}.log`; the result provides a deterministic marker/path and counts. A truncated preview keeps the start and the end of the stream around one omitted-middle marker. The tail gets three quarters of the text budget, because build/test output usually ends with the decisive error or summary; the head keeps the opening context and first reported failure. The marker is `[... N bytes (L line breaks) omitted from byte offset O of T; full output saved at <path> ...]`, followed on the next line by the `[HARNESS_SPILL path=<path> offset=0 total_bytes=T]` integrity sentinel that compaction preserves. Offsets and counts are raw captured bytes, and line breaks are the `\n` bytes in the omitted range, so `tail -c +$((O+1)) <path> | head -c N` reads exactly the omitted part. Both cuts fall on UTF-8 scalar boundaries. UTF-8 replacement in a readable preview is not proof of original binary identity. Read the spill or use binary file modes when exact bytes matter. A spill failure is explicit rather than a successful truncated result: the marker then ends `full output was not preserved ...]` with no path or sentinel, and the result carries the stream's `*_spill_error`. Background jobs write complete logs instead; `exec_status` returns their tails (below).
 
 The isolated runtime tracks foreground commands by agent/run/tool ID and the
 recovered runtime generation, using the same protected native proof authority as

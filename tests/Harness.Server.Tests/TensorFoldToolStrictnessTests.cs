@@ -10,7 +10,7 @@ public sealed class TensorFoldToolStrictnessTests
     // A future caller may require strict even when the producer must refuse it.
     private static readonly HashSet<string> RuntimeValidated =
     [
-        "exec", "playwright_page", "web_search", "exec_interactive", "exec_history", "context_compact",
+        "exec", "playwright_page", "web_search", "web_fetch", "exec_interactive", "exec_history", "context_compact",
         "file_list", "file_search", "file_read", "file_edit", "file_create", "attach_file", "tts",
         "image_generate", "media_view", "skill_lookup", "memory_search", "memory_edit", "cron_edit",
         "yield_until", "ask_user", "subagent_create"
@@ -72,7 +72,7 @@ public sealed class TensorFoldToolStrictnessTests
             Assert.Equal(parent.RequiresStrictArguments, tool.RequiresStrictArguments);
             Assert.Equal(!RuntimeValidated.Contains(tool.Name), tool.RequiresStrictArguments);
         }
-        Assert.Equal(child ? 20 : 22, tools.Count(tool => !tool.RequiresStrictArguments));
+        Assert.Equal(child ? 21 : 23, tools.Count(tool => !tool.RequiresStrictArguments));
     }
 
     [Theory]

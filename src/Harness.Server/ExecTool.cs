@@ -838,7 +838,13 @@ internal static class ExecTool
         string fileName,
         Func<WorkspaceFileSystem.DirectoryHandle, FileStream>? spillFactory = null) : IDisposable
     {
+        // The head keeps the first maxBytes bytes (the whole stream when it fits). Once the
+        // stream exceeds maxBytes, a ring of the same size keeps the latest bytes so the
+        // preview can show both ends; the spill file remains the exact complete record.
         private readonly MemoryStream _bytes = new(maxBytes);
+        private byte[]? _tail;
+        private int _tailNext;
+        private long _lineBreaks;
         private FileStream? _spill;
         private long _byteCount;
         private string? _spillError;
@@ -863,10 +869,17 @@ internal static class ExecTool
                     }
 
                     _byteCount += read;
+                    _lineBreaks += buffer.AsSpan(0, read).Count((byte)'\n');
                     var remaining = maxBytes - (int)_bytes.Length;
                     if (remaining > 0)
                     {
                         _bytes.Write(buffer, 0, Math.Min(remaining, read));
+                    }
+
+                    if (_byteCount > maxBytes)
+                    {
+                        var headPart = Math.Clamp(remaining, 0, read);
+                        AppendTail(buffer.AsSpan(headPart, read - headPart));
                     }
 
                     if (_byteCount > maxBytes && _spill is null && _spillError is null)
@@ -978,26 +991,13 @@ internal static class ExecTool
                 }
             }
 
-            if (_spillError is null)
-            {
-                var marker =
-                    $"\n[HARNESS_SPILL path={RelativePath} offset=0 total_bytes={_byteCount}]";
-                return new StreamResult(
-                    PreviewWithMarker(bytes, marker),
-                    _byteCount,
-                    true,
-                    true,
-                    RelativePath,
-                    null);
-            }
-
-            const string failedMarker = "\n[inline output truncated; full output was not preserved]";
+            var spillPath = _spillError is null ? RelativePath : null;
             return new StreamResult(
-                PreviewWithMarker(bytes, failedMarker),
+                HeadAndTailPreview(bytes, spillPath),
                 _byteCount,
                 true,
-                false,
-                null,
+                spillPath is not null,
+                spillPath,
                 _spillError);
         }
 
@@ -1094,15 +1094,115 @@ internal static class ExecTool
             return builder.ToString();
         }
 
-        private string PreviewWithMarker(ReadOnlySpan<byte> bytes, string marker)
+        private void AppendTail(ReadOnlySpan<byte> overflow)
         {
-            var markerBytes = Encoding.UTF8.GetByteCount(marker);
-            if (markerBytes > maxBytes)
+            if (_tail is null)
             {
-                throw new InvalidOperationException("Exec output marker exceeded the inline output limit.");
+                // First overflow: the head holds exactly the first maxBytes bytes.
+                _tail = new byte[maxBytes];
+                _bytes.GetBuffer().AsSpan(0, maxBytes).CopyTo(_tail);
+                _tailNext = 0;
             }
 
-            return DecodeUtf8Prefix(bytes, maxBytes - markerBytes, sourceComplete: false, out _) + marker;
+            if (overflow.Length >= maxBytes)
+            {
+                overflow[^maxBytes..].CopyTo(_tail);
+                _tailNext = 0;
+                return;
+            }
+
+            var first = Math.Min(maxBytes - _tailNext, overflow.Length);
+            overflow[..first].CopyTo(_tail.AsSpan(_tailNext));
+            overflow[first..].CopyTo(_tail);
+            _tailNext = (_tailNext + overflow.Length) % maxBytes;
+        }
+
+        // Builds head + omitted-middle marker + tail within maxBytes UTF-8 bytes. Build
+        // and test output usually ends with the decisive error or summary, so the tail
+        // gets three quarters of the text budget; the head keeps the command's opening
+        // context and the first reported failure. The marker reserve uses the widest
+        // possible numbers, so the final marker can never push the preview over budget.
+        private string HeadAndTailPreview(byte[] head, string? spillPath)
+        {
+            var (tail, tailOffset) = _tail is null
+                ? (head, 0L)
+                : (Linearize(_tail, _tailNext), _byteCount - maxBytes);
+            var reserve = Encoding.UTF8.GetByteCount(
+                OmissionMarker(_byteCount, _byteCount, _byteCount, spillPath));
+            if (reserve >= maxBytes)
+                throw new InvalidOperationException("Exec output marker exceeded the inline output limit.");
+
+            var available = maxBytes - reserve;
+            var headText = DecodeUtf8Prefix(head, available / 4, sourceComplete: false, out var headEnd);
+            var tailText = DecodeUtf8Suffix(
+                tail, available - Encoding.UTF8.GetByteCount(headText),
+                alignStart: tailOffset > 0, out var tailIndex);
+            var tailStart = tailOffset + tailIndex;
+            if (tailStart < headEnd)
+                throw new InvalidOperationException("Exec output head and tail previews overlapped.");
+
+            var omittedLineBreaks = _lineBreaks
+                - head.AsSpan(0, headEnd).Count((byte)'\n')
+                - tail.AsSpan(tailIndex).Count((byte)'\n');
+            return headText
+                   + OmissionMarker(headEnd, tailStart - headEnd, omittedLineBreaks, spillPath)
+                   + tailText;
+        }
+
+        private string OmissionMarker(long omittedFrom, long omittedBytes, long omittedLineBreaks, string? spillPath) =>
+            $"\n[... {omittedBytes} bytes ({omittedLineBreaks} line breaks) omitted from byte offset {omittedFrom} " +
+            $"of {_byteCount}; " +
+            (spillPath is null
+                ? "full output was not preserved ...]\n"
+                : $"full output saved at {spillPath} ...]\n[HARNESS_SPILL path={spillPath} offset=0 total_bytes={_byteCount}]\n");
+
+        private static byte[] Linearize(byte[] ring, int next)
+        {
+            var bytes = new byte[ring.Length];
+            ring.AsSpan(next).CopyTo(bytes);
+            ring.AsSpan(0, next).CopyTo(bytes.AsSpan(ring.Length - next));
+            return bytes;
+        }
+
+        // Decodes the longest suffix whose readable UTF-8 encoding fits the budget. The
+        // start skips at most three continuation bytes so a cut never splits a scalar;
+        // invalid bytes, NUL and a truncated final sequence display as U+FFFD exactly as
+        // in the head. Replacement can expand the display, so leading scalars are
+        // dropped until the suffix fits.
+        private static string DecodeUtf8Suffix(
+            ReadOnlySpan<byte> bytes,
+            int utf8ByteBudget,
+            bool alignStart,
+            out int startIndex)
+        {
+            var start = Math.Max(0, bytes.Length - utf8ByteBudget);
+            if (alignStart || start > 0)
+            {
+                for (var skipped = 0; skipped < 3 && start < bytes.Length && (bytes[start] & 0xC0) == 0x80; skipped++)
+                    start++;
+            }
+
+            var offsets = new List<int>();
+            var sizes = new List<int>();
+            var encodedBytes = 0;
+            var offset = start;
+            while (offset < bytes.Length)
+            {
+                var status = Rune.DecodeFromUtf8(bytes[offset..], out var rune, out var consumed);
+                var size = status == OperationStatus.Done && rune.Value != 0
+                    ? rune.Utf8SequenceLength
+                    : Rune.ReplacementChar.Utf8SequenceLength;
+                offsets.Add(offset);
+                sizes.Add(size);
+                encodedBytes += size;
+                offset = status == OperationStatus.NeedMoreData ? bytes.Length : offset + Math.Max(consumed, 1);
+            }
+
+            var first = 0;
+            while (encodedBytes > utf8ByteBudget)
+                encodedBytes -= sizes[first++];
+            startIndex = first < offsets.Count ? offsets[first] : bytes.Length;
+            return DecodeUtf8Prefix(bytes[startIndex..], encodedBytes, sourceComplete: true, out _);
         }
     }
 

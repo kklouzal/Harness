@@ -1029,7 +1029,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(
                     new[]
                     {
-                        "exec", "playwright_page", "web_search", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                        "exec", "playwright_page", "web_search", "web_fetch", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                         "context_status", "context_compact",
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
                         "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
@@ -1799,7 +1799,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "playwright_page", "web_search", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                "exec", "playwright_page", "web_search", "web_fetch", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "attach_file", "tts", "image_generate", "media_view", "skill_lookup",

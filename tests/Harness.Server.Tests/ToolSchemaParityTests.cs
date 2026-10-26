@@ -51,6 +51,10 @@ public sealed class ToolSchemaParityTests
         [
             """{"query":"ASP.NET Core","count":3,"freshness":"week","country":"US","language":"en","page":1,"spellcheck":false,"refresh":true}"""
         ],
+        ["web_fetch"] =
+        [
+            """{"url":"https://example.org/docs/page","start":32768,"refresh":true}"""
+        ],
         ["exec_interactive"] =
         [
             """{"action":"start","command":"python3 -i","rows":40,"columns":120,"wait_seconds":5}""",

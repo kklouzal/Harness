@@ -40,7 +40,8 @@ internal sealed class RunWorker(
     SkillProviderActivity? skillActivity = null,
     SubagentStore? subagents = null,
     WebSearchService? webSearch = null,
-    ICloakToolService? cloakTools = null) : BackgroundService
+    ICloakToolService? cloakTools = null,
+    WebFetchService? webFetch = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -184,7 +185,7 @@ internal sealed class RunWorker(
                     assistantAttachments,
                     goalLedgerObserver,
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
-                    voiceOutboxWakeSignal: voiceWakeSignal);
+                    voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -528,7 +529,8 @@ internal sealed class RunWorker(
         SubagentStore? subagents = null,
         WebSearchService? webSearch = null,
         ICloakToolService? cloakTools = null,
-        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null)
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null,
+        WebFetchService? webFetch = null)
     {
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId);
         await toolCatalog.RefreshAsync(cancellationToken);
@@ -673,7 +675,7 @@ internal sealed class RunWorker(
                 ledgerRefresh,
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
-                voiceOutboxWakeSignal);
+                voiceOutboxWakeSignal, webFetch);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1095,7 +1097,7 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
+                contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
@@ -1281,7 +1283,7 @@ internal sealed class RunWorker(
         ConversationCompactionMaintenance? conversationCompactionMaintenance,
         SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch,
         ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
-        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -1384,7 +1386,7 @@ internal sealed class RunWorker(
             timeProvider ?? TimeProvider.System,
             conversationWakeStore,
             assistantAttachments,
-            contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
+            contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
@@ -2275,6 +2277,12 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, WebSearch: arguments)
                 : Malformed(error);
         }
+        if (call.Name == WebFetchTool.Name)
+        {
+            return WebFetchTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, WebFetch: arguments)
+                : Malformed(error);
+        }
         if (call.Name == SkillLookupTool.Name)
         {
             return SkillLookupTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
@@ -2648,6 +2656,17 @@ internal sealed class RunWorker(
                 var search = context.WebSearch ?? throw new WebSearchException("not_configured",
                     "Web Search is unavailable for this run. Configure it in Settings → Web Search.");
                 content = await search.ExecuteAsync(context.Claim.OwnerUserId, call.WebSearch, cancellationToken);
+                EnsureProviderToolResultBound(content);
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                    call.ExecutionId, content, "succeeded", null, cancellationToken);
+                NotifyChanged();
+                return new(content, Success: true);
+            }
+            if (call.WebFetch is not null)
+            {
+                var fetch = context.WebFetch ?? throw new WebFetchException("unavailable",
+                    "web_fetch is unavailable for this run. No request was sent.");
+                content = await fetch.ExecuteAsync(context.Claim.OwnerUserId, call.WebFetch, cancellationToken);
                 EnsureProviderToolResultBound(content);
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
                     call.ExecutionId, content, "succeeded", null, cancellationToken);
@@ -3362,6 +3381,15 @@ internal sealed class RunWorker(
             NotifyChanged();
             return new(content, Success: false);
         }
+        catch (WebFetchException failure) when (call.Call.Name == WebFetchTool.Name)
+        {
+            var content = failure.ToolResult();
+            EnsureProviderToolResultBound(content);
+            await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                call.ExecutionId, content, "execution_failed", failure.Message, cancellationToken);
+            NotifyChanged();
+            return new(content, Success: false);
+        }
         catch (Exception exception)
         {
             var publicError = exception.Message;
@@ -3369,6 +3397,8 @@ internal sealed class RunWorker(
                 publicError = MediaPreparationFailure.WithCleanup(exception, publicError);
             else if (call.Call.Name == WebSearchTool.Name)
                 publicError = "Web Search could not complete or record its result. A remote request may have occurred; no usable result is being claimed.";
+            else if (call.Call.Name == WebFetchTool.Name)
+                publicError = "web_fetch could not complete or record its result. No page content is being claimed; retry once or continue without it.";
             else if (call.Call.Name == SkillLookupTool.Name)
                 publicError = "Skill retrieval is unavailable; continue the task without procedural guidance.";
             else if (MemoryTools.IsKnown(call.Call.Name))
@@ -5728,6 +5758,7 @@ internal sealed class RunWorker(
         SkillLookupTool.Arguments? SkillLookup = null,
         SubagentTools.Arguments? Subagent = null,
         WebSearchTool.Arguments? WebSearch = null,
+        WebFetchTool.Arguments? WebFetch = null,
         CloakToolArguments? Cloak = null,
         ToolCallCorrection? Correction = null);
     private sealed record ExecutedToolResult(
@@ -5769,6 +5800,7 @@ internal sealed class RunWorker(
         SubagentStore? Subagents = null,
         IReadOnlySet<SkillRevisionIdentity>? KnownSkillRevisions = null,
         WebSearchService? WebSearch = null,
+        WebFetchService? WebFetch = null,
         ICloakToolService? CloakTools = null,
         bool SupportsAudioToolResults = false,
         IProviderPromptMetricsCapability? PromptMetrics = null,
