@@ -839,9 +839,11 @@ try {
       await dialog.getByRole('tab', { name: 'General' }).click()
       await dialog.getByRole('button', { name: 'Open in Settings → Rules' }).click()
       await page.getByText('Showing the global rules and the rules of project').waitFor()
+      // The filter banner shows at once; the rules list arrives with its own read, so wait for it before counting.
+      await page.getByRole('heading', { name: 'Project: Harness web' }).waitFor()
+      await page.getByText('deploy/**').waitFor()
       assert.equal(await page.getByText('deploy/**').count(), 1)
       assert.equal(await page.getByText('Another project.').count(), 0)
-      await page.getByRole('heading', { name: 'Project: Harness web' }).waitFor()
       await page.getByRole('button', { name: 'Show all rules' }).click()
       await page.getByText('Another project.').waitFor()
     })

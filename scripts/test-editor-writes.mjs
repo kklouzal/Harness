@@ -40,8 +40,8 @@ const initialBinding = { id: ids.binding, accountId: ids.account, accountName: '
   agentId: ids.agent, agentName: 'Fixture agent', conversationId: ids.conversation, providerId: ids.provider,
   providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Original binding',
   conversationKind: 'group', nativeScopeId: 'server-1', nativeConversationId: 'channel-1', nativeThreadId: null,
-  routingMode: 'single', channelMode: 'text', requireAgentName: false, showThinking: true, showTokenUsage: true,
-  enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1,
+  routingMode: 'single', channelMode: 'text', requireAgentName: false, projectId: null, projectName: null, attachDiff: false,
+  showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1,
   createdAt: stamp, updatedAt: stamp, allowedUsers: [{ id: 'access-entry-1', nativeUserId: 'user-1', displayName: null,
     enabled: true, createdAt: stamp, updatedAt: stamp }] }
 const initialCron = { id: ids.cron, ownerUserId: 'fixture-user', agentId: ids.agent, prompt: 'Original cron prompt',
@@ -55,6 +55,9 @@ const initialSettings = { reservedCompletionTokens: 4096, foregroundExecTimeoutS
   compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
 let server, browser
 const results = [], held = new Set()
+// A context estimate is a read whose candidate travels in a POST body: it is not a write, and it
+// must not take a held receipt meant for the write under test.
+const isWrite = (method, path) => method !== 'GET' && path.startsWith('/api/') && !path.endsWith('/context-estimate')
 function gate() {
   let release, admit
   const promise = new Promise(resolve => { release = resolve })
@@ -167,7 +170,7 @@ async function scenario(name, view, body, configure = () => {}) {
     let receipt = null
     let creationLocation
     let concurrentWrite = false
-    if (method !== 'GET') {
+    if (isWrite(method, p)) {
       const body = upload ?? (request.postData() === null ? null : request.postDataJSON())
       writes.push({ path: p, method, body: p.endsWith('/authentication') ? {
         credentialKeys: Object.keys(body.credentials), submittedLiteralMatched: body.credentials.accessToken === submittedCredential,
@@ -279,6 +282,8 @@ async function scenario(name, view, body, configure = () => {}) {
         currentPromptTokens: 100, candidateMessageTokens: 0, availableTokens: 130972 })
       if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: ids.conversation })
     }
+    // Channels offers coding projects for a binding (none here).
+    if (p === '/api/projects' && method === 'GET') return json([])
     if (p === '/api/channel-plugins') return json([channelPlugin, { ...channelPlugin, type: 'fixture-chat-two', displayName: 'Fixture Chat Two' }])
     const authentication = /^\/api\/channel-accounts\/([^/]+)\/authentication$/.exec(p)
     if (authentication) {
@@ -332,11 +337,11 @@ async function scenario(name, view, body, configure = () => {}) {
   })
   const holdNext = () => { const pending = gate(); state.nextWrite = pending; return pending }
   const submit = async button => {
-    const dispatched = page.waitForRequest(request => request.method() !== 'GET' && new URL(request.url()).pathname.startsWith('/api/'))
+    const dispatched = page.waitForRequest(request => isWrite(request.method(), new URL(request.url()).pathname))
     await button.click(); await dispatched
   }
   const release = async pending => {
-    const response = page.waitForResponse(response => response.request().method() !== 'GET' && new URL(response.url()).pathname.startsWith('/api/'))
+    const response = page.waitForResponse(response => isWrite(response.request().method(), new URL(response.url()).pathname))
     pending.release(); await response
     await page.waitForFunction(() => !document.body.textContent.includes('Saving…'))
   }
