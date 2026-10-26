@@ -82,10 +82,13 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
             await RequireAsync(project, ["config", key, value], token: token);
     }
 
+    /// <summary>The root commit of a new project: an empty tree, or one with the given <c>.gitignore</c>.</summary>
     internal async Task<string> CreateInitialCommitAsync(ExecRootDescriptor project, string defaultBranch, string message,
-        CancellationToken token)
+        CancellationToken token, byte[]? gitIgnore = null)
     {
-        var tree = await TextAsync(project, ["mktree"], token: token);
+        var entries = gitIgnore is null ? []
+            : Encoding.UTF8.GetBytes($"100644 blob {await TextAsync(project, ["hash-object", "-w", "--stdin"], null, gitIgnore, token)}\t.gitignore\n");
+        var tree = await TextAsync(project, ["mktree"], null, entries, token);
         var commit = await TextAsync(project, ["commit-tree", tree, "-F", "-"], HarnessIdentity(),
             Encoding.UTF8.GetBytes(message + "\n"), token);
         await RequireAsync(project, ["update-ref", $"refs/heads/{defaultBranch}", commit, ZeroSha], token: token);

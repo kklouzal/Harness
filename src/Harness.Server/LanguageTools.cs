@@ -203,7 +203,8 @@ internal interface ILanguagePackSource
 }
 
 /// <summary>A file's state captured before a file tool changed it, for the diagnostics delta.</summary>
-internal sealed record LanguageEditBaseline(string Path, InstalledLanguagePack Pack, string? Text, bool Existed);
+internal sealed record LanguageEditBaseline(string Path, InstalledLanguagePack Pack, string? Text, bool Existed,
+    ProjectLanguageSettings? Settings = null);
 
 /// <summary>
 /// Server half of the language tools: the post-edit hook (optional reported formatting, then a
@@ -211,7 +212,9 @@ internal sealed record LanguageEditBaseline(string Path, InstalledLanguagePack P
 /// client of the sidecar's <c>/v1/language/*</c> endpoints. Nothing here fails or blocks an edit
 /// beyond its bounds: every problem becomes an explicit status in the result.
 /// </summary>
-internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntime runtime)
+/// <param name="projectSettings">A coding project's language settings by project id (the projects store).</param>
+internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntime runtime,
+    Func<Guid, CancellationToken, Task<ProjectLanguageSettings?>>? projectSettings = null)
 {
     internal static readonly TimeSpan EditDiagnosticsWait = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan ToolDiagnosticsWait = TimeSpan.FromSeconds(10);
@@ -224,19 +227,31 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
 
     internal IReadOnlyList<InstalledLanguagePack> Installed => packs.Installed;
 
-    internal InstalledLanguagePack? PackFor(string path)
+    /// <summary>A coding worktree's project settings; null for agent roots and unset settings.</summary>
+    internal async Task<ProjectLanguageSettings?> SettingsAsync(ExecRootDescriptor root, CancellationToken cancellationToken) =>
+        root.ProjectId is { } project && projectSettings is not null ? await projectSettings(project, cancellationToken) : null;
+
+    /// <summary>Installed packs that apply in a root: the project's selection, else all of them.</summary>
+    internal IReadOnlyList<InstalledLanguagePack> Applicable(ProjectLanguageSettings? settings) =>
+        settings?.Packs is { } ids ? Installed.Where(pack => ids.Contains(pack.Id, StringComparer.Ordinal)).ToArray() : Installed;
+
+    internal InstalledLanguagePack? PackFor(string path, ProjectLanguageSettings? settings = null)
     {
         var name = Path.GetFileName(path);
-        return Installed.FirstOrDefault(pack => pack.Manifest.Matches(name));
+        return Applicable(settings).FirstOrDefault(pack => pack.Manifest.Matches(name));
     }
 
-    /// <summary>Reads the file a file tool is about to change when an installed pack handles it.</summary>
-    internal LanguageEditBaseline? CaptureBaseline(string workspace, string requestedPath)
+    /// <summary>Reads the file a file tool is about to change when an applicable installed pack handles it.</summary>
+    internal async Task<LanguageEditBaseline?> CaptureBaselineAsync(ExecRootDescriptor root, string workspace, string requestedPath,
+        CancellationToken cancellationToken)
     {
+        if (Installed.Count == 0) return null;
         var path = WorkspacePathNormalization.Normalize(requestedPath, workspace, out _);
-        if (!LanguagePackManifest.IsSafeRelativePath(path) || PackFor(path) is not { } pack) return null;
+        if (!LanguagePackManifest.IsSafeRelativePath(path)) return null;
+        var settings = await SettingsAsync(root, cancellationToken);
+        if (PackFor(path, settings) is not { } pack) return null;
         var read = LanguagePackText.ReadConfined(workspace, path, MaximumDocumentBytes);
-        return new LanguageEditBaseline(path, pack, read.Text, read.Exists);
+        return new LanguageEditBaseline(path, pack, read.Text, read.Exists, settings);
     }
 
     /// <summary>
@@ -259,7 +274,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
             result["diagnostics"] = Skipped(pack, read.Problem ?? "the edited file could not be read back");
             return result.ToJsonString(ModelInputJson.Options);
         }
-        if (await FormatSettingAsync(workspace, pack, cancellationToken) is { } setting)
+        if (await FormatSettingAsync(workspace, pack, baseline.Settings, cancellationToken) is { } setting)
         {
             var (format, formatted) = setting.Error is not null
                 ? (new JsonObject { ["status"] = "config_error", ["formatted"] = false, ["error"] = setting.Error }, null)
@@ -377,13 +392,16 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
     internal sealed record FormatSetting(string? Error);
 
     /// <summary>
-    /// The root's format switch, <c>.harness/format.json</c>: <c>{"format_on_edit": true}</c> for every
-    /// installed pack with a formatter, or a list of pack ids. Project settings will feed the same
-    /// decision once coding projects exist. Null when formatting is off for this pack.
+    /// The format decision. A coding project's explicit <c>formatOnEdit</c> setting wins (it is the
+    /// owner's choice; the root file is versioned and editable by the agent); otherwise the root's
+    /// <c>.harness/format.json</c>: <c>{"format_on_edit": true}</c> for every applicable pack with a
+    /// formatter, or a list of pack ids. Null when formatting is off for this pack.
     /// </summary>
-    private static async Task<FormatSetting?> FormatSettingAsync(string workspace, InstalledLanguagePack pack, CancellationToken cancellationToken)
+    private static async Task<FormatSetting?> FormatSettingAsync(string workspace, InstalledLanguagePack pack,
+        ProjectLanguageSettings? settings, CancellationToken cancellationToken)
     {
         if (pack.Manifest.Formatter is null) return null;
+        if (settings?.FormatOnEdit is { } projectSwitch) return projectSwitch ? new FormatSetting(null) : null;
         string json;
         try
         {
@@ -433,8 +451,10 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
     internal async Task<(string Content, bool Success)> DiagnosticsToolAsync(ExecRootDescriptor root, string workspace,
         LanguageTools.DiagnosticsArguments arguments, CancellationToken cancellationToken)
     {
-        var installed = Installed;
-        if (installed.Count == 0) return Receipt(LanguageStatus.Unavailable, "No language pack is installed; install one in Settings → Language packs.");
+        if (Installed.Count == 0) return Receipt(LanguageStatus.Unavailable, "No language pack is installed; install one in Settings → Language packs.");
+        var settings = await SettingsAsync(root, cancellationToken);
+        var installed = Applicable(settings);
+        if (installed.Count == 0) return Receipt(LanguageStatus.Unavailable, "This project's settings select no installed language pack.");
         string? note = null;
         var path = arguments.Path is null ? null : WorkspacePathNormalization.Normalize(arguments.Path, workspace, out note);
         if (path is "." or "./") path = null;
@@ -447,7 +467,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
         var messages = new List<string>();
         var analysed = 0;
         var truncated = false;
-        IEnumerable<InstalledLanguagePack> targets = directory ? installed : PackFor(path!) is { } match ? [match] : [];
+        IEnumerable<InstalledLanguagePack> targets = directory ? installed : PackFor(path!, settings) is { } match ? [match] : [];
         if (!targets.Any())
             return Receipt(LanguageStatus.Unsupported,
                 $"No installed language pack handles {path}. Installed: {string.Join(", ", installed.Select(pack => $"{pack.Id} ({string.Join(" ", pack.Manifest.Files.Select(file => file.Pattern))})"))}.");
@@ -483,9 +503,10 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
         if (!LanguagePackManifest.IsSafeRelativePath(path))
             return Receipt(LanguageStatus.Failed, "path must be a workspace-relative file path without '..' segments.");
         if (Installed.Count == 0) return Receipt(LanguageStatus.Unavailable, "No language pack is installed; install one in Settings → Language packs.");
-        if (PackFor(path) is not { } pack)
+        var settings = await SettingsAsync(root, cancellationToken);
+        if (PackFor(path, settings) is not { } pack)
             return Receipt(LanguageStatus.Unsupported,
-                $"No installed language pack handles {path}. Installed: {string.Join(", ", Installed.Select(item => item.Id))}. Use file_search for text matches.");
+                $"No applicable language pack handles {path}. Available here: {string.Join(", ", Applicable(settings).Select(item => item.Id))}. Use file_search for text matches.");
         var reply = await CallAsync<LanguageNavigateReply>("v1/language/navigate",
             new LanguageNavigateRequest(root, new LanguagePackReference(pack.Id, pack.Version),
                 arguments.Action, path, arguments.Line, arguments.Column, arguments.NewName, arguments.Query),

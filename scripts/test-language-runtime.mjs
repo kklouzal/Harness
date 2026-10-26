@@ -28,11 +28,11 @@ await withRuntimeFixture(async ({ workspace, request }) => {
   const root = { kind: 'agent', agentId };
   const files = path.join(workspace, agentId);
 
-  async function write(relative, text) {
-    const target = path.join(files, relative);
+  async function write(relative, text, base = files) {
+    const target = path.join(base, relative);
     await mkdir(path.dirname(target), { recursive: true });
     await writeFile(target, text);
-    for (let current = target; current.startsWith(files); current = path.dirname(current)) await chown(current, 1654, 1654);
+    for (let current = target; current.startsWith(base); current = path.dirname(current)) await chown(current, 1654, 1654);
   }
 
   async function call(route, body, timeout = 120_000) {
@@ -42,11 +42,11 @@ await withRuntimeFixture(async ({ workspace, request }) => {
   }
 
   // Cold starts (project loading) may outlast one bounded wait; analysis continues meanwhile.
-  async function diagnose(id, file, predicate, attempts = 8) {
+  async function diagnose(id, file, predicate, attempts = 8, at = root) {
     const started = Date.now();
     let reply;
     for (let attempt = 0; attempt < attempts; attempt++) {
-      reply = await call('/v1/language/diagnostics', { root, pack: { id, version: version(id) }, path: file, directory: false,
+      reply = await call('/v1/language/diagnostics', { root: at, pack: { id, version: version(id) }, path: file, directory: false,
         waitMilliseconds: 20_000 });
       if (reply.status === 'ok' && reply.files[0]?.diagnostics.some(predicate)) return { reply, ms: Date.now() - started };
       await new Promise(resolve => setTimeout(resolve, 2_000));
@@ -54,15 +54,15 @@ await withRuntimeFixture(async ({ workspace, request }) => {
     assert.fail(`${id} ${file}: expected diagnostic not reported: ${JSON.stringify(reply)}`);
   }
 
-  async function navigate(id, action, file, line, column, extra = {}) {
-    const reply = await call('/v1/language/navigate', { root, pack: { id, version: version(id) }, action, path: file, line, column,
+  async function navigate(id, action, file, line, column, extra = {}, at = root) {
+    const reply = await call('/v1/language/navigate', { root: at, pack: { id, version: version(id) }, action, path: file, line, column,
       newName: null, query: null, ...extra });
     assert.equal(reply.status, 'ok', `${id} ${action}: ${JSON.stringify(reply)}`);
     return reply.result;
   }
 
-  async function format(id, file, content) {
-    const reply = await call('/v1/language/format', { root, pack: { id, version: version(id) }, path: file,
+  async function format(id, file, content, at = root) {
+    const reply = await call('/v1/language/format', { root: at, pack: { id, version: version(id) }, path: file,
       contentBase64: content === null ? null : Buffer.from(content).toString('base64') });
     assert.equal(reply.status, 'ok', `${id} format: ${JSON.stringify(reply)}`);
     return { text: reply.contentBase64 === null ? null : Buffer.from(reply.contentBase64, 'base64').toString(), ms: reply.durationMilliseconds };
@@ -124,7 +124,7 @@ await withRuntimeFixture(async ({ workspace, request }) => {
   stage = 'toolchain and confinement';
   const state = (await request('/v1/file-executions/state')).value;
   const fence = (await request('/v1/file-executions/reset', { fence: state.fence })).value.fence;
-  const run = await call('/v1/execute', { agentId, runId: randomUUID(), executionId: randomUUID(), timeoutSeconds: 60, fileFence: fence,
+  const run = await call('/v1/execute', { root, runId: randomUUID(), executionId: randomUUID(), timeoutSeconds: 60, fileFence: fence,
     command: 'dotnet --version && ruff --version && printf "%s\\n" "$DOTNET_ROOT" "$UV_LINK_MODE" && ' +
       '! touch /opt/harness-tools/forbidden 2>/dev/null && echo tools-read-only' });
   assert.equal(run.status, 'succeeded', JSON.stringify(run));
@@ -134,6 +134,62 @@ await withRuntimeFixture(async ({ workspace, request }) => {
   summary.exec = run.stdout.trim().split('\n');
   assert.deepEqual((await readdir(files)).filter(name => name === 'forbidden'), []);
   await stat(path.join(tools, 'packs', 'index.json'));
+
+  // Coding worktree roots: the servers run under the worktree's sandbox policy. Plan mode leaves
+  // the worktree read-only (only .harness/plans|exec-output|exec-jobs, .home and .tmp are
+  // writable); every pack must still analyse, navigate and format through stdin there.
+  stage = 'worktree roots';
+  const projectId = randomUUID();
+  const conversationId = randomUUID();
+  const projectRoot = { kind: 'project', agentId, projectId, conversationId: null, mode: null };
+  const worktreeRoot = mode => ({ kind: 'worktree', agentId, projectId, conversationId, mode });
+  const hostWorktree = path.join(workspace, 'projects', projectId, 'worktrees', conversationId);
+  const identity = { GIT_AUTHOR_NAME: 'Agent', GIT_AUTHOR_EMAIL: 'agent@harness.local', GIT_AUTHOR_DATE: '2026-10-26T12:00:00Z',
+    GIT_COMMITTER_NAME: 'Harness', GIT_COMMITTER_EMAIL: 'harness@harness.local', GIT_COMMITTER_DATE: '2026-10-26T12:00:00Z' };
+  async function git(args, environment = null) {
+    const result = await call('/v1/git', { root: projectRoot, arguments: args, environment, stdin: null, timeoutSeconds: 60,
+      executionId: randomUUID(), fileFence: fence });
+    assert.equal(result.status, 'succeeded', `git ${args.join(' ')}: ${Buffer.from(result.stderr, 'base64').toString('utf8')}`);
+    return Buffer.from(result.stdout, 'base64').toString('utf8').trim();
+  }
+  await git(['init', '--bare', '--initial-branch=main']);
+  const seed = await git(['commit-tree', await git(['mktree']), '-m', 'seed'], identity);
+  await git(['update-ref', 'refs/heads/main', seed]);
+  await git(['worktree', 'add', '-b', 'harness/fixture', `/workspaces/projects/${projectId}/worktrees/${conversationId}`, 'main']);
+  await write('py/app.py', 'def total(values: list[int]) -> int:\n    count: int = "three"\n    return sum(values)+count\n', hostWorktree);
+  await write('c/compile_flags.txt', '-std=c17\n', hostWorktree);
+  await write('c/main.c', 'int main(void) {\n    undeclared_fn();\n    return 0;\n}\n', hostWorktree);
+  await write('ts/tsconfig.json', '{"compilerOptions":{"strict":true,"target":"es2022","module":"nodenext"}}\n', hostWorktree);
+  await write('ts/main.ts', 'export const n: number = "x";\n', hostWorktree);
+  await write('cs/App/App.csproj', '<Project Sdk="Microsoft.NET.Sdk">\n  <PropertyGroup>\n    <OutputType>Exe</OutputType>\n' +
+    '    <TargetFramework>net10.0</TargetFramework>\n  </PropertyGroup>\n</Project>\n', hostWorktree);
+  await write('cs/App/Program.cs', 'namespace App;\n\npublic static class Program\n{\n    public static int Main() => Helper.Value();\n}\n\n' +
+    'internal static class Helper\n{\n    internal static int Value() => "one";\n}\n', hostWorktree);
+  const before = (await readdir(hostWorktree, { recursive: true })).sort();
+  summary.worktree = {};
+  for (const mode of ['plan', 'build']) {
+    const at = worktreeRoot(mode);
+    const cases = [
+      ['python', 'py/app.py', item => item.code === 'reportAssignmentType'],
+      ['c-cpp', 'c/main.c', item => item.message.includes('undeclared_fn')],
+      ['typescript', 'ts/main.ts', item => item.code === '2322'],
+      ['csharp', 'cs/App/Program.cs', item => item.code === 'CS0029']];
+    const timings = {};
+    for (const [id, file, predicate] of cases) timings[id] = (await diagnose(id, file, predicate, id === 'csharp' ? 12 : 8, at)).ms;
+    const symbols = await navigate('csharp', 'symbols', 'cs/App/Program.cs', 1, 1, {}, at);
+    assert.ok(symbols.symbols.some(symbol => symbol.name.startsWith('Helper')), JSON.stringify(symbols));
+    assert.equal((await format('python', 'py/app.py', 'x=1\n', at)).text, 'x = 1\n');
+    const sessions = (await call('/v1/language/status', {})).sessions.filter(session => session.rootKey.toLowerCase() === `worktree:${agentId}:${projectId}:${conversationId}:${mode}`);
+    assert.ok(sessions.length > 0 && sessions.every(session => session.error === null), JSON.stringify(sessions));
+    summary.worktree[mode] = timings;
+    if (mode === 'plan') {
+      // Nothing outside the plan-writable directories and the root's runtime .tools/bin (prepared
+      // by ExecSandboxRoots for every worktree root, as for exec) changed in the read-only worktree.
+      const runtime = /^(\.home|\.tmp|\.harness|\.tools)(\/|$)/;
+      const after = (await readdir(hostWorktree, { recursive: true })).sort().filter(name => !runtime.test(name));
+      assert.deepEqual(after, before.filter(name => !runtime.test(name)));
+    }
+  }
 }, { memory: '3g', cpus: '2', deadlineMs: 900_000, bindings: [{ source: tools, target: '/opt/harness-tools' }] })
   .catch(error => { error.message = `[${stage}] ${error.message}`; throw error; });
 console.log(JSON.stringify(summary, null, 2));

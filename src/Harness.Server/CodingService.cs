@@ -131,10 +131,32 @@ internal sealed class CodingService(
     /// sidecar, the upstream service fetches the default branch and saves the upstream, then HEAD
     /// and the project's default branch and main commit follow the repository's default branch.
     /// </summary>
+    // Appends the language packs' default ignores to an imported tree's .gitignore through the
+    // confined, revision-checked file write (the copy may already contain one).
+    private static async Task AppendGitIgnoreAsync(string tree, string addition, CancellationToken cancellationToken)
+    {
+        var existing = LanguagePackText.ReadConfined(tree, ".gitignore", 1 << 20);
+        if (existing.Exists && existing.Text is null)
+            throw new ArgumentException($"The imported .gitignore could not be extended: {existing.Problem}.");
+        var current = existing.Text ?? "";
+        var lines = current.Split('\n').Select(line => line.TrimEnd('\r')).ToHashSet(StringComparer.Ordinal);
+        var missing = addition.Split('\n').Where(line => line.Length > 0 && (line.StartsWith('#') || !lines.Contains(line))).ToArray();
+        if (missing.All(line => line.StartsWith('#'))) return;
+        var text = current + (current.Length > 0 && !current.EndsWith('\n') ? "\n" : "") + string.Join('\n', missing) + "\n";
+        var sha = existing.Text is null ? null
+            : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(existing.Text))).ToLowerInvariant();
+        var written = await FileTools.CreateAsync(new FileTools.CreateFileArguments(".gitignore", text, sha), tree, cancellationToken);
+        if (written.Outcome != "success")
+            throw new ArgumentException($"The imported .gitignore could not be extended: {written.Error}");
+    }
+
     internal async Task<CodingProjectCreated> CreateProjectAsync(Guid ownerUserId, string name, string defaultBranch,
         Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, Guid? importAgentId, string? importPath,
-        CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null)
+        CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null,
+        ProjectLanguageSettings? language = null, string? gitIgnoreAddition = null)
     {
+        if (!string.IsNullOrEmpty(gitIgnoreAddition) && cloneUrl is not null)
+            throw new ArgumentException("Default ignores apply to new and imported projects; a cloned history is not rewritten.");
         if (cloneUrl is not null && importAgentId is not null)
             throw new ArgumentException("A project is either imported from a workspace or cloned from GitHub, not both.");
         if (cloneUrl is not null && upstream is null)
@@ -146,6 +168,7 @@ internal sealed class CodingService(
         var root = ExecRootDescriptor.Project(setupAgent, project.Id);
         try
         {
+            if (language is not null) await Store.SetLanguageSettingsAsync(project.Id, language, cancellationToken);
             await engine.InitializeRepositoryAsync(root, defaultBranch, cancellationToken);
             WriteRepositoryExclude(project.Id);
             string main;
@@ -170,6 +193,8 @@ internal sealed class CodingService(
                 {
                     var importTree = Path.Combine(ProjectPath(project.Id), ExecutionRootLayout.WorktreesDirectory, importId.ToString("D"));
                     imported = ProjectImport.Copy(workspaces.RootPath, agent, importPath ?? ".", importTree, cancellationToken);
+                    if (!string.IsNullOrEmpty(gitIgnoreAddition))
+                        await AppendGitIgnoreAsync(importTree, gitIgnoreAddition, cancellationToken);
                     var worktreeRoot = ExecRootDescriptor.Worktree(agent, project.Id, importId, CodingMode.Build);
                     var (commit, tree) = await engine.CommitImportAsync(worktreeRoot, importTree, defaultBranch,
                         $"Import {(importPath is null or "." ? "the agent workspace" : importPath)} into {name}", cancellationToken);
@@ -182,7 +207,8 @@ internal sealed class CodingService(
                 }
             }
             else
-                main = await engine.CreateInitialCommitAsync(root, defaultBranch, $"Initialize {name}", cancellationToken);
+                main = await engine.CreateInitialCommitAsync(root, defaultBranch, $"Initialize {name}", cancellationToken,
+                    string.IsNullOrEmpty(gitIgnoreAddition) ? null : Encoding.UTF8.GetBytes(gitIgnoreAddition));
             await Store.CompleteProjectAsync(project.Id, main, cancellationToken);
             return new((await Store.GetProjectAsync(ownerUserId, project.Id, cancellationToken))!, imported, omitted);
         }

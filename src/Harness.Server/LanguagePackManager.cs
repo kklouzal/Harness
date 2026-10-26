@@ -134,6 +134,8 @@ internal sealed class LanguagePackStore(string connectionString)
             pack_id text PRIMARY KEY CHECK (pack_id ~ '^[a-z][a-z0-9-]{0,31}$'),
             active_version text NULL CHECK (active_version IS NULL OR length(active_version) BETWEEN 1 AND 64),
             active_manifest_sha256 text NULL CHECK (active_manifest_sha256 IS NULL OR active_manifest_sha256 ~ '^[0-9a-f]{64}$'),
+            active_language text NULL CHECK (active_language IS NULL OR length(active_language) BETWEEN 1 AND 64),
+            active_notes text NULL CHECK (active_notes IS NULL OR length(active_notes) <= 2000),
             installed_at timestamptz NULL,
             operation text NULL CHECK (operation IS NULL OR operation IN ('install','uninstall')),
             operation_id uuid NULL,
@@ -144,12 +146,24 @@ internal sealed class LanguagePackStore(string connectionString)
             last_error_at timestamptz NULL,
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             CONSTRAINT language_pack_installations_active_state
-                CHECK ((active_version IS NULL) = (active_manifest_sha256 IS NULL) AND (active_version IS NULL) = (installed_at IS NULL)),
+                CHECK ((active_version IS NULL) = (active_manifest_sha256 IS NULL) AND (active_version IS NULL) = (installed_at IS NULL)
+                    AND (active_version IS NULL) = (active_language IS NULL) AND (active_version IS NULL) = (active_notes IS NULL)),
             CONSTRAINT language_pack_installations_operation_state
                 CHECK ((operation IS NULL) = (operation_id IS NULL) AND (operation IS NULL) = (operation_version IS NULL)
                     AND (operation IS NULL) = (operation_started_at IS NULL)),
             CONSTRAINT language_pack_installations_error_state CHECK ((last_error IS NULL) = (last_error_at IS NULL))
         );
+        -- Project language settings (docs/language-packs.md#project-settings): which installed packs
+        -- apply in the project's worktrees (NULL: all of them) and its format-on-edit switch (NULL:
+        -- the root's .harness/format.json decides).
+        ALTER TABLE projects ADD COLUMN IF NOT EXISTS language_packs text[] NULL;
+        ALTER TABLE projects ADD COLUMN IF NOT EXISTS format_on_edit boolean NULL;
+        DO $language$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='projects'::regclass AND conname='projects_language_packs_bound') THEN
+                ALTER TABLE projects ADD CONSTRAINT projects_language_packs_bound
+                    CHECK (language_packs IS NULL OR (cardinality(language_packs) <= 16 AND array_position(language_packs, NULL) IS NULL));
+            END IF;
+        END $language$;
         """;
 
     /// <summary>The tool-catalogue predicate: language tools are advertised while any pack is installed.</summary>
@@ -208,14 +222,16 @@ internal sealed class LanguagePackStore(string connectionString)
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
-    internal async Task CompleteInstallAsync(string packId, Guid operationId, string version, string manifestSha256,
+    internal async Task CompleteInstallAsync(string packId, Guid operationId, LanguagePackManifest manifest,
         CancellationToken cancellationToken) =>
         await ExecuteAsync("""
             UPDATE language_pack_installations SET active_version=@version,active_manifest_sha256=@sha,
+                active_language=@language,active_notes=@notes,
                 installed_at=clock_timestamp(),operation=NULL,operation_id=NULL,operation_version=NULL,
                 operation_started_at=NULL,last_error=NULL,last_error_at=NULL,updated_at=clock_timestamp()
             WHERE pack_id=@pack AND operation_id=@id
-            """, cancellationToken, ("pack", packId), ("id", operationId), ("version", version), ("sha", manifestSha256));
+            """, cancellationToken, ("pack", packId), ("id", operationId), ("version", manifest.Version), ("sha", manifest.Sha256),
+            ("language", manifest.Language), ("notes", manifest.Notes));
 
     internal async Task CompleteRemovalAsync(string packId, Guid operationId, CancellationToken cancellationToken) =>
         await ExecuteAsync("DELETE FROM language_pack_installations WHERE pack_id=@pack AND operation_id=@id",
@@ -233,7 +249,7 @@ internal sealed class LanguagePackStore(string connectionString)
     /// Startup reconciliation with the published index (the commit point): active columns follow the
     /// index, interrupted operations end with an error, and rows that hold nothing are removed.
     /// </summary>
-    internal async Task ReconcileAsync(IReadOnlyList<LanguagePackIndexEntry> published, IReadOnlyList<string> problems,
+    internal async Task ReconcileAsync(IReadOnlyList<InstalledLanguagePack> published, IReadOnlyList<string> problems,
         CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -245,23 +261,28 @@ internal sealed class LanguagePackStore(string connectionString)
                 updated_at=clock_timestamp()
             WHERE operation IS NOT NULL;
             UPDATE language_pack_installations p SET active_version=NULL,active_manifest_sha256=NULL,installed_at=NULL,
-                updated_at=clock_timestamp()
+                active_language=NULL,active_notes=NULL,updated_at=clock_timestamp()
             WHERE active_version IS NOT NULL AND NOT EXISTS(SELECT 1 FROM unnest(@ids::text[],@versions::text[]) AS i(id,version)
                 WHERE i.id=p.pack_id AND i.version=p.active_version);
-            INSERT INTO language_pack_installations AS p(pack_id,active_version,active_manifest_sha256,installed_at)
-            SELECT i.id,i.version,i.sha,clock_timestamp() FROM unnest(@ids::text[],@versions::text[],@hashes::text[]) AS i(id,version,sha)
+            INSERT INTO language_pack_installations AS p(pack_id,active_version,active_manifest_sha256,active_language,active_notes,installed_at)
+            SELECT i.id,i.version,i.sha,i.language,i.notes,clock_timestamp()
+            FROM unnest(@ids::text[],@versions::text[],@hashes::text[],@languages::text[],@notes::text[]) AS i(id,version,sha,language,notes)
             ON CONFLICT (pack_id) DO UPDATE SET active_version=EXCLUDED.active_version,
-                active_manifest_sha256=EXCLUDED.active_manifest_sha256,
+                active_manifest_sha256=EXCLUDED.active_manifest_sha256,active_language=EXCLUDED.active_language,
+                active_notes=EXCLUDED.active_notes,
                 installed_at=COALESCE(CASE WHEN p.active_version=EXCLUDED.active_version THEN p.installed_at END, clock_timestamp()),
                 updated_at=clock_timestamp()
             WHERE p.active_version IS DISTINCT FROM EXCLUDED.active_version
-               OR p.active_manifest_sha256 IS DISTINCT FROM EXCLUDED.active_manifest_sha256;
+               OR p.active_manifest_sha256 IS DISTINCT FROM EXCLUDED.active_manifest_sha256
+               OR p.active_notes IS DISTINCT FROM EXCLUDED.active_notes;
             DELETE FROM language_pack_installations WHERE active_version IS NULL AND operation IS NULL AND last_error IS NULL;
             """, connection, transaction))
         {
-            command.Parameters.AddWithValue("ids", published.Select(entry => entry.Id).ToArray());
-            command.Parameters.AddWithValue("versions", published.Select(entry => entry.Version).ToArray());
-            command.Parameters.AddWithValue("hashes", published.Select(entry => entry.ManifestSha256).ToArray());
+            command.Parameters.AddWithValue("ids", published.Select(pack => pack.Id).ToArray());
+            command.Parameters.AddWithValue("versions", published.Select(pack => pack.Version).ToArray());
+            command.Parameters.AddWithValue("hashes", published.Select(pack => pack.Manifest.Sha256).ToArray());
+            command.Parameters.AddWithValue("languages", published.Select(pack => pack.Manifest.Language).ToArray());
+            command.Parameters.AddWithValue("notes", published.Select(pack => pack.Manifest.Notes).ToArray());
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         foreach (var problem in problems)
@@ -334,10 +355,8 @@ internal sealed class LanguagePackManager(
         {
             installer.Files.EnsureWritable();
             installer.Files.RemoveAbandoned();
-            var index = installer.Files.ReadIndex();
             var (packs, problems) = installer.Files.ReadInstalled();
-            await store.ReconcileAsync(index.Where(entry => packs.Any(pack => pack.Id == entry.Id)).ToArray(), problems,
-                cancellationToken);
+            await store.ReconcileAsync(packs, problems, cancellationToken);
             _installed = packs;
             _volumeError = null;
             foreach (var problem in problems)
@@ -404,8 +423,7 @@ internal sealed class LanguagePackManager(
             {
                 await installer.InstallAsync(operation.Manifest!, operation.Bytes!, progress, stoppingToken);
                 _installed = installer.Files.ReadInstalled().Packs;
-                await store.CompleteInstallAsync(operation.PackId, operation.Id, operation.Manifest!.Version,
-                    operation.Manifest.Sha256, CancellationToken.None);
+                await store.CompleteInstallAsync(operation.PackId, operation.Id, operation.Manifest!, CancellationToken.None);
             }
             else
             {

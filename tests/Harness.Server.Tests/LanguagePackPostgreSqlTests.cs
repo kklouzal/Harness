@@ -43,7 +43,7 @@ public sealed class LanguagePackPostgreSqlTests
             var first = Guid.NewGuid();
             Assert.True(await store.BeginAsync("alpha", "install", "1", first, user.Id, token));
             Assert.False(await store.BeginAsync("alpha", "uninstall", "1", Guid.NewGuid(), user.Id, token));
-            await store.CompleteInstallAsync("alpha", first, "1", new string('a', 64), token);
+            await store.CompleteInstallAsync("alpha", first, Manifest("alpha", "1"), token);
             Assert.True(await LanguagePackStore.AnyInstalledAsync(ConnectionString, token));
             Assert.Equal(HarnessToolCatalog.ForConversation(false, false, languageTools: true),
                 await ConversationToolCatalog.ResolveAsync(false, ConnectionString, user.Id, Guid.NewGuid(), token));
@@ -58,7 +58,7 @@ public sealed class LanguagePackPostgreSqlTests
             // Restart: an interrupted operation ends with an error; the index (commit point) wins.
             Assert.True(await store.BeginAsync("alpha", "install", "3", Guid.NewGuid(), user.Id, token));
             Assert.True(await store.BeginAsync("beta", "install", "1", Guid.NewGuid(), user.Id, token));
-            await store.ReconcileAsync([new LanguagePackIndexEntry("alpha", "3", new string('b', 64), "3-fixture")], ["gamma 1: published manifest does not match the index"], token);
+            await store.ReconcileAsync([new InstalledLanguagePack(Manifest("alpha", "3"), "/unused")], ["gamma 1: published manifest does not match the index"], token);
             var rows = (await store.ListAsync(token)).ToDictionary(item => item.PackId);
             Assert.Equal(("3", null), (rows["alpha"].ActiveVersion, rows["alpha"].Operation));
             Assert.Contains("interrupted by a server restart", rows["beta"].LastError);
@@ -74,6 +74,9 @@ public sealed class LanguagePackPostgreSqlTests
             await PostgresTestSupport.DeleteUsers(ConnectionString, user.Id);
         }
     }
+
+    private static LanguagePackManifest Manifest(string id, string version) =>
+        LanguagePackManifest.Parse(JsonSerializer.SerializeToUtf8Bytes(LanguagePackTestKit.Manifest(id: id, version: version)));
 
     private sealed class ArtifactHandler(byte[] archive, bool corrupt) : HttpMessageHandler
     {
@@ -230,6 +233,149 @@ public sealed class LanguagePackPostgreSqlTests
             await ClearAsync();
             await PostgresTestSupport.DeleteUsers(ConnectionString, user.Id);
             LanguagePackFiles.DeleteTree(tools.FullName);
+        }
+    }
+
+    // Project language settings end to end: creation with a pack selection, format switch and the
+    // packs' default ignores in the initial commit; updates; and the coding overlay's toolchain notes.
+    [PostgreSqlFact]
+    public async Task ProjectsCarryLanguageSettingsDefaultIgnoresAndOverlayNotes()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+        var user = await InitializeAsync();
+        var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-language-projects-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var tools = Directory.CreateTempSubdirectory("harness-tools-projects-");
+        var manifest = LanguagePackTestKit.Manifest(id: "fake");
+        manifest["default_ignores"] = new JsonArray("build/", "*.o");
+        manifest["notes"] = "Run the fake build with make.";
+        LanguagePackTestKit.Publish(tools.FullName, manifest);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await ClearAsync();
+            await using var factory = new DatabaseApplicationFactory(ConnectionString, user, root, services =>
+            {
+                services.RemoveAll<IExecRuntime>();
+                services.AddSingleton<IExecRuntime>(new ManagedGitRuntime(new WorkspaceSettings(root)));
+                services.RemoveAll<LanguagePackInstaller>();
+                services.AddSingleton(new LanguagePackInstaller(new LanguagePackFiles(tools.FullName),
+                    new LanguagePackDownloader(new HttpMessageInvoker(new ArtifactHandler([], false)))));
+            });
+            using var client = factory.CreateClient();
+            factory.Services.GetRequiredService<DatabaseInitializationReadiness>().MarkReady();
+            var manager = factory.Services.GetRequiredService<LanguagePackManager>();
+            await manager.StartAsync(token);
+            await manager.WaitRecoveredAsync(token);
+            Assert.Equal("fake", Assert.Single(manager.Installed).Id);
+            using var agentResponse = await client.PostAsJsonAsync("/api/agents", new { name = "Coder", systemPrompt = "Code." }, token);
+            var agent = (await agentResponse.Content.ReadFromJsonAsync<JsonObject>(token))!["id"]!.GetValue<Guid>();
+
+            using (var unknown = await client.PostAsJsonAsync("/api/projects", new
+            {
+                name = "Bad",
+                defaultAgentId = agent,
+                language = new { packs = new[] { "nope" }, formatOnEdit = (bool?)null }
+            }, token))
+                Assert.Equal(HttpStatusCode.BadRequest, unknown.StatusCode);
+            using (var clone = await client.PostAsJsonAsync("/api/projects", new
+            {
+                name = "Clone",
+                defaultAgentId = agent,
+                addDefaultIgnores = true,
+                clone = new { url = "https://github.com/example/example" }
+            }, token))
+                Assert.Equal(HttpStatusCode.BadRequest, clone.StatusCode);
+
+            using var created = await client.PostAsJsonAsync("/api/projects", new
+            {
+                name = "Languages",
+                defaultAgentId = agent,
+                addDefaultIgnores = true,
+                language = new { packs = new[] { "fake" }, formatOnEdit = true }
+            }, token);
+            Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+            var project = (await created.Content.ReadFromJsonAsync<JsonObject>(token))!["project"]!;
+            var projectId = project["id"]!.GetValue<Guid>();
+            Assert.Equal(["fake"], project["language"]!["packs"]!.AsArray().Select(item => item!.GetValue<string>()));
+            Assert.True(project["language"]!["formatOnEdit"]!.GetValue<bool>());
+            using (var ignore = await client.GetAsync($"/api/projects/{projectId}/file?path=.gitignore&ref=main", token))
+            {
+                Assert.Equal(HttpStatusCode.OK, ignore.StatusCode);
+                var text = await ignore.Content.ReadAsStringAsync(token);
+                Assert.Contains("build/", text);
+                Assert.Contains("*.o", text);
+            }
+            var stored = await factory.Services.GetRequiredService<CodingStore>().GetLanguageSettingsAsync(projectId, token);
+            Assert.Equal(["fake"], stored!.Packs);
+            Assert.True(stored.FormatOnEdit);
+
+            // Imports extend the imported .gitignore, adding only the missing patterns.
+            var source = Path.Combine(root, agent.ToString("D"), "app");
+            Directory.CreateDirectory(source);
+            await File.WriteAllTextAsync(Path.Combine(source, ".gitignore"), "*.o", token);
+            using (var imported = await client.PostAsJsonAsync("/api/projects", new
+            {
+                name = "Imported",
+                defaultAgentId = agent,
+                addDefaultIgnores = true,
+                import = new { agentId = agent, path = "app" }
+            }, token))
+            {
+                Assert.Equal(HttpStatusCode.Created, imported.StatusCode);
+                var importedId = (await imported.Content.ReadFromJsonAsync<JsonObject>(token))!["project"]!["id"]!.GetValue<Guid>();
+                var file = (await client.GetFromJsonAsync<JsonObject>($"/api/projects/{importedId}/file?path=.gitignore&ref=main", token))!;
+                Assert.Equal("*.o\n# Language packs (fake)\nbuild/\n", file["content"]!.GetValue<string>());
+                Assert.Equal("*.o", await File.ReadAllTextAsync(Path.Combine(source, ".gitignore"), token)); // the source is untouched
+            }
+
+            // The overlay of a conversation in the project carries the pack's notes.
+            using var conversation = await client.PostAsJsonAsync($"/api/projects/{projectId}/conversations", new { title = "Build" }, token);
+            Assert.Equal(HttpStatusCode.Created, conversation.StatusCode);
+            var conversationId = (await conversation.Content.ReadFromJsonAsync<JsonObject>(token))!["conversation"]!["conversationId"]!.GetValue<Guid>();
+            await using (var connection = new NpgsqlConnection(ConnectionString))
+            {
+                await connection.OpenAsync(token);
+                var overlay = await CodingOverlay.LoadAsync(connection, null, conversationId, token);
+                Assert.Contains("- Fake: Run the fake build with make.", CodingOverlay.Block(overlay!));
+            }
+
+            // Updating to "no packs" removes the notes; absent language leaves the settings unchanged.
+            var revision = project["revision"]!.GetValue<long>();
+            using (var update = await client.PutAsJsonAsync($"/api/projects/{projectId}", new
+            {
+                revision,
+                name = "Languages",
+                defaultAgentId = agent,
+                language = new { packs = Array.Empty<string>(), formatOnEdit = false }
+            }, token))
+            {
+                Assert.Equal(HttpStatusCode.OK, update.StatusCode);
+                var updated = (await update.Content.ReadFromJsonAsync<JsonObject>(token))!;
+                Assert.Empty(updated["language"]!["packs"]!.AsArray());
+                Assert.False(updated["language"]!["formatOnEdit"]!.GetValue<bool>());
+                revision = updated["revision"]!.GetValue<long>();
+            }
+            using (var keep = await client.PutAsJsonAsync($"/api/projects/{projectId}", new { revision, name = "Languages", defaultAgentId = agent }, token))
+                Assert.False((await keep.Content.ReadFromJsonAsync<JsonObject>(token))!["language"]!["formatOnEdit"]!.GetValue<bool>());
+            await using (var connection = new NpgsqlConnection(ConnectionString))
+            {
+                await connection.OpenAsync(token);
+                var overlay = await CodingOverlay.LoadAsync(connection, null, conversationId, token);
+                Assert.DoesNotContain("Language packs here", CodingOverlay.Block(overlay!));
+            }
+            await manager.StopAsync(CancellationToken.None);
+        }
+        finally
+        {
+            await ClearAsync();
+            await PostgresTestSupport.DeleteUsers(ConnectionString, user.Id);
+            LanguagePackFiles.DeleteTree(tools.FullName);
+            if (Directory.Exists(root))
+            {
+                foreach (var file in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories)) File.SetAttributes(file, FileAttributes.Normal);
+                Directory.Delete(root, recursive: true);
+            }
         }
     }
 }

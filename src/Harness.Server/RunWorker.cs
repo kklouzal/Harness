@@ -3249,7 +3249,7 @@ internal sealed class RunWorker(
             else if (call.EditFile is not null)
             {
                 var baseline = context.LanguageTools is null ? null
-                    : context.LanguageTools.CaptureBaseline(context.Workspace, call.EditFile.Path);
+                    : await context.LanguageTools.CaptureBaselineAsync(context.Root.Descriptor, context.Workspace, call.EditFile.Path, cancellationToken);
                 var result = await FileTools.EditAsync(
                     call.EditFile, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);
@@ -3264,7 +3264,7 @@ internal sealed class RunWorker(
             else if (call.CreateFile is not null)
             {
                 var baseline = context.LanguageTools is null ? null
-                    : context.LanguageTools.CaptureBaseline(context.Workspace, call.CreateFile.Path);
+                    : await context.LanguageTools.CaptureBaselineAsync(context.Root.Descriptor, context.Workspace, call.CreateFile.Path, cancellationToken);
                 var result = await FileTools.CreateAsync(
                     call.CreateFile, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);

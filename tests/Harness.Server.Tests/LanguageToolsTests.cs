@@ -160,7 +160,7 @@ public sealed class LanguageToolsTests
 
         var unavailable = new LanguageToolService(harness.Source, new TestSidecarRuntime(new HttpClient(new FailingHandler()) { BaseAddress = new Uri("http://sidecar/") }));
         var token = TestContext.Current.CancellationToken;
-        var baseline = unavailable.CaptureBaseline(harness.Fixture.Workspace, "b.fake");
+        var baseline = await unavailable.CaptureBaselineAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace, "b.fake", TestContext.Current.CancellationToken);
         var created = await FileTools.CreateAsync(new FileTools.CreateFileArguments("b.fake", "x\n"), harness.Fixture.Workspace, token);
         var content = JsonNode.Parse(await unavailable.AppendAfterEditAsync(FileTools.ProviderContent(created), baseline,
             ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace, token))!;
@@ -306,6 +306,64 @@ public sealed class LanguageToolsTests
         {
             Directory.Delete(outsideTmp.RootPath, recursive: true);
         }
+    }
+
+    // Project settings (docs/language-packs.md#project-settings): the selection limits which packs
+    // apply in the project's worktrees, and a set format switch overrides .harness/format.json.
+    [Fact]
+    public async Task ProjectSettingsSelectPacksAndTakePrecedenceOverTheFormatFile()
+    {
+        await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest(
+            formatter: LanguagePackTestKit.Formatter("stdin")));
+        var (project, conversation) = (Guid.NewGuid(), Guid.NewGuid());
+        var worktree = CreateWorktree(harness.Fixture, project, conversation);
+        var root = ExecRootDescriptor.Worktree(harness.Fixture.AgentId, project, conversation, CodingMode.Build);
+        var token = TestContext.Current.CancellationToken;
+        ProjectLanguageSettings? settings = null;
+        Guid? asked = null;
+        var tools = new LanguageToolService(harness.Source, new TestSidecarRuntime(harness.Client), (id, _) =>
+        {
+            asked = id;
+            return Task.FromResult(settings);
+        });
+        async Task<JsonObject> CreateAsync(string path, string content)
+        {
+            var baseline = await tools.CaptureBaselineAsync(root, worktree, path, token);
+            var result = await FileTools.CreateAsync(new FileTools.CreateFileArguments(path, content, null), worktree, token);
+            return JsonNode.Parse(await tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, root, worktree, token))!.AsObject();
+        }
+        Directory.CreateDirectory(Path.Combine(worktree, ".harness"));
+        File.WriteAllText(Path.Combine(worktree, ".harness", "format.json"), "{\"format_on_edit\":true}");
+
+        // Unset settings: every installed pack applies and the format file decides.
+        Assert.Equal("formatted", (await CreateAsync("a.fake", "a  \n"))["format"]!["status"]!.GetValue<string>());
+        Assert.Equal(project, asked);
+        // A set switch wins over the file, in both directions.
+        settings = new ProjectLanguageSettings(null, false);
+        var off = await CreateAsync("b.fake", "b  \n");
+        Assert.Null(off["format"]);
+        Assert.NotNull(off["diagnostics"]);
+        Assert.Equal("b  \n", File.ReadAllText(Path.Combine(worktree, "b.fake")));
+        File.Delete(Path.Combine(worktree, ".harness", "format.json"));
+        settings = new ProjectLanguageSettings(["fake"], true);
+        Assert.Equal("formatted", (await CreateAsync("c.fake", "c  \n"))["format"]!["status"]!.GetValue<string>());
+        // A selection without the pack: no diagnostics or formatting, and the tools say why.
+        settings = new ProjectLanguageSettings([], true);
+        var excluded = await CreateAsync("d.fake", "ERROR: d  \n");
+        Assert.Null(excluded["format"]);
+        Assert.Null(excluded["diagnostics"]);
+        var (diagnostics, ok) = await tools.DiagnosticsToolAsync(root, worktree, new("d.fake", "all", 10), token);
+        Assert.False(ok);
+        Assert.Contains("select no installed language pack", diagnostics);
+        var (navigate, found) = await tools.NavigateToolAsync(root, worktree, new("definition", "d.fake", 1, 1, null, null), token);
+        Assert.False(found);
+        Assert.Contains("No applicable language pack handles d.fake", navigate);
+        // Agent roots have no project: the settings source is never asked.
+        asked = null;
+        var (agent, agentOk) = await tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
+            new(null, "all", 10), token);
+        Assert.True(agentOk, agent);
+        Assert.Null(asked);
     }
 
     [Fact]

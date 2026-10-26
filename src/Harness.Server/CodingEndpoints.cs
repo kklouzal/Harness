@@ -40,10 +40,14 @@ internal static class CodingEndpoints
 
     internal sealed record CreateProjectRequest(string? Name, string? DefaultBranch, Guid? DefaultAgentId, Guid? DefaultProviderId,
         string? DefaultModel, ImportRequest? Import,
-        [property: System.Text.Json.Serialization.JsonPropertyName("clone")] CloneRequest? CloneSource = null);
+        [property: System.Text.Json.Serialization.JsonPropertyName("clone")] CloneRequest? CloneSource = null,
+        ProjectLanguageRequest? Language = null, bool? AddDefaultIgnores = null);
 
     internal sealed record UpdateProjectRequest(long? Revision, string? Name, Guid? DefaultAgentId, Guid? DefaultProviderId,
-        string? DefaultModel, long? SoftQuotaBytes);
+        string? DefaultModel, long? SoftQuotaBytes, ProjectLanguageRequest? Language = null);
+
+    /// <summary>Absent: settings unchanged (update) or defaults (create); present: replaces both values.</summary>
+    internal sealed record ProjectLanguageRequest(string[]? Packs, bool? FormatOnEdit);
 
     internal sealed record CreateConversationRequest(string? Title, Guid? AgentId, Guid? ForkFromCheckpointId);
 
@@ -84,8 +88,38 @@ internal static class CodingEndpoints
         project.SoftQuotaBytes,
         project.Revision,
         project.CreatedAt,
-        project.UpdatedAt
+        project.UpdatedAt,
+        language = new { packs = project.Language?.Packs, formatOnEdit = project.Language?.FormatOnEdit }
     };
+
+    // Pack ids this server offers or has installed; at most 16, each once.
+    private static bool ValidLanguage(ProjectLanguageRequest? request, LanguagePackManager packs, out ProjectLanguageSettings? settings,
+        out string? error)
+    {
+        settings = null;
+        error = null;
+        if (request is null) return true;
+        if (request.Packs is { } ids)
+        {
+            var known = packs.Catalog.Packs.Select(pack => pack.Manifest.Id).Concat(packs.Installed.Select(pack => pack.Id)).ToHashSet(StringComparer.Ordinal);
+            if (ids.Length > 16 || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length || ids.Any(id => id is null || !known.Contains(id)))
+            {
+                error = "language.packs lists at most 16 distinct language-pack ids this server offers (see /api/language-packs), or is null for all installed packs.";
+                return false;
+            }
+        }
+        settings = new ProjectLanguageSettings(request.Packs, request.FormatOnEdit);
+        return true;
+    }
+
+    // The default ignores of the project's packs (its selection, else every installed pack), not already listed.
+    internal static string DefaultIgnores(ProjectLanguageSettings? language, IReadOnlyList<InstalledLanguagePack> installed)
+    {
+        var packs = installed.Where(pack => language?.Packs is not { } ids || ids.Contains(pack.Id, StringComparer.Ordinal))
+            .OrderBy(pack => pack.Id, StringComparer.Ordinal).ToArray();
+        var lines = packs.SelectMany(pack => pack.Manifest.DefaultIgnores).Distinct(StringComparer.Ordinal).ToArray();
+        return lines.Length == 0 ? "" : $"# Language packs ({string.Join(", ", packs.Select(pack => pack.Id))})\n{string.Join('\n', lines)}\n";
+    }
 
     private static object ToResponse(CodingBranch branch) => new
     {
@@ -109,8 +143,11 @@ internal static class CodingEndpoints
         Results.Ok((await service.Store.ListProjectsAsync(identity.User.Id, cancellationToken)).Select(ToResponse));
 
     private static Task<IResult> CreateProjectAsync(CreateProjectRequest request, CodingService service, CurrentIdentity identity,
-        CancellationToken cancellationToken) => GuardAsync(async () =>
+        LanguagePackManager packs, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
+        if (!ValidLanguage(request.Language, packs, out var language, out var languageError)) return Invalid(languageError!);
+        if (request.AddDefaultIgnores == true && request.CloneSource is not null)
+            return Invalid("addDefaultIgnores applies to new and imported projects; a cloned history is not rewritten. Add the ignores in a conversation.");
         var name = request.Name?.Trim();
         if (string.IsNullOrEmpty(name) || name.Length > CodingSchema.MaximumProjectNameLength || !TextBounds.IsPersistable(name))
             return Invalid($"name must contain 1 to {CodingSchema.MaximumProjectNameLength} characters after trimming.");
@@ -130,7 +167,8 @@ internal static class CodingEndpoints
             return Invalid("clone needs url (https://github.com/OWNER/REPOSITORY) and excludes import.");
         var created = await service.CreateProjectAsync(identity.User.Id, name, branch, request.DefaultAgentId,
             request.DefaultProviderId, model, request.Import?.AgentId, path, cancellationToken,
-            request.CloneSource?.Url, request.CloneSource?.Token);
+            request.CloneSource?.Url, request.CloneSource?.Token, language,
+            request.AddDefaultIgnores == true ? DefaultIgnores(language, packs.Installed) : null);
         return Results.Created($"/api/projects/{created.Project.Id}", new
         {
             project = ToResponse(created.Project),
@@ -156,8 +194,9 @@ internal static class CodingEndpoints
             ? Results.Ok(ToResponse(project)) : Results.NotFound();
 
     private static Task<IResult> UpdateProjectAsync(Guid projectId, UpdateProjectRequest request, CodingService service,
-        CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
+        CurrentIdentity identity, LanguagePackManager packs, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
+        if (!ValidLanguage(request.Language, packs, out var language, out var languageError)) return Invalid(languageError!);
         if (request.Revision is not > 0) return Invalid("revision must be the project's current positive revision.");
         var name = request.Name?.Trim();
         if (string.IsNullOrEmpty(name) || name.Length > CodingSchema.MaximumProjectNameLength || !TextBounds.IsPersistable(name))
@@ -166,7 +205,7 @@ internal static class CodingEndpoints
         var quota = request.SoftQuotaBytes ?? 10L * 1024 * 1024 * 1024;
         if (quota is < 1024 * 1024 or > 1L << 50) return Invalid("softQuotaBytes must be between 1 MiB and 1 PiB.");
         var project = await service.Store.UpdateProjectAsync(identity.User.Id, projectId, request.Revision.Value, name,
-            request.DefaultAgentId, request.DefaultProviderId, model, quota, cancellationToken);
+            request.DefaultAgentId, request.DefaultProviderId, model, quota, cancellationToken, language);
         return project is null ? Results.NotFound() : Results.Ok(ToResponse(project));
     });
 

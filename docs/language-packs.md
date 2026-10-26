@@ -88,7 +88,7 @@ Limits (the sidecar has 2 CPU / 3 GiB shared with commands, PTYs and browsers):
 
 JSON-RPC framing is strict: a missing, repeated, non-decimal or oversized `Content-Length`, an unknown header, a non-UTF-8 charset, a bare LF line ending or a non-JSON body ends the connection and counts as a crash (the stream position is no longer trustworthy). Server requests are answered: `workspace/configuration` from the manifest settings (`null` for an unknown section), `workspace/workspaceFolders` with the root, `workspace/applyEdit` with `applied: false` (Harness changes files only through its file tools), registration/progress/refresh requests with `null`, others with `MethodNotFound`. Documents are synchronized with full text; positions are negotiated as UTF-32 when the server supports it and converted from UTF-16 or UTF-8 otherwise, so tools always speak 1-based lines and Unicode-scalar columns. Servers with `diagnosticProvider` are pulled; others are waited on for `publishDiagnostics` of the document version (or, without versions, the first publication after the change; such a server's late publication for the previous text can then be taken as current). Documents are matched by decoded absolute path, so a server's own URI percent-encoding does not matter. Session stops (idle, eviction, pack change) run outside the admission lock, so a slow shutdown never delays other roots. Documents changed on disk by other means are re-read when a tool next names them; servers are not sent file-watch events.
 
-The sidecar endpoints (`/v1/language/sync|diagnostics|navigate|format|status`, [`LanguageServerEndpoints.cs`](../src/Harness.Server/LanguageServerEndpoints.cs)) sit behind the runtime's bearer token, take the exec control protocol v3 root descriptor and reject unknown properties. Agent roots are supported now; coding worktree roots plug in when the execution-roots slice lands (`ResolveRoot`).
+The sidecar endpoints (`/v1/language/sync|diagnostics|navigate|format|status`, [`LanguageServerEndpoints.cs`](../src/Harness.Server/LanguageServerEndpoints.cs)) sit behind the runtime's bearer token, take the exec control protocol v3 root descriptor and reject unknown properties. Agent roots and coding worktree roots (Build and Plan mode) are accepted; project roots are not (`ResolveRoot`). A session is keyed by the whole descriptor, so a conversation switching mode gets a new session under the new policy. Language servers and formatters run under the root's sandbox policy, exactly as `exec` does: in Plan mode the worktree is read-only and only `.harness/plans`, `.harness/exec-output`, `.harness/exec-jobs`, `.home` and `.tmp` are writable, so `HOME`, `TMPDIR` and the toolchain caches point there; an in-place formatter cannot rewrite a file in Plan mode (file tools are refused there anyway).
 
 ## Model-facing behaviour
 
@@ -103,7 +103,18 @@ The before-edit text is read (confined, ≤ 1 MiB) before the file tool runs; a 
 
 ### Format switch
 
-Formatting is off unless the root contains `.harness/format.json`: `{"format_on_edit": true}` for every installed pack with a formatter, or `{"format_on_edit": ["python", "typescript"]}` for selected packs. Anything else reports `config_error` in `format` and leaves the edit unformatted. Coding projects will feed the same switch from project settings; the root file remains the per-root override.
+Formatting is off unless the switch enables it. Precedence: a coding project's `formatOnEdit` setting, when set, decides for every applicable pack with a formatter; otherwise the root's `.harness/format.json` decides: `{"format_on_edit": true}` for every installed pack with a formatter, or `{"format_on_edit": ["python", "typescript"]}` for selected packs. Anything else in the file reports `config_error` in `format` and leaves the edit unformatted. Agent roots have no project, so only the file applies there.
+
+## Project settings
+
+A coding project carries two language settings (`language` on the [projects API](api.md#coding-projects); stored in `projects.language_packs` / `projects.format_on_edit`, both nullable):
+
+- `packs`: which installed packs apply in the project's worktrees, as up to 16 pack ids (each offered by this build or installed). `null` means every installed pack; `[]` means none. Packs outside the selection give no diagnostics or formatting after file edits, and `diagnostics`/`code_navigate` answer that the project's settings select no pack (or that no applicable pack handles the file). The tools stay advertised while any pack is installed: the catalogue is installation-wide so per-project settings never change a conversation's tool fingerprint.
+- `formatOnEdit`: `true`/`false` overrides `.harness/format.json` (see [Format switch](#format-switch)); `null` leaves the decision to the file.
+
+On creation, `addDefaultIgnores: true` appends the selected (or, without a selection, all installed) packs' `default_ignores` to the new repository's `.gitignore` in its first commit (imports: the imported tree's `.gitignore`, created when absent). It is applied only when asked and is rejected with `clone` (a cloned repository's history is not rewritten).
+
+The coding overlay (the stable system-prompt block of coding conversations, [`CodingOverlay.cs`](../src/Harness.Server/CodingOverlay.cs)) lists the applicable installed packs with their `notes` (at most 6,000 characters in total, in pack-id order). Notes belong in the overlay rather than a per-turn frame because they are standing instructions that change only when a pack is installed or removed or the project's selection changes; between those owner actions the prompt, and so the continuation fingerprint, is unchanged.
 
 ### `diagnostics` and `code_navigate`
 

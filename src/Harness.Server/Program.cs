@@ -245,7 +245,7 @@ builder.Services.AddSingleton(sp => new LanguagePackInstaller(
 builder.Services.AddSingleton<LanguagePackManager>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<LanguagePackManager>());
 builder.Services.AddSingleton(sp => new LanguageToolService(sp.GetRequiredService<LanguagePackManager>(),
-    sp.GetRequiredService<IExecRuntime>()));
+    sp.GetRequiredService<IExecRuntime>(), sp.GetRequiredService<CodingStore>().GetLanguageSettingsAsync));
 builder.Services.AddHostedService<ExecJobWorker>();
 // GitHub upstream and pull requests. The projects module replaces the directory default.
 builder.Services.AddSingleton<IUpstreamProjectDirectory, CodingUpstreamDirectory>();
