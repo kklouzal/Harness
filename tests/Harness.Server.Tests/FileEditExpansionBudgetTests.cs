@@ -23,7 +23,7 @@ public sealed class FileEditExpansionBudgetTests
         try
         {
             await File.WriteAllBytesAsync(target, original);
-            var result = await FileTools.EditAsync(new("boundary.txt", "@", replacement, hash, true), workspace,
+            var result = await FileTools.EditAsync(new("boundary.txt", [new("@", replacement)], hash, true), workspace,
                 beforeRevalidation: () => { reachedPublication = true; return Task.CompletedTask; });
             if (accepted)
             {

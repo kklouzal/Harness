@@ -145,10 +145,14 @@ public sealed class ReasoningReferenceCacheTests
 
     internal static List<HarnessMessage> CreateArgumentTranscript(int callCount, HarnessReasoningReference reference)
     {
-        const string prefix = "{\"path\":\"fixture.txt\",\"content\":\"";
-        const string suffix = "\"}";
-        var available = HarnessProviderLimits.MaxToolArgumentsBytes - Encoding.UTF8.GetByteCount(prefix + suffix);
-        var arguments = prefix + new string('界', available / 3) + new string('x', available % 3) + suffix;
+        // A parser-valid call of exactly the transport limit: content at file_create's byte cap,
+        // the remainder in the (bounded) path.
+        const string envelope = "{\"path\":\"\",\"content\":\"\"}";
+        var content = new string('界', FileTools.MaxCallTextBytes / 3) + new string('x', FileTools.MaxCallTextBytes % 3);
+        var path = new string('p', HarnessProviderLimits.MaxToolArgumentsBytes - Encoding.UTF8.GetByteCount(envelope)
+            - FileTools.MaxCallTextBytes);
+        Assert.InRange(path.Length, 1, FileTools.MaxPathLength);
+        var arguments = $"{{\"path\":\"{path}\",\"content\":\"{content}\"}}";
         Assert.Equal(HarnessProviderLimits.MaxToolArgumentsBytes, Encoding.UTF8.GetByteCount(arguments));
         Assert.True(FileTools.TryParseCreateArguments(arguments, out _, out var argumentError), argumentError);
         var calls = Enumerable.Range(0, callCount).Select(index => new HarnessToolCall($"call-{index}", FileTools.CreateName, arguments)).ToArray();

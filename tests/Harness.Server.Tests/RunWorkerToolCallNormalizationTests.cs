@@ -182,7 +182,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(placeholder, row.Arguments);
             Assert.Null(row.ReceivedArguments);
             using (var stored = JsonDocument.Parse(row.Result))
-                Assert.Contains("content at most 30000 characters", stored.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
+                Assert.Contains("content at most 61440 characters", stored.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
             // The placeholder is not an object, so replay uses the existing safe projection.
             Assert.Equal(row.Result, AssertInvalidToolReplay(requests[1], "too_big", placeholder, FileTools.CreateName));
         }
@@ -213,7 +213,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.False(failed.Success);
                     Assert.Contains($"{receivedBytes} bytes", failed.Content, StringComparison.Ordinal);
                     Assert.Contains("no tool ran", failed.Content, StringComparison.Ordinal);
-                    Assert.Contains("content at most 30000 characters", failed.Content, StringComparison.Ordinal);
+                    Assert.Contains("content at most 61440 characters", failed.Content, StringComparison.Ordinal);
                     var sibling = await request.OrderedToolCallback!(new HarnessToolInvocation(
                         new HarnessToolCall("native-valid", ExecTool.Name, "{\"command\":\"printf native-ok\"}"),
                         []), cancellationToken);
