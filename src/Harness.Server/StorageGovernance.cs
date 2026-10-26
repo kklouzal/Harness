@@ -168,7 +168,8 @@ internal sealed class StorageGovernanceStore
                     AND event.run_id IS NOT NULL AND EXISTS (
                       SELECT 1 FROM messages message
                       WHERE message.run_id=event.run_id AND message.owner_user_id=@owner
-                        AND message.role='user')))),
+                        AND message.role='user'))
+                    OR {SteeredCopySql})),
               (SELECT count(*) FROM managed_attachment_retirements WHERE owner_user_id=@owner AND completed_at IS NULL),
               (SELECT count(*) FROM managed_attachment_retirements WHERE owner_user_id=@owner
                 AND completed_at IS NULL AND (automatic_attempts>=8 OR last_error_code IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed')));
@@ -387,10 +388,22 @@ internal sealed class StorageGovernanceStore
         return completed;
     }
 
+    // A text-channel message delivered as steering is kept in its run's input
+    // message (RunSteeringStore), under its own receipt; the inbox copy is a duplicate.
+    private const string SteeredCopySql = """
+        (event.status='admitted' AND event.disposition='steered_at_boundary' AND EXISTS (
+            SELECT 1 FROM messages message
+            JOIN conversation_input_appends appended ON appended.message_id=message.id
+            WHERE message.conversation_id=event.conversation_id
+              AND message.owner_user_id=event.owner_user_id AND message.role='user'
+              AND appended.origin='user_steering'
+              AND appended.receipt='channel:' || replace(event.id::text, '-', '') || ':' || event.turn_revision))
+        """;
+
     internal async Task<int> PruneDuplicateChannelPayloadsAsync(
         CancellationToken cancellationToken = default)
     {
-        const string sql = """
+        var sql = $"""
             WITH candidates AS (
                 SELECT event.id
                 FROM channel_inbound_events event
@@ -402,7 +415,8 @@ internal sealed class StorageGovernanceStore
                       SELECT 1 FROM messages message
                       WHERE message.run_id=event.run_id
                         AND message.owner_user_id=event.owner_user_id
-                        AND message.role='user')))
+                        AND message.role='user'))
+                    OR {SteeredCopySql})
                 ORDER BY event.created_at, event.id
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit

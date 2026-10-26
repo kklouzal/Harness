@@ -111,9 +111,17 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
     title: 'Web Search',
     description: 'Owner-wide Brave search, protected credentials, and access defaults.',
   },
+  commands: {
+    title: 'Commands',
+    description: 'Owner-wide slash-command templates for every conversation.',
+  },
   storage: {
     title: 'Storage',
     description: 'Durable data usage and housekeeping policy.',
+  },
+  rules: {
+    title: 'Rules',
+    description: 'Deny rules for tools, shell commands and paths, by scope.',
   },
 }
 

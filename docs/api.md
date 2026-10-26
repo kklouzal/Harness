@@ -113,9 +113,9 @@ request behavior.
 | `POST /api/agents/{agentId}/memory-index/retry` | `{ sourceMessageIds }`, 1–100 distinct UUIDs | Atomic owner-scoped recovery of quarantined, unleased sources; schedules work, not indexing completion. `404` for missing/foreign selection, `409` for changed state or exhausted lifetime accounting. | [handler](../src/Harness.Server/MemoryIndexEndpoints.cs) |
 | `GET /api/conversations/{conversationId}/maintenance-failures` | optional `runId` scope selector | Up to two bounded maintenance episodes for the selected owned execution scope, including pre-summary failures and resolution. | [handler](../src/Harness.Server/ConversationMaintenanceFailures.cs) |
 | `POST /api/conversations/{conversationId}/exec-jobs/{jobId}/settle` | empty | Authenticated cancel/join and durable process-settlement confirmation, without command replay. Success `{ jobId, settlementConfirmed: true }`; `409` retains an unconfirmed capacity lease. Read the job afterward for canonical metadata. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `GET /api/agents` | — | owned `[{ id, ownerUserId, name, systemPrompt }]`, ordered by name then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `POST /api/agents` | `{ name, systemPrompt }` | created agent; name is trimmed, 1–100 chars; system prompt is required and 0–49,152 UTF-8 bytes (48 KiB; empty is allowed) | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `PUT /api/agents/{agentId}` | `{ name, systemPrompt }` | fully replaces the owned agent's editable fields using the same validation as create | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `GET /api/agents` | — | owned `[{ id, ownerUserId, name, systemPrompt, stepLimit }]`, ordered by name then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `POST /api/agents` | `{ name, systemPrompt, stepLimit? }` | created agent; name is trimmed, 1–100 chars; system prompt is required and 0–49,152 UTF-8 bytes (48 KiB; empty is allowed); `stepLimit` is omitted/`null` (unlimited) or 1–10,000 provider calls per run ([step limit](providers.md#run-loop-recovery-and-limits)) | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `PUT /api/agents/{agentId}` | `{ name, systemPrompt, stepLimit? }` | fully replaces the owned agent's editable fields using the same validation as create; an omitted `stepLimit` clears it to unlimited. Runs already admitted keep the limit they were admitted with. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `DELETE /api/agents/{agentId}` | — | Deletes an owned agent and cascaded history after execution and managed-browser retirement. `204`; `409` for active/changed state; `503` for unavailable or unconfirmed cleanup. Refusals retain rows. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `GET /api/agents/{agentId}/conversations` | — | owned conversations, ordered by title then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `POST /api/agents/{agentId}/conversations` | `{ title }` | created `{ id, ownerUserId, agentId, title, providerId, providerName }` using the current chat default; title is trimmed, 1–200 chars | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
@@ -136,9 +136,9 @@ request behavior.
 | `GET /api/conversations/{conversationId}/tool-executions` | optional `includeOutput=true` (default) or `false`; any other value is `400` | ordered owned tool audit rows for the full REST transcript; successful `ask_user` rows include a validated neutral `question`, never raw provider arguments. With `includeOutput=false`, `succeeded` rows completed more than 120 s ago carry `stdoutBytes`/`stderrBytes` (UTF-8 octets) instead of `stdout`/`stderr`; every other status and recent completion keeps its output inline. A succeeded row's output is written once, at completion. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `GET /api/conversations/{conversationId}/tool-executions/output` | `ids`: 1–32 distinct comma-separated hyphenated UUIDs, as for reasoning content | `[{ id, stdout, stderr }]` in `(requested_at, id)` order for the listed rows of this owned conversation; other IDs are absent. `404` for a missing or foreign conversation. `Cache-Control: private, no-store`. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `POST /api/conversations/{conversationId}/turns` | { content, requestId?, attachmentIds?, answerToQuestionId?, resumeRunId? } | Atomic message/run admission. Duplicate identity includes ordered attachments and binding selectors; conflicts do not silently create another turn. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `GET /api/runs/{runId}` | — | owned run record with timestamps and bounded failure text | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `GET /api/runs/{runId}` | — | owned run record with timestamps, bounded failure text and `stopReason` (`step_limit` when the run ended at its agent's step limit, otherwise `null`) | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `POST /api/runs/{runId}/cancel` | empty | terminal `cancelled` run; `409` if already terminal | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `POST /api/runs/{runId}/steer` | { content, requestId, answerToQuestionId?, resumeRunId? } | Acknowledged native steering or explicit restart disposition under current run policy. Bound question/occurrence replies are not arbitrary steering and must satisfy their admission checks. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `POST /api/runs/{runId}/steer` | { content, requestId, answerToQuestionId?, resumeRunId? } | `202 { disposition }`: `steered`, `pending`, `next_turn` (with `runId`) or `restart`; see [steering an active run](#steering-an-active-run). `409` `run_terminal`, `request_content_conflict` or `transcript_limit`. Bound question/occurrence replies are not arbitrary steering and must satisfy their admission checks. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `GET /api/runs/{runId}/tool-executions` | — | ordered owned tool audit rows, including command, status, bounded stdout/stderr/error, exit code, timestamps, and the same optional validated `question` projection | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 
 Deletion may close targeted managed browsers before a final state check detects new
@@ -209,6 +209,18 @@ See the [TensorFold metric contract](providers.md#tensorfold) for interval and c
 | `GET /api/skills/settings` | — | Owner-wide `mode`: disabled, shadow, or active. | [handler](../src/Harness.Server/SkillEndpoints.cs) |
 | `PUT /api/skills/settings` | { mode } | Update the separate Skills mode; invalid modes return 400. | [handler](../src/Harness.Server/SkillEndpoints.cs) |
 
+### Deny rules
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/rules` | — | `{ rules: [{ id, scope, projectId, agentId, kind, effect, access, pattern, note, enabled, position, defaultKey, source, revision, createdAt, updatedAt, validationError }], parser: { available, error }, knownTools }` for the owner, ordered global, project, agent, then position. `validationError` is set for a stored rule that no longer compiles (for example a removed tool); it does not apply. | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+| `POST /api/rules` | `{ scope, agentId?, projectId?, kind, effect, access?, pattern, note?, enabled?, position? }` | `201` rule. `scope` `global` takes neither target, `agent` requires an owned `agentId` (else `404`), `project` requires `projectId`. `kind` `tool`/`shell`/`path`; `effect` `deny`/`allow`; `access` (`read`/`write`/`read_write`) only and always for path rules; `network` and `ask` are reserved and rejected. Invalid patterns return `400` with the parser's reason. Omitted `position` appends to the scope. At most 1,000 rules per owner (`409`). | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+| `PUT /api/rules/{ruleId}` | Same fields + required `expectedRevision` | Full update; `409` when the revision is stale. Moving a rule to another scope without `position` appends it there. | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+| `DELETE /api/rules/{ruleId}` | `expectedRevision?` (query) | `204`; `409` for a stale supplied revision; `404` when absent. Deleted defaults are not recreated. | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+| `POST /api/rules/evaluate` | `{ agentId?, projectId?, command \| tool \| path + access }` (exactly one subject) | Runs nothing. Returns `{ allowed, analysed, denials, matches, commands, paths, opaque, parser }`: the decision, every matching rule (`definite`/`possible`), and, when shell analysis ran, the simple commands (`argv` with per-word `dynamic` flags and `origin`), path accesses and opaque constructs. Scripts are read from the agent's workspace; without an agent only global (and the given project's Settings) rules apply. | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+
+Rule semantics, defaults and `.harness/rules` are described in [Execution](execution.md#deny-rules).
+
 ### Schedules and background jobs
 
 | Method and path | Input | Behavior | Source |
@@ -248,6 +260,19 @@ See the [TensorFold metric contract](providers.md#tensorfold) for interval and c
 | `GET /api/agents/{agentId}/memory-wiki/page` | `path` | Read an owned normalized Wiki path; no direct mutation. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs) |
 | `GET /api/agents/{agentId}/memory-wiki/pages/{pageId}` | — | Read an owned Wiki page by stable identity. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs) |
 
+### Commands and templates
+
+Command semantics, template format, precedence and expansion are in [Commands and templates](commands.md).
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/commands` | `conversation_id` (required owned conversation UUID) | `{ commands: [{ name, description, argumentHint, source, kind, aliases, path }], diagnostics: [{ source, path, name, severity, message }] }`: the built-ins (registry order) and effective templates (by name) available in that conversation. `source` is `builtin`, `global`, `workspace`, `opencode` or `claude`; `kind` is `control` or `turn`; diagnostics list invalid, ignored and shadowed template files. `400` without a valid ID, `404` for a missing or foreign conversation. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `POST /api/conversations/{conversationId}/commands` | `{ name, arguments?, requestId? }`; name or alias without `/`; arguments trimmed, at most 4,000 characters | `{ command, outcome, disposition, tone, message, conversation, turn }`. `200` `outcome: "reply"` for control results (soft failures included, with `tone` `info`/`success`/`warning`/`error`; `conversation` is the updated selection after `/model`/`/think`); `202` `"turn"` with the admitted `{ message, run }` (and the updated conversation when a template switched the model); `201` `"conversation"` for `/new`; `202` `"conversation"` with the new conversation and its turn for `agent`/`subagent` templates. `400` invalid body or arguments for a command without one (`command_arguments_rejected`); `404` conversation, or `unknown_command`; `409` `command_unavailable`, turn-admission codes as for `/turns` (`conversation_busy`, ...) or `selection_changed`; `422` with `code` `command_template_invalid`, `command_interpolation_denied`, `command_interpolation_failed`, `command_expansion_too_large`, `command_model_unavailable` or `command_agent_unavailable`. A `requestId` that already admitted a turn returns it without running the command again. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `GET /api/command-templates` | — | The owner's global templates by name: `[{ id, name, content, revision, description, argumentHint, agent, model, subagent, createdAt, updatedAt }]`. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `POST /api/command-templates` | `{ name, content }` | `201` validated template (content at most 32 KiB, parsed strictly); `400` with the parse diagnostic; `409` `command_name_reserved` (built-in name or alias), `command_name_conflict` or `command_template_limit` (200). | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `PUT /api/command-templates/{templateId}` | `{ name, content, expectedRevision }` | Revision-checked replacement (`revision` + 1); `409` `stale_revision`, reserved or conflicting names; `404` missing or foreign. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+| `DELETE /api/command-templates/{templateId}` | `expectedRevision` query | `204`; `409` `stale_revision`; `404` missing or foreign. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
+
 ### Channels and voice
 
 | Method and path | Input | Behavior | Source |
@@ -286,6 +311,23 @@ See the [TensorFold metric contract](providers.md#tensorfold) for interval and c
 | `GET /api/push/configuration` | — | non-secret Web Push availability, VAPID public key, and reminder interval | [handler](../src/Harness.Server/UserNotifications.cs) |
 | `POST /api/push/subscriptions` | browser subscription plus preferences | upserts one validated owned browser endpoint; Web Push must be configured | [handler](../src/Harness.Server/UserNotifications.cs) |
 | `DELETE /api/push/subscriptions/{subscriptionId}` | — | removes one exact owned browser subscription | [handler](../src/Harness.Server/UserNotifications.cs) |
+
+## Steering an active run
+
+`POST /api/runs/{runId}/steer` adds user input to a queued or running run. The request ID makes it idempotent: an identical retry returns the recorded outcome, the same ID with other content is `409 request_content_conflict`.
+
+| Disposition | When | Client action |
+|---|---|---|
+| `steered` | Native Codex acknowledged it in the active turn, or a pending request was already delivered at a boundary | Done; it is in the run's input message. |
+| `pending` | The provider's tool loop is Harness-owned (llama.cpp, vLLM, TensorFold): the request is durable and Harness delivers it after the current tool group's results are saved, before the next provider call | Done; Harness owns it from here. |
+| `next_turn` | A pending request was still undelivered when the run ended (answer, failure, cancellation or restart recovery) and became the conversation's next queued turn | Done; `runId` is that turn. |
+| `restart` | The provider has no steering boundary (native Claude Code), native steering was refused, or the run cannot fall back to an ordinary next turn (a scheduled invocation, an isolated occurrence or a delegated child): the run was cancelled | Send the content as the next turn. |
+
+Delivered steering is user-authored input in the same run: it is appended to the run's input message as `[User steering follow-up]` with origin `user_steering` and the request ID as receipt, so replay, compaction, counting and goal/skill evidence treat it as user input. A pending request that the run never reaches becomes the next turn in the same commit that ends the run. Several pending requests become one turn: the first is its message (with its request ID, so sending it as an ordinary turn with that ID resolves the same run) and later ones are appended in order as steering. The run lock orders acceptance, delivery and the end of the run: a request either commits first (and is delivered or promoted) or sees the ended run and gets `409 run_terminal`, for the client to send as a new turn. Requests share the run's 1 MiB input capacity with pending native receipts and reserved wake steering (`409 transcript_limit` beyond it). A request ID already used by a turn of the conversation belongs to that turn: the same content returns `next_turn` with that run, other content is `409 request_content_conflict`.
+
+Consequences worth knowing: the promoted turn is admitted directly, so it precedes internal wakes that are due at that moment (they reach it at its boundaries or follow it); an explicit Stop ends the run but the accepted instruction still becomes the next turn, like a message the composer had queued; and when a channel edit or delete of a running run's source message cancels that run, a pending Web steering request becomes the next turn ahead of the requeued edited message.
+
+Native Claude Code keeps cancel-and-restart: its tools reach Harness through the Harness MCP server inside the CLI's own loop, so Harness has no point between tool results and the next model call at which it could add a user message. Putting user text into an MCP tool result would turn a tool receipt into a user-instruction channel, which tool results must never be.
 
 ## SSE and client reconciliation
 

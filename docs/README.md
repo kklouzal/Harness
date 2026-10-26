@@ -8,10 +8,11 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Configuration](configuration.md) | Deployment keys, Compose overrides, one-time imports, runtime settings, and state paths. |
 | [Architecture](architecture.md) | Components, ownership, execution scopes, persistence, provider contracts, and limitations. |
 | [Providers](providers.md) | Plugins, independent defaults, native Codex, compatibility, caching, and removal. |
-| [Execution](execution.md) | Shell/file/terminal tools, jobs, timers, Cron, subagents, and cleanup. |
+| [Execution](execution.md) | Shell/file/terminal tools, deny rules, jobs, timers, Cron, subagents, and cleanup. |
 | [Context and compaction](context.md) | Exact versus estimated usage, protected history, summary admission, native checkpoints, and skill exclusion. |
 | [Goals and Skill Library](goals-and-skills.md) | Incremental hierarchical intent, observer controls, procedural mining, delivery, and inactivity retention. |
 | [Memory and attachments](memory.md) | Explicit memory, Wiki, indexing, dreaming, consolidation, and source retention. |
+| [Commands and templates](commands.md) | Slash commands for web and channels, templates, argument expansion, sandboxed shell interpolation, and the registry extension API. |
 | [Channels](channels.md) | Provider-neutral authorization/delivery contracts, Cloak operations, commands, and voice. |
 | [Browser automation](browser.md) | Native Playwright actions, sessions, local pages, lifecycle, and security. |
 | [Media](media.md) | Attachments, speech, image generation, image/video model input, and UI previews. |

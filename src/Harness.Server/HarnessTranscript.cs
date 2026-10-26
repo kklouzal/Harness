@@ -59,6 +59,11 @@ internal sealed record HarnessToolCall(
     // Core answers such a call with a malformed-arguments receipt.
     internal int? OversizedArgumentBytes { get; init; }
 
+    // Set when the provider stopped at its output limit (finish_reason length)
+    // while still writing this call. ArgumentsJson keeps the received prefix;
+    // Core never runs such a call and answers it with a failed receipt.
+    internal bool CutByOutputLimit { get; init; }
+
     internal static string OversizedArgumentsPlaceholder(int receivedBytes) => JsonSerializer.Serialize(
         $"Harness did not keep these tool arguments: {receivedBytes} bytes exceeded the {HarnessProviderLimits.MaxToolArgumentsBytes}-byte limit.");
 }
@@ -316,6 +321,11 @@ internal interface IHarnessCompletionLimitFailure : IHarnessProviderStreamFailur
 {
     HarnessTurnUsage? Usage { get; }
     HarnessProviderMetrics? ProviderMetrics => null;
+    // Tool calls the provider had begun when it stopped, each marked
+    // CutByOutputLimit. CutToolCallIdentityMissing: a call had no usable ID
+    // and name yet, so no trustworthy receipt can answer it.
+    IReadOnlyList<HarnessToolCall> CutToolCalls => [];
+    bool CutToolCallIdentityMissing => false;
 }
 
 internal interface IHarnessProviderStreamCancellation;

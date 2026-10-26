@@ -107,6 +107,8 @@ export type Agent = {
   ownerUserId: string
   name: string
   systemPrompt: string
+  /** Maximum provider calls per run (deferred-tool providers); null is unlimited. */
+  stepLimit: number | null
 }
 
 export type MemoryWikiPageSummary = {
@@ -259,6 +261,8 @@ export type Run = {
   completedAt: string | null
   error: string | null
   goalLedgerError?: string | null
+  /** Why Harness ended the run early beyond its status; absent from older servers. */
+  stopReason?: 'step_limit' | null
   promptTokens: number | null
   completionTokens: number | null
   totalTokens: number | null
