@@ -16,7 +16,7 @@ public sealed class ChannelCapabilityTests
             "user", null, "message", null, "answer", DateTime.UtcNow, QuestionId: question);
         Assert.Equal(question, ChannelInboundContract.Validate(message).QuestionId);
         Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { QuestionId = Guid.Empty }));
-        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Kind = "cancel", Content = null }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Kind = "command", CommandName = "stop", Content = null }));
         Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { ChannelMode = "voice" }));
     }
 
@@ -50,7 +50,7 @@ public sealed class ChannelCapabilityTests
         foreach (var invalid in new[] { "nul\0text", "unpaired\ud800", "unpaired\udfff" })
         {
             Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Content = invalid }));
-            Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Kind = "model", Content = invalid }));
+            Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Kind = "command", CommandName = "model", Content = invalid }));
             Assert.Throws<ChannelProtocolException>(() => ChannelMessageMutationContract.Validate(mutation with { Content = invalid }));
             Assert.Throws<ChannelProtocolException>(() => ChannelMessageMutationContract.Validate(mutation with { EventKey = invalid }));
             Assert.Throws<ChannelProtocolException>(() => new ChannelSendResult(ChannelSendOutcome.Sent, ExternalMessageId: invalid).Validate());

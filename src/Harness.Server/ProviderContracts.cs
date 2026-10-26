@@ -395,6 +395,15 @@ internal class ProviderProtocolException : InvalidOperationException
 internal class ProviderUnavailableException(string message, Exception? inner = null)
     : Exception(message, inner);
 
+// A provider refused a request with an HTTP status before any response body was
+// read. RetryAfter is the provider's own Retry-After hint, when it sent one.
+internal sealed class ProviderHttpStatusException(string message, int statusCode, TimeSpan? retryAfter)
+    : ProviderUnavailableException(message)
+{
+    internal int StatusCode { get; } = statusCode;
+    internal TimeSpan? RetryAfter { get; } = retryAfter;
+}
+
 internal class ProviderContextUnavailableException : ProviderUnavailableException
 {
     internal ProviderContextUnavailableException(string message) : base(message) { }

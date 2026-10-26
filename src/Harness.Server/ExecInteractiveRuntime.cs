@@ -20,7 +20,7 @@ internal sealed class InteractiveSessionManager(
         int? activeSessionLimit,
         CancellationToken cancellationToken,
         ExecFileFence? fence = null,
-        Func<string>? prepareWorkspace = null)
+        Func<PreparedSandboxRoot>? prepareRoot = null)
     {
         if (arguments.Action == "start")
         {
@@ -28,7 +28,7 @@ internal sealed class InteractiveSessionManager(
                 || !RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(limit))
                 return Error(null, "Interactive session limit is unavailable.");
             return await StartAsync(
-                agentId, runId, workspace, arguments, limit, cancellationToken, fence, prepareWorkspace);
+                agentId, runId, workspace, arguments, limit, cancellationToken, fence, prepareRoot);
         }
 
         InteractiveSession? session;
@@ -169,7 +169,7 @@ internal sealed class InteractiveSessionManager(
         int activeSessionLimit,
         CancellationToken cancellationToken,
         ExecFileFence? fence,
-        Func<string>? prepareWorkspace)
+        Func<PreparedSandboxRoot>? prepareRoot)
     {
         InteractiveSession[] retired;
         string? admissionError = null;
@@ -221,14 +221,15 @@ internal sealed class InteractiveSessionManager(
                 // Preparation belongs to the already registered start. A close
                 // observes its completion before returning, including filesystem
                 // work that has begun but has not created a process yet.
-                workspace = prepareWorkspace?.Invoke() ?? workspace;
+                var prepared = prepareRoot?.Invoke();
+                workspace = prepared?.WorkingDirectory ?? workspace;
                 cancellationToken.ThrowIfCancellationRequested();
                 lock (_gate)
                     if (start!.Closing)
                         return Error(null, "The run closed while its interactive workspace was being prepared; no command was dispatched.");
-                var startInfo = (startInfoFactory ?? ExecSandbox.BuildInteractiveStartInfo)(
-                    workspace, arguments.Command!, rows, columns);
-                ExecTool.ApplyEnvironment(startInfo, workspace);
+                var startInfo = startInfoFactory?.Invoke(workspace, arguments.Command!, rows, columns)
+                    ?? ExecSandbox.BuildInteractiveStartInfo(workspace, arguments.Command!, rows, columns, prepared?.Policy);
+                ExecTool.ApplyEnvironment(startInfo, workspace, prepared?.Policy);
                 startInfo.Environment["TERM"] = "xterm-256color";
                 process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
                 if (!process.Start())
@@ -1236,7 +1237,8 @@ internal sealed record InteractiveRuntimeRequest(
     int? Rows,
     int? Columns,
     int? ActiveSessionLimit,
-    ExecFileFence? FileFence = null);
+    ExecFileFence? FileFence = null,
+    ExecRootDescriptor? Root = null);
 
 internal sealed record InteractiveCloseResponse(
     [property: System.Text.Json.Serialization.JsonRequired] int Closed,

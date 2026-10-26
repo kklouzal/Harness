@@ -13,7 +13,7 @@ The deployment is a modular monolith with a separate command-execution sidecar. 
 | `src/Harness.Server` | ASP.NET Core API, PostgreSQL stores, run/tool orchestration, provider/channel contracts, background maintenance, and SSE. |
 | `web` | React client, local drafts/unsent queue, validated snapshots/deltas, context estimates, inspectors, and feature controls. |
 | PostgreSQL with `vector` | Authoritative users, agents, scope/history, providers, runs, tools, attachments, goals, skills, memory, queues, and operational records. |
-| `exec-runtime` / `Harness.ExecLauncher` | Credential-separated shell/PTY/process ownership, bounded output, filesystem confinement, and runtime cleanup; also the language servers and formatters of installed [language packs](language-packs.md), launched under the same confinement from the read-only tools volume. |
+| `exec-runtime` / `Harness.ExecLauncher` | Credential-separated shell/PTY/process ownership, bounded output, per-root filesystem confinement (agent workspace or coding worktree policy), sandboxed local git, and runtime cleanup; also the language servers and formatters of installed [language packs](language-packs.md), launched under the same per-root confinement from the read-only tools volume. |
 | `Harness.BrowserRuntime` | Pinned Playwright CLI/browser distribution used inside the execution sidecar. |
 | `Harness.CloakAdapter` | Supervised official SDK bridge, native identity/keys, messaging, and voice transport. |
 | Provider adapters | Verified feature interfaces, wire translation, streaming/private-function protocols, and account-bound native state. |
@@ -68,7 +68,7 @@ Health exposes server/database/runtime readiness separately from provider capabi
 
 ## Deliberate limits
 
-Commands and browsers share the sidecar’s network and portions of its kernel/process environment. Landlock is a filesystem/credential boundary, not a VM or an egress policy. The browser sandbox tradeoff and workspace credentials are documented in [Browser automation](browser.md) and [Setup](setup.md).
+Commands and browsers share the sidecar’s network and portions of its kernel/process environment. Landlock is a filesystem/credential boundary, not a VM or an egress policy. Each conversation executes in one root resolved on the server and mapped by the sidecar from IDs, never from server-supplied paths; local git runs only inside that sandbox ([Execution roots and sandbox policy](execution.md#execution-roots-and-sandbox-policy)). The browser sandbox tradeoff and workspace credentials are documented in [Browser automation](browser.md) and [Setup](setup.md).
 
 There is no public per-request user authentication, automatic multi-replica orchestration, arbitrary external-channel fan-out, autonomous helper-program synthesis in the skill learner, or promise of exactly-once external side effects across failures. Preserve these boundaries rather than infer stronger guarantees from a database transaction or a successful test report.
 

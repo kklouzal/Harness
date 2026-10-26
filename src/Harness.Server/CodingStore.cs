@@ -1,0 +1,1250 @@
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+using Npgsql;
+using NpgsqlTypes;
+
+/// <summary>
+/// Durable state of coding projects (PHASE2-DESIGN D2). A project owns one bare repository;
+/// <c>project_branches</c> is the durable record of a conversation's branch and worktree and
+/// outlives the conversation (agent deletion cascades conversations away, while the worktree,
+/// branch and checkpoints stay until the maintenance worker retires them).
+/// <c>coding_conversations</c> holds the live per-conversation state (mode, sync) and cascades with
+/// its conversation. Checkpoints, rewinds and diagnostics hang off the branch record.
+/// </summary>
+internal static partial class CodingSchema
+{
+    internal const int MaximumProjectNameLength = 100;
+    internal const int MaximumDiagnosticMessageLength = 1000;
+    internal const int MaximumCheckpointLabelLength = 200;
+    internal const int MaximumFrameContentBytes = 8192;
+    internal const string ShaPattern = "^[0-9a-f]{40}$";
+
+    internal static readonly string SchemaSql = $$"""
+        CREATE TABLE IF NOT EXISTS projects (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            name text NOT NULL CHECK (name = btrim(name) AND char_length(name) BETWEEN 1 AND {{MaximumProjectNameLength}}),
+            default_branch text NOT NULL CHECK (default_branch ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$'
+                AND default_branch NOT LIKE '%.lock' AND strpos(default_branch, '..') = 0),
+            default_agent_id uuid,
+            default_provider_id uuid,
+            default_model text CHECK (default_model IS NULL OR (default_model = btrim(default_model)
+                AND char_length(default_model) BETWEEN 1 AND 500)),
+            storage_kind text NOT NULL DEFAULT 'local' CHECK (storage_kind = 'local'),
+            state text NOT NULL CHECK (state IN ('creating', 'ready')),
+            main_commit text CHECK (main_commit IS NULL OR main_commit ~ '{{ShaPattern}}'),
+            soft_quota_bytes bigint NOT NULL DEFAULT 10737418240 CHECK (soft_quota_bytes > 0),
+            snapshots_since_pack integer NOT NULL DEFAULT 0 CHECK (snapshots_since_pack >= 0),
+            revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            UNIQUE (id, owner_user_id),
+            FOREIGN KEY (default_agent_id, owner_user_id) REFERENCES agents(id, owner_user_id)
+                ON DELETE SET NULL (default_agent_id),
+            FOREIGN KEY (default_provider_id, owner_user_id) REFERENCES providers(id, owner_user_id)
+                ON DELETE SET NULL (default_provider_id),
+            CHECK (default_model IS NULL OR default_provider_id IS NOT NULL),
+            CHECK ((state = 'ready') = (main_commit IS NOT NULL))
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS projects_owner_name_idx ON projects(owner_user_id, lower(name));
+
+        CREATE TABLE IF NOT EXISTS project_branches (
+            conversation_id uuid PRIMARY KEY,
+            project_id uuid NOT NULL,
+            owner_user_id uuid NOT NULL,
+            agent_id uuid NOT NULL,
+            branch_name text NOT NULL CHECK (branch_name ~ '^harness/[a-z0-9][a-z0-9-]{0,62}$'),
+            base_commit text NOT NULL CHECK (base_commit ~ '{{ShaPattern}}'),
+            forked_from_checkpoint_id uuid,
+            status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'abandoned', 'merged')),
+            worktree_state text NOT NULL CHECK (worktree_state IN ('pending', 'present', 'removed')),
+            worktree_error text CHECK (worktree_error IS NULL OR char_length(worktree_error) <= {{MaximumDiagnosticMessageLength}}),
+            status_changed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            last_activity_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            dependencies_reclaimed_at timestamptz,
+            retired_at timestamptz,
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (project_id, owner_user_id) REFERENCES projects(id, owner_user_id) ON DELETE CASCADE,
+            UNIQUE (project_id, branch_name),
+            UNIQUE (conversation_id, owner_user_id)
+        );
+        CREATE INDEX IF NOT EXISTS project_branches_project_idx ON project_branches(project_id, created_at);
+        -- Upstream integration: a merged pull request settles the branch (merge_commit), and
+        -- notified_tip is the last branch tip handed to the upstream push queue.
+        ALTER TABLE project_branches ADD COLUMN IF NOT EXISTS merge_commit text
+            CHECK (merge_commit IS NULL OR merge_commit ~ '{{ShaPattern}}');
+        ALTER TABLE project_branches ADD COLUMN IF NOT EXISTS notified_tip text
+            CHECK (notified_tip IS NULL OR notified_tip ~ '{{ShaPattern}}');
+        DO $project_branch_status$ BEGIN
+            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'project_branches'::regclass
+                AND conname = 'project_branches_status_check'
+                AND pg_get_constraintdef(oid) NOT LIKE '%merged%') THEN
+                ALTER TABLE project_branches DROP CONSTRAINT project_branches_status_check;
+                ALTER TABLE project_branches ADD CONSTRAINT project_branches_status_check
+                    CHECK (status IN ('active', 'abandoned', 'merged'));
+            END IF;
+        END $project_branch_status$;
+
+        CREATE TABLE IF NOT EXISTS coding_conversations (
+            conversation_id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL,
+            project_id uuid NOT NULL,
+            mode text NOT NULL DEFAULT 'build' CHECK (mode IN ('build', 'plan')),
+            mode_revision bigint NOT NULL DEFAULT 1 CHECK (mode_revision > 0),
+            mode_changed_at timestamptz,
+            sync_operation text CHECK (sync_operation IS NULL OR sync_operation IN ('rebase', 'merge')),
+            sync_started_at timestamptz,
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations(id, owner_user_id) ON DELETE CASCADE,
+            FOREIGN KEY (conversation_id, owner_user_id) REFERENCES project_branches(conversation_id, owner_user_id) ON DELETE CASCADE,
+            CHECK ((sync_operation IS NULL) = (sync_started_at IS NULL))
+        );
+
+        CREATE TABLE IF NOT EXISTS coding_checkpoints (
+            id uuid PRIMARY KEY,
+            conversation_id uuid NOT NULL REFERENCES project_branches(conversation_id) ON DELETE CASCADE,
+            sequence integer NOT NULL CHECK (sequence > 0),
+            kind text NOT NULL CHECK (kind IN ('base', 'snapshot', 'turn', 'milestone', 'sync')),
+            run_id uuid,
+            run_sequence integer CHECK (run_sequence IS NULL OR run_sequence >= 0),
+            ref_name text CHECK (ref_name IS NULL OR ref_name ~ '^refs/harness/[A-Za-z0-9/-]{1,200}$'),
+            commit_sha text NOT NULL CHECK (commit_sha ~ '{{ShaPattern}}'),
+            tree_sha text NOT NULL CHECK (tree_sha ~ '{{ShaPattern}}'),
+            label text CHECK (label IS NULL OR char_length(label) BETWEEN 1 AND {{MaximumCheckpointLabelLength}}),
+            files_changed integer NOT NULL DEFAULT 0 CHECK (files_changed >= 0),
+            insertions integer NOT NULL DEFAULT 0 CHECK (insertions >= 0),
+            deletions integer NOT NULL DEFAULT 0 CHECK (deletions >= 0),
+            omitted_files jsonb NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(omitted_files) = 'array'),
+            ref_deleted_at timestamptz,
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            UNIQUE (conversation_id, sequence),
+            CHECK ((kind = 'base') = (run_id IS NULL)),
+            CHECK (kind <> 'snapshot' OR ref_name IS NOT NULL)
+        );
+        CREATE INDEX IF NOT EXISTS coding_checkpoints_run_idx ON coding_checkpoints(run_id) WHERE run_id IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS coding_rewinds (
+            id uuid PRIMARY KEY,
+            conversation_id uuid NOT NULL REFERENCES project_branches(conversation_id) ON DELETE CASCADE,
+            checkpoint_id uuid NOT NULL REFERENCES coding_checkpoints(id) ON DELETE CASCADE,
+            scope text NOT NULL CHECK (scope IN ('files', 'files_and_conversation')),
+            origin text NOT NULL CHECK (origin IN ('user', 'agent')),
+            target_run_id uuid,
+            visible_through_run_sequence integer,
+            safety_ref text NOT NULL CHECK (safety_ref ~ '^refs/harness/safety/[A-Za-z0-9/-]{1,200}$'),
+            safety_commit text NOT NULL CHECK (safety_commit ~ '{{ShaPattern}}'),
+            previous_tip text NOT NULL CHECK (previous_tip ~ '{{ShaPattern}}'),
+            reset_tip text CHECK (reset_tip IS NULL OR reset_tip ~ '{{ShaPattern}}'),
+            restored_paths integer NOT NULL CHECK (restored_paths >= 0),
+            state text NOT NULL CHECK (state IN ('pending', 'applied', 'restored', 'redone', 'superseded')),
+            applied_run_id uuid,
+            noted_at timestamptz,
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            settled_at timestamptz,
+            CHECK (scope = 'files' OR target_run_id IS NOT NULL),
+            CHECK ((state = 'pending') = (scope = 'files_and_conversation' AND settled_at IS NULL)),
+            CHECK ((state = 'applied') = (applied_run_id IS NOT NULL))
+        );
+        CREATE INDEX IF NOT EXISTS coding_rewinds_conversation_idx ON coding_rewinds(conversation_id, created_at DESC);
+        CREATE UNIQUE INDEX IF NOT EXISTS coding_rewinds_one_pending_idx ON coding_rewinds(conversation_id)
+            WHERE state = 'pending';
+
+        CREATE TABLE IF NOT EXISTS coding_maintenance (
+            project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            task text NOT NULL CHECK (task IN ('pack', 'retention', 'reconcile', 'reclaim', 'measure')),
+            due_at timestamptz NOT NULL,
+            lease_id uuid,
+            lease_expires_at timestamptz,
+            attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            last_started_at timestamptz,
+            last_completed_at timestamptz,
+            last_error text CHECK (last_error IS NULL OR char_length(last_error) <= {{MaximumDiagnosticMessageLength}}),
+            result jsonb,
+            PRIMARY KEY (project_id, task),
+            CHECK ((lease_id IS NULL) = (lease_expires_at IS NULL))
+        );
+        CREATE INDEX IF NOT EXISTS coding_maintenance_due_idx ON coding_maintenance(due_at);
+
+        CREATE TABLE IF NOT EXISTS coding_diagnostics (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+            project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+            conversation_id uuid REFERENCES project_branches(conversation_id) ON DELETE CASCADE,
+            run_id uuid,
+            kind text NOT NULL CHECK (kind IN ('snapshot_failed', 'turn_commit_failed', 'invariant_violation',
+                'worktree_unavailable', 'large_files_omitted', 'maintenance_failed', 'storage_warning')),
+            code text NOT NULL CHECK (code ~ '^[a-z][a-z_]{0,63}$'),
+            message text NOT NULL CHECK (char_length(message) BETWEEN 1 AND {{MaximumDiagnosticMessageLength}}),
+            occurrences integer NOT NULL DEFAULT 1 CHECK (occurrences > 0),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            last_seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            resolved_at timestamptz
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS coding_diagnostics_open_idx
+            ON coding_diagnostics(project_id, conversation_id, kind, code) NULLS NOT DISTINCT
+            WHERE resolved_at IS NULL;
+
+        CREATE TABLE IF NOT EXISTS coding_frames (
+            scope_id uuid NOT NULL REFERENCES execution_scopes(id) ON DELETE CASCADE,
+            window_key text NOT NULL,
+            anchor_message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            mode text NOT NULL CHECK (mode IN ('build', 'plan')),
+            content text NOT NULL CHECK (octet_length(content) BETWEEN 1 AND {{MaximumFrameContentBytes}}),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY (scope_id, window_key, anchor_message_id)
+        );
+        CREATE INDEX IF NOT EXISTS coding_frames_anchor_idx ON coding_frames(anchor_message_id);
+        CREATE INDEX IF NOT EXISTS coding_frames_run_idx ON coding_frames(run_id);
+
+        DO $deny_rules_project$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'deny_rules'::regclass
+                AND conname = 'deny_rules_project_fk') THEN
+                DELETE FROM deny_rules r WHERE r.project_id IS NOT NULL
+                    AND NOT EXISTS(SELECT 1 FROM projects p WHERE p.id = r.project_id);
+                ALTER TABLE deny_rules ADD CONSTRAINT deny_rules_project_fk
+                    FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE;
+            END IF;
+        END $deny_rules_project$;
+        """;
+
+    /// <summary>
+    /// Foreign keys from the upstream tables (UpstreamStore) to this module's rows; runs after both
+    /// schemas exist. Orphaned upstream rows (none in a consistent database) are removed first.
+    /// </summary>
+    internal const string UpstreamForeignKeysSql = """
+        DO $upstream_keys$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'project_upstreams'::regclass
+                AND conname = 'project_upstreams_project_fk') THEN
+                DELETE FROM project_upstreams u WHERE NOT EXISTS(SELECT 1 FROM projects p
+                    WHERE p.id = u.project_id AND p.owner_user_id = u.owner_user_id);
+                ALTER TABLE project_upstreams ADD CONSTRAINT project_upstreams_project_fk
+                    FOREIGN KEY (project_id, owner_user_id) REFERENCES projects(id, owner_user_id) ON DELETE CASCADE;
+            END IF;
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'project_pull_requests'::regclass
+                AND conname = 'project_pull_requests_branch_fk') THEN
+                DELETE FROM project_pull_requests r WHERE NOT EXISTS(SELECT 1 FROM project_branches b
+                    WHERE b.conversation_id = r.conversation_id AND b.owner_user_id = r.owner_user_id);
+                ALTER TABLE project_pull_requests ADD CONSTRAINT project_pull_requests_branch_fk
+                    FOREIGN KEY (conversation_id, owner_user_id) REFERENCES project_branches(conversation_id, owner_user_id)
+                    ON DELETE CASCADE;
+            END IF;
+        END $upstream_keys$;
+        """;
+
+    internal static bool IsValidDefaultBranch(string? name) =>
+        name is not null && DefaultBranchPattern().IsMatch(name) && !name.EndsWith(".lock", StringComparison.Ordinal)
+        && !name.Contains("..", StringComparison.Ordinal) && name != "HEAD";
+
+    /// <summary>
+    /// <c>harness/&lt;slug&gt;-&lt;first 8 hex of the conversation id&gt;</c>: lowercase ASCII letters,
+    /// digits and single hyphens from the title, so every name is a valid, unique ref name.
+    /// </summary>
+    internal static string BranchName(string title, Guid conversationId)
+    {
+        var slug = new StringBuilder(40);
+        var hyphen = false;
+        foreach (var character in title.Normalize(NormalizationForm.FormKD).ToLowerInvariant())
+        {
+            if (slug.Length == 40) break;
+            if (character is >= 'a' and <= 'z' or >= '0' and <= '9')
+            {
+                if (hyphen && slug.Length > 0) slug.Append('-');
+                slug.Append(character);
+                hyphen = false;
+            }
+            else if (!char.IsAsciiLetterOrDigit(character) && char.GetUnicodeCategory(character)
+                         != System.Globalization.UnicodeCategory.NonSpacingMark)
+                hyphen = true;
+        }
+        var stem = slug.ToString().Trim('-');
+        if (stem.Length > 40) stem = stem[..40].TrimEnd('-');
+        if (stem.Length == 0) stem = "conversation";
+        return $"harness/{stem}-{conversationId.ToString("N")[..8]}";
+    }
+
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$", RegexOptions.CultureInvariant)]
+    private static partial Regex DefaultBranchPattern();
+}
+
+internal enum CodingCheckpointKind { Base, Snapshot, Turn, Milestone, Sync }
+
+internal sealed record CodingProject(
+    Guid Id, Guid OwnerUserId, string Name, string DefaultBranch, Guid? DefaultAgentId, Guid? DefaultProviderId,
+    string? DefaultModel, string StorageKind, string State, string? MainCommit, long SoftQuotaBytes,
+    long Revision, DateTime CreatedAt, DateTime UpdatedAt);
+
+/// <summary>One branch/worktree record joined with its live conversation state (when the conversation exists).</summary>
+internal sealed record CodingBranch(
+    Guid ConversationId, Guid ProjectId, Guid OwnerUserId, Guid AgentId, string BranchName, string BaseCommit,
+    Guid? ForkedFromCheckpointId, string Status, string WorktreeState, string? WorktreeError,
+    DateTime LastActivityAt, DateTime CreatedAt, bool ConversationExists, CodingMode Mode, long ModeRevision,
+    string? SyncOperation, string DefaultBranch, string? Title)
+{
+    internal ExecRootDescriptor BuildRoot => ExecRootDescriptor.Worktree(AgentId, ProjectId, ConversationId, CodingMode.Build);
+    internal ExecRootDescriptor ProjectRoot => ExecRootDescriptor.Project(AgentId, ProjectId);
+}
+
+internal sealed record CodingCheckpoint(
+    Guid Id, Guid ConversationId, int Sequence, CodingCheckpointKind Kind, Guid? RunId, int? RunSequence,
+    string? RefName, string CommitSha, string TreeSha, string? Label, int FilesChanged, int Insertions,
+    int Deletions, IReadOnlyList<string> OmittedFiles, DateTime CreatedAt, bool RefDeleted)
+{
+    internal static string KindName(CodingCheckpointKind kind) => kind switch
+    {
+        CodingCheckpointKind.Base => "base",
+        CodingCheckpointKind.Snapshot => "snapshot",
+        CodingCheckpointKind.Turn => "turn",
+        CodingCheckpointKind.Milestone => "milestone",
+        CodingCheckpointKind.Sync => "sync",
+        _ => throw new ArgumentOutOfRangeException(nameof(kind))
+    };
+
+    internal static CodingCheckpointKind ParseKind(string text) => text switch
+    {
+        "base" => CodingCheckpointKind.Base,
+        "snapshot" => CodingCheckpointKind.Snapshot,
+        "turn" => CodingCheckpointKind.Turn,
+        "milestone" => CodingCheckpointKind.Milestone,
+        "sync" => CodingCheckpointKind.Sync,
+        _ => throw new InvalidOperationException("Stored checkpoint kind is unknown.")
+    };
+
+    /// <summary>A commit on the conversation branch (as opposed to a hidden snapshot ref).</summary>
+    internal bool IsBranchCommit => Kind is not CodingCheckpointKind.Snapshot;
+}
+
+internal sealed record CodingRewind(
+    Guid Id, Guid ConversationId, Guid CheckpointId, string Scope, string Origin, Guid? TargetRunId,
+    int? VisibleThroughRunSequence, string SafetyRef, string SafetyCommit, string PreviousTip, string? ResetTip,
+    int RestoredPaths, string State, DateTime CreatedAt);
+
+internal sealed record CodingDiagnostic(
+    Guid Id, Guid ProjectId, Guid? ConversationId, Guid? RunId, string Kind, string Code, string Message,
+    int Occurrences, DateTime CreatedAt, DateTime LastSeenAt);
+
+internal sealed record NewCodingCheckpoint(
+    Guid Id, Guid ConversationId, CodingCheckpointKind Kind, Guid? RunId, int? RunSequence, string? RefName,
+    string CommitSha, string TreeSha, string? Label, int FilesChanged, int Insertions, int Deletions,
+    IReadOnlyList<string> OmittedFiles);
+
+internal sealed class CodingConflictException(string message) : Exception(message);
+
+/// <summary>
+/// The coding store: projects, branches, conversation coding state, checkpoints, rewinds and
+/// diagnostics. It is also the DB-backed execution-root source (D3: a binding resolves while its
+/// worktree exists, also after its conversation was deleted) and the pending-rewind source for
+/// turn admission.
+/// </summary>
+internal sealed class CodingStore(string connectionString) : ICodingRootSource, IPendingConversationRewindSource
+{
+    internal CodingStore(IConfiguration configuration)
+        : this(configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."))
+    {
+    }
+
+    internal string ConnectionString { get; } = connectionString;
+
+    private const string ProjectColumns = """
+        p.id, p.owner_user_id, p.name, p.default_branch, p.default_agent_id, p.default_provider_id, p.default_model,
+        p.storage_kind, p.state, p.main_commit, p.soft_quota_bytes, p.revision, p.created_at, p.updated_at
+        """;
+
+    private const string BranchColumns = """
+        b.conversation_id, b.project_id, b.owner_user_id, b.agent_id, b.branch_name, b.base_commit,
+        b.forked_from_checkpoint_id, b.status, b.worktree_state, b.worktree_error, b.last_activity_at, b.created_at,
+        cc.conversation_id IS NOT NULL, COALESCE(cc.mode, 'build'), COALESCE(cc.mode_revision, 0), cc.sync_operation,
+        p.default_branch, c.title
+        """;
+
+    private const string BranchFrom = """
+        project_branches b
+        JOIN projects p ON p.id = b.project_id
+        LEFT JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
+        LEFT JOIN conversations c ON c.id = b.conversation_id
+        """;
+
+    private const string CheckpointColumns = """
+        k.id, k.conversation_id, k.sequence, k.kind, k.run_id, k.run_sequence, k.ref_name, k.commit_sha, k.tree_sha,
+        k.label, k.files_changed, k.insertions, k.deletions, k.omitted_files::text, k.created_at,
+        k.ref_deleted_at IS NOT NULL
+        """;
+
+    private const string RewindColumns = """
+        w.id, w.conversation_id, w.checkpoint_id, w.scope, w.origin, w.target_run_id, w.visible_through_run_sequence,
+        w.safety_ref, w.safety_commit, w.previous_tip, w.reset_tip, w.restored_paths, w.state, w.created_at
+        """;
+
+    internal async Task<NpgsqlConnection> OpenAsync(CancellationToken cancellationToken)
+    {
+        var connection = new NpgsqlConnection(ConnectionString);
+        try
+        {
+            await connection.OpenAsync(cancellationToken);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
+    }
+
+    // ICodingRootSource. A conversation codes in a worktree while its coding row exists; after the
+    // conversation is gone the binding keeps resolving (build mode) until the worktree is removed.
+    public async Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT b.project_id, cc.mode
+            FROM project_branches b
+            LEFT JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
+            WHERE b.conversation_id = @conversation
+              AND (cc.conversation_id IS NOT NULL OR b.worktree_state <> 'removed');
+            """, connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var mode = !reader.IsDBNull(1) && reader.GetString(1) == "plan" ? CodingMode.Plan : CodingMode.Build;
+        return new(reader.GetGuid(0), conversationId, mode);
+    }
+
+    public async Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id = @conversation;", connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return await command.ExecuteScalarAsync(cancellationToken) is Guid parent ? parent : null;
+    }
+
+    /// <summary>
+    /// SQL predicate (one boolean) true when the conversation named by <paramref name="conversation"/>
+    /// codes in a project, directly or as a subagent child of a coding conversation.
+    /// </summary>
+    internal static string IsCodingConversationSql(string conversation) => $"""
+        EXISTS(SELECT 1 FROM coding_conversations coding_self WHERE coding_self.conversation_id = {conversation})
+        OR EXISTS(SELECT 1 FROM subagent_tasks coding_child
+            JOIN coding_conversations coding_parent ON coding_parent.conversation_id = coding_child.parent_conversation_id
+            WHERE coding_child.child_conversation_id = {conversation})
+        """;
+
+    internal static async Task<bool> IsCodingConversationAsync(string connectionString, Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"SELECT {IsCodingConversationSql("@conversation")};", connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    // Projects ---------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Inserts the project row (state <c>creating</c>) and seeds the project's default deny rules
+    /// in one transaction; <see cref="CompleteProjectAsync"/> marks it ready once git is set up.
+    /// </summary>
+    internal async Task<CodingProject> InsertProjectAsync(Guid ownerUserId, string name, string defaultBranch,
+        Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        CodingProject project;
+        await using (var command = new NpgsqlCommand($"""
+            INSERT INTO projects AS p(id, owner_user_id, name, default_branch, default_agent_id, default_provider_id,
+                default_model, state)
+            SELECT @id, @owner, @name, @branch, @agent, @provider, @model, 'creating'
+            WHERE (@agent IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner))
+              AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND owner_user_id = @owner))
+            ON CONFLICT DO NOTHING
+            RETURNING {ProjectColumns};
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("id", Guid.NewGuid());
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            command.Parameters.AddWithValue("name", name);
+            command.Parameters.AddWithValue("branch", defaultBranch);
+            command.Parameters.Add(new NpgsqlParameter("agent", NpgsqlDbType.Uuid) { Value = (object?)defaultAgentId ?? DBNull.Value });
+            command.Parameters.Add(new NpgsqlParameter("provider", NpgsqlDbType.Uuid) { Value = (object?)defaultProviderId ?? DBNull.Value });
+            command.Parameters.Add(new NpgsqlParameter("model", NpgsqlDbType.Text) { Value = (object?)defaultModel ?? DBNull.Value });
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+            {
+                await reader.DisposeAsync();
+                await using var check = new NpgsqlCommand(
+                    "SELECT EXISTS(SELECT 1 FROM projects WHERE owner_user_id = @owner AND lower(name) = lower(@name));",
+                    connection, transaction);
+                check.Parameters.AddWithValue("owner", ownerUserId);
+                check.Parameters.AddWithValue("name", name);
+                throw await check.ExecuteScalarAsync(cancellationToken) is true
+                    ? new CodingConflictException("A project with this name already exists.")
+                    : new KeyNotFoundException("The default agent or provider was not found.");
+            }
+            project = ReadProject(reader, 0);
+        }
+        await DenyRuleStore.SeedProjectDefaultsAsync(connection, transaction, ownerUserId, project.Id, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return project;
+    }
+
+    internal async Task CompleteProjectAsync(Guid projectId, string mainCommit, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE projects SET state = 'ready', main_commit = @main, updated_at = clock_timestamp(), revision = revision + 1
+            WHERE id = @id AND state = 'creating';
+            INSERT INTO coding_maintenance(project_id, task, due_at)
+            SELECT @id, task, clock_timestamp() + interval '1 hour'
+            FROM unnest(ARRAY['pack','retention','reconcile','reclaim','measure']) task
+            ON CONFLICT DO NOTHING;
+            """, connection);
+        command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("main", mainCommit);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task<IReadOnlyList<CodingProject>> ListProjectsAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            $"SELECT {ProjectColumns} FROM projects p WHERE p.owner_user_id = @owner ORDER BY lower(p.name), p.id;", connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var projects = new List<CodingProject>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) projects.Add(ReadProject(reader, 0));
+        return projects;
+    }
+
+    internal async Task<CodingProject?> GetProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            $"SELECT {ProjectColumns} FROM projects p WHERE p.id = @id AND p.owner_user_id = @owner;", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadProject(reader, 0) : null;
+    }
+
+    /// <summary>Applies the settings; <paramref name="expectedRevision"/> guards against lost updates.</summary>
+    internal async Task<CodingProject?> UpdateProjectAsync(Guid ownerUserId, Guid projectId, long expectedRevision,
+        string name, Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, long softQuotaBytes,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            UPDATE projects p SET name = @name, default_agent_id = @agent, default_provider_id = @provider,
+                default_model = @model, soft_quota_bytes = @quota, revision = p.revision + 1, updated_at = clock_timestamp()
+            WHERE p.id = @id AND p.owner_user_id = @owner AND p.revision = @revision
+              AND (@agent IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner))
+              AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND owner_user_id = @owner))
+            RETURNING {ProjectColumns};
+            """, connection);
+        command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("revision", expectedRevision);
+        command.Parameters.AddWithValue("name", name);
+        command.Parameters.Add(new NpgsqlParameter("agent", NpgsqlDbType.Uuid) { Value = (object?)defaultAgentId ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("provider", NpgsqlDbType.Uuid) { Value = (object?)defaultProviderId ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("model", NpgsqlDbType.Text) { Value = (object?)defaultModel ?? DBNull.Value });
+        command.Parameters.AddWithValue("quota", softQuotaBytes);
+        try
+        {
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken)) return ReadProject(reader, 0);
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            throw new CodingConflictException("A project with this name already exists.");
+        }
+        var current = await GetProjectAsync(ownerUserId, projectId, cancellationToken);
+        if (current is null) return null;
+        throw current.Revision != expectedRevision
+            ? new CodingConflictException("The project changed since it was read; reload it and retry.")
+            : new KeyNotFoundException("The default agent or provider was not found.");
+    }
+
+    /// <summary>
+    /// Deletes the project's rows (its branches, checkpoints and diagnostics cascade). Refused while
+    /// any conversation of the project still exists: conversations are deleted through their own
+    /// settled deletion (processes, browsers), never bypassed here. Returns false when absent.
+    /// </summary>
+    internal async Task<bool> DeleteProjectRowsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var lockProject = new NpgsqlCommand(
+                         "SELECT 1 FROM projects WHERE id = @id AND owner_user_id = @owner FOR UPDATE;", connection, transaction))
+        {
+            lockProject.Parameters.AddWithValue("id", projectId);
+            lockProject.Parameters.AddWithValue("owner", ownerUserId);
+            if (await lockProject.ExecuteScalarAsync(cancellationToken) is null) return false;
+        }
+        await using (var live = new NpgsqlCommand("""
+            SELECT count(*) FROM coding_conversations WHERE project_id = @id;
+            """, connection, transaction))
+        {
+            live.Parameters.AddWithValue("id", projectId);
+            var count = (long)(await live.ExecuteScalarAsync(cancellationToken))!;
+            if (count > 0)
+                throw new CodingConflictException(
+                    $"The project still has {count} conversation(s); delete them first (their deletion settles their commands and browsers).");
+        }
+        await using (var delete = new NpgsqlCommand(
+                         "DELETE FROM projects WHERE id = @id AND owner_user_id = @owner;", connection, transaction))
+        {
+            delete.Parameters.AddWithValue("id", projectId);
+            delete.Parameters.AddWithValue("owner", ownerUserId);
+            await delete.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    /// <summary>True while the conversation (or a subagent child) has a queued/running run, or background work is unsettled.</summary>
+    internal static string ActiveWorkSql(string conversation) => $"""
+        EXISTS(SELECT 1 FROM runs active_run WHERE active_run.conversation_id = {conversation}
+            AND active_run.status IN ('queued', 'running'))
+        OR EXISTS(SELECT 1 FROM exec_jobs active_job WHERE active_job.conversation_id = {conversation}
+            AND (active_job.status IN ('queued', 'running')
+                 OR (active_job.started_at IS NOT NULL AND active_job.process_settled_at IS NULL)))
+        OR EXISTS(SELECT 1 FROM subagent_tasks active_child WHERE active_child.parent_conversation_id = {conversation}
+            AND active_child.settled_at IS NULL)
+        """;
+
+    // Branches and coding conversations -----------------------------------------------------------
+
+    /// <summary>
+    /// Creates the conversation (with the project's pinned provider/model, when set) and its coding
+    /// rows in one transaction. The worktree is created afterwards (state <c>pending</c>).
+    /// </summary>
+    internal async Task<CodingBranch> InsertConversationAsync(Guid ownerUserId, CodingProject project, Guid agentId,
+        string title, string baseCommit, Guid? forkedFromCheckpointId, CancellationToken cancellationToken)
+    {
+        var conversationId = Guid.NewGuid();
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var insert = new NpgsqlCommand("""
+            INSERT INTO conversations(id, owner_user_id, agent_id, title, provider_id, selected_model)
+            SELECT @id, @owner, a.id, @title, @provider, @model
+            FROM agents a WHERE a.id = @agent AND a.owner_user_id = @owner;
+            """, connection, transaction))
+        {
+            insert.Parameters.AddWithValue("id", conversationId);
+            insert.Parameters.AddWithValue("owner", ownerUserId);
+            insert.Parameters.AddWithValue("agent", agentId);
+            insert.Parameters.AddWithValue("title", title);
+            insert.Parameters.Add(new NpgsqlParameter("provider", NpgsqlDbType.Uuid) { Value = (object?)project.DefaultProviderId ?? DBNull.Value });
+            insert.Parameters.Add(new NpgsqlParameter("model", NpgsqlDbType.Text) { Value = (object?)project.DefaultModel ?? DBNull.Value });
+            if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new KeyNotFoundException("The agent was not found.");
+        }
+        await using (var coding = new NpgsqlCommand("""
+            INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit,
+                forked_from_checkpoint_id, worktree_state)
+            SELECT @id, p.id, @owner, @agent, @branch, @base, @fork, 'pending'
+            FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner AND p.state = 'ready';
+            INSERT INTO coding_conversations(conversation_id, owner_user_id, project_id)
+            SELECT @id, @owner, @project WHERE EXISTS(SELECT 1 FROM project_branches WHERE conversation_id = @id);
+            """, connection, transaction))
+        {
+            coding.Parameters.AddWithValue("id", conversationId);
+            coding.Parameters.AddWithValue("owner", ownerUserId);
+            coding.Parameters.AddWithValue("agent", agentId);
+            coding.Parameters.AddWithValue("project", project.Id);
+            coding.Parameters.AddWithValue("branch", CodingSchema.BranchName(title, conversationId));
+            coding.Parameters.AddWithValue("base", baseCommit);
+            coding.Parameters.Add(new NpgsqlParameter("fork", NpgsqlDbType.Uuid) { Value = (object?)forkedFromCheckpointId ?? DBNull.Value });
+            if (await coding.ExecuteNonQueryAsync(cancellationToken) != 2)
+                throw new CodingConflictException("The project is not ready for new conversations.");
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return await GetBranchAsync(ownerUserId, conversationId, cancellationToken)
+               ?? throw new InvalidOperationException("The created coding conversation was not found.");
+    }
+
+    internal async Task<CodingBranch?> GetBranchAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            $"SELECT {BranchColumns} FROM {BranchFrom} WHERE b.conversation_id = @id AND b.owner_user_id = @owner;", connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadBranch(reader, 0) : null;
+    }
+
+    /// <summary>Owner-independent lookup for hosted work (run hooks, maintenance).</summary>
+    internal async Task<CodingBranch?> GetBranchAsync(Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            $"SELECT {BranchColumns} FROM {BranchFrom} WHERE b.conversation_id = @id;", connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadBranch(reader, 0) : null;
+    }
+
+    internal async Task<IReadOnlyList<CodingBranch>> ListBranchesAsync(Guid projectId, bool includeRetired,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {BranchColumns} FROM {BranchFrom}
+            WHERE b.project_id = @project AND (@retired OR b.retired_at IS NULL)
+            ORDER BY b.created_at DESC, b.conversation_id;
+            """, connection);
+        command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("retired", includeRetired);
+        var branches = new List<CodingBranch>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) branches.Add(ReadBranch(reader, 0));
+        return branches;
+    }
+
+    internal async Task<string?> NotifiedTipAsync(Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT notified_tip FROM project_branches WHERE conversation_id = @id;", connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
+    internal async Task SetNotifiedTipAsync(Guid conversationId, string tip, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE project_branches SET notified_tip = @tip WHERE conversation_id = @id;", connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("tip", tip);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task SetDefaultBranchAsync(Guid projectId, string defaultBranch, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE projects SET default_branch = @branch WHERE id = @id AND state = 'creating';", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("branch", defaultBranch);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task SetWorktreeStateAsync(Guid conversationId, string state, string? error, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE project_branches SET worktree_state = @state, worktree_error = @error
+            WHERE conversation_id = @id;
+            """, connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("state", state);
+        command.Parameters.Add(new NpgsqlParameter("error", NpgsqlDbType.Text)
+        {
+            Value = error is null ? DBNull.Value : TextBounds.BoundDiagnostic(error, CodingSchema.MaximumDiagnosticMessageLength)
+        });
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>
+    /// Changes the conversation's mode. Refused while a run is active; with unsettled background
+    /// jobs of the conversation the caller must have cancelled them first (the returned job IDs are
+    /// those still running when <paramref name="allowRunningJobs"/> is false).
+    /// </summary>
+    internal async Task<(CodingMode Mode, long Revision, IReadOnlyList<Guid> RunningJobs)> SetModeAsync(
+        Guid ownerUserId, Guid conversationId, CodingMode mode, long? expectedRevision, bool allowRunningJobs,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        string current;
+        long revision;
+        await using (var read = new NpgsqlCommand("""
+            SELECT cc.mode, cc.mode_revision FROM coding_conversations cc
+            JOIN conversations c ON c.id = cc.conversation_id AND c.owner_user_id = cc.owner_user_id
+            WHERE cc.conversation_id = @id AND cc.owner_user_id = @owner
+            FOR UPDATE OF cc, c;
+            """, connection, transaction))
+        {
+            read.Parameters.AddWithValue("id", conversationId);
+            read.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new KeyNotFoundException("Coding conversation was not found.");
+            current = reader.GetString(0);
+            revision = reader.GetInt64(1);
+        }
+        if (expectedRevision is { } expected && expected != revision)
+            throw new CodingConflictException("The conversation's mode changed since it was read; reload and retry.");
+        var target = mode == CodingMode.Plan ? "plan" : "build";
+        if (current == target) return (mode, revision, []);
+        await using (var active = new NpgsqlCommand("""
+            SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @id AND status IN ('queued', 'running'));
+            SELECT id FROM exec_jobs WHERE conversation_id = @id
+                AND (status IN ('queued', 'running') OR (started_at IS NOT NULL AND process_settled_at IS NULL))
+            ORDER BY created_at, id;
+            """, connection, transaction))
+        {
+            active.Parameters.AddWithValue("id", conversationId);
+            await using var reader = await active.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            if (reader.GetBoolean(0))
+                throw new CodingConflictException(
+                    "The conversation has an active or queued turn. Its mode is fixed for that turn; wait for it to finish or stop it, then switch.");
+            await reader.NextResultAsync(cancellationToken);
+            var jobs = new List<Guid>();
+            while (await reader.ReadAsync(cancellationToken)) jobs.Add(reader.GetGuid(0));
+            if (jobs.Count > 0 && mode == CodingMode.Plan && !allowRunningJobs)
+                return (current == "plan" ? CodingMode.Plan : CodingMode.Build, revision, jobs);
+        }
+        await using (var update = new NpgsqlCommand("""
+            UPDATE coding_conversations SET mode = @mode, mode_revision = mode_revision + 1, mode_changed_at = clock_timestamp()
+            WHERE conversation_id = @id RETURNING mode_revision;
+            """, connection, transaction))
+        {
+            update.Parameters.AddWithValue("id", conversationId);
+            update.Parameters.AddWithValue("mode", target);
+            revision = (long)(await update.ExecuteScalarAsync(cancellationToken))!;
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return (mode, revision, []);
+    }
+
+    internal async Task SetSyncOperationAsync(Guid conversationId, string? operation, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE coding_conversations SET sync_operation = @operation,
+                sync_started_at = CASE WHEN @operation IS NULL THEN NULL ELSE clock_timestamp() END
+            WHERE conversation_id = @id;
+            """, connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.Add(new NpgsqlParameter("operation", NpgsqlDbType.Text) { Value = (object?)operation ?? DBNull.Value });
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // Checkpoints --------------------------------------------------------------------------------
+
+    internal async Task<CodingCheckpoint> InsertCheckpointAsync(NewCodingCheckpoint checkpoint, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            WITH inserted AS (
+                INSERT INTO coding_checkpoints AS k(id, conversation_id, sequence, kind, run_id, run_sequence, ref_name,
+                    commit_sha, tree_sha, label, files_changed, insertions, deletions, omitted_files)
+                SELECT @id, @conversation,
+                    COALESCE((SELECT max(sequence) FROM coding_checkpoints WHERE conversation_id = @conversation), 0) + 1,
+                    @kind, @run, @run_sequence, @ref, @commit, @tree, @label, @files, @insertions, @deletions, @omitted::jsonb
+                RETURNING {CheckpointColumns}
+            ), touched AS (
+                UPDATE project_branches SET last_activity_at = clock_timestamp() WHERE conversation_id = @conversation
+            ), counted AS (
+                UPDATE projects SET snapshots_since_pack = snapshots_since_pack + 1
+                WHERE @kind = 'snapshot' AND id = (SELECT project_id FROM project_branches WHERE conversation_id = @conversation)
+            )
+            SELECT * FROM inserted;
+            """, connection);
+        command.Parameters.AddWithValue("id", checkpoint.Id);
+        command.Parameters.AddWithValue("conversation", checkpoint.ConversationId);
+        command.Parameters.AddWithValue("kind", CodingCheckpoint.KindName(checkpoint.Kind));
+        command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid) { Value = (object?)checkpoint.RunId ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("run_sequence", NpgsqlDbType.Integer) { Value = (object?)checkpoint.RunSequence ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("ref", NpgsqlDbType.Text) { Value = (object?)checkpoint.RefName ?? DBNull.Value });
+        command.Parameters.AddWithValue("commit", checkpoint.CommitSha);
+        command.Parameters.AddWithValue("tree", checkpoint.TreeSha);
+        command.Parameters.Add(new NpgsqlParameter("label", NpgsqlDbType.Text) { Value = (object?)checkpoint.Label ?? DBNull.Value });
+        command.Parameters.AddWithValue("files", checkpoint.FilesChanged);
+        command.Parameters.AddWithValue("insertions", checkpoint.Insertions);
+        command.Parameters.AddWithValue("deletions", checkpoint.Deletions);
+        command.Parameters.AddWithValue("omitted", JsonSerializer.Serialize(checkpoint.OmittedFiles));
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("Checkpoint was not recorded.");
+        return ReadCheckpoint(reader, 0);
+    }
+
+    internal async Task<CodingCheckpoint?> GetCheckpointAsync(Guid conversationId, Guid checkpointId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            $"SELECT {CheckpointColumns} FROM coding_checkpoints k WHERE k.id = @id AND k.conversation_id = @conversation;", connection);
+        command.Parameters.AddWithValue("id", checkpointId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
+    }
+
+    /// <summary>A checkpoint of any branch of the project (fork source), owner-scoped.</summary>
+    internal async Task<CodingCheckpoint?> GetProjectCheckpointAsync(Guid ownerUserId, Guid projectId, Guid checkpointId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {CheckpointColumns} FROM coding_checkpoints k
+            JOIN project_branches b ON b.conversation_id = k.conversation_id
+            WHERE k.id = @id AND b.project_id = @project AND b.owner_user_id = @owner AND k.ref_deleted_at IS NULL;
+            """, connection);
+        command.Parameters.AddWithValue("id", checkpointId);
+        command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
+    }
+
+    internal async Task<CodingCheckpoint?> LatestCheckpointAsync(Guid conversationId, CancellationToken cancellationToken)
+    {
+        var page = await ListCheckpointsAsync(conversationId, 1, null, cancellationToken);
+        return page.Count == 0 ? null : page[0];
+    }
+
+    /// <summary>Newest first; <paramref name="beforeSequence"/> pages backwards.</summary>
+    internal async Task<IReadOnlyList<CodingCheckpoint>> ListCheckpointsAsync(Guid conversationId, int limit,
+        int? beforeSequence, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {CheckpointColumns} FROM coding_checkpoints k
+            WHERE k.conversation_id = @conversation AND (@before IS NULL OR k.sequence < @before)
+            ORDER BY k.sequence DESC LIMIT @limit;
+            """, connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.Add(new NpgsqlParameter("before", NpgsqlDbType.Integer) { Value = (object?)beforeSequence ?? DBNull.Value });
+        command.Parameters.AddWithValue("limit", limit);
+        var checkpoints = new List<CodingCheckpoint>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) checkpoints.Add(ReadCheckpoint(reader, 0));
+        return checkpoints;
+    }
+
+    /// <summary>Branch-commit checkpoints at or before <paramref name="sequence"/>, newest first.</summary>
+    internal async Task<IReadOnlyList<CodingCheckpoint>> BranchCheckpointsThroughAsync(Guid conversationId, int sequence,
+        int limit, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {CheckpointColumns} FROM coding_checkpoints k
+            WHERE k.conversation_id = @conversation AND k.sequence <= @sequence AND k.kind <> 'snapshot'
+            ORDER BY k.sequence DESC LIMIT @limit;
+            """, connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("sequence", sequence);
+        command.Parameters.AddWithValue("limit", limit);
+        var checkpoints = new List<CodingCheckpoint>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) checkpoints.Add(ReadCheckpoint(reader, 0));
+        return checkpoints;
+    }
+
+    internal async Task<int> CountCheckpointsAsync(Guid conversationId, Guid runId, CodingCheckpointKind kind,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT count(*) FROM coding_checkpoints WHERE conversation_id = @conversation AND run_id = @run AND kind = @kind;",
+            connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("kind", CodingCheckpoint.KindName(kind));
+        return checked((int)(long)(await command.ExecuteScalarAsync(cancellationToken))!);
+    }
+
+    /// <summary>The transcript position closing a tool call's group (a mid-run checkpoint's visible-through point).</summary>
+    internal async Task<int?> ToolRunSequenceAsync(Guid executionId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        // The group's last result: a visible prefix must never split a tool group.
+        await using var command = new NpgsqlCommand("""
+            SELECT max(sibling.run_sequence) FROM tool_executions call
+            JOIN tool_executions sibling ON sibling.run_id = call.run_id AND sibling.provider_turn_id = call.provider_turn_id
+            WHERE call.id = @id;
+            """, connection);
+        command.Parameters.AddWithValue("id", executionId);
+        return await command.ExecuteScalarAsync(cancellationToken) is int sequence ? sequence : null;
+    }
+
+    // Rewinds ------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// Locks the conversation row (<c>FOR UPDATE</c>, the lock turn admission holds while it reads
+    /// pending rewinds) and refuses while the conversation has active work. User rewinds and redo
+    /// run their git work and their row change under this lock, so a rewind is either visible to an
+    /// admission or created after it, never applied half-way.
+    /// </summary>
+    internal static async Task LockIdleConversationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid conversationId, string operation, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT 1 FROM conversations WHERE id = @conversation AND owner_user_id = @owner FOR UPDATE;
+            SELECT {ActiveWorkSql("@conversation")};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) throw new KeyNotFoundException("Coding conversation was not found.");
+        await reader.NextResultAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (reader.GetBoolean(0))
+            throw new CodingConflictException(
+                $"Cannot {operation} while the conversation has an active or queued turn, a running background command or an unsettled subagent; stop or wait for them first.");
+    }
+
+    /// <summary>
+    /// Why a files-and-conversation rewind to <paramref name="checkpoint"/> cannot be applied at the
+    /// next admission, or null: its run must be a settled turn of this conversation that no earlier
+    /// rewind hid, and a partial point must lie in the part an earlier rewind left visible.
+    /// </summary>
+    internal static async Task<string?> ConversationRewindRefusalAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid conversationId, CodingCheckpoint checkpoint, CancellationToken cancellationToken)
+    {
+        if (checkpoint.RunId is not { } run)
+            return "The branch-creation checkpoint has no turn to rewind the conversation to; rewind files only, or start a new conversation.";
+        await using var command = new NpgsqlCommand("""
+            SELECT r.status, r.transcript_hidden_by IS NOT NULL, r.visible_through_sequence
+            FROM runs r WHERE r.id = @run AND r.conversation_id = @conversation;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("run", run);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            return "This checkpoint was recorded during a subagent's work, which is not part of this transcript; rewind files only, or choose a checkpoint of this conversation's own turns.";
+        if (reader.GetBoolean(1))
+            return "This checkpoint belongs to messages an earlier rewind already hid; rewind files only, or choose a visible checkpoint.";
+        var visible = checkpoint.Kind == CodingCheckpointKind.Turn ? null : checkpoint.RunSequence;
+        if (!reader.IsDBNull(2) && (visible is null || visible > reader.GetInt32(2)))
+            return "This checkpoint lies in the part of its turn an earlier rewind hid; rewind files only, or choose a visible checkpoint.";
+        return null;
+    }
+
+    /// <summary>Records a completed file restore; older open rewinds of the conversation are superseded.</summary>
+    internal async Task<CodingRewind> InsertRewindAsync(Guid conversationId, CodingCheckpoint checkpoint, string scope,
+        string origin, string safetyRef, string safetyCommit, string previousTip, string? resetTip, int restoredPaths,
+        CancellationToken cancellationToken, NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
+    {
+        await using var owned = lockedConnection is null ? await OpenAsync(cancellationToken) : null;
+        var connection = lockedConnection ?? owned!;
+        await using var ownedTransaction = lockedTransaction is null ? await connection.BeginTransactionAsync(cancellationToken) : null;
+        var transaction = lockedTransaction ?? ownedTransaction!;
+        await using (var supersede = new NpgsqlCommand("""
+            UPDATE coding_rewinds SET state = 'superseded', settled_at = clock_timestamp()
+            WHERE conversation_id = @conversation AND state IN ('pending', 'restored');
+            """, connection, transaction))
+        {
+            supersede.Parameters.AddWithValue("conversation", conversationId);
+            await supersede.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await using var command = new NpgsqlCommand($"""
+            INSERT INTO coding_rewinds AS w(id, conversation_id, checkpoint_id, scope, origin, target_run_id,
+                visible_through_run_sequence, safety_ref, safety_commit, previous_tip, reset_tip, restored_paths, state)
+            VALUES (@id, @conversation, @checkpoint, @scope, @origin, @run, @visible, @safety_ref, @safety_commit,
+                @previous, @reset, @paths, CASE WHEN @scope = 'files' THEN 'restored' ELSE 'pending' END)
+            RETURNING {RewindColumns};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("id", Guid.NewGuid());
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("checkpoint", checkpoint.Id);
+        command.Parameters.AddWithValue("scope", scope);
+        command.Parameters.AddWithValue("origin", origin);
+        command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid) { Value = (object?)checkpoint.RunId ?? DBNull.Value });
+        // A turn checkpoint keeps its whole run visible; a tool-group checkpoint keeps the
+        // transcript through the group it follows (always a tool-group boundary).
+        command.Parameters.Add(new NpgsqlParameter("visible", NpgsqlDbType.Integer)
+        {
+            Value = checkpoint.Kind == CodingCheckpointKind.Turn ? DBNull.Value : (object?)checkpoint.RunSequence ?? DBNull.Value
+        });
+        command.Parameters.AddWithValue("safety_ref", safetyRef);
+        command.Parameters.AddWithValue("safety_commit", safetyCommit);
+        command.Parameters.AddWithValue("previous", previousTip);
+        command.Parameters.Add(new NpgsqlParameter("reset", NpgsqlDbType.Text) { Value = (object?)resetTip ?? DBNull.Value });
+        command.Parameters.AddWithValue("paths", restoredPaths);
+        CodingRewind rewind;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+        {
+            await reader.ReadAsync(cancellationToken);
+            rewind = ReadRewind(reader, 0);
+        }
+        if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
+        return rewind;
+    }
+
+    private const string RedoableSql = """
+        w.conversation_id = @conversation AND w.origin = 'user' AND w.state IN ('pending', 'restored')
+        AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id = w.conversation_id AND r.created_at > w.created_at)
+        """;
+
+    /// <summary>
+    /// The newest user rewind that can still be redone: pending, or a files-only restore with no
+    /// turn admitted since. Locked when read inside the caller's transaction.
+    /// </summary>
+    internal async Task<CodingRewind?> RedoableRewindAsync(Guid conversationId, CancellationToken cancellationToken,
+        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
+    {
+        await using var owned = lockedConnection is null ? await OpenAsync(cancellationToken) : null;
+        await using var command = new NpgsqlCommand($"""
+            SELECT {RewindColumns} FROM coding_rewinds w WHERE {RedoableSql}
+            ORDER BY w.created_at DESC LIMIT 1
+            {(lockedTransaction is null ? "" : "FOR UPDATE OF w")};
+            """, lockedConnection ?? owned!, lockedTransaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? ReadRewind(reader, 0) : null;
+    }
+
+    internal static async Task<bool> MarkRedoneAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            UPDATE coding_rewinds SET state = 'redone', settled_at = clock_timestamp()
+            WHERE id = @id AND state IN ('pending', 'restored');
+            """, connection, transaction);
+        command.Parameters.AddWithValue("id", rewindId);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    // IPendingConversationRewindSource
+    public async Task<PendingConversationRewind?> FindPendingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT id, target_run_id, visible_through_run_sequence FROM coding_rewinds
+            WHERE conversation_id = @conversation AND state = 'pending'
+            ORDER BY created_at DESC LIMIT 1
+            FOR UPDATE;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        return new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetInt32(2));
+    }
+
+    public async Task MarkAppliedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId,
+        Guid appliedRunId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            UPDATE coding_rewinds SET state = 'applied', applied_run_id = @run, settled_at = clock_timestamp()
+            WHERE id = @id AND state = 'pending';
+            """, connection, transaction);
+        command.Parameters.AddWithValue("id", rewindId);
+        command.Parameters.AddWithValue("run", appliedRunId);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("The conversation rewind is no longer pending; the turn was not admitted with its mask.");
+    }
+
+    // Diagnostics --------------------------------------------------------------------------------
+
+    /// <summary>Records (or refreshes the open occurrence of) one diagnostic. Never throws for duplicates.</summary>
+    internal async Task RecordDiagnosticAsync(Guid ownerUserId, Guid projectId, Guid? conversationId, Guid? runId,
+        string kind, string code, string message, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO coding_diagnostics(id, owner_user_id, project_id, conversation_id, run_id, kind, code, message)
+            SELECT @id, @owner, @project, @conversation, @run, @kind, @code, @message
+            WHERE EXISTS(SELECT 1 FROM projects WHERE id = @project)
+              AND (@conversation IS NULL OR EXISTS(SELECT 1 FROM project_branches WHERE conversation_id = @conversation))
+            ON CONFLICT (project_id, conversation_id, kind, code) WHERE resolved_at IS NULL DO UPDATE
+                SET message = EXCLUDED.message, run_id = EXCLUDED.run_id, last_seen_at = clock_timestamp(),
+                    occurrences = coding_diagnostics.occurrences + 1;
+            """, connection);
+        command.Parameters.AddWithValue("id", Guid.NewGuid());
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.Add(new NpgsqlParameter("conversation", NpgsqlDbType.Uuid) { Value = (object?)conversationId ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid) { Value = (object?)runId ?? DBNull.Value });
+        command.Parameters.AddWithValue("kind", kind);
+        command.Parameters.AddWithValue("code", code);
+        command.Parameters.AddWithValue("message", TextBounds.BoundDiagnostic(message, CodingSchema.MaximumDiagnosticMessageLength));
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>Resolves open diagnostics of these kinds (and, when given, only these codes).</summary>
+    internal async Task ResolveDiagnosticsAsync(Guid projectId, Guid? conversationId, IReadOnlyList<string> kinds,
+        IReadOnlyList<string>? exceptCodes, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE coding_diagnostics SET resolved_at = clock_timestamp()
+            WHERE project_id = @project AND conversation_id IS NOT DISTINCT FROM @conversation
+              AND kind = ANY(@kinds) AND resolved_at IS NULL AND NOT code = ANY(@except);
+            """, connection);
+        command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.Add(new NpgsqlParameter("conversation", NpgsqlDbType.Uuid) { Value = (object?)conversationId ?? DBNull.Value });
+        command.Parameters.AddWithValue("kinds", kinds.ToArray());
+        command.Parameters.AddWithValue("except", (exceptCodes ?? []).ToArray());
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal static async Task<IReadOnlyList<CodingDiagnostic>> ListOpenDiagnosticsAsync(NpgsqlConnection connection,
+        NpgsqlTransaction? transaction, Guid projectId, Guid? conversationId, int limit, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT id, project_id, conversation_id, run_id, kind, code, message, occurrences, created_at, last_seen_at
+            FROM coding_diagnostics
+            WHERE project_id = @project AND resolved_at IS NULL
+              AND (conversation_id IS NULL OR conversation_id IS NOT DISTINCT FROM @conversation)
+            ORDER BY last_seen_at DESC, id LIMIT @limit;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.Add(new NpgsqlParameter("conversation", NpgsqlDbType.Uuid) { Value = (object?)conversationId ?? DBNull.Value });
+        command.Parameters.AddWithValue("limit", limit);
+        var diagnostics = new List<CodingDiagnostic>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            diagnostics.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetGuid(2),
+                reader.IsDBNull(3) ? null : reader.GetGuid(3), reader.GetString(4), reader.GetString(5), reader.GetString(6),
+                reader.GetInt32(7), reader.GetDateTime(8), reader.GetDateTime(9)));
+        return diagnostics;
+    }
+
+    internal async Task<IReadOnlyList<CodingDiagnostic>> ListOpenDiagnosticsAsync(Guid projectId, Guid? conversationId,
+        int limit, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        return await ListOpenDiagnosticsAsync(connection, null, projectId, conversationId, limit, cancellationToken);
+    }
+
+    // Readers ------------------------------------------------------------------------------------
+
+    private static CodingProject ReadProject(NpgsqlDataReader reader, int offset) => new(
+        reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetString(offset + 2), reader.GetString(offset + 3),
+        reader.IsDBNull(offset + 4) ? null : reader.GetGuid(offset + 4),
+        reader.IsDBNull(offset + 5) ? null : reader.GetGuid(offset + 5),
+        reader.IsDBNull(offset + 6) ? null : reader.GetString(offset + 6),
+        reader.GetString(offset + 7), reader.GetString(offset + 8),
+        reader.IsDBNull(offset + 9) ? null : reader.GetString(offset + 9),
+        reader.GetInt64(offset + 10), reader.GetInt64(offset + 11), reader.GetDateTime(offset + 12),
+        reader.GetDateTime(offset + 13));
+
+    private static CodingBranch ReadBranch(NpgsqlDataReader reader, int offset) => new(
+        reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetGuid(offset + 2), reader.GetGuid(offset + 3),
+        reader.GetString(offset + 4), reader.GetString(offset + 5),
+        reader.IsDBNull(offset + 6) ? null : reader.GetGuid(offset + 6),
+        reader.GetString(offset + 7), reader.GetString(offset + 8),
+        reader.IsDBNull(offset + 9) ? null : reader.GetString(offset + 9),
+        reader.GetDateTime(offset + 10), reader.GetDateTime(offset + 11), reader.GetBoolean(offset + 12),
+        reader.GetString(offset + 13) == "plan" ? CodingMode.Plan : CodingMode.Build, reader.GetInt64(offset + 14),
+        reader.IsDBNull(offset + 15) ? null : reader.GetString(offset + 15), reader.GetString(offset + 16),
+        reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17));
+
+    internal static CodingCheckpoint ReadCheckpoint(NpgsqlDataReader reader, int offset) => new(
+        reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetInt32(offset + 2),
+        CodingCheckpoint.ParseKind(reader.GetString(offset + 3)),
+        reader.IsDBNull(offset + 4) ? null : reader.GetGuid(offset + 4),
+        reader.IsDBNull(offset + 5) ? null : reader.GetInt32(offset + 5),
+        reader.IsDBNull(offset + 6) ? null : reader.GetString(offset + 6),
+        reader.GetString(offset + 7), reader.GetString(offset + 8),
+        reader.IsDBNull(offset + 9) ? null : reader.GetString(offset + 9),
+        reader.GetInt32(offset + 10), reader.GetInt32(offset + 11), reader.GetInt32(offset + 12),
+        JsonSerializer.Deserialize<string[]>(reader.GetString(offset + 13)) ?? [],
+        reader.GetDateTime(offset + 14), reader.GetBoolean(offset + 15));
+
+    private static CodingRewind ReadRewind(NpgsqlDataReader reader, int offset) => new(
+        reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetGuid(offset + 2), reader.GetString(offset + 3),
+        reader.GetString(offset + 4), reader.IsDBNull(offset + 5) ? null : reader.GetGuid(offset + 5),
+        reader.IsDBNull(offset + 6) ? null : reader.GetInt32(offset + 6), reader.GetString(offset + 7),
+        reader.GetString(offset + 8), reader.GetString(offset + 9),
+        reader.IsDBNull(offset + 10) ? null : reader.GetString(offset + 10), reader.GetInt32(offset + 11),
+        reader.GetString(offset + 12), reader.GetDateTime(offset + 13));
+}

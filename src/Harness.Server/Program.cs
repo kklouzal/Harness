@@ -28,6 +28,18 @@ builder.Services.AddSingleton<RuntimeRecoveryReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+// The coding-projects store replaces this source; until then every
+// conversation executes in its agent workspace.
+builder.Services.AddSingleton(sp => new CodingStore(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<ICodingRootSource>(sp => sp.GetRequiredService<CodingStore>());
+builder.Services.AddSingleton<IPendingConversationRewindSource>(sp => sp.GetRequiredService<CodingStore>());
+builder.Services.AddSingleton<CodingConversationGates>();
+builder.Services.AddSingleton<GitEngine>();
+builder.Services.AddSingleton<CodingService>();
+builder.Services.AddSingleton<CodingRunHooks>();
+builder.Services.AddSingleton<CodingMaintenance>();
+builder.Services.AddHostedService<CodingMaintenanceWorker>();
+builder.Services.AddSingleton<ExecutionRootResolver>();
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => GoalLedgerSettings.FromConfiguration(
@@ -46,7 +58,7 @@ builder.Services.AddSingleton<MemoryStore>();
 builder.Services.AddSingleton<EmbeddingSpaceGuard>();
 builder.Services.AddSingleton(sp => new StorageGovernanceStore(
     sp.GetRequiredService<IConfiguration>(),
-    sp.GetRequiredService<WorkspaceSettings>(),
+    sp.GetRequiredService<ExecutionRootResolver>(),
     sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton(sp => new MemoryWikiStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<MemoryWikiWakeSignal>();
@@ -141,6 +153,21 @@ builder.Services.AddSingleton<ChannelVoiceOutboxStore>();
 builder.Services.AddSingleton<ChannelVoiceIngressQueue>();
 builder.Services.AddSingleton<ChannelVoiceContextStore>();
 builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
+// One command registry for web and channels. Feature modules add commands with
+// AddSingleton<ICommandModule, ...>(); the interpolation policy is the deny-rule seam.
+builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
+builder.Services.AddSingleton<ICommandModule, CodingCommands>();
+builder.Services.AddSingleton<ICommandInterpolationPolicy, ToolPolicyCommandInterpolationPolicy>();
+builder.Services.AddSingleton<CommandInterpolationRunner>();
+builder.Services.AddSingleton(sp => new CommandExecutionRoots(
+    new Lazy<ExecutionRootResolver>(sp.GetRequiredService<ExecutionRootResolver>)));
+builder.Services.AddSingleton<CommandTemplateStore>();
+builder.Services.AddSingleton<CommandTemplateExpander>();
+builder.Services.AddSingleton<CommandTemplateCatalog>();
+builder.Services.AddSingleton<CommandRegistry>();
+// Read when a bridge starts: adapter discovery at startup must not build the registry graph.
+builder.Services.AddSingleton(sp => new Lazy<ChannelNativeCommandSet>(
+    () => sp.GetRequiredService<CommandRegistry>().NativeChannelCommands));
 builder.Services.AddSingleton<ChannelCommandService>();
 builder.Services.AddSingleton<CloakRuntimeControl>();
 builder.Services.AddSingleton<CloakRuntimeHost>();
@@ -188,6 +215,12 @@ builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddSingleton<RunSteeringCoordinator>();
 builder.Services.AddSingleton<RunSteeringService>();
 builder.Services.AddSingleton<CronJobStore>();
+builder.Services.AddSingleton<DenyRuleStore>();
+builder.Services.AddSingleton(_ => BashParserLibrary.FromApplicationDirectory());
+builder.Services.AddSingleton<IToolCallPolicy, PlanModeToolPolicy>();
+builder.Services.AddSingleton<DenyRuleToolPolicy>();
+builder.Services.AddSingleton<IToolCallPolicy>(sp => sp.GetRequiredService<DenyRuleToolPolicy>());
+builder.Services.AddSingleton<ToolCallPolicyChain>();
 builder.Services.AddSingleton<SubagentStore>();
 builder.Services.AddHostedService<RunWorker>();
 builder.Services.AddHostedService<SubagentWorker>();
@@ -202,6 +235,7 @@ builder.Services.AddSingleton(execScheduling);
 builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
 builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
+builder.Services.AddSingleton<GitRunnerClient>();
 builder.Services.AddSingleton(_ => LanguagePackCatalog.LoadShipped());
 builder.Services.AddSingleton(sp => new LanguagePackStore(sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres")
     ?? throw new InvalidOperationException("Language packs require the PostgreSQL connection string.")));
@@ -213,6 +247,17 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<LanguagePackManage
 builder.Services.AddSingleton(sp => new LanguageToolService(sp.GetRequiredService<LanguagePackManager>(),
     sp.GetRequiredService<IExecRuntime>()));
 builder.Services.AddHostedService<ExecJobWorker>();
+// GitHub upstream and pull requests. The projects module replaces the directory default.
+builder.Services.AddSingleton<IUpstreamProjectDirectory, CodingUpstreamDirectory>();
+builder.Services.AddSingleton(UpstreamEndpoints.GitHub);
+builder.Services.AddSingleton<UpstreamCredentialProtector>();
+builder.Services.AddSingleton<UpstreamStore>();
+builder.Services.AddSingleton<UpstreamGitRunner>();
+builder.Services.AddSingleton<GitHubClient>();
+builder.Services.AddSingleton<UpstreamWakeSignal>();
+builder.Services.AddSingleton<UpstreamService>();
+builder.Services.AddSingleton<ICommandModule, UpstreamCommands>();
+builder.Services.AddHostedService<UpstreamWorker>();
 
 var app = builder.Build();
 // Channel descriptors are a startup contract. Force the otherwise-lazy singleton
@@ -478,6 +523,7 @@ app.MapPut("/api/settings", async (
 });
 
 app.MapHarnessFeatures();
+app.MapCommandEndpoints();
 app.MapToolCallDetails();
 app.MapGoalLedger();
 app.MapSkills();
@@ -485,8 +531,11 @@ app.MapWebSearch();
 app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();
+app.MapDenyRules();
+app.MapUpstream();
 app.MapMemoryWiki();
 app.MapStorageGovernance();
+app.MapCoding();
 app.MapProviderAuthentication();
 app.MapCodexAuthenticationDiagnostics();
 app.MapChannelManagement();

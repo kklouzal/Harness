@@ -118,7 +118,7 @@ internal sealed class ChannelAttachmentIngressService(
             await transaction.CommitAsync(cancellationToken);
             return true;
         }
-        var workspaces = services.GetRequiredService<WorkspaceSettings>();
+        var executionRoots = services.GetRequiredService<ExecutionRootResolver>();
         foreach (var candidate in candidates)
             await ManagedAttachmentRetirements.RecordAsync(connection, transaction, candidate,
                 "channel_discarded", cancellationToken);
@@ -142,7 +142,7 @@ internal sealed class ChannelAttachmentIngressService(
         await transaction.DisposeAsync();
         await connection.DisposeAsync();
         foreach (var candidate in candidates)
-            if (!await ManagedAttachmentRetirements.CleanupAsync(_connectionString, workspaces, candidate,
+            if (!await ManagedAttachmentRetirements.CleanupAsync(_connectionString, executionRoots, candidate,
                     explicitReconciliation: false, cancellationToken))
                 throw new AttachmentRetirementCleanupException(candidate, "cleanup_unavailable");
         return true;
@@ -214,8 +214,10 @@ internal sealed class ChannelAttachmentIngressService(
         var (kind, mediaType) = AttachmentMedia.Classify(
             reference.MediaType, reference.FileName);
         var id = Guid.NewGuid();
+        var roots = services.GetRequiredService<ExecutionRootResolver>();
+        var root = await roots.ResolveAsync(agentId, conversationId, cancellationToken);
         var relative = Path.Combine(
-            "inbox", id.ToString("D"), reference.FileName)
+            root.ManagedAreaDirectory("inbox"), id.ToString("D"), reference.FileName)
             .Replace(Path.DirectorySeparatorChar, '/');
         const string sql = """
             INSERT INTO message_attachments
@@ -233,8 +235,7 @@ internal sealed class ChannelAttachmentIngressService(
                 .TryLockAsync(connection, transaction, cancellationToken))
             throw new ChannelAttachmentUnavailableException(
                 "The channel source changed while its attachment was being downloaded.", retryable: true);
-        var workspace = services.GetRequiredService<WorkspaceSettings>()
-            .EnsureAgentWorkspace(agentId);
+        var workspace = roots.Prepare(root).ServerPath;
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
             relative, workspace, bytes, cancellationToken);
         var hash = SHA256.HashData(bytes);

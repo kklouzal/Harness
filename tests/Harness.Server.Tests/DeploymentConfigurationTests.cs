@@ -350,4 +350,20 @@ public sealed class DeploymentConfigurationTests
             @"(?s)name: channel-state\s+mountPath: /var/lib/harness/channels",
             kubernetes);
     }
+
+    [Fact]
+    public void UpstreamCredentialKeyIsAnOptionalServerOnlyReadOnlySecret()
+    {
+        var kubernetes = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        Assert.Matches(@"(?s)name: Upstream__CredentialKeyPath\s+value: /var/lib/harness/upstream-key/credential-key", kubernetes);
+        Assert.Matches(@"(?s)- name: upstream-credential-key\s+secret:\s+secretName: harness-upstream-credential-key\s+optional: true\s+defaultMode: 288", kubernetes);
+        // Mounted once, read-only, and only in the server container (never the execution sidecar).
+        var mounts = Regex.Matches(kubernetes, @"- name: upstream-credential-key\s+mountPath: (?<path>\S+)\s+readOnly: true");
+        Assert.Equal("/var/lib/harness/upstream-key", Assert.Single(mounts).Groups["path"].Value);
+        var exec = kubernetes[kubernetes.IndexOf("- name: exec-runtime", StringComparison.Ordinal)..];
+        Assert.DoesNotContain("upstream-credential-key\n              mountPath", exec[..exec.IndexOf("volumes:", StringComparison.Ordinal)],
+            StringComparison.Ordinal);
+        Assert.True(kubernetes.IndexOf("- name: upstream-credential-key\n              mountPath", StringComparison.Ordinal)
+            < kubernetes.IndexOf("- name: exec-runtime", StringComparison.Ordinal));
+    }
 }

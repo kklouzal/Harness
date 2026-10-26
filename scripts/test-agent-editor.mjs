@@ -148,7 +148,8 @@ try {
     await page.locator('#edit-agent-name').fill('Next alpha draft')
     await page.locator('#edit-agent-prompt').fill('Next instructions draft.')
     await releaseAndSettle(pending)
-    assert.deepEqual(writes[0].body, { name: 'Submitted alpha', systemPrompt: 'Submitted instructions.' })
+    // PUT replaces every editable field, so the (unchanged, unlimited) step limit is sent too.
+    assert.deepEqual(writes[0].body, { name: 'Submitted alpha', systemPrompt: 'Submitted instructions.', stepLimit: null })
     assert.equal((await cache()).find(agent => agent.id === agentA).name, 'Submitted alpha')
     assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Next alpha draft')
     assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Next instructions draft.')
@@ -157,6 +158,28 @@ try {
     await page.getByRole('button', { name: 'Save changes', exact: true }).click()
     await page.getByText('Saved.', { exact: true }).waitFor()
     assert.equal((await cache()).find(agent => agent.id === agentA).name, 'Next alpha draft')
+    assert.equal(writes.length, 2)
+  })
+
+  await scenario('the step limit is blank for unlimited, validated before saving, and saved with the agent', async ({ page, writes, cache }) => {
+    const save = page.getByRole('button', { name: 'Save changes', exact: true })
+    const limit = page.locator('#edit-agent-step-limit')
+    assert.equal(await limit.inputValue(), '')
+    await limit.fill('0')
+    await page.getByRole('alert').filter({ hasText: 'Enter a whole number from 1 to 10,000' }).waitFor()
+    assert.equal(await save.isDisabled(), true)
+    await limit.fill('25')
+    assert.equal(await page.getByText('Unsaved changes', { exact: true }).count(), 1)
+    await save.click()
+    await page.getByText('Saved.', { exact: true }).waitFor()
+    assert.deepEqual(writes[0].body, { name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: 25 })
+    assert.equal((await cache()).find(agent => agent.id === agentA).stepLimit, 25)
+    assert.equal(await limit.inputValue(), '25')
+    // Clearing it saves an explicit null: unlimited again.
+    await limit.fill('')
+    await save.click()
+    await page.getByText('Saved.', { exact: true }).waitFor()
+    assert.equal(writes[1].body.stepLimit, null)
     assert.equal(writes.length, 2)
   })
 

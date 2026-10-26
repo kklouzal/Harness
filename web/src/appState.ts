@@ -18,15 +18,21 @@ import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
 import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 
-export type SteerRunResponse = { disposition: 'steered' | 'restart' }
+// steered: delivered into the active run. pending: Harness owns delivery (the
+// run's next tool step, or the next turn if the run ends first). next_turn: it
+// already became the conversation's next turn. restart: the run was cancelled
+// and the client sends the message as the next turn itself.
+export type SteerRunResponse = { disposition: 'steered' | 'pending' | 'next_turn' | 'restart' }
 
-// A successful HTTP response is not proof of either steering disposition.
+const steerDispositions = new Set(['steered', 'pending', 'next_turn', 'restart'])
+
+// A successful HTTP response is not proof of any steering disposition.
 // An invalid acknowledgement must retain the original request identity for
 // deliberate reconciliation, never turn the possibly applied write into a send.
 export function decodeSteerRunResponse(value: unknown): SteerRunResponse {
-  if (!isRecord(value) || (value.disposition !== 'steered' && value.disposition !== 'restart'))
+  if (!isRecord(value) || typeof value.disposition !== 'string' || !steerDispositions.has(value.disposition))
     throw new Error('Steering was acknowledged, but its disposition is invalid. Resolve this attempt before sending it as a new turn.')
-  return { disposition: value.disposition }
+  return { disposition: value.disposition as SteerRunResponse['disposition'] }
 }
 
 export class RunProviderMetricsDecodeError extends Error {
@@ -557,6 +563,9 @@ const isAttachment = (attachment: unknown): attachment is SnapshotAttachment => 
   typeof attachment.workspacePath === 'string' && attachment.workspacePath.length > 0 &&
   typeof attachment.createdAt === 'string'
 
+// The server writes `rewound` only as true; absence means visible.
+const isRewoundFlag = (value: unknown) => value === undefined || value === true
+
 const isMessage = (message: unknown, conversationId: string): message is SnapshotMessage => isRecord(message) &&
   isId(message.id) && message.conversationId === conversationId &&
   (message.runId === null || isId(message.runId)) &&
@@ -568,6 +577,7 @@ const isMessage = (message: unknown, conversationId: string): message is Snapsho
     typeof message.completionTokens === 'number' && Number.isSafeInteger(message.completionTokens) &&
     message.completionTokens >= 0) &&
   typeof message.content === 'string' && typeof message.createdAt === 'string' &&
+  isRewoundFlag(message.rewound) &&
   (message.attachments === undefined || Array.isArray(message.attachments) &&
     message.attachments.every(isAttachment))
 
@@ -583,6 +593,7 @@ const isRun = (run: unknown, conversationId: string): run is SnapshotRun => isRe
   (!('providerMetrics' in run) || run.providerMetrics === null || isProviderMetrics(run.providerMetrics)) &&
   isId(run.providerId) && isId(run.providerName) && isId(run.providerModel) &&
   isNullableString(run.providerReasoningEffort) &&
+  (run.stopReason === undefined || run.stopReason === null || run.stopReason === 'step_limit') &&
   ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
     (typeof run.promptTokens === 'number' && run.promptTokens >= 0 &&
      typeof run.completionTokens === 'number' && run.completionTokens >= 0 &&
@@ -602,7 +613,7 @@ const isReasoningMessage = (message: unknown, conversationId: string): message i
   isRecord(message) &&
   isId(message.id) && message.conversationId === conversationId && isId(message.runId) &&
   typeof message.runSequence === 'number' && Number.isInteger(message.runSequence) &&
-  message.runSequence >= 0 && typeof message.createdAt === 'string' &&
+  message.runSequence >= 0 && typeof message.createdAt === 'string' && isRewoundFlag(message.rewound) &&
   (message.contentBytes === undefined
     ? typeof message.content === 'string' && message.content.length > 0
     : message.content === undefined && typeof message.contentBytes === 'number' &&
@@ -633,7 +644,8 @@ const isToolExecution = (tool: unknown, conversationId: string): tool is Snapsho
   isTimestamp(tool.requestedAt) && isNullableTimestamp(tool.startedAt) &&
   isNullableTimestamp(tool.completedAt) &&
   (tool.question === null || isUserQuestion(tool.question)) &&
-  (tool.question === null || tool.status === 'succeeded' && tool.providerToolName === 'ask_user')
+  (tool.question === null || tool.status === 'succeeded' && tool.providerToolName === 'ask_user') &&
+  isRewoundFlag(tool.rewound)
 
 const decodeRows = <T,>(value: unknown, isRow: (row: unknown) => row is T, label: string): T[] => {
   if (!Array.isArray(value) || !value.every(isRow))
@@ -785,9 +797,17 @@ export function snapshotNeedsHistoryReconciliation(
     const ids = new Set(incoming.map(row => row.id))
     return known.some(row => !ids.has(row.id))
   }
+  // A newly applied rewind can also hide known rows outside the bounded window.
+  const newlyRewound = (known: { id: string; rewound?: boolean }[], incoming: { id: string; rewound?: boolean }[]) => {
+    const byId = new Map(known.map(row => [row.id, row]))
+    return incoming.some(row => row.rewound === true && byId.has(row.id) && byId.get(row.id)!.rewound !== true)
+  }
   return snapshot.coverage !== undefined && (
     snapshot.coverage.messagesComplete && missing(current.messages, snapshot.messages) ||
     snapshot.coverage.reasoningComplete && missing(current.reasoningMessages, snapshot.reasoningMessages) ||
     snapshot.coverage.runsComplete && missing(current.runs, snapshot.runs) ||
-    snapshot.coverage.toolsComplete && missing(current.toolExecutions, snapshot.toolExecutions))
+    snapshot.coverage.toolsComplete && missing(current.toolExecutions, snapshot.toolExecutions) ||
+    newlyRewound(current.messages, snapshot.messages) ||
+    newlyRewound(current.reasoningMessages, snapshot.reasoningMessages) ||
+    newlyRewound(current.toolExecutions, snapshot.toolExecutions))
 }

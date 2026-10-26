@@ -28,6 +28,7 @@ import { SkillModeSettings } from '/src/SkillModeSettings.tsx'
 import { HelpView } from '/src/HelpView.tsx'
 import { WebSearchSettings } from '/src/WebSearchSettings.tsx'
 import { LanguagePackSettings } from '/src/LanguagePackSettings.tsx'
+import { RulesSettings } from '/src/RulesSettings.tsx'
 import { ConversationCompactionBubble, ToolGroupBubble, UserQuestionCard } from '/src/AppPrimitives.tsx'
 import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
 const fixture = window.viewFixture
@@ -59,6 +60,7 @@ const views = {
   help: () => h(HelpView),
   'web-search': () => h(WebSearchSettings),
   'language-packs': () => h(LanguagePackSettings),
+  rules: () => h(RulesSettings, { agents: fixture.agents }),
   question: () => h('div', { className: 'messages' }, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
     h(MaintenanceFailureNotices, { failures: fixture.failures }),
     fixture.compactions.map((compaction) => h(ConversationCompactionBubble, { key: compaction.id, compaction })),
@@ -776,6 +778,83 @@ try {
       await page.setViewportSize({ width: 390, height: 844 })
       await page.waitForTimeout(100)
       assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
+    })
+  })
+
+  const ruleBase = { projectId: null, agentId: null, access: null, enabled: true, defaultKey: null, source: 'settings', revision: 1,
+    createdAt: stamp, updatedAt: stamp, validationError: null }
+  const rulesState = {
+    rules: [
+      { ...ruleBase, id: '30000000-0000-4000-8000-000000000001', scope: 'global', kind: 'shell', effect: 'deny', pattern: 'git * push * {--force*,-f*} *',
+        note: 'Force-pushing rewrites published history.', position: 1, defaultKey: 'force-push' },
+      { ...ruleBase, id: '30000000-0000-4000-8000-000000000002', scope: 'agent', agentId, kind: 'path', effect: 'deny', access: 'read',
+        pattern: 'secrets/**', note: 'Vault copies only.', position: 1 },
+    ],
+    posted: [],
+  }
+  const ruleList = () => ({ rules: rulesState.rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
+  await scenario('Rules settings', 'rules', { agents: [{ id: agentId, name: 'Fixture agent' }] }, (request, raw) => {
+    if (request.path === '/api/rules' && request.method === 'GET') return { json: ruleList() }
+    if (request.path === '/api/rules' && request.method === 'POST') {
+      const body = raw.postDataJSON()
+      rulesState.posted.push(body)
+      if (body.pattern === 'git [push') return { status: 400, json: { error: "Token 'git [push' has an unterminated or empty [...] class." } }
+      const created = { ...ruleBase, id: '30000000-0000-4000-8000-000000000003', ...body, position: 2 }
+      rulesState.rules = [...rulesState.rules, created]
+      return { status: 201, json: created }
+    }
+    if (request.path.startsWith('/api/rules/3') && request.method === 'PUT') {
+      const body = raw.postDataJSON()
+      const id = request.path.split('/').at(-1)
+      rulesState.rules = rulesState.rules.map((rule) => rule.id === id ? { ...rule, ...body, revision: rule.revision + 1 } : rule)
+      return { json: rulesState.rules.find((rule) => rule.id === id) }
+    }
+    if (request.path === '/api/rules/evaluate') return { json: {
+      allowed: false, analysed: true,
+      denials: [{ subjectKind: 'command', subject: 'git push -f', construct: "script run by path 'release.sh'", reason: 'Matches the global shell deny rule.',
+        suggestion: 'Ask the user.', uncertain: false, scope: 'global', rule: rulesState.rules[0] }],
+      matches: [{ subjectKind: 'command', subject: 'git push -f', scope: 'global', match: 'definite', rule: rulesState.rules[0] }],
+      commands: [{ argv: ['./release.sh'], dynamic: [false], origin: 'command' }, { argv: ['git', 'push', '-f'], dynamic: [false, false, false], origin: "script run by path 'release.sh'" }],
+      paths: [], opaque: [], parser: { available: true, error: null } } }
+    return null
+  }, async ({ page, check }) => {
+    await check('rules are grouped by scope with their notes', async () => {
+      await page.getByRole('heading', { name: /^Global/ }).waitFor()
+      await page.getByRole('heading', { name: /^Agent: Fixture agent/ }).waitFor()
+      await page.getByText('Vault copies only.', { exact: true }).waitFor()
+      assert.equal(await page.getByRole('heading', { name: 'Rules', exact: true }).evaluate((element) => element.closest('section')?.classList.contains('workspace-surface')), true)
+    })
+    await check('server validation errors are shown and keep the editor open', async () => {
+      await page.getByRole('button', { name: 'Add rule', exact: true }).first().click()
+      await page.getByLabel('Pattern').fill('git [push')
+      await page.getByLabel('Note').fill('Ask before pushing.')
+      await page.locator('form').filter({ hasText: 'New rule' }).getByRole('button', { name: 'Add rule', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'unterminated' }).waitFor()
+      assert.equal(await page.getByText('New rule', { exact: true }).count(), 1)
+    })
+    await check('a valid rule is created and listed', async () => {
+      await page.getByLabel('Pattern').fill('git push *')
+      await page.locator('form').filter({ hasText: 'New rule' }).getByRole('button', { name: 'Add rule', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: "Rule 'git push *' added." }).waitFor()
+      await page.locator('.deny-rule code', { hasText: 'git push *' }).waitFor()
+      assert.deepEqual(rulesState.posted.at(-1), { scope: 'global', agentId: null, projectId: null, kind: 'shell', effect: 'deny', access: null,
+        pattern: 'git push *', note: 'Ask before pushing.', enabled: true })
+    })
+    await check('disabling sends the current revision and shows the rule as disabled', async () => {
+      const card = page.locator('.deny-rule').filter({ hasText: 'Vault copies only.' })
+      await card.getByRole('button', { name: 'Disable', exact: true }).click()
+      await card.getByText('disabled', { exact: true }).waitFor()
+      assert.equal(rulesState.rules[1].enabled, false)
+      assert.equal(rulesState.rules[1].revision, 2)
+    })
+    await check('testing a command shows the decision, matching rule and parsed commands', async () => {
+      await page.getByLabel('Command', { exact: true }).fill('./release.sh')
+      await page.getByRole('button', { name: 'Test against rules', exact: true }).click()
+      const result = page.locator('.rule-evaluation')
+      await result.getByText('refused', { exact: true }).waitFor()
+      await result.getByText('git push -f', { exact: true }).first().waitFor()
+      assert.match(await result.textContent(), /Commands that would run/)
+      assert.match(await result.textContent(), /release\.sh/)
     })
   })
 

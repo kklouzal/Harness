@@ -172,8 +172,8 @@ internal sealed class TestSidecarRuntime(HttpClient client) : IExecRuntime
         return (await response.Content.ReadFromJsonAsync<T>(Json, deadline.Token))!;
     }
 
-    public Task<ExecTool.ExecResult> ExecuteAsync(Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
-    public Task<InteractiveResult> ExecuteInteractiveAsync(Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
     public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds, CancellationToken cancellationToken) => throw new NotSupportedException();
     public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();

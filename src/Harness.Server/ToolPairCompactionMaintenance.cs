@@ -400,6 +400,7 @@ internal sealed class ToolPairCompactionMaintenance(
             FROM messages m
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
               AND m.execution_scope_id={ExecutionScopes.ContextSelectionSql}
+              AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
@@ -411,6 +412,7 @@ internal sealed class ToolPairCompactionMaintenance(
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={ExecutionScopes.ContextSelectionSql})
+              AND {TranscriptVisibility.ToolSql("tool_executions")}
               AND conversation_id = @conversation_id
               AND owner_user_id = @owner_user_id
               AND provider_tool_name IS NOT NULL
@@ -424,6 +426,7 @@ internal sealed class ToolPairCompactionMaintenance(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -432,9 +435,8 @@ internal sealed class ToolPairCompactionMaintenance(
         GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        var systemPrompt = reader.GetString(0);
         var isSubagent = reader.GetBoolean(17);
-        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
         var scopeId = reader.GetGuid(14);
         var effort = reader.IsDBNull(15) ? null : reader.GetString(15);
         var agentId = reader.GetGuid(16);

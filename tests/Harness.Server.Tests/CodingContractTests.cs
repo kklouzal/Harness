@@ -1,0 +1,245 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Contracts of coding mode that need no database or git: the git tool parsers and catalogue
+// overlay, plan-mode dispatch policy, the coding prompt block and its fingerprint stability, the
+// mode notice and frame folding, names and commit messages, and snapshot coalescing.
+public sealed class CodingContractTests
+{
+    private static readonly Guid Conversation = Guid.Parse("11111111-2222-4333-8444-555555555555");
+
+    public static IEnumerable<object[]> Examples() =>
+    [
+        [GitTools.InspectName, "Review this coding conversation's git state", "{\"action\":\"diff\",\"against\":\"base\",\"paths\":[\"src/app.cs\"],\"stat_only\":true}"],
+        [GitTools.CheckpointName, "Mark a milestone", "{\"action\":\"save\",\"message\":\"Parser handles empty input\"}"],
+        [GitTools.SyncName, "Bring the current base branch", "{\"action\":\"start\",\"strategy\":\"rebase\"}"]
+    ];
+
+    [Theory]
+    [MemberData(nameof(Examples))]
+    public void EachGitToolLeadsWithItsUseCaseAndItsExampleParses(string name, string trigger, string json)
+    {
+        var tool = Assert.Single(GitTools.Definitions, definition => definition.Name == name);
+        Assert.StartsWith(trigger, tool.Description, StringComparison.Ordinal);
+        Assert.True(GitTools.TryParseArguments(name, json, out var arguments, out var error), error);
+        Assert.Equal(name != GitTools.InspectName, arguments!.Mutating);
+        Assert.False(tool.RequiresStrictArguments);
+        foreach (var parameter in tool.InputSchema.GetProperty("properties").EnumerateObject())
+            Assert.Equal(JsonValueKind.String, parameter.Value.GetProperty("type").ValueKind);
+    }
+
+    [Theory]
+    [InlineData(GitTools.InspectName, "{\"action\":\"status\",\"paths\":[\"a\"]}", "does not accept paths")]
+    [InlineData(GitTools.InspectName, "{\"action\":\"diff\",\"against\":\"checkpoint\"}", "needs checkpoint_id")]
+    [InlineData(GitTools.InspectName, "{\"action\":\"diff\",\"checkpoint_id\":\"11111111-2222-4333-8444-555555555555\"}", "needs against=checkpoint")]
+    [InlineData(GitTools.InspectName, "{\"action\":\"show\"}", "exactly one of checkpoint_id or commit")]
+    [InlineData(GitTools.InspectName, "{\"action\":\"show\",\"commit\":\"xyz1234\"}", "hexadecimal")]
+    [InlineData(GitTools.InspectName, "{\"action\":\"history\",\"limit\":0}", "limit must be")]
+    [InlineData(GitTools.InspectName, "{\"action\":\"diff\",\"max_bytes\":10}", "max_bytes must be")]
+    [InlineData(GitTools.InspectName, "{\"action\":\"log\"}", "action must be one of")]
+    [InlineData(GitTools.CheckpointName, "{\"action\":\"save\"}", "needs message")]
+    [InlineData(GitTools.CheckpointName, "{\"action\":\"save\",\"message\":\"two\\nlines\"}", "one line")]
+    [InlineData(GitTools.CheckpointName, "{\"action\":\"restore\"}", "needs checkpoint_id")]
+    [InlineData(GitTools.CheckpointName, "{\"action\":\"restore\",\"checkpoint_id\":\"nope\"}", "UUID")]
+    [InlineData(GitTools.CheckpointName, "{\"action\":\"restore\",\"paths\":[]}", "1 to 50")]
+    [InlineData(GitTools.CheckpointName, "{\"action\":\"save\",\"message\":\"m\",\"paths\":[\"a\"]}", "does not accept paths")]
+    [InlineData(GitTools.SyncName, "{\"action\":\"continue\",\"strategy\":\"merge\"}", "does not accept strategy")]
+    [InlineData(GitTools.SyncName, "{\"action\":\"start\",\"strategy\":\"squash\"}", "rebase or merge")]
+    [InlineData(GitTools.SyncName, "{\"action\":\"start\",\"force\":true}", "unsupported property 'force'")]
+    [InlineData(GitTools.SyncName, "[]", "JSON object")]
+    public void GitToolParsersRefuseInvalidCombinationsWithActionableErrors(string name, string json, string expected)
+    {
+        Assert.False(GitTools.TryParseArguments(name, json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.Contains(expected, error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void GitToolDefaultsAreExplicitInTheParsedArguments()
+    {
+        Assert.True(GitTools.TryParseArguments(GitTools.InspectName, "{\"action\":\"diff\"}", out var diff, out _));
+        Assert.Equal(("base", GitTools.DefaultMaxBytes, false), (diff!.Against, diff.MaxBytes, diff.StatOnly));
+        Assert.True(GitTools.TryParseArguments(GitTools.SyncName, "{\"action\":\"start\"}", out var sync, out _));
+        Assert.Equal("rebase", sync!.Strategy);
+        Assert.True(GitTools.TryParseArguments(GitTools.CheckpointName, "{\"action\":\"restore\",\"paths\":[\"a.txt\"]}", out var restore, out _));
+        Assert.Null(restore!.CheckpointId);
+        Assert.True(GitTools.TryParseArguments(GitTools.InspectName, "{\"action\":\"show\",\"commit\":\"ABCDEF1\"}", out var show, out _));
+        Assert.Equal("abcdef1", show!.Commit);
+    }
+
+    [Fact]
+    public void TheCodingOverlayAddsGitToolsAfterTheBaseCatalogueAndChildrenOnlyInspect()
+    {
+        Assert.Equal(HarnessToolCatalog.All.Concat(GitTools.Definitions), HarnessToolCatalog.ForConversation(false, false, coding: true));
+        Assert.Equal(HarnessToolCatalog.ChildTools.Append(GitTools.InspectDefinition), HarnessToolCatalog.ForConversation(true, false, coding: true));
+        Assert.Equal(HarnessToolCatalog.All.Concat(GitTools.Definitions).Concat(CloakTools.Definitions),
+            HarnessToolCatalog.ForConversation(false, true, coding: true));
+        Assert.Equal(HarnessToolCatalog.ChildTools.Append(GitTools.InspectDefinition).Concat(CloakTools.Definitions),
+            HarnessToolCatalog.ForConversation(true, true, coding: true));
+        Assert.Same(HarnessToolCatalog.All, HarnessToolCatalog.ForConversation(false, false));
+        Assert.DoesNotContain(HarnessToolCatalog.All, tool => GitTools.IsKnown(tool.Name));
+        Assert.All(GitTools.Definitions, tool => Assert.Contains(tool, HarnessToolCatalog.KnownTools));
+        // Coding fingerprints differ from ordinary ones and are stable for the same inputs.
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "p", ProviderTypes.TensorFold, null, "m", TimeSpan.FromSeconds(30), true, 0);
+        var coding = HarnessToolCatalog.ForConversation(false, false, coding: true);
+        Assert.Equal(HarnessToolCatalog.ContinuationFingerprint(provider, "s", "prompt", coding),
+            HarnessToolCatalog.ContinuationFingerprint(provider, "s", "prompt", HarnessToolCatalog.ForConversation(false, false, coding: true)));
+        Assert.NotEqual(HarnessToolCatalog.ContinuationFingerprint(provider, "s", "prompt", coding),
+            HarnessToolCatalog.ContinuationFingerprint(provider, "s", "prompt"));
+    }
+
+    [Fact]
+    public void HttpChatAndCountingAdvertiseTheIdenticalCodingCatalogue()
+    {
+        var tools = HarnessToolCatalog.ForConversation(false, false, coding: true);
+        HarnessMessage[] messages = [HarnessMessage.User("Inspect the branch.")];
+        using var chat = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, true, 128, tools: tools));
+        using var llama = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, tools: tools));
+        using var vllm = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("model", messages, "auto", tools));
+        var wire = chat.RootElement.GetProperty("tools");
+        Assert.Equal(tools.Count, wire.GetArrayLength());
+        Assert.True(JsonElement.DeepEquals(wire, llama.RootElement.GetProperty("tools")));
+        Assert.True(JsonElement.DeepEquals(wire, vllm.RootElement.GetProperty("tools")));
+        using var tensorFold = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, true, 128,
+            tools: tools, providerType: ProviderTypes.TensorFold));
+        foreach (var tool in tensorFold.RootElement.GetProperty("tools").EnumerateArray()
+                     .Where(tool => GitTools.IsKnown(tool.GetProperty("function").GetProperty("name").GetString()!)))
+            Assert.False(tool.GetProperty("function").GetProperty("strict").GetBoolean());
+    }
+
+    private static ToolPolicyDecision Plan(string tool, params string[] paths) => PlanModeToolPolicy.Evaluate(
+        new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), $"/srv/projects/{Guid.NewGuid():D}/worktrees/{Conversation:D}", Guid.NewGuid(),
+            CodingMode.Plan),
+        new(tool, null, paths.Select(path => new ToolPathAccess(path, PathAccess.Write)).ToArray()));
+
+    [Fact]
+    public void PlanModeRefusesMutatingToolsExceptThePlanDirectoryAndNamesHowToProceed()
+    {
+        var refused = Plan(FileTools.EditName, "src/app.cs").Refusal!;
+        Assert.Equal(PlanModeToolPolicy.PolicyName, refused.Policy);
+        Assert.Contains(CodingOverlay.PlanPath(Conversation), refused.Error);
+        Assert.Contains("ask_user", refused.Error);
+        using (var receipt = JsonDocument.Parse(refused.Content))
+        {
+            Assert.Equal("refused", receipt.RootElement.GetProperty("status").GetString());
+            Assert.Equal("plan", receipt.RootElement.GetProperty("mode").GetString());
+        }
+        Assert.NotNull(Plan(FileTools.CreateName, ".harness/plans/../../src/x.cs").Refusal);
+        Assert.NotNull(Plan(FileTools.CreateName, ".harness/plans").Refusal);
+        Assert.NotNull(Plan(GitTools.CheckpointName).Refusal);
+        Assert.NotNull(Plan(GitTools.SyncName).Refusal);
+        Assert.Null(Plan(FileTools.CreateName, CodingOverlay.PlanPath(Conversation)).Refusal);
+        Assert.Null(Plan(FileTools.EditName, "./.harness/plans/notes.md").Refusal);
+        Assert.Null(Plan(GitTools.InspectName).Refusal);
+        Assert.Null(Plan(ExecTool.Name).Refusal); // The plan sandbox descriptor confines commands.
+        Assert.Null(PlanModeToolPolicy.Evaluate(new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "/srv/agent"),
+            new(FileTools.EditName, null, [new("src/app.cs", PathAccess.ReadWrite)])).Refusal);
+    }
+
+    [Fact]
+    public void TheCodingPromptBlockIsDeterministicModeFreeAndStatesTheWorkingContract()
+    {
+        var coding = new CodingOverlayContext("Parser", "harness/fix-1234abcd", "main", Conversation, Child: false);
+        var prompt = CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, coding);
+        Assert.Equal(prompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, coding with { }));
+        Assert.StartsWith("Agent prompt.\n\n" + CodingOverlay.BlockOpen, prompt);
+        foreach (var expected in new[] { "Project: Parser", "harness/fix-1234abcd", "based on main", GitTools.InspectName,
+                     GitTools.CheckpointName, GitTools.SyncName, "pull requests", "Plan mode", "playwright_page stays rooted at the agent workspace" })
+            Assert.Contains(expected, prompt);
+        Assert.DoesNotContain("currently", prompt);
+        var child = CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, coding with { Child = true });
+        Assert.Contains(SubagentTools.SystemPrompt, child);
+        Assert.DoesNotContain(GitTools.SyncName, child);
+        Assert.Equal("Agent prompt.", CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null));
+        Assert.Equal("Agent prompt.\n\n" + SubagentTools.SystemPrompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, null));
+    }
+
+    [Fact]
+    public void ModeNoticesAreDueOnlyOnChangeAndRewindNotesOnce()
+    {
+        Assert.Null(CodingOverlay.FrameContent(CodingMode.Build, null, Conversation, []));
+        Assert.Null(CodingOverlay.FrameContent(CodingMode.Plan, "plan", Conversation, []));
+        var plan = CodingOverlay.FrameContent(CodingMode.Plan, null, Conversation, [])!;
+        Assert.StartsWith("[Harness coding notice: Plan mode]", plan);
+        Assert.Contains(CodingOverlay.PlanPath(Conversation), plan);
+        Assert.StartsWith("[Harness coding notice: Build mode]", CodingOverlay.FrameContent(CodingMode.Build, "plan", Conversation, []));
+        var note = CodingOverlay.FrameContent(CodingMode.Build, "build", Conversation,
+            [new(Guid.NewGuid(), 4, "turn", new DateTime(2026, 10, 26, 12, 0, 0, DateTimeKind.Utc), 3)])!;
+        Assert.StartsWith("[Harness coding notice]\nThe user restored this conversation's files to checkpoint 4 (turn, 2026-10-26 12:00:00Z): 3 file(s)", note);
+    }
+
+    [Fact]
+    public void InstructionAndCodingFramesAtOneAnchorReloadInTheOrderTheyWereSent()
+    {
+        var anchor = Guid.NewGuid();
+        var user = HarnessMessage.User("Do the task").WithSource(anchor);
+        RuntimeStatusFrame instructions = new(anchor, false, "[instructions]", RuntimeFrameKind.ProjectInstructions, "sha");
+        RuntimeStatusFrame coding = new(anchor, false, "[plan notice]", RuntimeFrameKind.Coding, "plan");
+        // Live: each frame is applied when recorded, the later one outside the earlier.
+        var live = RuntimeStatusFrames.ProjectInstructionsOnly(RuntimeStatusFrames.ProjectInstructionsOnly([user], [instructions]), [coding]);
+        var reloaded = RuntimeStatusFrames.ProjectInstructionsOnly([user], [instructions, coding]);
+        Assert.Equal("[plan notice]\n\n[instructions]\n\nDo the task", live[0].Content);
+        Assert.Equal(live[0].Content, reloaded[0].Content);
+    }
+
+    [Fact]
+    public void BranchNamesAreValidUniqueRefNamesAndDefaultBranchesAreValidated()
+    {
+        Assert.Equal("harness/fix-the-parser-11111111", CodingSchema.BranchName("Fix  the PARSER!", Conversation));
+        Assert.Equal("harness/creme-brulee-11111111", CodingSchema.BranchName("Crème brûlée", Conversation));
+        Assert.Equal("harness/conversation-11111111", CodingSchema.BranchName("!!!", Conversation));
+        Assert.Matches("^harness/[a-z0-9][a-z0-9-]{0,62}$", CodingSchema.BranchName(new string('x', 300), Conversation));
+        Assert.True(CodingSchema.IsValidDefaultBranch("main"));
+        Assert.True(CodingSchema.IsValidDefaultBranch("release-1.2"));
+        foreach (var invalid in new[] { "", "-main", "a..b", "x.lock", "HEAD", "feature/x", "a b" })
+            Assert.False(CodingSchema.IsValidDefaultBranch(invalid));
+    }
+
+    [Fact]
+    public void TurnCommitMessagesAreDeterministic()
+    {
+        var run = Guid.NewGuid();
+        var checkpoint = Guid.NewGuid();
+        var message = CodingService.TurnCommitMessage("Ada", "\n  Add the parser\nand tests", new(2, 30, 4), run, Conversation, checkpoint, 1);
+        Assert.Equal($"Ada: Add the parser\n\n2 file(s) changed, 30 insertion(s), 4 deletion(s).\n1 untracked file(s) above 5 MiB were left out.\n" +
+                     $"\nHarness-Run: {run:D}\nHarness-Conversation: {Conversation:D}\nHarness-Checkpoint: {checkpoint:D}\n", message);
+        var subject = CodingService.TurnCommitMessage("Ada", new string('w', 200), GitDiffStats.Empty, run, Conversation, checkpoint, 0).Split('\n')[0];
+        Assert.Equal(72, subject.Length);
+        Assert.Equal("Turn changes", CodingService.FirstLine("   \n"));
+    }
+
+    [Fact]
+    public void ImportSourcePathsAreRelativeWithoutDotSegments()
+    {
+        Assert.Equal(".", ProjectImport.NormalizeSourcePath(null));
+        Assert.Equal(".", ProjectImport.NormalizeSourcePath(" / "));
+        Assert.Equal("src/app", ProjectImport.NormalizeSourcePath("/src/app/"));
+        foreach (var invalid in new[] { "../x", "a/../b", "a//b", "a/./b", "a\u0001b" })
+            Assert.Null(ProjectImport.NormalizeSourcePath(invalid));
+    }
+
+    [Fact]
+    public async Task SnapshotRequestsQueuedBehindACaptureAreCoveredByTheNextCapture()
+    {
+        var gates = new CodingConversationGates();
+        var conversation = Guid.NewGuid();
+        var first = await gates.EnterAsync(conversation, TestContext.Current.CancellationToken);
+        Assert.False(first.Covered(out _));
+        var waiting = gates.EnterAsync(conversation, TestContext.Current.CancellationToken);
+        Assert.False(waiting.IsCompleted);
+        // The holder's capture started before the waiter's request: it does not cover it.
+        first.Captured(first.CurrentRequest - 1, null);
+        first.Dispose();
+        using (var second = await waiting)
+        {
+            Assert.False(second.Covered(out _));
+            var queued = gates.EnterAsync(conversation, TestContext.Current.CancellationToken);
+            second.Captured(second.CurrentRequest, null); // Started after the queued request was made.
+            second.Dispose();
+            using var third = await queued;
+            Assert.True(third.Covered(out _));
+        }
+    }
+}

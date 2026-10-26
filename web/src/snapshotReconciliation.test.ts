@@ -129,6 +129,12 @@ test('a complete old stream window requests a canonical read instead of proving 
   } }), false)
   const { coverage: _coverage, ...legacy } = snapshot
   assert.equal(snapshotNeedsHistoryReconciliation(current, legacy), false)
+  // A rewind applied since the last read can also have hidden rows outside a bounded window.
+  const partialCoverage = { ...snapshot.coverage!, messagesComplete: false, historyComplete: false }
+  assert.equal(snapshotNeedsHistoryReconciliation(current, { ...snapshot, coverage: partialCoverage,
+    messages: [{ ...acknowledged, rewound: true }] }), true)
+  assert.equal(snapshotNeedsHistoryReconciliation({ ...current, messages: [{ ...acknowledged, rewound: true }] },
+    { ...snapshot, coverage: partialCoverage, messages: [{ ...acknowledged, rewound: true }] }), false)
 })
 
 test('a failed compaction child aborts its sibling and awaits its settlement before preserving the original failure', { timeout: 5_000 }, async (t) => {

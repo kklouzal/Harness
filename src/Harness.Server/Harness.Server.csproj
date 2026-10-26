@@ -3,6 +3,10 @@
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
+    <!-- BashParser.cs calls the native shim through unmanaged function pointers. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <HarnessRepositoryRoot>$([MSBuild]::NormalizeDirectory('$(MSBuildThisFileDirectory)', '..', '..'))</HarnessRepositoryRoot>
+    <HarnessBashParserDirectory>$(HarnessRepositoryRoot)artifacts/native/</HarnessBashParserDirectory>
   </PropertyGroup>
 
   <ItemGroup>
@@ -49,4 +53,24 @@
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!--
+    libharness_bash.so (tree-sitter-bash for shell deny rules) is built from pinned,
+    digest-verified archives by scripts/build-bash-parser into artifacts/native/ (not
+    committed) and copied beside the server and its tests. The image builds it in its own
+    glibc-matched stage and publishes with -p:HarnessBuildBashParser=false.
+  -->
+  <Target Name="BuildHarnessBashParser" BeforeTargets="AssignTargetPaths"
+          Condition="'$(HarnessBuildBashParser)' != 'false' And $([MSBuild]::IsOSPlatform('Linux'))"
+          Inputs="$(HarnessRepositoryRoot)scripts/build-bash-parser;$(HarnessRepositoryRoot)scripts/fetch-pinned-archive;$(HarnessRepositoryRoot)src/Harness.BashParser/harness_bash.c"
+          Outputs="$(HarnessBashParserDirectory)libharness_bash.so">
+    <Exec Command="&quot;$(HarnessRepositoryRoot)scripts/build-bash-parser&quot; &quot;$(HarnessBashParserDirectory)&quot; &quot;$(HarnessBashParserDirectory)cache&quot;" />
+  </Target>
+  <Target Name="IncludeHarnessBashParser" AfterTargets="BuildHarnessBashParser" BeforeTargets="AssignTargetPaths"
+          Condition="'$(HarnessBuildBashParser)' != 'false' And $([MSBuild]::IsOSPlatform('Linux'))">
+    <ItemGroup>
+      <None Include="$(HarnessBashParserDirectory)libharness_bash.so" Link="libharness_bash.so"
+            CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
 </Project>

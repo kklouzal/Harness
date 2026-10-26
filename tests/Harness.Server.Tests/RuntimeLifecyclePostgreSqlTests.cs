@@ -29,7 +29,7 @@ public sealed class RuntimeLifecyclePostgreSqlTests
                 Assert.Equal(1L, await Scalar<long>(cs,
                     "SELECT count(*) FROM conversation_wakes WHERE source_id=@id AND kind='runtime'", item.Id));
             };
-            ExecJobWorker Worker() => new(config, new WorkspaceSettings(Path.GetTempPath()), jobs, cancel,
+            ExecJobWorker Worker() => new(config, new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), jobs, cancel,
                 new DatabaseInitializationReadiness(), broadcaster, runtime,
                 NullLogger<ExecJobWorker>.Instance, store, signal);
             using (var worker = Worker()) await worker.ObserveRuntimeAsync(TestContext.Current.CancellationToken);
@@ -83,7 +83,7 @@ public sealed class RuntimeLifecyclePostgreSqlTests
                 Assert.Equal(1, await command.ExecuteNonQueryAsync());
             }
             var store = new ConversationWakeStore(config, signal);
-            using var worker = new ExecJobWorker(config, new WorkspaceSettings(Path.GetTempPath()), jobs, cancel,
+            using var worker = new ExecJobWorker(config, new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), jobs, cancel,
                 new DatabaseInitializationReadiness(), broadcaster, new SnapshotRuntime(new(RuntimeIdentity.Current, 0, [])),
                 NullLogger<ExecJobWorker>.Instance, store, signal);
             await worker.InterruptRunningAsync();
@@ -146,8 +146,8 @@ public sealed class RuntimeLifecyclePostgreSqlTests
             if (OnAck is not null) await OnAck();
             Acknowledgements++;
         }
-        public Task<ExecTool.ExecResult> ExecuteAsync(Guid a, Guid runId, string c, TimeSpan t, Guid e, CancellationToken token) => throw new NotSupportedException();
-        public Task<InteractiveResult> ExecuteInteractiveAsync(Guid a, Guid r, ExecInteractiveTool.Arguments args, int? limit, CancellationToken token) => throw new NotSupportedException();
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string c, TimeSpan t, Guid e, CancellationToken token) => throw new NotSupportedException();
+        public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid r, ExecInteractiveTool.Arguments args, int? limit, CancellationToken token) => throw new NotSupportedException();
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid a, Guid runId, Guid c, PlaywrightPageTool.Arguments args, CancellationToken token) => throw new NotSupportedException();
         public Task<InteractiveResult> ReadInteractiveAsync(Guid a, Guid r, Guid s, long o, int w, CancellationToken token) => throw new NotSupportedException();
         public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid a, Guid r, CancellationToken token) => throw new NotSupportedException();

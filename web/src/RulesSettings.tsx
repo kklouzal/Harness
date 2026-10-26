@@ -1,0 +1,304 @@
+import { useEffect, useRef, useState } from 'react'
+import { api, jsonRequest } from './appApi.ts'
+import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { workspaceClasses } from './viewArchitecture.ts'
+import {
+  emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRule, readDenyRuleList, readRuleEvaluation, ruleDraft, ruleKindLabel,
+  ruleRequestBody, type DenyRule, type DenyRuleList, type EvaluationDraft, type RuleDraft, type RuleEvaluation,
+} from './denyRules.ts'
+
+type AgentOption = { id: string; name: string }
+
+const message = (failure: unknown, fallback: string) => failure instanceof Error ? failure.message : fallback
+
+/** Settings → Rules: deny rules for tools, shell commands and paths, by scope. */
+export function RulesSettings({ agents, request = api }: { agents: readonly AgentOption[]; request?: typeof api }) {
+  const [data, setData] = useState<DenyRuleList | null>(null)
+  const [busy, setBusy] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [editing, setEditing] = useState<DenyRule | 'new' | null>(null)
+  const [draft, setDraft] = useState<RuleDraft>(emptyRuleDraft)
+  const [formError, setFormError] = useState<string | null>(null)
+  const [test, setTest] = useState<EvaluationDraft>({ subject: 'command', text: '', access: 'read', agentId: '' })
+  const [evaluation, setEvaluation] = useState<RuleEvaluation | null>(null)
+  const [testError, setTestError] = useState<string | null>(null)
+  const [testing, setTesting] = useState(false)
+  const active = useRef<AbortController | null>(null)
+
+  async function run<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+    active.current?.abort()
+    const controller = new AbortController()
+    active.current = controller
+    setBusy(true)
+    try {
+      return await work(controller.signal)
+    } finally {
+      if (active.current === controller) { active.current = null; setBusy(false) }
+    }
+  }
+
+  async function load() {
+    setError(null)
+    try {
+      await run(async signal => {
+        const next = readDenyRuleList(await request<unknown>('/api/rules', { signal }))
+        if (!signal.aborted) setData(next)
+      })
+    } catch (failure) {
+      if (!(failure instanceof DOMException && failure.name === 'AbortError')) setError(message(failure, 'Rules could not be loaded.'))
+    }
+  }
+
+  useEffect(() => {
+    void load()
+    return () => { active.current?.abort(); active.current = null }
+    // A Settings remount starts a new load; request is a stable injected client.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request])
+
+  function openEditor(rule: DenyRule | 'new') {
+    setFormError(null); setNotice(null)
+    setEditing(rule)
+    setDraft(rule === 'new' ? emptyRuleDraft() : ruleDraft(rule))
+  }
+
+  async function save() {
+    if (editing === null) return
+    setFormError(null); setNotice(null)
+    let body: ReturnType<typeof ruleRequestBody>
+    try {
+      body = ruleRequestBody(draft, editing === 'new' ? undefined : editing.revision)
+    } catch (failure) {
+      setFormError(message(failure, 'Check the rule.'))
+      return
+    }
+    try {
+      await run(async signal => {
+        const saved = readDenyRule(await request<unknown>(editing === 'new' ? '/api/rules' : `/api/rules/${editing.id}`,
+          { ...jsonRequest(body, editing === 'new' ? 'POST' : 'PUT'), signal }))
+        setEditing(null)
+        setNotice(editing === 'new' ? `Rule '${saved.pattern}' added.` : `Rule '${saved.pattern}' saved.`)
+      })
+      await load()
+    } catch (failure) {
+      setFormError(message(failure, 'The rule was not saved.'))
+    }
+  }
+
+  async function toggle(rule: DenyRule) {
+    setError(null); setNotice(null)
+    try {
+      const body = ruleRequestBody({ ...ruleDraft(rule), enabled: !rule.enabled }, rule.revision)
+      await run(signal => request<unknown>(`/api/rules/${rule.id}`, { ...jsonRequest(body, 'PUT'), signal }))
+      await load()
+    } catch (failure) {
+      setError(message(failure, 'The rule was not changed.') + ' Reload to see the saved state.')
+    }
+  }
+
+  async function remove(rule: DenyRule) {
+    setError(null); setNotice(null)
+    try {
+      await run(signal => request<unknown>(`/api/rules/${rule.id}?expectedRevision=${rule.revision}`, { method: 'DELETE', signal }))
+      if (editing !== 'new' && editing?.id === rule.id) setEditing(null)
+      setNotice(`Rule '${rule.pattern}' deleted.`)
+      await load()
+    } catch (failure) {
+      setError(message(failure, 'The rule was not deleted.') + ' Reload to see the saved state.')
+    }
+  }
+
+  async function evaluate() {
+    setTestError(null); setEvaluation(null)
+    let body: ReturnType<typeof evaluationRequestBody>
+    try {
+      body = evaluationRequestBody(test)
+    } catch (failure) {
+      setTestError(message(failure, 'Check the test input.'))
+      return
+    }
+    setTesting(true)
+    try {
+      setEvaluation(readRuleEvaluation(await request<unknown>('/api/rules/evaluate', jsonRequest(body))))
+    } catch (failure) {
+      setTestError(message(failure, 'The rules could not be evaluated.'))
+    } finally {
+      setTesting(false)
+    }
+  }
+
+  const groups = data ? groupRules(data.rules, agents) : []
+  return <section aria-labelledby="rules-title" className={`${workspaceClasses.surface} settings-group`} aria-busy={busy}>
+    <WorkspaceSurfaceHeader description="Guardrails checked before each tool call runs." meta="Deny rules" title="Rules" titleId="rules-title" />
+    <p>Rules refuse matching tool calls before they run; the agent receives the reason and the rule's note. Within a scope the last matching rule wins; a deny in any scope wins over an allow elsewhere. Shell commands are fully parsed, including pipes, substitutions, wrappers and workspace scripts; commands that build other commands at run time are refused while shell or path rules apply.</p>
+    <p className="muted">Rules are guardrails, not a security boundary: the sandbox and credential separation remain the boundary. Interactive terminal input after a session starts is not checked.</p>
+    {data && !data.parser.available && <p className="error" role="alert">The shell parser is unavailable ({data.parser.error}). Every exec call is refused while shell or path rules apply.</p>}
+    {error && <p className="error" role="alert">{error}</p>}
+    {notice && <p className="workspace-success" role="status">{notice}</p>}
+    {busy && <p role="status">{data ? 'Saving rules…' : 'Loading rules…'}</p>}
+    {!data && !busy && <button type="button" onClick={() => void load()}>Reload rules</button>}
+    {data && <>
+      <div className="settings-actions">
+        <button type="button" disabled={busy} onClick={() => openEditor('new')}>Add rule</button>
+        <button type="button" disabled={busy} onClick={() => void load()}>Reload rules</button>
+      </div>
+      {editing !== null && <RuleEditor agents={agents} busy={busy} draft={draft} error={formError} isNew={editing === 'new'}
+        knownTools={data.knownTools} onCancel={() => setEditing(null)} onChange={setDraft} onSave={() => void save()} />}
+      {groups.map(group => <div className="deny-rule-group" key={group.key}>
+        <h3>{group.title} <small>{group.description}</small></h3>
+        {group.rules.length === 0 ? <p className="muted">No rules in this scope.</p> : <ol className="deny-rule-list">
+          {group.rules.map(rule => <li className={`deny-rule${rule.enabled ? '' : ' disabled'}`} key={rule.id ?? `${rule.source}-${rule.position}`}>
+            <div className="deny-rule-header">
+              <span className={`status-chip ${rule.effect === 'deny' ? 'unavailable' : 'reachable'}`}>{rule.effect}</span>
+              <span className="count-badge">{ruleKindLabel(rule)}</span>
+              <code>{rule.pattern}</code>
+              {!rule.enabled && <span className="count-badge">disabled</span>}
+              {rule.defaultKey && <span className="count-badge">default</span>}
+              {rule.source === 'project_file' && <span className="count-badge">.harness/rules</span>}
+            </div>
+            {rule.note && <p>{rule.note}</p>}
+            {rule.validationError && <p className="error">This rule no longer applies: {rule.validationError}</p>}
+            {rule.source === 'settings' && rule.kind !== 'network' && rule.effect !== 'ask' && <div className="settings-actions">
+              <button type="button" disabled={busy} onClick={() => openEditor(rule)}>Edit</button>
+              <button type="button" disabled={busy} onClick={() => void toggle(rule)}>{rule.enabled ? 'Disable' : 'Enable'}</button>
+              <ConfirmButton className="danger" confirmLabel="Confirm deletion" disabled={busy}
+                message={`Delete the ${rule.effect} rule '${rule.pattern}'?${rule.defaultKey ? ' Deleted defaults are not recreated.' : ''}`}
+                onConfirm={() => void remove(rule)}>Delete</ConfirmButton>
+            </div>}
+          </li>)}
+        </ol>}
+      </div>)}
+      <form className="settings-form rule-test" onSubmit={event => { event.preventDefault(); void evaluate() }}>
+        <fieldset className="settings-timeouts" disabled={testing}>
+          <legend>Test a command, tool or path</legend>
+          <label>Check
+            <select value={test.subject} onChange={event => setTest({ ...test, subject: event.target.value as EvaluationDraft['subject'] })}>
+              <option value="command">Shell command</option><option value="tool">Tool</option><option value="path">Path</option>
+            </select></label>
+          <label>As agent
+            <select value={test.agentId} onChange={event => setTest({ ...test, agentId: event.target.value })}>
+              <option value="">No agent (global rules only)</option>
+              {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+            </select></label>
+          {test.subject === 'command' && <label>Command
+            <textarea rows={3} maxLength={16384} spellCheck={false} value={test.text} onChange={event => setTest({ ...test, text: event.target.value })} /></label>}
+          {test.subject === 'tool' && <label>Tool
+            <select value={test.text} onChange={event => setTest({ ...test, text: event.target.value })}>
+              <option value="">Choose a tool</option>
+              {data.knownTools.map(tool => <option key={tool} value={tool}>{tool}</option>)}
+            </select></label>}
+          {test.subject === 'path' && <>
+            <label>Path <input maxLength={4096} spellCheck={false} value={test.text} onChange={event => setTest({ ...test, text: event.target.value })} /></label>
+            <label>Access
+              <select value={test.access} onChange={event => setTest({ ...test, access: event.target.value as EvaluationDraft['access'] })}>
+                <option value="read">Read</option><option value="write">Write</option><option value="read_write">Read and write</option>
+              </select></label>
+          </>}
+          <small>Nothing is run. Scripts named by the command are read from the chosen agent's workspace.</small>
+          <div className="settings-actions"><button type="submit">Test against rules</button></div>
+        </fieldset>
+        {testError && <p className="error" role="alert">{testError}</p>}
+        {testing && <p role="status">Evaluating…</p>}
+        {evaluation && <RuleEvaluationResult evaluation={evaluation} />}
+      </form>
+    </>}
+  </section>
+}
+
+function RuleEditor({ agents, busy, draft, error, isNew, knownTools, onCancel, onChange, onSave }: {
+  agents: readonly AgentOption[]; busy: boolean; draft: RuleDraft; error: string | null; isNew: boolean
+  knownTools: readonly string[]; onCancel: () => void; onChange: (draft: RuleDraft) => void; onSave: () => void
+}) {
+  const set = (change: Partial<RuleDraft>) => onChange({ ...draft, ...change })
+  return <form className="settings-form" onSubmit={event => { event.preventDefault(); onSave() }}>
+    <fieldset className="settings-timeouts" disabled={busy}>
+      <legend>{isNew ? 'New rule' : 'Edit rule'}</legend>
+      <label>Scope
+        <select value={draft.scope} onChange={event => set({ scope: event.target.value as RuleDraft['scope'] })}>
+          <option value="global">Global</option><option value="agent">Agent</option><option value="project">Project</option>
+        </select></label>
+      {draft.scope === 'agent' && <label>Agent
+        <select value={draft.agentId} onChange={event => set({ agentId: event.target.value })}>
+          <option value="">Choose an agent</option>
+          {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+        </select></label>}
+      {draft.scope === 'project' && <label>Project ID
+        <input value={draft.projectId} spellCheck={false} onChange={event => set({ projectId: event.target.value })} /></label>}
+      <label>Kind
+        <select value={draft.kind} onChange={event => set({ kind: event.target.value as RuleDraft['kind'] })}>
+          <option value="shell">Shell command</option><option value="path">Path</option><option value="tool">Tool</option>
+        </select></label>
+      <label>Effect
+        <select value={draft.effect} onChange={event => set({ effect: event.target.value as RuleDraft['effect'] })}>
+          <option value="deny">Deny</option><option value="allow">Allow (exception to earlier denies in this scope)</option>
+        </select></label>
+      {draft.kind === 'path' && <label>Access
+        <select value={draft.access} onChange={event => set({ access: event.target.value as RuleDraft['access'] })}>
+          <option value="read_write">Read and write</option><option value="read">Read</option><option value="write">Write</option>
+        </select></label>}
+      {draft.kind === 'tool'
+        ? <label>Tool
+          <select value={draft.pattern} onChange={event => set({ pattern: event.target.value })}>
+            <option value="">Choose a tool</option>
+            {knownTools.map(tool => <option key={tool} value={tool}>{tool}</option>)}
+          </select></label>
+        : <label>Pattern
+          <input value={draft.pattern} maxLength={1000} spellCheck={false} onChange={event => set({ pattern: event.target.value })}
+            aria-describedby="rule-pattern-help" /></label>}
+      <small id="rule-pattern-help">{draft.kind === 'shell'
+        ? "Words of the command, quoting removed: a lone * matches any words ('git push *' also matches 'git push'); inside a word * ? [...] and {a,b} match text; \\ escapes."
+        : draft.kind === 'path'
+          ? "Gitignore-style, relative to the workspace root: '.env*' matches at any depth, 'secrets/**' only at the root; a match also covers everything inside it."
+          : 'The exact tool name.'}</small>
+      <label>Note <textarea rows={2} maxLength={2000} value={draft.note} onChange={event => set({ note: event.target.value })} /></label>
+      <small>Shown to the agent when the rule refuses a call.</small>
+      <label>Order in scope (optional)
+        <input inputMode="numeric" value={draft.position} onChange={event => set({ position: event.target.value })} /></label>
+      <small>Rules are checked in order; the last match in a scope decides. New rules go last.</small>
+      <label><input type="checkbox" checked={draft.enabled} onChange={event => set({ enabled: event.target.checked })} /> Enabled</label>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="settings-actions">
+        <button type="submit">{isNew ? 'Add rule' : 'Save rule'}</button>
+        <button type="button" onClick={onCancel}>Cancel</button>
+      </div>
+    </fieldset>
+  </form>
+}
+
+function RuleEvaluationResult({ evaluation }: { evaluation: RuleEvaluation }) {
+  return <div className="rule-evaluation" role="status">
+    <p><span className={`status-chip ${evaluation.allowed ? 'reachable' : 'unavailable'}`}>{evaluation.allowed ? 'allowed' : 'refused'}</span>
+      {!evaluation.analysed && ' No shell or path deny rules apply, so the command was not parsed.'}</p>
+    {evaluation.denials.map((denial, index) => <div className="deny-rule" key={`denial-${index}`}>
+      <p><strong>{denial.construct}</strong>: {denial.reason}</p>
+      <p className="muted">{denial.suggestion}</p>
+    </div>)}
+    {evaluation.matches.length > 0 && <>
+      <h4>Matching rules</h4>
+      <ul className="deny-rule-list">{evaluation.matches.map((match, index) => <li key={`match-${index}`}>
+        <span className={`status-chip ${match.rule.effect === 'deny' ? 'unavailable' : 'reachable'}`}>{match.rule.effect}</span>{' '}
+        {match.scope} <code>{match.rule.pattern}</code> {match.match === 'possible' ? '(possible match)' : ''} — <code>{match.subject}</code>
+      </li>)}</ul>
+    </>}
+    {evaluation.commands && <>
+      <h4>Commands that would run</h4>
+      <ol className="deny-rule-list">{evaluation.commands.map((command, index) => <li key={`command-${index}`}>
+        <code>{command.argv.map((word, position) => command.dynamic[position] ? `⟨${word}⟩` : word).join(' ')}</code>
+        {command.origin !== 'command' && <small> — {command.origin}</small>}
+      </li>)}</ol>
+    </>}
+    {evaluation.paths && evaluation.paths.length > 0 && <>
+      <h4>Paths</h4>
+      <ul className="deny-rule-list">{evaluation.paths.map((path, index) => <li key={`path-${index}`}>
+        <code>{path.path}</code> <small>{path.access.replace('_', ' & ')} · {path.construct}</small>
+      </li>)}</ul>
+    </>}
+    {evaluation.opaque && evaluation.opaque.length > 0 && <>
+      <h4>Cannot be checked</h4>
+      <ul className="deny-rule-list">{evaluation.opaque.map((item, index) => <li key={`opaque-${index}`}>
+        <strong>{item.construct}</strong> <code>{item.source}</code><br /><small>{item.suggestion}</small>
+      </li>)}</ul>
+    </>}
+  </div>
+}

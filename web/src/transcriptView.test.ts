@@ -161,6 +161,19 @@ test('goal-only warnings remain visible while the main run is active or successf
   assert.match(html, /data-run="succeeded"/)
 })
 
+test('a step-limited run shows its stop once it has ended, including a successful summary', async () => {
+  const { hasRunDiagnostic, isStepLimitedRun } = await import('./transcript.ts')
+  const runs = ['running', 'succeeded', 'failed'].map((status) => ({
+    id: status, status, error: status === 'failed' ? 'Final reply requested tools.' : null, stopReason: 'step_limit',
+    createdAt: '2026-01-01T00:00:00Z', completedAt: null,
+  }))
+  // The stop reason is recorded with the final notice; it is not shown before the run ends.
+  assert.deepEqual(runs.filter(hasRunDiagnostic).map((run) => run.id), ['succeeded', 'failed'])
+  assert.deepEqual(runs.filter(isStepLimitedRun).map((run) => run.id), ['succeeded', 'failed'])
+  assert.equal(isStepLimitedRun({ status: 'succeeded', stopReason: null }), false)
+  assert.equal(isStepLimitedRun({ status: 'succeeded' }), false)
+})
+
 test('a row element is reused while its data objects are unchanged, even after rows are prepared again', () => {
   const at = (second: number) => `2026-01-01T00:00:0${second}Z`
   const message = { id: 'm', runId: null, runSequence: null, createdAt: at(1), content: 'Hello' }
@@ -189,4 +202,28 @@ test('a row element is reused while its data objects are unchanged, even after r
   assert.notEqual(second.at(-1), first.at(-1))
   assert.equal(second[1], first[1])
   assert.deepEqual(second.map((element) => element.key), first.map((element) => element.key))
+})
+
+test('collapses consecutive rewound rows into one keyed group and keeps visible rows outside it', () => {
+  const at = (second: number) => `2026-01-01T00:00:0${second}Z`
+  const messages = [
+    { id: 'kept', runId: 'run-a', runSequence: 0, createdAt: at(1), content: 'Visible request.' },
+    { id: 'hidden-answer', runId: 'run-a', runSequence: 2, createdAt: at(3), content: 'Hidden answer.', rewound: true },
+    { id: 'hidden-next', runId: 'run-b', runSequence: 0, createdAt: at(4), content: 'Hidden request.', rewound: true },
+    { id: 'after', runId: 'run-c', runSequence: 0, createdAt: at(5), content: 'After the rewind.' },
+  ]
+  const tools = [{ id: 'hidden-tool', runId: 'run-a', runSequence: 1, requestedAt: at(2), command: 'ls', rewound: true }]
+  const rows = prepareTranscript(messages, tools)
+  const html = renderToStaticMarkup(renderTranscript(rows,
+    (message: any) => createElement('article', { 'data-message-id': message.id }, message.content),
+    ([tool]: any[]) => createElement('article', { 'data-tool-id': tool.id }, tool.command),
+    undefined, undefined, undefined, undefined,
+    (row) => row.kind === 'message' ? (row.message as any).rewound === true
+      : row.kind === 'tool-group' && row.tools.every((tool: any) => tool.rewound === true)))
+  const group = html.indexOf('<details data-transcript-key="rewound:tool-group:run-a:execution:hidden-tool" class="rewound-history">')
+  assert.ok(group > html.indexOf('data-message-id="kept"'))
+  assert.match(html, /<summary>Rewound<span>3 items<\/span><\/summary>/)
+  assert.ok(html.indexOf('data-tool-id="hidden-tool"') > group)
+  assert.ok(html.indexOf('data-message-id="hidden-next"') < html.indexOf('</details>'))
+  assert.ok(html.indexOf('data-message-id="after"') > html.indexOf('</details>'))
 })

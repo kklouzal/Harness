@@ -5,7 +5,7 @@ using NpgsqlTypes;
 
 internal sealed class ExecJobStore(
     IConfiguration configuration,
-    WorkspaceSettings workspaceSettings,
+    ExecutionRootResolver executionRoots,
     ExecJobWakeSignal wakeSignal,
     AssistantDeltaBroadcaster deltaBroadcaster,
     ExecJobCancellationCoordinator cancellationCoordinator,
@@ -261,7 +261,7 @@ internal sealed class ExecJobStore(
             conversationId, jobId, reader.IsDBNull(11) ? null : reader.GetString(11), "stderr.log");
         // Status observation must not recreate/repair a removed workspace and
         // make an unavailable log look like a valid empty output.
-        var agentWorkspace = Path.Combine(workspaceSettings.RootPath, reader.GetGuid(12).ToString("D"));
+        var agentWorkspace = (await executionRoots.ResolveAsync(reader.GetGuid(12), conversationId, token)).ServerPath;
         var stdoutTail = ReadTail(
             agentWorkspace, conversationId, jobId, stdoutPath, "stdout.log", tailBytes);
         var stderrTail = ReadTail(
@@ -401,6 +401,7 @@ internal sealed class ExecJobStore(
                 WHERE child.owner_user_id=job.owner_user_id
                     AND child.parent_conversation_id=@conversation
                     AND child.child_conversation_id=job.conversation_id))
+              AND {{TranscriptVisibility.ExecJobSql("job")}}
               AND (@since IS NULL OR created_at >= @since)
               AND (@status IS NULL OR status = @status)
               AND (@contains IS NULL OR position(@contains in command) > 0)

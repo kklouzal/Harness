@@ -490,7 +490,8 @@ internal sealed class ConversationRecallUnavailableException : Exception
 
 internal sealed partial class MemoryStore
 {
-    internal const string SearchSql = """
+    // Rewound (hidden) transcript rows keep their index rows but are never recalled.
+    internal static readonly string SearchSql = $"""
         WITH query_terms AS (
             SELECT DISTINCT term
             FROM regexp_split_to_table(lower(@query), '[^[:alnum:]]+') AS term
@@ -510,6 +511,7 @@ internal sealed partial class MemoryStore
              AND m.owner_user_id = @owner_user_id
              AND m.conversation_id = am.conversation_id
              AND m.role IN ('user', 'assistant')
+             AND {TranscriptVisibility.MessageSql("m")}
             JOIN conversations c
               ON c.id = m.conversation_id
              AND c.owner_user_id = @owner_user_id
@@ -631,7 +633,7 @@ internal sealed partial class MemoryStore
         }
         var vector = ToVectorLiteral(queryEmbedding);
         var candidateLimit = Math.Max(40, limit * 8);
-        const string sql = SearchSql;
+        var sql = SearchSql;
 
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -726,7 +728,7 @@ internal sealed partial class MemoryStore
         Guid memoryId,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             SELECT COALESCE(am.memory_id, retirement.memory_id), m.conversation_id,
                    m.id, m.role, COALESCE(am.content, m.content), m.created_at,
                    retirement.memory_id IS NOT NULL
@@ -747,6 +749,7 @@ internal sealed partial class MemoryStore
              AND retirement.memory_id = @memory_id
             WHERE m.owner_user_id = @owner_user_id
               AND m.role IN ('user', 'assistant')
+              AND {TranscriptVisibility.MessageSql("m")}
               AND (am.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
               AND (retirement.memory_id IS NOT NULL OR NOT EXISTS (
                   SELECT 1 FROM memory_index_jobs job
@@ -787,6 +790,7 @@ internal sealed partial class MemoryStore
              AND retirement.agent_id=@agent_id
              AND retirement.memory_id=@memory_id
             WHERE message.owner_user_id=@owner_user_id
+              AND {TranscriptVisibility.MessageSql("message")}
               AND (memory.memory_id IS NOT NULL OR retirement.memory_id IS NOT NULL)
             ORDER BY attachment.ordinal, attachment.id;
             """;
@@ -827,7 +831,7 @@ internal sealed partial class MemoryStore
         int limit,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             WITH query_terms AS (
                 SELECT DISTINCT term
                 FROM regexp_split_to_table(lower(@query), '[^[:alnum:]]+') AS term
@@ -855,6 +859,7 @@ internal sealed partial class MemoryStore
                  AND am.conversation_id = m.conversation_id
                 WHERE m.owner_user_id = @owner_user_id
                   AND m.role IN ('user', 'assistant')
+                  AND {TranscriptVisibility.MessageSql("m")}
                   AND NOT EXISTS (
                       SELECT 1
                       FROM agent_memory_recall_suppressions suppression

@@ -140,6 +140,7 @@ internal sealed class ConversationContextService(
             WHERE m.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
               AND m.execution_scope_id=@scope_id
+              AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
@@ -153,6 +154,7 @@ internal sealed class ConversationContextService(
               AND c.owner_user_id = @owner_user_id
               AND EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=te.run_id
                   AND source_run.execution_scope_id=@scope_id)
+              AND {TranscriptVisibility.ToolSql("te")}
               AND te.status NOT IN ('pending', 'running')
               AND te.provider_tool_name IS NOT NULL
               AND (te.provider_arguments_json IS NOT NULL OR te.raw_payload_retired_at IS NOT NULL)
@@ -172,6 +174,7 @@ internal sealed class ConversationContextService(
         selectScope.Parameters.AddWithValue("conversation_id", conversationId);
         if (await selectScope.ExecuteScalarAsync(cancellationToken) is not Guid scopeId)
             return null;
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -187,8 +190,7 @@ internal sealed class ConversationContextService(
         }
 
         var isSubagent = reader.GetBoolean(27);
-        var systemPrompt = reader.GetString(0);
-        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
         GoalLedgerProjection? goalLedger = null;

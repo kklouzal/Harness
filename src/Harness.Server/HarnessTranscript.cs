@@ -59,6 +59,11 @@ internal sealed record HarnessToolCall(
     // Core answers such a call with a malformed-arguments receipt.
     internal int? OversizedArgumentBytes { get; init; }
 
+    // Set when the provider stopped at its output limit (finish_reason length)
+    // while still writing this call. ArgumentsJson keeps the received prefix;
+    // Core never runs such a call and answers it with a failed receipt.
+    internal bool CutByOutputLimit { get; init; }
+
     internal static string OversizedArgumentsPlaceholder(int receivedBytes) => JsonSerializer.Serialize(
         $"Harness did not keep these tool arguments: {receivedBytes} bytes exceeded the {HarnessProviderLimits.MaxToolArgumentsBytes}-byte limit.");
 }
@@ -169,23 +174,28 @@ internal static class HarnessToolCatalog
                 ? tool with { Description = AskUserTool.ChildDescription }
                 : tool).ToArray());
 
-    // Known definitions support schema admission without advertising channel
-    // capabilities to conversations that are not currently bound to Cloak.
-    // Language tools follow the same pattern while any language pack is installed.
+    // Known definitions support schema admission without advertising channel, coding or
+    // language capabilities to conversations that do not currently have them.
     internal static readonly IReadOnlyList<HarnessToolDefinition> KnownTools =
-        Array.AsReadOnly(All.Concat(CloakTools.Definitions).Concat(LanguageTools.Definitions).ToArray());
+        Array.AsReadOnly(All.Concat(GitTools.Definitions).Concat(CloakTools.Definitions).Concat(LanguageTools.Definitions).ToArray());
+
+    // One stable list per (role, Cloak binding, coding conversation, language packs installed):
+    // the role's catalogue, then git tools (coding overlay, GAP-REPORT §3.1; a child shares its
+    // parent's branch and receives git_inspect only), Cloak tools, then language tools.
     private static readonly IReadOnlyList<HarnessToolDefinition>[] Conversations =
-    [
-        ChildTools, Combine(ChildTools, false, true), Combine(ChildTools, true, false), Combine(ChildTools, true, true),
-        All, Combine(All, false, true), Combine(All, true, false), Combine(All, true, true)
-    ];
+        Enumerable.Range(0, 16).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0)).ToArray();
 
-    private static IReadOnlyList<HarnessToolDefinition> Combine(IReadOnlyList<HarnessToolDefinition> role, bool cloak, bool language) =>
-        Array.AsReadOnly(role.Concat(cloak ? CloakTools.Definitions : []).Concat(language ? LanguageTools.Definitions : []).ToArray());
+    private static IReadOnlyList<HarnessToolDefinition> Combine(bool child, bool cloak, bool coding, bool language) =>
+        !cloak && !coding && !language
+            ? child ? ChildTools : All
+            : Array.AsReadOnly((child ? ChildTools : All)
+                .Concat(coding ? child ? GitTools.ChildDefinitions : GitTools.Definitions : [])
+                .Concat(cloak ? CloakTools.Definitions : [])
+                .Concat(language ? LanguageTools.Definitions : []).ToArray());
 
-    /// <summary>One stable list instance per (role, Cloak binding, language packs installed) combination.</summary>
-    internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool languageTools) =>
-        Conversations[(isSubagent ? 0 : 4) + (cloakBound ? 2 : 0) + (languageTools ? 1 : 0)];
+    internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool coding = false,
+        bool languageTools = false) =>
+        Conversations[(isSubagent ? 8 : 0) + (cloakBound ? 4 : 0) + (coding ? 2 : 0) + (languageTools ? 1 : 0)];
 
     internal static string ContinuationFingerprint(
         ProviderConfig provider,
@@ -317,6 +327,11 @@ internal interface IHarnessCompletionLimitFailure : IHarnessProviderStreamFailur
 {
     HarnessTurnUsage? Usage { get; }
     HarnessProviderMetrics? ProviderMetrics => null;
+    // Tool calls the provider had begun when it stopped, each marked
+    // CutByOutputLimit. CutToolCallIdentityMissing: a call had no usable ID
+    // and name yet, so no trustworthy receipt can answer it.
+    IReadOnlyList<HarnessToolCall> CutToolCalls => [];
+    bool CutToolCallIdentityMissing => false;
 }
 
 internal interface IHarnessProviderStreamCancellation;

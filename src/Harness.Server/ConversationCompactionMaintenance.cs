@@ -149,6 +149,7 @@ internal sealed class ConversationCompactionMaintenance(
             var configurationSnapshot = await CompactionPublicationGuard.ConfigurationAsync(
                 _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken);
             var effectiveTools = HarnessToolCatalog.ForConversation(loaded.IsSubagent, configurationSnapshot.CloakBound,
+                await CodingStore.IsCodingConversationAsync(_connectionString, conversationId, cancellationToken),
                 configurationSnapshot.LanguageTools);
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
@@ -621,6 +622,7 @@ internal sealed class ConversationCompactionMaintenance(
             FROM messages m
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
               AND m.execution_scope_id={scopeSelection}
+              AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
@@ -631,6 +633,7 @@ internal sealed class ConversationCompactionMaintenance(
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={scopeSelection})
+              AND {TranscriptVisibility.ToolSql("tool_executions")}
               AND conversation_id = @conversation_id AND owner_user_id = @owner_user_id
               AND status NOT IN ('pending', 'running')
               AND provider_tool_name IS NOT NULL
@@ -645,6 +648,7 @@ internal sealed class ConversationCompactionMaintenance(
         await using var ownedTransaction = transaction is null
             ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken) : null;
         var snapshot = transaction ?? ownedTransaction;
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, snapshot, conversationId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, snapshot);
         command.Parameters.Add("run_id", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
@@ -659,8 +663,7 @@ internal sealed class ConversationCompactionMaintenance(
         var effort = reader.IsDBNull(16) ? null : reader.GetString(16);
         var agentId = reader.GetGuid(17);
         var evidenceEpoch = reader.GetInt64(18);
-        var systemPrompt = reader.GetString(0);
-        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
         var active = ActiveConversationCompaction.Read(reader, 1);
         var compactedAt = reader.IsDBNull(13) ? (DateTime?)null : reader.GetDateTime(13);
         GoalLedgerProjection? goalLedger = null;

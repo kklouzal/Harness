@@ -36,7 +36,9 @@ internal sealed class StorageGovernanceStore
         attachment.message_id IS NULL AND attachment.created_at<@cutoff
         AND attachment.workspace_relative_path IN (
             'inbox/'||attachment.id::text||'/'||attachment.original_file_name,
-            'outbox/'||attachment.id::text||'/'||attachment.original_file_name)
+            'outbox/'||attachment.id::text||'/'||attachment.original_file_name,
+            '.harness/inbox/'||attachment.id::text||'/'||attachment.original_file_name,
+            '.harness/outbox/'||attachment.id::text||'/'||attachment.original_file_name)
         AND octet_length(attachment.original_file_name)<=240
         AND strpos(attachment.original_file_name,'/')=0 AND strpos(attachment.original_file_name,E'\\')=0
         AND attachment.original_file_name NOT IN ('.','..') AND attachment.original_file_name !~ '[[:cntrl:]]'
@@ -49,27 +51,27 @@ internal sealed class StorageGovernanceStore
         AND NOT EXISTS(SELECT 1 FROM managed_attachment_retirements retirement WHERE retirement.attachment_id=attachment.id)
         """;
     private readonly string _connectionString;
-    private readonly WorkspaceSettings _workspaces;
+    private readonly ExecutionRootResolver _executionRoots;
     private readonly TimeProvider _timeProvider;
 
     internal StorageGovernanceStore(
         IConfiguration configuration,
-        WorkspaceSettings workspaces,
+        ExecutionRootResolver executionRoots,
         TimeProvider timeProvider)
         : this(configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException(
                 "Required configuration 'ConnectionStrings:Postgres' is missing or empty."),
-            workspaces, timeProvider)
+            executionRoots, timeProvider)
     {
     }
 
     internal StorageGovernanceStore(
         string connectionString,
-        WorkspaceSettings workspaces,
+        ExecutionRootResolver executionRoots,
         TimeProvider timeProvider)
     {
         _connectionString = connectionString;
-        _workspaces = workspaces;
+        _executionRoots = executionRoots;
         _timeProvider = timeProvider;
     }
 
@@ -166,7 +168,8 @@ internal sealed class StorageGovernanceStore
                     AND event.run_id IS NOT NULL AND EXISTS (
                       SELECT 1 FROM messages message
                       WHERE message.run_id=event.run_id AND message.owner_user_id=@owner
-                        AND message.role='user')))),
+                        AND message.role='user'))
+                    OR {SteeredCopySql})),
               (SELECT count(*) FROM managed_attachment_retirements WHERE owner_user_id=@owner AND completed_at IS NULL),
               (SELECT count(*) FROM managed_attachment_retirements WHERE owner_user_id=@owner
                 AND completed_at IS NULL AND (automatic_attempts>=8 OR last_error_code IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed')));
@@ -316,7 +319,7 @@ internal sealed class StorageGovernanceStore
         {
             try
             {
-                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _workspaces, copy,
+                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _executionRoots, copy,
                         explicitReconciliation: false, cancellationToken)) completed++;
             }
             catch (AttachmentRetirementCleanupException failure) { failures.Add(failure); }
@@ -360,7 +363,7 @@ internal sealed class StorageGovernanceStore
         {
             try
             {
-                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _workspaces, copy,
+                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _executionRoots, copy,
                         explicitReconciliation: false, cancellationToken)) completed++;
             }
             catch (AttachmentRetirementCleanupException failure) { failures.Add(failure); }
@@ -385,10 +388,22 @@ internal sealed class StorageGovernanceStore
         return completed;
     }
 
+    // A text-channel message delivered as steering is kept in its run's input
+    // message (RunSteeringStore), under its own receipt; the inbox copy is a duplicate.
+    private const string SteeredCopySql = """
+        (event.status='admitted' AND event.disposition='steered_at_boundary' AND EXISTS (
+            SELECT 1 FROM messages message
+            JOIN conversation_input_appends appended ON appended.message_id=message.id
+            WHERE message.conversation_id=event.conversation_id
+              AND message.owner_user_id=event.owner_user_id AND message.role='user'
+              AND appended.origin='user_steering'
+              AND appended.receipt='channel:' || replace(event.id::text, '-', '') || ':' || event.turn_revision))
+        """;
+
     internal async Task<int> PruneDuplicateChannelPayloadsAsync(
         CancellationToken cancellationToken = default)
     {
-        const string sql = """
+        var sql = $"""
             WITH candidates AS (
                 SELECT event.id
                 FROM channel_inbound_events event
@@ -400,7 +415,8 @@ internal sealed class StorageGovernanceStore
                       SELECT 1 FROM messages message
                       WHERE message.run_id=event.run_id
                         AND message.owner_user_id=event.owner_user_id
-                        AND message.role='user')))
+                        AND message.role='user'))
+                    OR {SteeredCopySql})
                 ORDER BY event.created_at, event.id
                 FOR UPDATE SKIP LOCKED
                 LIMIT @limit

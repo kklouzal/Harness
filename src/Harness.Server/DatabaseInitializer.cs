@@ -4610,8 +4610,8 @@ internal sealed class DatabaseInitializer(
             event_key text NOT NULL CHECK (
                 event_key = btrim(event_key)
                 AND char_length(event_key) BETWEEN 1 AND 500),
-            kind text NOT NULL CHECK (kind IN (
-                'message', 'start_fresh', 'cancel', 'status', 'model', 'think', 'help')),
+            kind text NOT NULL CHECK (kind IN ('message', 'command')),
+            command_name text,
             conversation_kind text NOT NULL CHECK (
                 conversation_kind IN ('direct', 'group')),
             native_scope_id text CHECK (
@@ -4652,13 +4652,13 @@ internal sealed class DatabaseInitializer(
             UNIQUE (owner_user_id, account_id, event_key),
             UNIQUE (run_id),
             CHECK ((kind = 'message' AND (content IS NOT NULL OR status = 'ignored'))
-                   OR (kind IN ('start_fresh', 'cancel', 'status', 'help') AND content IS NULL)
-                   OR (kind IN ('model', 'think'))),
+                   OR kind = 'command'),
             CHECK (updated_at >= created_at)
         );
 
-        -- Channel commands are semantic Core operations. Adapters translate their
-        -- provider-native command syntax into these values before durable ingress.
+        -- Channel commands are one generic kind resolved by the command registry:
+        -- adapters translate provider-native command syntax into a command name and
+        -- its optional single argument (content) before durable ingress.
         ALTER TABLE channel_inbound_events
             DROP CONSTRAINT IF EXISTS channel_inbound_events_kind_check;
         ALTER TABLE channel_inbound_events
@@ -4674,15 +4674,23 @@ internal sealed class DatabaseInitializer(
                 ADD CONSTRAINT channel_inbound_events_channel_mode_check CHECK (
                     channel_mode IN ('text', 'voice'));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        -- Before the generic kind each command was its own kind (/new was start_fresh,
+        -- /stop arrived as cancel). Rows of those kinds, including unprocessed ones,
+        -- become command rows with the same name; the update is a no-op afterwards.
         ALTER TABLE channel_inbound_events
-            ADD CONSTRAINT channel_inbound_events_kind_check CHECK (kind IN (
-                'message', 'start_fresh', 'cancel', 'status', 'model', 'think', 'help'));
+            ADD COLUMN IF NOT EXISTS command_name text;
+        UPDATE channel_inbound_events
+        SET command_name=CASE kind WHEN 'start_fresh' THEN 'new' ELSE kind END,
+            kind='command'
+        WHERE kind IN ('start_fresh', 'cancel', 'status', 'model', 'think', 'help');
+        ALTER TABLE channel_inbound_events
+            ADD CONSTRAINT channel_inbound_events_kind_check CHECK (kind IN ('message', 'command'));
         ALTER TABLE channel_inbound_events
             ADD CONSTRAINT channel_inbound_events_content_by_kind_check CHECK (
-                (kind = 'message' AND (content IS NOT NULL OR status = 'ignored'
-                                       OR payload_pruned_at IS NOT NULL))
-                OR (kind IN ('start_fresh', 'cancel', 'status', 'help') AND content IS NULL)
-                OR (kind IN ('model', 'think')));
+                (kind = 'message' AND command_name IS NULL
+                 AND (content IS NOT NULL OR status = 'ignored' OR payload_pruned_at IS NOT NULL))
+                OR (kind = 'command' AND command_name ~ '^[a-z0-9][a-z0-9_-]{0,31}$'
+                    AND (content IS NULL OR char_length(content) BETWEEN 1 AND 500)));
         DO $$ BEGIN
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_pruned_payload_check CHECK (
@@ -5886,6 +5894,10 @@ internal sealed class DatabaseInitializer(
             await skillProvider.ExecuteNonQueryAsync(cancellationToken);
         await using (var goalWarnings = new NpgsqlCommand(GoalLedgerRunWarnings.SchemaSql, connection, transaction))
             await goalWarnings.ExecuteNonQueryAsync(cancellationToken);
+        await using (var stepLimit = new NpgsqlCommand(RunStepLimit.SchemaSql, connection, transaction))
+            await stepLimit.ExecuteNonQueryAsync(cancellationToken);
+        await using (var steering = new NpgsqlCommand(RunSteeringStore.SchemaSql, connection, transaction))
+            await steering.ExecuteNonQueryAsync(cancellationToken);
         await using (var goalRejections = new NpgsqlCommand(GoalLedgerStore.RejectedProposalConstraintSql, connection, transaction))
             await goalRejections.ExecuteNonQueryAsync(cancellationToken);
         await using (var subagents = new NpgsqlCommand(SubagentStore.SchemaSql, connection, transaction))
@@ -5909,7 +5921,8 @@ internal sealed class DatabaseInitializer(
         await using (var goals = new NpgsqlCommand(PersistentGoalStore.SchemaSql, connection, transaction))
             await goals.ExecuteNonQueryAsync(cancellationToken);
         await PersistentGoalStore.MigrateAsync(connection, transaction, cancellationToken);
-        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, LanguagePackStore.SchemaSql })
+        await DenyRuleStore.MigrateAsync(connection, transaction, cancellationToken);
+        foreach (var schema in new[] { TranscriptVisibility.SchemaSql, SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CommandTemplateStore.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, LanguagePackStore.SchemaSql })
         {
             await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);
             await skillSchema.ExecuteNonQueryAsync(cancellationToken);

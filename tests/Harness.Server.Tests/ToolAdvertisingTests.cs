@@ -147,15 +147,18 @@ public sealed class ToolAdvertisingTests
     }
 
     [Theory]
-    [InlineData(false, false, false)]
-    [InlineData(true, false, false)]
-    [InlineData(false, true, false)]
-    [InlineData(true, true, false)]
-    [InlineData(false, false, true)]
-    [InlineData(true, true, true)]
-    public async Task NativeAdapterCarriesEveryDefinitionWithoutSilentDeferredLoading(bool child, bool cloakBound, bool languageTools)
+    [InlineData(false, false, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, true, true, false)]
+    [InlineData(false, false, false, true)]
+    [InlineData(true, true, true, true)]
+    public async Task NativeAdapterCarriesEveryDefinitionWithoutSilentDeferredLoading(bool child, bool cloakBound, bool coding, bool languageTools)
     {
-        var tools = HarnessToolCatalog.ForConversation(child, cloakBound, languageTools);
+        var tools = HarnessToolCatalog.ForConversation(child, cloakBound, coding, languageTools);
         var runtime = new CaptureRuntime();
         var adapter = new CodexProviderAdapter(runtime, new("/test/codex", "/test/state", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,

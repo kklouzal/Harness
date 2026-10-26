@@ -225,6 +225,8 @@ spec:
               value: "120"
             - name: WebSearch__StatePath
               value: /var/lib/harness/web-search
+            - name: Upstream__CredentialKeyPath
+              value: /var/lib/harness/upstream-key/credential-key
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
             - name: Tools__RootPath
@@ -310,6 +312,9 @@ spec:
               mountPath: /run/harness-exec
             - name: kubernetes-api-credentials
               mountPath: /var/run/secrets/harness-kubernetes
+              readOnly: true
+            - name: upstream-credential-key
+              mountPath: /var/lib/harness/upstream-key
               readOnly: true
             - name: harness-public-ca
               mountPath: /var/run/harness-ca
@@ -414,6 +419,13 @@ spec:
         - name: tools
           persistentVolumeClaim:
             claimName: harness-tools
+        # Server-only key that encrypts GitHub upstream tokens in PostgreSQL
+        # (docs/upstream.md). Optional: without it only public fetches work.
+        - name: upstream-credential-key
+          secret:
+            secretName: harness-upstream-credential-key
+            optional: true
+            defaultMode: 288
         - name: temporary-files
           emptyDir:
             medium: Memory

@@ -4,7 +4,7 @@ import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
-import { hasTerminalRunError } from './transcript.ts'
+import { hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
 import { renderTranscript, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import {
@@ -106,6 +106,10 @@ export const ChatTranscript = memo(function ChatTranscript({
         </div>
         <p className="plain-message-body">{run.error ?? 'The run failed before it completed.'}</p>
         </>}
+        {isStepLimitedRun(run) && <>
+          <strong>Step limit reached</strong>
+          <p className="plain-message-body">This run used the agent’s maximum number of provider calls. Its last reply was asked to summarize the status and next steps; tools in that reply did not run. Send a message to continue.</p>
+        </>}
         {run.goalLedgerError && <>
           <strong>Goal analysis unavailable</strong>
           <p className="plain-message-body">{run.goalLedgerError}</p>
@@ -117,8 +121,14 @@ export const ChatTranscript = memo(function ChatTranscript({
       <ConversationCompactionBubble compaction={compaction} boundary />
     ),
     elements,
+    isRewoundRow,
   )
 })
+
+// Rows a files-and-conversation rewind hid stay in the transcript, collapsed.
+const isRewoundRow = (row: ChatTranscriptRow) => row.kind === 'message' ? row.message.rewound === true
+  : row.kind === 'tool-group' ? row.tools.every((tool) => tool.rewound === true)
+    : row.kind === 'reasoning' && row.reasoning.rewound === true
 
 /**
  * One durable message. SSE snapshots replace message objects with equal

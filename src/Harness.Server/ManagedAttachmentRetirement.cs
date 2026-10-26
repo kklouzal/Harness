@@ -42,6 +42,8 @@ internal static class ManagedAttachmentRetirements
     internal const string Columns = "id, owner_user_id, agent_id, conversation_id, workspace_relative_path, original_file_name, byte_length, sha256, source_tool_execution_id, source_channel_event_id, native_source_attachment_id";
     internal const string ReceiptColumns = "attachment_id, owner_user_id, agent_id, conversation_id, workspace_relative_path, original_file_name, byte_length, sha256, source_tool_execution_id, source_channel_event_id, native_source_attachment_id,channel_source_mutation_revision";
     internal const int ReceiptColumnCount = 12;
+    // Agent workspaces keep managed areas at the root; worktrees under .harness/.
+    private const string PathCheck = "workspace_relative_path IN (managed_area||'/'||attachment_id::text||'/'||original_file_name, '.harness/'||managed_area||'/'||attachment_id::text||'/'||original_file_name)";
     private const string SourceGenerationCheck = "channel_source_mutation_revision IS NULL OR (channel_source_mutation_revision>=0 AND source_channel_event_id IS NOT NULL AND reason='channel_discarded')";
 
     // No parent FK: retirement owns only derived filesystem cleanup, not active
@@ -74,7 +76,7 @@ internal static class ManagedAttachmentRetirements
             completed_at timestamptz,
             automatic_attempts integer NOT NULL DEFAULT 0 CHECK (automatic_attempts BETWEEN 0 AND 8),
             last_error_code text CHECK (last_error_code IN ('copy_changed','copy_not_regular','workspace_unavailable','cleanup_unavailable','active_attachment','capture_unconfirmed')),
-            CONSTRAINT managed_attachment_retirements_path_check CHECK (workspace_relative_path=managed_area||'/'||attachment_id::text||'/'||original_file_name),
+            CONSTRAINT managed_attachment_retirements_path_check CHECK ({PathCheck}),
             CONSTRAINT managed_attachment_retirements_channel_source_check CHECK ({AttachmentProvenance.ChannelSource}),
             CONSTRAINT managed_attachment_retirements_source_kind_check CHECK ({AttachmentProvenance.SourceKind}),
             CONSTRAINT managed_attachment_retirements_source_generation_check CHECK ({SourceGenerationCheck}),
@@ -166,6 +168,51 @@ internal static class ManagedAttachmentRetirements
                 EXECUTE format('ALTER TABLE %s DROP CONSTRAINT __harness_retirement_provenance_old',target);
             END LOOP;
         END $retirement_provenance$;
+        DO $retirement_path$
+        DECLARE canonical record; legacy record; actual record;
+            target regclass := 'managed_attachment_retirements'::regclass;
+        BEGIN
+            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid=target AND conname IN (
+                '__harness_retirement_path_new','__harness_retirement_path_old')) THEN
+                RAISE EXCEPTION 'reserved retirement path migration constraint already exists';
+            END IF;
+            -- Worktree roots keep managed areas under .harness/ (exec roots).
+            -- Replace only the exact previous root-level-only definition.
+            ALTER TABLE managed_attachment_retirements ADD CONSTRAINT __harness_retirement_path_new
+                CHECK ({PathCheck}) NOT VALID;
+            ALTER TABLE managed_attachment_retirements ADD CONSTRAINT __harness_retirement_path_old
+                CHECK (workspace_relative_path=managed_area||'/'||attachment_id::text||'/'||original_file_name) NOT VALID;
+            SELECT contype,conkey,conbin INTO STRICT canonical FROM pg_constraint
+                WHERE conrelid=target AND conname='__harness_retirement_path_new';
+            SELECT contype,conkey,conbin INTO STRICT legacy FROM pg_constraint
+                WHERE conrelid=target AND conname='__harness_retirement_path_old';
+            SELECT oid,contype,conkey,conbin,convalidated INTO actual FROM pg_constraint
+                WHERE conrelid=target AND conname='managed_attachment_retirements_path_check';
+            IF actual.oid IS NOT NULL AND actual.contype=canonical.contype AND actual.conkey=canonical.conkey
+                AND actual.conbin=canonical.conbin THEN
+                ALTER TABLE managed_attachment_retirements DROP CONSTRAINT __harness_retirement_path_new;
+                IF NOT actual.convalidated THEN ALTER TABLE managed_attachment_retirements
+                    VALIDATE CONSTRAINT managed_attachment_retirements_path_check; END IF;
+            ELSIF actual.oid IS NULL OR (actual.contype=legacy.contype AND actual.conkey=legacy.conkey
+                AND actual.conbin=legacy.conbin) THEN
+                IF actual.oid IS NOT NULL THEN ALTER TABLE managed_attachment_retirements
+                    DROP CONSTRAINT managed_attachment_retirements_path_check; END IF;
+                ALTER TABLE managed_attachment_retirements RENAME CONSTRAINT __harness_retirement_path_new
+                    TO managed_attachment_retirements_path_check;
+                ALTER TABLE managed_attachment_retirements VALIDATE CONSTRAINT managed_attachment_retirements_path_check;
+            ELSE
+                RAISE EXCEPTION 'named retirement path constraint has an unknown definition';
+            END IF;
+            -- Tables created before the check was named carry the same legacy
+            -- expression under PostgreSQL's generated table-check name.
+            SELECT oid,contype,conkey,conbin INTO actual FROM pg_constraint
+                WHERE conrelid=target AND conname='managed_attachment_retirements_check';
+            IF actual.oid IS NOT NULL AND actual.contype=legacy.contype AND actual.conkey=legacy.conkey
+                AND actual.conbin=legacy.conbin THEN
+                ALTER TABLE managed_attachment_retirements DROP CONSTRAINT managed_attachment_retirements_check;
+            END IF;
+            ALTER TABLE managed_attachment_retirements DROP CONSTRAINT __harness_retirement_path_old;
+        END $retirement_path$;
         CREATE INDEX IF NOT EXISTS managed_attachment_retirements_due_idx
             ON managed_attachment_retirements(available_at,created_at,attachment_id)
             WHERE completed_at IS NULL AND automatic_attempts<8 AND (last_error_code IS NULL OR last_error_code NOT IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed'));
@@ -209,13 +256,27 @@ internal static class ManagedAttachmentRetirements
             FOR EACH ROW EXECUTE FUNCTION harness_reject_retired_attachment_identity();
         """;
 
+    // The copy's path must be its area's managed form for the conversation's
+    // current root (agent workspace or worktree). Otherwise the root changed
+    // under the copy, and absence at the new root proves nothing; capture then
+    // waits (a captured copy needs only its private quarantine).
+    private static async Task<string?> ResolveCopyRootAsync(ExecutionRootResolver roots,
+        ManagedAttachmentRetirement copy, CancellationToken token)
+    {
+        var root = await roots.ResolveAsync(copy.AgentId, copy.ConversationId, token);
+        foreach (var area in new[] { "inbox", "outbox" })
+            if (copy.WorkspacePath == $"{root.ManagedAreaDirectory(area)}/{copy.Id:D}/{copy.FileName}")
+                return root.ServerPath;
+        return null;
+    }
+
     internal static bool IsManaged(ManagedAttachmentRetirement copy) =>
         copy.Id != Guid.Empty && copy.OwnerUserId != Guid.Empty && copy.AgentId != Guid.Empty
         && copy.ConversationId != Guid.Empty && copy.ByteLength is >= 0 and <= AttachmentLimits.MaxFileBytes
         && copy.Sha256.Length == 32 && AttachmentEndpoints.TryFileName(copy.FileName, out var name)
         && (copy.ChannelSourceMutationRevision is null || copy.ChannelSourceMutationRevision >= 0 && copy.ChannelEventId is not null)
-        && name == copy.FileName && (copy.WorkspacePath == $"inbox/{copy.Id:D}/{name}"
-            || copy.WorkspacePath == $"outbox/{copy.Id:D}/{name}");
+        && name == copy.FileName && new[] { "inbox", "outbox", ".harness/inbox", ".harness/outbox" }
+            .Any(area => copy.WorkspacePath == $"{area}/{copy.Id:D}/{name}");
 
     internal static async Task<bool> LockOwnerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, CancellationToken token)
@@ -247,7 +308,7 @@ internal static class ManagedAttachmentRetirements
                 workspace_relative_path,original_file_name,managed_area,byte_length,sha256,
                 source_tool_execution_id,source_channel_event_id,native_source_attachment_id,channel_source_mutation_revision,reason)
             SELECT id,owner_user_id,agent_id,conversation_id,workspace_relative_path,original_file_name,
-                split_part(workspace_relative_path,'/',1),byte_length,sha256,
+                split_part(workspace_relative_path,'/',CASE WHEN workspace_relative_path LIKE '.harness/%' THEN 2 ELSE 1 END),byte_length,sha256,
                 source_tool_execution_id,source_channel_event_id,native_source_attachment_id,@source_revision,@reason FROM retired;
             """, connection, transaction);
         AddIdentity(command, copy);
@@ -333,13 +394,13 @@ internal static class ManagedAttachmentRetirements
     // automatic attempts/backoff; deterministic altered copies stay blocked.
     // Explicit same-ID DELETE may inspect/reconcile again without resetting or
     // bypassing the hash/regular-file proof, even after automatic exhaustion.
-    internal static async Task<bool> CleanupAsync(string connectionString, WorkspaceSettings workspaces,
+    internal static async Task<bool> CleanupAsync(string connectionString, ExecutionRootResolver roots,
         ManagedAttachmentRetirement expected, bool explicitReconciliation, CancellationToken token,
         bool confirmMissingCopies = false)
     {
         try
         {
-            return await CleanupCoreAsync(connectionString, workspaces, expected, explicitReconciliation, token,
+            return await CleanupCoreAsync(connectionString, roots, expected, explicitReconciliation, token,
             confirmMissingCopies: confirmMissingCopies);
         }
         catch (AttachmentRetirementCleanupException) { throw; }
@@ -349,7 +410,7 @@ internal static class ManagedAttachmentRetirements
         { throw new AttachmentRetirementCleanupException(expected, "cleanup_unavailable", failure); }
     }
 
-    private static async Task<bool> CleanupCoreAsync(string connectionString, WorkspaceSettings workspaces,
+    private static async Task<bool> CleanupCoreAsync(string connectionString, ExecutionRootResolver roots,
         ManagedAttachmentRetirement expected, bool explicitReconciliation, CancellationToken token,
         bool attemptCharged = false, Guid? captureOwner = null, bool confirmMissingCopies = false)
     {
@@ -393,7 +454,7 @@ internal static class ManagedAttachmentRetirements
             await transaction.CommitAsync(bounded);
             await transaction.DisposeAsync();
             await connection.DisposeAsync();
-            return await CleanupCoreAsync(connectionString, workspaces, expected, false, bounded,
+            return await CleanupCoreAsync(connectionString, roots, expected, false, bounded,
                 attemptCharged: true, captureOwner: captureOwner, confirmMissingCopies: confirmMissingCopies);
         }
         string? error = null;
@@ -401,6 +462,15 @@ internal static class ManagedAttachmentRetirements
         {
             active.Parameters.AddWithValue("id", copy.Id);
             if ((bool)(await active.ExecuteScalarAsync(bounded))!) error = "active_attachment";
+        }
+        // Resolve the copy's root before any capture intent, so an unavailable
+        // or changed root never leaves an unowned intent behind.
+        var workspaces = roots.Workspaces;
+        string? sourceRoot = null;
+        if (error is null)
+        {
+            sourceRoot = await ResolveCopyRootAsync(roots, copy, bounded);
+            if (sourceRoot is null && !captured) error = "workspace_unavailable";
         }
         if (error is null)
         {
@@ -415,7 +485,7 @@ internal static class ManagedAttachmentRetirements
                 await transaction.CommitAsync(bounded);
                 await transaction.DisposeAsync();
                 await connection.DisposeAsync();
-                return await CleanupCoreAsync(connectionString, workspaces, expected, explicitReconciliation,
+                return await CleanupCoreAsync(connectionString, roots, expected, explicitReconciliation,
                     bounded, attemptCharged, nonce, confirmMissingCopies);
             }
             if (explicitReconciliation && confirmMissingCopies)
@@ -424,8 +494,8 @@ internal static class ManagedAttachmentRetirements
                 // durable intent above survives an unknown final COMMIT so a
                 // later name cannot be adopted by automatic recovery.
                 using var destination = WorkspaceFileSystem.OpenRetirementDestination(workspaces.RootPath, copy.Id, copy.FileName);
-                using var source = WorkspaceFileSystem.OpenParentIfExists(
-                    Path.Combine(workspaces.RootPath, copy.AgentId.ToString("D")), copy.WorkspacePath);
+                using var source = sourceRoot is null ? null
+                    : WorkspaceFileSystem.OpenParentIfExists(sourceRoot, copy.WorkspacePath);
                 if (destination.EntryExists() || source is not null && source.EntryExists())
                     throw new AttachmentRetirementCleanupException(copy, "copies_present");
                 await using var confirmedMissing = new NpgsqlCommand("""
@@ -444,7 +514,6 @@ internal static class ManagedAttachmentRetirements
                 var present = destination.EntryExists();
                 if (!present && !captured)
                 {
-                    var workspace = Path.Combine(workspaces.RootPath, copy.AgentId.ToString("D"));
                     if (captureAttempt != captureOwner)
                     {
                         error = "capture_unconfirmed";
@@ -453,7 +522,7 @@ internal static class ManagedAttachmentRetirements
                     {
                         // Native ENOENT alone proves absence. Permission, links,
                         // directories or arbitrary IO failures are never absence.
-                        using var source = WorkspaceFileSystem.OpenParentIfExists(workspace, copy.WorkspacePath);
+                        using var source = WorkspaceFileSystem.OpenParentIfExists(sourceRoot!, copy.WorkspacePath);
                         if (source is not null) _ = source.TryMoveTo(destination);
                         needsCaptureProof = true; // Includes the one owned absence observation.
                     }
@@ -473,9 +542,8 @@ internal static class ManagedAttachmentRetirements
                 {
                     if (!WorkspaceFileSystem.TryDeleteFileAndEmptyParent(copy.QuarantinePath, workspaces.RootPath))
                         error = "cleanup_unavailable";
-                    else
-                        WorkspaceFileSystem.PruneEmptyFileParent(copy.WorkspacePath,
-                            Path.Combine(workspaces.RootPath, copy.AgentId.ToString("D")));
+                    else if (sourceRoot is not null)
+                        WorkspaceFileSystem.PruneEmptyFileParent(copy.WorkspacePath, sourceRoot);
                 }
             }
             catch (UnauthorizedAccessException) { error = "workspace_unavailable"; }
@@ -491,7 +559,7 @@ internal static class ManagedAttachmentRetirements
                 await transaction.CommitAsync(bounded);
                 await transaction.DisposeAsync();
                 await connection.DisposeAsync();
-                return await CleanupCoreAsync(connectionString, workspaces, expected,
+                return await CleanupCoreAsync(connectionString, roots, expected,
                     explicitReconciliation, bounded, attemptCharged, captureOwner: null, confirmMissingCopies: confirmMissingCopies);
             }
         }
