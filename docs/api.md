@@ -186,7 +186,7 @@ See the [TensorFold metric contract](providers.md#tensorfold) for interval and c
 
 ### Coding projects
 
-Owner-scoped; see [Coding projects](coding.md). Service conflicts (active work, stale revisions, git refusals such as uncommitted changes) return `409` with an `error`; missing or foreign resources `404`; invalid input `400`. A request that needs the tree of a project whose [remote share](remote-storage.md) is offline returns `503 { error, code: "project_storage_offline" }` (any route, including conversation, upstream and attachment routes); nothing falls back to local storage.
+Owner-scoped; see [Coding projects](coding.md). Service conflicts (active work, stale revisions, git refusals such as uncommitted changes) return `409` with an `error`; missing or foreign resources `404`; invalid input `400`. A request that needs the tree of a project whose [remote share](remote-storage.md) is offline returns `503 { error, code: "project_storage_offline" }` (any route, including conversation and attachment routes; the upstream routes report it in their own error shape as `503 storage_offline`); nothing falls back to local storage.
 
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
