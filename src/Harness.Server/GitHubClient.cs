@@ -51,8 +51,8 @@ internal sealed record GitHubChecksRead(GitHubChecksPart? Part, string? ETag)
 /// <summary>
 /// Typed GitHub REST client for the upstream workflow (no Octokit: eight fixed endpoints do not
 /// justify a dependency and its transitive surface). Fixed API host (<see cref="UpstreamEndpoints"/>),
-/// pinned <c>X-GitHub-Api-Version</c>, no redirects or cookies, a 20-second deadline and a 1 MiB
-/// response bound per request. Primary (<c>X-RateLimit-Remaining: 0</c>) and secondary
+/// pinned <c>X-GitHub-Api-Version</c>, no redirects or cookies, a 20-second deadline (headers and
+/// body) and a 1 MiB response bound per request. Primary (<c>X-RateLimit-Remaining: 0</c>) and secondary
 /// (<c>Retry-After</c>) limits block further requests with the same credential until the reported
 /// time, without contacting GitHub. Error bodies contribute only GitHub's own bounded message.
 /// The token is sent only in the Authorization header and is never logged (this client is not an
@@ -74,6 +74,7 @@ internal sealed class GitHubClient : IDisposable
     private readonly Uri apiBase;
     private readonly TimeProvider clock;
     private readonly ConcurrentDictionary<string, DateTimeOffset> blockedUntil = new(StringComparer.Ordinal);
+    private readonly TimeSpan requestTimeout;
 
     public GitHubClient(UpstreamEndpoints endpoints, TimeProvider clock) : this(new HttpClient(new SocketsHttpHandler
     {
@@ -86,11 +87,12 @@ internal sealed class GitHubClient : IDisposable
     })
     { Timeout = Timeout.InfiniteTimeSpan }, endpoints, clock) => ownsClient = true;
 
-    internal GitHubClient(HttpClient client, UpstreamEndpoints endpoints, TimeProvider clock)
+    internal GitHubClient(HttpClient client, UpstreamEndpoints endpoints, TimeProvider clock, TimeSpan? requestTimeout = null)
     {
         this.client = client;
         apiBase = endpoints.ApiBase;
         this.clock = clock;
+        this.requestTimeout = requestTimeout ?? RequestTimeout;
     }
 
     /// <summary>Reads the repository with the token (or anonymously), proving at least read access.</summary>
@@ -288,19 +290,36 @@ internal sealed class GitHubClient : IDisposable
         if (etag is not null) request.Headers.TryAddWithoutValidation("If-None-Match", etag);
         if (json is not null)
             request.Content = new StringContent(JsonSerializer.Serialize(json), Encoding.UTF8, "application/json");
+        // One deadline covers the headers and the whole body: a success body is buffered (bounded)
+        // here, and an error body is read here, so no caller ever waits on GitHub past it.
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(RequestTimeout);
+        deadline.CancelAfter(requestTimeout);
         HttpResponseMessage response;
         try { response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token); }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
-        { throw new UpstreamException("github_unavailable", "GitHub did not answer in time. Retry later."); }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested) { throw TimedOut(); }
         catch (HttpRequestException)
         { throw new UpstreamException("github_unavailable", "GitHub could not be reached. Check the server's network access and retry."); }
         try
         {
             ObserveRateLimit(response, key);
-            if (response.IsSuccessStatusCode || response.StatusCode == HttpStatusCode.NotModified) return response;
-            throw await MapFailureAsync(response, key, cancellationToken);
+            if (response.StatusCode == HttpStatusCode.NotModified) return response;
+            if (response.IsSuccessStatusCode)
+            {
+                if (response.Content.Headers.ContentLength is > MaximumResponseBytes) throw TooLarge();
+                await response.Content.LoadIntoBufferAsync(MaximumResponseBytes, deadline.Token);
+                return response;
+            }
+            throw await MapFailureAsync(response, key, deadline.Token);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            response.Dispose();
+            throw TimedOut();
+        }
+        catch (HttpRequestException)
+        {
+            response.Dispose();
+            throw new UpstreamException("github_unavailable", "GitHub's answer could not be read in full (or exceeded the 1 MiB limit). Retry later.");
         }
         catch
         {
@@ -443,6 +462,9 @@ internal sealed class GitHubClient : IDisposable
 
     private static UpstreamException Protocol() =>
         new("github_protocol", "GitHub returned a response Harness could not interpret. Retry later.");
+
+    private static UpstreamException TimedOut() =>
+        new("github_unavailable", "GitHub did not answer in time. Retry later.");
 
     private static UpstreamException TooLarge() =>
         new("github_protocol", "GitHub's response exceeded the 1 MiB safety limit.");

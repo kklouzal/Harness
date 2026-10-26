@@ -115,6 +115,32 @@ public sealed class GitHubClientTests
     }
 
     [Fact]
+    public async Task TheRequestDeadlineCoversAResponseBodyThatStallsAfterItsHeaders()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var status = 200;
+        await using var server = await LoopbackHttpServer.StartAsync(async context =>
+        {
+            context.Response.StatusCode = status;
+            context.Response.ContentType = "application/json";
+            context.Response.ContentLength = 100;
+            await context.Response.WriteAsync("{\"message\":", context.RequestAborted);
+            await context.Response.Body.FlushAsync(context.RequestAborted);
+            await Task.Delay(Timeout.Infinite, context.RequestAborted);
+        });
+        using var client = new GitHubClient(
+            new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false }) { Timeout = Timeout.InfiniteTimeSpan },
+            UpstreamEndpoints.Loopback(server.BaseAddress, server.BaseAddress), TimeProvider.System, TimeSpan.FromSeconds(1));
+        foreach (var code in new[] { 200, 404 })
+        {
+            status = code;
+            var stalled = await Assert.ThrowsAsync<UpstreamException>(() =>
+                client.GetRepositoryAsync(Repository, Token, token).WaitAsync(TimeSpan.FromSeconds(15), token));
+            Assert.Equal("github_unavailable", stalled.Code);
+        }
+    }
+
+    [Fact]
     public async Task ErrorsMapToActionableCodesWithoutReadingForeignBodies()
     {
         var token = TestContext.Current.CancellationToken;
