@@ -271,12 +271,40 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         }
         foreach (var conversationId in candidates)
         {
+            // As for worktree removal (ReconcileAsync): under the conversation row lock that turn
+            // and terminal admission take, the branch is re-checked idle and the ignored
+            // directories are cleaned before the lock is released, so a turn admitted after the
+            // candidate scan cannot lose node_modules mid-build; it waits for the clean instead.
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await using (var idle = new NpgsqlCommand($"""
+                SELECT 1 FROM conversations WHERE id = @conversation FOR UPDATE;
+                SELECT EXISTS(SELECT 1 FROM project_branches b
+                    WHERE b.conversation_id = @conversation AND b.status = 'active' AND b.worktree_state = 'present'
+                      AND b.last_activity_at < @cutoff
+                      AND (b.dependencies_reclaimed_at IS NULL OR b.dependencies_reclaimed_at < b.last_activity_at))
+                  AND NOT ({CodingStore.ActiveWorkSql("@conversation")});
+                """, connection, transaction))
+            {
+                idle.Parameters.AddWithValue("conversation", conversationId);
+                idle.Parameters.AddWithValue("cutoff", now - IdleBeforeReclaim);
+                await using var reader = await idle.ExecuteReaderAsync(cancellationToken);
+                await reader.NextResultAsync(cancellationToken);
+                await reader.ReadAsync(cancellationToken);
+                if (!reader.GetBoolean(0) || service.IsSettling(conversationId)) continue;
+            }
             var branch = await Store.GetBranchAsync(conversationId, cancellationToken);
             if (branch is null) continue;
             var directories = await Engine.IgnoredDirectoriesAsync(branch.BuildRoot, RebuildableDirectories, cancellationToken);
             await Engine.CleanIgnoredAsync(branch.BuildRoot, directories, cancellationToken);
-            await ExecuteAsync("UPDATE project_branches SET dependencies_reclaimed_at = @now WHERE conversation_id = @conversation;",
-                projectId, cancellationToken, now, conversationId);
+            await using (var record = new NpgsqlCommand(
+                "UPDATE project_branches SET dependencies_reclaimed_at = @now WHERE conversation_id = @conversation;",
+                connection, transaction))
+            {
+                record.Parameters.AddWithValue("now", now);
+                record.Parameters.AddWithValue("conversation", conversationId);
+                await record.ExecuteNonQueryAsync(cancellationToken);
+            }
+            await transaction.CommitAsync(cancellationToken);
             reclaimed++;
         }
         return reclaimed;

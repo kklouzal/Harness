@@ -539,6 +539,47 @@ public sealed class CodingProjectsPostgreSqlTests
         }
     }
 
+    // Reclaim re-checks idleness under the conversation lock and cleans while holding it, so work
+    // admitted after its candidate scan (here a terminal committed by a transaction that already
+    // held the lock) keeps its ignored dependency directories.
+    [PostgreSqlFact]
+    public async Task ReclaimKeepsDependenciesOfWorkAdmittedAfterItsIdleScan()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-reclaim-race");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch).ServerPath;
+        await File.WriteAllTextAsync(Path.Combine(worktree, ".gitignore"), "node_modules/\n", Token);
+        Directory.CreateDirectory(Path.Combine(worktree, "node_modules", "left-pad"));
+        await File.WriteAllTextAsync(Path.Combine(worktree, "node_modules", "left-pad", "index.js"), "x\n", Token);
+        var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
+        var later = harness.Clock.GetUtcNow().UtcDateTime.AddDays(15);
+
+        await using (var admission = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await admission.OpenAsync(Token);
+            await using var transaction = await admission.BeginTransactionAsync(Token);
+            await using (var admit = new NpgsqlCommand($"""
+                SELECT 1 FROM conversations WHERE id = @conversation FOR UPDATE;
+                INSERT INTO coding_terminals(id, owner_user_id, conversation_id, agent_id, mode)
+                VALUES (gen_random_uuid(), '{harness.Owner.Id:D}', @conversation, '{agent:D}', 'build');
+                """, admission, transaction))
+            {
+                admit.Parameters.AddWithValue("conversation", conversation);
+                await admit.ExecuteNonQueryAsync(Token);
+            }
+            var reclaim = maintenance.ReclaimAsync(project, later, Token);
+            await Task.Delay(TimeSpan.FromSeconds(1), Token);
+            Assert.False(reclaim.IsCompleted);
+            Assert.True(Directory.Exists(Path.Combine(worktree, "node_modules")));
+            await transaction.CommitAsync(Token);
+            Assert.Equal(0, await reclaim);
+        }
+        Assert.True(File.Exists(Path.Combine(worktree, "node_modules", "left-pad", "index.js")));
+    }
+
     [PostgreSqlFact]
     public async Task TurnCommitsRewindsAcrossThemAndRedoRestoresFilesAndBranch()
     {
