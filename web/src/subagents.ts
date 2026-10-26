@@ -2,7 +2,6 @@
 // the server; docs/execution.md "Subagents" defines which children are listed). The Chat page lists them under the
 // composer with Main first and shows a selected child's transcript read-only (SubagentViews.tsx).
 import { isRecord, isOneOf } from './jsonValues.ts'
-import { tokensPerSecondLabel } from './providerTelemetry.ts'
 import type { Run } from './appTypes.ts'
 
 export const subagentStatuses = ['queued', 'running', 'waiting', 'completed', 'failed', 'cancelled'] as const
@@ -47,14 +46,18 @@ function isSubagent(value: unknown, parentConversationId: string): value is Suba
     && (value.error === null || (typeof value.error === 'string' && value.error.length <= MAX_ERROR_CHARACTERS))
 }
 
+/** At most the server's bound of valid children, each delegation and child conversation once. */
+function isSubagentItems(items: unknown, parentConversationId: string): items is Subagent[] {
+  return Array.isArray(items) && items.length <= MAX_LISTED_SUBAGENTS && items.every(item => isSubagent(item, parentConversationId))
+    && new Set(items.map(item => item.id)).size === items.length
+    && new Set(items.map(item => item.conversationId)).size === items.length
+}
+
 /** The snapshot's `subagents` section: bounded, newest first, each child once. */
 export function isSubagentList(value: unknown, parentConversationId: string): value is SubagentList {
-  if (!isRecord(value) || typeof value.truncated !== 'boolean' || !Array.isArray(value.items)
-    || value.items.length === 0 || value.items.length > MAX_LISTED_SUBAGENTS
-    || !value.items.every(item => isSubagent(item, parentConversationId))) return false
-  const items = value.items as Subagent[]
-  if (new Set(items.map(item => item.id)).size !== items.length
-    || new Set(items.map(item => item.conversationId)).size !== items.length) return false
+  if (!isRecord(value) || typeof value.truncated !== 'boolean' || !isSubagentItems(value.items, parentConversationId)
+    || value.items.length === 0) return false
+  const items = value.items
   return items.every((item, index) => index === 0 || Date.parse(items[index - 1]!.createdAt) >= Date.parse(item.createdAt))
 }
 
@@ -68,9 +71,7 @@ export function mainStatus(latestRun: Pick<Run, 'status'> | null, activeRun: Pic
   subagents: readonly Pick<Subagent, 'status'>[]): MainStatus {
   if (activeRun) return activeRun.status === 'queued' ? 'queued' : 'running'
   if (subagents.some(item => isActiveSubagent(item.status))) return 'waiting'
-  if (!latestRun) return 'idle'
-  return latestRun.status === 'succeeded' ? 'completed' : latestRun.status === 'failed' ? 'failed'
-    : latestRun.status === 'cancelled' ? 'cancelled' : latestRun.status
+  return childRunStatus(latestRun, false) ?? 'idle'
 }
 
 const statusLabels: Record<MainStatus, string> = {
@@ -85,20 +86,15 @@ export function subagentStatusDescription(status: MainStatus, main: boolean): st
     : 'Finished by asking the main conversation a question; the main conversation decides how to continue.'
 }
 
-/** The entry's rate: the latest provider call's derived output phase average, or an em dash when unknown. */
-export const subagentRateLabel = (rate: number | null | undefined): string => rate == null ? '—' : tokensPerSecondLabel(rate)
-
 /** The children one transcript row refers to (GET /api/conversations/{id}/subagents): any status, newest first. */
 export function decodeLinkedSubagents(value: unknown, parentConversationId: string): Subagent[] {
-  if (!isRecord(value) || !Array.isArray(value.items) || value.items.length > MAX_LISTED_SUBAGENTS
-    || !value.items.every(item => isSubagent(item, parentConversationId))
-    || new Set((value.items as Subagent[]).map(item => item.id)).size !== value.items.length)
+  if (!isRecord(value) || !isSubagentItems(value.items, parentConversationId))
     throw new Error('The subagent lookup returned an invalid response.')
-  return value.items as Subagent[]
+  return value.items
 }
 
 /** The subagent controls whose succeeded rows refer to children (SubagentStore.ReadLinkedAsync). */
-export const subagentToolNames = ['subagent_create', 'subagent_status', 'subagent_cancel', 'subagent_wait'] as const
+const subagentToolNames = ['subagent_create', 'subagent_status', 'subagent_cancel', 'subagent_wait'] as const
 export const isSubagentTool = (name: string | null): name is typeof subagentToolNames[number] => isOneOf(subagentToolNames, name)
 
 /** The delegations whose reports a parent message carries: Harness writes each as
@@ -114,7 +110,7 @@ export const subagentConversationTitle = (title: string): string => title.replac
 
 /** A child's status from its own run when the parent no longer lists it: the run's outcome, waiting when it
  * ended by asking the parent a question (its last succeeded tool is a projected question). */
-export function childRunStatus(run: Pick<Run, 'id' | 'status'> | null, askedQuestion: boolean): SubagentStatus | null {
+export function childRunStatus(run: Pick<Run, 'status'> | null, askedQuestion: boolean): SubagentStatus | null {
   if (!run) return null
   if (run.status === 'succeeded') return askedQuestion ? 'waiting' : 'completed'
   return run.status

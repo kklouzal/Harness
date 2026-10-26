@@ -15,12 +15,12 @@ import type { ConversationCompaction, ConversationState, MaintenanceFailure, Mes
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
-import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
+import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
-  childRunStatus, isActiveSubagent, subagentRateLabel, subagentStatusDescription, subagentStatusLabel, type MainStatus, type Subagent,
+  childRunStatus, isActiveSubagent, subagentStatusDescription, subagentStatusLabel, type MainStatus, type Subagent,
   type SubagentStatus,
 } from './subagents.ts'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
@@ -84,7 +84,7 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
             <span className={`subagent-status ${entry.status}`} title={description}>{subagentStatusLabel(entry.status)}</span>
             <span className="subagent-rate" title="Output rate of the latest provider call (derived output phase average)">
               {entry.rate === null ? <><span aria-hidden="true">—</span><span className="visually-hidden">output rate unknown</span></>
-                : subagentRateLabel(entry.rate)}
+                : tokensPerSecondLabel(entry.rate)}
             </span>
           </button>
         })}
