@@ -182,7 +182,10 @@ npm --prefix web run test:live-snapshots
 npm --prefix web run test:agent-editor
 npm --prefix web run test:editor-writes
 npm --prefix web run test:coding
+npm --prefix web run test:mcp
 ```
+
+`test:mcp` ([`scripts/test-mcp-ui.mjs`](../scripts/test-mcp-ui.mjs); `HARNESS_MCP_SCREENSHOTS=<dir>` saves screenshots) drives Settings → MCP servers and the conversation header's MCP panel against an isolated fixture of the MCP API; it contacts no MCP server.
 
 These use the project’s UI smoke harnesses; they do not install browsers automatically or certify a real model’s visual understanding. The native `src/Harness.BrowserRuntime` npm dependencies must also be installed from its own lockfile (`npm --prefix src/Harness.BrowserRuntime ci`); `web` dependency installation alone does not populate that directory. Set `HARNESS_TEST_CHROMIUM_EXECUTABLE` only to an installed compatible executable when needed. Test the relevant live provider’s schema/tokenization/tool/media boundary separately without unbounded exploratory calls or production mutations.
 

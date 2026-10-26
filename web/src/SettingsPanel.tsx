@@ -3,6 +3,7 @@ import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
 import { LanguagePackSettings } from './LanguagePackSettings.tsx'
+import { McpServerRegistry, type McpRegistryView } from './McpServerSettings.tsx'
 import { RulesSettings } from './RulesSettings.tsx'
 import { CommandTemplateSettings } from './CommandTemplateSettings.tsx'
 import { SkillModeSettings } from './SkillModeSettings.tsx'
@@ -52,19 +53,22 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
       providers={providers}
       request={api}
     >
-      {(channelSettings) => bindingsActive ? <ChannelBindingsPanel channels={channelSettings} /> : active ? <WorkspaceFrame
-        labelledBy="settings-title"
-        railLabel="Settings"
-        view="settings"
-        rail={<SettingsRail channelSettings={channelSettings} settings={settings} />}
-      >
-        <SettingsContent channelSettings={channelSettings} settings={settings} />
-      </WorkspaceFrame> : null}
+      {(channelSettings) => bindingsActive ? <ChannelBindingsPanel channels={channelSettings} /> : active ? <McpServerRegistry
+        active={settingsRegistry === 'mcp'} onSelect={() => openSettingsSection('mcp')}>
+        {(mcp) => <WorkspaceFrame
+          labelledBy="settings-title"
+          railLabel="Settings"
+          view="settings"
+          rail={<SettingsRail channelSettings={channelSettings} mcp={mcp} settings={settings} />}
+        >
+          <SettingsContent channelSettings={channelSettings} mcp={mcp} settings={settings} />
+        </WorkspaceFrame>}
+      </McpServerRegistry> : null}
     </ChannelSettings>
   )
 }
 
-function SettingsRail({ settings, channelSettings }: { settings: SettingsController; channelSettings: ChannelSettingsView }) {
+function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsController; channelSettings: ChannelSettingsView; mcp: McpRegistryView }) {
   const { openProviderForm, openSettingsRegistry, openSettingsSection, providerFormMode, providerMutation,
     providers, providersLoading, reorderProvider, selectedSettingsProviderId, settingsRegistry,
     settingsSection } = settings
@@ -73,6 +77,7 @@ function SettingsRail({ settings, channelSettings }: { settings: SettingsControl
     <WorkspaceHeader
       actions={settingsRegistry === 'providers'
         ? <CountBadge count={providers.length} label={`${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`} />
+        : settingsRegistry === 'mcp' ? <CountBadge count={mcp.count} label={`${mcp.count} MCP ${mcp.count === 1 ? 'server' : 'servers'}`} />
         : <CountBadge count={channelSettings.accountCount}
           label={`${channelSettings.accountCount} channel ${channelSettings.accountCount === 1 ? 'account' : 'accounts'}`} />}
       eyebrow="Configure"
@@ -112,6 +117,7 @@ function SettingsRail({ settings, channelSettings }: { settings: SettingsControl
     <nav aria-label="Settings registries" className="settings-registry-tabs">
       <button aria-current={settingsRegistry === 'providers' ? 'true' : undefined} onClick={() => openSettingsRegistry('providers')} type="button">Providers</button>
       <button aria-current={settingsRegistry === 'channels' ? 'true' : undefined} onClick={() => openSettingsRegistry('channels')} type="button">Channels</button>
+      <button aria-current={settingsRegistry === 'mcp' ? 'true' : undefined} onClick={() => openSettingsRegistry('mcp')} type="button">MCP servers</button>
     </nav>
     {settingsRegistry === 'providers' ? <>
       <button className="rail-action" onClick={() => openProviderForm()} type="button">
@@ -145,12 +151,12 @@ function SettingsRail({ settings, channelSettings }: { settings: SettingsControl
         </article>
       ))}
       </div>
-    </> : channelSettings.rail}
+    </> : settingsRegistry === 'mcp' ? mcp.rail : channelSettings.rail}
       </WorkspaceRail>
   )
 }
 
-function SettingsContent({ settings, channelSettings }: { settings: SettingsController; channelSettings: ChannelSettingsView }) {
+function SettingsContent({ settings, channelSettings, mcp }: { settings: SettingsController; channelSettings: ChannelSettingsView; mcp: McpRegistryView }) {
   const { authenticationPlugin, providerError, providerFormMode, providerNotice, selectedRegistryProvider,
     selectedSettingsProviderId, settingsSection, settingsSectionPresentation } = settings
   const providerGroupShown = providerFormMode !== 'closed' || Boolean(selectedRegistryProvider) || settingsSection === 'connections'
@@ -166,20 +172,20 @@ function SettingsContent({ settings, channelSettings }: { settings: SettingsCont
           : undefined}
         eyebrow={providerFormMode !== 'closed' || selectedSettingsProviderId
           ? 'Provider configuration'
-          : settingsSection === 'channels' ? 'Channel configuration' : 'Workspace settings'}
+          : settingsSection === 'channels' ? 'Channel configuration' : settingsSection === 'mcp' ? 'MCP configuration' : 'Workspace settings'}
         meta={providerFormMode === 'add'
           ? 'Register one installed provider plugin.'
           : selectedRegistryProvider
             ? 'Edit this provider, inspect its health, and assign its roles.'
             : settingsSection === 'channels'
               ? channelSettings.description
-              : settingsSectionPresentation.description}
+              : settingsSection === 'mcp' ? mcp.description : settingsSectionPresentation.description}
         title={providerFormMode === 'add'
           ? 'Add provider'
           : selectedRegistryProvider?.name
             ?? (settingsSection === 'channels'
               ? channelSettings.title
-              : settingsSectionPresentation.title)}
+              : settingsSection === 'mcp' ? mcp.title : settingsSectionPresentation.title)}
         titleId="settings-content-title"
       />
       <WorkspaceBody className="settings-body">
@@ -196,6 +202,7 @@ function SettingsContent({ settings, channelSettings }: { settings: SettingsCont
         <DesktopNotificationsCard settings={settings} />
         </>}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && channelSettings.detail}
+        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'mcp' && mcp.detail}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'web-search' && <WebSearchSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'language-packs' && <LanguagePackSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'rules' && <RulesSettings agents={settings.agents}

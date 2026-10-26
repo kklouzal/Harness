@@ -1,0 +1,636 @@
+import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
+import { latestRequestGuard } from './appState.ts'
+import { ConfirmButton, SegmentedControl, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { compactByteCount } from './byteCount.ts'
+import { Icon } from './icons.tsx'
+import {
+  approximateTokens,
+  emptyMcpServerDraft,
+  listedMcpTools,
+  mcpAuthNeedsSecret,
+  mcpDefaultTotals,
+  mcpDefinitionDiff,
+  mcpEffectiveCredentialAction,
+  mcpPaths,
+  mcpServerDraft,
+  mcpServerDraftChanged,
+  mcpServerErrorField,
+  mcpServerRequestBody,
+  mcpStatusLabel,
+  mcpStatusTone,
+  mcpTransportLabels,
+  mcpTransports,
+  MCP_MAX_CALL_TIMEOUT_SECONDS,
+  MCP_MAX_HEADER_NAME,
+  MCP_MAX_SECRET,
+  MCP_STATUS_POLL_MILLISECONDS,
+  readMcpConnectionResult,
+  readMcpServer,
+  readMcpServerList,
+  readMcpTool,
+  readMcpToolList,
+  toolCount,
+  validateMcpServerDraft,
+  type McpAuthKind,
+  type McpCredentialAction,
+  type McpServer,
+  type McpServerDraft,
+  type McpServerDraftErrors,
+  type McpServerField,
+  type McpTool,
+} from './mcp.ts'
+import { KeyboardScrollable } from './messageBody.ts'
+import { FileDiffView } from './ToolCallDetails.tsx'
+import { workspaceClasses } from './viewArchitecture.ts'
+import { pollWhileVisible } from './visiblePolling.ts'
+
+export type McpRegistryView = { count: number; rail: ReactNode; detail: ReactNode; title: string; description: string }
+type Selection = { kind: 'none' } | { kind: 'add' } | { kind: 'server'; id: string }
+type ToolsState = { serverId: string; tools: McpTool[] | null; loading: boolean; error: string | null }
+
+const when = (timestamp: string) => new Date(timestamp).toLocaleString()
+const host = (url: string) => { try { return new URL(url).host } catch { return url } }
+
+/**
+ * Settings → MCP servers: the owner's remote MCP server registry, its connection status and
+ * each server's advertised tools (defaults, read-only flags, pinned-definition review). Like the
+ * Channels registry it renders its own rail and detail through `children`. Unmounting stops every
+ * request; reads load only while `active`.
+ */
+export function McpServerRegistry({ active, onSelect, request = api, children }: {
+  active: boolean
+  /** Shows the MCP detail pane (Settings section) when a rail item is chosen. */
+  onSelect: () => void
+  request?: typeof api
+  children: (view: McpRegistryView) => ReactNode
+}) {
+  const [servers, setServers] = useState<McpServer[] | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [loadError, setLoadError] = useState<string | null>(null)
+  const [selection, setSelection] = useState<Selection>({ kind: 'none' })
+  const [tools, setTools] = useState<ToolsState | null>(null)
+  const [busy, setBusy] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const lifetime = useRef<AbortController | null>(null)
+  const listGeneration = useRef(0)
+  const toolsGeneration = useRef(0)
+  const busyRef = useRef(false)
+
+  async function loadServers(signal: AbortSignal, announce = false) {
+    const isCurrent = latestRequestGuard(listGeneration, signal)
+    if (announce) setLoading(true)
+    try {
+      const next = readMcpServerList(await request<unknown>(mcpPaths.servers, { signal }))
+      if (!isCurrent()) return
+      setServers(next); setLoadError(null)
+    } catch (failure) {
+      if (isCurrent()) setLoadError(failureText(failure, 'MCP servers could not be loaded.'))
+    } finally {
+      if (announce && !signal.aborted) setLoading(false)
+    }
+  }
+
+  async function loadTools(serverId: string, signal: AbortSignal) {
+    const isCurrent = latestRequestGuard(toolsGeneration, signal)
+    setTools(current => ({ serverId, tools: current?.serverId === serverId ? current.tools : null, loading: true, error: null }))
+    try {
+      const next = readMcpToolList(await request<unknown>(mcpPaths.tools(serverId), { signal }))
+      if (isCurrent()) setTools({ serverId, tools: next, loading: false, error: null })
+    } catch (failure) {
+      if (isCurrent()) setTools(current => ({ serverId, tools: current?.serverId === serverId ? current.tools : null, loading: false,
+        error: failureText(failure, 'The tool list could not be loaded.') }))
+    }
+  }
+
+  useEffect(() => {
+    if (!active) return
+    const controller = new AbortController()
+    lifetime.current = controller
+    void loadServers(controller.signal, true)
+    return () => { controller.abort(); lifetime.current = null; busyRef.current = false; setBusy(null) }
+    // request is a stable injected client; activation starts a new request generation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, request])
+
+  const selectedId = selection.kind === 'server' ? selection.id : null
+  useEffect(() => {
+    const signal = lifetime.current?.signal
+    if (!active || selectedId === null || !signal) return
+    void loadTools(selectedId, signal)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, selectedId])
+
+  const connecting = active && (servers?.some(server => server.status === 'connecting') ?? false)
+  useEffect(() => {
+    if (!connecting) return
+    const controller = new AbortController()
+    let first = true
+    // The first refresh would repeat the read that just reported the attempt.
+    pollWhileVisible(async () => { if (first) { first = false; return } await loadServers(controller.signal) },
+      () => MCP_STATUS_POLL_MILLISECONDS, controller.signal)
+    return () => controller.abort()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [connecting, request])
+
+  const selected = selectedId === null ? null : servers?.find(server => server.id === selectedId) ?? null
+  // A deleted or vanished server is no selection.
+  if (selection.kind === 'server' && servers !== null && selected === null) setSelection({ kind: 'none' })
+
+  function adoptServer(server: McpServer) {
+    listGeneration.current += 1
+    setServers(current => current === null ? [server]
+      : current.some(item => item.id === server.id) ? current.map(item => item.id === server.id ? server : item) : [...current, server])
+  }
+  function adoptTool(serverId: string, tool: McpTool) {
+    toolsGeneration.current += 1
+    setTools(current => current?.serverId === serverId && current.tools
+      ? { ...current, tools: current.tools.map(item => item.name === tool.name ? tool : item) } : current)
+  }
+
+  /** One registry mutation at a time; the result is shown as the page's notice or error. */
+  async function mutate<T>(key: string, action: (signal: AbortSignal) => Promise<T>, success: (value: T) => string | null,
+    failed: (failure: unknown) => string | null): Promise<T | null> {
+    const signal = lifetime.current?.signal
+    if (!signal || busyRef.current) return null
+    busyRef.current = true
+    setBusy(key); setError(null); setNotice(null)
+    try {
+      const value = await action(signal)
+      if (signal.aborted) return null
+      setNotice(success(value))
+      return value
+    } catch (failure) {
+      if (!signal.aborted) setError(failed(failure))
+      return null
+    } finally {
+      if (!signal.aborted) { busyRef.current = false; setBusy(null) }
+    }
+  }
+
+  /** Resolves with the saved server; rejects with the failure, which the form shows at the field the server named. */
+  async function saveServer(draft: McpServerDraft, saved: McpServer | null): Promise<McpServer> {
+    let rejection: unknown = new Error('The request did not complete.')
+    const result = await mutate(saved ? 'save' : 'create',
+      async signal => readMcpServer(await request<unknown>(saved ? mcpPaths.server(saved.id) : mcpPaths.servers,
+        { ...jsonRequest(mcpServerRequestBody(draft, saved), saved ? 'PUT' : 'POST'), signal })),
+      server => saved ? `${server.name}: settings saved.` : `${server.name} added. Test the connection to list its tools.`,
+      failure => {
+        rejection = failure
+        if (mcpServerErrorField(failure) !== null) return null
+        const text = failureText(failure, 'The server could not be saved.')
+        return failure instanceof ApiError && failure.status === 409 && saved
+          ? `${text} Reload the server to see its current settings before saving again.` : text
+      })
+    if (result === null) throw rejection
+    adoptServer(result)
+    if (!saved) setSelection({ kind: 'server', id: result.id })
+    return result
+  }
+
+  async function deleteServer(server: McpServer) {
+    const done = await mutate('delete', async signal => { await request<unknown>(mcpPaths.deleteServer(server), { method: 'DELETE', signal }); return true },
+      () => `${server.name} deleted.`, failure => `${failureText(failure, 'The server could not be deleted.')} Reloading current servers.`)
+    if (done) {
+      listGeneration.current += 1
+      setServers(current => current?.filter(item => item.id !== server.id) ?? null)
+      setSelection({ kind: 'none' })
+    } else if (lifetime.current) void loadServers(lifetime.current.signal)
+  }
+
+  async function connect(server: McpServer, kind: 'test' | 'refresh') {
+    const result = await mutate(kind, async signal => readMcpConnectionResult(await request<unknown>(kind === 'test' ? mcpPaths.test(server.id)
+      : mcpPaths.refresh(server.id), { ...jsonRequest({ expectedRevision: server.revision }), signal }), server.id),
+    value => kind === 'test'
+      ? value.server.status === 'connected' ? `${value.server.name}: connected, ${toolCount(listedMcpTools(value.tools).length)} listed.` : null
+      : `${value.server.name}: tool list refreshed.`,
+    failure => `${failureText(failure, kind === 'test' ? 'The connection test failed.' : 'The tool list could not be refreshed.')}`)
+    if (result) {
+      adoptServer(result.server)
+      toolsGeneration.current += 1
+      setTools({ serverId: server.id, tools: result.tools, loading: false, error: null })
+    } else if (lifetime.current) {
+      // The attempt may have changed the recorded status.
+      void loadServers(lifetime.current.signal)
+    }
+  }
+
+  async function changeTool(server: McpServer, tool: McpTool, change: { defaultEnabled: boolean } | { readOnly: boolean }) {
+    const result = await mutate(`tool:${tool.name}`, async signal => readMcpTool(await request<unknown>(mcpPaths.tool(server.id, tool.name),
+      { ...jsonRequest(change, 'PUT'), signal })), () => null,
+    failure => `${tool.name}: ${failureText(failure, 'the change was not saved.')}`)
+    if (result) adoptTool(server.id, result)
+    else if (lifetime.current) void loadTools(server.id, lifetime.current.signal)
+  }
+
+  async function approveTool(server: McpServer, tool: McpTool) {
+    const result = await mutate(`tool:${tool.name}`, async signal => readMcpTool(await request<unknown>(mcpPaths.approve(server.id, tool.name),
+      { ...jsonRequest({ pendingSha256: tool.pendingSha256 }), signal })),
+    () => `${tool.name}: the changed definition is approved; conversations that use it see it from their next turn.`,
+    failure => `${tool.name}: ${failureText(failure, 'the definition was not approved.')} Reloading the tool list.`)
+    if (result) adoptTool(server.id, result)
+    else if (lifetime.current) void loadTools(server.id, lifetime.current.signal)
+  }
+
+  const choose = (next: Selection) => {
+    setSelection(next); setNotice(null); setError(null); onSelect()
+  }
+  const messages = <>
+    {error && <p className="error" role="alert">{error}</p>}
+    {notice && <p className="workspace-success" role="status">{notice}</p>}
+  </>
+
+  const rail = <>
+    <button className="rail-action" onClick={() => choose({ kind: 'add' })} type="button">
+      <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
+      <span><strong>Add server</strong><small>Connect a remote MCP server</small></span>
+      <span className="row-arrow" aria-hidden="true">›</span>
+    </button>
+    <div className="provider-rail-list settings-registry-list" aria-busy={loading}>
+      {loading && <p className="muted" role="status">Loading MCP servers…</p>}
+      {!loading && loadError && servers === null && <p className="error" role="alert">{loadError}</p>}
+      {!loading && servers?.length === 0 && <p className="muted">No MCP servers yet.</p>}
+      {servers?.map(server => <article className={`provider-rail-card ${selectedId === server.id ? 'selected' : ''}`} key={server.id}>
+        <button aria-current={selectedId === server.id ? 'true' : undefined} className="provider-card-select" onClick={() => choose({ kind: 'server', id: server.id })} type="button">
+          <span><strong>{server.name}</strong><small>{host(server.url)}</small></span>
+          <span className={`status-chip ${mcpStatusTone(server.status)}`}>{mcpStatusLabel(server.status)}</span>
+        </button>
+        <div className="provider-badges">
+          <span>{mcpTransportLabels[server.transport]}</span>
+          {server.defaultEnabled && <span>On by default</span>}
+          {server.allowPrivateNetwork && <span>Private network</span>}
+        </div>
+      </article>)}
+    </div>
+  </>
+
+  const busyAny = busy !== null
+  const detail = <div className="settings-group mcp-settings">
+    {loadError && servers !== null && <p className="error" role="alert">Servers could not be refreshed: {loadError}</p>}
+    {messages}
+    {selection.kind === 'none' && <McpIntroduction servers={servers} loading={loading} onAdd={() => choose({ kind: 'add' })}
+      onReload={() => { if (lifetime.current) void loadServers(lifetime.current.signal, true) }} />}
+    {selection.kind === 'add' && <McpServerForm busy={busyAny} key="new" onCancel={() => choose({ kind: 'none' })}
+      onSave={draft => saveServer(draft, null)} saved={null} />}
+    {selected && <>
+      <McpServerStatus busy={busy} onConnect={kind => void connect(selected, kind)} server={selected} />
+      <McpToolList busy={busy} onApprove={tool => void approveTool(selected, tool)} onChange={(tool, change) => void changeTool(selected, tool, change)}
+        onReload={() => { if (lifetime.current) void loadTools(selected.id, lifetime.current.signal) }} server={selected}
+        state={tools?.serverId === selected.id ? tools : null} />
+      <McpServerForm busy={busyAny} key={selected.id} onSave={draft => saveServer(draft, selected)} saved={selected}
+        onReload={() => { if (lifetime.current) void loadServers(lifetime.current.signal) }} />
+      <section aria-labelledby="mcp-server-delete-title" className={`${workspaceClasses.surface} mcp-danger`}>
+        <WorkspaceSurfaceHeader title="Delete server" titleId="mcp-server-delete-title"
+          description="Removes the server, its stored credential and its tools from every conversation." />
+        <div className="settings-actions">
+          <ConfirmButton className="danger" confirmLabel="Confirm deletion" disabled={busyAny} label={`Delete ${selected.name}`}
+            message={`Delete ${selected.name}? Its tools disappear from every conversation from the next turn and its stored credential is deleted. Past transcripts keep their tool calls.`}
+            onConfirm={() => void deleteServer(selected)}>Delete server</ConfirmButton>
+        </div>
+      </section>
+    </>}
+  </div>
+
+  return children({
+    count: servers?.length ?? 0,
+    rail,
+    detail,
+    title: selection.kind === 'add' ? 'Add MCP server' : selected?.name ?? 'MCP servers',
+    description: selection.kind === 'add' ? 'Connect a remote MCP server; its tools become available to your agents.'
+      : selected ? selected.url : 'Remote MCP servers whose tools your agents can use, server by server and tool by tool.',
+  })
+}
+
+function McpIntroduction({ servers, loading, onAdd, onReload }: {
+  servers: McpServer[] | null; loading: boolean; onAdd: () => void; onReload: () => void
+}) {
+  return <section aria-labelledby="mcp-intro-title" className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader title="MCP servers" titleId="mcp-intro-title" meta="Tool servers"
+      actions={<><button type="button" disabled={loading} onClick={onReload}>Reload</button>
+        <button className="primary-button" type="button" onClick={onAdd}>Add server</button></>} />
+    <p>Harness connects from its own server to remote MCP servers (Streamable HTTP, or legacy SSE) and offers their tools to your agents as
+      ordinary tools. Nothing runs locally, and credentials never reach a sandbox.</p>
+    <p className="muted">Each conversation chooses its servers and tools in the <strong>MCP</strong> control of its header; these settings decide what new
+      conversations start with. Tool descriptions and results come from a third party and are treated as untrusted data. Deny rules and
+      Plan mode apply as for every tool, and a changed tool definition waits here for your approval.</p>
+    {servers !== null && servers.length > 0 && <p className="muted">{servers.length} server{servers.length === 1 ? '' : 's'} configured. Choose one to see its status and tools.</p>}
+  </section>
+}
+
+function McpServerStatus({ server, busy, onConnect }: {
+  server: McpServer; busy: string | null; onConnect: (kind: 'test' | 'refresh') => void
+}) {
+  return <section aria-labelledby="mcp-status-title" className={workspaceClasses.surface} aria-busy={busy === 'test' || busy === 'refresh'}>
+    <WorkspaceSurfaceHeader title="Connection" titleId="mcp-status-title"
+      description="Tests and refreshes use the saved settings. Save changes first."
+      meta={<span className={`status-chip ${mcpStatusTone(server.status)}`}>{mcpStatusLabel(server.status)}</span>}
+      actions={<>
+        <button type="button" disabled={busy !== null} onClick={() => onConnect('test')}>{busy === 'test' ? 'Testing…' : 'Test connection'}</button>
+        <button type="button" disabled={busy !== null} onClick={() => onConnect('refresh')}>{busy === 'refresh' ? 'Refreshing…' : 'Refresh tools'}</button>
+      </>} />
+    {(busy === 'test' || busy === 'refresh') && <p className="muted" role="status">{busy === 'test' ? 'Connecting and listing tools…' : 'Listing tools…'}</p>}
+    {server.status === 'failed' && <p className="error">{server.lastError ?? 'The last connection attempt failed.'}</p>}
+    {server.status === 'sign_in_required' && <p className="storage-warning">This server needs sign-in{server.lastError ? `: ${server.lastError}` : '.'}
+      {server.authKind === 'oauth' ? ' Sign-in with OAuth arrives in a later update.' : ' Check its credential below.'}</p>}
+    {server.status === 'disabled' && <p className="muted">Disabled{server.lastError ? `: ${server.lastError}` : '.'} Test the connection to reconnect it.</p>}
+    {server.status === null && <p className="muted">Not contacted yet. Test the connection to list its tools.</p>}
+    <dl className="provider-detail-grid mcp-facts">
+      <div><dt>Last checked</dt><dd>{server.lastCheckedAt ? when(server.lastCheckedAt) : 'Never'}</dd></div>
+      <div><dt>Protocol</dt><dd>{server.protocolEra ?? 'Not negotiated yet'}</dd></div>
+      <div><dt>Server</dt><dd>{server.serverInfo ? `${server.serverInfo.title ?? server.serverInfo.name} ${server.serverInfo.version}` : 'Unknown'}</dd></div>
+      <div><dt>Transport</dt><dd>{mcpTransportLabels[server.transport]}</dd></div>
+    </dl>
+    {server.instructions && <details className="mcp-details">
+      <summary>Server instructions <small>third-party text, given to the model as untrusted</small></summary>
+      <KeyboardScrollable as="pre" className="mcp-code" label={`${server.name} instructions`}>{server.instructions}</KeyboardScrollable>
+    </details>}
+  </section>
+}
+
+function McpToolList({ server, state, busy, onChange, onApprove, onReload }: {
+  server: McpServer
+  state: ToolsState | null
+  busy: string | null
+  onChange: (tool: McpTool, change: { defaultEnabled: boolean } | { readOnly: boolean }) => void
+  onApprove: (tool: McpTool) => void
+  onReload: () => void
+}) {
+  const all = state?.tools ?? null
+  const tools = all ? listedMcpTools(all) : null
+  const removed = all && tools ? all.length - tools.length : 0
+  const defaults = tools ? mcpDefaultTotals(tools) : null
+  const pending = tools?.filter(tool => tool.pendingDefinition !== null).length ?? 0
+  return <section aria-labelledby="mcp-tools-title" className={workspaceClasses.surface} aria-busy={state?.loading ?? true}>
+    <WorkspaceSurfaceHeader title="Tools" titleId="mcp-tools-title"
+      description={tools ? `${toolCount(tools.length)} advertised · ${toolCount(defaults!.enabledTools)} on by default (${approximateTokens(defaults!.tokenEstimate)})` : undefined}
+      meta={pending > 0 ? <span className="tone-badge tone-warning">{pending} awaiting approval</span> : undefined}
+      actions={<button type="button" disabled={state?.loading ?? true} onClick={onReload}>Reload</button>} />
+    {state?.loading && <p className="muted" role="status">Loading tools…</p>}
+    {state?.error && <p className="error" role="alert">{state.error}</p>}
+    {pending > 0 && <p className="storage-warning">The server changed {pending === 1 ? 'a tool definition' : `${pending} tool definitions`}. Conversations keep
+      using the approved definition until you review the change and approve it.</p>}
+    {tools && tools.length === 0 && <p className="muted">No tools listed yet. Test the connection or refresh the tools.</p>}
+    {tools && tools.length > 0 && <p className="muted">Tools discovered later start off everywhere. “On by default” applies to new conversations only;
+      each conversation keeps its own selection.</p>}
+    {tools && tools.length > 0 && <ul className="mcp-tool-list" aria-label={`${server.name} tools`}>
+      {tools.map(tool => <McpToolRow busy={busy} key={tool.name} onApprove={() => onApprove(tool)} onChange={change => onChange(tool, change)}
+        server={server} tool={tool} />)}
+    </ul>}
+    {removed > 0 && <p className="muted">{removed} tool{removed === 1 ? '' : 's'} the server no longer lists {removed === 1 ? 'is' : 'are'} hidden and never offered to the model.</p>}
+  </section>
+}
+
+const LONG_DESCRIPTION = 240
+
+function McpToolRow({ server, tool, busy, onChange, onApprove }: {
+  server: McpServer
+  tool: McpTool
+  busy: string | null
+  onChange: (change: { defaultEnabled: boolean } | { readOnly: boolean }) => void
+  onApprove: () => void
+}) {
+  const id = useId()
+  const [expanded, setExpanded] = useState(false)
+  const description = tool.description ?? ''
+  const long = description.length > LONG_DESCRIPTION || description.includes('\n')
+  const disabled = busy !== null
+  const hintedReadOnly = tool.annotations?.readOnlyHint === true
+  return <li className="mcp-tool" aria-labelledby={`${id}-name`}>
+    <div className="mcp-tool-heading">
+      <span className="mcp-tool-name" id={`${id}-name`}><code>{tool.name}</code>{tool.title && <span>{tool.title}</span>}</span>
+      <span className="mcp-tool-badges">
+        {tool.pendingDefinition && <span className="tone-badge tone-warning">Changed · awaiting approval</span>}
+        {tool.schemaError && <span className="tone-badge tone-danger">Not offered</span>}
+        {tool.readOnly && <span className="tone-badge tone-info">Read-only</span>}
+        <span className="mcp-token-estimate">{approximateTokens(tool.tokenEstimate)}</span>
+      </span>
+    </div>
+    {tool.harnessName && <p className="mcp-tool-meta">The model sees <code>{tool.harnessName}</code></p>}
+    {tool.schemaError && <p className="error">This tool is never offered to the model: {tool.schemaError}</p>}
+    {description && <div className="mcp-tool-description">
+      <p className={long && !expanded ? 'clamped' : undefined} id={`${id}-description`}>{description}</p>
+      {long && <button aria-controls={`${id}-description`} aria-expanded={expanded} className="link-button" onClick={() => setExpanded(!expanded)}
+        type="button">{expanded ? 'Show less' : 'Show full description'}</button>}
+    </div>}
+    <fieldset className="mcp-tool-toggles" disabled={disabled}>
+      <legend className="visually-hidden">{tool.name} settings</legend>
+      <Check checked={tool.defaultEnabled} help="Checked in new conversations while the server is on." id={`${id}-default`}
+        label="On by default" onChange={defaultEnabled => onChange({ defaultEnabled })} />
+      <Check checked={tool.readOnly} id={`${id}-read-only`} label="Read-only (usable in Plan mode)" onChange={readOnly => onChange({ readOnly })}
+        help={<>Plan mode refuses MCP tools that are not marked read-only.{hintedReadOnly && !server.trustAnnotations && !tool.readOnly
+          && <> The server says this tool is read-only; that hint is used only when you trust its annotations.</>}</>} />
+    </fieldset>
+    <details className="mcp-details">
+      <summary>Input schema</summary>
+      <KeyboardScrollable as="pre" className="mcp-code" label={`${tool.name} input schema`}>{JSON.stringify(tool.inputSchema, null, 2)}</KeyboardScrollable>
+      {tool.outputSchema && <><p className="mcp-details-label">Output schema</p>
+        <KeyboardScrollable as="pre" className="mcp-code" label={`${tool.name} output schema`}>{JSON.stringify(tool.outputSchema, null, 2)}</KeyboardScrollable></>}
+      {tool.annotations && <><p className="mcp-details-label">Annotations (hints from the server)</p>
+        <KeyboardScrollable as="pre" className="mcp-code" label={`${tool.name} annotations`}>{JSON.stringify(tool.annotations, null, 2)}</KeyboardScrollable></>}
+    </details>
+    {tool.pendingDefinition && <details className="mcp-details mcp-pending" open>
+      <summary>Review the changed definition</summary>
+      <p className="muted">Lines marked − are the approved definition the model sees now; lines marked + are what the server advertises instead.</p>
+      <div className="mcp-definition-diff"><FileDiffView diff={mcpDefinitionDiff(tool, tool.pendingDefinition)} label={`${tool.name} definition changes`} /></div>
+      <div className="settings-actions">
+        <ConfirmButton confirmLabel="Confirm approval" disabled={disabled} label={`Approve the changed definition of ${tool.name}`}
+          message={`Approve the new definition of ${tool.name}? Conversations that use it are offered the new definition from their next turn.`}
+          onConfirm={onApprove}>Approve change</ConfirmButton>
+      </div>
+    </details>}
+  </li>
+}
+
+/** One labelled form control with its error and help text kept out of its accessible name. */
+function Field({ id, label, error, help, children }: {
+  id: string; label: ReactNode; error?: string | undefined; help?: ReactNode; children: (described: {
+    id: string; 'aria-describedby': string | undefined; 'aria-invalid': true | undefined }) => ReactNode
+}) {
+  const described = [error ? `${id}-error` : null, help ? `${id}-help` : null].filter(Boolean).join(' ') || undefined
+  return <div className="mcp-field">
+    <label htmlFor={id}>{label}</label>
+    {children({ id, 'aria-describedby': described, 'aria-invalid': error ? true : undefined })}
+    {error && <span className="field-error" id={`${id}-error`}>{error}</span>}
+    {help && <small id={`${id}-help`}>{help}</small>}
+  </div>
+}
+
+/** A checkbox whose name is its short label; the explanation is its description. */
+function Check({ id, label, help, checked, onChange, invalid }: {
+  id: string; label: string; help: ReactNode; checked: boolean; onChange: (checked: boolean) => void; invalid?: boolean
+}) {
+  return <div className="mcp-check">
+    <input aria-describedby={`${id}-help`} aria-invalid={invalid || undefined} checked={checked} id={id} type="checkbox"
+      onChange={event => onChange(event.target.checked)} />
+    <div><label htmlFor={id}>{label}</label><small id={`${id}-help`}>{help}</small></div>
+  </div>
+}
+
+function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
+  saved: McpServer | null
+  busy: boolean
+  /** Resolves with the saved server, or rejects with the request failure. */
+  onSave: (draft: McpServerDraft) => Promise<McpServer>
+  onCancel?: () => void
+  onReload?: () => void
+}) {
+  const id = useId()
+  const [base, setBase] = useState(saved)
+  const [draft, setDraft] = useState<McpServerDraft>(() => saved ? mcpServerDraft(saved) : emptyMcpServerDraft())
+  const [errors, setErrors] = useState<McpServerDraftErrors>({})
+  const [submitted, setSubmitted] = useState(false)
+  const dirty = base === null || mcpServerDraftChanged(draft, base)
+  // A newer saved server replaces an unchanged form; a changed form keeps its draft and reports the newer revision.
+  if (saved !== null && saved !== base && !(base !== null && mcpServerDraftChanged(draft, base))) {
+    setBase(saved); setDraft(mcpServerDraft(saved))
+  }
+  const stale = saved !== null && base !== null && saved.revision !== base.revision
+  const set = (change: Partial<McpServerDraft>) => {
+    const next = { ...draft, ...change }
+    setDraft(next)
+    if (submitted) setErrors(validateMcpServerDraft(next, base))
+  }
+  const action = mcpEffectiveCredentialAction(draft, base)
+  const storedForKind = base !== null && base.credential.configured && base.authKind === draft.authKind
+  const field = (name: McpServerField) => `${id}-${name}`
+
+  async function submit() {
+    setSubmitted(true)
+    const found = validateMcpServerDraft(draft, base)
+    setErrors(found)
+    if (Object.keys(found).length > 0) {
+      window.requestAnimationFrame(() => document.querySelector<HTMLElement>(`[data-mcp-form="${CSS.escape(id)}"] [aria-invalid="true"]`)?.focus())
+      return
+    }
+    const submittedDraft = draft
+    // Secrets are write-only: the typed values leave the page with the request, whatever its outcome.
+    setDraft(current => ({ ...current, token: '', headers: current.headers.map(header => ({ ...header, value: '' })) }))
+    try {
+      const result = await onSave(submittedDraft)
+      setBase(result); setDraft(mcpServerDraft(result)); setSubmitted(false); setErrors({})
+    } catch (failure) {
+      const name = mcpServerErrorField(failure)
+      if (name) {
+        setErrors({ [name]: failureText(failure, 'The server refused this value.') })
+        window.requestAnimationFrame(() => document.getElementById(field(name))?.focus())
+      }
+    }
+  }
+
+  const titleId = `${id}-title`
+  const headersLegendId = `${id}-headers`
+  return <section aria-labelledby={titleId} className={workspaceClasses.surface}>
+    <WorkspaceSurfaceHeader title={saved ? 'Server settings' : 'New MCP server'} titleId={titleId}
+      description={saved ? `Revision ${saved.revision} · updated ${when(saved.updatedAt)}` : 'Remote servers only: Harness connects to an existing MCP server; it runs none itself.'} />
+    {stale && <p className="storage-warning" role="status">This server changed after you started editing (revision {saved!.revision}), so saving will be refused.
+      {' '}<button className="link-button" type="button" onClick={() => { setBase(saved); setDraft(mcpServerDraft(saved!)); setErrors({}); onReload?.() }}>Discard your changes and load it</button></p>}
+    <form className="settings-form mcp-server-form" data-mcp-form={id} noValidate onSubmit={event => { event.preventDefault(); void submit() }}>
+      <fieldset className="settings-timeouts" disabled={busy}>
+        <legend>Connection</legend>
+        {saved ? <div className="mcp-fixed-name"><span>Name and tool prefix</span><code>{saved.name}</code>
+          <small>Every tool of this server reaches the model as <code>{saved.name}__<em>tool</em></code>. The name cannot change; add a new server to use another prefix.</small></div>
+          : <Field error={errors.name} id={field('name')} label="Name" help={<>Lowercase letters, digits and hyphens. It becomes the tool prefix: the model sees
+            this server’s <code>search</code> tool as <code>{draft.name || 'name'}__search</code>. It cannot be changed later.</>}>
+            {props => <input {...props} autoCapitalize="none" autoComplete="off" maxLength={32} required spellCheck={false} value={draft.name}
+              onChange={event => set({ name: event.target.value })} />}
+          </Field>}
+        <Field error={errors.url} id={field('url')} label="URL" help="The server’s MCP endpoint. Do not put tokens in the URL; use the authentication below.">
+          {props => <input {...props} autoCapitalize="none" autoComplete="off" inputMode="url" maxLength={2048} placeholder="https://mcp.example.com/mcp"
+            required spellCheck={false} type="url" value={draft.url} onChange={event => set({ url: event.target.value })} />}
+        </Field>
+        <div className="mcp-field">
+          <span id={`${id}-transport`}>Transport</span>
+          <SegmentedControl className="mcp-transport" label="Transport" onChange={transport => set({ transport })} disabled={busy}
+            options={mcpTransports.map(value => ({ value, label: mcpTransportLabels[value] }))} value={draft.transport} />
+          {errors.transport && <span className="field-error">{errors.transport}</span>}
+          <small>{draft.transport === 'auto' ? 'Streamable HTTP, falling back to the legacy HTTP+SSE transport when the server only offers that.'
+            : draft.transport === 'streamable_http' ? 'Streamable HTTP only (current MCP servers).' : 'The legacy HTTP+SSE transport only (older servers).'}</small>
+        </div>
+      </fieldset>
+      <fieldset className="settings-timeouts" disabled={busy}>
+        <legend>Authentication</legend>
+        <Field error={errors.authKind} id={field('authKind')} label="Method" help={draft.authKind === 'none'
+          ? `Requests carry no credential.${base?.credential.configured ? ' Saving removes the stored credential.' : ''}` : undefined}>
+          {props => <select {...props} value={draft.authKind} onChange={event => set({ authKind: event.target.value as McpAuthKind })}>
+            <option value="none">None</option>
+            <option value="headers">Static headers</option>
+            <option value="bearer">Bearer token</option>
+            <option value="oauth">OAuth sign-in</option>
+          </select>}
+        </Field>
+        {draft.authKind === 'oauth' && <p className="storage-warning mcp-oauth-note">Sign-in arrives in a later update. Until then this server shows
+          {' '}<strong>Sign-in required</strong> and its tools cannot be used.{base?.credential.configured ? ' Saving removes the stored credential.' : ''}</p>}
+        {mcpAuthNeedsSecret(draft.authKind) && <>
+          {storedForKind && <div className="mcp-credential-actions" role="radiogroup" aria-labelledby={`${id}-stored`}>
+            <p className="muted" id={`${id}-stored`}>{draft.authKind === 'bearer' ? 'A bearer token is stored.' : `Stored headers: ${base!.credential.headerNames.join(', ')}.`}
+              {' '}Values are write-only and never shown.</p>
+            {(['keep', 'replace', 'remove'] as const).map((value: McpCredentialAction) => <label className="checkbox-label" key={value}>
+              <input checked={draft.credentialAction === value} name={`${id}-credential`} type="radio" onChange={() => set({ credentialAction: value })} />
+              <span>{value === 'keep' ? 'Keep it' : value === 'replace' ? 'Replace it' : 'Remove it'}</span></label>)}
+            {draft.credentialAction === 'remove' && <small>The server is then contacted without a credential.</small>}
+          </div>}
+          {!storedForKind && base?.credential.configured && <small>The stored credential belongs to the previous method and is replaced.</small>}
+          {action === 'replace' && draft.authKind === 'bearer' && <Field error={errors.credential} id={field('credential')}
+            label={storedForKind ? 'New bearer token' : 'Bearer token'}
+            help={<>Sent as <code>Authorization: Bearer …</code>. Stored encrypted; never shown again, logged or given to the model.</>}>
+            {props => <input {...props} autoCapitalize="none" autoComplete="new-password" maxLength={MCP_MAX_SECRET} spellCheck={false} type="password"
+              value={draft.token} onChange={event => set({ token: event.target.value })} />}
+          </Field>}
+          {action === 'replace' && draft.authKind === 'headers' && <fieldset aria-describedby={[errors.credential ? `${field('credential')}-error` : null, `${id}-headers-help`].filter(Boolean).join(' ')}
+            className="mcp-headers">
+            <legend id={headersLegendId}>{storedForKind ? 'New headers (replace all stored headers)' : 'Headers'}</legend>
+            {draft.headers.map((header, index) => <div className="mcp-header-row" key={index}>
+              <div className="mcp-field"><label htmlFor={index === 0 ? field('credential') : `${id}-header-${index}-name`}>Name</label>
+                <input aria-invalid={errors.credential ? true : undefined} autoCapitalize="none" autoComplete="off" id={index === 0 ? field('credential') : `${id}-header-${index}-name`}
+                  maxLength={MCP_MAX_HEADER_NAME} placeholder="X-Api-Key" spellCheck={false} value={header.name}
+                  onChange={event => set({ headers: draft.headers.map((item, position) => position === index ? { ...item, name: event.target.value } : item) })} /></div>
+              <div className="mcp-field"><label htmlFor={`${id}-header-${index}-value`}>Value</label>
+                <input aria-invalid={errors.credential ? true : undefined} autoCapitalize="none" autoComplete="new-password" id={`${id}-header-${index}-value`}
+                  maxLength={MCP_MAX_SECRET} spellCheck={false} type="password" value={header.value}
+                  onChange={event => set({ headers: draft.headers.map((item, position) => position === index ? { ...item, value: event.target.value } : item) })} /></div>
+              <button aria-label={`Remove header ${index + 1}`} className="secondary-button" disabled={draft.headers.length === 1} type="button"
+                onClick={() => set({ headers: draft.headers.filter((_, position) => position !== index) })}>Remove</button>
+            </div>)}
+            <button className="secondary-button" type="button" onClick={() => set({ headers: [...draft.headers, { name: '', value: '' }] })}>Add header</button>
+            {errors.credential && <span className="field-error" id={`${field('credential')}-error`}>{errors.credential}</span>}
+            <small id={`${id}-headers-help`}>Sent with every request. Values are stored encrypted and never shown again, logged or given to the model.</small>
+          </fieldset>}
+        </>}
+      </fieldset>
+      <fieldset className="settings-timeouts" disabled={busy}>
+        <legend>Network, trust and defaults</legend>
+        <Check checked={draft.allowPrivateNetwork} help="For a server on your LAN or this host (also allows plain http://)." id={field('allowPrivateNetwork')}
+          invalid={Boolean(errors.allowPrivateNetwork)} label="Allow private network address" onChange={allowPrivateNetwork => set({ allowPrivateNetwork })} />
+        {errors.allowPrivateNetwork && <span className="field-error">{errors.allowPrivateNetwork}</span>}
+        {draft.allowPrivateNetwork && <p className="storage-warning mcp-risk-note" role="note">Risk: Harness will then send requests from its own server to
+          private and loopback addresses, including services that are not meant to be reachable from outside. Only allow this for a
+          server you run and trust; a hostname that later resolves elsewhere is followed as well.</p>}
+        <Check checked={draft.trustAnnotations} id={`${id}-trust`} label="Trust this server’s annotations" onChange={trustAnnotations => set({ trustAnnotations })}
+          help={<>Pre-fills “Read-only” from the server’s own <code>readOnlyHint</code> for tools it lists. Annotations are claims by the server, not
+            guarantees; leave this off unless you trust it.</>} />
+        <Check checked={draft.defaultEnabled} id={`${id}-default`} label="Server on by default in new conversations" onChange={defaultEnabled => set({ defaultEnabled })}
+          help="New conversations start with this server on and its “On by default” tools checked. Existing conversations keep their own selection." />
+      </fieldset>
+      <fieldset className="settings-timeouts mcp-limits" disabled={busy}>
+        <legend>Limits</legend>
+        <Field error={errors.connectTimeoutSeconds} help="Seconds to connect and list tools." id={field('connectTimeoutSeconds')} label="Connection timeout (seconds)">
+          {props => <input {...props} inputMode="numeric" value={draft.connectTimeoutSeconds} onChange={event => set({ connectTimeoutSeconds: event.target.value })} />}
+        </Field>
+        <Field error={errors.callTimeoutSeconds} id={field('callTimeoutSeconds')} label="Call timeout (seconds)"
+          help={`One tool call may take 1–${MCP_MAX_CALL_TIMEOUT_SECONDS} seconds. Progress from the server can extend it up to a hard maximum.`}>
+          {props => <input {...props} inputMode="numeric" value={draft.callTimeoutSeconds} onChange={event => set({ callTimeoutSeconds: event.target.value })} />}
+        </Field>
+        <Field error={errors.resultModelBytes} id={field('resultModelBytes')} label="Result size shown to the model (bytes)"
+          help={`${/^\d+$/.test(draft.resultModelBytes) && Number(draft.resultModelBytes) > 0 ? `${compactByteCount(Number(draft.resultModelBytes))} of each result goes into the conversation; ` : ''}the full result is saved to a file the agent can read.`}>
+          {props => <input {...props} inputMode="numeric" value={draft.resultModelBytes} onChange={event => set({ resultModelBytes: event.target.value })} />}
+        </Field>
+      </fieldset>
+      <div className="settings-actions">
+        <button disabled={busy || (saved !== null && !dirty)} type="submit">{saved ? 'Save changes' : 'Add server'}</button>
+        {saved && <button disabled={busy || !dirty} type="button" onClick={() => { setDraft(mcpServerDraft(base ?? saved)); setErrors({}); setSubmitted(false) }}>Discard changes</button>}
+        {onCancel && <button disabled={busy} type="button" onClick={onCancel}>Cancel</button>}
+      </div>
+    </form>
+  </section>
+}

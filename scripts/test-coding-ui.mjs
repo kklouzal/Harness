@@ -428,6 +428,13 @@ async function route(state, request) {
   const conversationMatch = /^\/api\/conversations\/([^/]+)\/(.+)$/.exec(p)
   if (conversationMatch) {
     const [, id, tail] = conversationMatch
+    // The conversation's MCP selection (McpConversationControl); a subagent child shows its parent's, read-only.
+    if (tail === 'mcp' && method === 'GET') {
+      const child = Object.values(childConversations).includes(id)
+      return json({ readOnly: child, totals: { enabledTools: 1, tokenEstimate: 900 }, servers: [{ serverId: uuid(201), name: 'github',
+        status: 'connected', lastError: null, enabled: true, tools: [{ name: 'search_issues', harnessName: 'github__search_issues', title: 'Search issues',
+          description: 'Searches issues.', enabled: true, readOnly: true, tokenEstimate: 900, pending: false, unavailableReason: null }] }] })
+    }
     if (tail === 'commands' && method === 'POST') {
       body()
       await state.commandGate
@@ -684,6 +691,11 @@ try {
       await emitState(created, agentA)
       await page.locator('.coding-bar').getByText('harness/fix-the-build-1000').waitFor()
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Fix the build' }).waitFor()
+    })
+    await check('a coding conversation header carries the MCP control beside Provider, Model and Thinking', async () => {
+      const control = page.locator('.conversation-mcp-button')
+      await control.getByText('1 tool · ~900 tokens').waitFor()
+      assert.equal(await control.evaluate(element => element.previousElementSibling?.getAttribute('for')), 'conversation-thinking')
     })
     await check('a project is cloned from GitHub with a write-only token', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
@@ -1608,6 +1620,16 @@ try {
       await page.waitForTimeout(300)
       assert.deepEqual(state.requests.slice(requestsBefore).map(item => item.path)
         .filter(path => Object.values(childConversations).some(id => path.includes(id))), [], 'no child reads for a list update')
+    })
+    await check('subagents: the shown child’s MCP panel is its parent’s selection, read-only', async () => {
+      await page.locator('.conversation-mcp-button').click()
+      const dialog = page.getByRole('dialog', { name: 'MCP tools' })
+      await dialog.getByText('Subagents inherit the parent conversation’s MCP selection; change it from the parent conversation.').waitFor()
+      assert.ok(state.requests.some(item => item.path === `/api/conversations/${childConversations.running}/mcp`), 'the child conversation is read')
+      assert.equal(await dialog.getByRole('switch', { name: 'github' }).isDisabled(), true)
+      assert.equal(await dialog.getByRole('button', { name: 'Save' }).count(), 0)
+      await dialog.getByRole('button', { name: 'Close', exact: true }).click()
+      await dialog.waitFor({ state: 'detached' })
     })
     await check('subagents: Back to Main restores the conversation and composer and closes the child stream', async () => {
       await page.getByRole('button', { name: 'Back to Main' }).click()

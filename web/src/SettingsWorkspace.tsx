@@ -103,6 +103,10 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
     title: 'Channels',
     description: 'External accounts, authentication, and default-deny routing.',
   },
+  mcp: {
+    title: 'MCP servers',
+    description: 'Remote MCP servers whose tools your agents can use.',
+  },
   runtime: {
     title: 'Runtime',
     description: 'Context allocation and native command limits.',
@@ -1049,9 +1053,10 @@ function useSettingsController({
 
   function openSettingsRegistry(registry: SettingsRegistry) {
     setSettingsRegistry(registry)
-    if (registry === 'channels') {
-      openSettingsSection('channels')
-    } else if (settingsSection === 'channels') {
+    // Channels and MCP servers each have their own detail section; Providers show in Connections.
+    if (registry === 'channels' || registry === 'mcp') {
+      openSettingsSection(registry)
+    } else if (settingsSection === 'channels' || settingsSection === 'mcp') {
       openSettingsSection('connections')
     }
   }

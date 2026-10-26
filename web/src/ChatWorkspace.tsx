@@ -106,6 +106,7 @@ import {
 import { providerSupportsPurpose, type ProviderPluginDescriptor, type ProviderRecord } from './providerRegistry.ts'
 import {
   canonicalReasoningEffort,
+  conversationSelectionLockedNote,
   decodeProviderModelCatalog,
   deriveProviderSelection,
   providerModelLabel,
@@ -119,6 +120,7 @@ import {
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
 import { SegmentedControl, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
+import { McpConversationControl } from './McpConversationPanel.tsx'
 import type {
   Agent,
   Attachment,
@@ -401,6 +403,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [commandCatalog] = useState(() => createCommandCatalog(api))
   const commandSubmissionsRef = useRef(new Set<string>())
   const [commandNotice, setCommandNotice] = useState<CommandNotice | null>(null)
+  // Bumped by every /mcp result: the header's MCP control then re-reads the selection (MCP-DESIGN.md: the
+  // conversation stream does not carry it).
+  const [mcpRefreshKey, setMcpRefreshKey] = useState(0)
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [execJobsOpen, setExecJobsOpen] = useState(false)
   const [execJobs, setExecJobs] = useState<ExecJob[]>([])
@@ -2214,6 +2219,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         return
       }
       if (result.conversation?.id === conversationId) applyConversationProviderSelection(conversationId, result.conversation)
+      if (result.command === 'mcp') setMcpRefreshKey(key => key + 1)
       if (result.outcome === 'conversation' && result.conversation) {
         // A template may name another agent, so the response chooses the agent to open.
         openCreatedConversation({ agentId: result.conversation.agentId, explicitNavigationGeneration }, result.conversation)
@@ -3099,6 +3105,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 {selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
               </select>
             </label>
+            <McpConversationControl conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
+              locked={Boolean(activeRun) || queuedTurns.length > 0} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
               {cancellingRunId === activeRun.id ? 'Cancelling…' : 'Cancel run'}
             </button>}
@@ -3128,7 +3136,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {conversationProviderError && <p className="provider-switch-error" id="conversation-provider-error" role="alert">{conversationProviderError}</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
-        {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">Conversation selection is locked while queued or running work exists.</p>}
+        {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">{conversationSelectionLockedNote}</p>}
         {selectedConversation && !shownSubagent && goalLedger && <GoalLedgerInspector
           conversationId={selectedConversation.id} goalLedger={goalLedger} />}
         {selectedConversation && !shownSubagent && conciseLatestRunStatus && (

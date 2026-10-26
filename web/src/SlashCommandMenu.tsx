@@ -10,7 +10,7 @@ import {
   type CommandListing,
   type CommandNotice,
 } from './slashCommands.ts'
-import { MessageBody } from './messageBody.ts'
+import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 
 type ListingRead = { conversationId: string; listing: CommandListing | null; error: string | null }
 
@@ -190,8 +190,9 @@ export function SlashCommandNotice({ notice, dismiss }: { notice: CommandNotice;
     </div>
     <button aria-label="Dismiss side answer" onClick={dismiss} type="button">Dismiss</button>
   </div>
+  // A long reply (such as an /mcp listing) scrolls inside the notice, by keyboard as well.
   return <div className={`slash-command-notice ${notice.tone}`} role="status">
-    <p>{notice.text}</p>
+    <KeyboardScrollable as="div" className="slash-command-notice-text" contentKey={notice.text} label="Command result">{notice.text}</KeyboardScrollable>
     {!notice.pending && <button aria-label="Dismiss command result" onClick={dismiss} type="button">Dismiss</button>}
   </div>
 }

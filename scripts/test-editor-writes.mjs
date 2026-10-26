@@ -281,6 +281,8 @@ async function scenario(name, view, body, configure = () => {}) {
       if (tail === 'context-estimate') return json({ contextMaximum: 131072, promptTokens: 100,
         currentPromptTokens: 100, candidateMessageTokens: 0, availableTokens: 130972 })
       if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: ids.conversation })
+      // The header's MCP control reads the conversation's (here empty) MCP selection.
+      if (tail === 'mcp' && method === 'GET') return json({ readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } })
     }
     // Channels offers coding projects for a binding (none here).
     if (p === '/api/projects' && method === 'GET') return json([])

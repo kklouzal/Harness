@@ -75,7 +75,7 @@ test('normalizes empty persisted identifiers to no selection', () => {
 
 
 test('Channel Bindings restores independently of the Settings registry', () => {
-  for (const registry of ['providers', 'channels'] as const) {
+  for (const registry of ['providers', 'channels', 'mcp'] as const) {
     const value: WorkspaceNavigation = { ...navigation, view: 'channel-bindings', settingsRegistry: registry }
     const storage = storageWith(null)
     writeWorkspaceNavigation(storage, value)
@@ -91,7 +91,7 @@ test('the Commands settings section persists and restores', () => {
 })
 
 test('every Settings section restores, including owner-wide tool services', () => {
-  for (const section of ['connections', 'channels', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs'] as const) {
+  for (const section of ['connections', 'channels', 'mcp', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs'] as const) {
     const value: WorkspaceNavigation = { ...navigation, view: 'settings', settingsSection: section }
     const storage = storageWith(null)
     writeWorkspaceNavigation(storage, value)
