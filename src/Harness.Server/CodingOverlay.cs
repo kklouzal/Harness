@@ -3,7 +3,7 @@ using Npgsql;
 
 /// <summary>The project/branch a coding conversation (or a subagent child of one) works in.</summary>
 internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
-    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null);
+    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false);
 
 /// <summary>An installed language pack that applies to the project, with its toolchain notes.</summary>
 internal sealed record LanguagePackNote(string Language, string Notes);
@@ -44,7 +44,9 @@ internal static class CodingOverlay
         builder.Append("Stay on this branch: do not switch branches, rewrite ").Append(coding.BaseBranch)
             .Append(coding.Child ? ", or leave a rebase or merge in progress. Changes reach " : ", or leave a rebase or merge in progress outside git_sync. Changes reach ")
             .Append(coding.BaseBranch)
-            .Append(" only through pull requests, which this local project does not have yet; never merge into it yourself.\n");
+            .Append(coding.HasUpstream
+                ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
+                : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
         builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
         builder.Append("playwright_page stays rooted at the agent workspace, not this worktree.\n");
         // Toolchain notes live here, not in a frame: they are standing instructions that change only
@@ -75,7 +77,8 @@ internal static class CodingOverlay
         CodingOverlayContext? context;
         Guid project;
         await using (var command = new NpgsqlCommand("""
-            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation, p.id
+            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation, p.id,
+                   EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id)
             FROM project_branches b
             JOIN projects p ON p.id = b.project_id
             JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
@@ -88,7 +91,8 @@ internal static class CodingOverlay
             command.Parameters.AddWithValue("conversation", conversationId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return null;
-            context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4));
+            context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4),
+                HasUpstream: reader.GetBoolean(6));
             project = reader.GetGuid(5);
         }
         // Installed packs the project's selection admits (all of them when it has none).

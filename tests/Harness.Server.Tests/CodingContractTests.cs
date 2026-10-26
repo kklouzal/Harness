@@ -160,6 +160,11 @@ public sealed class CodingContractTests
         Assert.DoesNotContain("- Huge", withPacks);
         Assert.EndsWith("[/Harness coding mode]", withPacks);
         Assert.DoesNotContain("Language packs here", CodingOverlay.Block(coding));
+        // The pull-request route is stated as it is: /pr with a GitHub upstream, none without.
+        Assert.Contains("no GitHub upstream", CodingOverlay.Block(coding));
+        var upstream = CodingOverlay.Block(coding with { HasUpstream = true });
+        Assert.Contains("opens or updates with /pr", upstream);
+        Assert.DoesNotContain("no GitHub upstream", upstream);
         Assert.Equal("Agent prompt.", CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null));
         Assert.Equal("Agent prompt.\n\n" + SubagentTools.SystemPrompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, null));
     }

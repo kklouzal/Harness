@@ -361,13 +361,14 @@ internal static class LanguagePackText
     /// Confined (openat2 beneath the root, no symbolic links), bounded, strict UTF-8 read of a
     /// root-relative file. A missing file is <c>(null, false, null)</c>; other failures name the problem.
     /// </summary>
-    internal static ConfinedText ReadConfined(string root, string path, int maximumBytes)
+    internal static ConfinedText ReadConfined(string root, string path, int maximumBytes,
+        string limitName = "language-server document")
     {
         try
         {
             using var stream = WorkspaceFileSystem.OpenFileForRead(path, root);
             if (stream.Length > maximumBytes)
-                return new(null, true, $"the file is larger than the {maximumBytes / 1024} KiB language-server document limit");
+                return new(null, true, $"the file is larger than the {maximumBytes / 1024} KiB {limitName} limit");
             var bytes = new byte[stream.Length];
             stream.ReadExactly(bytes);
             return new(StrictUtf8.GetString(bytes), true, null);

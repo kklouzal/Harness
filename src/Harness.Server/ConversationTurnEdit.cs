@@ -62,7 +62,7 @@ internal sealed class ConversationTurnEditService(
 
         if (await ScalarAsync<bool>($"SELECT {CodingStore.ActiveWorkSql("@conversation")}", _ => { }))
             return new(ConversationTurnEditStatus.Busy, Message:
-                "Cannot edit a message while the conversation has an active or queued turn, a running background command or an unsettled subagent; stop or wait for them first.");
+                "Cannot edit a message while the conversation has an active or queued turn, a running background command, an open project terminal or an unsettled subagent; stop, close or wait for them first.");
         if (await ScalarAsync<bool>("""
                 SELECT EXISTS(SELECT 1 FROM conversation_compactions
                     WHERE conversation_id = @conversation AND owner_user_id = @owner AND status = 'pending')

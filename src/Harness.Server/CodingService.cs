@@ -156,7 +156,7 @@ internal sealed class CodingService(
     // confined, revision-checked file write (the copy may already contain one).
     private static async Task AppendGitIgnoreAsync(string tree, string addition, CancellationToken cancellationToken)
     {
-        var existing = LanguagePackText.ReadConfined(tree, ".gitignore", 1 << 20);
+        var existing = LanguagePackText.ReadConfined(tree, ".gitignore", 1 << 20, "imported .gitignore");
         if (existing.Exists && existing.Text is null)
             throw new ArgumentException($"The imported .gitignore could not be extended: {existing.Problem}.");
         var current = existing.Text ?? "";
