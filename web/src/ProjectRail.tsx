@@ -87,14 +87,15 @@ export const ProjectRail = memo(function ProjectRail({
         <span><strong>New project</strong><small>Empty, or copied from an agent workspace</small></span>
       </button>
       {notice}
+      {/* Status lines stay outside the list: a list owns only its items. */}
+      {projects?.status === 'loading' && <p className="muted" role="status">Loading projects…</p>}
+      {projects?.status === 'failed' && <div className="rail-error" role="alert">
+        <p>{projects.error}</p>
+        <button className="secondary-button" onClick={reloadProjects} type="button">Retry</button>
+      </div>}
+      {projects?.status === 'loaded' && count === 0 && <WorkspaceEmptyState headingLevel="h3" title="No projects yet"
+        description="A project is a git repository that Harness manages. Each coding conversation works on its own branch and worktree." />}
       <div aria-label="Projects" className={`${workspaceClasses.list} project-list`} role="list">
-        {projects?.status === 'loading' && <p className="muted" role="status">Loading projects…</p>}
-        {projects?.status === 'failed' && <div className="rail-error" role="alert">
-          <p>{projects.error}</p>
-          <button className="secondary-button" onClick={reloadProjects} type="button">Retry</button>
-        </div>}
-        {projects?.status === 'loaded' && count === 0 && <WorkspaceEmptyState headingLevel="h3" title="No projects yet"
-          description="A project is a git repository that Harness manages. Each coding conversation works on its own branch and worktree." />}
         {items.map(project => {
           const open = expanded.has(project.id)
           const list = conversations[project.id]

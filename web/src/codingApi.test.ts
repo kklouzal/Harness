@@ -100,17 +100,24 @@ test('a clone names its repository, sends a token only when given, and takes the
 
 test('project updates replace the editable settings at a revision', () => {
   const draft = projectSettingsDraft(decodeProject(project()))
+  const saved = { revision: 3, softQuotaBytes: 10 * 1024 ** 3 }
   assert.equal(draft.softQuotaGiB, '10')
-  assert.deepEqual(projectUpdateBody({ ...draft, defaultProviderId: id(4), defaultModel: ' m ' }, 3), {
+  assert.deepEqual(projectUpdateBody({ ...draft, defaultProviderId: id(4), defaultModel: ' m ' }, saved), {
     revision: 3, name: 'Harness', defaultAgentId: id(2), defaultProviderId: id(4), defaultModel: 'm', softQuotaBytes: 10 * 1024 ** 3,
     language: { packs: null, formatOnEdit: null } })
   const selected = projectSettingsDraft(decodeProject(project({ language: { packs: ['typescript', 'python'], formatOnEdit: false } })))
   assert.deepEqual([selected.languagePacks, selected.formatOnEdit], [['python', 'typescript'], 'off'])
-  assert.deepEqual(projectUpdateBody({ ...selected, formatOnEdit: 'on' }, 3).language, { packs: ['python', 'typescript'], formatOnEdit: true })
-  assert.throws(() => projectUpdateBody({ ...selected, languagePacks: Array.from({ length: 17 }, (_, index) => `p${index}`) }, 3), /at most 16/)
-  assert.throws(() => projectUpdateBody({ ...draft, defaultModel: 'm' }, 3), /provider/)
-  assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: '0' }, 3), /quota/)
-  assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: 'ten' }, 3), /quota/)
+  assert.deepEqual(projectUpdateBody({ ...selected, formatOnEdit: 'on' }, saved).language, { packs: ['python', 'typescript'], formatOnEdit: true })
+  assert.throws(() => projectUpdateBody({ ...selected, languagePacks: Array.from({ length: 17 }, (_, index) => `p${index}`) }, saved), /at most 16/)
+  assert.throws(() => projectUpdateBody({ ...draft, defaultModel: 'm' }, saved), /provider/)
+  assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: '0' }, saved), /quota/)
+  assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: 'ten' }, saved), /quota/)
+  // An unedited quota is sent back exactly, even when the two-decimal field cannot show it.
+  for (const bytes of [1024 ** 2, Math.round(1.234 * 1024 ** 3), 1_073_742]) {
+    const unedited = projectSettingsDraft(decodeProject(project({ softQuotaBytes: bytes })))
+    assert.equal(projectUpdateBody(unedited, { revision: 3, softQuotaBytes: bytes }).softQuotaBytes, bytes, String(bytes))
+  }
+  assert.equal(projectUpdateBody({ ...draft, softQuotaGiB: '1.5' }, saved).softQuotaBytes, 1.5 * 1024 ** 3, 'an edited quota is the typed GiB')
 })
 
 test('coding conversations must belong to the listed project', () => {
@@ -208,8 +215,11 @@ test('diffs, rewinds and redo', () => {
     .truncated, true)
   assert.throws(() => decodeCodingDiff({ from: 'main', filesChanged: 1, insertions: 2, deletions: 0, diff: '', truncated: false, omittedFiles: [] }))
   const outcome = { rewindId: id(400), scope: 'files_and_conversation', state: 'pending', checkpoint: checkpoint(2),
-    restoredFiles: ['a.ts'], branchResetTo: null, conversationHiddenAtNextMessage: true }
-  assert.equal(decodeRewindOutcome(outcome, id(102), 'files_and_conversation').restoredFiles.length, 1)
+    restoredFiles: 1, branchResetTo: null, conversationHiddenAtNextMessage: true }
+  // The server returns the restored path count (CodingEndpoints RewindAsync: outcome.RestoredPaths).
+  assert.equal(decodeRewindOutcome(outcome, id(102), 'files_and_conversation').restoredFiles, 1)
+  for (const restoredFiles of [['a.ts'], -1, 1.5, null])
+    assert.throws(() => decodeRewindOutcome({ ...outcome, restoredFiles }, id(102), 'files_and_conversation'), JSON.stringify(restoredFiles))
   assert.throws(() => decodeRewindOutcome(outcome, id(102), 'files'))
   assert.throws(() => decodeRewindOutcome({ ...outcome, conversationHiddenAtNextMessage: false }, id(102), 'files_and_conversation'))
   assert.deepEqual(decodeRedoOutcome({ rewindId: id(400), state: 'redone' }), { rewindId: id(400), state: 'redone' })
@@ -263,6 +273,16 @@ test('a remote location names its state, reason, credential view and probed git 
   const nfs = decodeStorageLocation({ ...smbLocation({ kind: 'nfs', settings: nfsSettings, credential: null, gitConfig: null }), state: 'unknown',
     reason: 'Not checked since the server started.', checkedAt: null })
   assert.equal(nfs.settings?.export, '/srv/code')
+  // The longest NFS source the settings allow (bracketed IPv6, 1,024-character export and subdirectory), and the mount
+  // failure that quotes it with 2,048 characters of mount output (ProjectStorage + MountManager).
+  const longExport = '/' + Array.from({ length: 4 }, () => 'e'.repeat(255)).join('/')
+  const longSubdirectory = [255, 255, 255, 254, 1].map(length => 's'.repeat(length)).join('/')
+  const longSource = `[${'f'.repeat(4)}:${'0:'.repeat(5)}1]`.padEnd(255, '0') + ':' + longExport + '/' + longSubdirectory
+  const longReason = `The share could not be mounted: Mounting ${longSource} failed: ${'x'.repeat(2048)}`
+  assert.deepEqual([longExport.length, longSubdirectory.length, longSource.length], [1024, 1024, 2305])
+  assert.equal(decodeStorageLocation({ ...smbLocation({ kind: 'nfs', settings: nfsSettings, credential: null }), source: longSource,
+    reason: longReason }).reason, longReason)
+  assert.throws(() => decodeStorageLocation(smbLocation({ source: 'x'.repeat(2306) })), 'source bound')
   assert.deepEqual(decodeStorageLocation(localLocation).settings, null)
   for (const change of [{ state: 'online' }, { state: 'offline', reason: null }, { state: 'broken' }, { kind: 'nfs' }, { credential: null },
     { credential: { configured: false, username: 'coder', domain: null } }, { credential: { configured: true, username: null, domain: null } },
@@ -288,6 +308,15 @@ test('upstream views never carry a token and keep their invariants', () => {
   assert.equal(upstreamDraft(unset).credentialAction, 'replace')
   for (const change of [{ configured: false }, { revision: null }, { credentialConfigured: false }, { fetchIntervalSeconds: 30 }])
     assert.throws(() => decodeUpstream(upstream(change), id(1)), JSON.stringify(change))
+  // The settings link to `url`: only the address derived from the stored owner and name.
+  for (const url of ['javascript:alert(1)', 'https://github.com.evil.example/kklouzal/Harness', 'https://evil.example/kklouzal/Harness',
+    'http://github.com/kklouzal/Harness', 'https://github.com/kklouzal/Other', 'https://github.com/kklouzal/Harness.git',
+    'https://github.com/kklouzal/Harness/'])
+    assert.throws(() => decodeUpstream(upstream({ url }), id(1)), url)
+  for (const change of [{ repositoryOwner: '-bad', url: 'https://github.com/-bad/Harness' },
+    { repositoryName: 'x.git', url: 'https://github.com/kklouzal/x.git' }, { repositoryName: '..', url: 'https://github.com/kklouzal/..' }])
+    assert.throws(() => decodeUpstream(upstream(change), id(1)), JSON.stringify(change))
+  assert.throws(() => decodeUpstream({ ...upstream(), configured: false, revision: null, url: null }, id(1)), 'owner without an upstream')
   assert.throws(() => decodeUpstream(upstream(), id(2)))
 })
 
@@ -341,7 +370,12 @@ test('project terminals decode their open session and encode bounded input', () 
     createdAt: stamp, cleanupError: null, session, ...overrides })
   assert.equal(decodeCodingTerminal(terminal()).session?.outputBytes, 2_500_000, 'window offsets exceed the retained 1 MiB')
   assert.equal(decodeCodingTerminal(terminal({ state: 'unsettled', session: null, cleanupError: 'Cleanup is unconfirmed.' })).session, null)
-  for (const change of [{ readOnly: false }, { state: 'open', session: null }, { state: 'starting' }, { mode: 'review' },
+  // CodingTerminalService.View maps the entry state and the runtime session apart: a starting or unsettled terminal
+  // can carry a session; it is not shown as running, and a malformed one is still refused.
+  for (const state of ['starting', 'unsettled'])
+    assert.equal(decodeCodingTerminal(terminal({ state, cleanupError: state === 'unsettled' ? 'Cleanup is unconfirmed.' : null })).session, null, state)
+  assert.throws(() => decodeCodingTerminal(terminal({ state: 'starting', session: { ...session, status: 'paused' } })), 'malformed session')
+  for (const change of [{ readOnly: false }, { state: 'open', session: null }, { state: 'closed' }, { mode: 'review' },
     { session: { ...session, status: 'paused' } }, { session: { ...session, columns: 501 } }, { session: { ...session, sessionId: 'x' } }])
     assert.throws(() => decodeCodingTerminal(terminal(change)), JSON.stringify(change))
   assert.throws(() => decodeCodingTerminals([terminal(), terminal()]), 'duplicate terminals')

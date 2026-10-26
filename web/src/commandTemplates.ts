@@ -27,7 +27,8 @@ export const commandTemplatePath = (id: string) => `${COMMAND_TEMPLATES_PATH}/${
 export const commandTemplateDeletePath = (template: Pick<CommandTemplate, 'id' | 'revision'>) =>
   `${commandTemplatePath(template.id)}?expectedRevision=${template.revision}`
 
-const nullableText = (value: unknown): value is string | null => value === null || typeof value === 'string' && hasServerText(value)
+/** Frontmatter values (CommandTemplates.Bounded): 1+ characters as written; a quoted value may be only spaces. */
+const nullableText = (value: unknown): value is string | null => value === null || typeof value === 'string' && value.length > 0
 const timestamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
 
 export function decodeCommandTemplate(value: unknown): CommandTemplate {

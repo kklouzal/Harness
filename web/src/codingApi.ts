@@ -1,8 +1,8 @@
 import { interactiveTerminalStatuses, type InteractiveTerminalStatus } from './interactiveTerminal.ts'
 import { isOneOf, isRecord } from './jsonValues.ts'
 import {
-  emptyStorageDraft, MAX_SHARE_LENGTH, MAX_STORAGE_OPTION_LENGTH, MAX_STORAGE_OPTIONS, MAX_STORAGE_PATH_LENGTH, storageRequestBody,
-  type RemoteStorageKind, type StorageDraft,
+  emptyStorageDraft, MAX_SERVER_LENGTH, MAX_SHARE_LENGTH, MAX_STORAGE_OPTION_LENGTH, MAX_STORAGE_OPTIONS, MAX_STORAGE_PATH_LENGTH,
+  storageRequestBody, type RemoteStorageKind, type StorageDraft,
 } from './remoteStorage.ts'
 
 // Strict decoders and request bodies for the coding-projects API (docs/api.md "Coding
@@ -249,8 +249,13 @@ export const projectSettingsDraft = (project: CodingProject): ProjectSettingsDra
 const GIB = 1024 ** 3
 const formatGiB = (bytes: number) => String(Math.round(bytes / GIB * 100) / 100)
 
-/** PUT /api/projects/{id}: a full replacement of the editable settings at `revision`. */
-export function projectUpdateBody(draft: ProjectSettingsDraft, revision: number) {
+/**
+ * PUT /api/projects/{id}: a full replacement of the editable settings at the project's revision.
+ * The quota field shows GiB to two decimals, so a quota the user did not edit is sent back as the
+ * saved bytes rather than as the rounded text (which could change it, or round it below the minimum).
+ */
+export function projectUpdateBody(draft: ProjectSettingsDraft, saved: Pick<CodingProject, 'revision' | 'softQuotaBytes'>) {
+  const revision = saved.revision
   const name = draft.name.trim()
   if (name.length === 0 || name.length > MAX_PROJECT_NAME_LENGTH)
     throw new Error(`Enter a project name of 1 to ${MAX_PROJECT_NAME_LENGTH} characters.`)
@@ -259,7 +264,7 @@ export function projectUpdateBody(draft: ProjectSettingsDraft, revision: number)
   const model = draft.defaultModel.trim()
   if (model !== '' && draft.defaultProviderId === '') throw new Error('A default model needs its provider.')
   const gib = Number(draft.softQuotaGiB)
-  const quota = Math.round(gib * GIB)
+  const quota = draft.softQuotaGiB === formatGiB(saved.softQuotaBytes) ? saved.softQuotaBytes : Math.round(gib * GIB)
   if (draft.softQuotaGiB.trim() === '' || !Number.isFinite(gib) || quota < MIN_SOFT_QUOTA_BYTES || quota > MAX_SOFT_QUOTA_BYTES)
     throw new Error('The soft quota must be from 0.001 GiB to 1,048,576 GiB.')
   if (draft.languagePacks !== null && draft.languagePacks.length > MAX_PROJECT_LANGUAGE_PACKS)
@@ -671,7 +676,8 @@ export type RewindOutcome = {
   scope: RewindScope
   state: string
   checkpoint: CodingCheckpoint
-  restoredFiles: string[]
+  /** How many paths were restored (CodingRestoreOutcome.RestoredPaths): a count, not the paths. */
+  restoredFiles: number
   branchResetTo: string | null
   conversationHiddenAtNextMessage: boolean
 }
@@ -679,7 +685,7 @@ export type RewindOutcome = {
 export function decodeRewindOutcome(value: unknown, checkpointId: string, scope: RewindScope): RewindOutcome {
   const label = 'The rewind'
   if (!isRecord(value) || !isId(value.rewindId) || value.scope !== scope || !isText(value.state, 40)
-    || !isStrings(value.restoredFiles, 100_000) || !optionalSha(value.branchResetTo)
+    || !isCount(value.restoredFiles) || !optionalSha(value.branchResetTo)
     || value.conversationHiddenAtNextMessage !== (scope === 'files_and_conversation')) invalid(label)
   const checkpoint = decodeCheckpoint(value.checkpoint)
   if (checkpoint.id !== checkpointId) invalid(label)
@@ -766,6 +772,10 @@ export type StorageLocation = {
 }
 
 const gitConfigKeys = ['core.symlinks', 'core.filemode', 'core.ignorecase'] as const
+/** The longest mount source: `[IPv6]:` + a 1,024-character export + `/` + a 1,024-character subdirectory (NFS; SMB is shorter). */
+const MAX_STORAGE_SOURCE_LENGTH = MAX_SERVER_LENGTH + 2 + 1 + MAX_STORAGE_PATH_LENGTH + 1 + MAX_STORAGE_PATH_LENGTH
+/** A mount failure reason quotes the source and up to 2,048 characters of mount output (StorageHelperProtocol.MaximumDetailLength). */
+const MAX_STORAGE_REASON_LENGTH = 8192
 
 export function decodeStorageLocation(value: unknown): StorageLocation {
   const label = 'The storage location'
@@ -776,8 +786,9 @@ export function decodeStorageLocation(value: unknown): StorageLocation {
     return { kind: 'local', state: 'online', reason: null, checkedAt: null, probeMilliseconds: null, source: null, settings: null,
       credential: null, gitConfig: null, differences: [] }
   }
-  if (!optionalText(value.reason, 4000) || (value.state === 'online') !== (value.reason === null) || !optionalTimestamp(value.checkedAt)
-    || !(value.probeMilliseconds === null || isCount(value.probeMilliseconds)) || !optionalText(value.source, 2048)) invalid(label)
+  if (!optionalText(value.reason, MAX_STORAGE_REASON_LENGTH) || (value.state === 'online') !== (value.reason === null)
+    || !optionalTimestamp(value.checkedAt) || !(value.probeMilliseconds === null || isCount(value.probeMilliseconds))
+    || !optionalText(value.source, MAX_STORAGE_SOURCE_LENGTH)) invalid(label)
   let credential: StorageCredentialView | null = null
   if (value.kind === 'smb') {
     const raw = value.credential
@@ -867,10 +878,24 @@ export type UpstreamView = {
   lastFetch: UpstreamFetch | null
 }
 
+/** GitHubRepository.IsOwner / IsName: the parts of the repository address the server stores. */
+const githubOwner = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/
+const isGithubName = (value: unknown): value is string => typeof value === 'string' && /^[A-Za-z0-9._-]{1,100}$/.test(value)
+  && value !== '.' && value !== '..' && !value.toLowerCase().endsWith('.git')
+
+/**
+ * The upstream's `url` is a link the settings open, so it must be exactly the address the server
+ * derives from the stored owner and name (GitHubRepository.WebUrl), and absent with them.
+ */
+function isUpstreamAddress(value: Record<string, unknown>): boolean {
+  if (!value.configured) return value.url === null && value.repositoryOwner === null && value.repositoryName === null
+  return typeof value.repositoryOwner === 'string' && githubOwner.test(value.repositoryOwner) && isGithubName(value.repositoryName)
+    && value.url === `https://github.com/${value.repositoryOwner}/${value.repositoryName}`
+}
 
 export function decodeUpstream(value: unknown, projectId: string): UpstreamView {
   const label = 'The GitHub upstream'
-  if (!isRecord(value) || value.projectId !== projectId || typeof value.configured !== 'boolean'
+  if (!isRecord(value) || value.projectId !== projectId || typeof value.configured !== 'boolean' || !isUpstreamAddress(value)
     || !optionalText(value.url, 300) || !optionalText(value.repositoryOwner, 39) || !optionalText(value.repositoryName, 100)
     || !optionalText(value.defaultBranch, 200) || !optionalText(value.branchPrefix, 100) || !isText(value.defaultBranchPrefix, 100)
     || typeof value.autoUpdatePullRequests !== 'boolean'
@@ -1092,8 +1117,11 @@ export function decodeCodingTerminal(value: unknown): CodingTerminal {
   if (!isRecord(value) || !isId(value.id) || !isOneOf(modes, value.mode) || typeof value.readOnly !== 'boolean'
     || value.readOnly !== (value.mode === 'plan') || !isOneOf(terminalStates, value.state) || !isTimestamp(value.createdAt)
     || !optionalText(value.cleanupError, 1000)) invalid('The terminal')
-  const session = value.session === null ? null : decodeTerminalSession(value.session)
-  if ((session !== null) !== (value.state === 'open')) invalid('The terminal')
+  // An open terminal carries its session. A starting or unsettled one may still carry the session it is
+  // leaving or reaching (CodingTerminalService.View reads the entry and the runtime apart); it is not shown.
+  if (value.state === 'open' && value.session === null) invalid('The terminal')
+  const session = value.state === 'open' ? decodeTerminalSession(value.session) : null
+  if (value.state !== 'open' && value.session !== null) decodeTerminalSession(value.session)
   return { id: value.id, mode: value.mode, readOnly: value.readOnly, state: value.state, createdAt: value.createdAt,
     cleanupError: value.cleanupError, session }
 }

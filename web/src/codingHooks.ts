@@ -220,6 +220,8 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   const [action, setAction] = useState<{ kind: 'rewind' | 'redo' | 'pull-request'; error: string | null; busy: boolean } | null>(null)
   /** Bumped after this tab changed the branch (rewind, redo) so panes re-read. */
   const [revision, setRevision] = useState(0)
+  /** Bumped by Retry after the git view could not be read. */
+  const [stateAttempt, setStateAttempt] = useState(0)
   const conversationRef = useRef(conversationId)
   conversationRef.current = conversationId
   const snapshotKey = snapshot
@@ -257,7 +259,7 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     return () => { window.clearTimeout(timer); controller.abort() }
     // The read follows the snapshot key and the tab's own changes, not every render of `state`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationId, snapshotKey, revision, storageRecoveries])
+  }, [conversationId, snapshotKey, revision, storageRecoveries, stateAttempt])
 
   const upstreamConfigured = upstream?.configured === true
   const readPullRequest = useCallback(async (id: string, signal: AbortSignal) => {
@@ -368,9 +370,11 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
 
   const dismissModeSwitch = useCallback(() => dispatchModeSwitch({ type: 'dismiss' }), [])
   const dismissAction = useCallback(() => setAction(null), [])
+  const retryState = useCallback(() => setStateAttempt(value => value + 1), [])
   const current = <T extends { conversationId: string }>(value: T | null) => value?.conversationId === conversationId ? value : null
   return {
     state: current(state),
+    retryState,
     pullRequest: current(pullRequest),
     mode,
     modeSwitch,
