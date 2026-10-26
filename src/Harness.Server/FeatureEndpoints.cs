@@ -945,7 +945,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, owner_user_id, name, system_prompt
+            SELECT id, owner_user_id, name, system_prompt, step_limit
             FROM agents
             WHERE owner_user_id = @owner_user_id
             ORDER BY name, id;
@@ -959,11 +959,7 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            agents.Add(new AgentResponse(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.GetString(2),
-                reader.GetString(3)));
+            agents.Add(ReadAgentResponse(reader));
         }
 
         return Results.Ok(agents);
@@ -985,11 +981,13 @@ internal static class FeatureEndpoints
         {
             return Invalid($"System prompt is required and must not exceed {MaxSystemPromptBytes} UTF-8 bytes ({MaxSystemPromptBytes / 1024} KiB).");
         }
+        if (!RunStepLimit.IsValid(request.StepLimit))
+            return Invalid(StepLimitError);
 
         const string sql = """
-            INSERT INTO agents (id, owner_user_id, name, system_prompt)
-            VALUES (@id, @owner_user_id, @name, @system_prompt)
-            RETURNING id, owner_user_id, name, system_prompt;
+            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit)
+            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit)
+            RETURNING id, owner_user_id, name, system_prompt, step_limit;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -999,14 +997,12 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         command.Parameters.AddWithValue("name", name);
         command.Parameters.AddWithValue("system_prompt", request.SystemPrompt);
+        command.Parameters.Add("step_limit", NpgsqlTypes.NpgsqlDbType.Integer).Value =
+            (object?)request.StepLimit ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
 
-        return Results.Json(new AgentResponse(
-            reader.GetGuid(0),
-            reader.GetGuid(1),
-            reader.GetString(2),
-            reader.GetString(3)), statusCode: StatusCodes.Status201Created);
+        return Results.Json(ReadAgentResponse(reader), statusCode: StatusCodes.Status201Created);
     }
 
     private static async Task<IResult> UpdateAgentAsync(
@@ -1027,13 +1023,17 @@ internal static class FeatureEndpoints
         {
             return Invalid($"System prompt is required and must not exceed {MaxSystemPromptBytes} UTF-8 bytes ({MaxSystemPromptBytes / 1024} KiB).");
         }
+        if (!RunStepLimit.IsValid(request.StepLimit))
+            return Invalid(StepLimitError);
 
+        // The step limit is snapshotted onto each run at admission; changing it
+        // affects later runs only and does not alter any provider continuation.
         const string sql = """
             WITH updated AS (
                 UPDATE agents
-                SET name = @name, system_prompt = @system_prompt
+                SET name = @name, system_prompt = @system_prompt, step_limit = @step_limit
                 WHERE id = @id AND owner_user_id = @owner_user_id
-                RETURNING id, owner_user_id, name, system_prompt
+                RETURNING id, owner_user_id, name, system_prompt, step_limit
             ), reset_continuations AS (
                 UPDATE execution_scopes c
                 SET provider_continuation_id = NULL,
@@ -1043,7 +1043,7 @@ internal static class FeatureEndpoints
                   AND EXISTS (SELECT 1 FROM updated)
                   AND c.provider_continuation_id IS NOT NULL
             )
-            SELECT id, owner_user_id, name, system_prompt FROM updated;
+            SELECT id, owner_user_id, name, system_prompt, step_limit FROM updated;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -1053,14 +1053,15 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         command.Parameters.AddWithValue("name", name);
         command.Parameters.AddWithValue("system_prompt", request.SystemPrompt);
+        command.Parameters.Add("step_limit", NpgsqlTypes.NpgsqlDbType.Integer).Value =
+            (object?)request.StepLimit ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
             return Results.NotFound();
         }
 
-        var response = new AgentResponse(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3));
+        var response = ReadAgentResponse(reader);
         await reader.DisposeAsync();
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Ok(response);
@@ -1988,7 +1989,7 @@ internal static class FeatureEndpoints
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
@@ -2109,7 +2110,7 @@ internal static class FeatureEndpoints
                    r.id, r.owner_user_id, r.conversation_id, r.status,
                    r.created_at, r.started_at, r.completed_at, r.error,
                    r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cached_prompt_tokens, r.cache_write_prompt_tokens, r.provider_metrics,
-                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort, r.goal_ledger_error
+                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort, r.goal_ledger_error, r.stop_reason
             FROM runs r
             INNER JOIN messages m
                 ON m.run_id = r.id
@@ -2149,7 +2150,7 @@ internal static class FeatureEndpoints
         const string sql = """
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -2325,7 +2326,7 @@ internal static class FeatureEndpoints
         const string existingSql = """
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -2394,6 +2395,12 @@ internal static class FeatureEndpoints
         {
             RunSteeringRequestStatus.Steered => Results.Accepted(
                 $"/api/runs/{runId}", new { disposition = "steered" }),
+            // Harness owns delivery from here: the next tool-group boundary of this
+            // run, or the conversation's next turn if the run ends first.
+            RunSteeringRequestStatus.Pending => Results.Accepted(
+                $"/api/runs/{runId}", new { disposition = "pending" }),
+            RunSteeringRequestStatus.NextTurn => Results.Accepted(
+                $"/api/runs/{outcome.NextRunId}", new { disposition = "next_turn", runId = outcome.NextRunId }),
             RunSteeringRequestStatus.Restart => Results.Accepted(
                 $"/api/runs/{runId}", new { disposition = "restart" }),
             RunSteeringRequestStatus.NotFound => Results.NotFound(),
@@ -2561,7 +2568,7 @@ internal static class FeatureEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
-    private sealed record CreateAgentRequest(string? Name, string? SystemPrompt);
+    private sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null);
     private sealed record CreateConversationRequest(string? Title);
     private sealed record CreateMessageRequest(string? Content);
     private sealed record CreateTurnRequest(
@@ -2662,7 +2669,14 @@ internal static class FeatureEndpoints
                 model.IsDefault,
                 model.ReasoningEffortAliases);
     }
-    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
+    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit);
+
+    private static readonly string StepLimitError =
+        $"Step limit must be omitted or null for unlimited, or an integer from {RunStepLimit.Minimum} to {RunStepLimit.Maximum}.";
+
+    private static AgentResponse ReadAgentResponse(NpgsqlDataReader reader) => new(
+        reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+        reader.IsDBNull(4) ? null : reader.GetInt32(4));
     private sealed record ConversationResponse(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort);

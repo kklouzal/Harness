@@ -3,6 +3,10 @@ using Npgsql;
 internal enum RunSteeringRequestStatus
 {
     Steered,
+    // Accepted durably for the run's next tool-group boundary (RunSteeringStore).
+    Pending,
+    // Was pending when the run ended, and became the conversation's next turn.
+    NextTurn,
     Restart,
     NotFound,
     Terminal,
@@ -12,12 +16,16 @@ internal enum RunSteeringRequestStatus
 
 internal sealed record RunSteeringRequestOutcome(
     RunSteeringRequestStatus Status,
-    Guid? ConversationId = null);
+    Guid? ConversationId = null,
+    Guid? NextRunId = null);
 
 // Provider-neutral policy for an explicit in-flight user instruction. Native
-// steering is used only when the claimed provider advertises it; every other
-// active state is cancelled so the caller can promote the instruction as a
-// normal next turn without provider-specific branching.
+// steering is used when the claimed provider advertises it. A provider whose
+// tool loop Harness owns (deferred tool execution) receives the instruction at
+// its next tool-group boundary, or as the next turn if the run ends first
+// (RunSteeringStore). Every other active state (native Claude Code, whose tool
+// loop runs inside the CLI) is cancelled so the caller can promote the
+// instruction as a normal next turn without provider-specific branching.
 internal sealed class RunSteeringService(
     IConfiguration configuration,
     ProviderPluginDescriptorCatalog providerPlugins,
@@ -48,7 +56,11 @@ internal sealed class RunSteeringService(
                    (SELECT question.tool_execution_id
                     FROM pending_user_questions question
                     WHERE question.owner_user_id=r.owner_user_id
-                      AND question.conversation_id=r.conversation_id)
+                      AND question.conversation_id=r.conversation_id),
+                   EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id)
+                   OR EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
+                   OR EXISTS (SELECT 1 FROM execution_scopes scope
+                       WHERE scope.id=r.execution_scope_id AND scope.kind<>'ordinary')
             FROM runs r
             INNER JOIN conversations c
               ON c.id=r.conversation_id AND c.owner_user_id=r.owner_user_id
@@ -61,6 +73,7 @@ internal sealed class RunSteeringService(
         string runStatus;
         string providerType;
         Guid? pendingQuestionExecutionId;
+        bool restartOnly;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("run", runId);
@@ -72,15 +85,17 @@ internal sealed class RunSteeringService(
             runStatus = reader.GetString(1);
             providerType = reader.GetString(2);
             pendingQuestionExecutionId = reader.IsDBNull(3) ? null : reader.GetGuid(3);
+            restartOnly = reader.GetBoolean(4);
         }
 
         const string replaySql = """
-            SELECT content, disposition, delivery_status
+            SELECT content, disposition, delivery_status, promoted_run_id
             FROM run_steering_requests
             WHERE run_id=@run AND request_id=@request_id;
             """;
         string? replayDisposition = null;
         string? replayDeliveryStatus = null;
+        Guid? promotedRunId = null;
         await using (var replay = new NpgsqlCommand(replaySql, connection, transaction))
         {
             replay.Parameters.AddWithValue("run", runId);
@@ -92,7 +107,22 @@ internal sealed class RunSteeringService(
                     return new(RunSteeringRequestStatus.ContentConflict, conversationId);
                 replayDisposition = reader.GetString(1);
                 replayDeliveryStatus = reader.GetString(2);
+                promotedRunId = reader.IsDBNull(3) ? null : reader.GetGuid(3);
             }
+        }
+
+        // Boundary requests replay their recorded outcome, whatever the run's state.
+        switch (replayDisposition, replayDeliveryStatus)
+        {
+            case ("boundary", "delivered"):
+                await transaction.CommitAsync(cancellationToken);
+                return new(RunSteeringRequestStatus.Steered, conversationId);
+            case ("boundary", _):
+                await transaction.CommitAsync(cancellationToken);
+                return new(RunSteeringRequestStatus.Pending, conversationId);
+            case ("next_turn", _):
+                await transaction.CommitAsync(cancellationToken);
+                return new(RunSteeringRequestStatus.NextTurn, conversationId, promotedRunId);
         }
 
         if (replayDisposition == "restart")
@@ -119,9 +149,32 @@ internal sealed class RunSteeringService(
             return new(RunSteeringRequestStatus.Terminal, conversationId);
         }
 
-        var canSteer = runStatus == "running"
-            && providerPlugins.TryGet(providerType, out var descriptor)
-            && descriptor.Supports(ProviderCapabilities.RunSteering);
+        var known = providerPlugins.TryGet(providerType, out var descriptor);
+        var canSteer = runStatus == "running" && known
+            && descriptor!.Supports(ProviderCapabilities.RunSteering);
+        // Boundary steering needs an ordinary next turn to fall back to. A delegated
+        // child conversation accepts no direct user turns, and a scheduled
+        // invocation (or another isolated occurrence) owns its conversation's
+        // admission through the scheduler, so those keep the restart policy.
+        if (!canSteer && replayDisposition is null && known && !restartOnly
+            && descriptor!.Supports(ProviderCapabilities.DeferredToolExecution)
+            && !descriptor.Supports(ProviderCapabilities.RunSteering))
+        {
+            // A request ID already used for a turn of this conversation belongs to that turn.
+            if (await ExistingTurnAsync(connection, transaction, conversationId, requestId, content,
+                    cancellationToken) is { } existing)
+                return existing.SameContent
+                    ? new(RunSteeringRequestStatus.NextTurn, conversationId, existing.RunId)
+                    : new(RunSteeringRequestStatus.ContentConflict, conversationId);
+            if (await ExceedsBudgetAsync(connection, transaction, runId, content, cancellationToken))
+                return new(RunSteeringRequestStatus.TranscriptLimit, conversationId);
+            await InsertRequestAsync(
+                connection, transaction, ownerUserId, conversationId, runId,
+                requestId, content, "boundary", "pending", cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
+            broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            return new(RunSteeringRequestStatus.Pending, conversationId);
+        }
         if (!canSteer)
         {
             var cancellation = await RunCancellationPersistence.CancelInTransactionAsync(
@@ -146,11 +199,7 @@ internal sealed class RunSteeringService(
 
         if (replayDisposition is null)
         {
-            var budget = await ConversationWakeStore.ReadSteeringBudgetAsync(
-                connection, transaction, runId, null, cancellationToken);
-            var additionBytes = System.Text.Encoding.UTF8.GetByteCount(
-                "\n\n[User steering follow-up]\n" + content);
-            if (budget.OccupiedBytes > MaxTranscriptBytes - additionBytes)
+            if (await ExceedsBudgetAsync(connection, transaction, runId, content, cancellationToken))
                 return new(RunSteeringRequestStatus.TranscriptLimit, conversationId);
             await InsertRequestAsync(
                 connection, transaction, ownerUserId, conversationId, runId,
@@ -194,6 +243,40 @@ internal sealed class RunSteeringService(
         if (clearedPendingQuestion)
             notificationBroadcaster.NotifyAttentionChanged(ownerUserId);
         return new(RunSteeringRequestStatus.Steered, conversationId);
+    }
+
+    private static async Task<(Guid RunId, bool SameContent)?> ExistingTurnAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid conversationId,
+        string requestId,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT id, request_content_sha256 IS NOT DISTINCT FROM sha256(convert_to(@content, 'UTF8'))
+            FROM runs WHERE conversation_id=@conversation AND request_id=@request_id;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("request_id", requestId);
+        command.Parameters.AddWithValue("content", content);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? (reader.GetGuid(0), reader.GetBoolean(1)) : null;
+    }
+
+    // Pending native and boundary requests, and reserved wake steering, share
+    // the run's input-message capacity.
+    private static async Task<bool> ExceedsBudgetAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid runId,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        var budget = await ConversationWakeStore.ReadSteeringBudgetAsync(
+            connection, transaction, runId, null, cancellationToken);
+        var additionBytes = System.Text.Encoding.UTF8.GetByteCount(RunSteeringStore.Addition + content);
+        return budget.OccupiedBytes > MaxTranscriptBytes - additionBytes;
     }
 
     private static async Task InsertRequestAsync(
@@ -259,8 +342,7 @@ internal sealed class RunSteeringService(
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("run", runId);
         command.Parameters.AddWithValue("request_id", requestId);
-        command.Parameters.AddWithValue(
-            "addition", "\n\n[User steering follow-up]\n" + content);
+        command.Parameters.AddWithValue("addition", RunSteeringStore.Addition + content);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
         {
             // A delivered replay has already performed this exact append.

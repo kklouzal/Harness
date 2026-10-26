@@ -1,0 +1,297 @@
+using Npgsql;
+
+// Durable steering for runs whose provider has no native steering but whose
+// tool loop Harness owns (deferred/HTTP providers). An accepted request is a
+// pending 'boundary' row. The run worker delivers pending rows at its next
+// tool-group boundary, after the group's results are saved and before the next
+// provider call, as user-authored input in the same run: an append to the
+// run's input message with origin user_steering and the request ID as receipt,
+// exactly like an acknowledged native steering follow-up.
+//
+// Text-channel input that arrives while such a run is active waits first in its
+// inbox, marked with the run (ChannelInboxWorker); the same boundary delivers it
+// (receipt channel:<event>:<revision>, the identity its turn would have had) if
+// it is still first in its address's inbox, still authorized and still routed to
+// this conversation. Otherwise it simply stays queued and becomes an ordinary
+// turn once the run ends, exactly as before.
+//
+// A row still pending when the run becomes terminal (any path: answer, failure,
+// cancellation, restart recovery) is never lost: at that transition's commit a
+// deferred trigger turns it into the conversation's next queued turn. The first
+// pending request becomes the new run's message (with its request ID, so a
+// client replaying it as an ordinary turn resolves the same run); later ones are
+// appended to it as user steering, in acceptance order. The run row lock orders
+// acceptance, boundary delivery and the terminal transition: a request either
+// commits before the transition (and is delivered or promoted) or observes the
+// terminal run and is refused, for the client to send as a new turn.
+internal static class RunSteeringStore
+{
+    internal const string Addition = "\n\n[User steering follow-up]\n";
+
+    internal const string SchemaSql = """
+        ALTER TABLE run_steering_requests ADD COLUMN IF NOT EXISTS promoted_run_id uuid;
+        DO $run_steering$ BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='run_steering_requests'::regclass
+                  AND conname='run_steering_requests_disposition_check'
+                  AND pg_get_constraintdef(oid) LIKE '%next_turn%') THEN
+                ALTER TABLE run_steering_requests
+                    DROP CONSTRAINT IF EXISTS run_steering_requests_disposition_check;
+                ALTER TABLE run_steering_requests ADD CONSTRAINT run_steering_requests_disposition_check
+                    CHECK (disposition IN ('steer','restart','boundary','next_turn'));
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='run_steering_requests'::regclass
+                  AND conname='run_steering_requests_promotion_check') THEN
+                ALTER TABLE run_steering_requests ADD CONSTRAINT run_steering_requests_promotion_check
+                    CHECK ((disposition='next_turn') = (promoted_run_id IS NOT NULL)
+                        AND (disposition<>'next_turn' OR delivery_status='delivered'));
+            END IF;
+        END $run_steering$;
+        -- A text-channel message waiting behind a steerable active run of its
+        -- conversation (ChannelInboxWorker); the inbox still owns it until delivery.
+        ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS steering_run_id uuid;
+        ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS steering_binding_id uuid;
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_steering_idx
+            ON channel_inbound_events (steering_run_id, created_at, id)
+            WHERE status='received' AND steering_run_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS run_steering_requests_pending_boundary_idx
+            ON run_steering_requests (run_id, created_at, id)
+            WHERE disposition='boundary' AND delivery_status='pending';
+
+        CREATE OR REPLACE FUNCTION promote_pending_run_steering() RETURNS trigger AS $function$
+        DECLARE
+            ended record;
+            pending record;
+            active_run uuid;
+            owner_run uuid;
+            same_content boolean;
+            request_taken boolean;
+            next_run uuid;
+            next_message uuid;
+        BEGIN
+            -- Deferred to commit: re-read the final row, which may since have been
+            -- deleted with its conversation (cascading these requests too).
+            SELECT id, owner_user_id, conversation_id, execution_scope_id, status INTO ended
+            FROM runs WHERE id=NEW.id;
+            IF NOT FOUND OR ended.status IN ('queued','running') THEN RETURN NULL; END IF;
+            -- The ended run held the conversation's single active slot, and other
+            -- writers saw it active until this commit, so normally none exists.
+            -- Defensively, a run that is active anyway takes the requests at its
+            -- own boundary (or end) instead of failing this terminal transition.
+            SELECT id INTO active_run FROM runs
+            WHERE conversation_id=ended.conversation_id AND status IN ('queued','running') AND id<>ended.id;
+            FOR pending IN
+                SELECT id, request_id, content FROM run_steering_requests
+                WHERE run_id=ended.id AND disposition='boundary' AND delivery_status='pending'
+                ORDER BY created_at, id FOR UPDATE
+            LOOP
+                -- A client that already sent this request as an ordinary turn owns it.
+                -- The same ID with other content cannot claim it; the new turn then
+                -- carries no request ID rather than collide with that turn's.
+                SELECT id, request_content_sha256 IS NOT DISTINCT FROM sha256(convert_to(pending.content, 'UTF8'))
+                INTO owner_run, same_content FROM runs
+                WHERE owner_user_id=ended.owner_user_id AND conversation_id=ended.conversation_id
+                  AND request_id=pending.request_id;
+                request_taken := owner_run IS NOT NULL;
+                IF NOT COALESCE(same_content, FALSE) THEN owner_run := NULL; END IF;
+                IF owner_run IS NULL AND active_run IS NOT NULL THEN
+                    UPDATE run_steering_requests moved SET run_id=active_run
+                    WHERE moved.id=pending.id AND NOT EXISTS (SELECT 1 FROM run_steering_requests taken
+                        WHERE taken.run_id=active_run AND taken.request_id=pending.request_id);
+                    CONTINUE;
+                END IF;
+                IF owner_run IS NULL AND next_run IS NULL THEN
+                    next_run := gen_random_uuid();
+                    next_message := gen_random_uuid();
+                    -- Acceptance admits only ordinary-scope, non-scheduled runs.
+                    INSERT INTO runs (id, owner_user_id, conversation_id, request_id,
+                        request_content_sha256, execution_scope_id, status)
+                    VALUES (next_run, ended.owner_user_id, ended.conversation_id,
+                        CASE WHEN request_taken THEN NULL ELSE pending.request_id END,
+                        CASE WHEN request_taken THEN NULL ELSE sha256(convert_to(pending.content, 'UTF8')) END,
+                        ended.execution_scope_id, 'queued');
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (next_message, ended.owner_user_id, ended.conversation_id, next_run, 0, 'user',
+                        pending.content);
+                    -- Like any admitted turn, new user input supersedes an open question.
+                    WITH cleared AS (
+                        DELETE FROM pending_user_questions question
+                        WHERE question.owner_user_id=ended.owner_user_id
+                          AND question.conversation_id=ended.conversation_id
+                          AND EXISTS (SELECT 1 FROM runs asking WHERE asking.id=question.run_id
+                              AND asking.execution_scope_id=ended.execution_scope_id)
+                        RETURNING tool_execution_id
+                    )
+                    DELETE FROM user_notification_events event USING cleared
+                    WHERE event.owner_user_id=ended.owner_user_id
+                      AND event.question_execution_id=cleared.tool_execution_id;
+                    owner_run := next_run;
+                ELSIF owner_run IS NULL THEN
+                    PERFORM set_config('harness.input_origin', 'user_steering', true);
+                    PERFORM set_config('harness.input_receipt', pending.request_id, true);
+                    UPDATE messages SET content=content || E'\n\n[User steering follow-up]\n' || pending.content
+                    WHERE id=next_message;
+                    owner_run := next_run;
+                END IF;
+                UPDATE run_steering_requests
+                SET disposition='next_turn', delivery_status='delivered',
+                    delivered_at=clock_timestamp(), promoted_run_id=owner_run
+                WHERE id=pending.id;
+            END LOOP;
+            RETURN NULL;
+        END
+        $function$ LANGUAGE plpgsql;
+        DROP TRIGGER IF EXISTS runs_promote_pending_steering ON runs;
+        CREATE CONSTRAINT TRIGGER runs_promote_pending_steering
+            AFTER UPDATE OF status ON runs DEFERRABLE INITIALLY DEFERRED
+            FOR EACH ROW
+            WHEN (OLD.status IN ('queued','running') AND NEW.status NOT IN ('queued','running'))
+            EXECUTE FUNCTION promote_pending_run_steering();
+        """;
+
+    internal sealed record BoundaryDelivery(string Content, bool ClearedPendingQuestion);
+
+    // Called at a tool-group boundary of the active run. Requests that no longer
+    // fit the run's input message stay pending and become the next turn instead.
+    internal static async Task<BoundaryDelivery?> DeliverAtBoundaryAsync(
+        string connectionString,
+        RunWorker.RunClaim claim,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        Guid scopeId;
+        await using (var run = new NpgsqlCommand("""
+            SELECT execution_scope_id FROM runs WHERE id=@run AND owner_user_id=@owner
+                AND conversation_id=@conversation AND status='running' FOR UPDATE;
+            """, connection, transaction))
+        {
+            AddRun(run, claim);
+            if (await run.ExecuteScalarAsync(cancellationToken) is not Guid scope) return null;
+            scopeId = scope;
+        }
+        var pending = new List<(Guid Id, DateTime CreatedAt, string RequestId, string Content)>();
+        await using (var select = new NpgsqlCommand("""
+            SELECT id, created_at, request_id, content FROM run_steering_requests
+            WHERE run_id=@run AND disposition='boundary' AND delivery_status='pending'
+            ORDER BY created_at, id FOR UPDATE;
+            """, connection, transaction))
+        {
+            AddRun(select, claim);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                pending.Add((reader.GetGuid(0), reader.GetDateTime(1), reader.GetString(2), reader.GetString(3)));
+        }
+        // Text-channel input waiting behind this run, still first in its inbox and
+        // still authorized and routed to this conversation. Order is per address.
+        var channel = new List<(Guid Id, DateTime CreatedAt, string Receipt, string Content, Guid BindingId)>();
+        await using (var select = new NpgsqlCommand("""
+            SELECT e.id, e.created_at, e.turn_revision, e.content, e.native_reply_message_id,
+                   e.native_reply_user_id, e.native_reply_content, b.id
+            FROM channel_inbound_events e
+            INNER JOIN channel_accounts a ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
+            INNER JOIN channel_bindings b ON b.id=e.steering_binding_id
+                AND b.owner_user_id=e.owner_user_id AND b.account_id=e.account_id
+            INNER JOIN channel_allowed_users u ON u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
+                AND u.native_user_id=e.native_user_id
+            LEFT JOIN channel_binding_subconversations sc ON sc.binding_id=b.id
+                AND sc.owner_user_id=b.owner_user_id AND sc.native_subconversation_id=e.native_thread_id
+                AND b.routing_mode='subconversation'
+            WHERE e.owner_user_id=@owner AND e.steering_run_id=@run AND e.status='received'
+              AND e.kind='message' AND e.channel_mode='text' AND e.content IS NOT NULL
+              AND e.question_id IS NULL AND e.native_attachments='[]'::jsonb
+              AND e.disposition IS DISTINCT FROM 'attachment_cleanup_pending'
+              AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
+              AND b.enabled AND b.native_available AND b.channel_mode='text' AND u.enabled
+              AND COALESCE(sc.conversation_id, b.conversation_id)=@conversation
+              AND b.conversation_kind=e.conversation_kind
+              AND b.native_scope_id IS NOT DISTINCT FROM e.native_scope_id
+              AND b.native_conversation_id=e.native_conversation_id
+              AND ((b.routing_mode='single' AND b.native_thread_id IS NOT DISTINCT FROM e.native_thread_id)
+                   OR (b.routing_mode='subconversation' AND b.native_thread_id IS NULL
+                       AND e.native_thread_id IS NOT NULL AND sc.id IS NOT NULL AND sc.native_available))
+              AND NOT EXISTS (SELECT 1 FROM channel_inbound_events earlier
+                  WHERE earlier.owner_user_id=e.owner_user_id AND earlier.account_id=e.account_id
+                    AND earlier.kind='message'
+                    AND earlier.native_scope_id IS NOT DISTINCT FROM e.native_scope_id
+                    AND earlier.native_conversation_id=e.native_conversation_id
+                    AND earlier.native_thread_id IS NOT DISTINCT FROM e.native_thread_id
+                    AND earlier.status IN ('received','processing')
+                    AND (earlier.created_at, earlier.id) < (e.created_at, e.id))
+            ORDER BY e.created_at, e.id
+            FOR UPDATE OF e SKIP LOCKED;
+            """, connection, transaction))
+        {
+            AddRun(select, claim);
+            await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                channel.Add((reader.GetGuid(0), reader.GetDateTime(1), $"channel:{reader.GetGuid(0):N}:{reader.GetInt32(2)}",
+                    ChannelInboundContent.Project(reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+                        reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6)),
+                    reader.GetGuid(7)));
+        }
+        var ordered = pending.Select(request => (request.CreatedAt, Web: (Guid?)request.Id, Channel: (Guid?)null,
+                Receipt: request.RequestId, request.Content, BindingId: Guid.Empty))
+            .Concat(channel.Select(item => (item.CreatedAt, Web: (Guid?)null, Channel: (Guid?)item.Id,
+                item.Receipt, item.Content, item.BindingId)))
+            .OrderBy(item => item.CreatedAt).ToArray();
+        var delivered = new List<string>();
+        foreach (var request in ordered)
+        {
+            await ConversationInputMutation.MarkAppendAsync(connection, transaction,
+                "user_steering", request.Receipt, cancellationToken);
+            await using var append = new NpgsqlCommand("""
+                UPDATE messages SET content=content || @addition
+                WHERE run_id=@run AND owner_user_id=@owner AND conversation_id=@conversation
+                  AND role='user' AND run_sequence=0
+                  AND octet_length(content) <= @maximum - octet_length(@addition);
+                """, connection, transaction);
+            AddRun(append, claim);
+            append.Parameters.AddWithValue("addition", Addition + request.Content);
+            append.Parameters.AddWithValue("maximum", ConversationWakeStore.MaximumMessageBytes);
+            // Keep order rather than skip ahead; what does not fit stays queued.
+            if (await append.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                await ConversationInputMutation.ClearAppendAsync(connection, transaction, cancellationToken);
+                break;
+            }
+            await using var mark = new NpgsqlCommand(request.Web is not null
+                ? """
+                  UPDATE run_steering_requests SET delivery_status='delivered', delivered_at=clock_timestamp()
+                  WHERE id=@id AND delivery_status='pending';
+                  """
+                : """
+                  UPDATE channel_inbound_events
+                  SET status='admitted', disposition='steered_at_boundary', binding_id=@binding,
+                      conversation_id=@conversation, lease_until=NULL, error=NULL, updated_at=clock_timestamp()
+                  WHERE id=@id AND status='received';
+                  """, connection, transaction);
+            mark.Parameters.AddWithValue("id", request.Web ?? request.Channel!.Value);
+            mark.Parameters.AddWithValue("binding", request.BindingId);
+            mark.Parameters.AddWithValue("conversation", claim.ConversationId);
+            if (await mark.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("A pending steering request changed during boundary delivery.");
+            delivered.Add(request.Content);
+        }
+        if (delivered.Count == 0)
+        {
+            await transaction.RollbackAsync(cancellationToken);
+            return null;
+        }
+        // Delivered user input supersedes an open question of this run's scope, as
+        // for native steering and admitted turns.
+        var cleared = await PendingUserQuestionStore.ClearAsync(connection, transaction,
+            claim.OwnerUserId, claim.ConversationId, null, cancellationToken, scopeId);
+        await transaction.CommitAsync(cancellationToken);
+        return new(string.Join("\n\n", delivered.Select(content => Addition.TrimStart('\n') + content)), cleared);
+    }
+
+    private static void AddRun(NpgsqlCommand command, RunWorker.RunClaim claim)
+    {
+        command.Parameters.AddWithValue("run", claim.Id);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+    }
+}

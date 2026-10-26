@@ -41,7 +41,11 @@ import { dispatchableHead, transitionQueuedTurn, type QueuedTurn } from './compo
 test('only closed steering acknowledgements can choose a new-turn disposition', () => {
   assert.deepEqual(decodeSteerRunResponse({ disposition: 'steered' }), { disposition: 'steered' })
   assert.deepEqual(decodeSteerRunResponse({ disposition: 'restart' }), { disposition: 'restart' })
-  for (const response of [null, {}, [], { disposition: null }, { disposition: 'pending' }, { disposition: true }]) {
+  // Harness-owned boundary delivery and its next-turn promotion are closed values too.
+  assert.deepEqual(decodeSteerRunResponse({ disposition: 'pending' }), { disposition: 'pending' })
+  assert.deepEqual(decodeSteerRunResponse({ disposition: 'next_turn', runId: 'r2' }), { disposition: 'next_turn' })
+  for (const response of [null, {}, [], { disposition: null }, { disposition: 'queued' }, { disposition: 'Pending' },
+    { disposition: true }]) {
     assert.throws(() => decodeSteerRunResponse(response), /disposition is invalid/)
     const request: QueuedTurn = { id: 'original-request', content: 'steer once', phase: 'dispatching', steerRunId: 'original-run' }
     // This is the App failure transition: an unproved 2xx is ambiguous, not
@@ -1038,6 +1042,8 @@ test('REST history reads use the same row contracts as the live snapshot', async
   assert.deepEqual(decodeConversationReasoning([listed, { ...listed, id: 'reasoning-b', contentBytes: 1_048_576 }], 'conversation-a'),
     [listed, { ...listed, id: 'reasoning-b', contentBytes: 1_048_576 }])
   assert.deepEqual(decodeConversationRuns(state.runs, 'conversation-a'), state.runs)
+  const stepLimited = [{ ...state.runs[0], stopReason: 'step_limit' }, { ...state.runs[0], id: 'run-b', stopReason: null }]
+  assert.deepEqual(decodeConversationRuns(stepLimited, 'conversation-a'), stepLimited)
   assert.deepEqual(decodeConversationToolExecutions(state.toolExecutions, 'conversation-a'), state.toolExecutions)
   assert.deepEqual(decodeStagedAttachments([attachment]), [attachment])
   for (const [decode, value] of [
@@ -1052,6 +1058,7 @@ test('REST history reads use the same row contracts as the live snapshot', async
     [() => decodeConversationReasoning([{ ...listed, contentBytes: null }], 'conversation-a'), 'reasoning'],
     [() => decodeConversationReasoning([{ ...listed, contentBytes: undefined }], 'conversation-a'), 'reasoning'],
     [() => decodeConversationRuns([{ ...state.runs[0], totalTokens: 13 }], 'conversation-a'), 'runs'],
+    [() => decodeConversationRuns([{ ...state.runs[0], stopReason: 'tired' }], 'conversation-a'), 'runs'],
     [() => decodeConversationToolExecutions([{ ...state.toolExecutions[0], status: 'done' }], 'conversation-a'), 'tool executions'],
     [() => decodeStagedAttachments([{ ...attachment, sha256: 'not-a-digest' }]), 'attachments'],
   ] as const) assert.throws(decode, new RegExp(`Conversation ${value} returned an invalid response`))

@@ -1,5 +1,6 @@
 import type { Agent, Conversation, CurrentUser, ExecutionScopes } from './appTypes.ts'
 import { hasServerText, isRecord } from './jsonValues.ts'
+import { isAgentStepLimit } from './agentView.ts'
 
 // Workspace entity DTOs (FeatureEndpoints AgentResponse/ConversationResponse,
 // CurrentIdentity CurrentUser). Identifiers are server GUIDs; like the other
@@ -18,9 +19,13 @@ function decodeList<T>(value: unknown, decode: (item: unknown) => T, identify: (
 /** An agent as returned by list, create and update (owner-scoped). */
 export function decodeAgent(value: unknown): Agent {
   if (!isRecord(value) || !id(value.id) || !id(value.ownerUserId) || !text(value.name)
-      || typeof value.systemPrompt !== 'string')
+      || typeof value.systemPrompt !== 'string'
+      || !(value.stepLimit === undefined || value.stepLimit === null || isAgentStepLimit(value.stepLimit)))
     throw new Error('Agent data is invalid.')
-  return { id: value.id, ownerUserId: value.ownerUserId, name: value.name, systemPrompt: value.systemPrompt }
+  return {
+    id: value.id, ownerUserId: value.ownerUserId, name: value.name, systemPrompt: value.systemPrompt,
+    stepLimit: value.stepLimit ?? null,
+  }
 }
 
 export function decodeAgents(value: unknown): Agent[] {

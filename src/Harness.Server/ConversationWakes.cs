@@ -552,7 +552,7 @@ internal sealed class ConversationWakeStore(
         await using var command = new NpgsqlCommand("""
             SELECT message.content, octet_length(message.content)::bigint
               + COALESCE((SELECT sum(octet_length(E'\n\n[User steering follow-up]\n' || content))
-                  FROM run_steering_requests WHERE run_id=@run AND disposition='steer'
+                  FROM run_steering_requests WHERE run_id=@run AND disposition IN ('steer','boundary')
                     AND delivery_status='pending'), 0)
               + COALESCE((SELECT sum(octet_length(E'\n\n[Harness event delivered during this turn]\n' || content))
                   FROM conversation_wakes WHERE conversation_id=message.conversation_id

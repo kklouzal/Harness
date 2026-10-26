@@ -18,15 +18,21 @@ import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
 import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 
-export type SteerRunResponse = { disposition: 'steered' | 'restart' }
+// steered: delivered into the active run. pending: Harness owns delivery (the
+// run's next tool step, or the next turn if the run ends first). next_turn: it
+// already became the conversation's next turn. restart: the run was cancelled
+// and the client sends the message as the next turn itself.
+export type SteerRunResponse = { disposition: 'steered' | 'pending' | 'next_turn' | 'restart' }
 
-// A successful HTTP response is not proof of either steering disposition.
+const steerDispositions = new Set(['steered', 'pending', 'next_turn', 'restart'])
+
+// A successful HTTP response is not proof of any steering disposition.
 // An invalid acknowledgement must retain the original request identity for
 // deliberate reconciliation, never turn the possibly applied write into a send.
 export function decodeSteerRunResponse(value: unknown): SteerRunResponse {
-  if (!isRecord(value) || (value.disposition !== 'steered' && value.disposition !== 'restart'))
+  if (!isRecord(value) || typeof value.disposition !== 'string' || !steerDispositions.has(value.disposition))
     throw new Error('Steering was acknowledged, but its disposition is invalid. Resolve this attempt before sending it as a new turn.')
-  return { disposition: value.disposition }
+  return { disposition: value.disposition as SteerRunResponse['disposition'] }
 }
 
 export class RunProviderMetricsDecodeError extends Error {
@@ -583,6 +589,7 @@ const isRun = (run: unknown, conversationId: string): run is SnapshotRun => isRe
   (!('providerMetrics' in run) || run.providerMetrics === null || isProviderMetrics(run.providerMetrics)) &&
   isId(run.providerId) && isId(run.providerName) && isId(run.providerModel) &&
   isNullableString(run.providerReasoningEffort) &&
+  (run.stopReason === undefined || run.stopReason === null || run.stopReason === 'step_limit') &&
   ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
     (typeof run.promptTokens === 'number' && run.promptTokens >= 0 &&
      typeof run.completionTokens === 'number' && run.completionTokens >= 0 &&

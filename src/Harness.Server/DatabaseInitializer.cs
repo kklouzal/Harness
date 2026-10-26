@@ -5886,6 +5886,10 @@ internal sealed class DatabaseInitializer(
             await skillProvider.ExecuteNonQueryAsync(cancellationToken);
         await using (var goalWarnings = new NpgsqlCommand(GoalLedgerRunWarnings.SchemaSql, connection, transaction))
             await goalWarnings.ExecuteNonQueryAsync(cancellationToken);
+        await using (var stepLimit = new NpgsqlCommand(RunStepLimit.SchemaSql, connection, transaction))
+            await stepLimit.ExecuteNonQueryAsync(cancellationToken);
+        await using (var steering = new NpgsqlCommand(RunSteeringStore.SchemaSql, connection, transaction))
+            await steering.ExecuteNonQueryAsync(cancellationToken);
         await using (var goalRejections = new NpgsqlCommand(GoalLedgerStore.RejectedProposalConstraintSql, connection, transaction))
             await goalRejections.ExecuteNonQueryAsync(cancellationToken);
         await using (var subagents = new NpgsqlCommand(SubagentStore.SchemaSql, connection, transaction))

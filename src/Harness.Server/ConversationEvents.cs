@@ -561,7 +561,7 @@ internal static class ConversationEvents
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
             FROM runs
             WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id AND (
                 id IN (SELECT id FROM runs WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id

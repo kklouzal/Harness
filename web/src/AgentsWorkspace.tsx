@@ -1,6 +1,6 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { Icon } from './icons.tsx'
-import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes } from './agentView.ts'
+import { AGENT_STEP_LIMIT_MAX, AGENT_STEP_LIMIT_MIN, AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes, parseAgentStepLimit } from './agentView.ts'
 import { api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
 import type { Agent, Conversation } from './appTypes.ts'
@@ -73,6 +73,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     setEditingAgentId(agentId)
     setEditAgentName(agent?.name ?? '')
     setEditSystemPrompt(agent?.systemPrompt ?? '')
+    setEditStepLimit(agent?.stepLimit?.toString() ?? '')
     setAgentEditStatus(null)
     setAgentError(null)
   }
@@ -88,6 +89,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const creatingAgentRef = useRef(false)
   const [editAgentName, setEditAgentName] = useState('')
   const [editSystemPrompt, setEditSystemPrompt] = useState('')
+  const [editStepLimit, setEditStepLimit] = useState('')
   const [savingAgentId, setSavingAgentId] = useState<string | null>(null)
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
   const [agentEditStatus, setAgentEditStatus] = useState<string | null>(null)
@@ -98,8 +100,13 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const systemPromptTooLarge = systemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
   const editSystemPromptTooLarge = editSystemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
   const systemPromptLimitKiB = AGENT_SYSTEM_PROMPT_MAX_BYTES / 1024
+  const parsedEditStepLimit = parseAgentStepLimit(editStepLimit)
+  const editStepLimitError = 'error' in parsedEditStepLimit ? parsedEditStepLimit.error : null
   const editingAgentDirty = editingAgent
-    ? agentDraftIsDirty(editingAgent, { name: editAgentName, systemPrompt: editSystemPrompt })
+    ? editStepLimitError !== null || agentDraftIsDirty(editingAgent, {
+      name: editAgentName, systemPrompt: editSystemPrompt,
+      stepLimit: 'value' in parsedEditStepLimit ? parsedEditStepLimit.value : null,
+    })
     : false
 
   useEffect(() => {
@@ -164,7 +171,9 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
 
   async function updateAgent(event: FormEvent) {
     event.preventDefault()
-    if (!editingAgentId || editSystemPromptTooLarge || !tryAcquireAgentMutation(editingAgentId)) return
+    if (!editingAgentId || editSystemPromptTooLarge || !('value' in parsedEditStepLimit)
+        || !tryAcquireAgentMutation(editingAgentId)) return
+    const stepLimit = parsedEditStepLimit.value
     const agentId = editingAgentId
     const editorGeneration = editorGenerationRef.current
     const draftGeneration = editDraftGenerationRef.current
@@ -178,7 +187,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     try {
       const response = await api<unknown>(
         `/api/agents/${encodeURIComponent(agentId)}`,
-        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt }, 'PUT'),
+        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt, stepLimit }, 'PUT'),
         () => {
           acknowledged = true
           if (chatAgentIdRef.current === agentId) acknowledgeContextControlChange()
@@ -200,6 +209,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       if (ownsDraft()) {
         setEditAgentName(updated.name)
         setEditSystemPrompt(updated.systemPrompt)
+        setEditStepLimit(updated.stepLimit?.toString() ?? '')
         setAgentEditStatus('Saved.')
       }
     } catch (reason) {
@@ -349,7 +359,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   <span className={editingAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
                     {savingAgentId === editingAgent.id ? 'Saving…' : agentEditStatus ?? (editingAgentDirty ? 'Unsaved changes' : 'Up to date')}
                   </span>
-                  <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge} type="submit">
+                  <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge || editStepLimitError !== null} type="submit">
                     {savingAgentId === editingAgent.id ? 'Saving…' : 'Save changes'}
                   </button>
                 </>}
@@ -365,6 +375,14 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                   <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
                   <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
                   {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds {systemPromptLimitKiB} KiB of UTF-8 text; shorten it to save.</small>}
+                </section>
+                <section className={`${workspaceClasses.surface} agent-limits-surface`} aria-labelledby="agent-limits-title">
+                  <WorkspaceSurfaceHeader description="Applies to new runs on providers whose tool loop Harness runs (llama.cpp, vLLM, TensorFold). The last allowed call asks for a summary of status and next steps; tools in that reply do not run." title="Run limits" titleId="agent-limits-title" />
+                  <label htmlFor="edit-agent-step-limit">Step limit (provider calls per run)</label>
+                  <input aria-describedby={editStepLimitError ? 'edit-agent-step-limit-error' : 'edit-agent-step-limit-help'} aria-invalid={editStepLimitError !== null} autoComplete="off" id="edit-agent-step-limit" inputMode="numeric" max={AGENT_STEP_LIMIT_MAX} min={AGENT_STEP_LIMIT_MIN} placeholder="No limit" step={1} type="number" value={editStepLimit} onChange={(e) => { editDraftGenerationRef.current += 1; setEditStepLimit(e.target.value); setAgentEditStatus(null) }} />
+                  {editStepLimitError
+                    ? <small id="edit-agent-step-limit-error" role="alert">{editStepLimitError}</small>
+                    : <small id="edit-agent-step-limit-help">Leave blank for no limit.</small>}
                 </section>
               </WorkspaceBody>
             </form>

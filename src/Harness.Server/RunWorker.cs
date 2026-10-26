@@ -42,7 +42,8 @@ internal sealed class RunWorker(
     SubagentStore? subagents = null,
     WebSearchService? webSearch = null,
     ICloakToolService? cloakTools = null,
-    WebFetchService? webFetch = null) : BackgroundService
+    WebFetchService? webFetch = null,
+    UserNotificationBroadcaster? notificationBroadcaster = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -186,7 +187,8 @@ internal sealed class RunWorker(
                     assistantAttachments,
                     goalLedgerObserver,
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
-                    voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots);
+                    voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
+                    notificationBroadcaster: notificationBroadcaster);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -219,6 +221,8 @@ internal sealed class RunWorker(
             {
                 steeringCoordinator.Complete(claim.Id);
                 activityTracker.Complete(claim.Id);
+                // Pending steering may have become the conversation's next queued turn.
+                wakeSignal.Signal();
                 cronJobWakeSignal.Signal();
                 conversationWakeSignal.Signal();
                 await _settlement.RetireAsync(execution,
@@ -433,7 +437,8 @@ internal sealed class RunWorker(
                       r.provider_type, r.provider_base_url, r.provider_model,
                       r.provider_reasoning_effort, r.provider_request_timeout_seconds,
                       r.provider_configuration::text, candidate.agent_id,
-                      candidate.isolated, EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id);
+                      candidate.isolated, EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id),
+                      r.step_limit;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -452,7 +457,8 @@ internal sealed class RunWorker(
                 reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
                 reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
                 TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11),
-                reader.GetBoolean(12), reader.GetBoolean(13))
+                reader.GetBoolean(12), reader.GetBoolean(13),
+                reader.IsDBNull(14) ? null : reader.GetInt32(14))
             : null;
     }
 
@@ -532,7 +538,8 @@ internal sealed class RunWorker(
         ICloakToolService? cloakTools = null,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null,
         WebFetchService? webFetch = null,
-        ExecutionRootResolver? executionRoots = null)
+        ExecutionRootResolver? executionRoots = null,
+        UserNotificationBroadcaster? notificationBroadcaster = null)
     {
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId);
         await toolCatalog.RefreshAsync(cancellationToken);
@@ -693,6 +700,13 @@ internal sealed class RunWorker(
         var toolSequence = 0;
         var runSequence = 1;
         var textualToolCallCorrections = 0;
+        // Accepted provider responses, for the optional per-run step limit.
+        var providerSteps = 0;
+        // Retries of the current provider call after transient failures without output.
+        var transientRetries = 0;
+        var transientTimeoutRetries = 0;
+        var outputLimitRecoveries = 0;
+        var stepLimitNoticeSent = false;
         var usageAccumulator = new RunUsageAccumulator();
         var promptMetrics = providerPromptMetrics
             ?? throw new UnsupportedProviderCapabilityException(
@@ -778,6 +792,17 @@ internal sealed class RunWorker(
         while (true)
         {
             if (await toolCatalog.RefreshAsync(cancellationToken)) preparedMaxCompletionTokens = null;
+            // The last allowed step keeps the same tools and tool choice (a stable,
+            // cache-reusable prefix) and only appends the step-limit notice.
+            var finalStep = claim.StepLimit is int stepLimit && providerSteps >= stepLimit - 1;
+            if (finalStep && !stepLimitNoticeSent)
+            {
+                var notice = await PersistStepLimitNoticeAsync(connectionString, claim, cancellationToken);
+                messages.Add(HarnessMessage.User(notice));
+                preparedMaxCompletionTokens = null;
+                stepLimitNoticeSent = true;
+                deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+            }
             const HarnessToolChoice toolChoice = HarnessToolChoice.Auto;
             int maxCompletionTokens;
             if (preparedMaxCompletionTokens is int prepared)
@@ -801,7 +826,11 @@ internal sealed class RunWorker(
             }
             var streamedAssistantBytes = 0;
             var streamedReasoningBytes = 0;
-            HarnessTurnResult turn;
+            var toolCallStarted = false;
+            var providerCallStarted = false;
+            HarnessTurnResult? attemptTurn = null;
+            ProviderTransientRetry.Decision? transientRetry = null;
+            IHarnessCompletionLimitFailure? outputLimitCut = null;
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
@@ -811,7 +840,8 @@ internal sealed class RunWorker(
                 await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
                 providerTimeout.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
-                turn = await providerTurnExecutor.ExecuteTurnAsync(
+                providerCallStarted = true;
+                attemptTurn = await providerTurnExecutor.ExecuteTurnAsync(
                     provider,
                     new HarnessTurnRequest(
                         messages,
@@ -844,6 +874,7 @@ internal sealed class RunWorker(
                         ToolCallStartedCallback: call =>
                         {
                             ProviderResultContract.ValidateToolCallStart(call);
+                            toolCallStarted = true;
                             deltaBroadcaster?.PublishToolCallStarted(
                                 claim.OwnerUserId, claim.ConversationId, claim.Id, call);
                             activityTracker?.ProviderProgress(claim.Id);
@@ -877,6 +908,45 @@ internal sealed class RunWorker(
                     providerTimeout.Token);
                 if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
                 await SettleGoalInputAsync(goalSession, accepted: true, logger, claim.Id, cancellationToken);
+            }
+            // Retry only an attempt that produced nothing: no content, reasoning or
+            // tool-call start was published, so nothing of it is saved or executed.
+            catch (Exception exception) when (
+                providerCallStarted && !cancellationToken.IsCancellationRequested
+                && streamedAssistantBytes == 0 && streamedReasoningBytes == 0 && !toolCallStarted
+                && (exception is not IHarnessProviderStreamFailure partial || IsEmptyPartial(partial.PartialTurn))
+                && ProviderTransientRetry.Classify(exception, providerTimeout.IsCancellationRequested) is { } transient
+                && (transientRetry = ProviderTransientRetry.Decide(transient, transientRetries,
+                    transientTimeoutRetries, claim.Id, runSequence)) is not null)
+            {
+                LogTransientProviderRetry(logger, claim, runSequence, transientRetry, exception);
+            }
+            // A cut at the output limit is recovered below (OutputLimitContinuation).
+            catch (Exception exception) when (
+                exception is IHarnessCompletionLimitFailure limit && !finalStep
+                && outputLimitRecoveries < OutputLimitContinuation.MaxRecoveriesPerRun
+                && OutputLimitContinuation.CanRecover(limit))
+            {
+                // The provider consumed this input and answered; only its output was cut.
+                outputLimitCut = limit;
+                if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
+                await SettleGoalInputAsync(goalSession, accepted: true, logger, claim.Id, cancellationToken);
+            }
+            // A transient failure that is no longer retried says why the run stopped.
+            catch (Exception exception) when (
+                providerCallStarted && !cancellationToken.IsCancellationRequested
+                && streamedAssistantBytes == 0 && streamedReasoningBytes == 0 && !toolCallStarted
+                && (exception is not IHarnessProviderStreamFailure partial || IsEmptyPartial(partial.PartialTurn))
+                && ProviderTransientRetry.Classify(exception, providerTimeout.IsCancellationRequested) is { } transient
+                && (transientRetries > 0 || transient.RetryAfter > ProviderTransientRetry.MaxRetryAfter))
+            {
+                // A timeout stays a timeout (an OperationCanceledException); other
+                // transient failures keep their provider-unavailable form.
+                if (transient.Kind == ProviderTransientRetry.FailureKind.Timeout
+                    && providerTimeout.IsCancellationRequested && exception is OperationCanceledException)
+                    throw new ProviderCallTimeoutException(exception, transientRetries + 1);
+                throw new ProviderUnavailableException(ProviderTransientRetry.ExhaustedMessage(
+                    FailureText(exception, providerLabel), transient, transientRetries), exception);
             }
             catch (Exception exception) when (
                 exception is IHarnessProviderStreamFailure failure
@@ -919,6 +989,33 @@ internal sealed class RunWorker(
                 ledgerRefresh?.SetToolComposition(false);
                 activityTracker?.EndProviderTurn(claim.Id);
             }
+            if (transientRetry is not null)
+            {
+                transientRetries++;
+                if (transientRetry.Failure.Kind == ProviderTransientRetry.FailureKind.Timeout) transientTimeoutRetries++;
+                // Progress telemetry may have been streamed; the retried call starts afresh.
+                deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                await Task.Delay(transientRetry.Delay, timeProvider ?? TimeProvider.System, cancellationToken);
+                preparedMaxCompletionTokens = maxCompletionTokens;
+                continue;
+            }
+            transientRetries = 0;
+            transientTimeoutRetries = 0;
+            if (outputLimitCut is not null)
+            {
+                // The cut response enters the ordinary paths: its text is continued, its
+                // calls (all marked CutByOutputLimit) receive failed receipts.
+                outputLimitRecoveries++;
+                LogOutputLimitRecovery(logger, claim, runSequence, outputLimitCut, outputLimitRecoveries);
+                attemptTurn = new HarnessTurnResult(null, null,
+                    string.IsNullOrEmpty(outputLimitCut.PartialTurn.Content) ? null : outputLimitCut.PartialTurn.Content,
+                    outputLimitCut.PartialTurn.ReasoningContent, outputLimitCut.CutToolCalls,
+                    outputLimitCut.Usage ?? new HarnessTurnUsage(null, null, null),
+                    outputLimitCut.CutToolCalls.Count > 0 ? HarnessFinishReason.ToolCalls : HarnessFinishReason.Completed,
+                    ProviderMetrics: outputLimitCut.ProviderMetrics);
+            }
+            var turn = attemptTurn ?? throw new InvalidOperationException(
+                $"{providerLabel} returned no provider turn.");
             if (!string.IsNullOrWhiteSpace(turn.AssistantContent))
                 activityTracker?.MarkResponding(claim.Id);
             ValidateProviderTurnResult(
@@ -945,6 +1042,7 @@ internal sealed class RunWorker(
                 continue;
             }
             retrySeed = null;
+            providerSteps++;
             // Pixels served this continuation. Keep receipts/observations, not a
             // growing visual transcript that must be reprocessed on every call.
             MediaViewTool.ReleaseMedia(messages);
@@ -975,10 +1073,14 @@ internal sealed class RunWorker(
                 // a rejected envelope arrives here as content. It is not an answer, and it
                 // is never executed (see TextualToolCall). Native inline providers return
                 // structured calls only, so their terminal path has no equivalent.
+                // A reply cut at the output limit is kept and continued instead.
+                string? nonterminalNotice = null;
+                Func<Guid, string>? nonterminalReceipt = null;
+                string? nonterminalCapacityFailure = null;
                 if (TextualToolCall.Detect(turn.AssistantContent,
                         toolCatalog.Tools) is { } textualCall)
                 {
-                    var exhausted = ++textualToolCallCorrections > TextualToolCall.MaxCorrectionsPerRun;
+                    var exhausted = finalStep || ++textualToolCallCorrections > TextualToolCall.MaxCorrectionsPerRun;
                     LogTextualToolCall(logger, claim, textualCall, textualToolCallCorrections, exhausted);
                     if (exhausted)
                     {
@@ -989,16 +1091,34 @@ internal sealed class RunWorker(
                             cancellationToken);
                         deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
                         deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
-                        throw new InvalidOperationException(
-                            TextualToolCall.ExhaustedMessage(providerLabel, textualCall));
+                        throw finalStep
+                            ? await StepLimitFailureAsync(connectionString, claim,
+                                RunStepLimit.TextualToolCallFailure(providerLabel, claim.StepLimit!.Value), cancellationToken)
+                            : new InvalidOperationException(TextualToolCall.ExhaustedMessage(providerLabel, textualCall));
                     }
-                    var correction = TextualToolCall.Correction(textualCall);
-                    var correctionReasoning = string.IsNullOrWhiteSpace(turn.ReasoningContent) ? null
+                    nonterminalNotice = TextualToolCall.Correction(textualCall);
+                    nonterminalReceipt = messageId => $"textual_tool_call_correction:{messageId:D}";
+                    nonterminalCapacityFailure =
+                        "The provider returned a tool call as plain text, and Harness could not record its correction " +
+                        "because this run's input message is at its size limit. Nothing from that text was executed.";
+                }
+                else if (outputLimitCut is not null)
+                {
+                    nonterminalNotice = OutputLimitContinuation.Notice;
+                    nonterminalReceipt = OutputLimitContinuation.NoticeReceipt;
+                    nonterminalCapacityFailure =
+                        $"{providerLabel} reached its output limit, and Harness could not record the continuation notice " +
+                        "because this run's input message is at its size limit; the partial reply was saved.";
+                }
+                if (nonterminalNotice is not null)
+                {
+                    var noticeReasoning = string.IsNullOrWhiteSpace(turn.ReasoningContent) ? null
                         : new HarnessReasoningReference(Guid.NewGuid(), Encoding.UTF8.GetByteCount(turn.ReasoningContent));
-                    runSequence = await PersistTextualToolCallTurnAsync(
+                    runSequence = await PersistNonterminalReplyAsync(
                         connectionString, claim, runSequence, turn.ReasoningContent,
-                        turn.AssistantContent, correction, cancellationToken, correctionReasoning?.Id);
-                    // The reply and its correction are durable: replace the transient
+                        turn.AssistantContent, nonterminalReceipt!, nonterminalNotice, nonterminalCapacityFailure!,
+                        cancellationToken, noticeReasoning?.Id);
+                    // The reply and its notice are durable: replace the transient
                     // stream with them while the run stays active for the next turn.
                     deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
                     deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
@@ -1006,8 +1126,8 @@ internal sealed class RunWorker(
                     messages.Add(HarnessMessage.Assistant(turn.AssistantContent, reasoningContent:
                         replayPolicy is ProviderReasoningReplayPolicy.Unknown or ProviderReasoningReplayPolicy.ToolTurns
                             || string.IsNullOrWhiteSpace(turn.ReasoningContent) ? null : turn.ReasoningContent)
-                        .WithReasoningSource(replayPolicy is ProviderReasoningReplayPolicy.Unknown or ProviderReasoningReplayPolicy.ToolTurns ? null : correctionReasoning));
-                    messages.Add(HarnessMessage.User(correction));
+                        .WithReasoningSource(replayPolicy is ProviderReasoningReplayPolicy.Unknown or ProviderReasoningReplayPolicy.ToolTurns ? null : noticeReasoning));
+                    messages.Add(HarnessMessage.User(nonterminalNotice));
                     HarnessReasoningReplay.ProjectMessages(messages, replayPolicy);
                     continue;
                 }
@@ -1020,7 +1140,8 @@ internal sealed class RunWorker(
                 if (ledgerRefresh is not null) await ledgerRefresh.DisposeAsync();
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.AssistantContent,
-                    null, cancellationToken, voiceOutboxWakeSignal);
+                    null, cancellationToken, voiceOutboxWakeSignal,
+                    finalStep ? RunStepLimit.StopReason : null);
                 await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
                 return;
             }
@@ -1041,6 +1162,13 @@ internal sealed class RunWorker(
             var acceptedCalls = parsedCalls.Select(parsedCall =>
                 parsedCall with { ExecutionId = Guid.NewGuid() }).ToArray();
             RejectNonTerminalCalls(acceptedCalls);
+            if (finalStep)
+            {
+                for (var index = 0; index < acceptedCalls.Length; index++)
+                    if (acceptedCalls[index].ArgumentError is null)
+                        acceptedCalls[index] = RejectAfterParsing(acceptedCalls[index],
+                            RunStepLimit.ToolRejection(claim.StepLimit!.Value));
+            }
             foreach (var acceptedCall in acceptedCalls) LogCorrection(logger, claim, acceptedCall);
             var reasoningSequence = !string.IsNullOrWhiteSpace(turn.ReasoningContent)
                 ? runSequence++
@@ -1075,6 +1203,10 @@ internal sealed class RunWorker(
                 claim.OwnerUserId, claim.ConversationId, claim.Id);
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
+            // The final step's calls are durable failed receipts; nothing runs.
+            if (finalStep)
+                throw await StepLimitFailureAsync(connectionString, claim, RunStepLimit.ToolCallsFailure(
+                    providerLabel, claim.StepLimit!.Value, acceptedCalls.Select(call => call.Call.Name)), cancellationToken);
 
             var replays = acceptedCalls.Select(call => ToolCallReplay.Create(ProviderCall(call))).ToArray();
             messages.Add(HarnessMessage.Assistant(
@@ -1181,6 +1313,18 @@ internal sealed class RunWorker(
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                 }
+            }
+            // User steering accepted for this run (RunSteeringStore) joins it here, after
+            // the group's saved results and before the next provider call. Native
+            // steering providers receive it through their own steering lane instead.
+            if ((providerCapabilities & ProviderCapabilities.RunSteering) == 0
+                && await RunSteeringStore.DeliverAtBoundaryAsync(connectionString, claim, cancellationToken) is { } steered)
+            {
+                messages.Add(HarnessMessage.User(steered.Content));
+                preparedMaxCompletionTokens = null;
+                deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                if (steered.ClearedPendingQuestion) notificationBroadcaster?.NotifyAttentionChanged(claim.OwnerUserId);
+                ledgerRefresh?.Request();
             }
             if (contextTools.Pending is null) contextTools.PreviousNoOp = null;
             // The complete tool group and any boundary input are durable. Observe
@@ -2087,6 +2231,10 @@ internal sealed class RunWorker(
     {
         var received = new ToolCall(call.CallId, call.Name, call.ArgumentsJson);
         var resolution = ToolCallNormalizer.ResolveName(call.Name, advertised);
+        if (call.CutByOutputLimit)
+            return new(received, null, null, null, null, null, null,
+                ArgumentError: ToolCallNormalizer.OutputLimitCutError(providerLabel, call.Name,
+                    call.OversizedArgumentBytes ?? Encoding.UTF8.GetByteCount(call.ArgumentsJson)));
         if (call.OversizedArgumentBytes is { } oversizedBytes)
             return new(received, null, null, null, null, null, null,
                 ArgumentError: ToolCallNormalizer.OversizedArgumentsError(
@@ -2409,6 +2557,33 @@ internal sealed class RunWorker(
             "Run {RunId} tool call {ProviderCallId} ran as {ToolName} after normalization (received name {ReceivedName}, arguments normalized {ArgumentsNormalized})",
             claim.Id, call.Call.ProviderCallId, call.Call.Name, correction.ReceivedName ?? call.Call.Name,
             correction.ReceivedArgumentsJson is not null);
+    }
+
+    // Sizes and tool names only: the cut text and arguments stay out of logs.
+    private static void LogOutputLimitRecovery(ILogger<RunWorker>? logger, RunClaim claim, int runSequence,
+        IHarnessCompletionLimitFailure cut, int recovery)
+    {
+        if (logger is null || !logger.IsEnabled(LogLevel.Warning)) return;
+        logger.LogWarning(
+            "Run {RunId} provider reply at run sequence {RunSequence} stopped at its output limit after {ContentBytes} content bytes{CutCalls}; recovery {Recovery} of at most {RecoveryLimit}",
+            claim.Id, runSequence, Encoding.UTF8.GetByteCount(cut.PartialTurn.Content ?? ""),
+            cut.CutToolCalls.Count == 0 ? "" : $" while writing {string.Join(",", cut.CutToolCalls.Select(call => call.Name))} (not run)",
+            recovery, OutputLimitContinuation.MaxRecoveriesPerRun);
+    }
+
+    private static bool IsEmptyPartial(HarnessPartialTurn partial) =>
+        string.IsNullOrEmpty(partial.Content) && string.IsNullOrEmpty(partial.ReasoningContent);
+
+    // Provider failure type and status only; the request and any body stay out of logs.
+    private static void LogTransientProviderRetry(ILogger<RunWorker>? logger, RunClaim claim, int runSequence,
+        ProviderTransientRetry.Decision decision, Exception exception)
+    {
+        if (logger is null || !logger.IsEnabled(LogLevel.Warning)) return;
+        logger.LogWarning(
+            "Run {RunId} provider call at run sequence {RunSequence} failed before any output ({Failure}, {ExceptionType}); retry {Attempt} of at most {RetryLimit} after {DelayMilliseconds} ms{RetryAfter}",
+            claim.Id, runSequence, ProviderTransientRetry.Describe(decision.Failure), exception.GetType().Name,
+            decision.Attempt, ProviderTransientRetry.MaxRetries, (long)decision.Delay.TotalMilliseconds,
+            decision.Failure.RetryAfter is { } retryAfter ? $" (provider Retry-After {(long)retryAfter.TotalSeconds} s)" : "");
     }
 
     // Sizes and identifiers only: the reasoning text stays out of logs.
@@ -5111,21 +5286,25 @@ internal sealed class RunWorker(
         return runSequence;
     }
 
-    // One transaction keeps a textual tool-call reply and its correction together.
-    // The reply is an ordinary nonterminal assistant message (reasoning first, as in
-    // the tool path; pending files and usage attach to it). The correction uses the
+    // One transaction keeps a nonterminal reply and its Harness notice together: a
+    // textual tool-call reply with its correction, or a reply cut at the output
+    // limit with its continuation notice. The reply is an ordinary nonterminal
+    // assistant message (reasoning first, as in the tool path; pending files and
+    // usage attach to it). The notice uses the
     // existing Harness-authored input append (origin internal_wake, like boundary
     // wakes): it is appended to the run's user message with provenance, so replay,
     // compaction, provider translation and the UI see it as Harness input rather
     // than user intent. Replay therefore carries it with the run's input, ahead of
     // the reply; its wording does not depend on that position.
-    private static async Task<int> PersistTextualToolCallTurnAsync(
+    private static async Task<int> PersistNonterminalReplyAsync(
         string connectionString,
         RunClaim claim,
         int runSequence,
         string? reasoningContent,
         string assistantContent,
-        string correction,
+        Func<Guid, string> noticeReceipt,
+        string notice,
+        string capacityFailure,
         CancellationToken cancellationToken,
         Guid? reasoningId = null)
     {
@@ -5141,7 +5320,7 @@ internal sealed class RunWorker(
         {
             AddActiveRunParameters(runLock, claim);
             if (await runLock.ExecuteScalarAsync(cancellationToken) is null)
-                throw new InvalidOperationException("Run was no longer active while saving a textual tool-call reply.");
+                throw new InvalidOperationException("Run was no longer active while saving a nonterminal reply.");
         }
         if (!string.IsNullOrWhiteSpace(reasoningContent))
             await InsertNativeOutputAsync(connection, transaction, claim, runSequence++,
@@ -5151,31 +5330,95 @@ internal sealed class RunWorker(
             assistantContent, reasoning: false, cancellationToken);
         await CaptureAssistantUsageAsync(connection, transaction, claim, assistantSequence, cancellationToken);
 
-        var addition = "\n\n" + correction;
+        var appended = await AppendHarnessNoticeAsync(connection, transaction, claim,
+            noticeReceipt(assistantMessageId), notice, cancellationToken);
+        // Without room for the notice the reply is still kept, and the run fails
+        // explicitly rather than continuing without telling the model what happened.
+        await transaction.CommitAsync(cancellationToken);
+        if (!appended) throw new InvalidOperationException(capacityFailure);
+        return runSequence;
+    }
+
+    // Harness-authored input (origin internal_wake) appended to the run's input
+    // message with provenance, in the caller's run-locked transaction. Live it is
+    // sent after the latest output; replay carries it with the run's input.
+    private static async Task<bool> AppendHarnessNoticeAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        RunClaim claim,
+        string receipt,
+        string notice,
+        CancellationToken cancellationToken)
+    {
+        var addition = "\n\n" + notice;
         await ConversationInputMutation.MarkAppendAsync(connection, transaction, "internal_wake",
-            $"textual_tool_call_correction:{assistantMessageId:D}", cancellationToken);
-        bool appended;
-        await using (var append = new NpgsqlCommand("""
+            receipt, cancellationToken);
+        await using var append = new NpgsqlCommand("""
             UPDATE messages
             SET content=content || @addition
             WHERE run_id=@run_id AND owner_user_id=@owner_user_id AND conversation_id=@conversation_id
               AND role='user' AND run_sequence=0
               AND octet_length(content) <= @maximum_message_bytes - octet_length(@addition);
+            """, connection, transaction);
+        AddActiveRunParameters(append, claim);
+        append.Parameters.AddWithValue("addition", addition);
+        append.Parameters.AddWithValue("maximum_message_bytes", ConversationWakeStore.MaximumMessageBytes);
+        if (await append.ExecuteNonQueryAsync(cancellationToken) == 1) return true;
+        await ConversationInputMutation.ClearAppendAsync(connection, transaction, cancellationToken);
+        return false;
+    }
+
+    // Records the step-limit notice before the final provider call. A run that
+    // cannot record its notice stops explicitly.
+    private static async Task<string> PersistStepLimitNoticeAsync(
+        string connectionString,
+        RunClaim claim,
+        CancellationToken cancellationToken)
+    {
+        var notice = RunStepLimit.Notice(claim.StepLimit!.Value);
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var runLock = new NpgsqlCommand("""
+            SELECT 1 FROM runs
+            WHERE id=@run_id AND owner_user_id=@owner_user_id
+              AND conversation_id=@conversation_id AND status='running'
+            FOR UPDATE;
             """, connection, transaction))
         {
-            AddActiveRunParameters(append, claim);
-            append.Parameters.AddWithValue("addition", addition);
-            append.Parameters.AddWithValue("maximum_message_bytes", ConversationWakeStore.MaximumMessageBytes);
-            appended = await append.ExecuteNonQueryAsync(cancellationToken) == 1;
+            AddActiveRunParameters(runLock, claim);
+            if (await runLock.ExecuteScalarAsync(cancellationToken) is null)
+                throw new InvalidOperationException("Run was no longer active while recording its step limit.");
         }
-        // Without room for the correction the reply is still kept, and the run fails
-        // explicitly rather than continuing without telling the model what happened.
+        var appended = await AppendHarnessNoticeAsync(connection, transaction, claim,
+            RunStepLimit.NoticeReceipt(claim.Id), notice, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         if (!appended)
             throw new InvalidOperationException(
-                "The provider returned a tool call as plain text, and Harness could not record its correction " +
-                "because this run's input message is at its size limit. Nothing from that text was executed.");
-        return runSequence;
+                $"This run reached its step limit of {claim.StepLimit.Value} provider calls, and Harness could not " +
+                "record the final summary notice because the run's input message is at its size limit.");
+        return notice;
+    }
+
+    // The final step-limit reply asked for tools: record why the run ends before
+    // the explicit failure that ends it.
+    private static async Task<InvalidOperationException> StepLimitFailureAsync(
+        string connectionString,
+        RunClaim claim,
+        string message,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var stop = new NpgsqlCommand("""
+            UPDATE runs SET stop_reason=@stop_reason
+            WHERE id=@run_id AND owner_user_id=@owner_user_id
+              AND conversation_id=@conversation_id AND status='running';
+            """, connection);
+        AddActiveRunParameters(stop, claim);
+        stop.Parameters.AddWithValue("stop_reason", RunStepLimit.StopReason);
+        await stop.ExecuteNonQueryAsync(cancellationToken);
+        return new InvalidOperationException(message);
     }
 
     internal static async Task<int> PersistPartialProviderTurnAsync(
@@ -5248,7 +5491,8 @@ internal sealed class RunWorker(
         string content,
         Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken,
-        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal,
+        string? stopReason = null)
     {
         const string insertSql = """
             INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
@@ -5262,7 +5506,8 @@ internal sealed class RunWorker(
             """;
         const string completeSql = """
             UPDATE runs
-            SET status = 'succeeded', completed_at = GREATEST(clock_timestamp(), started_at), error = NULL
+            SET status = 'succeeded', completed_at = GREATEST(clock_timestamp(), started_at), error = NULL,
+                stop_reason = @stop_reason
             WHERE id = @run_id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'running';
             """;
@@ -5297,6 +5542,7 @@ internal sealed class RunWorker(
 
         await using (var complete = new NpgsqlCommand(completeSql, connection, transaction))
         {
+            complete.Parameters.Add("stop_reason", NpgsqlDbType.Text).Value = (object?)stopReason ?? DBNull.Value;
             complete.Parameters.AddWithValue("run_id", claim.Id);
             complete.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
             complete.Parameters.AddWithValue("conversation_id", claim.ConversationId);
@@ -5602,6 +5848,8 @@ internal sealed class RunWorker(
                 && HasPartialOutput(failure.PartialTurn) => "Provider call timed out; partial output was saved.",
             OperationCanceledException when exception is IHarnessProviderStreamCancellation =>
                 "Provider call timed out.",
+            ProviderCallTimeoutException { Attempts: > 1 } timeout =>
+                $"Provider call timed out (after {timeout.Attempts} attempts).",
             ProviderCallTimeoutException =>
                 "Provider call timed out.",
             TimeoutException when exception is IHarnessProviderStreamFailure timeoutFailure
@@ -5644,9 +5892,13 @@ internal sealed class RunWorker(
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,
         string ProviderModel, string? ProviderReasoningEffort, TimeSpan ProviderRequestTimeout,
         string ProviderConfigurationJson = "{}", Guid AgentId = default,
-        bool Isolated = false, bool IsSubagent = false);
-    internal sealed class ProviderCallTimeoutException(Exception innerException) : OperationCanceledException(
-        "The provider call timed out before its stream completed.", innerException);
+        bool Isolated = false, bool IsSubagent = false, int? StepLimit = null);
+    internal sealed class ProviderCallTimeoutException(Exception innerException, int attempts = 1) : OperationCanceledException(
+        "The provider call timed out before its stream completed.", innerException)
+    {
+        // Including retries of a timeout before any output (ProviderTransientRetry).
+        internal int Attempts { get; } = attempts;
+    }
 
     private sealed class RunUsageAccumulator
     {

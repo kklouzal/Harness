@@ -206,7 +206,7 @@ export const ChatComposer = memo(function ChatComposer({
                         onClick={() => void steerQueuedHead()}
                         title={(turn.attachmentIds?.length ?? 0) > 0
                           ? 'Queued messages with files run as normal turns so attachments are preserved.'
-                          : 'Send this queued message into the active run now.'}
+                          : 'Send this queued message into the active run. Providers whose tools Harness runs receive it after the current tool step; if the run finishes first, it becomes the next turn.'}
                         type="button"
                       >Steer</button>
                     )}
