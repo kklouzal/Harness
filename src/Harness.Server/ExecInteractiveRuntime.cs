@@ -541,9 +541,15 @@ internal sealed class InteractiveSession : IAsyncDisposable
                 await SendFrameAsync(InputOperation, input, cancellationToken);
             }
             // A window terminal's output is read through explicit offsets (its viewers); its
-            // control replies carry state only, not a copy of output nobody asked for.
+            // control replies carry state only, not a copy of output nobody asked for. The reply
+            // is taken at the stream end under the state lock, so output racing the input (an
+            // echo) cannot land in it.
             if (_window)
-                lock (_stateGate) _modelOffset = EndLocked;
+                lock (_stateGate)
+                {
+                    _modelOffset = EndLocked;
+                    return SnapshotLocked(_modelOffset);
+                }
             var result = arguments.Input is null && arguments.InputHex is null
                 ? await ReadAsync(_modelOffset, arguments.WaitSeconds, cancellationToken)
                 : await ReadAfterInputAsync(_modelOffset, arguments.WaitSeconds, cancellationToken);
