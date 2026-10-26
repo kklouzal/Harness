@@ -1,7 +1,7 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Agent } from './appTypes.ts'
 import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
-import { aheadBehindLabel, branchStatusPresentation } from './codingModel.ts'
+import { aheadBehindLabel, branchStatusPresentation, storageKindLabel } from './codingModel.ts'
 import type { CodingProjects } from './codingHooks.ts'
 import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { Icon } from './icons.tsx'
@@ -34,7 +34,7 @@ export const ProjectRail = memo(function ProjectRail({
   modeSwitch, agents, coding, selectedConversationId, selected, openConversation, createProject, openSettings, newConversation,
   manageControls, notice, revealProjectId,
 }: ProjectRailProps) {
-  const { projects, conversations, upstreams, reloadProjects, reloadConversations, reloadUpstream } = coding
+  const { projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, checkStorage } = coding
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
   const selectedProjectId = selected?.snapshot.projectId ?? null
   const revealId = revealProjectId ?? selectedProjectId
@@ -50,8 +50,10 @@ export const ProjectRail = memo(function ProjectRail({
     for (const projectId of expanded) {
       if (!conversations[projectId]) reloadConversations(projectId)
       if (!upstreams[projectId]) reloadUpstream(projectId)
+      // A remote project's share state is read once when it is shown; refusals and polling keep it current.
+      if (!storage[projectId] && items.find(project => project.id === projectId)?.storageKind !== 'local') void checkStorage(projectId)
     }
-  }, [conversations, expanded, reloadConversations, reloadUpstream, upstreams])
+  }, [checkStorage, conversations, expanded, items, reloadConversations, reloadUpstream, storage, upstreams])
   // The project's rows follow the selected conversation's snapshot: its mode, checkpoints and
   // rewinds, and the default branch commit (a fast-forward of main changes every row's counts).
   const selectedKey = selected ? [selected.snapshot.modeRevision, selected.snapshot.checkpointCount, selected.snapshot.worktreeState,
@@ -97,6 +99,8 @@ export const ProjectRail = memo(function ProjectRail({
           const list = conversations[project.id]
           const upstream = upstreams[project.id]
           const listed = list?.status === 'loaded' ? list.value : null
+          const share = project.storageKind === 'local' ? null : storage[project.id] ?? null
+          const offline = share?.state === 'offline'
           return <section aria-labelledby={`project-${project.id}`} className="project-group" data-open={open || undefined} key={project.id} role="listitem">
             <div className="project-row">
               <button aria-controls={`project-${project.id}-conversations`} aria-expanded={open} className="project-toggle"
@@ -105,9 +109,12 @@ export const ProjectRail = memo(function ProjectRail({
                 <span className="project-copy">
                   <strong>{project.name}</strong>
                   <small>
+                    {offline && <span className="tone-badge tone-danger project-storage-badge" title={share.reason ?? undefined}>
+                      <Icon name="warning" />Offline</span>}
                     <Icon name="branch" />{project.defaultBranch}
                     {upstream?.status === 'loaded' && upstream.value.configured
                       ? <> · {upstream.value.repositoryOwner}/{upstream.value.repositoryName}</> : null}
+                    {project.storageKind !== 'local' && <> · <abbr title={storageKindLabel[project.storageKind]}>{project.storageKind.toUpperCase()}</abbr></>}
                     {project.state === 'creating' && ' · creating…'}
                   </small>
                 </span>
@@ -122,6 +129,8 @@ export const ProjectRail = memo(function ProjectRail({
                 <p>{list.error}</p>
                 <button className="secondary-button" onClick={() => reloadConversations(project.id)} type="button">Retry</button>
               </div>}
+              {offline && <p className="coding-notice danger compact project-offline-note">{share.reason ?? 'The share does not answer.'} New
+                conversations wait until it answers.</p>}
               {listed?.length === 0 && <p className="muted project-empty">No conversations yet. Each one starts its own branch from {project.defaultBranch}.</p>}
               {listed?.map(conversation => <CodingConversationRow
                 agentName={agents.find(agent => agent.id === conversation.agentId)?.name ?? null}
@@ -132,8 +141,9 @@ export const ProjectRail = memo(function ProjectRail({
                 open={() => openConversation(conversation)}
                 selected={conversation.conversationId === selectedConversationId}
               />)}
-              <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready'}
-                onClick={() => newConversation(project)} type="button">
+              <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready' || offline}
+                onClick={() => newConversation(project)} title={offline ? 'A new conversation needs the project’s share, which is offline.' : undefined}
+                type="button">
                 <Icon name="plus" /><span>New conversation</span>
               </button>
             </div>}

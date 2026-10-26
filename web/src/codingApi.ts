@@ -1,5 +1,6 @@
 import { interactiveTerminalStatuses, type InteractiveTerminalStatus } from './interactiveTerminal.ts'
 import { isRecord } from './jsonValues.ts'
+import { emptyStorageDraft, storageRequestBody, type RemoteStorageKind, type StorageDraft } from './remoteStorage.ts'
 
 // Strict decoders and request bodies for the coding-projects API (docs/api.md "Coding
 // projects" and "Projects: GitHub upstream and pull requests"). Every decoder copies only the
@@ -56,10 +57,32 @@ function list<T>(value: unknown, decode: (item: unknown) => T, label: string, id
 
 // Projects -----------------------------------------------------------------------------------
 
-/** Storage locations the server reports. Phase 2 stores projects on the workspace disk only;
- * the remote-share slice adds its kinds here and to {@link storageKindLabel}. */
-export const storageKinds = ['local'] as const
+/** Where a project lives: the workspace disk or a remote share (docs/remote-storage.md). Fixed at creation. */
+export const storageKinds = ['local', 'nfs', 'smb'] as const
 export type StorageKind = typeof storageKinds[number]
+
+/** The non-secret share settings of a remote project, as the user entered them (`options` are only the user's). */
+export type RemoteStorageSettings = {
+  kind: RemoteStorageKind
+  server: string
+  export: string | null
+  share: string | null
+  subdirectory: string | null
+  options: string[]
+}
+
+/** RemoteStorageSettings in its wire form; null for a local project. `kind` must be the project's storage kind. */
+function decodeStorageSettings(value: unknown, kind: StorageKind, label: string): RemoteStorageSettings | null {
+  if (kind === 'local') {
+    if (value !== null) invalid(label)
+    return null
+  }
+  if (!isRecord(value) || value.kind !== kind || !isText(value.server, 255) || !optionalText(value.subdirectory, 1024)
+    || !(kind === 'nfs' ? isText(value.export, 1024) && value.share === null : isText(value.share, 80) && value.export === null)
+    || !isStrings(value.options, 16) || !value.options.every(option => isText(option, 64))) invalid(label)
+  return { kind, server: value.server, export: value.export as string | null, share: value.share as string | null,
+    subdirectory: value.subdirectory, options: [...value.options] }
+}
 
 export type CodingProject = {
   id: string
@@ -69,6 +92,8 @@ export type CodingProject = {
   defaultProviderId: string | null
   defaultModel: string | null
   storageKind: StorageKind
+  /** Null on the workspace disk. */
+  storage: RemoteStorageSettings | null
   state: 'creating' | 'ready'
   mainCommit: string | null
   softQuotaBytes: number
@@ -108,6 +133,7 @@ export function decodeProject(value: unknown): CodingProject {
   return {
     id: value.id, name: value.name, defaultBranch: value.defaultBranch, defaultAgentId: value.defaultAgentId,
     defaultProviderId: value.defaultProviderId, defaultModel: value.defaultModel, storageKind: value.storageKind,
+    storage: decodeStorageSettings(value.storage, value.storageKind, label),
     state: value.state, mainCommit: value.mainCommit, softQuotaBytes: value.softQuotaBytes as number, language,
     revision: value.revision as number, createdAt: value.createdAt, updatedAt: value.updatedAt,
   }
@@ -154,15 +180,17 @@ export type ProjectDraft = {
   defaultAgentId: string
   /** Append the installed language packs' ignore patterns to the new repository's .gitignore. */
   addDefaultIgnores: boolean
+  /** Where the project lives; a remote share needs no other change to the request. */
+  storage: StorageDraft
 }
 
 export const emptyProjectDraft = (agentId: string): ProjectDraft => ({
   name: '', source: 'empty', importAgentId: agentId, importPath: '', cloneUrl: '', cloneToken: '', defaultBranch: 'main',
-  defaultAgentId: agentId, addDefaultIgnores: false,
+  defaultAgentId: agentId, addDefaultIgnores: false, storage: emptyStorageDraft(),
 })
 
-/** POST /api/projects. Field errors name the field the server would reject. A clone takes the
- * repository's default branch, so the body names none. */
+/** POST /api/projects. Field errors name the field the server would reject (storage ones throw
+ * StorageDraftError with the input). A clone takes the repository's default branch, so the body names none. */
 export function projectCreateBody(draft: ProjectDraft) {
   const name = draft.name.trim()
   if (name.length === 0 || name.length > MAX_PROJECT_NAME_LENGTH)
@@ -172,7 +200,10 @@ export function projectCreateBody(draft: ProjectDraft) {
     throw new Error('The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”.')
   if (draft.defaultAgentId !== '' && !isId(draft.defaultAgentId)) throw new Error('Choose a listed default agent.')
   const body: { name: string; defaultBranch?: string; defaultAgentId: string | null; import?: { agentId: string; path: string };
-    clone?: { url: string; token?: string }; addDefaultIgnores?: true } = { name, defaultAgentId: draft.defaultAgentId === '' ? null : draft.defaultAgentId }
+    clone?: { url: string; token?: string }; addDefaultIgnores?: true; storage?: ReturnType<typeof storageRequestBody> }
+    = { name, defaultAgentId: draft.defaultAgentId === '' ? null : draft.defaultAgentId }
+  const storage = storageRequestBody(draft.storage)
+  if (storage) body.storage = storage
   if (draft.source === 'clone') {
     const url = draft.cloneUrl.trim()
     if (!githubUrl.test(url)) throw new Error('Enter the repository as https://github.com/OWNER/REPOSITORY.')
@@ -704,7 +735,66 @@ export type StorageMeasurement = {
   measuredAt: string
 }
 
+export const storageStates = ['online', 'offline', 'unknown'] as const
+export type StorageState = typeof storageStates[number]
+
+/** What the API shows of a stored SMB credential: never the password. */
+export type StorageCredentialView = { configured: boolean; username: string | null; domain: string | null }
+
+/** `location` of GET .../storage: where the project lives and whether its share answers now. */
+export type StorageLocation = {
+  kind: StorageKind
+  /** A local project is always online; a share is offline or not yet checked with a `reason`. */
+  state: StorageState
+  reason: string | null
+  checkedAt: string | null
+  probeMilliseconds: number | null
+  /** The mount source (`server:/export` or `//server/share`), when the helper reported it. */
+  source: string | null
+  settings: RemoteStorageSettings | null
+  /** SMB only. */
+  credential: StorageCredentialView | null
+  /** The git configuration probed at creation (`core.symlinks`, `core.filemode`, `core.ignorecase`). */
+  gitConfig: Record<string, 'true' | 'false'> | null
+  differences: string[]
+}
+
+const gitConfigKeys = ['core.symlinks', 'core.filemode', 'core.ignorecase'] as const
+
+export function decodeStorageLocation(value: unknown): StorageLocation {
+  const label = 'The storage location'
+  if (!isRecord(value) || !oneOf(storageKinds, value.kind) || !oneOf(storageStates, value.state) || !isStrings(value.differences, 32)
+    || !value.differences.every(item => isText(item, 2000))) invalid(label)
+  if (value.kind === 'local') {
+    if (value.state !== 'online' || value.reason !== null || value.differences.length > 0) invalid(label)
+    return { kind: 'local', state: 'online', reason: null, checkedAt: null, probeMilliseconds: null, source: null, settings: null,
+      credential: null, gitConfig: null, differences: [] }
+  }
+  if (!optionalText(value.reason, 4000) || (value.state === 'online') !== (value.reason === null) || !optionalTimestamp(value.checkedAt)
+    || !(value.probeMilliseconds === null || isCount(value.probeMilliseconds)) || !optionalText(value.source, 2048)) invalid(label)
+  let credential: StorageCredentialView | null = null
+  if (value.kind === 'smb') {
+    const raw = value.credential
+    if (!isRecord(raw) || typeof raw.configured !== 'boolean' || !optionalText(raw.username, 256) || !optionalText(raw.domain, 255)
+      || (!raw.configured && (raw.username !== null || raw.domain !== null)) || (raw.configured && raw.username === null)) invalid(label)
+    credential = { configured: raw.configured, username: raw.username, domain: raw.domain }
+  } else if (value.credential !== null) invalid(label)
+  let gitConfig: StorageLocation['gitConfig'] = null
+  if (value.gitConfig !== null) {
+    const raw = value.gitConfig
+    if (!isRecord(raw) || !Object.entries(raw).every(([key, setting]) => oneOf(gitConfigKeys, key) && (setting === 'true' || setting === 'false')))
+      invalid(label)
+    gitConfig = { ...raw as Record<string, 'true' | 'false'> }
+  }
+  return {
+    kind: value.kind, state: value.state, reason: value.reason, checkedAt: value.checkedAt, probeMilliseconds: value.probeMilliseconds as number | null,
+    source: value.source, settings: decodeStorageSettings(value.settings, value.kind, label), credential, gitConfig,
+    differences: [...value.differences],
+  }
+}
+
 export type StorageReport = {
+  location: StorageLocation
   measurement: StorageMeasurement | null
   measuredAt: string | null
   refreshRequested: boolean
@@ -735,7 +825,7 @@ export function decodeStorageReport(value: unknown): StorageReport {
     disk = { totalBytes: raw.totalBytes, freeBytes: raw.freeBytes }
   }
   return {
-    measurement, measuredAt: value.measuredAt, refreshRequested: value.refreshRequested, snapshotCount: value.snapshotCount,
+    location: decodeStorageLocation(value.location), measurement, measuredAt: value.measuredAt, refreshRequested: value.refreshRequested, snapshotCount: value.snapshotCount,
     softQuotaBytes: value.softQuotaBytes as number, disk, warnings: list(value.warnings, decodeDiagnostic, label, item => item.id),
   }
 }

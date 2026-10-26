@@ -172,7 +172,7 @@ import { useStableCallback, type WorkspaceControls } from './workspaceControls.t
 import type { ChatMode } from './workspaceNavigation.ts'
 import { decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
 import { rewindSummary } from './codingModel.ts'
-import { useCodingConversation, useCodingProjects } from './codingHooks.ts'
+import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
 import { LazyView } from './ViewLoading.tsx'
@@ -533,18 +533,40 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const codingProject = selectedCoding && codingProjects.projects?.status === 'loaded'
     ? codingProjects.projects.value.find(project => project.id === selectedCoding.projectId) ?? null : null
   const codingUpstream = selectedCoding ? codingProjects.upstreams[selectedCoding.projectId] : undefined
+  const selectedCodingProjectId = selectedCoding?.projectId ?? null
+  // A remote project's share (docs/remote-storage.md): read once when its conversation is shown, then
+  // kept current by refusals and the hook's bounded polling while it is not online.
+  const codingStorageRemote = codingProject !== null && codingProject.storageKind !== 'local'
+  const codingStorage = selectedCodingProjectId && codingStorageRemote ? codingProjects.storage[selectedCodingProjectId] ?? null : null
+  const { checkStorage, reportStorageFailure } = codingProjects
+  const reportCodingStorage = useStableCallback((failure: unknown) =>
+    selectedCodingProjectId !== null && reportStorageFailure(selectedCodingProjectId, failure))
+  const checkCodingStorage = useStableCallback(() => { if (selectedCodingProjectId) void checkStorage(selectedCodingProjectId, true) })
+  // A git view error of a remote project may be its share: read the storage, at most once per poll interval.
+  const codingStorageSuspected = useRef(0)
+  const suspectCodingStorage = useStableCallback(() => {
+    if (!selectedCodingProjectId || !codingStorageRemote || codingStorage?.state === 'offline'
+      || Date.now() - codingStorageSuspected.current < STORAGE_RECOVERY_POLL_MS) return
+    codingStorageSuspected.current = Date.now()
+    void checkStorage(selectedCodingProjectId)
+  })
   const codingSession = useCodingConversation({
     conversationId: selectedCoding ? selectedConversationId : null,
     agentId: selectedConversation?.agentId ?? null,
     snapshot: selectedCoding,
     upstream: codingUpstream?.status === 'loaded' ? codingUpstream.value : null,
+    storageRecoveries: codingStorage?.recoveries ?? 0,
+    storage: { report: reportCodingStorage, suspect: suspectCodingStorage },
   })
   const { reloadUpstream: reloadCodingUpstream } = codingProjects
-  const selectedCodingProjectId = selectedCoding?.projectId ?? null
   const codingUpstreamKnown = codingUpstream !== undefined
   useEffect(() => {
     if (selectedCodingProjectId && !codingUpstreamKnown) reloadCodingUpstream(selectedCodingProjectId)
   }, [codingUpstreamKnown, reloadCodingUpstream, selectedCodingProjectId])
+  const codingStorageKnown = codingStorage !== null
+  useEffect(() => {
+    if (selectedCodingProjectId && codingStorageRemote && !codingStorageKnown) void checkStorage(selectedCodingProjectId)
+  }, [checkStorage, codingStorageKnown, codingStorageRemote, selectedCodingProjectId])
 
   useLayoutEffect(() => {
     attachmentScopeEpochRef.current++
@@ -3046,6 +3068,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           setMode={codingSession.setMode}
           snapshot={selectedCoding}
           state={codingSession.state?.value ?? null}
+          storage={codingStorage}
+          checkStorage={checkCodingStorage}
           upstream={codingUpstream}
         /></LazyView>}
         {conversationProviderError && <p className="provider-switch-error" id="conversation-provider-error" role="alert">{conversationProviderError}</p>}
@@ -3240,7 +3264,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         projectId={selectedCoding.projectId}
         pullRequestOpen={codingSession.pullRequest?.value?.state === 'open'}
         redo={codingSession.redo}
-        refreshKey={`${selectedCoding.latestCheckpoint?.id ?? ''}|${selectedCoding.pendingRewind?.rewindId ?? ''}|${codingSession.revision}`}
+        refreshKey={`${selectedCoding.latestCheckpoint?.id ?? ''}|${selectedCoding.pendingRewind?.rewindId ?? ''}|${codingSession.revision}|${codingStorage?.recoveries ?? 0}`}
+        reportStorageFailure={reportCodingStorage}
+        storage={codingStorage}
+        checkStorage={checkCodingStorage}
         rewind={codingSession.rewind}
         rewindAction={codingSession.action?.kind === 'rewind' || codingSession.action?.kind === 'redo' ? codingSession.action : null}
         runtime={codingRuntime}
@@ -3269,6 +3296,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     </WorkspaceFrame>
     {codingDialog && <LazyView label="Coding dialog">
     {codingDialog.kind === 'create-project' && <ProjectCreateDialog agents={agents} close={() => setCodingDialog(null)}
+      storageObserved={codingProjects.storageObserved}
       created={(result, summary) => {
         codingProjects.upsertProject(result.project)
         setRevealedProjectId(result.project.id)
@@ -3282,6 +3310,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       initialTab={codingDialog.tab} openRules={project => { setCodingDialog(null); openProjectRules(project) }} project={settingsProject}
       providers={enabledProviders} reloadUpstream={() => codingProjects.reloadUpstream(settingsProject.id)}
       saved={codingProjects.upsertProject} upstream={codingProjects.upstreams[settingsProject.id]}
+      storageObserved={codingProjects.storageObserved}
       upstreamChanged={view => codingProjects.setUpstream(settingsProject.id, view)} />}
     </LazyView>}
     </> : null
