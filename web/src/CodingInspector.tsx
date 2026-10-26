@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
+import { createContext, memo, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { api } from './appApi.ts'
 import {
   codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing,
@@ -7,13 +7,13 @@ import {
 } from './codingApi.ts'
 import {
   changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, diffBlocks, groupCheckpoints, joinPath, orderEntries,
-  rewindSummary, type CheckpointGroup,
+  rewindSummary, type CheckpointGroup, type ProjectStorageView,
 } from './codingModel.ts'
 import { failureText, type Loadable } from './codingHooks.ts'
 import { parseGitPatch, splitPath, type ParsedPatch, type PatchFile } from './gitPatch.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
-import { CodingIssues } from './CodingBar.tsx'
+import { CodingIssues, StorageOfflineNotice } from './CodingBar.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
@@ -56,6 +56,20 @@ type CodingInspectorProps = {
   mode: CodingMode
   /** The snapshot's open project terminals. */
   terminals: readonly CodingTerminalEntry[]
+  /** The project's share (null on the workspace disk). While it is offline, panes that read the tree wait for it. */
+  storage: ProjectStorageView | null
+  checkStorage: () => void
+  /** Marks the project offline when a read was refused for its storage (`503 project_storage_offline`). */
+  reportStorageFailure: (failure: unknown) => boolean
+}
+
+/** Every pane's read reports a storage refusal here, so the inspector shows the offline state instead of the error. */
+const StorageReport = createContext<(failure: unknown) => boolean>(() => false)
+
+/** A pane read's failure: reported to the project's storage state, then shown as the pane's error. */
+function useReadFailure() {
+  const report = useContext(StorageReport)
+  return (failure: unknown, fallback: string) => { report(failure); return failureText(failure, fallback) }
 }
 
 /**
@@ -73,6 +87,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
   const counts: Partial<Record<CodingInspectorTab, number>> = { checkpoints: checkpointCount, terminal: props.terminals.length,
     runtime: runtimeCount }
   const issues = props.violations.length + historyDiagnostics(props.diagnostics).length
+  const offline = props.storage?.state === 'offline' ? props.storage : null
   const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
     const index = tabs.findIndex(item => item.id === tab)
     const next = event.key === 'ArrowRight' ? (index + 1) % tabs.length : event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length
@@ -117,11 +132,20 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
       </header>
       {open && <div aria-labelledby={`${baseId}-tab-${tab}`} className="jobs-inspector-body coding-pane" id={`${baseId}-${tab}`}
         key={`${conversationId}:${tab}`} role="tabpanel">
-        {tab === 'changes' && <ChangesPane {...props} />}
-        {tab === 'checkpoints' && <CheckpointsPane {...props} />}
-        {tab === 'files' && <FilesPane {...props} />}
-        {tab === 'terminal' && <TerminalPane conversationId={conversationId} mode={props.mode} terminals={props.terminals} />}
-        {tab === 'runtime' && props.runtime}
+        <StorageReport.Provider value={props.reportStorageFailure}>
+          {offline && tab !== 'runtime' && <div className="coding-pane-content storage-offline-pane">
+            <StorageOfflineNotice check={props.checkStorage} compact storage={offline} />
+            {(tab === 'changes' || tab === 'files') && <p className="muted pane-status">
+              {tab === 'changes' ? 'Changes are read from the worktree on the share.' : 'Files are read from the share.'} This pane
+              loads again when the share answers.</p>}
+          </div>}
+          {tab === 'changes' && !offline && <ChangesPane {...props} />}
+          {tab === 'checkpoints' && <CheckpointsPane {...props} />}
+          {tab === 'files' && !offline && <FilesPane {...props} />}
+          {tab === 'terminal' && <TerminalPane conversationId={conversationId} mode={props.mode} offline={offline !== null}
+            reportStorageFailure={props.reportStorageFailure} terminals={props.terminals} />}
+          {tab === 'runtime' && props.runtime}
+        </StorageReport.Provider>
       </div>}
     </aside>
   )
@@ -135,6 +159,7 @@ function ChangesPane({ conversationId, base, refreshKey }: CodingInspectorProps)
   const [against, setAgainst] = useState<'base' | 'head'>('base')
   const [attempt, setAttempt] = useState(0)
   const [data, setData] = useState<Loadable<LoadedDiff>>({ status: 'loading' })
+  const readFailure = useReadFailure()
   useEffect(() => {
     const controller = new AbortController()
     // Checkpoints arrive in bursts while a turn runs; one read (it captures the worktree) follows them.
@@ -144,7 +169,7 @@ function ChangesPane({ conversationId, base, refreshKey }: CodingInspectorProps)
           const diff = decodeCodingDiff(value)
           setData({ status: 'loaded', value: { diff, patch: parseGitPatch(diff.diff, diff.truncated) } })
         })
-        .catch(failure => { if (!controller.signal.aborted) setData({ status: 'failed', error: failureText(failure, 'The diff could not be read.') }) })
+        .catch(failure => { if (!controller.signal.aborted) setData({ status: 'failed', error: readFailure(failure, 'The diff could not be read.') }) })
     }, data.status === 'loaded' ? 800 : 0)
     return () => { window.clearTimeout(timer); controller.abort() }
     // Re-read on the branch's changes, the chosen base and explicit refreshes only.
@@ -231,13 +256,15 @@ function PatchFileRow({ file }: { file: PatchFile }) {
 
 function LazyPatchFile({ conversationId, against, path }: { conversationId: string; against: 'base' | 'head'; path: string }) {
   const [state, setState] = useState<Loadable<PatchFile | null> | null>(null)
+  const readFailure = useReadFailure()
   useEffect(() => {
     if (state?.status !== 'loading') return
     const controller = new AbortController()
     api<unknown>(codingPaths.diff(conversationId, against, { path }), { signal: controller.signal })
       .then(value => { const diff = decodeCodingDiff(value); setState({ status: 'loaded', value: parseGitPatch(diff.diff, diff.truncated).files[0] ?? null }) })
-      .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: failureText(failure, 'The diff could not be read.') }) })
+      .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: readFailure(failure, 'The diff could not be read.') }) })
     return () => controller.abort()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [against, conversationId, path, state?.status])
   if (state?.status === 'loaded' && state.value) return <PatchFileRow file={state.value} />
   return <div className="diff-file-static">
@@ -256,7 +283,9 @@ function PaneError({ message, retry }: { message: string; retry: () => void }) {
 // Checkpoints --------------------------------------------------------------------------------
 
 function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, diagnostics, pendingRewind, rewindAction, rewind, redo,
-  fork, pullRequestOpen }: CodingInspectorProps) {
+  fork, pullRequestOpen, storage }: CodingInspectorProps) {
+  // Checkpoint rows are database records and stay listed; restoring, forking and diffs need the share.
+  const offline = storage?.state === 'offline'
   const [loaded, setLoaded] = useState<{ items: CodingCheckpoint[]; more: boolean } | null>(null)
   const items = loaded?.items ?? null
   const more = loaded?.more ?? false
@@ -310,19 +339,20 @@ function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, 
     {pendingRewind && <div className="coding-notice info" role="status">
       <p>{rewindSummary(pendingRewind)}</p>
       <div className="coding-notice-actions">
-        <button className="secondary-button" disabled={rewindAction?.busy} onClick={redo} type="button"><Icon name="redo" />Redo</button>
+        <button className="secondary-button" disabled={rewindAction?.busy || offline} onClick={redo} type="button"><Icon name="redo" />Redo</button>
       </div>
     </div>}
     {rewindAction?.error && rewindAction.kind === 'redo' && <p className="coding-notice danger compact" role="alert">{rewindAction.error}</p>}
     {(violations.length > 0 || history.length > 0) && <CodingIssues diagnostics={history} gitError={null} violations={violations} />}
     {runActive && <p className="muted pane-status">Rewinds are available once the current turn finishes.</p>}
+    {offline && <p className="muted pane-status">Rewinds, forks and checkpoint diffs are available again when the share answers.</p>}
     {status.error && <PaneError message={status.error} retry={() => setAttempt(value => value + 1)} />}
     {items === null && status.loading && <p className="muted pane-status" role="status">Loading checkpoints…</p>}
     {items?.length === 0 && <p className="muted pane-status">No checkpoints yet. Harness records one after every tool step that changes files,
       and commits each finished turn.</p>}
     <ol className="checkpoint-timeline">
       {groups.map(group => <CheckpointGroupView group={group} key={group.key} activeRunId={activeRunId} conversationId={conversationId}
-        runActive={runActive} selected={selected} select={id => setSelected(current => current === id ? null : id)}
+        offline={offline} runActive={runActive} selected={selected} select={id => setSelected(current => current === id ? null : id)}
         request={(checkpoint, scope) => setConfirm({ checkpoint, scope })} fork={fork} />)}
     </ol>
     {more && <button className="secondary-button load-earlier" disabled={olderRead !== null}
@@ -339,11 +369,12 @@ const historyDiagnostics = (diagnostics: readonly CodingDiagnostic[]) =>
 
 const kindTone: Record<CodingCheckpoint['kind'], string> = { base: 'info', snapshot: 'step', turn: 'turn', milestone: 'milestone', sync: 'sync' }
 
-function CheckpointGroupView({ group, activeRunId, conversationId, runActive, selected, select, request, fork }: {
+function CheckpointGroupView({ group, activeRunId, conversationId, runActive, offline, selected, select, request, fork }: {
   group: CheckpointGroup
   activeRunId: string | null
   conversationId: string
   runActive: boolean
+  offline: boolean
   selected: string | null
   select: (id: string) => void
   request: (checkpoint: CodingCheckpoint, scope: RewindScope) => void
@@ -357,8 +388,8 @@ function CheckpointGroupView({ group, activeRunId, conversationId, runActive, se
   if (lone) return <li className="checkpoint-group lone" data-kind={lone.kind}>
     <span aria-hidden="true" className={`checkpoint-dot ${kindTone[lone.kind]}`} />
     <ol className="checkpoint-items">
-      <CheckpointItem checkpoint={lone} conversationId={conversationId} fork={fork} group={group} key={lone.id} open={selected === lone.id}
-        request={request} runActive={runActive} title={title} toggle={() => select(lone.id)} />
+      <CheckpointItem checkpoint={lone} conversationId={conversationId} fork={fork} group={group} key={lone.id} offline={offline}
+        open={selected === lone.id} request={request} runActive={runActive} title={title} toggle={() => select(lone.id)} />
     </ol>
   </li>
   return <li className="checkpoint-group" data-kind={group.turn ? 'turn' : group.items[0]!.kind}>
@@ -372,13 +403,15 @@ function CheckpointGroupView({ group, activeRunId, conversationId, runActive, se
     </div>
     <ol className="checkpoint-items">
       {group.items.map(checkpoint => <CheckpointItem checkpoint={checkpoint} conversationId={conversationId} fork={fork} group={group}
-        key={checkpoint.id} open={selected === checkpoint.id} request={request} runActive={runActive} toggle={() => select(checkpoint.id)} />)}
+        key={checkpoint.id} offline={offline} open={selected === checkpoint.id} request={request} runActive={runActive}
+        toggle={() => select(checkpoint.id)} />)}
     </ol>
   </li>
 }
 
-function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runActive, request, fork, title }: {
+function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runActive, offline, request, fork, title }: {
   checkpoint: CodingCheckpoint
+  offline: boolean
   group: CheckpointGroup
   /** A lone entry's heading replaces the in-group label. */
   title?: string
@@ -404,16 +437,16 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
     {open && <div className="checkpoint-details" id={detailsId}>
       {checkpoint.omittedFiles.length > 0 && <p className="coding-notice warning compact">Left out (large untracked files): {checkpoint.omittedFiles.join(', ')}</p>}
       <div className="checkpoint-actions">
-        {checkpoint.kind !== 'base' && <button className="primary-button" disabled={runActive || !checkpoint.available}
+        {checkpoint.kind !== 'base' && <button className="primary-button" disabled={runActive || offline || !checkpoint.available}
           onClick={() => request(checkpoint, 'files_and_conversation')} type="button"><Icon name="rewind" />Rewind files &amp; conversation</button>}
-        <button className="secondary-button" disabled={runActive || !checkpoint.available} onClick={() => request(checkpoint, 'files')} type="button">
-          Rewind files only</button>
-        <button aria-haspopup="dialog" className="ghost-button" disabled={!checkpoint.available} onClick={() => fork(checkpoint)} type="button">
+        <button className="secondary-button" disabled={runActive || offline || !checkpoint.available} onClick={() => request(checkpoint, 'files')}
+          type="button">Rewind files only</button>
+        <button aria-haspopup="dialog" className="ghost-button" disabled={offline || !checkpoint.available} onClick={() => fork(checkpoint)} type="button">
           <Icon name="branch" />Fork new conversation</button>
       </div>
       {!checkpoint.available && <p className="muted">This snapshot was pruned by retention; it can no longer be restored.</p>}
       {checkpoint.kind === 'base' && <p className="muted">The branch start belongs to no turn, so only its files can be restored.</p>}
-      {checkpoint.kind !== 'base' && checkpoint.available && <CheckpointDiff checkpoint={checkpoint} conversationId={conversationId} />}
+      {checkpoint.kind !== 'base' && checkpoint.available && !offline && <CheckpointDiff checkpoint={checkpoint} conversationId={conversationId} />}
     </div>}
   </li>
 }
@@ -421,6 +454,7 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
 function CheckpointDiff({ conversationId, checkpoint }: { conversationId: string; checkpoint: CodingCheckpoint }) {
   const [data, setData] = useState<Loadable<{ patch: ParsedPatch; truncated: boolean; base: CheckpointDiffBase }>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  const readFailure = useReadFailure()
   useEffect(() => {
     const controller = new AbortController()
     setData({ status: 'loading' })
@@ -429,8 +463,9 @@ function CheckpointDiff({ conversationId, checkpoint }: { conversationId: string
         const diff = decodeCheckpointDiff(value, checkpoint.id)
         setData({ status: 'loaded', value: { patch: parseGitPatch(diff.diff, diff.truncated), truncated: diff.truncated, base: diff.base } })
       })
-      .catch(failure => { if (!controller.signal.aborted) setData({ status: 'failed', error: failureText(failure, 'The checkpoint diff could not be read.') }) })
+      .catch(failure => { if (!controller.signal.aborted) setData({ status: 'failed', error: readFailure(failure, 'The checkpoint diff could not be read.') }) })
     return () => controller.abort()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt, checkpoint.id, conversationId])
   if (data.status === 'loading') return <p className="muted pane-status" role="status">Loading the diff…</p>
   if (data.status === 'failed') return <PaneError message={data.error} retry={() => setAttempt(value => value + 1)} />
@@ -514,13 +549,14 @@ function FilesPane({ projectId, conversationId, branch, base }: CodingInspectorP
 function useListing(projectId: string, source: FileSource, path: string, enabled: boolean) {
   const [state, setState] = useState<Loadable<FileListing>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  const readFailure = useReadFailure()
   useEffect(() => {
     if (!enabled) return
     const controller = new AbortController()
     setState({ status: 'loading' })
     api<unknown>(codingPaths.files(projectId, path, source), { signal: controller.signal })
       .then(value => setState({ status: 'loaded', value: decodeFileListing(value, path, source) }))
-      .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: failureText(failure, 'The folder could not be read.') }) })
+      .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: readFailure(failure, 'The folder could not be read.') }) })
     return () => controller.abort()
     // The source is identified by its key; its object is recreated on every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -575,13 +611,14 @@ function FileViewer({ projectId, source, path, back }: { projectId: string; sour
   const [state, setState] = useState<Loadable<FileContent>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const backButton = useRef<HTMLButtonElement>(null)
+  const readFailure = useReadFailure()
   useEffect(() => { backButton.current?.focus() }, [])
   useEffect(() => {
     const controller = new AbortController()
     setState({ status: 'loading' })
     api<unknown>(codingPaths.file(projectId, path, source), { signal: controller.signal })
       .then(value => setState({ status: 'loaded', value: decodeFileContent(value, path, source) }))
-      .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: failureText(failure, 'The file could not be read.') }) })
+      .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: readFailure(failure, 'The file could not be read.') }) })
     return () => controller.abort()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [attempt, path, projectId, sourceKey(source)])

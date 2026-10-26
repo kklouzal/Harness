@@ -1,6 +1,6 @@
 import type {
   BranchStatus, CheckpointDiffBase, CodingCheckpoint, CodingMode, CodingSnapshot, FileEntry, PendingRewindView, PullRequest,
-  PullRequestChecks, StorageKind, StorageReport,
+  PullRequestChecks, RemoteStorageSettings, StorageKind, StorageLocation, StorageReport, StorageState,
 } from './codingApi.ts'
 
 // Pure presentation and state rules of the Coding UI, kept out of the components so they are
@@ -197,7 +197,71 @@ export function rewindSummary(rewind: PendingRewindView): string {
 
 // Storage -------------------------------------------------------------------------------------
 
-export const storageKindLabel: Record<StorageKind, string> = { local: 'Workspace disk' }
+export const storageKindLabel: Record<StorageKind, string> = { local: 'Workspace disk', nfs: 'NFS share', smb: 'SMB share' }
+
+/** The mount source a share's settings name, as mount.nfs / mount.cifs receive it (IPv6 literals bracketed). */
+export function storageSourceLabel(settings: RemoteStorageSettings): string {
+  const subdirectory = settings.subdirectory === null ? '' : `/${settings.subdirectory}`
+  if (settings.kind === 'smb') return `//${settings.server}/${settings.share}${subdirectory}`
+  const host = settings.server.includes(':') && !settings.server.startsWith('[') ? `[${settings.server}]` : settings.server
+  const path = settings.export === '/' && subdirectory !== '' ? subdirectory : `${settings.export}${subdirectory}`
+  return `${host}:${path}`
+}
+
+export const storageStateLabel: Record<StorageState, { label: string; tone: Tone }> = {
+  online: { label: 'Online', tone: 'positive' },
+  offline: { label: 'Offline', tone: 'danger' },
+  unknown: { label: 'Not checked yet', tone: 'neutral' },
+}
+
+/** The probed git settings of a share in words (GitCompatibilityProbe). */
+export function gitConfigFacts(config: Record<string, 'true' | 'false'>): string[] {
+  const facts: string[] = []
+  if (config['core.symlinks']) facts.push(config['core.symlinks'] === 'true' ? 'Symbolic links are stored as links.'
+    : 'Symbolic links are checked out as small files holding the link target.')
+  if (config['core.filemode']) facts.push(config['core.filemode'] === 'true' ? 'Executable bits are kept.'
+    : 'Executable bits are not stored; git ignores mode changes.')
+  if (config['core.ignorecase']) facts.push(config['core.ignorecase'] === 'true' ? 'File names are case-insensitive.'
+    : 'File names are case-sensitive.')
+  return facts
+}
+
+/**
+ * What the web knows about a remote project's share: the latest storage read (GET .../storage
+ * `location`) or a `503 project_storage_offline` refusal. `recoveries` counts returns from offline
+ * (or not yet checked) to online, so views that failed while the share was away read again.
+ */
+export type ProjectStorageView = {
+  state: StorageState
+  reason: string | null
+  checkedAt: string | null
+  /** The user's Check now (a re-probe) is in flight; the background poll is not shown. */
+  checking: boolean
+  /** The storage endpoint itself could not be read; the share's state is the last known one. */
+  error: string | null
+  recoveries: number
+}
+
+export type StorageObservation =
+  | { type: 'checking' }
+  | { type: 'location'; location: Pick<StorageLocation, 'state' | 'reason' | 'checkedAt'> }
+  | { type: 'refused'; message: string }
+  | { type: 'read_failed'; message: string }
+
+export function observeStorage(current: ProjectStorageView | undefined, event: StorageObservation): ProjectStorageView {
+  const base: ProjectStorageView = current ?? { state: 'unknown', reason: null, checkedAt: null, checking: false, error: null, recoveries: 0 }
+  switch (event.type) {
+    case 'checking': return { ...base, checking: true }
+    case 'location': {
+      const { state, reason, checkedAt } = event.location
+      const recovered = current !== undefined && current.state !== 'online' && state === 'online'
+      return { state, reason, checkedAt, checking: false, error: null, recoveries: base.recoveries + (recovered ? 1 : 0) }
+    }
+    // A route refused because the share is offline: offline at once, with the refusal as the reason until a read says more.
+    case 'refused': return base.state === 'offline' ? base : { ...base, state: 'offline', reason: event.message }
+    case 'read_failed': return { ...base, checking: false, error: event.message }
+  }
+}
 
 export function storageUsage(report: StorageReport): { usedBytes: number | null; ratio: number | null; overQuota: boolean } {
   const measurement = report.measurement

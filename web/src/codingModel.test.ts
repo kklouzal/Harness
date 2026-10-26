@@ -3,7 +3,8 @@ import test from 'node:test'
 import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } from './codingApi.ts'
 import {
   branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, diffBlocks, effectiveMode,
-  groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, orderEntries, pullRequestPresentation, rewindSummary, storageUsage,
+  gitConfigFacts, groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary,
+  storageSourceLabel, storageUsage,
   type ModeSwitch,
 } from './codingModel.ts'
 
@@ -115,7 +116,8 @@ test('checks chips summarize the head commit', () => {
 })
 
 test('storage usage uses the server quota total', () => {
-  const report: StorageReport = { measurement: { historyBytes: 40, worktreeBytes: 50, dependencyBytes: 30, cacheBytes: 20, worktrees: 2,
+  const report: StorageReport = { location: { kind: 'local', state: 'online', reason: null, checkedAt: null, probeMilliseconds: null,
+    source: null, settings: null, credential: null, gitConfig: null, differences: [] }, measurement: { historyBytes: 40, worktreeBytes: 50, dependencyBytes: 30, cacheBytes: 20, worktrees: 2,
     truncated: false, measuredAt: '2026-10-26T10:00:00Z' }, measuredAt: null, refreshRequested: false, snapshotCount: 0, softQuotaBytes: 100,
   disk: null, warnings: [] }
   assert.deepEqual(storageUsage(report), { usedBytes: 110, ratio: 1.1, overQuota: true })
@@ -131,4 +133,35 @@ test('directories list first and diff blocks are proportional', () => {
   assert.deepEqual(diffBlocks(2, 1), ['add', 'add', 'remove', 'none', 'none'])
   assert.deepEqual(diffBlocks(100, 1), ['add', 'add', 'add', 'add', 'remove'])
   assert.deepEqual(diffBlocks(1, 100), ['add', 'remove', 'remove', 'remove', 'remove'])
+})
+
+test('share sources read as the mount helpers receive them', () => {
+  const nfs = { kind: 'nfs' as const, server: 'nas.lan', export: '/srv/code', share: null, subdirectory: null, options: [] }
+  assert.equal(storageSourceLabel(nfs), 'nas.lan:/srv/code')
+  assert.equal(storageSourceLabel({ ...nfs, subdirectory: 'team/site' }), 'nas.lan:/srv/code/team/site')
+  assert.equal(storageSourceLabel({ ...nfs, export: '/', subdirectory: 'team' }), 'nas.lan:/team')
+  assert.equal(storageSourceLabel({ ...nfs, export: '/' }), 'nas.lan:/')
+  assert.equal(storageSourceLabel({ ...nfs, server: 'fd00::5' }), '[fd00::5]:/srv/code')
+  assert.equal(storageSourceLabel({ kind: 'smb', server: 'files.lan', export: null, share: 'projects', subdirectory: 'a', options: [] }), '//files.lan/projects/a')
+  assert.deepEqual(gitConfigFacts({ 'core.symlinks': 'false', 'core.filemode': 'false', 'core.ignorecase': 'true' }), [
+    'Symbolic links are checked out as small files holding the link target.', 'Executable bits are not stored; git ignores mode changes.',
+    'File names are case-insensitive.'])
+})
+
+test('storage observations: refusals mark offline at once, and only a return to online counts as a recovery', () => {
+  const offline = observeStorage(undefined, { type: 'refused', message: 'Project storage is offline: silent.' })
+  assert.deepEqual([offline.state, offline.reason, offline.recoveries], ['offline', 'Project storage is offline: silent.', 0])
+  const read = observeStorage(offline, { type: 'location', location: { state: 'offline', reason: 'The share did not answer a probe.', checkedAt: '2026-10-26T10:00:00Z' } })
+  assert.equal(read.reason, 'The share did not answer a probe.')
+  // A later refusal keeps the authoritative reason.
+  assert.equal(observeStorage(read, { type: 'refused', message: 'again' }).reason, 'The share did not answer a probe.')
+  const checking = observeStorage(read, { type: 'checking' })
+  assert.equal(checking.checking, true)
+  const failed = observeStorage(checking, { type: 'read_failed', message: 'Network down.' })
+  assert.deepEqual([failed.state, failed.checking, failed.error], ['offline', false, 'Network down.'])
+  const back = observeStorage(failed, { type: 'location', location: { state: 'online', reason: null, checkedAt: '2026-10-26T10:00:10Z' } })
+  assert.deepEqual([back.state, back.error, back.recoveries], ['online', null, 1])
+  assert.equal(observeStorage(back, { type: 'location', location: { state: 'online', reason: null, checkedAt: null } }).recoveries, 1)
+  // The first read of a share is not a recovery.
+  assert.equal(observeStorage(undefined, { type: 'location', location: { state: 'online', reason: null, checkedAt: null } }).recoveries, 0)
 })
