@@ -825,4 +825,34 @@ public sealed class UpstreamPostgreSqlTests
             return Offline ? throw new ProjectStorageOfflineException(projectId, "The share is not mounted.") : Task.CompletedTask;
         }
     }
+
+    // A failed scheduled fetch is retried after the failure backoff (five minutes), not after the
+    // project's fetch interval (here 15 minutes).
+    [PostgreSqlFact]
+    public async Task AFailedScheduledFetchIsRetriedAfterTheFailureBackoff()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        await ConfigureWithToken(harness);
+        harness.Git.Token = "rotated-on-github";
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync(token);
+        await using (var due = new NpgsqlCommand("UPDATE project_upstreams SET next_fetch_at=clock_timestamp() WHERE project_id=@p", connection))
+        {
+            due.Parameters.AddWithValue("p", harness.ProjectId);
+            await due.ExecuteNonQueryAsync(token);
+        }
+        await harness.Service.RunDueWorkAsync(16, token);
+        await using var read = new NpgsqlCommand("""
+            SELECT last_fetch_status, EXTRACT(EPOCH FROM next_fetch_at - last_fetch_at)::float8, lease_id IS NULL
+            FROM project_upstreams WHERE project_id=@p
+            """, connection);
+        read.Parameters.AddWithValue("p", harness.ProjectId);
+        await using var reader = await read.ExecuteReaderAsync(token);
+        Assert.True(await reader.ReadAsync(token));
+        Assert.Equal("failed", reader.GetString(0));
+        var delay = reader.GetDouble(1);
+        Assert.InRange(delay, UpstreamService.FailureBackoff.TotalSeconds - 30, UpstreamService.FailureBackoff.TotalSeconds + 30);
+        Assert.True(reader.GetBoolean(2));
+    }
 }

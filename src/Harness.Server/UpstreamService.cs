@@ -343,8 +343,10 @@ internal sealed class UpstreamService(
         }
         catch (UpstreamException failure)
         {
+            // A failed fetch (scheduled or interactive) is retried after the failure backoff or at
+            // the rate-limit reset, not after the normal interval.
             await store.RecordFetchAsync(project.ProjectId, "failed", $"{failure.Code}: {failure.Message}", null, null, leaseId,
-                CancellationToken.None);
+                CancellationToken.None, failure.RetryAt ?? clock.GetUtcNow().Add(FailureBackoff));
             throw;
         }
     }
@@ -527,7 +529,8 @@ internal sealed class UpstreamService(
             }
             catch (UpstreamException failure)
             {
-                // SyncCoreAsync recorded the failure; a rate limit waits for its reset.
+                // SyncCoreAsync recorded a fetch failure with its retry time (which released the
+                // lease, so this is then a no-op); a failure before the fetch releases it here.
                 await store.ReleaseFetchAsync(lease, failure.RetryAt ?? clock.GetUtcNow().Add(FailureBackoff), CancellationToken.None);
             }
             catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)

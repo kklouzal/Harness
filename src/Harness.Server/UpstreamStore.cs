@@ -313,8 +313,9 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         return reader.GetBoolean(0) ? reader.GetBoolean(1) : null;
     }
 
+    /// <param name="retryAt">For a failed fetch: when the scheduled fetch is retried instead of after the interval.</param>
     internal async Task RecordFetchAsync(Guid projectId, string status, string? error, string? upstreamCommit,
-        string? localCommit, Guid? leaseId, CancellationToken cancellationToken)
+        string? localCommit, Guid? leaseId, CancellationToken cancellationToken, DateTimeOffset? retryAt = null)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
@@ -322,6 +323,7 @@ internal sealed class UpstreamStore(IConfiguration configuration)
                 last_fetch_error=@error, upstream_commit=COALESCE(@upstream, upstream_commit),
                 local_commit=COALESCE(@local, local_commit),
                 next_fetch_at=CASE WHEN fetch_interval_seconds IS NULL THEN NULL
+                    WHEN @retry::timestamptz IS NOT NULL THEN @retry
                     ELSE clock_timestamp() + make_interval(secs => fetch_interval_seconds) END,
                 lease_id=CASE WHEN @lease::uuid IS NULL THEN lease_id ELSE NULL END,
                 lease_expires_at=CASE WHEN @lease::uuid IS NULL THEN lease_expires_at ELSE NULL END
@@ -333,6 +335,10 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         command.Parameters.Add(Text("upstream", upstreamCommit));
         command.Parameters.Add(Text("local", localCommit));
         command.Parameters.Add(new NpgsqlParameter("lease", NpgsqlDbType.Uuid) { Value = (object?)leaseId ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("retry", NpgsqlDbType.TimestampTz)
+        {
+            Value = (object?)retryAt?.UtcDateTime ?? DBNull.Value
+        });
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 

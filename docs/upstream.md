@@ -67,7 +67,7 @@ All local git runs in the sidecar ([Execution](execution.md#sandboxed-git-runner
 
 ## Worker
 
-`UpstreamWorker` claims due rows with ten-minute leases (`FOR UPDATE SKIP LOCKED`), at most 16 per pass, every 15 seconds or when signalled: queued pushes, due polls, unsettled merges, then due fetches. Network work for one project is serialized in-process (one server replica). Transient failures retry after five minutes or at the rate-limit reset; permanent push failures wait for the next turn commit.
+`UpstreamWorker` claims due rows with ten-minute leases (`FOR UPDATE SKIP LOCKED`), at most 16 per pass, every 15 seconds or when signalled: queued pushes, due polls, unsettled merges, then due fetches. Network work for one project is serialized in-process (one server replica). Transient failures retry after five minutes or at the rate-limit reset (a failed fetch, scheduled or interactive, reschedules the next scheduled fetch that way instead of after the fetch interval); permanent push failures wait for the next turn commit.
 
 ## Projects-module integration
 
