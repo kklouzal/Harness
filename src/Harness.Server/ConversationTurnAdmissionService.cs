@@ -337,19 +337,19 @@ internal sealed class ConversationTurnAdmissionService(
         var pendingRewind = rewind;
         rewind ??= editRewind;
         if (rewind is not null)
-        {
             await TranscriptVisibility.ApplyAsync(
                 connection, transaction, ownerUserId, conversationId, rewind, cancellationToken);
-            if (expectedQuestionId is { } answered)
-            {
-                await using var hiddenQuestion = new NpgsqlCommand($"""
-                    SELECT NOT {TranscriptVisibility.ToolSql("question")}
-                    FROM tool_executions question WHERE question.id=@question;
-                    """, connection, transaction);
-                hiddenQuestion.Parameters.AddWithValue("question", answered);
-                if (await hiddenQuestion.ExecuteScalarAsync(cancellationToken) is true)
-                    return new(ConversationTurnAdmissionStatus.StaleQuestion);
-            }
+        // A question hidden by this rewind, or by one applied earlier from another execution
+        // scope, is stale even while its pending row still exists.
+        if (expectedQuestionId is { } answered)
+        {
+            await using var hiddenQuestion = new NpgsqlCommand($"""
+                SELECT NOT {TranscriptVisibility.ToolSql("question")}
+                FROM tool_executions question WHERE question.id=@question;
+                """, connection, transaction);
+            hiddenQuestion.Parameters.AddWithValue("question", answered);
+            if (await hiddenQuestion.ExecuteScalarAsync(cancellationToken) is true)
+                return new(ConversationTurnAdmissionStatus.StaleQuestion);
         }
         // Due internal wakes have priority over user/channel queues, but remain
         // invisible to those queue surfaces. The shared conversation row lock

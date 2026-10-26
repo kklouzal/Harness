@@ -72,8 +72,8 @@ internal static class TranscriptVisibility
     /// conversation row lock and has refused active runs and pending compactions. Hides the
     /// later transcript, rolls the active compaction back to the newest one whose cutoff is still
     /// visible, clears the native continuation, resets the goal ledger (evidence epoch), revokes
-    /// autonomous follow-ups (autonomous epoch) and drops skill deliveries anchored in hidden
-    /// rows. Violated rewind invariants throw; the caller's transaction then rolls back whole.
+    /// autonomous follow-ups (autonomous epoch), drops skill deliveries anchored in hidden rows and
+    /// pending questions asked in hidden runs (in any scope). Violated rewind invariants throw; the caller's transaction then rolls back whole.
     /// </summary>
     internal static async Task ApplyAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
@@ -258,9 +258,24 @@ internal static class TranscriptVisibility
                       AND NOT {MessageSql("anchor")})
                    OR EXISTS (SELECT 1 FROM tool_executions boundary WHERE boundary.id=delivery.boundary_tool_id
                       AND NOT {ToolSql("boundary")}));
+
+            -- A question asked in a hidden run can no longer be answered, whichever scope's turn
+            -- applies the rewind (the admitting turn clears only its own scope's questions); its
+            -- card and notification go with it (as PendingUserQuestionStore.ClearAsync).
+            WITH stale AS (
+                DELETE FROM pending_user_questions pending
+                WHERE pending.owner_user_id=@owner AND pending.conversation_id=@conversation
+                  AND EXISTS (SELECT 1 FROM tool_executions question WHERE question.id=pending.tool_execution_id
+                      AND NOT {ToolSql("question")})
+                RETURNING pending.tool_execution_id
+            )
+            DELETE FROM user_notification_events event USING stale
+            WHERE event.owner_user_id=@owner AND event.question_execution_id=stale.tool_execution_id;
             """, connection, transaction))
         {
             scope.Parameters.AddWithValue("scope", scopeId);
+            scope.Parameters.AddWithValue("owner", ownerUserId);
+            scope.Parameters.AddWithValue("conversation", conversationId);
             scope.Parameters.AddWithValue("rolled_back", removed.Count > 0);
             scope.Parameters.Add("active", NpgsqlDbType.Uuid).Value = (object?)activeCompactionId ?? DBNull.Value;
             scope.Parameters.AddWithValue("reset_changed", resetChanged);

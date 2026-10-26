@@ -334,6 +334,19 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.Equal(ConversationTurnAdmissionStatus.StaleQuestion, outcome.Status);
             Assert.Empty(rewinds.MarkedApplied);
             Assert.Equal(DBNull.Value, await q.ScalarAsync("SELECT transcript_hidden_by FROM runs WHERE id=@r2"));
+
+            // Applied by another scope's turn (an isolated-scope resume clears only its own scope's
+            // questions): the hidden run's question is dropped and an answer to it is stale.
+            await q.ExecuteAsync("""
+                INSERT INTO user_notification_events(owner_user_id,kind,conversation_id,run_id,question_execution_id)
+                VALUES(@owner,'needs_input',@conversation,@r2,@r2_tool);
+                """);
+            await q.ApplyAsync(new(Guid.NewGuid(), q.R1, null));
+            Assert.Equal(0L, await q.ScalarAsync("SELECT count(*) FROM pending_user_questions WHERE tool_execution_id=@r2_tool"));
+            Assert.Equal(0L, await q.ScalarAsync("SELECT count(*) FROM user_notification_events WHERE question_execution_id=@r2_tool"));
+            var late = await q.Admission(new FakeRewinds(null)).AdmitAsync(q.Owner, q.Conversation, "Answer", "answer-late", null,
+                q.Token, expectedQuestionId: q.R2Tool);
+            Assert.Equal(ConversationTurnAdmissionStatus.StaleQuestion, late.Status);
         }
         finally { await q.DisposeAsync(); }
     }
