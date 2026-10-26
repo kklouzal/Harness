@@ -241,4 +241,3 @@ internal sealed class LanguageToolHarness : IAsyncDisposable
         await Fixture.DisposeAsync();
     }
 }
-
