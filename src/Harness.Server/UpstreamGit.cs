@@ -85,22 +85,26 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     /// <summary>
     /// Fetches <paramref name="upstreamBranch"/> into <c>refs/remotes/upstream/&lt;branch&gt;</c> and
     /// fast-forwards <c>refs/heads/&lt;localBranch&gt;</c> (git refuses a non-fast-forward; the result reports it).
+    /// With <paramref name="dryRun"/> git reports the same ref updates (including a refused
+    /// non-fast-forward) without changing any ref.
     /// </summary>
     internal async Task<IReadOnlyList<UpstreamFetchedRef>> FetchDefaultBranchAsync(UpstreamRepository repository,
         GitHubRepository remote, string? token, string upstreamBranch, string localBranch, TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool dryRun = false)
     {
         if (!UpstreamRefNames.IsBranch(upstreamBranch) || !UpstreamRefNames.IsBranch(localBranch))
             throw new ArgumentException("Fetch branch names are invalid.");
-        var result = await RunAsync(repository, token, timeout,
-        [
-            "fetch", "--porcelain", "--verbose", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+        var arguments = new List<string> { "fetch" };
+        if (dryRun) arguments.Add("--dry-run");
+        arguments.AddRange([
+            "--porcelain", "--verbose", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
             // --show-forced-updates is the ancestry check itself: without it git
             // assumes every non-forced update is a fast-forward and moves local main.
             "--no-auto-maintenance", "--show-forced-updates", Endpoints.GitUrl(remote),
             $"+refs/heads/{upstreamBranch}:{UpstreamRefPrefix}{upstreamBranch}",
             $"refs/heads/{upstreamBranch}:refs/heads/{localBranch}"
-        ], cancellationToken);
+        ]);
+        var result = await RunAsync(repository, token, timeout, arguments, cancellationToken);
         var refs = new List<UpstreamFetchedRef>();
         foreach (var line in Lines(result.Stdout))
         {

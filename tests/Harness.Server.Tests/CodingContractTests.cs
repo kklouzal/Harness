@@ -171,6 +171,23 @@ public sealed class CodingContractTests
     }
 
     [Fact]
+    public void AForkNoteNamesItsSourceConversationAndCheckpointAndJoinsAModeNotice()
+    {
+        var commit = new string('a', 40);
+        var fork = CodingOverlay.FrameContent(CodingMode.Build, null, Conversation, [],
+            new("Fix the \"parser\"", 3, "turn", "Coder: Parse numbers", commit))!;
+        Assert.Equal("[Harness coding notice]\nThis conversation was forked from the conversation \"Fix the \"parser\"\" at its " +
+            "checkpoint 3 (turn: Coder: Parse numbers, commit aaaaaaaaaaaa). This branch and its files start from that checkpoint, " +
+            "but that conversation's messages are not part of this transcript; use git_inspect (history, diff) to see what the " +
+            "branch already contains.\n[/Harness coding notice]", fork);
+        var deleted = CodingOverlay.FrameContent(CodingMode.Plan, null, Conversation, [], new(null, 1, "base", null, commit))!;
+        Assert.StartsWith("[Harness coding notice: Plan mode]", deleted);
+        Assert.Contains("forked from a conversation that no longer exists at its checkpoint 1 (base, commit aaaaaaaaaaaa)", deleted);
+        var long_ = CodingOverlay.FrameContent(CodingMode.Build, null, Conversation, [], new(new string('t', 5000), 2, "snapshot", null, commit))!;
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(long_) <= CodingSchema.MaximumFrameContentBytes);
+    }
+
+    [Fact]
     public void InstructionAndCodingFramesAtOneAnchorReloadInTheOrderTheyWereSent()
     {
         var anchor = Guid.NewGuid();

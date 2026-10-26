@@ -4932,7 +4932,7 @@ internal sealed class RunWorker(
                 && message.SourceMessageId == context.StatusAnchor))
             throw new InvalidOperationException("The coding notice requires the run's durable input in its context.");
         if (!await CodingOverlay.RecordFrameAsync(connectionString, claim, context.ScopeId, context.StatusWindow,
-                context.StatusAnchor, coding.Mode, due.Content, due.Rewinds, cancellationToken)) return context;
+                context.StatusAnchor, coding.Mode, due.Content, due.Rewinds, due.ForkNoted, cancellationToken)) return context;
         RuntimeStatusFrame frame = new(context.StatusAnchor, false, due.Content, RuntimeFrameKind.Coding,
             coding.Mode == CodingMode.Plan ? "plan" : "build");
         return context with

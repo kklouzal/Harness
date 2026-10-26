@@ -101,6 +101,9 @@ internal static partial class CodingSchema
             CHECK ((sync_operation IS NULL) = (sync_started_at IS NULL))
         );
 
+        -- Set when the first turn of a forked conversation delivered where the fork started (CodingOverlay).
+        ALTER TABLE coding_conversations ADD COLUMN IF NOT EXISTS fork_noted_at timestamptz;
+
         CREATE TABLE IF NOT EXISTS coding_checkpoints (
             id uuid PRIMARY KEY,
             conversation_id uuid NOT NULL REFERENCES project_branches(conversation_id) ON DELETE CASCADE,
@@ -149,6 +152,15 @@ internal static partial class CodingSchema
         CREATE INDEX IF NOT EXISTS coding_rewinds_conversation_idx ON coding_rewinds(conversation_id, created_at DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS coding_rewinds_one_pending_idx ON coding_rewinds(conversation_id)
             WHERE state = 'pending';
+        -- Edit and resend: the edited turn (target_run_id) is hidden too, so no prefix stays visible.
+        ALTER TABLE coding_rewinds ADD COLUMN IF NOT EXISTS hides_target boolean NOT NULL DEFAULT false;
+        DO $coding_rewinds_hides_target$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'coding_rewinds'::regclass
+                AND conname = 'coding_rewinds_hides_target_check') THEN
+                ALTER TABLE coding_rewinds ADD CONSTRAINT coding_rewinds_hides_target_check CHECK (NOT hides_target
+                    OR (scope = 'files_and_conversation' AND visible_through_run_sequence IS NULL));
+            END IF;
+        END $coding_rewinds_hides_target$;
 
         CREATE TABLE IF NOT EXISTS coding_maintenance (
             project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -877,6 +889,40 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
     }
 
+    /// <summary>
+    /// The checkpoint holding the files as they were when <paramref name="runId"/> started (edit and
+    /// resend): the newest of the latest checkpoint recorded before that turn (a turn of this
+    /// conversation ordered before it, the branch creation, or a subagent's checkpoint recorded before
+    /// it) and the checkpoint the latest earlier rewind that was not redone restored the files to.
+    /// Read inside the caller's locked transaction.
+    /// </summary>
+    internal static async Task<Guid?> EditRestorePointAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid conversationId, Guid runId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            WITH target AS (SELECT created_at, id FROM runs WHERE id = @run AND conversation_id = @conversation),
+            recorded AS (
+                SELECT k.id, k.created_at FROM coding_checkpoints k, target
+                WHERE k.conversation_id = @conversation
+                  AND (k.run_id IS NULL
+                       OR EXISTS(SELECT 1 FROM runs earlier WHERE earlier.id = k.run_id AND earlier.conversation_id = @conversation
+                           AND (earlier.created_at, earlier.id) < (target.created_at, target.id))
+                       OR (NOT EXISTS(SELECT 1 FROM runs own WHERE own.id = k.run_id AND own.conversation_id = @conversation)
+                           AND k.created_at < target.created_at))
+                ORDER BY k.sequence DESC LIMIT 1
+            ), restored AS (
+                SELECT w.checkpoint_id AS id, w.created_at FROM coding_rewinds w, target
+                WHERE w.conversation_id = @conversation AND w.created_at < target.created_at AND w.state <> 'redone'
+                ORDER BY w.created_at DESC LIMIT 1
+            )
+            SELECT id FROM (SELECT * FROM recorded UNION ALL SELECT * FROM restored) point
+            ORDER BY created_at DESC LIMIT 1;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return await command.ExecuteScalarAsync(cancellationToken) is Guid id ? id : null;
+    }
+
     /// <summary>A checkpoint of any branch of the project (fork source), owner-scoped.</summary>
     internal async Task<CodingCheckpoint?> GetProjectCheckpointAsync(Guid ownerUserId, Guid projectId, Guid checkpointId,
         CancellationToken cancellationToken)
@@ -1018,11 +1064,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return null;
     }
 
-    /// <summary>Records a completed file restore; older open rewinds of the conversation are superseded.</summary>
+    /// <summary>
+    /// Records a completed file restore; older open rewinds of the conversation are superseded. A
+    /// files-and-conversation rewind rewinds the transcript to the checkpoint's run, or, with
+    /// <paramref name="editedRunId"/> (edit and resend), to just before that turn, which is hidden too.
+    /// </summary>
     internal async Task<CodingRewind> InsertRewindAsync(Guid conversationId, CodingCheckpoint checkpoint, string scope,
         string origin, string safetyRef, string safetyCommit, string previousTip, string? resetTip, int restoredPaths,
-        CancellationToken cancellationToken, NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
+        CancellationToken cancellationToken, NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null,
+        Guid? editedRunId = null)
     {
+        if (editedRunId is not null && scope != "files_and_conversation")
+            throw new ArgumentException("An edited turn rewinds files and conversation.", nameof(editedRunId));
         await using var owned = lockedConnection is null ? await OpenAsync(cancellationToken) : null;
         var connection = lockedConnection ?? owned!;
         await using var ownedTransaction = lockedTransaction is null ? await connection.BeginTransactionAsync(cancellationToken) : null;
@@ -1037,9 +1090,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         }
         await using var command = new NpgsqlCommand($"""
             INSERT INTO coding_rewinds AS w(id, conversation_id, checkpoint_id, scope, origin, target_run_id,
-                visible_through_run_sequence, safety_ref, safety_commit, previous_tip, reset_tip, restored_paths, state)
+                visible_through_run_sequence, safety_ref, safety_commit, previous_tip, reset_tip, restored_paths, state, hides_target)
             VALUES (@id, @conversation, @checkpoint, @scope, @origin, @run, @visible, @safety_ref, @safety_commit,
-                @previous, @reset, @paths, CASE WHEN @scope = 'files' THEN 'restored' ELSE 'pending' END)
+                @previous, @reset, @paths, CASE WHEN @scope = 'files' THEN 'restored' ELSE 'pending' END, @hides_target)
             RETURNING {RewindColumns};
             """, connection, transaction);
         command.Parameters.AddWithValue("id", Guid.NewGuid());
@@ -1047,13 +1100,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("checkpoint", checkpoint.Id);
         command.Parameters.AddWithValue("scope", scope);
         command.Parameters.AddWithValue("origin", origin);
-        command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid) { Value = (object?)checkpoint.RunId ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid)
+        {
+            Value = (object?)editedRunId ?? (object?)checkpoint.RunId ?? DBNull.Value
+        });
         // A turn checkpoint keeps its whole run visible; a tool-group checkpoint keeps the
         // transcript through the group it follows (always a tool-group boundary).
         command.Parameters.Add(new NpgsqlParameter("visible", NpgsqlDbType.Integer)
         {
-            Value = checkpoint.Kind == CodingCheckpointKind.Turn ? DBNull.Value : (object?)checkpoint.RunSequence ?? DBNull.Value
+            Value = editedRunId is not null || checkpoint.Kind == CodingCheckpointKind.Turn
+                ? DBNull.Value : (object?)checkpoint.RunSequence ?? DBNull.Value
         });
+        command.Parameters.AddWithValue("hides_target", editedRunId is not null);
         command.Parameters.AddWithValue("safety_ref", safetyRef);
         command.Parameters.AddWithValue("safety_commit", safetyCommit);
         command.Parameters.AddWithValue("previous", previousTip);
@@ -1108,7 +1166,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         Guid conversationId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT id, target_run_id, visible_through_run_sequence FROM coding_rewinds
+            SELECT id, target_run_id, visible_through_run_sequence, hides_target FROM coding_rewinds
             WHERE conversation_id = @conversation AND state = 'pending'
             ORDER BY created_at DESC LIMIT 1
             FOR UPDATE;
@@ -1116,7 +1174,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        return new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetInt32(2));
+        return new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetInt32(2), reader.GetBoolean(3));
     }
 
     public async Task MarkAppliedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId,

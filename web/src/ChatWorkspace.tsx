@@ -46,6 +46,7 @@ import { hasRunDiagnostic } from './transcript.ts'
 import type { ComposerSessionState } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
 import { applyAcceptedTurn, dispatchQueuedHead } from './queuedTurnDispatch.ts'
+import { beginTurnEdit, isEditableTurnMessage, turnEditPath, turnEditRequest, type TurnEdit } from './turnEdit.ts'
 import {
   commandExecutionPath,
   commandExecutionRequest,
@@ -337,6 +338,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     return null
   })
+  const [editingTurn, setEditingTurn] = useState<TurnEdit | null>(null)
+  const [sendingTurnEdit, setSendingTurnEdit] = useState(false)
   const [executionScopes, setExecutionScopes] = useState<ExecutionScopes | null>(null)
   const executionScopeReadGenerationRef = useRef(0)
   const [executionScopeReload, setExecutionScopeReload] = useState(0)
@@ -558,6 +561,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const editedQueuedTurn = editingQueuedTurn?.conversationId === selectedConversationId
     ? queuedTurns.find((turn) => turn.id === editingQueuedTurn.original.id) ?? null
     : null
+  const editedTurn = editingTurn?.conversationId === selectedConversationId ? editingTurn : null
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const contextSource = useMemo(
@@ -2009,6 +2013,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   /** `loaded` is a command listing read for this very submission (see submitSlashCommand). */
   function submitComposer(loaded: { conversationId: string; listing: CommandListing } | null) {
     const content = messageContent
+    if (editedTurn) {
+      void sendTurnEdit(editedTurn, content)
+      return
+    }
     if (selectedConversationId && editedQueuedTurn) {
       if (!content.trim() && (editedQueuedTurn.attachmentIds?.length ?? 0) === 0) return
       const conversationId = selectedConversationId
@@ -2117,7 +2125,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           setToolCallStarts, setProviderProgress, setChannelError,
         }, conversationId, result.turn)
       }
-      notice = commandResultNotice(conversationId, result)
+      notice = commandResultNotice(conversationId, result, invocation)
     } catch (reason) {
       if (reason instanceof AcknowledgedResponseError) consumeDraft()
       if (selectedConversationIdRef.current === conversationId)
@@ -2232,6 +2240,65 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     })
   }
 
+  // Edit and resend (turnEdit.ts): the draft becomes the message text; sending rewinds to just
+  // before that turn and admits the edited text in one request.
+  function beginSentTurnEdit(message: Message) {
+    const conversationId = selectedConversationId
+    if (!conversationId || message.conversationId !== conversationId || !isEditableTurnMessage(message)) return
+    if (activeRun || pendingCompaction || queuedTurns.length > 0 || editingQueuedTurn || sendingTurnEdit) {
+      setChannelError('mutation', 'Wait for the conversation to finish (and its queued messages to be sent) before editing a message.',
+        { conversationId })
+      return
+    }
+    if (stagedAttachments.length > 0) {
+      setChannelError('mutation', 'Send or remove the staged files before editing a message.', { conversationId })
+      return
+    }
+    const previousDraft = editingTurn?.conversationId === conversationId ? editingTurn.previousDraft : messageContent
+    const edit = beginTurnEdit(message, messages, previousDraft, createRequestId())
+    setEditingTurn(edit)
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, message.content))
+    setChannelError('mutation', null)
+    // Coding conversations also restore files; the notice says so once this is known.
+    void api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/coding`).then(
+      () => true,
+      (reason) => reason instanceof ApiError && reason.status === 404 ? false : null,
+    ).then((coding) => setEditingTurn((current) => current?.requestId === edit.requestId ? { ...current, coding } : current))
+  }
+
+  function cancelSentTurnEdit() {
+    if (!editingTurn || sendingTurnEdit) return
+    const { conversationId, previousDraft } = editingTurn
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, previousDraft))
+    setEditingTurn(null)
+  }
+
+  async function sendTurnEdit(edit: TurnEdit, content: string) {
+    const conversationId = edit.conversationId
+    if (sendingTurnEdit || !content.trim()) return
+    setSendingTurnEdit(true)
+    setChannelError('mutation', null)
+    try {
+      const value = await api<unknown>(turnEditPath(conversationId), jsonRequest(turnEditRequest(edit, content)))
+      setComposerDrafts((current) => composerDraft(current, conversationId) === content
+        ? setComposerDraft(current, conversationId, edit.previousDraft)
+        : current)
+      setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
+      if (selectedConversationIdRef.current === conversationId)
+        applyAcceptedTurn({
+          forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
+          setToolCallStarts, setProviderProgress, setChannelError,
+        }, conversationId, value)
+    } catch (reason) {
+      if (reason instanceof AcknowledgedResponseError) setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
+      setChannelError('mutation', reason instanceof AcknowledgedResponseError
+        ? 'The edited message was accepted, but the response could not be read. Reload Harness to see it; do not send it again.'
+        : reason instanceof Error ? reason.message : 'The edited message could not be sent.', { conversationId })
+    } finally {
+      setSendingTurnEdit(false)
+    }
+  }
+
   function beginQueuedTurnEdit(turn: QueuedTurn) {
     const conversationId = selectedConversationId
     if (!conversationId || turn.phase === 'dispatching') return
@@ -2243,10 +2310,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       )
       return
     }
-    if (editingQueuedTurn) {
+    if (editingQueuedTurn || editingTurn) {
       setChannelError(
         'mutation',
-        'Finish or cancel the queued message edit already in progress.',
+        'Finish or cancel the message edit already in progress.',
         { conversationId },
       )
       return
@@ -2615,6 +2682,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableRetryFailedQueuedTurn = useStableCallback(retryFailedQueuedTurn)
   const stableSteerQueuedHead = useStableCallback(steerQueuedHead)
   const stableBeginQueuedTurnEdit = useStableCallback(beginQueuedTurnEdit)
+  const stableBeginSentTurnEdit = useStableCallback(beginSentTurnEdit)
+  const stableCancelSentTurnEdit = useStableCallback(cancelSentTurnEdit)
   const stableDiscardQueuedTurn = useStableCallback(discardQueuedTurn)
   const stableClearConversationContext = useStableCallback(clearConversationContext)
   const stableCompactConversation = useStableCallback(compactConversation)
@@ -2832,6 +2901,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               assistantName={conversationAgentName}
               deferredQuestionIds={deferredQuestionIds}
               dismissQuestion={stableDismissQuestion}
+              editTurn={activeRun || pendingCompaction || queuedTurns.length > 0 || editedQueuedTurn || sendingTurnEdit
+                ? null : stableBeginSentTurnEdit}
               expandReasoningBlocks={expandReasoningBlocks}
               presentedQuestionIds={presentedQuestionIds}
               questionByTerminalMessageId={questionByTerminalMessageId}
@@ -2881,6 +2952,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           contextStatus={contextStatus}
           discardQueuedTurn={stableDiscardQueuedTurn}
           editedQueuedTurn={editedQueuedTurn}
+          editedTurn={editedTurn}
+          sendingTurnEdit={sendingTurnEdit}
+          cancelTurnEdit={stableCancelSentTurnEdit}
           executionScopes={currentExecutionScopes}
           executionScopesReady={currentExecutionScopes !== null}
           expandReasoningBlocks={expandReasoningBlocks}

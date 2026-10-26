@@ -10,6 +10,7 @@ import {
   type CommandListing,
   type CommandNotice,
 } from './slashCommands.ts'
+import { MessageBody } from './messageBody.ts'
 
 type ListingRead = { conversationId: string; listing: CommandListing | null; error: string | null }
 
@@ -177,6 +178,14 @@ export function useSlashCommandMenu({ catalog, conversationId, draft, enabled, c
 
 /** A command's reply near the composer; it cannot be dismissed while the request runs. */
 export function SlashCommandNotice({ notice, dismiss }: { notice: CommandNotice; dismiss: () => void }) {
+  if (notice.sideQuestion !== undefined) return <section aria-label="Side answer" className="slash-command-notice side-answer">
+    <div className="side-answer-body">
+      <p className="side-answer-label">Side answer · not added to the conversation</p>
+      <p className="side-answer-question">{notice.sideQuestion}</p>
+      <MessageBody content={notice.text} kind="assistant" />
+    </div>
+    <button aria-label="Dismiss side answer" onClick={dismiss} type="button">Dismiss</button>
+  </section>
   return <div className={`slash-command-notice ${notice.tone}`} role="status">
     <p>{notice.text}</p>
     {!notice.pending && <button aria-label="Dismiss command result" onClick={dismiss} type="button">Dismiss</button>}

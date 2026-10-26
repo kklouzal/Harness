@@ -1,12 +1,16 @@
 using Npgsql;
 
 /// <summary>
-/// A files-and-conversation rewind that has restored files but not yet hidden the transcript.
+/// A conversation rewind that has not yet hidden the transcript: a files-and-conversation rewind
+/// pending until the next admission, or an edited turn's rewind applied by its own admission.
 /// <see cref="TargetRunId"/> is the run the conversation rewinds to; when
 /// <see cref="VisibleThroughRunSequence"/> is set the target run stays visible only through that
-/// <c>run_sequence</c> (a tool-group boundary), otherwise it stays visible whole.
+/// <c>run_sequence</c> (a tool-group boundary), otherwise it stays visible whole. With
+/// <see cref="HidesTarget"/> (edit and resend) the target run is hidden too: the conversation
+/// returns to just before that turn's user message, and no visible-through point is allowed.
 /// </summary>
-internal sealed record PendingConversationRewind(Guid RewindId, Guid TargetRunId, int? VisibleThroughRunSequence);
+internal sealed record PendingConversationRewind(Guid RewindId, Guid TargetRunId, int? VisibleThroughRunSequence,
+    bool HidesTarget = false);
 
 /// <summary>
 /// Source of pending files-and-conversation rewinds (owned by the projects slice, table

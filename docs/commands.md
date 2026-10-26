@@ -13,6 +13,7 @@ Harness has one server-side command registry for the web composer and channel ad
 | `/status` | control | Conversation, provider, model, thinking and run state. |
 | `/help` | control | The commands available in this conversation, including its templates. |
 | `/compact` | control | Starts the same manual compaction as the Compact button (idle conversations only). |
+| `/btw <question>` | control | Answers a side question from the conversation's current context without adding anything to it ([below](#side-questions)). |
 | `/init [focus]` | turn | Asks the agent to inspect the workspace and create or improve the root `AGENTS.md` (build/test commands, layout, conventions, gotchas), using only facts it verified. The prompt matches how [project instructions](context.md#project-instructions) are delivered. |
 
 In a coding conversation (not its subagent transcripts) the coding module adds these control commands ([Coding projects](coding.md)):
@@ -27,6 +28,19 @@ In a coding conversation (not its subagent transcripts) the coding module adds t
 | `/diff` | A stat summary of the branch against its base. |
 
 Built-in names and aliases are reserved: no template can replace them. In a delegated (subagent) transcript only `/stop`, `/status` and `/help` are available.
+
+### Side questions
+
+`/btw <question>` ([`SideQuestions.cs`](../src/Harness.Server/SideQuestions.cs)) asks the conversation's provider and model one bounded question about the conversation and replies with the answer. Nothing is stored in messages, tool history or any model context.
+
+- **Request.** The request is the next turn's projection (`ConversationContextService.PrepareNextTurnAsync`, the same one the context estimate counts) with the question as its input. That projection holds the effective system prompt (`CodingOverlay.EffectiveSystemPrompt`), the visible transcript after the rewind mask and compaction projection, the retained status, project-instruction and coding frames, goal and skill guidance, and the conversation's tools. The question is wrapped in a `[Harness side question]` block that asks for an answer from the conversation alone. Instruction changes that the next turn would deliver are not included; the side answer sees what the model has already seen.
+- **Prompt caches.** The tools are advertised exactly as in a run, with tool choice `auto`, prompt caching `PreferReuse` and the conversation's reasoning effort. The prompt is therefore the run's prompt plus one message, and the provider reuses and extends the conversation's cached prefix: llama.cpp's slot, vLLM's and TensorFold's prefix caches. Advertising no tools, or tool choice `none`, would change the rendered prefix: TensorFold renders no tools for `none`. A reply that calls a tool (structured or as text) is refused with `side_question_failed` and is never executed.
+- **Bounds.** At most 4,096 completion tokens (less when the context has less room; below 256 the question is refused: compact first), and 100 seconds overall, which is below the channel inbox lease. An answer cut at the output limit is returned marked as cut.
+- **When.** It is refused (`side_question_busy`) while the conversation has a queued or running turn or a pending compaction: that context is still changing, and the run owns the provider lane, so a concurrent request would contend with it or evict its cache on a single-slot server. Background commands do not block it. Only one side question per conversation runs at a time. It is a foreground request (`ForegroundConversation` lane) that the user is waiting for, so `BackgroundProviderLoadGate` (which defers only autonomous background work) does not apply.
+- **Providers.** It works with providers whose prompts Harness assembles and measures and whose tool calls Harness executes: llama.cpp, vLLM and TensorFold. Codex and Claude Code keep the conversation in their own native thread. A side generation there would either add a turn to that thread or start a separate agent session with its own tools, so it is refused with `side_question_unavailable`.
+- **Accounting.** Each call is one `side_question_calls` row: provider, model, surface, status `started` → `completed`/`failed`/`unknown`, failure code, prompt, completion and cached tokens. No question or answer text is stored. A row left `started` (a lost accounting write) becomes `unknown` after five minutes or at the next start. While a side question is in flight, its provider cannot be deleted.
+
+On the web the answer is shown as a dismissible **side answer** above the composer, under its question, and never enters the transcript. On a channel it is the command's reply, prefixed "Side answer (not added to the conversation)". Channels run it beside their inbox loop, so other events are not held behind it.
 
 ## Templates
 
@@ -100,7 +114,7 @@ Harness selects the provider model per conversation, and a model or agent change
 
 ## Surfaces
 
-**Web.** Typing `/` at the start of the composer opens the command menu (`GET /api/commands?conversation_id=`), re-read each time it opens so edited workspace files appear. Up/Down move, Enter or Tab complete, Escape closes. Submitting `/name args` runs the command when `name` is listed for the conversation (`POST /api/conversations/{id}/commands`); any other text, including other text that starts with `/`, is sent as a message. Commands do not take attachments and are not queued: a turn command while the conversation is busy returns `409`. Replies appear as a dismissible notice; `/model` and `/think` update the header selection, `/new` and separate-conversation templates open the new conversation. Global templates are edited in Settings → Commands.
+**Web.** Typing `/` at the start of the composer opens the command menu (`GET /api/commands?conversation_id=`), re-read each time it opens so edited workspace files appear. Up/Down move, Enter or Tab complete, Escape closes. Submitting `/name args` runs the command when `name` is listed for the conversation (`POST /api/conversations/{id}/commands`); any other text, including other text that starts with `/`, is sent as a message. Commands do not take attachments and are not queued: a turn command while the conversation is busy returns `409`. Replies appear as a dismissible notice (an answered `/btw` as a side answer); `/model` and `/think` update the header selection, `/new` and separate-conversation templates open the new conversation. Global templates are edited in Settings → Commands.
 
 **Channels.** See [Channels](channels.md#inbound-text-threads-and-controls): control commands are a generic `command` event; turn commands and templates are message text.
 
@@ -121,11 +135,11 @@ internal sealed class PlanCommands(...) : ICommandModule
 builder.Services.AddSingleton<ICommandModule, PlanCommands>();
 ```
 
-- `CommandDefinition(Name, Description, Kind, Handler, Argument?, Aliases?, Availability?, HelpSummary?, Authorization)`: name and alias grammar as above, description 1–100 characters (it is also the native Cloak description), at most one free-text `CommandArgument(Name, Description, Hint)`. The registry validates every definition and rejects duplicate names or aliases at startup.
+- `CommandDefinition(Name, Description, Kind, Handler, Argument?, Aliases?, Availability?, HelpSummary?, Authorization, LongRunning)`: name and alias grammar as above, description 1–100 characters (it is also the native Cloak description), at most one free-text `CommandArgument(Name, Description, Hint)`. `LongRunning` (control commands only) marks a handler that calls a provider; it must bound itself below the channel inbox lease (two minutes), and channels run it beside their inbox loop. The registry validates every definition and rejects duplicate names or aliases at startup.
 - `Availability(route, surface, token)` decides per conversation and surface (for example "coding conversations only"); unavailable commands are not listed and are refused when invoked.
 - The handler receives a `CommandInvocation`: the authorized `CommandRoute` (owner, conversation, agent, provider and selection, label), the arguments, the surface's `ICommandRouteAuthority` (re-read it with `lockRows: true` inside a mutating transaction and compare it with the planned route), the channel origin and the request key. It returns a `CommandResult`: a reply (`Completed`/`Failed` with a stable disposition and message), `TurnRequested(CommandTurn)` for a turn the surface admits with its own provenance, or `Denied`. Tones derive from the disposition (`*_unavailable`/`*failed*` error; `*rejected*`/`*busy*`/`*changed*` warning).
 - Built-ins are registered natively on Cloak (at most 40 names and aliases in total, within Cloak's 50-command cap).
 
-Feature modules register their own commands: `/pr` (open or update this coding conversation's pull request; available when its project has a GitHub upstream, see [GitHub upstream](upstream.md#pull-requests)) is registered by `UpstreamCommands`, and the coding commands above by `CodingCommands`. `/review` is registered by its feature's module.
+Feature modules register their own commands: `/btw` is registered by `SideQuestionCommands`; `/pr` (open or update this coding conversation's pull request; available when its project has a GitHub upstream, see [GitHub upstream](upstream.md#pull-requests)) is registered by `UpstreamCommands`, and the coding commands above by `CodingCommands`. `/review` is registered by its feature's module.
 
 [Documentation index](README.md)

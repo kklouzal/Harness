@@ -95,13 +95,20 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
         return content + "\n[Harness coding invariant violations] " + report.ToJsonString(ModelInputJson.Options);
     }
 
-    /// <summary>The coding notice due at this run's input (mode change and files-only rewind notes), or null.</summary>
-    internal async Task<(string Content, IReadOnlyList<Guid> Rewinds)?> FrameAsync(string? lastNoticedMode, CancellationToken cancellationToken)
+    /// <summary>
+    /// The coding notice due at this run's input (mode change, files-only rewind notes and, for the
+    /// conversation's own turns, the not yet delivered fork note), or null.
+    /// </summary>
+    internal async Task<(string Content, IReadOnlyList<Guid> Rewinds, bool ForkNoted)?> FrameAsync(string? lastNoticedMode,
+        CancellationToken cancellationToken)
     {
         var rewinds = await CodingOverlay.PendingRewindNotesAsync(service.Store.ConnectionString, Worktree.ConversationId,
             cancellationToken);
-        var content = CodingOverlay.FrameContent(Mode, lastNoticedMode, Worktree.ConversationId, rewinds);
-        return content is null ? null : (content, rewinds.Select(rewind => rewind.Id).ToArray());
+        var fork = claim.IsSubagent || claim.ConversationId != Worktree.ConversationId
+            ? null
+            : await CodingOverlay.PendingForkNoteAsync(service.Store.ConnectionString, Worktree.ConversationId, cancellationToken);
+        var content = CodingOverlay.FrameContent(Mode, lastNoticedMode, Worktree.ConversationId, rewinds, fork);
+        return content is null ? null : (content, rewinds.Select(rewind => rewind.Id).ToArray(), fork is not null);
     }
 
     private async Task<string> AgentNameAsync(CancellationToken cancellationToken) =>

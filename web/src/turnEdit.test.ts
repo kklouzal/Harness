@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import type { Message } from './appTypes.ts'
+import { beginTurnEdit, isEditableTurnMessage, turnEditNotice, turnEditPath, turnEditRequest } from './turnEdit.ts'
+
+const message = (id: string, createdAt: string, extra: Partial<Message> = {}): Message => ({
+  id, conversationId: 'conversation-1', runId: `run-${id}`, runSequence: 0, role: 'user', content: `text ${id}`, createdAt, ...extra,
+})
+
+test('only a visible turn-opening user message is editable', () => {
+  assert.equal(isEditableTurnMessage(message('a', '2026-10-26T10:00:00Z')), true)
+  assert.equal(isEditableTurnMessage(message('a', '2026-10-26T10:00:00Z', { role: 'assistant' })), false)
+  assert.equal(isEditableTurnMessage(message('a', '2026-10-26T10:00:00Z', { runSequence: 3 })), false)
+  assert.equal(isEditableTurnMessage(message('a', '2026-10-26T10:00:00Z', { runId: null, runSequence: null })), false)
+  assert.equal(isEditableTurnMessage(message('a', '2026-10-26T10:00:00Z', { rewound: true })), false)
+})
+
+test('an edit counts the visible turns it hides and builds its request', () => {
+  const first = message('a', '2026-10-26T10:00:00Z', { attachments: [] })
+  const transcript = [
+    first,
+    message('reply-a', '2026-10-26T10:00:05Z', { role: 'assistant', runId: 'run-a', runSequence: 1 }),
+    message('b', '2026-10-26T10:01:00Z'),
+    message('hidden', '2026-10-26T10:01:30Z', { rewound: true }),
+    message('c', '2026-10-26T10:02:00Z'),
+  ]
+  const edit = beginTurnEdit({ ...first, runId: 'run-a' }, transcript, 'draft before', 'request-1')
+  assert.equal(edit.hiddenTurns, 3)
+  assert.equal(edit.previousDraft, 'draft before')
+  assert.equal(edit.coding, null)
+  assert.deepEqual(turnEditRequest(edit, 'edited'), { runId: 'run-a', content: 'edited', requestId: 'request-1' })
+  assert.equal(turnEditPath('conversation 1'), '/api/conversations/conversation%201/edit-turn')
+  const last = beginTurnEdit({ ...transcript[4]!, runId: 'run-c' }, transcript, '', 'request-2')
+  assert.equal(last.hiddenTurns, 1)
+})
+
+test('the edit notice says what is hidden and whether files are restored', () => {
+  const edit = beginTurnEdit({ ...message('a', '2026-10-26T10:00:00Z'), runId: 'run-a' },
+    [message('a', '2026-10-26T10:00:00Z'), message('b', '2026-10-26T10:01:00Z')], '', 'request-1')
+  assert.match(turnEditNotice(edit), /its reply and the 1 later turn \(they stay collapsed/)
+  assert.match(turnEditNotice(edit), /In a coding conversation the files are also restored/)
+  assert.match(turnEditNotice({ ...edit, coding: true }), /This project's files are restored to how they were before this message\./)
+  assert.doesNotMatch(turnEditNotice({ ...edit, coding: false }), /files/)
+  assert.match(turnEditNotice({ ...edit, hiddenTurns: 1, coding: false, attachments: 2 }),
+    /^Sending hides this message and the reply to it .*Its 2 attached files are not sent again\.$/)
+})

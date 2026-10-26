@@ -160,11 +160,21 @@ export function composerSubmission(draft: string, listing: CommandListing | null
 export const commandExecutionRequest = (invocation: SlashCommandInvocation, requestId: string) =>
   ({ name: invocation.name, arguments: invocation.arguments, requestId })
 
-export type CommandNotice = { conversationId: string; tone: CommandTone; text: string; pending: boolean }
+/** `sideQuestion` is set for a `/btw` answer: the notice then shows a side answer (markdown)
+ * under its question instead of a status line. It is never part of the transcript. */
+export type CommandNotice = { conversationId: string; tone: CommandTone; text: string; pending: boolean; sideQuestion?: string }
+
+/** The disposition of an answered side question (server SideQuestionCommands). */
+export const SIDE_ANSWER_DISPOSITION = 'side_answer'
 
 /** The notice shown for a result's message; `turn` and `conversation` outcomes usually have none. */
-export function commandResultNotice(conversationId: string, result: CommandResult): CommandNotice | null {
-  return result.message === null ? null : { conversationId, tone: result.tone, text: result.message, pending: false }
+export function commandResultNotice(conversationId: string, result: CommandResult,
+  invocation?: SlashCommandInvocation): CommandNotice | null {
+  if (result.message === null) return null
+  const notice: CommandNotice = { conversationId, tone: result.tone, text: result.message, pending: false }
+  return result.disposition === SIDE_ANSWER_DISPOSITION && invocation?.arguments
+    ? { ...notice, sideQuestion: invocation.arguments.trim() }
+    : notice
 }
 
 export type CommandCatalog = {

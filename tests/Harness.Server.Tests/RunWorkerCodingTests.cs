@@ -95,6 +95,66 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ForkedCodingConversationsAreToldWhereTheyStartedOnTheirFirstTurnOnly()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+        var fixture = await CreateFixture();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            using var rig = await CodingRigAsync(fixture);
+            await RunCodingTurnAsync(fixture, rig, null,
+                FunctionCall(0, "create", FileTools.CreateName, new { path = "notes.md", content = "# Notes\n" }));
+            var source = Assert.Single(await rig.Store.ListCheckpointsAsync(fixture.ConversationId, 10, null, token),
+                checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn);
+            var project = (await rig.Store.GetProjectAsync(fixture.UserId, rig.ProjectId, token))!;
+            var fork = (await rig.Service.CreateConversationAsync(fixture.UserId, project, fixture.AgentId, "Forked work", source.Id,
+                token)).Branch.ConversationId;
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(token);
+            async Task QueueForkRunAsync(string content)
+            {
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', @content);
+                    """, connection);
+                command.Parameters.AddWithValue("run", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", fixture.UserId);
+                command.Parameters.AddWithValue("conversation", fork);
+                command.Parameters.AddWithValue("content", content);
+                await command.ExecuteNonQueryAsync(token);
+            }
+            string Input(List<JsonElement> requests) => requests[0].GetProperty("messages").EnumerateArray()
+                .Last(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
+
+            await QueueForkRunAsync("Continue from the fork");
+            var first = Input(await RunCodingTurnAsync(fixture, rig, null,
+                FunctionCall(0, "status", GitTools.InspectName, new { action = "status" })));
+            Assert.StartsWith("[Harness coding notice]\nThis conversation was forked from the conversation \"", first);
+            Assert.Contains($"at its checkpoint {source.Sequence} (turn: {source.Label}, commit {source.CommitSha[..12]})", first);
+            Assert.EndsWith("Continue from the fork", first);
+            await using (var noted = new NpgsqlCommand("SELECT fork_noted_at IS NOT NULL FROM coding_conversations WHERE conversation_id=@c",
+                             connection))
+            {
+                noted.Parameters.AddWithValue("c", fork);
+                Assert.Equal(true, await noted.ExecuteScalarAsync(token));
+            }
+
+            await QueueForkRunAsync("Next step");
+            Assert.Equal("Next step", Input(await RunCodingTurnAsync(fixture, rig, null,
+                FunctionCall(0, "status", GitTools.InspectName, new { action = "status" }))));
+            // The source conversation itself never receives a fork note.
+            await using var sourceNoted = new NpgsqlCommand(
+                "SELECT count(*) FROM coding_frames f JOIN runs r ON r.id=f.run_id WHERE r.conversation_id=@c AND f.content LIKE '%forked from%'",
+                connection);
+            sourceNoted.Parameters.AddWithValue("c", fixture.ConversationId);
+            Assert.Equal(0L, await sourceNoted.ExecuteScalarAsync(token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
     public async Task CodingRunsAdvertiseGitToolsCheckpointMutatingGroupsCommitTheTurnAndRefuseWritesInPlanMode()
     {
         Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
