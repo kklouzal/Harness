@@ -284,3 +284,14 @@ Open <http://172.16.8.18/> from a LAN workstation. The server uses `Recreate`, s
 ## Brave Web Search state
 
 The updated storage manifest includes the server-only `harness-web-search-state` PV/PVC under `/srv/harness/web-search` using this deployment’s existing node-affinity pattern. Apply the storage definition before the updated server deployment; adapt the path/node for another site. The permission initializer and server mount it, not `exec-runtime`. Build and select the new image rather than assuming the recorded image digest contains this feature. Keys are entered through **Settings → Web Search**, never committed to this manifest. Review the [feature and storage guide](../../docs/web-search.md) before activation.
+
+## GitHub upstream credential key
+
+Project upstream tokens are stored encrypted in PostgreSQL under a key that only the server container mounts, from the optional Secret `harness-upstream-credential-key` (file `credential-key`, mode `0440`, group `1654`). Create it once before entering tokens; never commit it to this manifest:
+
+```bash
+kubectl -n harness create secret generic harness-upstream-credential-key \
+  --from-literal=credential-key="$(openssl rand -base64 32)"
+```
+
+Without the Secret the server starts normally and upstreams work for public repositories (fetch only). Back the key up with the database: replacing it makes saved tokens unreadable until they are re-entered. The server needs outbound HTTPS to `github.com` and `api.github.com`. See the [feature guide](../../docs/upstream.md).

@@ -273,6 +273,19 @@ Command semantics, template format, precedence and expansion are in [Commands an
 | `PUT /api/command-templates/{templateId}` | `{ name, content, expectedRevision }` | Revision-checked replacement (`revision` + 1); `409` `stale_revision`, reserved or conflicting names; `404` missing or foreign. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
 | `DELETE /api/command-templates/{templateId}` | `expectedRevision` query | `204`; `409` `stale_revision`; `404` missing or foreign. | [handler](../src/Harness.Server/CommandEndpoints.cs) |
 
+### Projects: GitHub upstream and pull requests
+
+Semantics, credentials and the network-git boundary are in [GitHub upstream and pull requests](upstream.md). Errors carry `{ error, code, retryAt? }`: `404` `project_not_found`/`not_coding_conversation`; `400` `invalid_request`/`invalid_settings`; `409` `settings_conflict`, `repository_change_blocked`, `no_upstream`, `credential_missing`, `remote_branch_changed`, `remote_branch_diverged`, `pull_request_merged`, `project_offline`; `422` GitHub refusals (`credentials_rejected`, `permission_missing`, `repository_not_found`, `repository_moved`, `repository_empty`, `credential_key_changed`, `no_commits`, ...); `429` `rate_limited` with `Retry-After`; `502` GitHub or network failures; `503` `credential_storage_unavailable`/`sandbox_unavailable`.
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/projects/{projectId}/upstream` | — | `{ projectId, configured, url, repositoryOwner, repositoryName, defaultBranch, branchPrefix, defaultBranchPrefix, autoUpdatePullRequests, fetchIntervalSeconds, credentialConfigured, credentialUsable, credentialUpdatedAt, credentialExpiresAt, credentialStorageAvailable, revision, lastFetch }`; never a token. `configured: false` with defaults when the project has no upstream. | [handler](../src/Harness.Server/UpstreamApi.cs) |
+| `PUT /api/projects/{projectId}/upstream` | `{ expectedRevision (null to create), url, defaultBranch?, branchPrefix?, autoUpdatePullRequests, fetchIntervalSeconds (60–86400 or null), credentialAction? (keep\|replace\|remove), token? (replace only) }`, at most 16 KiB, unknown fields rejected | Verifies the repository (and token) with GitHub, then saves; revision + 1. A stale revision is `409`; changing the repository while a pull request is open is `409`. | [handler](../src/Harness.Server/UpstreamApi.cs) |
+| `DELETE /api/projects/{projectId}/upstream` | `expectedRevision?` (query) | `204`; removes the settings, the encrypted token and all branch records. `409` stale revision; `404` no upstream. | [handler](../src/Harness.Server/UpstreamApi.cs) |
+| `POST /api/projects/{projectId}/upstream/sync` | — | Fetches the default branch and fast-forwards local main: `{ status: up_to_date\|fast_forwarded\|diverged, upstreamCommit, localCommit, message }`. `diverged` is an invariant violation; local main is left untouched. | [handler](../src/Harness.Server/UpstreamApi.cs) |
+| `GET /api/conversations/{conversationId}/pull-request` | — | `{ pullRequest }`: `null`, or `{ conversationId, projectId, remoteBranch, number, url, state (open\|closed\|merged), headCommit, mergeCommit, mergedAt, closedAt, pushedCommit, pushedAt, forcedAt, pendingCommit, pushError, pollError, mergeSettled }`. | [handler](../src/Harness.Server/UpstreamApi.cs) |
+| `POST /api/conversations/{conversationId}/pull-request` | optional `{ conversationUrl }` (absolute http(s) link for the body) | Pushes the branch and opens or adopts its pull request: `{ pullRequest, created, push (created\|fast_forwarded\|forced\|up_to_date) }`. Idempotent; the same operation as `/pr`. | [handler](../src/Harness.Server/UpstreamApi.cs) |
+
 ### Channels and voice
 
 | Method and path | Input | Behavior | Source |
