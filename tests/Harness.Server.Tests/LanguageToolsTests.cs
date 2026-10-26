@@ -53,7 +53,7 @@ public sealed class LanguageToolsTests
     }
 
     private static LanguageDiagnostic Item(string message, int line = 1, string severity = "error", string? code = "E1") =>
-        new(severity, line, 1, line, 2, message, "fake", code);
+        new(severity, line, 1, message, "fake", code);
 
     [Fact]
     public void TheDeltaIsAMultisetIgnoringPositions()

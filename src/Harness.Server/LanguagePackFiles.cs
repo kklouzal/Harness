@@ -31,7 +31,7 @@ internal sealed class LanguagePackFiles(string root, TimeProvider? timeProvider 
     internal const string DefaultServerRoot = "/var/lib/harness/tools";
     internal const string IndexSchema = "harness.language-pack-index/2";
     internal static readonly TimeSpan RetirementGrace = TimeSpan.FromMinutes(15);
-    private const int MaximumIndexBytes = 65_536;
+    internal const int MaximumIndexBytes = 65_536;
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
     internal string Root { get; } = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
@@ -310,7 +310,7 @@ internal static class LanguagePackToolchainEnvironment
         try
         {
             var info = new FileInfo(files.IndexPath);
-            if (!info.Exists || info.LinkTarget is not null || info.Length > 65_536) return ([], []);
+            if (!info.Exists || info.LinkTarget is not null || info.Length > LanguagePackFiles.MaximumIndexBytes) return ([], []);
             // Keyed by content: a rewritten index of equal length and timestamp is still a change.
             indexSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(files.IndexPath)));
         }

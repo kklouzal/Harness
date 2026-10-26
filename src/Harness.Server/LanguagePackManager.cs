@@ -119,8 +119,8 @@ internal sealed class LanguagePackProgress(string kind, string version, long byt
 }
 
 internal sealed record LanguagePackRow(
-    string PackId, string? ActiveVersion, string? ActiveManifestSha256, DateTimeOffset? InstalledAt,
-    string? Operation, Guid? OperationId, string? OperationVersion, DateTimeOffset? OperationStartedAt,
+    string PackId, string? ActiveVersion, DateTimeOffset? InstalledAt,
+    string? Operation, string? OperationVersion, DateTimeOffset? OperationStartedAt,
     string? LastError, DateTimeOffset? LastErrorAt);
 
 /// <summary>
@@ -184,18 +184,17 @@ internal sealed class LanguagePackStore(string connectionString)
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT pack_id,active_version,active_manifest_sha256,installed_at,operation,operation_id,operation_version,
-                   operation_started_at,last_error,last_error_at
+            SELECT pack_id,active_version,installed_at,operation,operation_version,operation_started_at,last_error,
+                   last_error_at
             FROM language_pack_installations ORDER BY pack_id
             """, connection);
         var rows = new List<LanguagePackRow>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            rows.Add(new LanguagePackRow(reader.GetString(0), Nullable<string>(reader, 1), Nullable<string>(reader, 2),
-                reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3), Nullable<string>(reader, 4),
-                reader.IsDBNull(5) ? null : reader.GetGuid(5), Nullable<string>(reader, 6),
-                reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7), Nullable<string>(reader, 8),
-                reader.IsDBNull(9) ? null : reader.GetFieldValue<DateTimeOffset>(9)));
+            rows.Add(new LanguagePackRow(reader.GetString(0), Nullable<string>(reader, 1),
+                reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2), Nullable<string>(reader, 3),
+                Nullable<string>(reader, 4), reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5),
+                Nullable<string>(reader, 6), reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7)));
         return rows;
     }
 
