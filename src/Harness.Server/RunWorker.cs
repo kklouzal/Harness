@@ -3254,7 +3254,7 @@ internal sealed class RunWorker(
                     call.EditFile, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);
                 if (context.LanguageTools is not null)
-                    content = await context.LanguageTools.AppendAfterEditAsync(content, baseline, context.AgentId, context.Workspace, cancellationToken);
+                    content = await context.LanguageTools.AppendAfterEditAsync(content, baseline, context.Root.Descriptor, context.Workspace, cancellationToken);
                 instructionTarget = (result.Path, false);
                 status = result.Outcome is "success" or "noop"
                     ? "succeeded"
@@ -3269,7 +3269,7 @@ internal sealed class RunWorker(
                     call.CreateFile, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);
                 if (context.LanguageTools is not null)
-                    content = await context.LanguageTools.AppendAfterEditAsync(content, baseline, context.AgentId, context.Workspace, cancellationToken);
+                    content = await context.LanguageTools.AppendAfterEditAsync(content, baseline, context.Root.Descriptor, context.Workspace, cancellationToken);
                 instructionTarget = (result.Path, false);
                 status = result.Outcome is "success" ? "succeeded" : "execution_failed";
                 error = result.Outcome is "success" ? null : result.Error ?? result.Code;
@@ -3279,8 +3279,8 @@ internal sealed class RunWorker(
                 var (languageContent, languageSuccess) = context.LanguageTools is null
                     ? (ModelInputJson.Serialize(new { status = LanguageStatus.Unavailable, error = "Language tools are unavailable in this runtime." }), false)
                     : call.Diagnostics is not null
-                        ? await context.LanguageTools.DiagnosticsToolAsync(context.AgentId, context.Workspace, call.Diagnostics, cancellationToken)
-                        : await context.LanguageTools.NavigateToolAsync(context.AgentId, context.Workspace, call.Navigate!, cancellationToken);
+                        ? await context.LanguageTools.DiagnosticsToolAsync(context.Root.Descriptor, context.Workspace, call.Diagnostics, cancellationToken)
+                        : await context.LanguageTools.NavigateToolAsync(context.Root.Descriptor, context.Workspace, call.Navigate!, cancellationToken);
                 content = languageContent;
                 status = languageSuccess ? "succeeded" : "execution_failed";
                 error = languageSuccess ? null : "Language tool did not complete; see its status and error.";

@@ -31,8 +31,11 @@ internal sealed record LanguageRuntimeOptions
     internal string ToolsRoot { get; init; } = LanguagePackFiles.SidecarRoot;
 }
 
-/// <summary>An execution root as the sidecar resolved it: a stable key and its directory.</summary>
-internal sealed record LanguageRoot(string Key, string Directory);
+/// <summary>
+/// An execution root as the sidecar resolved it: a stable key, its directory and, for coding
+/// worktrees, the sandbox policy every pack process runs under (null: the agent-workspace rules).
+/// </summary>
+internal sealed record LanguageRoot(string Key, string Directory, ExecSandboxPolicy? Policy = null);
 
 internal sealed record LanguageDiagnostic(
     string Severity, int Line, int Column, int EndLine, int EndColumn, string Message, string? Source, string? Code);
@@ -441,8 +444,8 @@ internal static class LanguageProcess
         IReadOnlyDictionary<string, string> environment, bool useTrustedLauncher)
     {
         var command = "exec " + string.Join(' ', argv.Select(Quote));
-        var startInfo = ExecSandbox.BuildStartInfo(root.Directory, command, useTrustedLauncher);
-        ExecTool.ApplyEnvironment(startInfo, root.Directory);
+        var startInfo = ExecSandbox.BuildStartInfo(root.Directory, command, useTrustedLauncher, policy: root.Policy);
+        ExecTool.ApplyEnvironment(startInfo, root.Directory, root.Policy);
         // The pack's own toolchain applies even before it is visible through the published index.
         // Normally already present through the published index; a tools root other than the
         // sidecar mount (tests) still gets it, after the root's .tools/bin like the command PATH.

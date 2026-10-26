@@ -45,7 +45,7 @@ public sealed class LanguagePackPostgreSqlTests
             Assert.False(await store.BeginAsync("alpha", "uninstall", "1", Guid.NewGuid(), user.Id, token));
             await store.CompleteInstallAsync("alpha", first, "1", new string('a', 64), token);
             Assert.True(await LanguagePackStore.AnyInstalledAsync(ConnectionString, token));
-            Assert.Equal(HarnessToolCatalog.ForConversation(false, false, true),
+            Assert.Equal(HarnessToolCatalog.ForConversation(false, false, languageTools: true),
                 await ConversationToolCatalog.ResolveAsync(false, ConnectionString, user.Id, Guid.NewGuid(), token));
 
             // A failed upgrade keeps the published version and records the error.

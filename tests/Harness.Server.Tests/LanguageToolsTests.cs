@@ -96,16 +96,17 @@ public sealed class LanguageToolsTests
     {
         foreach (var child in new[] { false, true })
             foreach (var cloak in new[] { false, true })
-            {
-                var without = HarnessToolCatalog.ForConversation(child, cloak, false);
-                var with = HarnessToolCatalog.ForConversation(child, cloak, true);
-                Assert.DoesNotContain(without, tool => LanguageTools.IsKnown(tool.Name));
-                Assert.Equal(without.Select(tool => tool.Name).Concat([LanguageTools.DiagnosticsName, LanguageTools.NavigateName]),
-                    with.Select(tool => tool.Name));
-                Assert.Same(with, HarnessToolCatalog.ForConversation(child, cloak, true));
-            }
+                foreach (var coding in new[] { false, true })
+                {
+                    var without = HarnessToolCatalog.ForConversation(child, cloak, coding, languageTools: false);
+                    var with = HarnessToolCatalog.ForConversation(child, cloak, coding, languageTools: true);
+                    Assert.DoesNotContain(without, tool => LanguageTools.IsKnown(tool.Name));
+                    Assert.Equal(without.Select(tool => tool.Name).Concat([LanguageTools.DiagnosticsName, LanguageTools.NavigateName]),
+                        with.Select(tool => tool.Name));
+                    Assert.Same(with, HarnessToolCatalog.ForConversation(child, cloak, coding, languageTools: true));
+                }
         Assert.Contains(HarnessToolCatalog.KnownTools, tool => tool.Name == LanguageTools.NavigateName);
-        Assert.Same(HarnessToolCatalog.All, HarnessToolCatalog.ForConversation(false, false, false));
+        Assert.Same(HarnessToolCatalog.All, HarnessToolCatalog.ForConversation(false, false));
         Assert.Contains("file_edit", LanguageTools.NavigateToolDefinition.Description);
         Assert.Contains("not a whole-project build", LanguageTools.DiagnosticsToolDefinition.Description);
         Assert.True(LanguageTools.TryParseNavigateArguments("{\"action\":\"definition\",\"path\":\"src/app.py\",\"line\":12,\"column\":5}", out _, out _));
@@ -162,7 +163,7 @@ public sealed class LanguageToolsTests
         var baseline = unavailable.CaptureBaseline(harness.Fixture.Workspace, "b.fake");
         var created = await FileTools.CreateAsync(new FileTools.CreateFileArguments("b.fake", "x\n"), harness.Fixture.Workspace, token);
         var content = JsonNode.Parse(await unavailable.AppendAfterEditAsync(FileTools.ProviderContent(created), baseline,
-            harness.Fixture.AgentId, harness.Fixture.Workspace, token))!;
+            ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace, token))!;
         Assert.Equal("success", content["outcome"]!.GetValue<string>());
         Assert.Equal(LanguageStatus.Unavailable, content["diagnostics"]!["status"]!.GetValue<string>());
         Assert.Contains("language service is unavailable", content["diagnostics"]!["message"]!.GetValue<string>());
@@ -219,7 +220,7 @@ public sealed class LanguageToolsTests
         await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest());
         var token = TestContext.Current.CancellationToken;
         harness.Fixture.Write("src/a.fake", "def go\nERROR: e1\nWARN: w1\ngo\n");
-        var (file, ok) = await harness.Tools.DiagnosticsToolAsync(harness.Fixture.AgentId, harness.Fixture.Workspace,
+        var (file, ok) = await harness.Tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("src/a.fake", "error", 10), token);
         Assert.True(ok, file);
         var parsed = JsonNode.Parse(file)!;
@@ -227,30 +228,84 @@ public sealed class LanguageToolsTests
         Assert.Equal("e1", Assert.Single(entry["problems"]!.AsArray())!["message"]!.GetValue<string>());
         Assert.Equal(1, entry["totals"]!["warning"]!.GetValue<int>());
 
-        var (all, _) = await harness.Tools.DiagnosticsToolAsync(harness.Fixture.AgentId, harness.Fixture.Workspace, new(null, "all", 10), token);
+        var (all, _) = await harness.Tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace, new(null, "all", 10), token);
         Assert.Contains("not a whole-project build", JsonNode.Parse(all)!["coverage"]!.GetValue<string>());
 
-        var (unsupported, unsupportedOk) = await harness.Tools.DiagnosticsToolAsync(harness.Fixture.AgentId, harness.Fixture.Workspace,
+        var (unsupported, unsupportedOk) = await harness.Tools.DiagnosticsToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("readme.md", "all", 10), token);
         Assert.False(unsupportedOk);
         Assert.Contains("No installed language pack handles readme.md", unsupported);
 
-        var (definition, found) = await harness.Tools.NavigateToolAsync(harness.Fixture.AgentId, harness.Fixture.Workspace,
+        var (definition, found) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("definition", "src/a.fake", 4, 1, null, null), token);
         Assert.True(found, definition);
         var location = Assert.Single(JsonNode.Parse(definition)!["locations"]!.AsArray())!;
         Assert.Equal(("src/a.fake", 1), (location["path"]!.GetValue<string>(), location["line"]!.GetValue<int>()));
 
-        var (beyond, beyondOk) = await harness.Tools.NavigateToolAsync(harness.Fixture.AgentId, harness.Fixture.Workspace,
+        var (beyond, beyondOk) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("hover", "src/a.fake", 40, 1, null, null), token);
         Assert.False(beyondOk);
         Assert.Contains("outside src/a.fake", beyond);
 
         harness.Source.Installed = [];
-        var (none, noneOk) = await harness.Tools.NavigateToolAsync(harness.Fixture.AgentId, harness.Fixture.Workspace,
+        var (none, noneOk) = await harness.Tools.NavigateToolAsync(ExecRootDescriptor.Agent(harness.Fixture.AgentId), harness.Fixture.Workspace,
             new("hover", "src/a.fake", 1, 1, null, null), token);
         Assert.False(noneOk);
         Assert.Contains("No language pack is installed", none);
+    }
+
+    // A coding worktree layout as the projects module creates it (sidecar paths validated by ExecSandboxRoots).
+    private static string CreateWorktree(LanguageRuntimeFixture fixture, Guid project, Guid conversation)
+    {
+        var projectPath = Path.Combine(fixture.Workspaces.RootPath, "projects", project.ToString("D"));
+        foreach (var directory in new[] { "objects", "refs", Path.Combine("worktrees", conversation.ToString("D")) })
+            Directory.CreateDirectory(Path.Combine(projectPath, "repo.git", directory));
+        var worktree = Path.Combine(projectPath, "worktrees", conversation.ToString("D"));
+        Directory.CreateDirectory(worktree);
+        return worktree;
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task WorktreeRootsRunLanguageServersUnderTheirPolicyInBuildAndPlanMode(bool plan)
+    {
+        var mode = plan ? CodingMode.Plan : CodingMode.Build;
+        await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest(
+            formatter: LanguagePackTestKit.Formatter("in_place")));
+        var (project, conversation) = (Guid.NewGuid(), Guid.NewGuid());
+        var worktree = CreateWorktree(harness.Fixture, project, conversation);
+        File.WriteAllText(Path.Combine(worktree, "a.fake"), "ERROR: in worktree  \n");
+        var root = ExecRootDescriptor.Worktree(harness.Fixture.AgentId, project, conversation, mode);
+        var token = TestContext.Current.CancellationToken;
+        var (content, ok) = await harness.Tools.DiagnosticsToolAsync(root, worktree, new("a.fake", "all", 10), token);
+        Assert.True(ok, content);
+        Assert.Contains("in worktree", content);
+        var session = Assert.Single(harness.Fixture.Manager.Status());
+        Assert.Equal($"worktree:{harness.Fixture.AgentId:D}:{project:D}:{conversation:D}:{root.Mode}", session.RootKey);
+
+        // The worktree policy applies to pack processes: plan mode leaves the worktree read-only.
+        // (Outside /tmp, which every sandbox leaves writable as shared volatile storage.)
+        var outsideTmp = new WorkspaceSettings(Path.Combine(AppContext.BaseDirectory, $"language-worktrees-{Guid.NewGuid():N}"));
+        Directory.CreateDirectory(outsideTmp.RootPath);
+        try
+        {
+            var projectPath = Path.Combine(outsideTmp.RootPath, "projects", project.ToString("D"));
+            foreach (var directory in new[] { "objects", "refs", Path.Combine("worktrees", conversation.ToString("D")) })
+                Directory.CreateDirectory(Path.Combine(projectPath, "repo.git", directory));
+            var confined = Path.Combine(projectPath, "worktrees", conversation.ToString("D"));
+            Directory.CreateDirectory(confined);
+            File.WriteAllText(Path.Combine(confined, "a.fake"), "x  \n");
+            var resolved = LanguageServerEndpoints.ResolveRoot(outsideTmp, root);
+            Assert.NotNull(resolved.Policy);
+            var format = await harness.Fixture.Manager.FormatAsync(resolved, harness.Pack, "a.fake", null, token);
+            Assert.Equal(plan ? LanguageStatus.Failed : LanguageStatus.Ok, format.Status);
+            Assert.Equal(plan ? "x  \n" : "x\n", File.ReadAllText(Path.Combine(confined, "a.fake")));
+        }
+        finally
+        {
+            Directory.Delete(outsideTmp.RootPath, recursive: true);
+        }
     }
 
     [Fact]

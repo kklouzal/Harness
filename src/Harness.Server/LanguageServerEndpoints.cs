@@ -165,13 +165,23 @@ internal static class LanguageServerEndpoints
     }
 
     /// <summary>
-    /// Maps a descriptor to its directory. Agent roots only until the execution-roots slice lands;
-    /// language servers then start under that root's sandbox policy.
+    /// Maps a descriptor to its directory and sandbox policy exactly like the exec endpoints
+    /// (<see cref="ExecSandboxRoots.Prepare"/>): an agent workspace, or a coding worktree in build
+    /// or plan mode. The key separates modes because their policies differ.
     /// </summary>
     internal static LanguageRoot ResolveRoot(WorkspaceSettings workspaces, ExecRootDescriptor root)
     {
-        ExecRootDescriptor.Validate(root, allowAgent: true, allowWorktree: false, allowProject: false);
-        return new LanguageRoot($"agent:{root.AgentId:D}", workspaces.EnsureAgentWorkspace(root.AgentId));
+        ExecRootDescriptor.Validate(root, allowAgent: true, allowWorktree: true, allowProject: false);
+        PreparedSandboxRoot prepared;
+        try { prepared = ExecSandboxRoots.Prepare(workspaces, root); }
+        catch (InvalidOperationException exception)
+        {
+            throw new LanguageOperationException(LanguageStatus.Unavailable, exception.Message);
+        }
+        var key = root.Kind == ExecRootDescriptor.AgentKind
+            ? $"agent:{root.AgentId:D}"
+            : $"worktree:{root.AgentId:D}:{root.ProjectId:D}:{root.ConversationId:D}:{root.Mode}";
+        return new LanguageRoot(key, prepared.WorkingDirectory, prepared.Policy);
     }
 
     private static void Validate(LanguagePackReference? pack, string? path)

@@ -223,7 +223,7 @@ internal sealed class LanguageToolHarness : IAsyncDisposable
         var token = TestContext.Current.CancellationToken;
         var baseline = Tools.CaptureBaseline(Fixture.Workspace, path);
         var result = await FileTools.EditAsync(new FileTools.EditFileArguments(path, [new(oldText, newText)], null), Fixture.Workspace, token);
-        var content = await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, Fixture.AgentId, Fixture.Workspace, token);
+        var content = await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, ExecRootDescriptor.Agent(Fixture.AgentId), Fixture.Workspace, token);
         return JsonNode.Parse(content)!.AsObject();
     }
 
@@ -232,7 +232,7 @@ internal sealed class LanguageToolHarness : IAsyncDisposable
         var token = TestContext.Current.CancellationToken;
         var baseline = Tools.CaptureBaseline(Fixture.Workspace, path);
         var result = await FileTools.CreateAsync(new FileTools.CreateFileArguments(path, content, expected), Fixture.Workspace, token);
-        return JsonNode.Parse(await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, Fixture.AgentId, Fixture.Workspace, token))!.AsObject();
+        return JsonNode.Parse(await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, ExecRootDescriptor.Agent(Fixture.AgentId), Fixture.Workspace, token))!.AsObject();
     }
 
     public async ValueTask DisposeAsync()

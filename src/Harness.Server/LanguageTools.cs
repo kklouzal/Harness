@@ -244,14 +244,13 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
     /// append <c>format</c> and <c>diagnostics</c> objects to the tool result. Returns the content
     /// unchanged for other outcomes or files no pack handles.
     /// </summary>
-    internal async Task<string> AppendAfterEditAsync(string content, LanguageEditBaseline? baseline, Guid agentId,
+    internal async Task<string> AppendAfterEditAsync(string content, LanguageEditBaseline? baseline, ExecRootDescriptor root,
         string workspace, CancellationToken cancellationToken)
     {
         if (baseline is null || JsonNode.Parse(content) is not JsonObject result) return content;
         var outcome = result["outcome"]?.GetValue<string>();
         var afterSha = result["after_sha256"]?.GetValue<string>() ?? result["sha256"]?.GetValue<string>();
         if (outcome != "success" || afterSha is null || result["path"]?.GetValue<string>() != baseline.Path) return content;
-        var root = ExecRootDescriptor.Agent(agentId);
         var pack = baseline.Pack;
         var read = LanguagePackText.ReadConfined(workspace, baseline.Path, MaximumDocumentBytes);
         var text = read.Text;
@@ -431,7 +430,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
     }
 
     /// <summary>The <c>diagnostics</c> tool. Returns the receipt and whether it succeeded.</summary>
-    internal async Task<(string Content, bool Success)> DiagnosticsToolAsync(Guid agentId, string workspace,
+    internal async Task<(string Content, bool Success)> DiagnosticsToolAsync(ExecRootDescriptor root, string workspace,
         LanguageTools.DiagnosticsArguments arguments, CancellationToken cancellationToken)
     {
         var installed = Installed;
@@ -443,7 +442,6 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
             return Receipt(LanguageStatus.Failed, "path must be a workspace-relative path without '..' segments.");
         var directory = path is null || path.EndsWith('/') || IsDirectory(workspace, path);
         path = path?.TrimEnd('/');
-        var root = ExecRootDescriptor.Agent(agentId);
         var files = new List<LanguageFileDiagnostics>();
         var statuses = new List<string>();
         var messages = new List<string>();
@@ -478,7 +476,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
     }
 
     /// <summary>The <c>code_navigate</c> tool.</summary>
-    internal async Task<(string Content, bool Success)> NavigateToolAsync(Guid agentId, string workspace,
+    internal async Task<(string Content, bool Success)> NavigateToolAsync(ExecRootDescriptor root, string workspace,
         LanguageTools.NavigateArguments arguments, CancellationToken cancellationToken)
     {
         var path = WorkspacePathNormalization.Normalize(arguments.Path, workspace, out var note);
@@ -489,7 +487,7 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
             return Receipt(LanguageStatus.Unsupported,
                 $"No installed language pack handles {path}. Installed: {string.Join(", ", Installed.Select(item => item.Id))}. Use file_search for text matches.");
         var reply = await CallAsync<LanguageNavigateReply>("v1/language/navigate",
-            new LanguageNavigateRequest(ExecRootDescriptor.Agent(agentId), new LanguagePackReference(pack.Id, pack.Version),
+            new LanguageNavigateRequest(root, new LanguagePackReference(pack.Id, pack.Version),
                 arguments.Action, path, arguments.Line, arguments.Column, arguments.NewName, arguments.Query),
             TimeSpan.FromSeconds(20), cancellationToken);
         if (reply.Failure is { } failure) return Receipt(LanguageStatus.Unavailable, failure);

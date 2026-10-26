@@ -45,7 +45,9 @@ internal static class LanguagePackEndpoints
                     {
                         session.PackId,
                         session.PackVersion,
-                        agentId = session.RootKey.StartsWith("agent:", StringComparison.Ordinal) ? session.RootKey[6..] : session.RootKey,
+                        // Keys are agent:<agent> or worktree:<agent>:<project>:<conversation>:<mode>.
+                        agentId = session.RootKey.Split(':')[1],
+                        root = session.RootKey.Split(':')[0],
                         session.State,
                         session.RssBytes,
                         session.StartedAt,
