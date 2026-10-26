@@ -141,33 +141,52 @@ v3 export must not be shared with other writers. `echo_interval` is an addition 
 list, because it is what bounds an in-flight SMB operation on a silent server (below). Kerberos
 (`sec=krb5`), SMB guest access and SMB over IPv6 literals are not supported.
 
-## Interface for the projects store
+## Projects integration
 
-`ProjectStorage` (singleton) is the only server API for remote storage:
+The projects module stores `storage_kind` (`local`, `nfs`, `smb`), the non-secret settings
+(`projects.storage_settings`) and the git compatibility report probed at creation
+(`projects.storage_compatibility`); the SMB password lives only in the credential store. The API
+is in [HTTP and event API](api.md#coding-projects) (`storage` on `POST /api/projects`,
+`storageCredential` on `PUT`, `location` on `GET .../storage`).
 
-| Member | Contract |
-|---|---|
-| `EnsureMountedAsync(projectId, settings, ct)` | Mounts (idempotent), probes and records the project online; throws `RemoteStorageValidationException` (field, message) for invalid settings or a missing SMB credential and `ProjectStorageOfflineException` (reason) when the share or helper is unavailable. Call before creating a remote project's tree. |
-| `CheckGitCompatibilityAsync(projectId, ct)` | Runs the git probe as uid 1654 on the mounted share. `Supported=false` with `RefusalReason` → refuse the project. Otherwise set `GitConfig` (`core.symlinks`, `core.filemode`, `core.ignorecase`) in `repo.git/config` and show `Notes` in the storage view. |
-| `GetStatus(projectId)` | Cached `ProjectStorageStatus {state: online/offline/unknown, reason, checkedAt, probeMilliseconds, source}`; never blocks. For the project API and UI. |
-| `IsAvailableAsync` / `RequireAvailableAsync(projectId, ct)` | Cached when fresh (two probe intervals), otherwise one bounded helper probe. `RequireAvailableAsync` throws `ProjectStorageOfflineException`, whose message is the user-facing refusal. |
-| `UnmountAsync(projectId, removeMountPoint, ct)` | Normal unmount, forced detach if busy. `removeMountPoint: true` on project deletion or a switch to local storage. |
-| `IRemoteProjectSource` | Replace `NoRemoteProjectSource` with a DB-backed source listing every `nfs`/`smb` project and its settings; the monitor mounts them after restarts and node reboots. |
-| `ProjectStorageCredentialStore` | `UpdateAsync(projectId, SmbCredentialUpdate {action: keep/replace/remove, username, password, domain})`, `GetViewAsync` → `{configured, username, domain}` (never the password), `RemoveAsync` on deletion. |
+**Creation** (`CodingService.CreateProjectAsync`): the settings are validated before anything is
+created; after the row is inserted, the SMB credential is stored, the share is mounted
+(`EnsureMountedAsync`), git compatibility is probed as uid 1654 (an unsupported share refuses the
+creation with the probe's reason), and the share directory must be empty (Harness never adopts or
+overwrites existing files). Only then does git run: `init --bare`, then the probed
+`core.symlinks`/`core.filemode`/`core.ignorecase` are set in `repo.git/config`, which every
+worktree shares. Import and clone work on a share as on local storage. A failed creation removes
+only what it created on the share (the share was verified empty), then unmounts.
 
-Required call sites:
+**Storage is fixed at creation.** Moving a repository with its worktrees, caches and checkpoint
+refs between storages is not done in place; `PUT` with a different `storage` is refused with
+`storage_change_unsupported` (create a new project by import or clone, then delete the old one).
+The SMB credential can be replaced; an offline project is remounted with it at once.
 
-- **Create**: store the credential (SMB), `EnsureMountedAsync`, `CheckGitCompatibilityAsync`, then
-  the git setup; on refusal or failure, `UnmountAsync(removeMountPoint: true)`.
-- **Use**: `RequireAvailableAsync` before admitting a run, a rewind, a PR action, and before any
-  server-side file access to the tree (file browser, import, file tools at each tool-group
-  boundary). The refusal reason is the exception message.
-- **Delete**: never `DeleteTree` a remote project directory (it is a mount point: the walk stops
-  at `EXDEV`, and wiping a user's share is not implied by deleting a Harness project). Remove the
-  rows, `UnmountAsync(removeMountPoint: true)`, `RemoveAsync` the credential. Data on the share is
-  left for the user.
-- **Storage change**: `UnmountAsync`, update settings, `EnsureMountedAsync`. The helper refuses to
-  mount a different source over an existing mount (`mount_conflict`).
+**Deletion** never walks a remote project directory (it is a mount point; `DeleteTree` would walk
+into the share): with no conversations left, the share is unmounted (a failed unmount refuses the
+deletion and deletes nothing), the rows are deleted and the credential removed. The repository and
+everything else on the share stay there for the user.
+
+**One gate for every server-side access to a tree** (`IProjectTreeGate`, implemented by
+`ProjectStorage`; local projects pass at once, a project's kind is cached because it never
+changes; a remote project must be mounted and have answered a probe within two probe intervals,
+otherwise one bounded helper probe decides):
+
+| Path | Where the gate applies | Refusal |
+|---|---|---|
+| Run start, background jobs, command templates, attachments, job-log readers, channel ingress | `ExecutionRootResolver.ResolveAsync` for a worktree root | the run fails with the storage reason; APIs return `503 project_storage_offline` |
+| Lazy worktree creation | `CodingService.EnsureWorktreeAsync` (before any directory check) | offline, not a worktree diagnostic |
+| Tool calls (file tools, `exec`, git tools, media, deny-rule file reads) | `ProjectStorageToolPolicy`, first in the dispatch chain; `ask_user` stays | refused receipt naming the reason |
+| Snapshots, turn commits, rewinds/redo, checkpoints, diffs, files, coding state, git tools, sync | `GitEngine.RunAsync` and its server-side reads (invariant guard, sync state) | `503` / diagnostic / tool error |
+| Maintenance (pack, reconcile, retention, reclaim, measure) | `CodingMaintenance.RunOneAsync` | deferred 15 minutes, no failure diagnostic |
+| Upstream fetch, push, clone, pull requests | `UpstreamGitRunner.OpenRepositoryAsync` | upstream code `storage_offline` (`503`) |
+
+Language servers (Phase 4) must take a worktree root from the resolver, or call the gate, before
+opening files of a project.
+
+The monitor (`ProjectStorageMonitor`) lists ready remote projects from the projects store every
+probe interval, remounts them after restarts and node reboots, and force-detaches a silent share.
 
 ## Failure contract
 

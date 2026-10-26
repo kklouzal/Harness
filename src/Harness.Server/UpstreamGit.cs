@@ -40,7 +40,8 @@ internal sealed record UpstreamPushResult(UpstreamPushOutcome Outcome, string Su
 /// <item>Output, time and cancellation are bounded by <see cref="GitRunner.RunPreparedAsync"/>.</item>
 /// </list>
 /// </summary>
-internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, UpstreamEndpoints endpoints)
+internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, UpstreamEndpoints endpoints,
+    IProjectTreeGate? projectTrees = null)
 {
     internal static readonly TimeSpan FetchTimeout = TimeSpan.FromMinutes(5);
     internal static readonly TimeSpan CloneTimeout = TimeSpan.FromMinutes(15);
@@ -50,6 +51,21 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     private const int MaximumErrorExcerpt = 400;
 
     internal UpstreamEndpoints Endpoints { get; } = endpoints;
+
+    /// <summary>
+    /// <see cref="OpenRepository"/> behind the project storage gate: a remote project whose share
+    /// is offline is refused (<c>storage_offline</c>) before anything reads its repository.
+    /// </summary>
+    internal async Task<UpstreamRepository> OpenRepositoryAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        if (projectTrees is not null)
+            try { await projectTrees.RequireTreeAvailableAsync(projectId, cancellationToken); }
+            catch (ProjectStorageOfflineException offline)
+            {
+                throw new UpstreamException("storage_offline", offline.Message, cause: offline);
+            }
+        return OpenRepository(projectId);
+    }
 
     /// <summary>Opens the project's bare repository without following links and checks the alternates refusal.</summary>
     internal UpstreamRepository OpenRepository(Guid projectId)

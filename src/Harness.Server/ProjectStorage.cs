@@ -37,22 +37,26 @@ internal sealed record ProjectStorageSettings(
 internal sealed record RemoteProject(Guid ProjectId, RemoteStorageSettings Settings);
 
 /// <summary>
-/// Source of remote projects for the storage monitor. Contract: <see cref="ListAsync"/> returns
-/// every project whose <c>storage_kind</c> is <c>nfs</c> or <c>smb</c> with its current settings;
-/// failures propagate (the monitor retries). The projects store replaces the default.
+/// Source of remote projects. Contract: <see cref="ListAsync"/> returns every ready project whose
+/// <c>storage_kind</c> is <c>nfs</c> or <c>smb</c> with its current settings (the monitor keeps
+/// them mounted); <see cref="FindAsync"/> returns one project's remote settings in any state, or
+/// null for a local or absent project. Failures propagate. The projects store implements it.
 /// </summary>
 internal interface IRemoteProjectSource
 {
     Task<IReadOnlyList<RemoteProject>> ListAsync(CancellationToken cancellationToken);
+
+    Task<RemoteProject?> FindAsync(Guid projectId, CancellationToken cancellationToken);
 }
 
-/// <summary>No remote projects exist: the monitor never contacts the helper.</summary>
-internal sealed class NoRemoteProjectSource : IRemoteProjectSource
+/// <summary>
+/// The one gate for server-side access to a project's tree (runs, tools, git, maintenance,
+/// upstream, file browsing). Returns at once for a local project; for a remote project throws
+/// <see cref="ProjectStorageOfflineException"/> unless its share is mounted and answering.
+/// </summary>
+internal interface IProjectTreeGate
 {
-    internal static readonly NoRemoteProjectSource Instance = new();
-
-    public Task<IReadOnlyList<RemoteProject>> ListAsync(CancellationToken cancellationToken) =>
-        Task.FromResult<IReadOnlyList<RemoteProject>>([]);
+    Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken);
 }
 
 /// <summary>Availability of one remote project. <see cref="State"/> is <c>online</c>, <c>offline</c> or <c>unknown</c>.</summary>
@@ -78,6 +82,7 @@ internal sealed record ProjectStorageStatus(
 internal sealed class ProjectStorageOfflineException(Guid projectId, string reason)
     : InvalidOperationException($"Project storage is offline: {reason} Runs, rewinds and pull-request actions are refused until the share is reachable; Harness never falls back to local storage.")
 {
+    internal const string Code = "project_storage_offline";
     internal Guid ProjectId { get; } = projectId;
     internal string Reason { get; } = reason;
 }
@@ -94,11 +99,34 @@ internal sealed class ProjectStorage(
     ProjectStorageCredentialStore credentials,
     ProjectStorageSettings settings,
     TimeProvider time,
-    ILogger<ProjectStorage> logger)
+    ILogger<ProjectStorage> logger,
+    IRemoteProjectSource? source = null) : IProjectTreeGate
 {
     private const int MonitorParallelism = 4;
     private static readonly TimeSpan MaximumMountBackoff = TimeSpan.FromMinutes(5);
     private readonly ConcurrentDictionary<Guid, Entry> _entries = new();
+    // A project's storage kind never changes after creation, so it is cached (true = remote).
+    private readonly ConcurrentDictionary<Guid, bool> _remote = new();
+
+    /// <summary><see cref="IProjectTreeGate"/>: local projects pass; remote ones must be online.</summary>
+    public async Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        if (await IsRemoteAsync(projectId, cancellationToken)) await RequireAvailableAsync(projectId, cancellationToken);
+    }
+
+    internal async Task<bool> IsRemoteAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        if (_remote.TryGetValue(projectId, out var remote)) return remote;
+        remote = source is not null && await source.FindAsync(projectId, cancellationToken) is not null;
+        return _remote.GetOrAdd(projectId, remote);
+    }
+
+    /// <summary>Forgets a deleted project (its cached kind and status).</summary>
+    internal void Forget(Guid projectId)
+    {
+        _remote.TryRemove(projectId, out _);
+        _entries.TryRemove(projectId, out _);
+    }
 
     private sealed class Entry(Guid projectId)
     {
@@ -126,6 +154,7 @@ internal sealed class ProjectStorage(
         CancellationToken cancellationToken)
     {
         var entry = Track(projectId);
+        _remote[projectId] = true;
         await entry.Gate.WaitAsync(cancellationToken);
         try
         {
@@ -172,7 +201,7 @@ internal sealed class ProjectStorage(
             entry.MountedIdentity = null;
             entry.UnresponsiveSince = null;
             Publish(entry, projectId, ProjectStorageStatus.Offline, "The share was unmounted.", null, null);
-            if (removeMountPoint && result.MountPointRemoved) _entries.TryRemove(projectId, out _);
+            if (removeMountPoint && result.MountPointRemoved) Forget(projectId);
             return result;
         }
         finally { entry.Gate.Release(); }
@@ -187,6 +216,7 @@ internal sealed class ProjectStorage(
     internal async Task MonitorAsync(IReadOnlyList<RemoteProject> projects, CancellationToken cancellationToken)
     {
         var listed = projects.Select(project => project.ProjectId).ToHashSet();
+        foreach (var project in listed) _remote[project] = true;
         foreach (var tracked in _entries.Keys)
             if (!listed.Contains(tracked)) _entries.TryRemove(tracked, out _);
         await Parallel.ForEachAsync(projects, new ParallelOptions
@@ -353,6 +383,35 @@ internal sealed class ProjectStorageMonitor(
                 logger.LogWarning(failure, "Remote project storage monitoring failed; it will be retried");
             }
             await Task.Delay(settings.ProbeInterval, time, stoppingToken);
+        }
+    }
+}
+
+/// <summary>
+/// First policy of the tool dispatch chain: while a remote project's share is offline, every tool
+/// call of its coding conversations is refused with the storage reason before it runs, so no tool,
+/// deny-rule file read or command touches the tree (and nothing falls back to the agent workspace).
+/// <c>ask_user</c> stays available so the agent can hand the situation to the user.
+/// </summary>
+internal sealed class ProjectStorageToolPolicy(IProjectTreeGate projectTrees) : IToolCallPolicy
+{
+    internal const string PolicyName = "project_storage";
+
+    public string Name => PolicyName;
+
+    public async ValueTask<ToolPolicyDecision> EvaluateAsync(ToolPolicySubject subject, ToolPolicyOperation operation,
+        CancellationToken cancellationToken)
+    {
+        if (subject.ProjectId is not { } project || operation.ToolName == AskUserTool.Name) return ToolPolicyDecision.Allowed;
+        try
+        {
+            await projectTrees.RequireTreeAvailableAsync(project, cancellationToken);
+            return ToolPolicyDecision.Allowed;
+        }
+        catch (ProjectStorageOfflineException offline)
+        {
+            var error = $"{operation.ToolName} was not run: {offline.Message} Tell the user (ask_user or your reply) and stop working on files until the share is back.";
+            return new(new(PolicyName, error, ModelInputJson.Serialize(new { status = "refused", error, policy = PolicyName })));
         }
     }
 }

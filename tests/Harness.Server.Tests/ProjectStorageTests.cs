@@ -220,6 +220,97 @@ public sealed class ProjectStorageTests : IDisposable
     }
 
     [Fact]
+    public async Task TreeGatePassesLocalProjectsWithoutTheHelperAndRefusesOfflineRemoteOnes()
+    {
+        var remote = Guid.NewGuid();
+        var source = new ListedSource([new(remote, Nfs)]);
+        var storage = new ProjectStorage(_helper, _credentials,
+            new(StorageHelperProtocol.DefaultSocketPath, StorageHelperProtocol.DefaultTokenPath, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)),
+            _clock, NullLogger<ProjectStorage>.Instance, source);
+        IProjectTreeGate gate = storage;
+
+        await gate.RequireTreeAvailableAsync(_project, TestContext.Current.CancellationToken);
+        await gate.RequireTreeAvailableAsync(_project, TestContext.Current.CancellationToken);
+        Assert.Equal(0, _helper.Probes);
+        Assert.Equal(1, source.Lookups); // A project's kind is cached: it never changes after creation.
+
+        var offline = await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
+            gate.RequireTreeAvailableAsync(remote, TestContext.Current.CancellationToken));
+        Assert.Equal(remote, offline.ProjectId);
+        Assert.Contains("not mounted", offline.Reason, StringComparison.Ordinal);
+
+        await storage.EnsureMountedAsync(remote, Nfs, TestContext.Current.CancellationToken);
+        await gate.RequireTreeAvailableAsync(remote, TestContext.Current.CancellationToken);
+
+        var policy = new ProjectStorageToolPolicy(gate);
+        var subject = new ToolPolicySubject(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "/w", remote);
+        Assert.Null((await policy.EvaluateAsync(subject, new(FileTools.ReadName, null, []), TestContext.Current.CancellationToken)).Refusal);
+        _helper.Responsive = false;
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        var refused = await policy.EvaluateAsync(subject, new(ExecTool.Name, "ls", []), TestContext.Current.CancellationToken);
+        Assert.Equal(ProjectStorageToolPolicy.PolicyName, refused.Refusal?.Policy);
+        Assert.Contains("exec was not run", refused.Refusal!.Error, StringComparison.Ordinal);
+        Assert.Null((await policy.EvaluateAsync(subject, new(AskUserTool.Name, null, []), TestContext.Current.CancellationToken)).Refusal);
+        Assert.Null((await policy.EvaluateAsync(subject with { ProjectId = null }, new(ExecTool.Name, "ls", []),
+            TestContext.Current.CancellationToken)).Refusal);
+
+        storage.Forget(remote);
+        Assert.Equal(ProjectStorageStatus.Unknown, storage.GetStatus(remote).State);
+    }
+
+    [Fact]
+    public async Task GitEngineAndRootResolverRefuseAnOfflineProjectBeforeTouchingIt()
+    {
+        var project = Guid.NewGuid();
+        var gate = new OfflineGate();
+        var engine = new GitEngine(new GitRunnerClient(new NoopExecRuntime()), _clock, gate);
+        await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
+            engine.RunAsync(ExecRootDescriptor.Project(Guid.NewGuid(), project), ["status"], token: TestContext.Current.CancellationToken));
+        Assert.Equal([project], gate.Checked);
+
+        var conversation = Guid.NewGuid();
+        var resolver = new ExecutionRootResolver(new WorkspaceSettings(_root), new BoundSource(project, conversation), gate);
+        await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
+            resolver.ResolveAsync(Guid.NewGuid(), conversation, TestContext.Current.CancellationToken));
+        Assert.Equal(ExecutionRootKind.Agent, (await resolver.ResolveAsync(Guid.NewGuid(), Guid.NewGuid(),
+            TestContext.Current.CancellationToken)).Kind);
+        Assert.Equal([project, project], gate.Checked);
+    }
+
+    private sealed class OfflineGate : IProjectTreeGate
+    {
+        internal List<Guid> Checked { get; } = [];
+
+        public Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken)
+        {
+            Checked.Add(projectId);
+            throw new ProjectStorageOfflineException(projectId, "The share is not mounted.");
+        }
+    }
+
+    private sealed class BoundSource(Guid project, Guid conversation) : ICodingRootSource
+    {
+        public Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken) =>
+            Task.FromResult(conversationId == conversation ? new CodingRootBinding(project, conversation, CodingMode.Build) : null);
+
+        public Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken) =>
+            Task.FromResult<Guid?>(null);
+    }
+
+    private sealed class ListedSource(IReadOnlyList<RemoteProject> projects) : IRemoteProjectSource
+    {
+        internal int Lookups;
+
+        public Task<IReadOnlyList<RemoteProject>> ListAsync(CancellationToken cancellationToken) => Task.FromResult(projects);
+
+        public Task<RemoteProject?> FindAsync(Guid projectId, CancellationToken cancellationToken)
+        {
+            Lookups++;
+            return Task.FromResult(projects.FirstOrDefault(project => project.ProjectId == projectId));
+        }
+    }
+
+    [Fact]
     public void SettingsComeFromConfigurationWithBoundedIntervals()
     {
         static IConfiguration Configuration(params (string Key, string Value)[] values) =>

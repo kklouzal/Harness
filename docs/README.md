@@ -9,7 +9,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Architecture](architecture.md) | Components, ownership, execution scopes, persistence, provider contracts, and limitations. |
 | [Providers](providers.md) | Plugins, independent defaults, native Codex, compatibility, caching, and removal. |
 | [Execution](execution.md) | Shell/file/terminal tools, deny rules, jobs, timers, Cron, subagents, and cleanup. |
-| [Remote project storage](remote-storage.md) | Per-project NFS/SMB shares: layout, the storage-mount helper, validation, the projects-store interface, and the measured failure contract. |
+| [Remote project storage](remote-storage.md) | Per-project NFS/SMB shares: layout, the storage-mount helper, validation, project creation, deletion and the offline gate, and the measured failure contract. |
 | [Coding projects](coding.md) | Projects, per-conversation branches and worktrees, checkpoints, turn commits, rewinds, git tools, plan mode, and maintenance. |
 | [Context and compaction](context.md) | Exact versus estimated usage, protected history, summary admission, native checkpoints, and skill exclusion. |
 | [Goals and Skill Library](goals-and-skills.md) | Incremental hierarchical intent, observer controls, procedural mining, delivery, and inactivity retention. |

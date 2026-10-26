@@ -124,7 +124,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
             return (content, true);
         }
         catch (Exception failure) when (failure is GitOperationException or CodingConflictException or ArgumentException
-                                            or KeyNotFoundException)
+                                            or KeyNotFoundException or ProjectStorageOfflineException)
         {
             return (ModelInputJson.Serialize(new { action = arguments.Action, error = failure.Message }), false);
         }

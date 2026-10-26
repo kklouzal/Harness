@@ -11,6 +11,10 @@
 #   sudo env HARNESS_TEST_STORAGE_HELPER_IMAGE=harness-storage-helper:local \
 #     HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:<tag> scripts/test-storage-helper
 #
+# With HARNESS_TEST_STORAGE_E2E_TESTS set to the built test output directory
+# (tests/Harness.Server.Tests/bin/Debug/net10.0), RemoteStorageEndToEndTests also runs the
+# server's remote-project code path against the same helper and shares.
+#
 # Measured timings (stall detection, forced detach, in-flight failure) are printed as evidence.
 set -euo pipefail
 
@@ -258,6 +262,29 @@ echo "   in-flight SMB read -> exit $rc after ${elapsed} ms (server paused $(( $
 check 'the in-flight SMB read failed within eight echo intervals' test "$rc" != 0 -a "$elapsed" -lt 120000
 docker unpause "$run-smb" >/dev/null
 api DELETE "/v1/mounts/$p4?force=true" >/dev/null
+
+if [[ -n ${HARNESS_TEST_STORAGE_E2E_TESTS:-} ]]; then
+    # The server's own code path (ProjectStorage, StorageHelperClient, GitEngine with the managed
+    # git sandbox) as uid 1654 in the execution image, against this helper and these shares.
+    echo "== server code path against the real helper (RemoteStorageEndToEndTests)"
+    if docker run --rm --user 1654:1654 --network none --read-only --tmpfs /tmp \
+        -v "$HARNESS_TEST_STORAGE_E2E_TESTS:/tests:ro" -v "$workspaces:/srv/harness/workspaces:rslave" \
+        -v "$control:/run/harness-storage:ro" -e HOME=/tmp \
+        -e HARNESS_TEST_STORAGE_E2E_WORKSPACES=/srv/harness/workspaces \
+        -e HARNESS_TEST_STORAGE_E2E_SOCKET=/run/harness-storage/helper.sock \
+        -e HARNESS_TEST_STORAGE_E2E_TOKEN=/run/harness-storage/token \
+        -e HARNESS_TEST_STORAGE_E2E_NFS_SERVER="$nfs_ip" -e HARNESS_TEST_STORAGE_E2E_SMB_SERVER="$smb_ip" \
+        -e HARNESS_TEST_STORAGE_E2E_SMB_PASSWORD="$smb_password" \
+        --entrypoint /usr/bin/dotnet "$exec_image" /tests/Harness.Server.Tests.dll \
+        --filter-class '*RemoteStorageEndToEndTests' --results-directory /tmp/results > "$fixture/e2e.log" 2>&1; then
+        e2e=0
+    else
+        e2e=$?
+    fi
+    grep -E '^failed|total:|succeeded:|skipped:' "$fixture/e2e.log" | sed 's/^/   /'
+    check 'the server code path creates NFS and SMB projects on the shares' \
+        test "$e2e" = 0 -a "$(grep -cE 'succeeded: 2$' "$fixture/e2e.log")" = 1
+fi
 
 echo "== unmount and remove mount points"
 for project in "$p1" "$p2" "$p5"; do

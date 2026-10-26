@@ -1,4 +1,5 @@
 using System.Text;
+using Harness.Storage;
 using Npgsql;
 
 /// <summary>A coding conversation's worktree with its build descriptor and server-side paths.</summary>
@@ -106,7 +107,9 @@ internal sealed class CodingService(
     ILogger<CodingService> logger,
     ExecJobStore? execJobs = null,
     AssistantDeltaBroadcaster? broadcaster = null,
-    UpstreamService? upstream = null)
+    UpstreamService? upstream = null,
+    ProjectStorage? projectStorage = null,
+    ProjectStorageCredentialStore? storageCredentials = null)
 {
     internal CodingStore Store => store;
     internal GitEngine Engine => engine;
@@ -133,20 +136,36 @@ internal sealed class CodingService(
     /// </summary>
     internal async Task<CodingProjectCreated> CreateProjectAsync(Guid ownerUserId, string name, string defaultBranch,
         Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, Guid? importAgentId, string? importPath,
-        CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null)
+        CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null,
+        RemoteStorageSettings? storage = null, SmbCredential? storageCredential = null)
     {
         if (cloneUrl is not null && importAgentId is not null)
             throw new ArgumentException("A project is either imported from a workspace or cloned from GitHub, not both.");
         if (cloneUrl is not null && upstream is null)
             throw new InvalidOperationException("Cloning from GitHub is unavailable in this server.");
+        if (storage is not null)
+        {
+            if (projectStorage is null || storageCredentials is null)
+                throw new InvalidOperationException("Remote project storage is unavailable in this server.");
+            // Field-level errors before anything is created (the helper re-validates the same grammar).
+            RemoteStorageValidation.Validate(storage, storageCredential);
+        }
         var setupAgent = importAgentId ?? defaultAgentId ?? await AnyAgentAsync(ownerUserId, cancellationToken)
             ?? throw new CodingConflictException("Create an agent before creating a coding project.");
         var project = await Store.InsertProjectAsync(ownerUserId, name, defaultBranch, defaultAgentId, defaultProviderId,
-            defaultModel, cancellationToken);
+            defaultModel, cancellationToken, storage);
         var root = ExecRootDescriptor.Project(setupAgent, project.Id);
+        var ownsShareContent = false;
         try
         {
+            GitCompatibilityReport? compatibility = null;
+            if (storage is not null)
+            {
+                compatibility = await PrepareRemoteStorageAsync(project.Id, storage, storageCredential, cancellationToken);
+                ownsShareContent = true;
+            }
             await engine.InitializeRepositoryAsync(root, defaultBranch, cancellationToken);
+            if (compatibility is not null) await engine.ApplyStorageConfigAsync(root, compatibility.GitConfig, cancellationToken);
             WriteRepositoryExclude(project.Id);
             string main;
             ProjectImport.Result? imported = null;
@@ -188,18 +207,60 @@ internal sealed class CodingService(
         }
         catch (Exception failure)
         {
-            await DiscardProjectAsync(ownerUserId, project.Id, failure);
+            await DiscardProjectAsync(ownerUserId, project.Id, failure, storage is not null, ownsShareContent);
             throw;
         }
     }
 
+    /// <summary>
+    /// Remote project setup (docs/remote-storage.md), before any git: store the SMB credential,
+    /// mount the share, probe git compatibility as the workspace user (a refusal stops the
+    /// creation with its reason), and require an empty share directory, so Harness never adopts or
+    /// overwrites existing files. Returns the report whose git config the repository then uses.
+    /// </summary>
+    private async Task<GitCompatibilityReport> PrepareRemoteStorageAsync(Guid projectId, RemoteStorageSettings storage,
+        SmbCredential? credential, CancellationToken cancellationToken)
+    {
+        if (credential is not null)
+            await storageCredentials!.UpdateAsync(projectId,
+                new("replace", credential.Username, credential.Password, credential.Domain), cancellationToken);
+        await projectStorage!.EnsureMountedAsync(projectId, storage, cancellationToken);
+        var report = await projectStorage.CheckGitCompatibilityAsync(projectId, cancellationToken);
+        if (!report.Supported)
+            throw new CodingConflictException($"The share cannot hold a git project: {report.RefusalReason}");
+        using (var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+                   ExecutionRootLayout.ProjectSegments(projectId)))
+        {
+            var existing = directory.EnumerateEntryNames().Take(3).ToArray();
+            if (existing.Length > 0)
+                throw new CodingConflictException(
+                    $"The share directory is not empty ({string.Join(", ", existing.Select(entry => TextBounds.BoundDiagnostic(entry, 80)))}); " +
+                    "create the project on an empty export, share or subdirectory. Harness never adopts or overwrites existing files.");
+        }
+        await Store.SetStorageCompatibilityAsync(projectId, report, cancellationToken);
+        return report;
+    }
+
     // A project whose setup failed is removed with its directory; the caller reports the error.
-    private async Task DiscardProjectAsync(Guid ownerUserId, Guid projectId, Exception failure)
+    // A remote project's share keeps everything that was there before; only content this failed
+    // setup created (the share was verified empty first) is removed, then the share is unmounted.
+    private async Task DiscardProjectAsync(Guid ownerUserId, Guid projectId, Exception failure, bool remote = false,
+        bool ownsShareContent = false)
     {
         try
         {
             await Store.DeleteProjectRowsAsync(ownerUserId, projectId, CancellationToken.None);
-            DeleteProjectDirectory(projectId);
+            if (!remote) DeleteProjectDirectory(projectId);
+            else
+            {
+                if (ownsShareContent && await projectStorage!.IsAvailableAsync(projectId, CancellationToken.None))
+                {
+                    using var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+                        ExecutionRootLayout.ProjectSegments(projectId));
+                    foreach (var entry in directory.EnumerateEntryNames().ToArray()) directory.DeleteTree(entry);
+                }
+                await RemoveRemoteStorageAsync(projectId, CancellationToken.None);
+            }
         }
         catch (Exception cleanup)
         {
@@ -240,11 +301,61 @@ internal sealed class CodingService(
         return await command.ExecuteScalarAsync(cancellationToken) is Guid agent ? agent : null;
     }
 
+    /// <summary>
+    /// Deletes a project. A local project's directory is removed. A remote project's share is
+    /// unmounted first (refusing the deletion when that fails) and its content is left untouched:
+    /// the repository on the user's share is the user's data. The SMB credential is deleted.
+    /// </summary>
     internal async Task<bool> DeleteProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken)) return false;
-        DeleteProjectDirectory(projectId);
-        return true;
+        var project = await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken);
+        if (project is null) return false;
+        if (!project.IsRemote)
+        {
+            if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken)) return false;
+            DeleteProjectDirectory(projectId);
+            return true;
+        }
+        // Never DeleteTree a mount point: it would walk into the share. Refuse early (as the row
+        // deletion would) so a project with conversations is not unmounted for nothing.
+        var conversations = await Store.CountConversationsAsync(projectId, cancellationToken);
+        if (conversations > 0)
+            throw new CodingConflictException(
+                $"The project still has {conversations} conversation(s); delete them first (their deletion settles their commands and browsers).");
+        await RemoveRemoteStorageAsync(projectId, cancellationToken);
+        return await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken);
+    }
+
+    private async Task RemoveRemoteStorageAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        if (projectStorage is null || storageCredentials is null)
+            throw new InvalidOperationException("Remote project storage is unavailable in this server.");
+        try { await projectStorage.UnmountAsync(projectId, removeMountPoint: true, cancellationToken); }
+        catch (StorageHelperException failure)
+        {
+            throw new CodingConflictException(
+                $"The project's share could not be unmounted, so the project was not deleted: {failure.Message}");
+        }
+        await storageCredentials.RemoveAsync(projectId, cancellationToken);
+        projectStorage.Forget(projectId);
+    }
+
+    /// <summary>
+    /// Replaces or removes an SMB project's stored credential (write-only). The live mount keeps
+    /// its session; an offline project is remounted with the new credential at once.
+    /// </summary>
+    internal async Task<SmbCredentialView> UpdateStorageCredentialAsync(CodingProject project, SmbCredentialUpdate update,
+        CancellationToken cancellationToken)
+    {
+        if (project.Storage?.Kind != "smb" || projectStorage is null || storageCredentials is null)
+            throw new ArgumentException("storageCredential applies only to a project on an SMB share.");
+        if (update.Action == "remove")
+            throw new ArgumentException("An SMB project needs its credential; replace it instead of removing it.");
+        var view = await storageCredentials.UpdateAsync(project.Id, update, cancellationToken);
+        if (update.Action == "replace" && !await projectStorage.IsAvailableAsync(project.Id, cancellationToken))
+            try { await projectStorage.EnsureMountedAsync(project.Id, project.Storage, cancellationToken); }
+            catch (ProjectStorageOfflineException) { } // The status reports why; the credential is saved.
+        return view;
     }
 
     // Conversations and worktrees --------------------------------------------------------------------
@@ -289,6 +400,8 @@ internal sealed class CodingService(
         if (branch.WorktreeState == "present") return branch;
         if (branch.WorktreeState == "removed")
             throw new InvalidOperationException("This conversation's worktree was removed; it can no longer run commands.");
+        // An offline share is refused as such, not recorded as a worktree creation failure.
+        await engine.RequireProjectTreeAsync(branch.ProjectId, cancellationToken);
         using var lease = await gates.EnterAsync(branch.ConversationId, cancellationToken);
         var current = await Store.GetBranchAsync(branch.ConversationId, cancellationToken) ?? branch;
         if (current.WorktreeState == "present") return current;

@@ -1,0 +1,84 @@
+using System.Runtime.Versioning;
+using Harness.Storage;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+/// <summary>
+/// The server's remote-project code path against a real storage-mount helper and real NFS/SMB
+/// shares: ProjectStorage and StorageHelperClient mount and probe, then GitEngine sets the project
+/// up on the share through the sandboxed git runner, applies the probed git configuration and
+/// creates a conversation worktree; after the unmount the tree gate refuses git. It runs only
+/// inside scripts/test-storage-helper, which provides the helper, the shares and these variables;
+/// otherwise it is skipped.
+/// </summary>
+[SupportedOSPlatform("linux")]
+public sealed class RemoteStorageEndToEndTests
+{
+    private static string? Variable(string name) => Environment.GetEnvironmentVariable(name);
+
+    public static TheoryData<string> Kinds => new() { "nfs", "smb" };
+
+    [Theory]
+    [MemberData(nameof(Kinds))]
+    public async Task ProjectIsCreatedOnTheShareThroughTheServerCodePath(string kind)
+    {
+        var workspaces = Variable("HARNESS_TEST_STORAGE_E2E_WORKSPACES");
+        Assert.SkipWhen(workspaces is null, "Runs inside scripts/test-storage-helper (real helper and shares).");
+        var token = TestContext.Current.CancellationToken;
+        var settings = new ProjectStorageSettings(Variable("HARNESS_TEST_STORAGE_E2E_SOCKET")!, Variable("HARNESS_TEST_STORAGE_E2E_TOKEN")!,
+            TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30));
+        var credentials = new ProjectStorageCredentialStore(Path.Combine(Path.GetTempPath(), "e2e-credentials-" + Guid.NewGuid().ToString("N")));
+        using var client = new StorageHelperClient(settings);
+        var storage = new ProjectStorage(client, credentials, settings, TimeProvider.System, NullLogger<ProjectStorage>.Instance);
+        var engine = new GitEngine(new GitRunnerClient(new ManagedGitRuntime(new WorkspaceSettings(workspaces!))), TimeProvider.System, storage);
+        var project = Guid.NewGuid();
+        var agent = Guid.NewGuid();
+        var remote = kind == "nfs"
+            ? new RemoteStorageSettings("nfs", Variable("HARNESS_TEST_STORAGE_E2E_NFS_SERVER")!, Export: "/")
+            : new RemoteStorageSettings("smb", Variable("HARNESS_TEST_STORAGE_E2E_SMB_SERVER")!, Share: "code");
+        // The project gets its own empty subdirectory on the share (created through a preparation
+        // mount of the share root), as a project needs an empty share directory.
+        var subdirectory = "e2e-" + project.ToString("N")[..12];
+        var preparation = Guid.NewGuid();
+        if (kind == "smb")
+            foreach (var id in new[] { preparation, project })
+                await credentials.UpdateAsync(id, new("replace", "harnesssmb", Variable("HARNESS_TEST_STORAGE_E2E_SMB_PASSWORD")!), token);
+        await storage.EnsureMountedAsync(preparation, remote, token);
+        Directory.CreateDirectory(Path.Combine(workspaces!, ExecutionRootLayout.ProjectsDirectory, preparation.ToString("D"), subdirectory));
+        await storage.UnmountAsync(preparation, removeMountPoint: true, token);
+        remote = remote with { Subdirectory = subdirectory };
+
+        try
+        {
+            var status = await storage.EnsureMountedAsync(project, remote, token);
+            Assert.True(status.IsOnline, status.Reason);
+            var report = await storage.CheckGitCompatibilityAsync(project, token);
+            Assert.True(report.Supported, report.RefusalReason);
+            Assert.Equal(kind == "nfs" ? "true" : "false", report.GitConfig["core.filemode"]);
+
+            var root = ExecRootDescriptor.Project(agent, project);
+            await engine.InitializeRepositoryAsync(root, "main", token);
+            await engine.ApplyStorageConfigAsync(root, report.GitConfig, token);
+            var main = await engine.CreateInitialCommitAsync(root, "main", "Initialize", token);
+            var conversation = Guid.NewGuid();
+            await engine.AddWorktreeAsync(root, conversation, "harness/e2e", main, token);
+            var worktree = ExecRootDescriptor.Worktree(agent, project, conversation, CodingMode.Build);
+            var serverWorktree = Path.Combine(workspaces!, ExecutionRootLayout.WorktreeRelativePath(project, conversation));
+            await File.WriteAllTextAsync(Path.Combine(serverWorktree, "hello.txt"), "on the share\n", token);
+            var tree = await engine.CaptureTreeAsync(worktree, serverWorktree, token);
+            Assert.Matches("^[0-9a-f]{40}$", tree.TreeSha);
+            var filemode = await engine.RunAsync(root, ["config", "--get", "core.filemode"], token: token);
+            Assert.Equal(report.GitConfig["core.filemode"], System.Text.Encoding.UTF8.GetString(filemode.Stdout).Trim());
+            Assert.Equal("succeeded", (await engine.RunAsync(root, ["fsck", "--no-progress"], token: token)).Status);
+
+            await storage.UnmountAsync(project, removeMountPoint: false, token);
+            await Assert.ThrowsAsync<ProjectStorageOfflineException>(() => engine.RunAsync(root, ["status"], token: token));
+        }
+        finally
+        {
+            await storage.UnmountAsync(project, removeMountPoint: true, CancellationToken.None);
+        }
+    }
+}

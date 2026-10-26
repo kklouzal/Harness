@@ -1,0 +1,413 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Runtime.Versioning;
+using System.Text.Json;
+using Harness.Storage;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+/// <summary>
+/// Remote (NFS/SMB) projects through the server code path against the test database and real
+/// git: the storage helper is replaced by a fake whose "share" is a backing directory moved onto
+/// the project path when mounted and back when unmounted, so content demonstrably lives on the
+/// share. Real mounts are covered by scripts/test-storage-helper.
+/// </summary>
+[SupportedOSPlatform("linux")]
+public sealed class RemoteProjectStoragePostgreSqlTests
+{
+    private static CancellationToken Token => TestContext.Current.CancellationToken;
+
+    private static readonly GitCompatibilityReport SmbLike = new(true, null, true, false, false, true, true, true,
+        new Dictionary<string, string> { ["core.symlinks"] = "true", ["core.filemode"] = "false", ["core.ignorecase"] = "true" },
+        ["Executable bits are not stored: git ignores mode changes (core.filemode=false)."]);
+
+    private sealed class ShareHelper(string workspaceRoot, string shares) : IStorageHelper
+    {
+        private readonly HashSet<Guid> _mounted = [];
+        internal GitCompatibilityReport Report = SmbLike;
+        internal bool Responsive = true;
+        internal bool PrepopulateShare;
+        internal List<string> Calls { get; } = [];
+        internal SmbCredential? LastCredential;
+
+        internal string Target(Guid id) => Path.Combine(workspaceRoot, ExecutionRootLayout.ProjectsDirectory, id.ToString("D"));
+        internal string Share(Guid id) => Path.Combine(shares, id.ToString("D"));
+
+        public Task<StorageMountStatus> MountAsync(Guid projectId, RemoteStorageSettings settings, SmbCredential? credential,
+            CancellationToken cancellationToken)
+        {
+            var storage = RemoteStorageValidation.Validate(settings, credential);
+            Calls.Add($"mount {storage.Source}");
+            LastCredential = credential;
+            if (!_mounted.Contains(projectId))
+            {
+                Directory.CreateDirectory(Share(projectId));
+                if (PrepopulateShare) File.WriteAllText(Path.Combine(Share(projectId), "existing.txt"), "user data");
+                Directory.CreateDirectory(Path.GetDirectoryName(Target(projectId))!);
+                if (Directory.Exists(Target(projectId))) Directory.Delete(Target(projectId));
+                Directory.Move(Share(projectId), Target(projectId));
+                _mounted.Add(projectId);
+            }
+            return Task.FromResult(Status(projectId, true, storage.Source));
+        }
+
+        public Task<StorageMountStatus> GetStatusAsync(Guid projectId, bool probe, CancellationToken cancellationToken) =>
+            Task.FromResult(_mounted.Contains(projectId) ? Status(projectId, probe, null) : new(projectId, false, null, null, null, null, null));
+
+        public Task<StorageMountList> ListAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<StorageUnmountResult> UnmountAsync(Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
+        {
+            Calls.Add($"unmount force={force} removeMountPoint={removeMountPoint}");
+            var was = _mounted.Remove(projectId);
+            if (was) Directory.Move(Target(projectId), Share(projectId));
+            return Task.FromResult(new StorageUnmountResult(projectId, was, force, removeMountPoint, null));
+        }
+
+        public Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid projectId, CancellationToken cancellationToken)
+        {
+            Calls.Add("compatibility");
+            return Task.FromResult(Report);
+        }
+
+        private StorageMountStatus Status(Guid projectId, bool probe, string? source) =>
+            new(projectId, true, "nfs4", source ?? "nas.lan:/exports/code", probe ? Responsive : null, 2,
+                Responsive ? null : "The share did not answer a filesystem query within 5 s.");
+    }
+
+    private sealed class Harness : IAsyncDisposable
+    {
+        internal required CurrentUser Owner { get; init; }
+        internal required DatabaseApplicationFactory Factory { get; init; }
+        internal required HttpClient Client { get; init; }
+        internal required string Root { get; init; }
+        internal required ControlledClock Clock { get; init; }
+        internal required ShareHelper Helper { get; init; }
+        internal required string Credentials { get; init; }
+        internal T Get<T>() where T : notnull => Factory.Services.GetRequiredService<T>();
+
+        public async ValueTask DisposeAsync()
+        {
+            Client.Dispose();
+            await Factory.DisposeAsync();
+            await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, Owner.Id);
+            if (Directory.Exists(Root)) Directory.Delete(Root, recursive: true);
+        }
+    }
+
+    private static async Task<Harness> StartAsync(string prefix)
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"{prefix}-{Guid.NewGuid():N}", "Remote storage fixture"));
+        var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-remote-" + Guid.NewGuid().ToString("N"));
+        var workspaces = Path.Combine(root, "workspaces");
+        var credentials = Path.Combine(root, "credentials");
+        Directory.CreateDirectory(workspaces);
+        var clock = new ControlledClock(DateTimeOffset.UtcNow);
+        var helper = new ShareHelper(workspaces, Path.Combine(root, "shares"));
+        var factory = new DatabaseApplicationFactory(cs, owner, workspaces, services =>
+        {
+            services.RemoveAll<IExecRuntime>();
+            services.AddSingleton<IExecRuntime>(new ManagedGitRuntime(new WorkspaceSettings(workspaces)));
+            services.RemoveAll<TimeProvider>();
+            services.AddSingleton<TimeProvider>(clock);
+            services.RemoveAll<IStorageHelper>();
+            services.AddSingleton<IStorageHelper>(helper);
+            services.RemoveAll<ProjectStorageCredentialStore>();
+            services.AddSingleton(new ProjectStorageCredentialStore(credentials));
+        });
+        return new()
+        {
+            Owner = owner,
+            Factory = factory,
+            Client = factory.CreateClient(),
+            Root = root,
+            Clock = clock,
+            Helper = helper,
+            Credentials = credentials
+        };
+    }
+
+    private static void SkipWithoutGit() =>
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+
+    private static async Task<JsonElement> Json(HttpResponseMessage response)
+    {
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(Token));
+        return document.RootElement.Clone();
+    }
+
+    private static async Task<Guid> CreateAgentAsync(HttpClient client)
+    {
+        using var response = await client.PostAsJsonAsync("/api/agents", new { name = "Coder", systemPrompt = "Write careful code." }, Token);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        return (await Json(response)).GetProperty("id").GetGuid();
+    }
+
+    private static object Nfs(string name, Guid agent, string[]? options = null) => new
+    {
+        name,
+        defaultAgentId = agent,
+        storage = new { kind = "nfs", server = "nas.lan", export = "/exports/code", options = options ?? [] }
+    };
+
+    private static async Task<string> RepositoryConfigAsync(Harness harness, Guid agent, Guid project, string key)
+    {
+        var result = await harness.Get<CodingService>().Engine.RunAsync(ExecRootDescriptor.Project(agent, project),
+            ["config", "--get", key], token: Token);
+        return System.Text.Encoding.UTF8.GetString(result.Stdout).Trim();
+    }
+
+    [PostgreSqlFact]
+    public async Task RemoteProjectIsMountedProbedAndConfiguredBeforeGitAndReportsItsLocation()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("remote-create");
+        var agent = await CreateAgentAsync(harness.Client);
+
+        using (var invalid = await harness.Client.PostAsJsonAsync("/api/projects", Nfs("Bad", agent, ["soft"]), Token))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+            Assert.Equal("storage.options", (await Json(invalid)).GetProperty("field").GetString());
+        }
+        Assert.Empty(harness.Helper.Calls);
+
+        using var created = await harness.Client.PostAsJsonAsync("/api/projects", Nfs("Remote", agent), Token);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var project = (await Json(created)).GetProperty("project");
+        var id = project.GetProperty("id").GetGuid();
+        Assert.Equal("nfs", project.GetProperty("storageKind").GetString());
+        Assert.Equal("/exports/code", project.GetProperty("storage").GetProperty("export").GetString());
+        // Mount and compatibility strictly before any git ran; the repository is on the share.
+        Assert.Equal(["mount nas.lan:/exports/code", "compatibility"], harness.Helper.Calls.Take(2));
+        Assert.True(Directory.Exists(Path.Combine(harness.Helper.Target(id), "repo.git")));
+        Assert.Equal("false", await RepositoryConfigAsync(harness, agent, id, "core.filemode"));
+        Assert.Equal("true", await RepositoryConfigAsync(harness, agent, id, "core.ignorecase"));
+        Assert.Equal("true", await RepositoryConfigAsync(harness, agent, id, "core.symlinks"));
+
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var check = new NpgsqlCommand(
+                "SELECT storage_kind, storage_settings->>'server', storage_compatibility->'gitConfig'->>'core.filemode' FROM projects WHERE id = @id;", connection);
+            check.Parameters.AddWithValue("id", id);
+            await using var reader = await check.ExecuteReaderAsync(Token);
+            Assert.True(await reader.ReadAsync(Token));
+            Assert.Equal(("nfs", "nas.lan", "false"), (reader.GetString(0), reader.GetString(1), reader.GetString(2)));
+            await reader.DisposeAsync();
+            await using var local = new NpgsqlCommand(
+                "UPDATE projects SET storage_kind = 'local' WHERE id = @id;", connection);
+            local.Parameters.AddWithValue("id", id);
+            await Assert.ThrowsAsync<PostgresException>(() => local.ExecuteNonQueryAsync(Token));
+        }
+        var remote = await harness.Get<CodingStore>().ListAsync(Token);
+        Assert.Contains(remote, item => item.ProjectId == id && item.Settings.Export == "/exports/code");
+
+        using var storage = await harness.Client.GetAsync($"/api/projects/{id}/storage", Token);
+        Assert.Equal(HttpStatusCode.OK, storage.StatusCode);
+        var location = (await Json(storage)).GetProperty("location");
+        Assert.Equal("nfs", location.GetProperty("kind").GetString());
+        Assert.Equal("online", location.GetProperty("state").GetString());
+        Assert.Equal("false", location.GetProperty("gitConfig").GetProperty("core.filemode").GetString());
+        var differences = location.GetProperty("differences").EnumerateArray().Select(item => item.GetString()!).ToArray();
+        Assert.Contains(differences, text => text.Contains("Hard links", StringComparison.Ordinal));
+        Assert.Contains(differences, text => text.Contains("core.filemode=false", StringComparison.Ordinal));
+
+        // Storage is fixed at creation; repeating the current settings is accepted.
+        var revision = project.GetProperty("revision").GetInt64();
+        using (var change = await harness.Client.PutAsJsonAsync($"/api/projects/{id}", new
+        {
+            revision,
+            name = "Remote",
+            storage = new { kind = "nfs", server = "other.lan", export = "/exports/code" }
+        }, Token))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, change.StatusCode);
+            Assert.Equal("storage_change_unsupported", (await Json(change)).GetProperty("code").GetString());
+        }
+        using (var same = await harness.Client.PutAsJsonAsync($"/api/projects/{id}", new
+        {
+            revision,
+            name = "Remote",
+            storage = new { kind = "nfs", server = "nas.lan", export = "/exports/code", options = Array.Empty<string>() }
+        }, Token))
+            Assert.Equal(HttpStatusCode.OK, same.StatusCode);
+    }
+
+    [PostgreSqlFact]
+    public async Task IncompatibleOrNonEmptySharesAreRefusedAndExistingContentIsKept()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("remote-refuse");
+        var agent = await CreateAgentAsync(harness.Client);
+
+        harness.Helper.Report = global::Harness.StorageHelper.GitCompatibilityProbe.Decide(new(null, false, true, true, true, true, true, null));
+        using (var refused = await harness.Client.PostAsJsonAsync("/api/projects", Nfs("No locks", agent), Token))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            Assert.Contains("O_EXCL", (await Json(refused)).GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+        Assert.Contains("unmount force=False removeMountPoint=True", harness.Helper.Calls);
+
+        harness.Helper.Report = SmbLike;
+        harness.Helper.PrepopulateShare = true;
+        harness.Helper.Calls.Clear();
+        using (var occupied = await harness.Client.PostAsJsonAsync("/api/projects", Nfs("Occupied", agent), Token))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, occupied.StatusCode);
+            Assert.Contains("not empty", (await Json(occupied)).GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+        Assert.Empty(await harness.Get<CodingStore>().ListProjectsAsync(harness.Owner.Id, Token));
+        // The user's file is still on the share, untouched by the failed creation.
+        var share = Assert.Single(Directory.GetDirectories(Path.Combine(harness.Root, "shares"),
+            "*", SearchOption.TopDirectoryOnly), directory => File.Exists(Path.Combine(directory, "existing.txt")));
+        Assert.Equal(["existing.txt"], Directory.EnumerateFileSystemEntries(share).Select(Path.GetFileName));
+    }
+
+    [PostgreSqlFact]
+    public async Task SmbCredentialIsWriteOnlyAndDeletionUnmountsWithoutTouchingTheShare()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("remote-smb");
+        var agent = await CreateAgentAsync(harness.Client);
+        const string password = "p,a=ss w0rd;secret";
+
+        using (var missing = await harness.Client.PostAsJsonAsync("/api/projects", new
+        {
+            name = "Smb",
+            defaultAgentId = agent,
+            storage = new { kind = "smb", server = "files.lan", share = "code" }
+        }, Token))
+        {
+            Assert.Equal(HttpStatusCode.BadRequest, missing.StatusCode);
+            Assert.Equal("storage.credential", (await Json(missing)).GetProperty("field").GetString());
+        }
+        using var created = await harness.Client.PostAsJsonAsync("/api/projects", new
+        {
+            name = "Smb",
+            defaultAgentId = agent,
+            storage = new { kind = "smb", server = "files.lan", share = "code", credential = new { username = "harness", password } }
+        }, Token);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var text = await created.Content.ReadAsStringAsync(Token);
+        Assert.DoesNotContain("w0rd", text, StringComparison.Ordinal);
+        var project = JsonDocument.Parse(text).RootElement.GetProperty("project");
+        var id = project.GetProperty("id").GetGuid();
+        Assert.Equal(new SmbCredential("harness", password), harness.Helper.LastCredential);
+
+        using (var storage = await harness.Client.GetAsync($"/api/projects/{id}/storage", Token))
+        {
+            var body = await storage.Content.ReadAsStringAsync(Token);
+            Assert.DoesNotContain("w0rd", body, StringComparison.Ordinal);
+            var credential = JsonDocument.Parse(body).RootElement.GetProperty("location").GetProperty("credential");
+            Assert.True(credential.GetProperty("configured").GetBoolean());
+            Assert.Equal("harness", credential.GetProperty("username").GetString());
+        }
+        using (var rotate = await harness.Client.PutAsJsonAsync($"/api/projects/{id}", new
+        {
+            revision = project.GetProperty("revision").GetInt64(),
+            name = "Smb",
+            storageCredential = new { action = "replace", username = "harness", password = "next" }
+        }, Token))
+            Assert.Equal(HttpStatusCode.OK, rotate.StatusCode);
+        Assert.Equal(new SmbCredential("harness", "next"), await harness.Get<ProjectStorageCredentialStore>().ReadAsync(id, Token));
+
+        harness.Helper.Calls.Clear();
+        using (var deleted = await harness.Client.DeleteAsync($"/api/projects/{id}", Token))
+            Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
+        Assert.Equal(["unmount force=False removeMountPoint=True"], harness.Helper.Calls);
+        Assert.Null(await harness.Get<ProjectStorageCredentialStore>().ReadAsync(id, Token));
+        // The repository stays on the user's share; only the Harness project is gone.
+        Assert.True(Directory.Exists(Path.Combine(harness.Helper.Share(id), "repo.git")));
+        Assert.False(Directory.Exists(harness.Helper.Target(id)));
+    }
+
+    [PostgreSqlFact]
+    public async Task AnOfflineShareRefusesEveryTreeAccessWithAnActionableReason()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("remote-offline");
+        var agent = await CreateAgentAsync(harness.Client);
+        using var created = await harness.Client.PostAsJsonAsync("/api/projects", Nfs("Offline", agent), Token);
+        var id = (await Json(created)).GetProperty("project").GetProperty("id").GetGuid();
+        using var conversation = await harness.Client.PostAsJsonAsync($"/api/projects/{id}/conversations", new { title = "Work" }, Token);
+        Assert.Equal(HttpStatusCode.Created, conversation.StatusCode);
+        var conversationId = (await Json(conversation)).GetProperty("conversation").GetProperty("conversationId").GetGuid();
+
+        harness.Helper.Responsive = false;
+        harness.Clock.Now += TimeSpan.FromMinutes(1); // The cached online state is stale; the next check probes.
+
+        async Task AssertOfflineAsync(HttpResponseMessage response)
+        {
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+            var body = await Json(response);
+            Assert.Equal(ProjectStorageOfflineException.Code, body.GetProperty("code").GetString());
+            Assert.Contains("never falls back to local storage", body.GetProperty("error").GetString(), StringComparison.Ordinal);
+        }
+        using (var second = await harness.Client.PostAsJsonAsync($"/api/projects/{id}/conversations", new { title = "More" }, Token))
+            await AssertOfflineAsync(second);
+        using (var files = await harness.Client.GetAsync($"/api/projects/{id}/files", Token))
+            await AssertOfflineAsync(files);
+        using (var diff = await harness.Client.GetAsync($"/api/conversations/{conversationId}/diff", Token))
+            await AssertOfflineAsync(diff);
+        using (var state = await harness.Client.GetAsync($"/api/conversations/{conversationId}/coding", Token))
+        {
+            Assert.Equal(HttpStatusCode.OK, state.StatusCode);
+            Assert.Contains("offline", (await Json(state)).GetProperty("gitError").GetString(), StringComparison.Ordinal);
+        }
+        using (var storage = await harness.Client.GetAsync($"/api/projects/{id}/storage", Token))
+        {
+            var location = (await Json(storage)).GetProperty("location");
+            Assert.Equal("offline", location.GetProperty("state").GetString());
+            Assert.Contains("did not answer", location.GetProperty("reason").GetString(), StringComparison.Ordinal);
+        }
+
+        // Run start: the root resolver refuses the worktree before anything touches it.
+        var resolver = harness.Get<ExecutionRootResolver>();
+        var offline = await Assert.ThrowsAsync<ProjectStorageOfflineException>(() => resolver.ResolveAsync(agent, conversationId, Token));
+        Assert.Equal(id, offline.ProjectId);
+
+        // Tool dispatch: the storage policy refuses before deny rules read the tree; ask_user stays.
+        var chain = harness.Get<ToolCallPolicyChain>();
+        var subject = new ToolPolicySubject(harness.Owner.Id, agent, conversationId, harness.Helper.Target(id), id);
+        var refused = await chain.EvaluateAsync(subject, new(FileTools.ReadName, null, []), Token);
+        Assert.Equal(ProjectStorageToolPolicy.PolicyName, refused.Refusal?.Policy);
+        Assert.Null((await chain.EvaluateAsync(subject, new(AskUserTool.Name, null, []), Token)).Refusal);
+
+        // Maintenance waits for the share instead of failing.
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var due = new NpgsqlCommand("UPDATE coding_maintenance SET due_at = @now WHERE project_id = @id AND task = 'pack';", connection);
+            due.Parameters.AddWithValue("id", id);
+            due.Parameters.AddWithValue("now", harness.Clock.Now.UtcDateTime.AddMinutes(-1));
+            await due.ExecuteNonQueryAsync(Token);
+        }
+        Assert.True(await harness.Get<CodingMaintenance>().RunOneAsync(Token));
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var read = new NpgsqlCommand("""
+                SELECT m.due_at > @now, m.last_error IS NULL, m.lease_id IS NULL,
+                    NOT EXISTS(SELECT 1 FROM coding_diagnostics d WHERE d.project_id = @id AND d.kind = 'maintenance_failed')
+                FROM coding_maintenance m WHERE m.project_id = @id AND m.task = 'pack';
+                """, connection);
+            read.Parameters.AddWithValue("id", id);
+            read.Parameters.AddWithValue("now", harness.Clock.Now.UtcDateTime);
+            await using var reader = await read.ExecuteReaderAsync(Token);
+            Assert.True(await reader.ReadAsync(Token));
+            Assert.Equal((true, true, true, true), (reader.GetBoolean(0), reader.GetBoolean(1), reader.GetBoolean(2), reader.GetBoolean(3)));
+        }
+
+        // Back online: the same access works again.
+        harness.Helper.Responsive = true;
+        harness.Clock.Now += TimeSpan.FromMinutes(1);
+        using (var files = await harness.Client.GetAsync($"/api/projects/{id}/files", Token))
+            Assert.Equal(HttpStatusCode.OK, files.StatusCode);
+        Assert.Equal(CodingMode.Build, (await resolver.ResolveAsync(agent, conversationId, Token)).Mode);
+    }
+}
