@@ -357,7 +357,45 @@ public sealed class LanguagePackPostgreSqlTests
                 revision = updated["revision"]!.GetValue<long>();
             }
             using (var keep = await client.PutAsJsonAsync($"/api/projects/{projectId}", new { revision, name = "Languages", defaultAgentId = agent }, token))
-                Assert.False((await keep.Content.ReadFromJsonAsync<JsonObject>(token))!["language"]!["formatOnEdit"]!.GetValue<bool>());
+            {
+                var kept = (await keep.Content.ReadFromJsonAsync<JsonObject>(token))!;
+                Assert.False(kept["language"]!["formatOnEdit"]!.GetValue<bool>());
+                revision = kept["revision"]!.GetValue<long>();
+            }
+
+            // A saved pack this server no longer offers does not block unrelated saves that send the
+            // selection back unchanged (as the web's settings and SMB credential forms do); a newly
+            // selected unknown pack is still refused, and the stale one can be deselected.
+            await using (var connection = new NpgsqlConnection(ConnectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var stale = new NpgsqlCommand(
+                    "UPDATE projects SET language_packs = ARRAY['fake','retired'] WHERE id = @id;", connection);
+                stale.Parameters.AddWithValue("id", projectId);
+                Assert.Equal(1, await stale.ExecuteNonQueryAsync(token));
+            }
+            async Task<(HttpStatusCode Status, JsonObject? Body)> SaveAsync(string name, string[] selection)
+            {
+                using var response = await client.PutAsJsonAsync($"/api/projects/{projectId}", new
+                {
+                    revision,
+                    name,
+                    defaultAgentId = agent,
+                    language = new { packs = selection, formatOnEdit = false }
+                }, token);
+                var body = await response.Content.ReadFromJsonAsync<JsonObject>(token);
+                if (response.IsSuccessStatusCode) revision = body!["revision"]!.GetValue<long>();
+                return (response.StatusCode, body);
+            }
+            var renamed = await SaveAsync("Languages renamed", ["fake", "retired"]);
+            Assert.Equal(HttpStatusCode.OK, renamed.Status);
+            Assert.Equal(["fake", "retired"], renamed.Body!["language"]!["packs"]!.AsArray().Select(item => item!.GetValue<string>()));
+            Assert.Equal(HttpStatusCode.BadRequest, (await SaveAsync("Languages renamed", ["fake", "retired", "nope"])).Status);
+            var deselected = await SaveAsync("Languages renamed", ["fake"]);
+            Assert.Equal(HttpStatusCode.OK, deselected.Status);
+            Assert.Equal(["fake"], deselected.Body!["language"]!["packs"]!.AsArray().Select(item => item!.GetValue<string>()));
+            Assert.Equal(HttpStatusCode.BadRequest, (await SaveAsync("Languages renamed", ["fake", "retired"])).Status);
+            Assert.Equal(HttpStatusCode.OK, (await SaveAsync("Languages renamed", [])).Status);
             await using (var connection = new NpgsqlConnection(ConnectionString))
             {
                 await connection.OpenAsync(token);

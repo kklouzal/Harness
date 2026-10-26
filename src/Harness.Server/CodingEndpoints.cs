@@ -125,19 +125,22 @@ internal static class CodingEndpoints
         language = new { packs = project.Language?.Packs, formatOnEdit = project.Language?.FormatOnEdit }
     };
 
-    // Pack ids this server offers or has installed; at most 16, each once.
+    // Pack ids this server offers or has installed, or that the project's saved selection already
+    // names (a pack the server stopped offering stays selectable-away and never blocks an
+    // unrelated save, such as an SMB credential replacement); at most 16, each once.
     private static bool ValidLanguage(ProjectLanguageRequest? request, LanguagePackManager packs, out ProjectLanguageSettings? settings,
-        out string? error)
+        out string? error, IReadOnlyCollection<string>? saved = null)
     {
         settings = null;
         error = null;
         if (request is null) return true;
         if (request.Packs is { } ids)
         {
-            var known = packs.Catalog.Packs.Select(pack => pack.Manifest.Id).Concat(packs.Installed.Select(pack => pack.Id)).ToHashSet(StringComparer.Ordinal);
+            var known = packs.Catalog.Packs.Select(pack => pack.Manifest.Id).Concat(packs.Installed.Select(pack => pack.Id))
+                .Concat(saved ?? []).ToHashSet(StringComparer.Ordinal);
             if (ids.Length > 16 || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length || ids.Any(id => id is null || !known.Contains(id)))
             {
-                error = "language.packs lists at most 16 distinct language-pack ids this server offers (see /api/language-packs), or is null for all installed packs.";
+                error = "language.packs lists at most 16 distinct language-pack ids this server offers (see /api/language-packs) or the project already selects, or is null for all installed packs.";
                 return false;
             }
         }
@@ -258,7 +261,6 @@ internal static class CodingEndpoints
     private static Task<IResult> UpdateProjectAsync(Guid projectId, UpdateProjectRequest request, CodingService service,
         CurrentIdentity identity, LanguagePackManager packs, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
-        if (!ValidLanguage(request.Language, packs, out var language, out var languageError)) return Invalid(languageError!);
         if (request.Revision is not > 0) return Invalid("revision must be the project's current positive revision.");
         var name = request.Name?.Trim();
         if (string.IsNullOrEmpty(name) || name.Length > CodingSchema.MaximumProjectNameLength || !TextBounds.IsPersistable(name))
@@ -268,6 +270,8 @@ internal static class CodingEndpoints
         if (quota is < 1024 * 1024 or > 1L << 50) return Invalid("softQuotaBytes must be between 1 MiB and 1 PiB.");
         var current = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
         if (current is null) return Results.NotFound();
+        if (!ValidLanguage(request.Language, packs, out var language, out var languageError, current.Language?.Packs))
+            return Invalid(languageError!);
         // A project's storage is fixed at creation (docs/remote-storage.md): moving a repository,
         // its worktrees and caches between storages is not done in place. Repeating the current
         // settings is accepted, so a settings form can send them back unchanged.
