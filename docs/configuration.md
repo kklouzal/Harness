@@ -37,6 +37,7 @@
 | `Embeddings:Dimensions` | `HARNESS_EMBEDDINGS_DIMENSIONS` | exact model output dimensions, integer 1–4096 |
 | `Embeddings:RequestTimeoutSeconds` | `HARNESS_EMBEDDINGS_TIMEOUT_SECONDS` | embedding request timeout, integer 1–900 |
 | `Workspaces:RootPath` | fixed to `/var/lib/harness/workspaces` in Compose | required absolute, non-filesystem-root directory; an operator-configured root symlink is accepted, but UUID-derived agent directories may not be symlinks |
+| `Tools:RootPath` | `/var/lib/harness/tools` (Compose and Kubernetes set it explicitly) | absolute; the server-writable language-pack tools volume, mounted read-only into the execution sidecar at `/opt/harness-tools`. Missing or unwritable, installs are refused and the rest of Harness runs. See [Language packs](language-packs.md). |
 | `WebPush:PublicKey` | `HARNESS_WEB_PUSH_PUBLIC_KEY` | optional URL-safe base64 VAPID P-256 public key; configure all three Web Push values together |
 | `WebPush:PrivateKey` | `HARNESS_WEB_PUSH_PRIVATE_KEY` | matching URL-safe base64 32-byte VAPID private scalar; server-only secret |
 | `WebPush:Subject` | `HARNESS_WEB_PUSH_SUBJECT` | absolute `https:` or `mailto:` VAPID contact URI |

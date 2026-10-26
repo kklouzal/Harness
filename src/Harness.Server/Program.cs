@@ -253,6 +253,16 @@ builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
 builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
 builder.Services.AddSingleton<GitRunnerClient>();
+builder.Services.AddSingleton(_ => LanguagePackCatalog.LoadShipped());
+builder.Services.AddSingleton(sp => new LanguagePackStore(sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres")
+    ?? throw new InvalidOperationException("Language packs require the PostgreSQL connection string.")));
+builder.Services.AddSingleton(sp => new LanguagePackInstaller(
+    LanguagePackFiles.FromConfiguration(sp.GetRequiredService<IConfiguration>()),
+    new LanguagePackDownloader(LanguagePackDownloader.CreateTransport())));
+builder.Services.AddSingleton<LanguagePackManager>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<LanguagePackManager>());
+builder.Services.AddSingleton(sp => new LanguageToolService(sp.GetRequiredService<LanguagePackManager>(),
+    sp.GetRequiredService<IExecRuntime>(), sp.GetRequiredService<CodingStore>().GetLanguageSettingsAsync));
 builder.Services.AddHostedService<ExecJobWorker>();
 // GitHub upstream and pull requests. The projects module replaces the directory default.
 builder.Services.AddSingleton<IUpstreamProjectDirectory, CodingUpstreamDirectory>();
@@ -549,6 +559,7 @@ app.MapCodexAuthenticationDiagnostics();
 app.MapChannelManagement();
 app.MapUserNotifications();
 app.MapHttpsAutomation();
+app.MapLanguagePacks();
 
 await app.RunAsync();
 

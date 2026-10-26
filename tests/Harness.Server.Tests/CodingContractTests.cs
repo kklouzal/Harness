@@ -152,6 +152,14 @@ public sealed class CodingContractTests
         var child = CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, coding with { Child = true });
         Assert.Contains(SubagentTools.SystemPrompt, child);
         Assert.DoesNotContain(GitTools.SyncName, child);
+        // Installed packs' notes are part of the stable block, bounded, in the loader's order.
+        var packs = coding with { LanguagePacks = [new("Python", "Use uv run."), new("C#", ""), new("Huge", new string('n', CodingOverlay.MaximumLanguageNotesCharacters))] };
+        var withPacks = CodingOverlay.Block(packs);
+        Assert.Equal(withPacks, CodingOverlay.Block(packs with { }));
+        Assert.Contains("- Python: Use uv run.\n- C#.\n", withPacks);
+        Assert.DoesNotContain("- Huge", withPacks);
+        Assert.EndsWith("[/Harness coding mode]", withPacks);
+        Assert.DoesNotContain("Language packs here", CodingOverlay.Block(coding));
         Assert.Equal("Agent prompt.", CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null));
         Assert.Equal("Agent prompt.\n\n" + SubagentTools.SystemPrompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, null));
     }

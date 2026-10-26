@@ -28,8 +28,13 @@ const checks = [], failures = []
 let server, browser
 
 const project = (id, name, overrides = {}) => ({ id, name, defaultBranch: 'main', defaultAgentId: agentA, defaultProviderId: null,
-  defaultModel: null, storageKind: 'local', state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3, revision: 1,
-  createdAt: stamp(0), updatedAt: stamp(0), ...overrides })
+  defaultModel: null, storageKind: 'local', state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3,
+  language: { packs: null, formatOnEdit: null }, revision: 1, createdAt: stamp(0), updatedAt: stamp(0), ...overrides })
+const languagePack = (id, language, installed) => ({ id, language, version: '2026.10.26', summary: `${language} diagnostics.`,
+  fileTypes: ['*.py'], features: { diagnostics: true, navigation: true, formatter: null, linters: [] }, requires: [], downloadBytes: 1_000,
+  components: [{ id: `${id}-server`, name: id, version: '1', licence: 'MIT', licenceUrl: 'https://example.invalid/licence',
+    sourceUrl: `https://example.invalid/${id}.tgz`, bytes: 1_000, sha256: 'a'.repeat(64) }], defaultIgnores: [], notes: '', installed,
+  operation: null, lastError: null })
 const branch = (conversationId, projectId, agentId, title, slug, overrides = {}) => ({ conversationId, projectId, agentId, title,
   branchName: `harness/${slug}`, baseCommit: sha('a'), forkedFromCheckpointId: null, status: 'active',
   worktree: { state: 'present', error: null }, mode: 'build', modeRevision: 1, syncOperation: null, lastActivityAt: stamp(5),
@@ -162,6 +167,9 @@ async function route(state, request) {
   const agentList = /^\/api\/agents\/([^/]+)\/conversations$/.exec(p)
   if (agentList) return json(state.agentConversations[agentList[1]] ?? [])
 
+  if (p === '/api/language-packs') return json({ toolsVolume: { available: true, error: null }, packs: [
+    languagePack('python', 'Python', { version: '2026.10.26', installedAt: stamp(0), current: true }), languagePack('c-cpp', 'C and C++', null)] })
+
   // Coding projects.
   if (p === '/api/projects' && method === 'GET') return json(state.projects)
   if (p === '/api/projects' && method === 'POST') {
@@ -184,7 +192,8 @@ async function route(state, request) {
       const request = body()
       if (request.revision !== current.revision) return json({ error: 'The project changed; reload it.' }, 409)
       Object.assign(current, { name: request.name, defaultAgentId: request.defaultAgentId, defaultProviderId: request.defaultProviderId,
-        defaultModel: request.defaultModel, softQuotaBytes: request.softQuotaBytes, revision: current.revision + 1 })
+        defaultModel: request.defaultModel, softQuotaBytes: request.softQuotaBytes, language: request.language ?? current.language,
+        revision: current.revision + 1 })
       return json(current)
     }
     if (!tail && method === 'DELETE') return json({ error: 'The project still has 3 conversations; delete them first.' }, 409)
@@ -542,6 +551,15 @@ try {
       await bar.getByRole('button', { name: 'Settings for Harness web' }).click()
       const dialog = page.getByRole('dialog', { name: 'Project settings' })
       await dialog.getByLabel('Name').waitFor()
+      // Language settings: a selection of the installed packs and the format switch, saved with the general settings.
+      await dialog.getByRole('radio', { name: /Only selected packs/ }).check()
+      assert.equal(await dialog.getByRole('checkbox', { name: 'Python' }).isChecked(), true)
+      assert.equal(await dialog.getByRole('checkbox', { name: /C and C\+\+/ }).count(), 0, 'only installed packs are offered')
+      await dialog.getByLabel('Format after edits').selectOption('off')
+      await dialog.getByRole('button', { name: 'Save changes' }).click()
+      await dialog.getByText('Settings saved.').waitFor()
+      const update = state.bodies.findLast(item => item.method === 'PUT' && item.path === `/api/projects/${p1}`).body
+      assert.deepEqual(update.language, { packs: ['python'], formatOnEdit: false })
       await shot('desktop-settings-general')
       await dialog.getByRole('tab', { name: 'GitHub' }).click()
       await dialog.getByText(/Token saved/).waitFor()

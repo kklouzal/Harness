@@ -13,7 +13,9 @@ import { failureText, type Loadable } from './codingHooks.ts'
 import { decodeProviderModelCatalog, providerModelLabel, type ProviderModelCatalog } from './providerSelection.ts'
 import type { ProviderRecord } from './providerRegistry.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
-import { compactByteCount, ConfirmButton, Dialog } from './AppPrimitives.tsx'
+import { ConfirmButton, Dialog } from './AppPrimitives.tsx'
+import { compactByteCount } from './byteCount.ts'
+import { readLanguagePackCatalog, type LanguagePackCatalog } from './languagePacks.ts'
 import { Icon } from './icons.tsx'
 
 // Project creation -----------------------------------------------------------------------------
@@ -106,6 +108,11 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, close }: 
           <input disabled={busy} maxLength={63} onChange={event => set({ defaultBranch: event.target.value })} spellCheck={false}
             value={draft.defaultBranch} /></label>
         <small>The read-only mirror that conversations branch from. It cannot be changed later.</small>
+        <label className="checkbox-label dialog-checkbox">
+          <input checked={draft.addDefaultIgnores} disabled={busy} onChange={event => set({ addDefaultIgnores: event.target.checked })} type="checkbox" />
+          <span><strong>Add language-pack ignores to .gitignore</strong>
+            <small>Appends the ignore patterns of the installed language packs (build outputs, caches) in the first commit.</small></span>
+        </label>
       </details>}
       {error && <p className="error" role="alert">{error}</p>}
     </form>
@@ -315,10 +322,55 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
       {catalog?.status === 'failed' && <small className="dialog-grid-wide field-error">{catalog.error} Enter the model name instead.</small>}
     </div>
     <small>New conversations use this agent and model; any agent and model can still be chosen per conversation.</small>
+    <LanguageSettings draft={draft} set={set} />
     <div className="dialog-link-row">
       <div><strong>Deny rules</strong><small>Project rules apply to every coding conversation here, with the repository’s <code>.harness/rules</code>.</small></div>
       <button className="secondary-button" onClick={openRules} type="button">Open in Settings → Rules</button>
     </div>
+  </fieldset>
+}
+
+/** docs/language-packs.md#project-settings: which installed packs apply here and the format switch. */
+function LanguageSettings({ draft, set }: { draft: ProjectSettingsDraft; set: (change: Partial<ProjectSettingsDraft>) => void }) {
+  const [catalog, setCatalog] = useState<Loadable<LanguagePackCatalog>>({ status: 'loading' })
+  useEffect(() => {
+    const controller = new AbortController()
+    api<unknown>('/api/language-packs', { signal: controller.signal })
+      .then(value => setCatalog({ status: 'loaded', value: readLanguagePackCatalog(value) }))
+      .catch(failure => { if (!controller.signal.aborted) setCatalog({ status: 'failed', error: failureText(failure, 'Language packs could not be listed.') }) })
+    return () => controller.abort()
+  }, [])
+  const packs = catalog.status === 'loaded' ? catalog.value.packs : []
+  const installed = packs.filter(pack => pack.installed !== null).map(pack => pack.id)
+  const selected = draft.languagePacks
+  const choices = [...new Set([...installed, ...selected ?? []])].sort()
+  const label = (id: string) => packs.find(pack => pack.id === id)?.language ?? id
+  const toggle = (id: string, on: boolean) =>
+    set({ languagePacks: [...new Set([...(selected ?? []).filter(item => item !== id), ...on ? [id] : []])].sort() })
+  return <fieldset className="choice-group">
+    <legend>Language packs</legend>
+    <label className="choice-card">
+      <input checked={selected === null} name="project-language-packs" onChange={() => set({ languagePacks: null })} type="radio" />
+      <span><strong>Every installed pack</strong>
+        <small>Diagnostics after edits, code navigation and formatting from all packs in Settings → Language packs.</small></span>
+    </label>
+    <label className="choice-card">
+      <input checked={selected !== null} name="project-language-packs" onChange={() => set({ languagePacks: [...installed].sort() })} type="radio" />
+      <span><strong>Only selected packs</strong><small>Other packs give this project no diagnostics, navigation or formatting.</small></span>
+    </label>
+    {selected !== null && (choices.length === 0
+      ? <small>{catalog.status === 'loading' ? 'Loading language packs…' : 'No language pack is installed.'}</small>
+      : choices.map(id => <label className="checkbox-label dialog-checkbox" key={id}>
+        <input checked={selected.includes(id)} onChange={event => toggle(id, event.target.checked)} type="checkbox" />
+        <span><strong>{label(id)}</strong>{!installed.includes(id) && catalog.status === 'loaded' && <small>Not installed</small>}</span>
+      </label>))}
+    {catalog.status === 'failed' && <small className="field-error">{catalog.error}</small>}
+    <label>Format after edits
+      <select onChange={event => set({ formatOnEdit: event.target.value as ProjectSettingsDraft['formatOnEdit'] })} value={draft.formatOnEdit}>
+        <option value="file">As the repository’s .harness/format.json says</option>
+        <option value="on">Always, with each pack’s formatter</option>
+        <option value="off">Never</option>
+      </select></label>
   </fieldset>
 }
 

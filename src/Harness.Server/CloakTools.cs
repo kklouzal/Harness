@@ -179,7 +179,7 @@ internal static class CloakTools
 // A boundary snapshot of the actual conversation's binding. Children use their
 // own conversation ID; a parent's channel is never inherited implicitly.
 internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService? cloak,
-    Guid ownerUserId, Guid conversationId)
+    Guid ownerUserId, Guid conversationId, Func<CancellationToken, Task<bool>>? languagePacksInstalled = null)
 {
     internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false);
 
@@ -189,7 +189,8 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     internal async Task<bool> RefreshAsync(CancellationToken cancellationToken)
     {
         var bound = cloak is not null && await cloak.IsBoundAsync(ownerUserId, conversationId, cancellationToken);
-        var next = HarnessToolCatalog.ForConversation(isSubagent, bound, Coding);
+        var language = languagePacksInstalled is not null && await languagePacksInstalled(cancellationToken);
+        var next = HarnessToolCatalog.ForConversation(isSubagent, bound, Coding, language);
         var changed = !ReferenceEquals(Tools, next);
         Tools = next;
         return changed;
@@ -202,7 +203,8 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
         Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         HarnessToolCatalog.ForConversation(isSubagent,
             (await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken)).Count > 0,
-            await CodingStore.IsCodingConversationAsync(connectionString, conversationId, cancellationToken));
+            await CodingStore.IsCodingConversationAsync(connectionString, conversationId, cancellationToken),
+            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken));
 }
 
 internal sealed class ConversationRuntimeSystemMessage(IProviderRuntimeSystemMessageCapability inner,

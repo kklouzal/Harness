@@ -2,6 +2,7 @@ import { ChannelSettings, type ChannelSettingsView } from './ChannelsView.tsx'
 import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
+import { LanguagePackSettings } from './LanguagePackSettings.tsx'
 import { RulesSettings } from './RulesSettings.tsx'
 import { CommandTemplateSettings } from './CommandTemplateSettings.tsx'
 import { SkillModeSettings } from './SkillModeSettings.tsx'
@@ -29,8 +30,8 @@ import {
   WorkspaceSurfaceHeader,
   ConfirmButton,
   CountBadge,
-  compactByteCount,
 } from './AppPrimitives.tsx'
+import { compactByteCount } from './byteCount.ts'
 import type { SettingsController } from './SettingsWorkspace.tsx'
 
 /** Lazily loaded configuration surfaces share exactly one channel owner. */
@@ -97,6 +98,10 @@ function SettingsRail({ settings, channelSettings }: { settings: SettingsControl
       </button>
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'commands' ? 'true' : undefined} onClick={() => openSettingsSection('commands')} type="button">
         <span><strong>Commands</strong><small>Slash-command templates</small></span>
+        <span className="row-arrow" aria-hidden="true">›</span>
+      </button>
+      <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'language-packs' ? 'true' : undefined} onClick={() => openSettingsSection('language-packs')} type="button">
+        <span><strong>Language packs</strong><small>Language servers and toolchains</small></span>
         <span className="row-arrow" aria-hidden="true">›</span>
       </button>
       <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'storage' ? 'true' : undefined} onClick={() => openSettingsSection('storage')} type="button">
@@ -192,6 +197,7 @@ function SettingsContent({ settings, channelSettings }: { settings: SettingsCont
         </>}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && channelSettings.detail}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'web-search' && <WebSearchSettings />}
+        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'language-packs' && <LanguagePackSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'rules' && <RulesSettings agents={settings.agents}
           clearProjectFilter={settings.clearRulesProjectFilter} projectFilter={settings.rulesProjectFilter} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'commands' && <CommandTemplateSettings />}

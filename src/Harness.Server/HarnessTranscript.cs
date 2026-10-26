@@ -174,38 +174,28 @@ internal static class HarnessToolCatalog
                 ? tool with { Description = AskUserTool.ChildDescription }
                 : tool).ToArray());
 
-    // Known definitions support schema admission without advertising channel or
-    // coding capabilities to conversations that do not currently have them.
+    // Known definitions support schema admission without advertising channel, coding or
+    // language capabilities to conversations that do not currently have them.
     internal static readonly IReadOnlyList<HarnessToolDefinition> KnownTools =
-        Array.AsReadOnly(All.Concat(GitTools.Definitions).Concat(CloakTools.Definitions).ToArray());
+        Array.AsReadOnly(All.Concat(GitTools.Definitions).Concat(CloakTools.Definitions).Concat(LanguageTools.Definitions).ToArray());
 
-    // Coding overlay (GAP-REPORT §3.1): a coding conversation adds the git tools after the
-    // base catalogue; a child shares its parent's branch and receives git_inspect only.
-    private static readonly IReadOnlyList<HarnessToolDefinition> CloakForegroundTools =
-        Array.AsReadOnly(All.Concat(CloakTools.Definitions).ToArray());
-    private static readonly IReadOnlyList<HarnessToolDefinition> CloakChildTools =
-        Array.AsReadOnly(ChildTools.Concat(CloakTools.Definitions).ToArray());
-    private static readonly IReadOnlyList<HarnessToolDefinition> CodingTools =
-        Array.AsReadOnly(All.Concat(GitTools.Definitions).ToArray());
-    private static readonly IReadOnlyList<HarnessToolDefinition> CodingChildTools =
-        Array.AsReadOnly(ChildTools.Concat(GitTools.ChildDefinitions).ToArray());
-    private static readonly IReadOnlyList<HarnessToolDefinition> CodingCloakTools =
-        Array.AsReadOnly(CodingTools.Concat(CloakTools.Definitions).ToArray());
-    private static readonly IReadOnlyList<HarnessToolDefinition> CodingCloakChildTools =
-        Array.AsReadOnly(CodingChildTools.Concat(CloakTools.Definitions).ToArray());
+    // One stable list per (role, Cloak binding, coding conversation, language packs installed):
+    // the role's catalogue, then git tools (coding overlay, GAP-REPORT §3.1; a child shares its
+    // parent's branch and receives git_inspect only), Cloak tools, then language tools.
+    private static readonly IReadOnlyList<HarnessToolDefinition>[] Conversations =
+        Enumerable.Range(0, 16).Select(index => Combine((index & 8) != 0, (index & 4) != 0, (index & 2) != 0, (index & 1) != 0)).ToArray();
 
-    internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool coding = false) =>
-        (isSubagent, cloakBound, coding) switch
-        {
-            (true, true, true) => CodingCloakChildTools,
-            (true, false, true) => CodingChildTools,
-            (false, true, true) => CodingCloakTools,
-            (false, false, true) => CodingTools,
-            (true, true, false) => CloakChildTools,
-            (true, false, false) => ChildTools,
-            (false, true, false) => CloakForegroundTools,
-            _ => All
-        };
+    private static IReadOnlyList<HarnessToolDefinition> Combine(bool child, bool cloak, bool coding, bool language) =>
+        !cloak && !coding && !language
+            ? child ? ChildTools : All
+            : Array.AsReadOnly((child ? ChildTools : All)
+                .Concat(coding ? child ? GitTools.ChildDefinitions : GitTools.Definitions : [])
+                .Concat(cloak ? CloakTools.Definitions : [])
+                .Concat(language ? LanguageTools.Definitions : []).ToArray());
+
+    internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool coding = false,
+        bool languageTools = false) =>
+        Conversations[(isSubagent ? 8 : 0) + (cloakBound ? 4 : 0) + (coding ? 2 : 0) + (languageTools ? 1 : 0)];
 
     internal static string ContinuationFingerprint(
         ProviderConfig provider,

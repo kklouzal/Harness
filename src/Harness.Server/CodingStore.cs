@@ -328,10 +328,17 @@ internal sealed record CodingProject(
     Guid Id, Guid OwnerUserId, string Name, string DefaultBranch, Guid? DefaultAgentId, Guid? DefaultProviderId,
     string? DefaultModel, string StorageKind, string State, string? MainCommit, long SoftQuotaBytes,
     long Revision, DateTime CreatedAt, DateTime UpdatedAt,
-    Harness.Storage.RemoteStorageSettings? Storage = null, Harness.Storage.GitCompatibilityReport? StorageCompatibility = null)
+    Harness.Storage.RemoteStorageSettings? Storage = null, Harness.Storage.GitCompatibilityReport? StorageCompatibility = null,
+    ProjectLanguageSettings? Language = null)
 {
     internal bool IsRemote => Storage is not null;
 }
+
+/// <summary>
+/// A project's language-pack settings (docs/language-packs.md#project-settings): <c>Packs</c> null =
+/// every installed pack applies; <c>FormatOnEdit</c> null = the root's <c>.harness/format.json</c> decides.
+/// </summary>
+internal sealed record ProjectLanguageSettings(IReadOnlyList<string>? Packs, bool? FormatOnEdit);
 
 /// <summary>One branch/worktree record joined with its live conversation state (when the conversation exists).</summary>
 internal sealed record CodingBranch(
@@ -408,7 +415,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     private const string ProjectColumns = """
         p.id, p.owner_user_id, p.name, p.default_branch, p.default_agent_id, p.default_provider_id, p.default_model,
         p.storage_kind, p.state, p.main_commit, p.soft_quota_bytes, p.revision, p.created_at, p.updated_at,
-        p.storage_settings::text, p.storage_compatibility::text
+        p.storage_settings::text, p.storage_compatibility::text, p.language_packs, p.format_on_edit
         """;
 
     private const string BranchColumns = """
@@ -640,12 +647,15 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// <summary>Applies the settings; <paramref name="expectedRevision"/> guards against lost updates.</summary>
     internal async Task<CodingProject?> UpdateProjectAsync(Guid ownerUserId, Guid projectId, long expectedRevision,
         string name, Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, long softQuotaBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, ProjectLanguageSettings? language = null)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand($"""
             UPDATE projects p SET name = @name, default_agent_id = @agent, default_provider_id = @provider,
-                default_model = @model, soft_quota_bytes = @quota, revision = p.revision + 1, updated_at = clock_timestamp()
+                default_model = @model, soft_quota_bytes = @quota,
+                language_packs = CASE WHEN @set_language THEN @language_packs ELSE p.language_packs END,
+                format_on_edit = CASE WHEN @set_language THEN @format_on_edit ELSE p.format_on_edit END,
+                revision = p.revision + 1, updated_at = clock_timestamp()
             WHERE p.id = @id AND p.owner_user_id = @owner AND p.revision = @revision
               AND (@agent IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner))
               AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND owner_user_id = @owner))
@@ -659,6 +669,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.Add(new NpgsqlParameter("provider", NpgsqlDbType.Uuid) { Value = (object?)defaultProviderId ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("model", NpgsqlDbType.Text) { Value = (object?)defaultModel ?? DBNull.Value });
         command.Parameters.AddWithValue("quota", softQuotaBytes);
+        AddLanguage(command, language);
         try
         {
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -1417,6 +1428,40 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     // Readers ------------------------------------------------------------------------------------
 
+    private static void AddLanguage(NpgsqlCommand command, ProjectLanguageSettings? language)
+    {
+        command.Parameters.AddWithValue("set_language", language is not null);
+        command.Parameters.Add(new NpgsqlParameter("language_packs", NpgsqlDbType.Array | NpgsqlDbType.Text)
+        { Value = (object?)language?.Packs?.ToArray() ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("format_on_edit", NpgsqlDbType.Boolean)
+        { Value = (object?)language?.FormatOnEdit ?? DBNull.Value });
+    }
+
+    /// <summary>Sets a project's language settings during creation (no revision change).</summary>
+    internal async Task SetLanguageSettingsAsync(Guid projectId, ProjectLanguageSettings language, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE projects SET language_packs = @language_packs, format_on_edit = @format_on_edit WHERE id = @id AND @set_language;",
+            connection);
+        command.Parameters.AddWithValue("id", projectId);
+        AddLanguage(command, language);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>The language settings of a project, or null when it does not exist.</summary>
+    internal async Task<ProjectLanguageSettings?> GetLanguageSettingsAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT language_packs, format_on_edit FROM projects WHERE id = @id;", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new ProjectLanguageSettings(reader.IsDBNull(0) ? null : reader.GetFieldValue<string[]>(0),
+                reader.IsDBNull(1) ? null : reader.GetBoolean(1))
+            : null;
+    }
+
     private static CodingProject ReadProject(NpgsqlDataReader reader, int offset) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetString(offset + 2), reader.GetString(offset + 3),
         reader.IsDBNull(offset + 4) ? null : reader.GetGuid(offset + 4),
@@ -1429,7 +1474,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         reader.IsDBNull(offset + 14) ? null
             : JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(reader.GetString(offset + 14), StorageJson),
         reader.IsDBNull(offset + 15) ? null
-            : JsonSerializer.Deserialize<Harness.Storage.GitCompatibilityReport>(reader.GetString(offset + 15), StorageJson));
+            : JsonSerializer.Deserialize<Harness.Storage.GitCompatibilityReport>(reader.GetString(offset + 15), StorageJson),
+        new ProjectLanguageSettings(reader.IsDBNull(offset + 16) ? null : reader.GetFieldValue<string[]>(offset + 16),
+            reader.IsDBNull(offset + 17) ? null : reader.GetBoolean(offset + 17)));
 
     internal static readonly JsonSerializerOptions StorageJson = new(JsonSerializerDefaults.Web);
 

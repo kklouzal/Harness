@@ -71,14 +71,31 @@ export type CodingProject = {
   state: 'creating' | 'ready'
   mainCommit: string | null
   softQuotaBytes: number
+  language: ProjectLanguage
   revision: number
   createdAt: string
   updatedAt: string
 }
 
+/** docs/language-packs.md#project-settings: `packs` null = every installed pack; `formatOnEdit`
+ * null = the repository's .harness/format.json decides. */
+export type ProjectLanguage = { packs: string[] | null; formatOnEdit: boolean | null }
+export const MAX_PROJECT_LANGUAGE_PACKS = 16
+const LANGUAGE_PACK_ID = /^[a-z][a-z0-9-]{0,31}$/
+
+function decodeProjectLanguage(value: unknown): ProjectLanguage | null {
+  if (!isRecord(value) || !(value.formatOnEdit === null || typeof value.formatOnEdit === 'boolean')) return null
+  const packs = value.packs
+  if (packs === null) return { packs: null, formatOnEdit: value.formatOnEdit }
+  if (!Array.isArray(packs) || packs.length > MAX_PROJECT_LANGUAGE_PACKS || new Set(packs).size !== packs.length
+    || !packs.every(id => typeof id === 'string' && LANGUAGE_PACK_ID.test(id))) return null
+  return { packs: [...packs as string[]], formatOnEdit: value.formatOnEdit }
+}
+
 export function decodeProject(value: unknown): CodingProject {
   const label = 'The project'
-  if (!isRecord(value) || !isId(value.id) || !isText(value.name, MAX_PROJECT_NAME_LENGTH)
+  const language = isRecord(value) ? decodeProjectLanguage(value.language) : null
+  if (!isRecord(value) || language === null || !isId(value.id) || !isText(value.name, MAX_PROJECT_NAME_LENGTH)
     || typeof value.defaultBranch !== 'string' || !DEFAULT_BRANCH_PATTERN.test(value.defaultBranch)
     || !optionalId(value.defaultAgentId) || !optionalId(value.defaultProviderId) || !optionalText(value.defaultModel, 500)
     || (value.defaultModel !== null && value.defaultProviderId === null)
@@ -90,7 +107,7 @@ export function decodeProject(value: unknown): CodingProject {
   return {
     id: value.id, name: value.name, defaultBranch: value.defaultBranch, defaultAgentId: value.defaultAgentId,
     defaultProviderId: value.defaultProviderId, defaultModel: value.defaultModel, storageKind: value.storageKind,
-    state: value.state, mainCommit: value.mainCommit, softQuotaBytes: value.softQuotaBytes as number,
+    state: value.state, mainCommit: value.mainCommit, softQuotaBytes: value.softQuotaBytes as number, language,
     revision: value.revision as number, createdAt: value.createdAt, updatedAt: value.updatedAt,
   }
 }
@@ -134,11 +151,13 @@ export type ProjectDraft = {
   cloneToken: string
   defaultBranch: string
   defaultAgentId: string
+  /** Append the installed language packs' ignore patterns to the new repository's .gitignore. */
+  addDefaultIgnores: boolean
 }
 
 export const emptyProjectDraft = (agentId: string): ProjectDraft => ({
   name: '', source: 'empty', importAgentId: agentId, importPath: '', cloneUrl: '', cloneToken: '', defaultBranch: 'main',
-  defaultAgentId: agentId,
+  defaultAgentId: agentId, addDefaultIgnores: false,
 })
 
 /** POST /api/projects. Field errors name the field the server would reject. A clone takes the
@@ -152,7 +171,7 @@ export function projectCreateBody(draft: ProjectDraft) {
     throw new Error('The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”.')
   if (draft.defaultAgentId !== '' && !isId(draft.defaultAgentId)) throw new Error('Choose a listed default agent.')
   const body: { name: string; defaultBranch?: string; defaultAgentId: string | null; import?: { agentId: string; path: string };
-    clone?: { url: string; token?: string } } = { name, defaultAgentId: draft.defaultAgentId === '' ? null : draft.defaultAgentId }
+    clone?: { url: string; token?: string }; addDefaultIgnores?: true } = { name, defaultAgentId: draft.defaultAgentId === '' ? null : draft.defaultAgentId }
   if (draft.source === 'clone') {
     const url = draft.cloneUrl.trim()
     if (!githubUrl.test(url)) throw new Error('Enter the repository as https://github.com/OWNER/REPOSITORY.')
@@ -162,6 +181,7 @@ export function projectCreateBody(draft: ProjectDraft) {
     return body
   }
   body.defaultBranch = defaultBranch
+  if (draft.addDefaultIgnores) body.addDefaultIgnores = true
   if (draft.source === 'import') {
     if (!isId(draft.importAgentId)) throw new Error('Choose the agent whose workspace is copied.')
     const path = draft.importPath.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
@@ -178,11 +198,16 @@ export type ProjectSettingsDraft = {
   defaultProviderId: string
   defaultModel: string
   softQuotaGiB: string
+  /** Sorted pack ids, or null for every installed pack. */
+  languagePacks: string[] | null
+  formatOnEdit: 'file' | 'on' | 'off'
 }
 
 export const projectSettingsDraft = (project: CodingProject): ProjectSettingsDraft => ({
   name: project.name, defaultAgentId: project.defaultAgentId ?? '', defaultProviderId: project.defaultProviderId ?? '',
   defaultModel: project.defaultModel ?? '', softQuotaGiB: formatGiB(project.softQuotaBytes),
+  languagePacks: project.language.packs === null ? null : [...project.language.packs].sort(),
+  formatOnEdit: project.language.formatOnEdit === null ? 'file' : project.language.formatOnEdit ? 'on' : 'off',
 })
 
 const GIB = 1024 ** 3
@@ -201,9 +226,12 @@ export function projectUpdateBody(draft: ProjectSettingsDraft, revision: number)
   const quota = Math.round(gib * GIB)
   if (draft.softQuotaGiB.trim() === '' || !Number.isFinite(gib) || quota < MIN_SOFT_QUOTA_BYTES || quota > MAX_SOFT_QUOTA_BYTES)
     throw new Error('The soft quota must be from 0.001 GiB to 1,048,576 GiB.')
+  if (draft.languagePacks !== null && draft.languagePacks.length > MAX_PROJECT_LANGUAGE_PACKS)
+    throw new Error(`Select at most ${MAX_PROJECT_LANGUAGE_PACKS} language packs.`)
   return {
     revision, name, defaultAgentId: draft.defaultAgentId || null, defaultProviderId: draft.defaultProviderId || null,
     defaultModel: model === '' ? null : model, softQuotaBytes: quota,
+    language: { packs: draft.languagePacks, formatOnEdit: draft.formatOnEdit === 'file' ? null : draft.formatOnEdit === 'on' },
   }
 }
 

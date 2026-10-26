@@ -14,7 +14,7 @@ const stamp = '2026-10-26T10:00:00.123456Z'
 const project = (overrides: Record<string, unknown> = {}) => ({
   id: id(1), name: 'Harness', defaultBranch: 'main', defaultAgentId: id(2), defaultProviderId: null, defaultModel: null,
   storageKind: 'local', state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3, revision: 3,
-  createdAt: stamp, updatedAt: stamp, ...overrides,
+  language: { packs: null, formatOnEdit: null }, createdAt: stamp, updatedAt: stamp, ...overrides,
 })
 const branch = (overrides: Record<string, unknown> = {}) => ({
   conversationId: id(10), projectId: id(1), agentId: id(2), title: 'Add tests', branchName: 'harness/add-tests-0000',
@@ -40,8 +40,11 @@ test('projects decode with their invariants', () => {
   assert.throws(() => decodeProjects([project(), project()]), /invalid/)
   for (const change of [{ state: 'ready', mainCommit: null }, { state: 'creating' }, { storageKind: 'nfs' }, { defaultBranch: '-x' },
     { defaultModel: 'gpt', defaultProviderId: null }, { name: '' }, { name: 'x'.repeat(101) }, { revision: 0 }, { softQuotaBytes: 0 },
-    { createdAt: 'yesterday' }, { id: 'project' }])
+    { createdAt: 'yesterday' }, { id: 'project' }, { language: null }, { language: { packs: ['Python'], formatOnEdit: null } },
+    { language: { packs: ['python', 'python'], formatOnEdit: null } }, { language: { packs: null, formatOnEdit: 'yes' } },
+    { language: { packs: Array.from({ length: 17 }, (_, index) => `p${index}`), formatOnEdit: null } }])
     assert.throws(() => decodeProject(project(change)), JSON.stringify(change))
+  assert.deepEqual(decodeProject(project({ language: { packs: ['python'], formatOnEdit: true } })).language, { packs: ['python'], formatOnEdit: true })
 })
 
 test('project creation reports the copy', () => {
@@ -62,6 +65,9 @@ test('project create bodies validate the source and branch', () => {
   assert.throws(() => projectCreateBody({ ...draft, defaultBranch: 'feature/x' }), /simple branch/)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importPath: 'a/../b' }), /relative path/)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importAgentId: '' }), /agent/)
+  assert.equal(projectCreateBody({ ...draft, addDefaultIgnores: true }).addDefaultIgnores, true)
+  assert.equal('addDefaultIgnores' in projectCreateBody(draft), false)
+  assert.equal('addDefaultIgnores' in projectCreateBody({ ...draft, source: 'clone', cloneUrl: 'https://github.com/a/b', addDefaultIgnores: true }), false)
 })
 
 test('a clone names its repository, sends a token only when given, and takes the repository default branch', () => {
@@ -78,7 +84,12 @@ test('project updates replace the editable settings at a revision', () => {
   const draft = projectSettingsDraft(decodeProject(project()))
   assert.equal(draft.softQuotaGiB, '10')
   assert.deepEqual(projectUpdateBody({ ...draft, defaultProviderId: id(4), defaultModel: ' m ' }, 3), {
-    revision: 3, name: 'Harness', defaultAgentId: id(2), defaultProviderId: id(4), defaultModel: 'm', softQuotaBytes: 10 * 1024 ** 3 })
+    revision: 3, name: 'Harness', defaultAgentId: id(2), defaultProviderId: id(4), defaultModel: 'm', softQuotaBytes: 10 * 1024 ** 3,
+    language: { packs: null, formatOnEdit: null } })
+  const selected = projectSettingsDraft(decodeProject(project({ language: { packs: ['typescript', 'python'], formatOnEdit: false } })))
+  assert.deepEqual([selected.languagePacks, selected.formatOnEdit], [['python', 'typescript'], 'off'])
+  assert.deepEqual(projectUpdateBody({ ...selected, formatOnEdit: 'on' }, 3).language, { packs: ['python', 'typescript'], formatOnEdit: true })
+  assert.throws(() => projectUpdateBody({ ...selected, languagePacks: Array.from({ length: 17 }, (_, index) => `p${index}`) }, 3), /at most 16/)
   assert.throws(() => projectUpdateBody({ ...draft, defaultModel: 'm' }, 3), /provider/)
   assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: '0' }, 3), /quota/)
   assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: 'ten' }, 3), /quota/)

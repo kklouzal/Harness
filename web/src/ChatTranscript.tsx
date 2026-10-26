@@ -16,9 +16,9 @@ import {
   UserQuestionCard,
   assistantInitial,
   attachmentKindLabel,
-  compactByteCount,
   useLoadedContent,
 } from './AppPrimitives.tsx'
+import { compactByteCount } from './byteCount.ts'
 
 export type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
 export type QuestionTool = ToolExecution & { question: NonNullable<ToolExecution['question']> }

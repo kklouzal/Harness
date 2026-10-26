@@ -92,7 +92,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 }
                 if (step == 2)
                 {
-                    Assert.Same(HarnessToolCatalog.ForConversation(false, true), request.Tools);
+                    Assert.Same(HarnessToolCatalog.ForConversation(false, true, false), request.Tools);
                     return Task.FromResult(new HarnessTurnResult(null, null, null, null,
                         [new("capture", CloakTools.CaptureName, CaptureArguments())], new(null, null, null), HarnessFinishReason.ToolCalls));
                 }
@@ -143,7 +143,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var service = new WorkerCloakTools { Bound = true };
             var executor = new DelegateTurnExecutor(async (_, request, token) =>
             {
-                Assert.Same(HarnessToolCatalog.ForConversation(false, true), request.Tools);
+                Assert.Same(HarnessToolCatalog.ForConversation(false, true, false), request.Tools);
                 var lookup = await request.OrderedToolCallback!(new(new("lookup", CloakTools.UserName, "{\"query\":\"Alice\"}"), []), token);
                 Assert.True(lookup.Success);
                 service.Bound = false;

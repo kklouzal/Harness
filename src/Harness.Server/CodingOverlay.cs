@@ -3,7 +3,10 @@ using Npgsql;
 
 /// <summary>The project/branch a coding conversation (or a subagent child of one) works in.</summary>
 internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
-    bool Child);
+    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null);
+
+/// <summary>An installed language pack that applies to the project, with its toolchain notes.</summary>
+internal sealed record LanguagePackNote(string Language, string Notes);
 
 /// <summary>
 /// The coding-mode overlay (GAP-REPORT §3.1): one extra system-prompt block for coding
@@ -24,6 +27,8 @@ internal static class CodingOverlay
         return coding is null ? prompt : prompt + "\n\n" + Block(coding);
     }
 
+    internal const int MaximumLanguageNotesCharacters = 6_000;
+
     internal static string Block(CodingOverlayContext coding)
     {
         var builder = new StringBuilder(BlockOpen).Append('\n');
@@ -42,6 +47,21 @@ internal static class CodingOverlay
             .Append(" only through pull requests, which this local project does not have yet; never merge into it yourself.\n");
         builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
         builder.Append("playwright_page stays rooted at the agent workspace, not this worktree.\n");
+        // Toolchain notes live here, not in a frame: they are standing instructions that change only
+        // when a pack is installed or removed (or the project's pack selection changes), so the
+        // prompt, and the continuation fingerprint, stay stable between those owner actions.
+        if (coding.LanguagePacks is { Count: > 0 } packs)
+        {
+            builder.Append("Language packs here (file_edit/file_create report diagnostics; diagnostics and code_navigate query the language servers):\n");
+            var budget = MaximumLanguageNotesCharacters;
+            foreach (var pack in packs)
+            {
+                var line = pack.Notes.Length == 0 ? $"- {pack.Language}.\n" : $"- {pack.Language}: {pack.Notes}\n";
+                if (line.Length > budget) break;
+                budget -= line.Length;
+                builder.Append(line);
+            }
+        }
         return builder.Append(BlockClose).ToString();
     }
 
@@ -52,8 +72,10 @@ internal static class CodingOverlay
     internal static async Task<CodingOverlayContext?> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("""
-            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation
+        CodingOverlayContext? context;
+        Guid project;
+        await using (var command = new NpgsqlCommand("""
+            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation, p.id
             FROM project_branches b
             JOIN projects p ON p.id = b.project_id
             JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
@@ -61,12 +83,25 @@ internal static class CodingOverlay
                OR b.conversation_id = (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id = @conversation)
             ORDER BY (b.conversation_id = @conversation) DESC
             LIMIT 1;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4));
+            project = reader.GetGuid(5);
+        }
+        // Installed packs the project's selection admits (all of them when it has none).
+        await using var packs = new NpgsqlCommand("""
+            SELECT i.active_language, i.active_notes FROM language_pack_installations i JOIN projects p ON p.id = @project
+            WHERE i.active_version IS NOT NULL AND (p.language_packs IS NULL OR i.pack_id = ANY(p.language_packs))
+            ORDER BY i.pack_id;
             """, connection, transaction);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
-            ? new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4))
-            : null;
+        packs.Parameters.AddWithValue("project", project);
+        var notes = new List<LanguagePackNote>();
+        await using (var reader = await packs.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) notes.Add(new(reader.GetString(0), reader.GetString(1)));
+        return notes.Count == 0 ? context : context with { LanguagePacks = notes };
     }
 
     // Mode frames ----------------------------------------------------------------------------------

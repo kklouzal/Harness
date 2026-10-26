@@ -27,6 +27,7 @@ import { SkillLibraryView } from '/src/SkillLibraryView.tsx'
 import { SkillModeSettings } from '/src/SkillModeSettings.tsx'
 import { HelpView } from '/src/HelpView.tsx'
 import { WebSearchSettings } from '/src/WebSearchSettings.tsx'
+import { LanguagePackSettings } from '/src/LanguagePackSettings.tsx'
 import { RulesSettings } from '/src/RulesSettings.tsx'
 import { ConversationCompactionBubble, ToolGroupBubble, UserQuestionCard } from '/src/AppPrimitives.tsx'
 import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
@@ -58,6 +59,7 @@ const views = {
   'skill-mode': () => h(SkillModeSettings),
   help: () => h(HelpView),
   'web-search': () => h(WebSearchSettings),
+  'language-packs': () => h(LanguagePackSettings),
   rules: () => h(RulesSettings, { agents: fixture.agents }),
   question: () => h('div', { className: 'messages' }, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
     h(MaintenanceFailureNotices, { failures: fixture.failures }),
@@ -745,6 +747,37 @@ try {
       const heading = page.getByRole('heading', { name: 'Brave Web Search', exact: true })
       assert.equal(await heading.evaluate((element) => element.tagName), 'H3')
       assert.equal(await heading.evaluate((element) => element.closest('section')?.classList.contains('workspace-surface')), true)
+    })
+  })
+
+  const packComponent = (id, bytes) => ({ id, name: id, version: '1.0.0', licence: 'MIT', licenceUrl: 'https://example.invalid/licence',
+    sourceUrl: `https://example.invalid/${id}.tgz`, bytes, sha256: 'a'.repeat(64) })
+  const pack = (id, language, overrides) => ({ id, language, version: '2026.10.26', summary: `${language} diagnostics and navigation.`,
+    fileTypes: ['*.py'], features: { diagnostics: true, navigation: true, formatter: 'ruff-format', linters: ['ruff'] },
+    requires: [{ name: 'node', path: '/usr/local/bin/node' }], downloadBytes: 14_600_000, components: [packComponent(`${id}-server`, 4_226_827)],
+    defaultIgnores: ['.venv/'], notes: 'Create a virtual environment first.', installed: null, operation: null, lastError: null, ...overrides })
+  await scenario('Language packs settings', 'language-packs', {}, (request) => {
+    if (request.path === '/api/language-packs') return { json: { toolsVolume: { available: true, error: null }, packs: [
+      pack('python', 'Python', { installed: { version: '2026.10.01', installedAt: stamp, current: false } }),
+      pack('typescript', 'TypeScript and JavaScript', { fileTypes: ['*.ts', '*.tsx'], operation: { kind: 'install', version: '2026.10.26',
+        startedAt: stamp, phase: 'downloading', component: 'typescript', bytesDone: 7_300_000, bytesTotal: 14_600_000 } })] } }
+    if (request.path === '/api/language-packs/runtime') return { json: { status: 'available', error: null,
+      limits: { maxSessions: 3, memoryBudgetBytes: 1_610_612_736, idleSeconds: 600 },
+      sessions: [{ packId: 'python', packVersion: '2026.10.01', agentId, state: 'ready', rssBytes: 180_000_000, startedAt: stamp,
+        lastUsedAt: stamp, restarts: 0, openDocuments: 2, error: null }] } }
+    return null
+  }, async ({ page, check }) => {
+    await check('installed, outdated and installing packs show their state and live progress', async () => {
+      await page.getByRole('heading', { name: 'Python', exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Update Python to v2026.10.26' }).waitFor()
+      const progress = page.getByRole('progressbar', { name: 'TypeScript and JavaScript installation progress' })
+      assert.equal(await progress.evaluate((element) => element.value), 0.5)
+      await page.getByText('Language server sessions', { exact: true }).waitFor()
+    })
+    await check('the section fits a phone-width viewport without horizontal scrolling', async () => {
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.waitForTimeout(100)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
     })
   })
 
