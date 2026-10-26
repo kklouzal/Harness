@@ -156,6 +156,69 @@ function settled(result, status) {
   await assert.rejects(readFile(path.join(hostWorktree, 'pty-denied')), { code: 'ENOENT' });
   assert.equal((await close(agent, planTerminalRun)).closed, 1);
 
+  stage = 'user project terminals: window retention under worktree build/plan policies';
+  // CodingTerminalService.ShellCommand: the interactive Bash a project terminal runs.
+  const userShell = 'export HARNESS_TERMINAL_ROOT="$PWD" PS1=\'${PWD/#"$HARNESS_TERMINAL_ROOT"/.} \\$ \'; ' +
+    'exec /bin/bash --noprofile --norc -i';
+  async function userTerminal(mode) {
+    const scope = randomUUID();
+    const started = await request('/v1/interactive', {
+      action: 'start', agentId: agent, runId: scope, command: userShell, waitSeconds: 0, rows: 30, columns: 100,
+      activeSessionLimit: 1, fileFence: fence, root: worktreeRoot(mode), retention: 'window' });
+    assert.equal(started.status, 200, JSON.stringify(started.value));
+    assert.equal(started.value.status, 'running');
+    const listed = await request('/v1/interactive', { action: 'list', agentId: agent, runId: scope });
+    assert.equal(listed.value.length, 1);
+    assert.equal(listed.value[0].retention, 'window');
+    const terminal = { scope, sessionId: started.value.sessionId, offset: 0, text: '' };
+    terminal.type = async (text) => {
+      const sent = await request('/v1/interactive', { action: 'interact', agentId: agent, runId: scope,
+        sessionId: terminal.sessionId, inputHex: Buffer.from(text, 'utf8').toString('hex'), waitSeconds: 0 });
+      assert.equal(sent.status, 200, JSON.stringify(sent.value));
+      assert.equal(sent.value.status, 'running');
+      assert.equal(sent.value.output, '', 'window control replies carry no output copy');
+    };
+    terminal.until = async (pattern, attempts = 30) => {
+      for (let attempt = 0; attempt < attempts && !pattern.test(terminal.text); attempt++) {
+        const read = await request('/v1/interactive', { action: 'read', agentId: agent, runId: scope,
+          sessionId: terminal.sessionId, offset: terminal.offset, waitSeconds: 1 });
+        assert.equal(read.status, 200, JSON.stringify(read.value));
+        assert.ok(read.value.startOffset >= terminal.offset);
+        terminal.text += read.value.output;
+        terminal.offset = read.value.nextOffset;
+      }
+      assert.match(terminal.text, pattern, `terminal output ends ${JSON.stringify(terminal.text.slice(-300))}`);
+    };
+    return terminal;
+  }
+  const buildShell = await userTerminal('build');
+  await buildShell.until(/\. \$ $/);
+  await buildShell.type('printf user-made > user-made.txt; echo "home=$HOME term=$TERM"; cd .harness\r');
+  await buildShell.until(/\.\/\.harness \$ $/);
+  assert.match(buildShell.text, new RegExp(`home=${worktreePath}/\\.home term=xterm-256color`));
+  assert.equal(await readFile(path.join(hostWorktree, 'user-made.txt'), 'utf8'), 'user-made');
+  // More than the retained window: the shell keeps running and readers skip the dropped prefix.
+  await buildShell.type("head -c 3000000 /dev/zero | tr '\\0' x; echo; echo window-done\r");
+  await buildShell.until(/window-done\r\n(?:\x1b\[\?2004h)?\.\/\.harness \$ $/, 200);
+  const windowList = await request('/v1/interactive', { action: 'list', agentId: agent, runId: buildShell.scope });
+  assert.equal(windowList.value[0].status, 'running');
+  assert.ok(windowList.value[0].outputBytes > 3000000, JSON.stringify(windowList.value[0]));
+  const fromStart = await request('/v1/interactive', { action: 'read', agentId: agent, runId: buildShell.scope,
+    sessionId: buildShell.sessionId, offset: 0, waitSeconds: 0 });
+  assert.ok(fromStart.value.startOffset > 0 && windowList.value[0].outputBytes - fromStart.value.startOffset <= 1048576,
+    JSON.stringify({ startOffset: fromStart.value.startOffset, outputBytes: fromStart.value.outputBytes }));
+  assert.equal((await close(agent, buildShell.scope)).closed, 1);
+  const planShell = await userTerminal('plan');
+  await planShell.until(/\. \$ $/);
+  await planShell.type('touch plan-user.txt || echo refused-$?; touch .tmp/plan-user && echo tmp-ok\r');
+  await planShell.until(/tmp-ok\r\n(?:\x1b\[\?2004h)?\. \$ $/);
+  assert.match(planShell.text, /refused-1/);
+  await assert.rejects(readFile(path.join(hostWorktree, 'plan-user.txt')), { code: 'ENOENT' });
+  assert.equal((await close(agent, planShell.scope)).closed, 1);
+  assert.equal((await request('/v1/interactive', { action: 'start', agentId: agent, runId: planShell.scope, command: userShell,
+    waitSeconds: 0, activeSessionLimit: 1, fileFence: fence, root: worktreeRoot('plan'), retention: 'window' })).status, 409,
+    'A closed terminal scope admitted another start');
+
   stage = 'interactive lifecycle and closed-scope admission';
   const interactiveRun = randomUUID();
   const interactiveStart = {
@@ -316,6 +379,7 @@ function settled(result, status) {
       'stale-background-no-workspace-effects', 'missing-terminal-no-workspace-effects',
       'pid1-owner-descriptor-protection', 'workspace-child-dumpability', 'normal', 'exit-failure', 'timeout',
       'worktree-build-policy', 'worktree-plan-policy', 'worktree-background-logs', 'worktree-plan-terminal',
+      'user-terminal-build-window-retention', 'user-terminal-plan-read-only', 'user-terminal-closed-scope',
       'git-project-setup', 'git-worktree-commit', 'git-plan-read-only', 'git-subcommand-and-root-admission', 'scoped-close', 'unrelated-foreground', 'detached-background',
       'interactive-start-authority', 'interactive-pty-lifecycle', 'interactive-closed-scope-late-arrival',
       'interactive-startup-recovery-cutover', 'interactive-generation-fence',

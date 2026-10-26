@@ -102,6 +102,22 @@ public sealed class CommandRegistryTests : IDisposable
         Assert.Throws<InvalidOperationException>(() => Registry(new Module(many)));
     }
 
+    [Fact]
+    public void SideQuestionsAreANativeLongRunningControlCommandThatChannelsRunBesideTheirInbox()
+    {
+        var registry = Registry(BuiltIns(), new SideQuestionCommands(null!));
+        var btw = registry.FindBuiltIn("btw")!;
+        Assert.Equal((CommandKind.Control, true), (btw.Kind, btw.LongRunning));
+        Assert.Contains(new ChannelNativeCommand("btw", "Ask a side question without adding it to the conversation", "control",
+            "question", "The question to answer from this conversation"), registry.NativeChannelCommands.Commands);
+        var channels = new ChannelCommandService(registry);
+        Assert.True(channels.IsLongRunning("btw"));
+        Assert.False(channels.IsLongRunning("status"));
+        Assert.False(channels.IsLongRunning("unknown"));
+        Assert.Throws<InvalidOperationException>(() => Registry(new Module(
+            new CommandDefinition("slow", "A slow turn", CommandKind.Turn, Reply, LongRunning: true))));
+    }
+
     [Theory]
     [InlineData("/status", "status", null)]
     [InlineData("  /STATUS  ", "status", null)]

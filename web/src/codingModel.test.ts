@@ -3,7 +3,8 @@ import test from 'node:test'
 import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } from './codingApi.ts'
 import {
   branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, diffBlocks, effectiveMode,
-  groupCheckpoints, modeSwitchReducer, orderEntries, pullRequestPresentation, rewindSummary, storageUsage, type ModeSwitch,
+  groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, orderEntries, pullRequestPresentation, rewindSummary, storageUsage,
+  type ModeSwitch,
 } from './codingModel.ts'
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -66,17 +67,27 @@ test('switching to Plan with running jobs asks once, then cancels them', () => {
   state = modeSwitchReducer(state, { type: 'request', target: 'plan' })
   assert.deepEqual(state, { status: 'pending', target: 'plan', cancelRunning: false })
   assert.equal(modeSwitchReducer(state, { type: 'request', target: 'build' }), state, 'one switch at a time')
-  state = modeSwitchReducer(state, { type: 'running_jobs', jobs: [id(5), id(6)] })
-  assert.deepEqual(state, { status: 'jobs', target: 'plan', jobs: [id(5), id(6)] })
+  state = modeSwitchReducer(state, { type: 'running_jobs', jobs: [id(5), id(6)], terminals: [id(7)] })
+  assert.deepEqual(state, { status: 'jobs', target: 'plan', jobs: [id(5), id(6)], terminals: [id(7)] })
   state = modeSwitchReducer(state, { type: 'request', target: 'plan', cancelRunning: true })
   assert.deepEqual(state, { status: 'pending', target: 'plan', cancelRunning: true })
-  const refusedAgain = modeSwitchReducer(state, { type: 'running_jobs', jobs: [id(5)] })
+  const refusedAgain = modeSwitchReducer(state, { type: 'running_jobs', jobs: [id(5)], terminals: [] })
   assert.equal(refusedAgain.status, 'failed')
+  const reopened = modeSwitchReducer(state, { type: 'running_jobs', jobs: [], terminals: [id(8)] })
+  assert.deepEqual(reopened, { status: 'failed', target: 'plan', message: 'A terminal was opened meanwhile; switching was refused again.' })
   assert.deepEqual(modeSwitchReducer(state, { type: 'succeeded' }), { status: 'idle' })
-  assert.deepEqual(modeSwitchReducer({ status: 'jobs', target: 'plan', jobs: [] }, { type: 'dismiss' }), { status: 'idle' })
+  assert.deepEqual(modeSwitchReducer({ status: 'jobs', target: 'plan', jobs: [], terminals: [] }, { type: 'dismiss' }), { status: 'idle' })
   assert.deepEqual(modeSwitchReducer(modeSwitchReducer({ status: 'idle' }, { type: 'request', target: 'build' }),
     { type: 'failed', message: 'A turn is running.' }), { status: 'failed', target: 'build', message: 'A turn is running.' })
   assert.deepEqual(modeSwitchReducer({ status: 'idle' }, { type: 'succeeded' }), { status: 'idle' }, 'stale completions are ignored')
+})
+
+test('the Plan refusal names what still has write access and how it stops', () => {
+  assert.deepEqual(modeSwitchBusyText(1, 0), { description: '1 background command is still running with write access.',
+    action: 'Cancel 1 job and switch' })
+  assert.deepEqual(modeSwitchBusyText(0, 2), { description: '2 terminals are open with write access.', action: 'Close 2 terminals and switch' })
+  assert.deepEqual(modeSwitchBusyText(2, 1), { description: '2 background commands and 1 terminal still have write access.',
+    action: 'Stop them and switch' })
 })
 
 test('the pending-rewind banner names the checkpoint and scope from the server record', () => {

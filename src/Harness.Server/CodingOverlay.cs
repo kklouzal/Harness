@@ -3,7 +3,10 @@ using Npgsql;
 
 /// <summary>The project/branch a coding conversation (or a subagent child of one) works in.</summary>
 internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
-    bool Child);
+    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null);
+
+/// <summary>An installed language pack that applies to the project, with its toolchain notes.</summary>
+internal sealed record LanguagePackNote(string Language, string Notes);
 
 /// <summary>
 /// The coding-mode overlay (GAP-REPORT §3.1): one extra system-prompt block for coding
@@ -24,6 +27,8 @@ internal static class CodingOverlay
         return coding is null ? prompt : prompt + "\n\n" + Block(coding);
     }
 
+    internal const int MaximumLanguageNotesCharacters = 6_000;
+
     internal static string Block(CodingOverlayContext coding)
     {
         var builder = new StringBuilder(BlockOpen).Append('\n');
@@ -42,6 +47,21 @@ internal static class CodingOverlay
             .Append(" only through pull requests, which this local project does not have yet; never merge into it yourself.\n");
         builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
         builder.Append("playwright_page stays rooted at the agent workspace, not this worktree.\n");
+        // Toolchain notes live here, not in a frame: they are standing instructions that change only
+        // when a pack is installed or removed (or the project's pack selection changes), so the
+        // prompt, and the continuation fingerprint, stay stable between those owner actions.
+        if (coding.LanguagePacks is { Count: > 0 } packs)
+        {
+            builder.Append("Language packs here (file_edit/file_create report diagnostics; diagnostics and code_navigate query the language servers):\n");
+            var budget = MaximumLanguageNotesCharacters;
+            foreach (var pack in packs)
+            {
+                var line = pack.Notes.Length == 0 ? $"- {pack.Language}.\n" : $"- {pack.Language}: {pack.Notes}\n";
+                if (line.Length > budget) break;
+                budget -= line.Length;
+                builder.Append(line);
+            }
+        }
         return builder.Append(BlockClose).ToString();
     }
 
@@ -52,8 +72,10 @@ internal static class CodingOverlay
     internal static async Task<CodingOverlayContext?> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
         Guid conversationId, CancellationToken cancellationToken)
     {
-        await using var command = new NpgsqlCommand("""
-            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation
+        CodingOverlayContext? context;
+        Guid project;
+        await using (var command = new NpgsqlCommand("""
+            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation, p.id
             FROM project_branches b
             JOIN projects p ON p.id = b.project_id
             JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
@@ -61,12 +83,25 @@ internal static class CodingOverlay
                OR b.conversation_id = (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id = @conversation)
             ORDER BY (b.conversation_id = @conversation) DESC
             LIMIT 1;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4));
+            project = reader.GetGuid(5);
+        }
+        // Installed packs the project's selection admits (all of them when it has none).
+        await using var packs = new NpgsqlCommand("""
+            SELECT i.active_language, i.active_notes FROM language_pack_installations i JOIN projects p ON p.id = @project
+            WHERE i.active_version IS NOT NULL AND (p.language_packs IS NULL OR i.pack_id = ANY(p.language_packs))
+            ORDER BY i.pack_id;
             """, connection, transaction);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken)
-            ? new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4))
-            : null;
+        packs.Parameters.AddWithValue("project", project);
+        var notes = new List<LanguagePackNote>();
+        await using (var reader = await packs.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) notes.Add(new(reader.GetString(0), reader.GetString(1)));
+        return notes.Count == 0 ? context : context with { LanguagePacks = notes };
     }
 
     // Mode frames ----------------------------------------------------------------------------------
@@ -77,17 +112,22 @@ internal static class CodingOverlay
 
     internal sealed record FileRewindNote(Guid Id, int Sequence, string Kind, DateTime CreatedAt, int RestoredPaths);
 
+    /// <summary>Where a forked conversation's branch started: the source conversation and its checkpoint.</summary>
+    internal sealed record ForkNote(string? SourceTitle, int Sequence, string Kind, string? Label, string CommitSha);
+
     /// <summary>
     /// The coding notice due at a turn's input, or null: a mode notice when the mode differs from
     /// the last notice in this context window (no notice means Build), so Plan mode is announced
-    /// again after every compaction; plus a note for each files-only user rewind not yet noted.
+    /// again after every compaction; a note for each files-only user rewind not yet noted; and, once,
+    /// where a forked conversation started (its files come from another conversation's checkpoint
+    /// while its transcript starts empty).
     /// </summary>
     internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
-        IReadOnlyList<FileRewindNote> rewinds)
+        IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null)
     {
         var current = mode == CodingMode.Plan ? "plan" : "build";
         var modeDue = current != (lastNoticedMode ?? "build");
-        if (!modeDue && rewinds.Count == 0) return null;
+        if (!modeDue && rewinds.Count == 0 && fork is null) return null;
         var builder = new StringBuilder();
         if (modeDue && mode == CodingMode.Plan)
             builder.Append("[Harness coding notice: Plan mode]\n")
@@ -102,6 +142,17 @@ internal static class CodingOverlay
                 .Append("This conversation is now in Build mode: you may change files, run commands with write access and use ")
                 .Append("git_checkpoint and git_sync. A plan written in Plan mode is at ").Append(PlanPath(codingConversationId))
                 .Append(".\n");
+        if (fork is not null)
+        {
+            if (builder.Length == 0) builder.Append("[Harness coding notice]\n");
+            builder.Append("This conversation was forked from ")
+                .Append(fork.SourceTitle is null ? "a conversation that no longer exists"
+                    : $"the conversation \"{TextBounds.BoundDiagnostic(fork.SourceTitle, MaximumForkTitleLength)}\"")
+                .Append(" at its checkpoint ").Append(fork.Sequence).Append(" (").Append(fork.Kind)
+                .Append(fork.Label is null ? "" : ": " + fork.Label).Append(", commit ").Append(fork.CommitSha[..12])
+                .Append("). This branch and its files start from that checkpoint, but that conversation's messages are not part of ")
+                .Append("this transcript; use git_inspect (history, diff) to see what the branch already contains.\n");
+        }
         foreach (var rewind in rewinds)
         {
             if (builder.Length == 0) builder.Append("[Harness coding notice]\n");
@@ -115,6 +166,30 @@ internal static class CodingOverlay
         return Encoding.UTF8.GetByteCount(content) <= CodingSchema.MaximumFrameContentBytes
             ? content
             : throw new InvalidOperationException("Coding notice exceeded its persisted frame bound.");
+    }
+
+    private const int MaximumForkTitleLength = 200;
+
+    /// <summary>The fork note of a forked coding conversation that has not been delivered yet, or null.</summary>
+    internal static async Task<ForkNote?> PendingForkNoteAsync(string connectionString, Guid codingConversationId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT source.title, k.sequence, k.kind, k.label, k.commit_sha
+            FROM coding_conversations cc
+            JOIN project_branches b ON b.conversation_id = cc.conversation_id
+            JOIN coding_checkpoints k ON k.id = b.forked_from_checkpoint_id
+            LEFT JOIN conversations source ON source.id = k.conversation_id AND source.owner_user_id = b.owner_user_id
+            WHERE cc.conversation_id = @conversation AND cc.fork_noted_at IS NULL;
+            """, connection);
+        command.Parameters.AddWithValue("conversation", codingConversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new(reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetInt32(1), reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetString(4))
+            : null;
     }
 
     internal static async Task<IReadOnlyList<FileRewindNote>> PendingRewindNotesAsync(string connectionString,
@@ -138,13 +213,13 @@ internal static class CodingOverlay
     }
 
     /// <summary>
-    /// Records the notice at the run's durable input and marks its rewind notes delivered, in one
-    /// statement under the run's execution authority. False when the run lost authority (nothing
-    /// is then sent).
+    /// Records the notice at the run's durable input and marks its rewind notes (and the fork note,
+    /// when <paramref name="forkNoted"/>) delivered, in one statement under the run's execution
+    /// authority. False when the run lost authority (nothing is then sent).
     /// </summary>
     internal static async Task<bool> RecordFrameAsync(string connectionString, RunWorker.RunClaim claim, Guid scopeId,
         string windowKey, Guid anchorMessageId, CodingMode mode, string content, IReadOnlyList<Guid> notedRewinds,
-        CancellationToken cancellationToken)
+        bool forkNoted, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -167,6 +242,9 @@ internal static class CodingOverlay
             ), noted AS (
                 UPDATE coding_rewinds SET noted_at=clock_timestamp()
                 WHERE id=ANY(@rewinds) AND noted_at IS NULL AND EXISTS(SELECT 1 FROM recorded)
+            ), fork_noted AS (
+                UPDATE coding_conversations SET fork_noted_at=clock_timestamp()
+                WHERE conversation_id=@conversation AND @fork AND fork_noted_at IS NULL AND EXISTS(SELECT 1 FROM recorded)
             )
             SELECT EXISTS(SELECT 1 FROM authority),EXISTS(SELECT 1 FROM recorded);
             """, connection);
@@ -179,6 +257,7 @@ internal static class CodingOverlay
         command.Parameters.AddWithValue("mode", mode == CodingMode.Plan ? "plan" : "build");
         command.Parameters.AddWithValue("content", content);
         command.Parameters.AddWithValue("rewinds", notedRewinds.ToArray());
+        command.Parameters.AddWithValue("fork", forkNoted);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
             throw new InvalidOperationException("Coding notice recording returned no result.");

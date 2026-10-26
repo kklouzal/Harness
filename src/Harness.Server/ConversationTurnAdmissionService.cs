@@ -149,10 +149,15 @@ internal sealed class ConversationTurnAdmissionService(
         CancellationToken cancellationToken,
         Guid? expectedQuestionId = null,
         Guid? resumeRunId = null,
-        CommandModelSelection? modelSelection = null)
+        CommandModelSelection? modelSelection = null,
+        PendingConversationRewind? editRewind = null)
     {
         if (expectedQuestionId is not null && resumeRunId is not null)
             return new(ConversationTurnAdmissionStatus.RequestConflict);
+        // An edited turn's transcript rewind (ConversationTurnEditService) is applied exactly where
+        // a pending one is; it never answers a question or resumes another context.
+        if (editRewind is not null && (expectedQuestionId is not null || resumeRunId is not null || !editRewind.HidesTarget))
+            throw new ArgumentException("An edited turn's rewind hides its target and admits an ordinary turn.", nameof(editRewind));
         var attachments = attachmentIds?.ToArray() ?? [];
         if (attachments.Length > AttachmentLimits.MaxFilesPerTurn
             || attachments.Any(id => id == Guid.Empty)
@@ -327,6 +332,10 @@ internal sealed class ConversationTurnAdmissionService(
         // redo window ends here). Applying it first also revokes the autonomous
         // wakes it held, so they cannot outrank the turn that hides their origin.
         var rewind = await _pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken);
+        if (rewind is not null && editRewind is not null)
+            throw new InvalidOperationException("An edited turn's rewind cannot be admitted while another rewind is pending.");
+        var pendingRewind = rewind;
+        rewind ??= editRewind;
         if (rewind is not null)
         {
             await TranscriptVisibility.ApplyAsync(
@@ -427,8 +436,8 @@ internal sealed class ConversationTurnAdmissionService(
             if (await attach.ExecuteNonQueryAsync(cancellationToken) != attachments.Length)
                 return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         }
-        if (rewind is not null)
-            await _pendingRewinds.MarkAppliedAsync(connection, transaction, rewind.RewindId, runId, cancellationToken);
+        if (pendingRewind is not null)
+            await _pendingRewinds.MarkAppliedAsync(connection, transaction, pendingRewind.RewindId, runId, cancellationToken);
         return new(ConversationTurnAdmissionStatus.Admitted, conversationId, messageId, runId);
     }
 

@@ -79,7 +79,11 @@ internal sealed record CommandDefinition(
     CommandAvailability? Availability = null,
     string? HelpSummary = null,
     CommandAuthorization Authorization = CommandAuthorization.Route,
-    CommandTemplate? Template = null)
+    CommandTemplate? Template = null,
+    // A control command that can take longer than a database round trip (a provider call). It
+    // must bound itself below the channel inbox processing lease; channels run it beside their
+    // inbox loop so other events are not held behind it.
+    bool LongRunning = false)
 {
     internal IReadOnlyList<CommandAlias> AliasList => Aliases ?? [];
     internal string Source => Template?.Source ?? CommandSources.BuiltIn;
@@ -376,6 +380,8 @@ internal sealed class CommandRegistry
         foreach (var alias in definition.AliasList)
             if (!CommandNames.IsValid(alias.Name) || !ValidDescription(alias.Description))
                 throw new InvalidOperationException($"Command /{definition.Name} has an invalid alias.");
+        if (definition.LongRunning && definition.Kind != CommandKind.Control)
+            throw new InvalidOperationException($"Command /{definition.Name}: only control commands are long-running.");
     }
 
     private static bool ValidDescription(string? value) =>

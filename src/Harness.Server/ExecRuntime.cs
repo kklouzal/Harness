@@ -50,6 +50,17 @@ internal interface IExecRuntime
         int? activeSessionLimit,
         CancellationToken cancellationToken);
 
+    // Starts the one PTY of a non-run scope (a user's coding terminal, docs/coding.md) with
+    // window retention. Other actions use the ordinary interactive calls with the scope ID.
+    Task<InteractiveResult> StartWindowedInteractiveAsync(
+        ExecRootDescriptor root,
+        Guid scopeId,
+        string command,
+        int rows,
+        int columns,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Runtime does not implement window-retained terminals; no command was sent.");
+
     Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
         Guid runId,
@@ -84,6 +95,10 @@ internal interface IExecRuntime
 
     Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken) =>
         throw new NotSupportedException("Runtime does not implement a current managed browser ownership catalogue.");
+
+    // Language-server control (LanguageServerEndpoints); replies are bounded like every runtime reply.
+    Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Runtime does not implement language-server control; nothing was sent.");
 }
 
 internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
@@ -417,6 +432,21 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             TimeSpan.FromSeconds(arguments.WaitSeconds) + RuntimeResponseGrace, cancellationToken);
     }
 
+    public Task<InteractiveResult> StartWindowedInteractiveAsync(
+        ExecRootDescriptor root,
+        Guid scopeId,
+        string command,
+        int rows,
+        int columns,
+        CancellationToken cancellationToken)
+    {
+        var fence = FileExecutionFence ?? throw new InvalidOperationException(
+            "Interactive execution is unavailable until fenced runtime recovery completes; no command was sent.");
+        return PostWithinDeadlineAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
+            "start", root.AgentId, scopeId, command, null, null, null, null, null, 0, rows, columns, 1, fence, root,
+            InteractiveRetention.Window), RuntimeResponseGrace, cancellationToken);
+    }
+
     // GitRunnerClient validates requests before transport; the sidecar
     // validates them again at its own boundary.
     public async Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token)
@@ -429,6 +459,9 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         GitRunResult.Validate(result, fence, request.ExecutionId);
         return result;
     }
+
+    public Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
+        PostWithinDeadlineAsync<T>(path, request, budget, cancellationToken, waitForAvailability: false);
 
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
@@ -753,6 +786,7 @@ internal static class ExecRuntimeHost
         await using var fileExecutions = new TrackedFileExecutionRegistry(RuntimeIdentity.Current.InstanceId);
         var lifecycle = new RuntimeLifecycleJournal();
         await using var interactiveSessions = new InteractiveSessionManager(fileExecutions);
+        await using var languageServers = new LanguageServerManager(logger: app.Logger);
         await using var playwrightSessions = new PlaywrightSessionManager(
             workspaces, logger: app.Logger, sessionClosed: lifecycle.Add,
             admissionFence: fileExecutions.State().Fence, executionScopes: fileExecutions);
@@ -937,7 +971,8 @@ internal static class ExecRuntimeHost
                     arguments!,
                     request.ActiveSessionLimit,
                     context.RequestAborted, request.FileFence,
-                    request.Action == "start" ? () => ExecSandboxRoots.Prepare(workspaces, request.Root!) : null));
+                    request.Action == "start" ? () => ExecSandboxRoots.Prepare(workspaces, request.Root!) : null,
+                    request.Retention ?? InteractiveRetention.Bounded));
             }
             catch (ArgumentException exception)
             {
@@ -1004,6 +1039,7 @@ internal static class ExecRuntimeHost
                 return Results.Conflict(new { error = exception.Message });
             }
         });
+        app.MapLanguageServerEndpoints(workspaces, languageServers);
         app.MapPost("/v2/playwright/owners", (PlaywrightOwnershipRequest request) =>
         {
             try { return Results.Ok(playwrightSessions.GetOwnership(request.FileFence)); }
@@ -1083,12 +1119,17 @@ internal static class ExecRuntimeHost
         }
         else if (request.Root is not null)
             throw new ArgumentException("An execution root is accepted only when starting a session.");
+        if (request.Retention is not null
+            && (request.Action != "start" || !InteractiveRetention.IsValid(request.Retention)))
+            throw new ArgumentException("Interactive retention is 'bounded' or 'window' and is accepted only when starting a session.");
         if (request.Action is "list" or "close_run")
             return null;
         if (request.Action == "read")
         {
+            // Window-retained sessions have absolute offsets beyond the retained size; the
+            // session itself rejects an offset past its stream end.
             if (request.SessionId is null || request.SessionId == Guid.Empty
-                || request.Offset is < 0 or > ExecInteractiveTool.MaxSessionOutputBytes
+                || request.Offset is < 0
                 || request.WaitSeconds is < 0 or > ExecInteractiveTool.MaximumWaitSeconds
                 || request.Offset is null || request.WaitSeconds is null
                 || request.Command is not null || request.Input is not null

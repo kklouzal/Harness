@@ -16,6 +16,7 @@ import type { ToolOutput } from './toolOutput.ts'
 import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
 import { fileToolDiff } from './fileToolDiff.ts'
 import { Icon } from './icons.tsx'
+import { compactByteCount } from './byteCount.ts'
 
 const noSubscription = () => () => {}
 
@@ -51,13 +52,6 @@ const compactTokenFormat = new Intl.NumberFormat(undefined, { notation: 'compact
 
 function compactTokenCount(value: number): string {
   return compactTokenFormat.format(value)
-}
-
-export function compactByteCount(bytes: number): string {
-  if (bytes < 1_024) return `${bytes.toLocaleString()} B`
-  if (bytes < 1_048_576) return `${(bytes / 1_024).toFixed(bytes < 10_240 ? 1 : 0)} KiB`
-  if (bytes < 1_073_741_824) return `${(bytes / 1_048_576).toFixed(1)} MiB`
-  return `${(bytes / 1_073_741_824).toFixed(2)} GiB`
 }
 
 /** The avatar letter (data-initial) shared by streaming and durable assistant turns. */

@@ -13,7 +13,7 @@ The deployment is a modular monolith with a separate command-execution sidecar. 
 | `src/Harness.Server` | ASP.NET Core API, PostgreSQL stores, run/tool orchestration, provider/channel contracts, background maintenance, and SSE. |
 | `web` | React client, local drafts/unsent queue, validated snapshots/deltas, context estimates, inspectors, and feature controls. |
 | PostgreSQL with `vector` | Authoritative users, agents, scope/history, providers, runs, tools, attachments, goals, skills, memory, queues, and operational records. |
-| `exec-runtime` / `Harness.ExecLauncher` | Credential-separated shell/PTY/process ownership, bounded output, per-root filesystem confinement (agent workspace or coding worktree policy), sandboxed local git, and runtime cleanup. |
+| `exec-runtime` / `Harness.ExecLauncher` | Credential-separated shell/PTY/process ownership, bounded output, per-root filesystem confinement (agent workspace or coding worktree policy), sandboxed local git, and runtime cleanup; also the language servers and formatters of installed [language packs](language-packs.md), launched under the same per-root confinement from the read-only tools volume. |
 | `Harness.BrowserRuntime` | Pinned Playwright CLI/browser distribution used inside the execution sidecar. |
 | `Harness.CloakAdapter` | Supervised official SDK bridge, native identity/keys, messaging, and voice transport. |
 | Provider adapters | Verified feature interfaces, wire translation, streaming/private-function protocols, and account-bound native state. |

@@ -36,12 +36,24 @@ builder.Services.AddSingleton<IPendingConversationRewindSource>(sp => sp.GetRequ
 builder.Services.AddSingleton<CodingConversationGates>();
 builder.Services.AddSingleton<GitEngine>();
 builder.Services.AddSingleton<CodingService>();
+// Project terminals (docs/coding.md#project-terminals): user PTYs in coding worktrees.
+builder.Services.AddSingleton<CodingTerminalService>();
+builder.Services.AddHostedService<CodingTerminalSweeper>();
 builder.Services.AddSingleton<CodingRunHooks>();
 builder.Services.AddSingleton<CodingMaintenance>();
 // Channel replies of coding runs carry the turn's change summary (docs/channels.md#coding-bindings).
 builder.Services.AddSingleton<IChannelTurnChangeSource, CodingChannelReplies>();
 builder.Services.AddHostedService<CodingMaintenanceWorker>();
 builder.Services.AddSingleton<ExecutionRootResolver>();
+// Remote (NFS/SMB) project storage through the privileged storage-mount helper; the projects
+// store lists remote projects, and ProjectStorage gates every server-side access to a tree.
+builder.Services.AddSingleton(sp => ProjectStorageSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<IStorageHelper>(sp => new StorageHelperClient(sp.GetRequiredService<ProjectStorageSettings>()));
+builder.Services.AddSingleton<ProjectStorageCredentialStore>();
+builder.Services.AddSingleton<IRemoteProjectSource>(sp => sp.GetRequiredService<CodingStore>());
+builder.Services.AddSingleton<ProjectStorage>();
+builder.Services.AddSingleton<IProjectTreeGate>(sp => sp.GetRequiredService<ProjectStorage>());
+builder.Services.AddHostedService<ProjectStorageMonitor>();
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => GoalLedgerSettings.FromConfiguration(
@@ -159,6 +171,8 @@ builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
 // AddSingleton<ICommandModule, ...>(); the interpolation policy is the deny-rule seam.
 builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
 builder.Services.AddSingleton<ICommandModule, CodingCommands>();
+builder.Services.AddSingleton<SideQuestionService>();
+builder.Services.AddSingleton<ICommandModule, SideQuestionCommands>();
 builder.Services.AddSingleton<ICommandInterpolationPolicy, ToolPolicyCommandInterpolationPolicy>();
 builder.Services.AddSingleton<CommandInterpolationRunner>();
 builder.Services.AddSingleton(sp => new CommandExecutionRoots(
@@ -211,6 +225,7 @@ builder.Services.AddSingleton<RunWorkerWakeSignal>();
 builder.Services.AddSingleton<RunExecutionSettlement>();
 builder.Services.AddSingleton<ConversationDeletionSettlement>();
 builder.Services.AddSingleton<ConversationTurnAdmissionService>();
+builder.Services.AddSingleton<ConversationTurnEditService>();
 builder.Services.AddSingleton<ConversationWakeSignal>();
 builder.Services.AddSingleton<ConversationWakeStore>();
 builder.Services.AddSingleton<CronJobWakeSignal>();
@@ -220,6 +235,8 @@ builder.Services.AddSingleton<RunSteeringService>();
 builder.Services.AddSingleton<CronJobStore>();
 builder.Services.AddSingleton<DenyRuleStore>();
 builder.Services.AddSingleton(_ => BashParserLibrary.FromApplicationDirectory());
+// Order matters: an offline project's calls are refused before any other policy reads its tree.
+builder.Services.AddSingleton<IToolCallPolicy, ProjectStorageToolPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy, PlanModeToolPolicy>();
 builder.Services.AddSingleton<DenyRuleToolPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy>(sp => sp.GetRequiredService<DenyRuleToolPolicy>());
@@ -239,6 +256,16 @@ builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
 builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
 builder.Services.AddSingleton<GitRunnerClient>();
+builder.Services.AddSingleton(_ => LanguagePackCatalog.LoadShipped());
+builder.Services.AddSingleton(sp => new LanguagePackStore(sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres")
+    ?? throw new InvalidOperationException("Language packs require the PostgreSQL connection string.")));
+builder.Services.AddSingleton(sp => new LanguagePackInstaller(
+    LanguagePackFiles.FromConfiguration(sp.GetRequiredService<IConfiguration>()),
+    new LanguagePackDownloader(LanguagePackDownloader.CreateTransport())));
+builder.Services.AddSingleton<LanguagePackManager>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<LanguagePackManager>());
+builder.Services.AddSingleton(sp => new LanguageToolService(sp.GetRequiredService<LanguagePackManager>(),
+    sp.GetRequiredService<IExecRuntime>(), sp.GetRequiredService<CodingStore>().GetLanguageSettingsAsync));
 builder.Services.AddHostedService<ExecJobWorker>();
 // GitHub upstream and pull requests. The projects module replaces the directory default.
 builder.Services.AddSingleton<IUpstreamProjectDirectory, CodingUpstreamDirectory>();
@@ -517,6 +544,7 @@ app.MapPut("/api/settings", async (
 
 app.MapHarnessFeatures();
 app.MapCommandEndpoints();
+app.MapConversationTurnEdits();
 app.MapToolCallDetails();
 app.MapGoalLedger();
 app.MapSkills();
@@ -534,6 +562,7 @@ app.MapCodexAuthenticationDiagnostics();
 app.MapChannelManagement();
 app.MapUserNotifications();
 app.MapHttpsAutomation();
+app.MapLanguagePacks();
 
 await app.RunAsync();
 

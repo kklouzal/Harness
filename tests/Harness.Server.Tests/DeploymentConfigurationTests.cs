@@ -268,11 +268,11 @@ public sealed class DeploymentConfigurationTests
             RepositoryRoot, "deploy/kubernetes/workspace-storage.yaml"));
         var resources = yaml.Split("---", StringSplitOptions.TrimEntries);
 
-        Assert.Equal(10, resources.Length);
+        Assert.Equal(12, resources.Length);
         var expectedVolumes = new[]
         {
             "harness-workspaces", "harness-codex-home", "harness-channel-state",
-            "harness-web-search-state", "harness-claude-home"
+            "harness-web-search-state", "harness-claude-home", "harness-tools"
         };
         var expectedResources = expectedVolumes.SelectMany(name => new[]
         {
@@ -349,6 +349,66 @@ public sealed class DeploymentConfigurationTests
         Assert.Matches(
             @"(?s)name: channel-state\s+mountPath: /var/lib/harness/channels",
             kubernetes);
+    }
+
+    [Fact]
+    public void RemoteProjectStorageConfinesPrivilegeToTheHelperAndPropagatesMountsToBothContainers()
+    {
+        string Read(string file) => File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes", file));
+        var server = Read("server.yaml");
+        var helper = Read("storage-helper.yaml");
+        var credentials = Read("storage-credentials.yaml");
+        var kustomization = Read("kustomization.yaml");
+        var workspaceStorage = Read("workspace-storage.yaml");
+        string Section(string start, string end) => server[server.IndexOf(start, StringComparison.Ordinal)..server.IndexOf(end, StringComparison.Ordinal)];
+        var init = Section("- name: initialize-workspace-permissions", "      containers:");
+        var core = Section("        - name: server\n", "        - name: exec-runtime");
+        var execution = Section("        - name: exec-runtime", "      securityContext:\n        fsGroup");
+
+        // New shares beneath projects/<id> reach the server and sidecar without a Pod restart.
+        Assert.Matches(@"name: workspaces\s+mountPath: /var/lib/harness/workspaces\s+mountPropagation: HostToContainer", core);
+        Assert.Matches(@"name: workspaces\s+mountPath: /workspaces\s+mountPropagation: HostToContainer", execution);
+        Assert.DoesNotContain("mountPropagation", init, StringComparison.Ordinal);
+        Assert.DoesNotContain("Bidirectional", server, StringComparison.Ordinal);
+        Assert.DoesNotContain("privileged", server, StringComparison.Ordinal);
+
+        // Helper control socket and SMB credentials are server-only, never in execution.
+        Assert.Matches(@"name: storage-helper-control\s+mountPath: /run/harness-storage\s+readOnly: true", core);
+        Assert.Contains("name: storage-credentials", core, StringComparison.Ordinal);
+        Assert.Contains("chmod 0700 /var/lib/harness/storage-credentials", init, StringComparison.Ordinal);
+        Assert.DoesNotContain("storage-helper-control", execution, StringComparison.Ordinal);
+        Assert.DoesNotContain("storage-credentials", execution, StringComparison.Ordinal);
+        Assert.Matches(@"name: storage-helper-control\s+hostPath:\s+path: /run/harness-storage\s+type: DirectoryOrCreate", server);
+        Assert.Contains("ProjectStorage__CredentialPath", core, StringComparison.Ordinal);
+        Assert.Contains("claimName: harness-storage-credentials", server, StringComparison.Ordinal);
+        Assert.Contains("path: /srv/harness/storage-credentials", credentials, StringComparison.Ordinal);
+
+        // The helper is the only privileged component: its own namespace, host network (mounts
+        // outlive helper restarts), the workspace hostPath with Bidirectional propagation, no API
+        // token and no Service or listener.
+        Assert.Contains("pod-security.kubernetes.io/enforce: privileged", helper, StringComparison.Ordinal);
+        Assert.Contains("namespace: harness-storage", helper, StringComparison.Ordinal);
+        Assert.Contains("kind: DaemonSet", helper, StringComparison.Ordinal);
+        Assert.DoesNotContain("kind: Service\n", helper, StringComparison.Ordinal);
+        Assert.DoesNotContain("containerPort", helper, StringComparison.Ordinal);
+        Assert.DoesNotContain("RoleBinding", helper, StringComparison.Ordinal);
+        Assert.Equal(2, Regex.Matches(helper, "automountServiceAccountToken: false").Count);
+        Assert.Contains("kubernetes.io/hostname: k8s-cp-01", helper, StringComparison.Ordinal);
+        Assert.Contains("hostNetwork: true", helper, StringComparison.Ordinal);
+        Assert.Contains("privileged: true", helper, StringComparison.Ordinal);
+        Assert.Contains("readOnlyRootFilesystem: true", helper, StringComparison.Ordinal);
+        Assert.Matches(@"name: workspaces\s+mountPath: /srv/harness/workspaces\s+mountPropagation: Bidirectional", helper);
+        Assert.Matches(@"name: workspaces\s+hostPath:\s+path: /srv/harness/workspaces\s+type: Directory\n", helper);
+        Assert.Contains("path: /srv/harness/workspaces", workspaceStorage, StringComparison.Ordinal);
+        Assert.Matches(@"name: credentials\s+emptyDir:\s+medium: Memory", helper);
+        var image = Regex.Match(server, @"image: harness-server:(?<tag>\S+)").Groups["tag"].Value;
+        Assert.Contains($"image: harness-storage-helper:{image}", helper, StringComparison.Ordinal);
+        Assert.Contains("- storage-helper.yaml", kustomization, StringComparison.Ordinal);
+        Assert.Contains("- storage-credentials.yaml", kustomization, StringComparison.Ordinal);
+
+        var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.StorageHelper/Dockerfile"));
+        Assert.Contains("nfs-common cifs-utils", dockerfile, StringComparison.Ordinal);
+        Assert.Contains("harness-record-container-packages apt", dockerfile, StringComparison.Ordinal);
     }
 
     [Fact]

@@ -515,9 +515,10 @@ internal static class ExecTool
         var temporary = Path.Combine(workingDirectory, ".tmp");
         var locale = ConfiguredLocale();
         var timeZone = ConfiguredTimeZone();
+        var toolchain = LanguagePackToolchainEnvironment.ForExecution();
         var environment = new ExecEnvironment(
             BashPath,
-            $"{toolsBin}:{SystemPath}",
+            LanguagePackToolchainEnvironment.WithToolchainPath(toolsBin, SystemPath, toolchain.Path),
             home,
             locale,
             locale,
@@ -535,6 +536,10 @@ internal static class ExecTool
         startInfo.Environment["DEBIAN_FRONTEND"] = environment.DebianFrontend;
         startInfo.Environment["TMPDIR"] = environment.Tmpdir;
         startInfo.Environment["TMUX_TMPDIR"] = environment.TmuxTmpdir;
+        // Installed language packs' toolchains (for example the .NET SDK; docs/language-packs.md),
+        // then the root policy's variables (per-project dependency caches).
+        foreach (var (name, value) in toolchain.Variables)
+            startInfo.Environment[name] = value;
         foreach (var (name, value) in policy?.Environment ?? [])
             startInfo.Environment[name] = value;
         return environment;

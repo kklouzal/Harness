@@ -1,3 +1,4 @@
+import { interactiveTerminalStatuses, type InteractiveTerminalStatus } from './interactiveTerminal.ts'
 import { isRecord } from './jsonValues.ts'
 
 // Strict decoders and request bodies for the coding-projects API (docs/api.md "Coding
@@ -71,14 +72,31 @@ export type CodingProject = {
   state: 'creating' | 'ready'
   mainCommit: string | null
   softQuotaBytes: number
+  language: ProjectLanguage
   revision: number
   createdAt: string
   updatedAt: string
 }
 
+/** docs/language-packs.md#project-settings: `packs` null = every installed pack; `formatOnEdit`
+ * null = the repository's .harness/format.json decides. */
+export type ProjectLanguage = { packs: string[] | null; formatOnEdit: boolean | null }
+export const MAX_PROJECT_LANGUAGE_PACKS = 16
+const LANGUAGE_PACK_ID = /^[a-z][a-z0-9-]{0,31}$/
+
+function decodeProjectLanguage(value: unknown): ProjectLanguage | null {
+  if (!isRecord(value) || !(value.formatOnEdit === null || typeof value.formatOnEdit === 'boolean')) return null
+  const packs = value.packs
+  if (packs === null) return { packs: null, formatOnEdit: value.formatOnEdit }
+  if (!Array.isArray(packs) || packs.length > MAX_PROJECT_LANGUAGE_PACKS || new Set(packs).size !== packs.length
+    || !packs.every(id => typeof id === 'string' && LANGUAGE_PACK_ID.test(id))) return null
+  return { packs: [...packs as string[]], formatOnEdit: value.formatOnEdit }
+}
+
 export function decodeProject(value: unknown): CodingProject {
   const label = 'The project'
-  if (!isRecord(value) || !isId(value.id) || !isText(value.name, MAX_PROJECT_NAME_LENGTH)
+  const language = isRecord(value) ? decodeProjectLanguage(value.language) : null
+  if (!isRecord(value) || language === null || !isId(value.id) || !isText(value.name, MAX_PROJECT_NAME_LENGTH)
     || typeof value.defaultBranch !== 'string' || !DEFAULT_BRANCH_PATTERN.test(value.defaultBranch)
     || !optionalId(value.defaultAgentId) || !optionalId(value.defaultProviderId) || !optionalText(value.defaultModel, 500)
     || (value.defaultModel !== null && value.defaultProviderId === null)
@@ -90,7 +108,7 @@ export function decodeProject(value: unknown): CodingProject {
   return {
     id: value.id, name: value.name, defaultBranch: value.defaultBranch, defaultAgentId: value.defaultAgentId,
     defaultProviderId: value.defaultProviderId, defaultModel: value.defaultModel, storageKind: value.storageKind,
-    state: value.state, mainCommit: value.mainCommit, softQuotaBytes: value.softQuotaBytes as number,
+    state: value.state, mainCommit: value.mainCommit, softQuotaBytes: value.softQuotaBytes as number, language,
     revision: value.revision as number, createdAt: value.createdAt, updatedAt: value.updatedAt,
   }
 }
@@ -134,11 +152,13 @@ export type ProjectDraft = {
   cloneToken: string
   defaultBranch: string
   defaultAgentId: string
+  /** Append the installed language packs' ignore patterns to the new repository's .gitignore. */
+  addDefaultIgnores: boolean
 }
 
 export const emptyProjectDraft = (agentId: string): ProjectDraft => ({
   name: '', source: 'empty', importAgentId: agentId, importPath: '', cloneUrl: '', cloneToken: '', defaultBranch: 'main',
-  defaultAgentId: agentId,
+  defaultAgentId: agentId, addDefaultIgnores: false,
 })
 
 /** POST /api/projects. Field errors name the field the server would reject. A clone takes the
@@ -152,7 +172,7 @@ export function projectCreateBody(draft: ProjectDraft) {
     throw new Error('The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”.')
   if (draft.defaultAgentId !== '' && !isId(draft.defaultAgentId)) throw new Error('Choose a listed default agent.')
   const body: { name: string; defaultBranch?: string; defaultAgentId: string | null; import?: { agentId: string; path: string };
-    clone?: { url: string; token?: string } } = { name, defaultAgentId: draft.defaultAgentId === '' ? null : draft.defaultAgentId }
+    clone?: { url: string; token?: string }; addDefaultIgnores?: true } = { name, defaultAgentId: draft.defaultAgentId === '' ? null : draft.defaultAgentId }
   if (draft.source === 'clone') {
     const url = draft.cloneUrl.trim()
     if (!githubUrl.test(url)) throw new Error('Enter the repository as https://github.com/OWNER/REPOSITORY.')
@@ -162,6 +182,7 @@ export function projectCreateBody(draft: ProjectDraft) {
     return body
   }
   body.defaultBranch = defaultBranch
+  if (draft.addDefaultIgnores) body.addDefaultIgnores = true
   if (draft.source === 'import') {
     if (!isId(draft.importAgentId)) throw new Error('Choose the agent whose workspace is copied.')
     const path = draft.importPath.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
@@ -178,11 +199,16 @@ export type ProjectSettingsDraft = {
   defaultProviderId: string
   defaultModel: string
   softQuotaGiB: string
+  /** Sorted pack ids, or null for every installed pack. */
+  languagePacks: string[] | null
+  formatOnEdit: 'file' | 'on' | 'off'
 }
 
 export const projectSettingsDraft = (project: CodingProject): ProjectSettingsDraft => ({
   name: project.name, defaultAgentId: project.defaultAgentId ?? '', defaultProviderId: project.defaultProviderId ?? '',
   defaultModel: project.defaultModel ?? '', softQuotaGiB: formatGiB(project.softQuotaBytes),
+  languagePacks: project.language.packs === null ? null : [...project.language.packs].sort(),
+  formatOnEdit: project.language.formatOnEdit === null ? 'file' : project.language.formatOnEdit ? 'on' : 'off',
 })
 
 const GIB = 1024 ** 3
@@ -201,9 +227,12 @@ export function projectUpdateBody(draft: ProjectSettingsDraft, revision: number)
   const quota = Math.round(gib * GIB)
   if (draft.softQuotaGiB.trim() === '' || !Number.isFinite(gib) || quota < MIN_SOFT_QUOTA_BYTES || quota > MAX_SOFT_QUOTA_BYTES)
     throw new Error('The soft quota must be from 0.001 GiB to 1,048,576 GiB.')
+  if (draft.languagePacks !== null && draft.languagePacks.length > MAX_PROJECT_LANGUAGE_PACKS)
+    throw new Error(`Select at most ${MAX_PROJECT_LANGUAGE_PACKS} language packs.`)
   return {
     revision, name, defaultAgentId: draft.defaultAgentId || null, defaultProviderId: draft.defaultProviderId || null,
     defaultModel: model === '' ? null : model, softQuotaBytes: quota,
+    language: { packs: draft.languagePacks, formatOnEdit: draft.formatOnEdit === 'file' ? null : draft.formatOnEdit === 'on' },
   }
 }
 
@@ -438,6 +467,8 @@ export type CodingSnapshot = {
   pendingRewind: PendingRewindView | null
   buildRequested: BuildRequest | null
   diagnostics: CodingDiagnostic[]
+  /** Open (or cleanup-unconfirmed) project terminals; live state comes from the terminal API. */
+  terminals: CodingTerminalEntry[]
 }
 
 export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
@@ -448,7 +479,8 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
     || !oneOf(modes, value.mode) || !Number.isSafeInteger(value.modeRevision)
     || (value.modeRevision as number) < 1 || !oneOf(worktreeStates, value.worktreeState)
     || !(value.syncOperation === null || oneOf(syncOperations, value.syncOperation)) || !isCount(value.checkpointCount)
-    || !Array.isArray(value.diagnostics) || value.diagnostics.length > 10)
+    || !Array.isArray(value.diagnostics) || value.diagnostics.length > 10
+    || !Array.isArray(value.terminals) || value.terminals.length > MAX_CODING_TERMINALS)
     invalid(label)
   const latestCheckpoint = value.latestCheckpoint === null ? null : decodeCheckpoint(value.latestCheckpoint)
   if ((latestCheckpoint === null) !== (value.checkpointCount === 0)) invalid(label)
@@ -459,6 +491,7 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
     checkpointCount: value.checkpointCount, latestCheckpoint, pendingRewind: decodePendingRewind(value.pendingRewind, label),
     buildRequested: decodeBuildRequest(value.buildRequested, label),
     diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),
+    terminals: list(value.terminals, decodeTerminalEntry, label, item => item.id),
   }
 }
 
@@ -535,11 +568,15 @@ export function decodeModeResult(value: unknown): ModeResult {
   return { mode: value.mode, revision: value.revision as number }
 }
 
-/** A 409 from PUT .../coding/mode that names running background commands (CodingRunningJobsException). */
-export function runningJobsRefusal(details: unknown): string[] | null {
-  if (!isRecord(details) || !Array.isArray(details.runningJobs) || details.runningJobs.length === 0
-    || !details.runningJobs.every(isId)) return null
-  return details.runningJobs as string[]
+/**
+ * A 409 from PUT .../coding/mode that names running background commands and open Build-mode
+ * terminals (CodingRunningJobsException); `cancelRunning` cancels and closes them.
+ */
+export function runningJobsRefusal(details: unknown): { jobs: string[]; terminals: string[] } | null {
+  if (!isRecord(details) || !Array.isArray(details.runningJobs) || !details.runningJobs.every(isId)) return null
+  const terminals = details.openTerminals === undefined ? [] : details.openTerminals
+  if (!Array.isArray(terminals) || !terminals.every(isId) || details.runningJobs.length + terminals.length === 0) return null
+  return { jobs: details.runningJobs as string[], terminals: terminals as string[] }
 }
 
 // Diffs and rewinds ---------------------------------------------------------------------------
@@ -904,6 +941,80 @@ export function decodePullRequestOpened(value: unknown, conversationId: string):
   return { pullRequest, created: value.created, push: value.push }
 }
 
+// Project terminals ---------------------------------------------------------------------------
+
+/** CodingTerminalService.PerConversationLimit. */
+export const MAX_CODING_TERMINALS = 2
+/** CodingTerminalService.MaxInputBytes: the decoded bytes of one input request. */
+export const MAX_TERMINAL_INPUT_BYTES = 16 * 1024
+const terminalStates = ['starting', 'open', 'unsettled'] as const
+
+export type CodingTerminalEntry = { id: string; mode: CodingMode; createdAt: string; cleanupError: string | null }
+
+export function decodeTerminalEntry(value: unknown): CodingTerminalEntry {
+  if (!isRecord(value) || !isId(value.id) || !oneOf(modes, value.mode) || !isTimestamp(value.createdAt)
+    || !optionalText(value.cleanupError, 1000)) invalid('The terminal')
+  return { id: value.id, mode: value.mode, createdAt: value.createdAt, cleanupError: value.cleanupError }
+}
+
+export type CodingTerminalSession = {
+  sessionId: string
+  status: InteractiveTerminalStatus
+  exitCode: number | null
+  outputBytes: number
+  rows: number
+  columns: number
+  startedAt: string
+  completedAt: string | null
+  error: string | null
+}
+
+/** GET/POST /api/conversations/{id}/terminals (CodingTerminalView). */
+export type CodingTerminal = {
+  id: string
+  mode: CodingMode
+  readOnly: boolean
+  state: typeof terminalStates[number]
+  createdAt: string
+  cleanupError: string | null
+  session: CodingTerminalSession | null
+}
+
+const isDimension = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 500
+
+function decodeTerminalSession(value: unknown): CodingTerminalSession {
+  if (!isRecord(value) || !isId(value.sessionId) || !oneOf(interactiveTerminalStatuses, value.status)
+    || !(value.exitCode === null || Number.isSafeInteger(value.exitCode)) || !isCount(value.outputBytes)
+    || !isDimension(value.rows) || !isDimension(value.columns) || !isTimestamp(value.startedAt)
+    || !optionalTimestamp(value.completedAt) || !(value.error === null || typeof value.error === 'string'))
+    invalid('The terminal session')
+  return { sessionId: value.sessionId, status: value.status, exitCode: value.exitCode as number | null,
+    outputBytes: value.outputBytes, rows: value.rows, columns: value.columns, startedAt: value.startedAt,
+    completedAt: value.completedAt, error: value.error as string | null }
+}
+
+export function decodeCodingTerminal(value: unknown): CodingTerminal {
+  if (!isRecord(value) || !isId(value.id) || !oneOf(modes, value.mode) || typeof value.readOnly !== 'boolean'
+    || value.readOnly !== (value.mode === 'plan') || !oneOf(terminalStates, value.state) || !isTimestamp(value.createdAt)
+    || !optionalText(value.cleanupError, 1000)) invalid('The terminal')
+  const session = value.session === null ? null : decodeTerminalSession(value.session)
+  if ((session !== null) !== (value.state === 'open')) invalid('The terminal')
+  return { id: value.id, mode: value.mode, readOnly: value.readOnly, state: value.state, createdAt: value.createdAt,
+    cleanupError: value.cleanupError, session }
+}
+
+export function decodeCodingTerminals(value: unknown): CodingTerminal[] {
+  return list(value, decodeCodingTerminal, 'The terminals', item => item.id)
+}
+
+/** Base64 of UTF-8 terminal input for POST .../terminals/{id}/input. */
+export function terminalInputBody(bytes: Uint8Array): { data: string } {
+  if (bytes.length === 0 || bytes.length > MAX_TERMINAL_INPUT_BYTES) throw new RangeError('Terminal input is out of bounds.')
+  let binary = ''
+  for (const byte of bytes) binary += String.fromCharCode(byte)
+  return { data: btoa(binary) }
+}
+
 // Paths ---------------------------------------------------------------------------------------
 
 const segment = encodeURIComponent
@@ -934,4 +1045,13 @@ export const codingPaths = {
   rewind: (conversationId: string) => `/api/conversations/${segment(conversationId)}/rewind`,
   redo: (conversationId: string) => `/api/conversations/${segment(conversationId)}/rewind/redo`,
   pullRequest: (conversationId: string) => `/api/conversations/${segment(conversationId)}/pull-request`,
+  terminals: (conversationId: string) => `/api/conversations/${segment(conversationId)}/terminals`,
+  terminal: (conversationId: string, terminalId: string) =>
+    `/api/conversations/${segment(conversationId)}/terminals/${segment(terminalId)}`,
+  terminalInput: (conversationId: string, terminalId: string) =>
+    `/api/conversations/${segment(conversationId)}/terminals/${segment(terminalId)}/input`,
+  terminalResize: (conversationId: string, terminalId: string) =>
+    `/api/conversations/${segment(conversationId)}/terminals/${segment(terminalId)}/resize`,
+  terminalEvents: (conversationId: string, terminalId: string, offset: number) =>
+    `/api/conversations/${segment(conversationId)}/terminals/${segment(terminalId)}/events?offset=${offset}`,
 } as const

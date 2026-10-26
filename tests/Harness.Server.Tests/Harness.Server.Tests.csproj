@@ -19,9 +19,12 @@
     <Content Include="Fixtures/goal-function-qwen.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/video-view.*" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/gemma4-google-4d7ae498.jinja" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Fixtures/fake-lsp-server.mjs" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Fixtures/fake-formatter.mjs" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>
     <ProjectReference Include="../../src/Harness.Server/Harness.Server.csproj" />
+    <ProjectReference Include="../../src/Harness.StorageHelper/Harness.StorageHelper.csproj" />
   </ItemGroup>
 </Project>

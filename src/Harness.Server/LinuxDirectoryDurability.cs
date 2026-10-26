@@ -31,6 +31,28 @@ internal static class LinuxDirectoryDurability
         if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
     }
 
+    /// <summary>
+    /// syncfs(2) on the filesystem holding <paramref name="path"/>: makes every file written there
+    /// durable in one call (a staged tree of thousands of files before its publication rename).
+    /// </summary>
+    internal static void SynchronizeFileSystem(string path, string context)
+    {
+        if (!OperatingSystem.IsLinux())
+            throw new PlatformNotSupportedException("Directory durability requires the supported Linux server.");
+        var descriptor = OpenDirectory(path, 0x10000 | 0x80000 | 0x20000);
+        if (descriptor < 0)
+            throw new IOException($"{context} could not be opened for durability.", new Win32Exception(Marshal.GetLastPInvokeError()));
+        try
+        {
+            if (SyncFileSystem(descriptor) != 0)
+                throw new IOException($"{context} filesystem sync failed.", new Win32Exception(Marshal.GetLastPInvokeError()));
+        }
+        finally
+        {
+            _ = Close(descriptor);
+        }
+    }
+
     // OpenPinnedDirectory in the Codex owner also uses this exact ABI. Its
     // caller retains and validates the returned descriptor before adoption.
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
@@ -39,6 +61,9 @@ internal static class LinuxDirectoryDurability
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true, ExactSpelling = true)]
     private static extern int Fsync(int descriptor);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "syncfs", SetLastError = true, ExactSpelling = true)]
+    private static extern int SyncFileSystem(int descriptor);
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "close", SetLastError = true, ExactSpelling = true)]
     private static extern int Close(int descriptor);

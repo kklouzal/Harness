@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Harness.Storage;
 using Npgsql;
 
 /// <summary>
@@ -33,6 +34,7 @@ internal static class CodingEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/diff", DiffAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/rewind", RewindAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/rewind/redo", RedoAsync);
+        app.MapCodingTerminals();
     }
 
     internal sealed record ImportRequest(Guid? AgentId, string? Path);
@@ -41,10 +43,28 @@ internal static class CodingEndpoints
 
     internal sealed record CreateProjectRequest(string? Name, string? DefaultBranch, Guid? DefaultAgentId, Guid? DefaultProviderId,
         string? DefaultModel, ImportRequest? Import,
-        [property: System.Text.Json.Serialization.JsonPropertyName("clone")] CloneRequest? CloneSource = null);
+        [property: System.Text.Json.Serialization.JsonPropertyName("clone")] CloneRequest? CloneSource = null,
+        StorageRequest? Storage = null, ProjectLanguageRequest? Language = null, bool? AddDefaultIgnores = null);
+
+    /// <summary>
+    /// Where a project lives (docs/remote-storage.md): <c>kind</c> <c>local</c> (default), <c>nfs</c>
+    /// (<c>server</c>, <c>export</c>) or <c>smb</c> (<c>server</c>, <c>share</c>, <c>credential</c>), with
+    /// optional <c>subdirectory</c> and allowlisted <c>options</c>. The credential is write-only.
+    /// </summary>
+    internal sealed record StorageRequest(string? Kind, string? Server, string? Export, string? Share, string? Subdirectory,
+        string[]? Options, StorageCredentialRequest? Credential);
+
+    internal sealed record StorageCredentialRequest(string? Username, string? Password, string? Domain)
+    {
+        public override string ToString() => $"StorageCredentialRequest {{ Username = {Username}, Domain = {Domain}, Password = [redacted] }}";
+    }
 
     internal sealed record UpdateProjectRequest(long? Revision, string? Name, Guid? DefaultAgentId, Guid? DefaultProviderId,
-        string? DefaultModel, long? SoftQuotaBytes);
+        string? DefaultModel, long? SoftQuotaBytes, StorageRequest? Storage = null, SmbCredentialUpdate? StorageCredential = null,
+        ProjectLanguageRequest? Language = null);
+
+    /// <summary>Absent: settings unchanged (update) or defaults (create); present: replaces both values.</summary>
+    internal sealed record ProjectLanguageRequest(string[]? Packs, bool? FormatOnEdit);
 
     internal sealed record DefaultBranchRequest(long? Revision, string? Name);
 
@@ -59,12 +79,24 @@ internal static class CodingEndpoints
     private static async Task<IResult> GuardAsync(Func<Task<IResult>> action)
     {
         try { return await action(); }
-        catch (CodingRunningJobsException exception) { return Results.Conflict(new { error = exception.Message, runningJobs = exception.Jobs }); }
+        catch (CodingRunningJobsException exception)
+        {
+            return Results.Conflict(new { error = exception.Message, runningJobs = exception.Jobs, openTerminals = exception.Terminals });
+        }
         catch (CodingConflictException exception) { return Results.Conflict(new { error = exception.Message }); }
         catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }
         catch (ProjectImport.ImportException exception) { return Invalid(exception.Message); }
+        catch (RemoteStorageValidationException exception)
+        {
+            return Results.BadRequest(new { error = exception.Message, field = $"storage.{exception.Field}" });
+        }
         catch (ArgumentException exception) { return Invalid(exception.Message); }
         catch (GitOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+        catch (ProjectStorageOfflineException exception)
+        {
+            return Results.Json(new { error = exception.Message, code = ProjectStorageOfflineException.Code },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
         catch (UpstreamException exception)
         {
             return Results.Json(new { error = exception.Message, code = exception.Code }, statusCode: UpstreamApi.Status(exception.Code));
@@ -82,13 +114,44 @@ internal static class CodingEndpoints
         project.DefaultProviderId,
         project.DefaultModel,
         project.StorageKind,
+        storage = StorageSettingsResponse(project),
         project.State,
         project.MainCommit,
         project.SoftQuotaBytes,
         project.Revision,
         project.CreatedAt,
-        project.UpdatedAt
+        project.UpdatedAt,
+        language = new { packs = project.Language?.Packs, formatOnEdit = project.Language?.FormatOnEdit }
     };
+
+    // Pack ids this server offers or has installed; at most 16, each once.
+    private static bool ValidLanguage(ProjectLanguageRequest? request, LanguagePackManager packs, out ProjectLanguageSettings? settings,
+        out string? error)
+    {
+        settings = null;
+        error = null;
+        if (request is null) return true;
+        if (request.Packs is { } ids)
+        {
+            var known = packs.Catalog.Packs.Select(pack => pack.Manifest.Id).Concat(packs.Installed.Select(pack => pack.Id)).ToHashSet(StringComparer.Ordinal);
+            if (ids.Length > 16 || ids.Distinct(StringComparer.Ordinal).Count() != ids.Length || ids.Any(id => id is null || !known.Contains(id)))
+            {
+                error = "language.packs lists at most 16 distinct language-pack ids this server offers (see /api/language-packs), or is null for all installed packs.";
+                return false;
+            }
+        }
+        settings = new ProjectLanguageSettings(request.Packs, request.FormatOnEdit);
+        return true;
+    }
+
+    // The default ignores of the project's packs (its selection, else every installed pack), not already listed.
+    internal static string DefaultIgnores(ProjectLanguageSettings? language, IReadOnlyList<InstalledLanguagePack> installed)
+    {
+        var packs = installed.Where(pack => language?.Packs is not { } ids || ids.Contains(pack.Id, StringComparer.Ordinal))
+            .OrderBy(pack => pack.Id, StringComparer.Ordinal).ToArray();
+        var lines = packs.SelectMany(pack => pack.Manifest.DefaultIgnores).Distinct(StringComparer.Ordinal).ToArray();
+        return lines.Length == 0 ? "" : $"# Language packs ({string.Join(", ", packs.Select(pack => pack.Id))})\n{string.Join('\n', lines)}\n";
+    }
 
     private static object ToResponse(CodingBranch branch) => new
     {
@@ -108,12 +171,43 @@ internal static class CodingEndpoints
         branch.CreatedAt
     };
 
+    // Non-secret share settings; the SMB credential is never returned (see the storage endpoint).
+    private static object? StorageSettingsResponse(CodingProject project) => project.Storage is not { } storage ? null : new
+    {
+        storage.Kind,
+        storage.Server,
+        storage.Export,
+        storage.Share,
+        storage.Subdirectory,
+        options = storage.Options ?? []
+    };
+
+    /// <summary>The remote settings of a create request; null for local storage.</summary>
+    private static (RemoteStorageSettings? Settings, SmbCredential? Credential) ParseStorage(StorageRequest? request)
+    {
+        if (request is null || request.Kind is null or "local")
+        {
+            if (request is not null && (request.Server ?? request.Export ?? request.Share ?? request.Subdirectory) is not null
+                || request?.Options is { Length: > 0 } || request?.Credential is not null)
+                throw new RemoteStorageValidationException("kind", "Local storage takes no share settings; set kind to nfs or smb.");
+            return (null, null);
+        }
+        RemoteStorageValidation.ParseKind(request.Kind);
+        var settings = new RemoteStorageSettings(request.Kind, request.Server ?? "", request.Export, request.Share,
+            request.Subdirectory, request.Options ?? []);
+        var credential = request.Credential is { } given ? new SmbCredential(given.Username ?? "", given.Password ?? "", given.Domain) : null;
+        return (settings, credential);
+    }
+
     private static async Task<IResult> ListProjectsAsync(CodingService service, CurrentIdentity identity, CancellationToken cancellationToken) =>
         Results.Ok((await service.Store.ListProjectsAsync(identity.User.Id, cancellationToken)).Select(ToResponse));
 
     private static Task<IResult> CreateProjectAsync(CreateProjectRequest request, CodingService service, CurrentIdentity identity,
-        CancellationToken cancellationToken) => GuardAsync(async () =>
+        LanguagePackManager packs, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
+        if (!ValidLanguage(request.Language, packs, out var language, out var languageError)) return Invalid(languageError!);
+        if (request.AddDefaultIgnores == true && request.CloneSource is not null)
+            return Invalid("addDefaultIgnores applies to new and imported projects; a cloned history is not rewritten. Add the ignores in a conversation.");
         var name = request.Name?.Trim();
         if (string.IsNullOrEmpty(name) || name.Length > CodingSchema.MaximumProjectNameLength || !TextBounds.IsPersistable(name))
             return Invalid($"name must contain 1 to {CodingSchema.MaximumProjectNameLength} characters after trimming.");
@@ -131,9 +225,11 @@ internal static class CodingEndpoints
         }
         if (request.CloneSource is { } clone && (request.Import is not null || string.IsNullOrWhiteSpace(clone.Url)))
             return Invalid("clone needs url (https://github.com/OWNER/REPOSITORY) and excludes import.");
+        var (storage, credential) = ParseStorage(request.Storage);
         var created = await service.CreateProjectAsync(identity.User.Id, name, branch, request.DefaultAgentId,
             request.DefaultProviderId, model, request.Import?.AgentId, path, cancellationToken,
-            request.CloneSource?.Url, request.CloneSource?.Token);
+            request.CloneSource?.Url, request.CloneSource?.Token, storage, credential, language,
+            request.AddDefaultIgnores == true ? DefaultIgnores(language, packs.Installed) : null);
         return Results.Created($"/api/projects/{created.Project.Id}", new
         {
             project = ToResponse(created.Project),
@@ -159,8 +255,9 @@ internal static class CodingEndpoints
             ? Results.Ok(ToResponse(project)) : Results.NotFound();
 
     private static Task<IResult> UpdateProjectAsync(Guid projectId, UpdateProjectRequest request, CodingService service,
-        CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
+        CurrentIdentity identity, LanguagePackManager packs, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
+        if (!ValidLanguage(request.Language, packs, out var language, out var languageError)) return Invalid(languageError!);
         if (request.Revision is not > 0) return Invalid("revision must be the project's current positive revision.");
         var name = request.Name?.Trim();
         if (string.IsNullOrEmpty(name) || name.Length > CodingSchema.MaximumProjectNameLength || !TextBounds.IsPersistable(name))
@@ -168,9 +265,30 @@ internal static class CodingEndpoints
         if (!ValidModel(request.DefaultProviderId, request.DefaultModel, out var model, out var modelError)) return Invalid(modelError!);
         var quota = request.SoftQuotaBytes ?? 10L * 1024 * 1024 * 1024;
         if (quota is < 1024 * 1024 or > 1L << 50) return Invalid("softQuotaBytes must be between 1 MiB and 1 PiB.");
+        var current = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
+        if (current is null) return Results.NotFound();
+        // A project's storage is fixed at creation (docs/remote-storage.md): moving a repository,
+        // its worktrees and caches between storages is not done in place. Repeating the current
+        // settings is accepted, so a settings form can send them back unchanged.
+        if (request.Storage is not null)
+        {
+            var (storage, _) = ParseStorage(request.Storage with { Credential = null });
+            if (!SameStorage(storage, current.Storage))
+                return Results.Conflict(new
+                {
+                    error = "A project's storage cannot be changed after creation. Create a new project on the other storage " +
+                            "(import or clone), then delete this one.",
+                    code = "storage_change_unsupported"
+                });
+        }
+        if (request.StorageCredential is { Action: not "keep" } && current.Storage?.Kind != "smb")
+            return Invalid("storageCredential applies only to a project on an SMB share.");
         var project = await service.Store.UpdateProjectAsync(identity.User.Id, projectId, request.Revision.Value, name,
-            request.DefaultAgentId, request.DefaultProviderId, model, quota, cancellationToken);
-        return project is null ? Results.NotFound() : Results.Ok(ToResponse(project));
+            request.DefaultAgentId, request.DefaultProviderId, model, quota, cancellationToken, language);
+        if (project is null) return Results.NotFound();
+        if (request.StorageCredential is { Action: not "keep" } update)
+            await service.UpdateStorageCredentialAsync(project, update, cancellationToken);
+        return Results.Ok(ToResponse(project));
     });
 
     private static Task<IResult> RenameDefaultBranchAsync(Guid projectId, DefaultBranchRequest request, CodingService service,
@@ -183,6 +301,13 @@ internal static class CodingEndpoints
         return Results.Ok(ToResponse(await service.RenameDefaultBranchAsync(identity.User.Id, projectId, request.Revision.Value, name,
             cancellationToken)));
     });
+
+    private static bool SameStorage(RemoteStorageSettings? requested, RemoteStorageSettings? current) =>
+        requested is null || current is null
+            ? requested is null && current is null
+            : requested.Kind == current.Kind && requested.Server == current.Server && requested.Export == current.Export
+              && requested.Share == current.Share && requested.Subdirectory == current.Subdirectory
+              && (requested.Options ?? []).SequenceEqual(current.Options ?? [], StringComparer.Ordinal);
 
     private static Task<IResult> DeleteProjectAsync(Guid projectId, CodingService service, CurrentIdentity identity,
         CancellationToken cancellationToken) => GuardAsync(async () =>
@@ -203,6 +328,9 @@ internal static class CodingEndpoints
         if (project.State == "ready" && branches.Length > 0)
         {
             try { counts = await service.BranchAheadBehindAsync(project, cancellationToken); }
+            // The git calls pass the storage gate (GitEngine.RunAsync). An offline share leaves the rows
+            // (database state) listed with unknown counts, as the coding state reports it in gitError.
+            catch (ProjectStorageOfflineException) { }
             catch (Exception failure) when (failure is GitOperationException or InvalidOperationException or IOException)
             {
                 // The rail shows unknown counts; the selected conversation's coding state reports git errors.
@@ -293,7 +421,8 @@ internal static class CodingEndpoints
                     invariantViolations = violations
                 };
             }
-            catch (GitOperationException exception) { gitError = exception.Message; }
+            catch (Exception exception) when (exception is GitOperationException or ProjectStorageOfflineException)
+            { gitError = exception.Message; }
         }
         return Results.Ok(new
         {
@@ -531,6 +660,8 @@ internal static class CodingEndpoints
         var branch = await service.Store.GetBranchAsync(owner, id, cancellationToken);
         if (branch is null || !branch.ConversationExists || branch.ProjectId != projectId)
             return (null, Results.NotFound(new { error = "The coding conversation was not found in this project." }));
+        // The storage gate for server-side tree access outside git: an offline share is 503.
+        await service.Engine.RequireProjectTreeAsync(projectId, cancellationToken);
         if (branch.WorktreeState == "present") return (service.Worktree(branch).ServerPath, null);
         var error = branch.WorktreeState == "removed"
             ? "This conversation's worktree was removed (its branch was merged or abandoned); browse its branch or a commit instead."
@@ -688,10 +819,12 @@ internal static class CodingEndpoints
     }
 
     private static async Task<IResult> StorageAsync(Guid projectId, bool? refresh, CodingService service, WorkspaceSettings workspaces,
-        CurrentIdentity identity, CancellationToken cancellationToken)
+        ProjectStorage projectStorage, ProjectStorageCredentialStore credentials, CurrentIdentity identity,
+        CancellationToken cancellationToken)
     {
         var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
         if (project is null) return Results.NotFound();
+        var location = await LocationAsync(project, refresh == true, projectStorage, credentials, cancellationToken);
         await using var connection = await service.Store.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
             UPDATE coding_maintenance SET due_at = LEAST(due_at, clock_timestamp())
@@ -718,11 +851,13 @@ internal static class CodingEndpoints
         }
         var measurement = measured is null ? null
             : System.Text.Json.JsonSerializer.Deserialize<CodingStorageMeasurement>(measured, CodingMaintenance.JsonOptions);
-        var disk = CodingMaintenance.Disk(workspaces.RootPath);
+        // Free space is the workspace disk's; a remote project's share is not inspected here.
+        var disk = project.IsRemote ? null : CodingMaintenance.Disk(workspaces.RootPath);
         var warnings = (await CodingStore.ListOpenDiagnosticsAsync(connection, null, projectId, null, 20, cancellationToken))
             .Where(diagnostic => diagnostic.Kind is "storage_warning" or "maintenance_failed");
         return Results.Ok(new
         {
+            location,
             measurement,
             measuredAt,
             refreshRequested = refresh == true,
@@ -732,14 +867,62 @@ internal static class CodingEndpoints
             warnings
         });
     }
+
+    /// <summary>
+    /// Where the project lives: <c>kind</c>, <c>state</c> (<c>online</c>/<c>offline</c>/<c>unknown</c>)
+    /// with its <c>reason</c>, the non-secret settings, whether an SMB credential is stored, the git
+    /// configuration probed at creation, and the known differences of the share (docs/remote-storage.md).
+    /// </summary>
+    internal static async Task<object> LocationAsync(CodingProject project, bool refresh, ProjectStorage projectStorage,
+        ProjectStorageCredentialStore credentials, CancellationToken cancellationToken)
+    {
+        if (project.Storage is not { } storage)
+            return new { kind = "local", state = ProjectStorageStatus.Online, reason = (string?)null, differences = Array.Empty<string>() };
+        if (refresh) await projectStorage.IsAvailableAsync(project.Id, cancellationToken);
+        var status = projectStorage.GetStatus(project.Id);
+        var credential = storage.Kind == "smb" ? await credentials.GetViewAsync(project.Id, cancellationToken) : null;
+        return new
+        {
+            kind = storage.Kind,
+            state = status.State,
+            reason = status.Reason,
+            checkedAt = status.CheckedAt,
+            probeMilliseconds = status.ProbeMilliseconds,
+            source = status.Source,
+            settings = StorageSettingsResponse(project),
+            credential,
+            gitConfig = project.StorageCompatibility?.GitConfig,
+            differences = StorageDifferences(storage, project.StorageCompatibility)
+        };
+    }
+
+    internal static IReadOnlyList<string> StorageDifferences(RemoteStorageSettings storage, GitCompatibilityReport? compatibility)
+    {
+        var differences = new List<string>
+        {
+            "Hard links cannot cross between local storage and the share; dependency caches live on the share with the project.",
+            "If the share stops answering, the project goes offline: runs, rewinds, git and pull-request actions are refused until it answers again; nothing falls back to local storage."
+        };
+        if (storage.Kind == "smb")
+            differences.Add("SMB stores symbolic links as mfsymlinks files and gives every file the same mode and owner (uid/gid 1654); chmod is ignored.");
+        else if (storage.Options?.Contains("vers=3", StringComparer.Ordinal) == true)
+            differences.Add("NFSv3 byte-range locks are local to the Harness node (nolock): do not let other machines write this export.");
+        if (compatibility is not null) differences.AddRange(compatibility.Notes);
+        differences.Add("Language-server file watching sees only changes made through Harness, not changes made directly on the file server.");
+        return differences;
+    }
 }
+
 
 /// <summary>The bounded, database-only <c>coding</c> section of the conversation state stream.</summary>
 internal static class CodingStateSnapshot
 {
     internal sealed record State(Guid ProjectId, string ProjectName, string Branch, string Base, string? MainCommit, string Mode,
         long ModeRevision, string WorktreeState, string? SyncOperation, int CheckpointCount, object? LatestCheckpoint,
-        object? PendingRewind, object? BuildRequested, IReadOnlyList<CodingDiagnostic> Diagnostics);
+        object? PendingRewind, object? BuildRequested, IReadOnlyList<CodingDiagnostic> Diagnostics, IReadOnlyList<Terminal> Terminals);
+
+    /// <summary>An open (or cleanup-unconfirmed) project terminal; its live state comes from the terminal API.</summary>
+    internal sealed record Terminal(Guid Id, string Mode, DateTime CreatedAt, string? CleanupError);
 
     internal static async Task<State?> ReadAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
         Guid conversationId, CancellationToken cancellationToken)
@@ -789,7 +972,19 @@ internal static class CodingStateSnapshot
         var buildRequest = await CodingStore.BuildRequestAsync(connection, transaction, conversationId, cancellationToken);
         var diagnostics = await CodingStore.ListOpenDiagnosticsAsync(connection, transaction, projectId, conversationId, 10,
             cancellationToken);
+        var terminals = new List<Terminal>();
+        await using (var command = new NpgsqlCommand("""
+            SELECT id, mode, created_at, cleanup_error FROM coding_terminals
+            WHERE conversation_id = @conversation AND owner_user_id = @owner ORDER BY created_at, id;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+                terminals.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetDateTime(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
+        }
         return new(projectId, projectName, branch, baseBranch, mainCommit, mode, revision, worktree, sync, count, latest,
-            CodingEndpoints.PendingRewindResponse(pendingRewind), CodingEndpoints.BuildRequestedResponse(buildRequest), diagnostics);
+            CodingEndpoints.PendingRewindResponse(pendingRewind), CodingEndpoints.BuildRequestedResponse(buildRequest), diagnostics, terminals);
     }
 }

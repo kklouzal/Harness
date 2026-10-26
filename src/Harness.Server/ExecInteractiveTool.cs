@@ -343,4 +343,5 @@ internal sealed record InteractiveSessionSummary(
     int Columns,
     DateTime StartedAt,
     DateTime? CompletedAt,
-    string? Error);
+    string? Error,
+    string? Retention = null);

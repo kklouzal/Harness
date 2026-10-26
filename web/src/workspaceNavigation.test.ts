@@ -70,3 +70,12 @@ test('the Commands settings section persists and restores', () => {
   writeWorkspaceNavigation(storage, value)
   assert.deepEqual(readWorkspaceNavigation(storage), value)
 })
+
+test('every Settings section restores, including owner-wide tool services', () => {
+  for (const section of ['connections', 'channels', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs'] as const) {
+    const value: WorkspaceNavigation = { ...navigation, view: 'settings', settingsSection: section }
+    const storage = storageWith(null)
+    writeWorkspaceNavigation(storage, value)
+    assert.deepEqual(readWorkspaceNavigation(storage), value)
+  }
+})

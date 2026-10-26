@@ -4,7 +4,7 @@ import {
   codingPaths, decodeFileContent, type CodingDiagnostic, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
 } from './codingApi.ts'
-import { aheadBehindLabel, checksPresentation, pullRequestPresentation, type ModeSwitch } from './codingModel.ts'
+import { aheadBehindLabel, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch } from './codingModel.ts'
 import { failureText, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { MessageBody } from './messageBody.ts'
@@ -91,12 +91,12 @@ export const CodingBar = memo(function CodingBar({
       </div>}
       {modeSwitch.status === 'jobs' && <div className="coding-notice attention" role="alert">
         <p>
-          {modeSwitch.jobs.length} background {modeSwitch.jobs.length === 1 ? 'command is' : 'commands are'} still running with write
-          access. Plan mode makes the worktree read-only, so {modeSwitch.jobs.length === 1 ? 'it has' : 'they have'} to stop first.
+          {modeSwitchBusyText(modeSwitch.jobs.length, modeSwitch.terminals.length).description} Plan mode makes the worktree
+          read-only, so {modeSwitch.jobs.length + modeSwitch.terminals.length === 1 ? 'it has' : 'they have'} to stop first.
         </p>
         <div className="coding-notice-actions">
           <button className="danger-button" onClick={() => setMode('plan', true)} type="button">
-            Cancel {modeSwitch.jobs.length} {modeSwitch.jobs.length === 1 ? 'job' : 'jobs'} and switch
+            {modeSwitchBusyText(modeSwitch.jobs.length, modeSwitch.terminals.length).action}
           </button>
           <button className="secondary-button" onClick={dismissModeSwitch} type="button">Stay in Build</button>
         </div>

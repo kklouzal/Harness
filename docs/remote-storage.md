@@ -1,0 +1,266 @@
+# Remote project storage
+
+A coding project lives on the workspace disk by default. A project can instead live on a remote
+**NFS** or **SMB** share that the user defines per project (GAP report section 4.8): the whole
+project then lives there, including `repo.git`, worktrees, plans, caches and per-worktree
+dependency directories. This guide is the contract for that storage: the layout, the privileged
+storage-mount helper, the server-side service the projects store uses, the failure contract with
+its measured bounds, and the known differences of shares.
+
+## Layout: the share is the project directory
+
+The share is mounted **directly at the project directory**,
+`<workspace root>/projects/<project-id>` (host `/srv/harness/workspaces/projects/<id>`, server
+`Workspaces:RootPath/projects/<id>`, sidecar `/workspaces/projects/<id>`).
+
+This is a recorded deviation from the report's wording (`/srv/harness/workspaces/remote/<project-id>`).
+Mounting at `remote/<id>` would need a second layout everywhere a project path is derived, and
+symbolic links cannot bridge the two (the launcher, `openat2` and the sidecar refuse links). With
+the share at the project path:
+
+- `ExecutionRootLayout`, the sidecar's root descriptors, the launcher's realpath prefix check
+  (`/workspaces/projects/<descriptor's project>/`) and Landlock rules are unchanged: a remote
+  worktree has exactly the paths of a local one. Landlock was verified on both share types
+  (below).
+- `openat2` with `RESOLVE_NO_XDEV` is applied only to agent-controlled components *inside* an
+  execution root; the fixed layout components (`projects`, `<id>`, `worktrees`, `<c>`) are opened
+  without it, so the mount point at `<id>` is crossed by the layout walk and never by a relative
+  tool path. A share that itself contains nested exports (NFS `crossmnt`) would make those
+  subdirectories refuse tool access with `EXDEV`; export a single filesystem.
+- **No silent fallback.** The unmounted mount point is root-owned mode `0000`. While a share is
+  absent (offline, detached, after a node reboot before remount), the server and sidecar (uid 1654)
+  get `EACCES` at the project path instead of writing a local tree that would split the history.
+  The helper refuses to mount over a project directory that already has local content.
+- Renames between the share and local storage fail with `EXDEV`; temporary files must be created
+  in the directory they are published into (the existing stores already do so).
+
+## Components
+
+| Component | Where | Role |
+|---|---|---|
+| Storage-mount helper (`src/Harness.StorageHelper`) | DaemonSet `harness-storage/harness-storage-helper` on `k8s-cp-01` | The only privileged component. Validates requests, runs `mount.nfs`/`mount.cifs`/`umount`/`statfs` probes in bounded child processes. |
+| Validation contract (`src/Harness.StorageContracts`) | server and helper | One grammar and wire contract, enforced in both. |
+| `ProjectStorage` (`src/Harness.Server/ProjectStorage.cs`) | server | Cached per-project availability, mount/unmount, compatibility, the stall watchdog (`ProjectStorageMonitor`). |
+| `StorageHelperClient` | server | Typed client for the helper's Unix-socket protocol. |
+| `ProjectStorageCredentialStore` | server | Write-only SMB credentials in a server-only volume. |
+
+### Why a separate .NET helper
+
+The helper needs an authenticated HTTP/JSON API, strict validation and bounded child processes.
+.NET reuses the exec runtime's proven pattern (Kestrel on a Unix socket, bearer token compared in
+constant time) and shares the validation code with the server, so there is one grammar. A C helper
+would need a hand-written HTTP/JSON parser running as root. It is a separate assembly and image so
+that only this small project, not the Harness server, runs privileged.
+
+### Why privileged, host network, and its own namespace
+
+- Kubernetes admits `mountPropagation: Bidirectional` only for privileged containers. A mount
+  made in the helper must propagate to the host and from there into the server Pod, so
+  Bidirectional is required. Measured locally: `CAP_SYS_ADMIN` alone is refused by the default
+  AppArmor profile (`mount.nfs: access denied`); it mounts only with AppArmor unconfined, which is
+  equivalent in privilege and still not admissible with Bidirectional.
+- NFS and CIFS bind their transport to the network namespace of the mounting process. Measured:
+  a share mounted from a container's own network namespace stopped working when that container
+  exited (reads hung, `statfs` failed with `ENETUNREACH`). The helper therefore uses
+  `hostNetwork: true` and `dnsPolicy: Default` (share hostnames resolve through the node's
+  resolver); mounts survive helper restarts.
+- The namespace `harness-storage` carries `pod-security.kubernetes.io/enforce: privileged`, so the
+  `harness` namespace never has to admit privileged Pods.
+- The helper has no network listener, no Service, no Kubernetes API token and no RBAC. It
+  listens on `/run/harness-storage/helper.sock` (host directory shared with the server Pod only),
+  directory `0750 root:1654`, socket `0660 root:1654`. At every start it writes a fresh 256-bit token
+  to `/run/harness-storage/token` (`0640 root:1654`); the server re-reads it after a 401. The exec
+  sidecar mounts neither.
+- Mount options always include `nosuid,nodev`, so share content cannot carry privilege or devices.
+  `noexec` is not set: agents build and run programs in their worktrees.
+
+## Helper protocol
+
+HTTP/1.1 + JSON (camelCase) over the socket; every request needs `Authorization: Bearer <token>`.
+Requests are at most 16 KiB; unknown or duplicate JSON members are refused.
+
+| Route | Result |
+|---|---|
+| `GET /v1/health` | `{protocolVersion: 1, status}` |
+| `GET /v1/mounts` | every project mount in the helper's mount table (no probes) |
+| `GET /v1/mounts/{id}?probe=true` | `{projectId, mounted, fileSystemType, source, responsive, probeMilliseconds, detail}` |
+| `POST /v1/mounts/{id}` `{settings, credential}` | mounts (idempotent for the same source), probes, returns the status |
+| `POST /v1/mounts/{id}/compatibility` | the git compatibility report |
+| `DELETE /v1/mounts/{id}?force=&removeMountPoint=` | `{projectId, wasMounted, forced, mountPointRemoved, detail}` |
+
+`{id}` must be a canonical lowercase UUID; the target path is computed from it and never taken
+from a request. Errors are `{error, message, field?}` with codes `invalid_request` (400),
+`mount_conflict` / `not_mounted` (409), `mount_failed` / `unmount_failed` / `probe_failed` (502),
+`operation_blocked` (503) and `operation_timeout` (504).
+
+Mount state comes only from `/proc/self/mountinfo`, which never touches a share. Everything that
+does touch a share runs in a child process with a deadline and is killed with SIGKILL (NFS and
+CIFS waits are killable): mount 30 s, unmount 10 s per step, `statfs` probe 5 s, compatibility
+probe 30 s. A child that survives SIGKILL fences its project (`operation_blocked`) until it exits,
+so a stalled share cannot accumulate children. One operation per project runs at a time.
+
+- **Mount**: `mount.nfs <source> <target> -n -o <options>` or `mount.cifs ... -o <options>,credentials=<file>`,
+  argv only, no shell. The result must be exactly one mount of the expected type at the target,
+  otherwise it is detached and reported.
+- **Unmount**: `umount -i -c <target>` (no helper programs, no path canonicalisation); if busy or
+  blocked, `umount -i -c -f -l` (`MNT_FORCE|MNT_DETACH`). The detach takes effect at once; the
+  umount child may block in superblock teardown on a silent server and is then killed, which does
+  not undo the detach, so success is judged from the mount table.
+- **Probe**: `stat --file-system` (statfs always asks the server; `stat` could be answered by the
+  attribute cache).
+- **SMB credentials** go only through a `credentials=` file: created exclusively with mode 0600 in
+  a root-owned 0700 tmpfs directory, removed after the attempt whatever the outcome (removal
+  failures are reported). The password never appears in argv, the environment, the option string
+  or the mount table.
+
+## Settings and validation
+
+`RemoteStorageSettings` (wire form): `kind` (`nfs` | `smb`), `server`, `export` (NFS) or `share` (SMB),
+optional `subdirectory`, `options` (`name` or `name=value`). SMB additionally needs a stored
+credential (`username`, `password`, optional `domain`). Every field uses a positive grammar:
+
+| Field | Grammar |
+|---|---|
+| `server` | DNS hostname (labels of `[a-z0-9-]`, not all-numeric TLD, at most 253), dotted-quad IPv4 (no octal or short forms), or IPv6 literal (NFS only; no zone). Unspecified, broadcast and multicast addresses are refused. |
+| `export` | `/` or an absolute path of components `[A-Za-z0-9._~+-]` (no `.`/`..`, no empty components), at most 1024. |
+| `share` | one name of `[A-Za-z0-9._$-]`, at most 80 (subfolders go in `subdirectory`). |
+| `subdirectory` | relative path with the export's component grammar. |
+| SMB `username` | 1–256 characters, no control characters, no `, % / \ =`, no surrounding spaces. |
+| SMB `password` | 1–512 characters without line breaks or NUL (any punctuation is fine). |
+
+Options (at most 16, no duplicates) and what Harness always sets:
+
+| Kind | Allowed (values) | Always set / defaults |
+|---|---|---|
+| NFS | `vers` (3, 4.1, 4.2), `hard`, `timeo` (10–600), `retrans` (1–10), `proto` (tcp), `nconnect` (1–16) | `vers=4.2,hard,proto=tcp,timeo=100,retrans=3,retry=0,nosuid,nodev`; NFSv3 adds `nolock` |
+| SMB | `vers` (3, 3.0, 3.02, 3.1.1, 3.11), `seal`, `mfsymlinks`, `uid`/`gid` (1654 only), `file_mode`/`dir_mode` (octal, owner rw / rwx), `cache` (strict, none, singleclient), `echo_interval` (5–120) | `vers=3.1.1,mfsymlinks,uid=1654,gid=1654,file_mode=0770,dir_mode=0770,cache=strict,echo_interval=15,nosuid,nodev` |
+
+`soft` NFS mounts are refused: soft timeouts can drop writes that git believes made. NFSv3 uses
+`nolock` because the helper runs no `rpc.statd`: byte-range locks are then local to `k8s-cp-01`, so a
+v3 export must not be shared with other writers. `echo_interval` is an addition to the report's SMB
+list, because it is what bounds an in-flight SMB operation on a silent server (below). Kerberos
+(`sec=krb5`), SMB guest access and SMB over IPv6 literals are not supported.
+
+## Projects integration
+
+The projects module stores `storage_kind` (`local`, `nfs`, `smb`), the non-secret settings
+(`projects.storage_settings`) and the git compatibility report probed at creation
+(`projects.storage_compatibility`); the SMB password lives only in the credential store. The API
+is in [HTTP and event API](api.md#coding-projects) (`storage` on `POST /api/projects`,
+`storageCredential` on `PUT`, `location` on `GET .../storage`).
+
+**Creation** (`CodingService.CreateProjectAsync`): the settings are validated before anything is
+created; after the row is inserted, the SMB credential is stored, the share is mounted
+(`EnsureMountedAsync`), git compatibility is probed as uid 1654 (an unsupported share refuses the
+creation with the probe's reason), and the share directory must be empty (Harness never adopts or
+overwrites existing files). Only then does git run: `init --bare`, then the probed
+`core.symlinks`/`core.filemode`/`core.ignorecase` are set in `repo.git/config`, which every
+worktree shares. Import and clone work on a share as on local storage. A failed creation removes
+only what it created on the share (the share was verified empty), then unmounts.
+
+**Storage is fixed at creation.** Moving a repository with its worktrees, caches and checkpoint
+refs between storages is not done in place; `PUT` with a different `storage` is refused with
+`storage_change_unsupported` (create a new project by import or clone, then delete the old one).
+The SMB credential can be replaced; an offline project is remounted with it at once.
+
+**Deletion** never walks a remote project directory (it is a mount point; `DeleteTree` would walk
+into the share): with no conversations left, the share is unmounted (a failed unmount refuses the
+deletion and deletes nothing), the rows are deleted and the credential removed. The repository and
+everything else on the share stay there for the user.
+
+**One gate for every server-side access to a tree** (`IProjectTreeGate`, implemented by
+`ProjectStorage`; local projects pass at once, a project's kind is cached because it never
+changes; a remote project must be mounted and have answered a probe within two probe intervals,
+otherwise one bounded helper probe decides):
+
+| Path | Where the gate applies | Refusal |
+|---|---|---|
+| Run start, background jobs, command templates, attachments, job-log readers, channel ingress | `ExecutionRootResolver.ResolveAsync` for a worktree root | the run fails with the storage reason; APIs return `503 project_storage_offline` |
+| Lazy worktree creation | `CodingService.EnsureWorktreeAsync` (before any directory check) | offline, not a worktree diagnostic |
+| Tool calls (file tools, `exec`, git tools, media, deny-rule file reads) | `ProjectStorageToolPolicy`, first in the dispatch chain; `ask_user` stays | refused receipt naming the reason |
+| Snapshots, turn commits, rewinds/redo, checkpoints, diffs, files (also `ref=worktree` reads), coding state, branch counts, default-branch rename, git tools, sync | `GitEngine.RunAsync` and its server-side reads (invariant guard, sync state, `GitEngine.RequireProjectTreeAsync` before working-tree reads) | `503` / diagnostic / tool error; the conversation list keeps its rows with unknown counts |
+| Maintenance (pack, reconcile, retention, reclaim, measure) | `CodingMaintenance.RunOneAsync` | deferred 15 minutes, no failure diagnostic |
+| Upstream fetch, push, clone, pull requests | `UpstreamGitRunner.OpenRepositoryAsync` | upstream code `storage_offline` (`503`) |
+
+Language servers (Phase 4) must take a worktree root from the resolver, or call the gate, before
+opening files of a project.
+
+The monitor (`ProjectStorageMonitor`) lists ready remote projects from the projects store every
+probe interval, remounts them after restarts and node reboots, and force-detaches a silent share.
+
+## Failure contract
+
+A project whose share is unreachable is **offline**: runs, rewinds and PR actions are refused with
+the status reason, and there is no fallback to local storage. The server never touches a share to
+decide this: the monitor asks the helper every `ProjectStorage:ProbeIntervalSeconds` (10 s), and the
+helper's probe runs in a killable child.
+
+`hard` NFS mounts never time out by themselves: `timeo`/`retrans` only decide when the kernel
+retransmits and logs "not responding", so they cannot bound a stall. The bound comes from the
+watchdog: a share that stays silent for `ProjectStorage:StallAbortSeconds` (30 s) is force-detached
+(`MNT_FORCE|MNT_DETACH`), which aborts in-flight NFS requests with `EIO`, so blocked threads in the
+server and processes in the sidecar fail clearly instead of hanging. The share is remounted
+automatically when it answers again (with backoff from 10 s to 5 minutes for repeated failures).
+
+Measured with `scripts/test-storage-helper` (disposable local containers on Linux 7.0: kernel
+nfsd with NFS traffic silently dropped at the server, Samba frozen with `docker pause`). The
+script drives the helper directly, issuing the forced detach the watchdog would; the watchdog's
+timing decisions are covered by `ProjectStorageTests` with a manual clock.
+
+| | NFS v4.2 | SMB 3.1.1 |
+|---|---|---|
+| Probe of the silent share (child killed at 5 s) | unresponsive after 4.2–5.5 s; the helper kept answering other requests | unresponsive after about 5 s |
+| Forced detach of the silent share | 20–279 ms | 13–150 ms |
+| Operations blocked in the share when it was detached (`cat`, `touch`, `statfs`) | all failed within 10 ms of the detach (`EIO`) | not aborted by the detach; the blocked read failed after 61.5, 61.6, 82.9 and 104.3 s in four runs, 61.3 s in a fifth (`echo_interval=15`; 186 s at the kernel default of 60 s) |
+| New access to the project path after the detach | refused (`EACCES` at the guard) | refused |
+| After the server returned | remounted; data written before the stall and the git repository (`git fsck --strict`) intact | — |
+
+**Residual risk.** An operation already inside a kernel call on a silent share blocks its thread
+until the watchdog detaches the share (NFS: at most about probe interval + probe timeout + stall
+bound ≈ 45 s with the defaults) or until CIFS gives up on the server (four to seven echo intervals:
+measured 61.5–104.3 s with the default `echo_interval=15`; the detach does not abort in-flight CIFS
+requests, and a smaller `echo_interval`, minimum 5, shortens this). Each such operation holds one
+thread or process for that long; new operations are refused as soon as the project is offline.
+A freshly restarted NFSv4 server holds new opens for its grace period (90 s by default); a
+compatibility probe or mount during that window can time out and is reported as such.
+A process holding an open file on a detached share keeps a detached reference; its next operation
+blocks again (killable) until the server answers or the process is killed. Server code must not
+keep long-lived handles into a remote tree.
+
+## Known differences on a share
+
+- Hard links cannot cross from local storage to the share; per-project caches live on the share
+  with the project, so pnpm and uv still link within it where the share supports hard links.
+- SMB: `mfsymlinks` stores symbolic links as small files the client interprets; the fixed
+  `file_mode` makes every file executable to the workspace user and chmod is ignored, so git uses
+  `core.filemode=false`; Samba and Windows shares are case-insensitive by default
+  (`core.ignorecase=true`).
+- Locking: git's `O_EXCL` lock files and atomic rename work on both (probed per project).
+  NFSv3 byte-range locks are node-local (`nolock`). .NET `FileStream`s opened by path take an
+  advisory `flock` to emulate `FileShare`, which NFSv4 turns into a LOCK request; a recently
+  restarted server holds those for its lock grace period (measured 57 s). Server code reading a
+  remote tree should use the handle-based `WorkspaceFileSystem` opens (no `flock`); the
+  compatibility probe sets `DOTNET_SYSTEM_IO_DISABLEFILELOCKING=1` because git takes no such locks.
+- Language-server file watching was not verified on shares by this slice; inotify reports only
+  changes made through this client, never changes made directly on the server.
+
+## Verification
+
+- `RemoteStorageValidationTests` (every field and injection attempt), `StorageHelperTests`
+  (mount table, credential file lifecycle, mount/unmount orchestration with exact argv, blocked
+  children, real bounded child processes, a stalled-probe seam, the git probe on tmpfs and the
+  checkout's filesystem, protocol round trips over a Unix socket with token rotation),
+  `ProjectStorageTests` (online/offline, stall watchdog, remount backoff, credential store) and
+  `DeploymentConfigurationTests` (manifest contract).
+- `scripts/test-storage-helper` mounts real NFS (v4.2, v3, subdirectory) and SMB (with a password
+  containing `, = space ; $()`) shares in disposable containers, runs git and the Landlock
+  launcher on them as uid 1654, restarts the helper, stalls both servers and checks the failure
+  contract. It needs root, Docker, curl and jq and touches no cluster or existing volume:
+
+  ```bash
+  sudo docker build -f src/Harness.StorageHelper/Dockerfile -t harness-storage-helper:local .
+  sudo env HARNESS_TEST_STORAGE_HELPER_IMAGE=harness-storage-helper:local \
+    HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:<tag> scripts/test-storage-helper
+  ```
+
+Rollout steps are in the [Kubernetes runbook](../deploy/kubernetes/README.md#remote-project-storage).

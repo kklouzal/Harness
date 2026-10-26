@@ -40,7 +40,8 @@ internal sealed record UpstreamPushResult(UpstreamPushOutcome Outcome, string Su
 /// <item>Output, time and cancellation are bounded by <see cref="GitRunner.RunPreparedAsync"/>.</item>
 /// </list>
 /// </summary>
-internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, UpstreamEndpoints endpoints)
+internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, UpstreamEndpoints endpoints,
+    IProjectTreeGate? projectTrees = null)
 {
     internal static readonly TimeSpan FetchTimeout = TimeSpan.FromMinutes(5);
     internal static readonly TimeSpan CloneTimeout = TimeSpan.FromMinutes(15);
@@ -50,6 +51,21 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     private const int MaximumErrorExcerpt = 400;
 
     internal UpstreamEndpoints Endpoints { get; } = endpoints;
+
+    /// <summary>
+    /// <see cref="OpenRepository"/> behind the project storage gate: a remote project whose share
+    /// is offline is refused (<c>storage_offline</c>) before anything reads its repository.
+    /// </summary>
+    internal async Task<UpstreamRepository> OpenRepositoryAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        if (projectTrees is not null)
+            try { await projectTrees.RequireTreeAvailableAsync(projectId, cancellationToken); }
+            catch (ProjectStorageOfflineException offline)
+            {
+                throw new UpstreamException("storage_offline", offline.Message, cause: offline);
+            }
+        return OpenRepository(projectId);
+    }
 
     /// <summary>Opens the project's bare repository without following links and checks the alternates refusal.</summary>
     internal UpstreamRepository OpenRepository(Guid projectId)
@@ -85,22 +101,26 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     /// <summary>
     /// Fetches <paramref name="upstreamBranch"/> into <c>refs/remotes/upstream/&lt;branch&gt;</c> and
     /// fast-forwards <c>refs/heads/&lt;localBranch&gt;</c> (git refuses a non-fast-forward; the result reports it).
+    /// With <paramref name="dryRun"/> git reports the same ref updates (including a refused
+    /// non-fast-forward) without changing any ref.
     /// </summary>
     internal async Task<IReadOnlyList<UpstreamFetchedRef>> FetchDefaultBranchAsync(UpstreamRepository repository,
         GitHubRepository remote, string? token, string upstreamBranch, string localBranch, TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, bool dryRun = false)
     {
         if (!UpstreamRefNames.IsBranch(upstreamBranch) || !UpstreamRefNames.IsBranch(localBranch))
             throw new ArgumentException("Fetch branch names are invalid.");
-        var result = await RunAsync(repository, token, timeout,
-        [
-            "fetch", "--porcelain", "--verbose", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
+        var arguments = new List<string> { "fetch" };
+        if (dryRun) arguments.Add("--dry-run");
+        arguments.AddRange([
+            "--porcelain", "--verbose", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules",
             // --show-forced-updates is the ancestry check itself: without it git
             // assumes every non-forced update is a fast-forward and moves local main.
             "--no-auto-maintenance", "--show-forced-updates", Endpoints.GitUrl(remote),
             $"+refs/heads/{upstreamBranch}:{UpstreamRefPrefix}{upstreamBranch}",
             $"refs/heads/{upstreamBranch}:refs/heads/{localBranch}"
-        ], cancellationToken);
+        ]);
+        var result = await RunAsync(repository, token, timeout, arguments, cancellationToken);
         var refs = new List<UpstreamFetchedRef>();
         foreach (var line in Lines(result.Stdout))
         {

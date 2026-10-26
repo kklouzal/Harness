@@ -9,6 +9,7 @@
 | `src/Harness.BashParser/` | Native tree-sitter-bash shim for shell deny rules (built by `scripts/build-bash-parser`). |
 | `src/Harness.CloakAdapter/` | SDK messaging and voice bridge with pinned dependencies. |
 | `src/Harness.BrowserRuntime/` | Pinned Playwright distribution. |
+| `src/Harness.StorageHelper/`, `src/Harness.StorageContracts/` | Privileged storage-mount helper for remote project shares and its shared validation/wire contract. |
 | `web/` | React/Vite client and frontend tests. |
 | `tests/` | Deterministic, HTTP, provider, database and execution regression fixtures. |
 | `scripts/` | Checked-in native/UI/test-database helpers. |
@@ -26,7 +27,7 @@ Agent workspaces are a different environment from this repository’s host build
 
 ## Model-facing tool discovery
 
-`HarnessToolCatalog` is the single foreground definition source. The base normal role receives 32 tools. A bounded child receives 27: the four `subagent_*` controls and `yield_until` are omitted because a child cannot create its own continuation. A current eligible Cloak binding adds `cloak_user`, `cloak_streams` and `cloak_capture` to that conversation's effective catalog. A coding conversation adds `git_inspect`, `git_checkpoint` and `git_sync` after the base tools (its subagent children add `git_inspect` only), and its system prompt gains one coding block from `CodingOverlay.EffectiveSystemPrompt`, the single prompt derivation used by assembly, counting readers and the continuation fingerprint ([Coding projects](coding.md#agent-git-tools-and-the-coding-overlay)). A child's `ask_user` has the same input schema but describes the actual result: a terminal blocker returned to the parent, not direct new user authorization. Its optional `intent` (one value, `request_build_mode`) is part of that one schema in every conversation, so no catalogue differs by mode; the runtime refuses it with a failed receipt outside a coding conversation's own run in Plan mode ([Plan mode](coding.md#plan-mode)). Runtime guards remain authoritative even if a model emits a name absent from its current catalog.
+`HarnessToolCatalog` is the single foreground definition source. The base normal role receives 32 tools. A bounded child receives 27: the four `subagent_*` controls and `yield_until` are omitted because a child cannot create its own continuation. A current eligible Cloak binding adds `cloak_user`, `cloak_streams` and `cloak_capture` to that conversation's effective catalog, and an installed [language pack](language-packs.md#diagnostics-and-code_navigate) adds `diagnostics` and `code_navigate` to every conversation's (one stable list per role, binding, coding and pack combination). A coding conversation adds `git_inspect`, `git_checkpoint` and `git_sync` after the base tools (its subagent children add `git_inspect` only), and its system prompt gains one coding block from `CodingOverlay.EffectiveSystemPrompt`, the single prompt derivation used by assembly, counting readers and the continuation fingerprint ([Coding projects](coding.md#agent-git-tools-and-the-coding-overlay)). A child's `ask_user` has the same input schema but describes the actual result: a terminal blocker returned to the parent, not direct new user authorization. Its optional `intent` (one value, `request_build_mode`) is part of that one schema in every conversation, so no catalogue differs by mode; the runtime refuses it with a failed receipt outside a coding conversation's own run in Plan mode ([Plan mode](coding.md#plan-mode)). Runtime guards remain authoritative even if a model emits a name absent from its current catalog.
 
 HTTP generation and exact template/tokenizer requests receive the same effective definitions, descriptions and schemas. Native Codex advertises them as eager `dynamicTools` on thread creation; Claude Code receives them through the Harness-owned MCP server. Continuation fingerprints include tool descriptions and role-specific definitions. Changed descriptions can therefore select a fresh compatible context at normal subsequent admission. This is not an in-flight tool reload or a new restart mechanism.
 
@@ -42,7 +43,7 @@ The five private functions are separate: `submit_goal_delta` and eligible `goal_
 
 Give every tool parameter one top-level JSON `type`, also when `anyOf`/`oneOf` refines its values (for example `exec.timeout_seconds`: `type: integer` plus its `-1`/range branches). Qwen-style XML tool calls carry each argument as text; TensorFold's parser (and similar schema-typed XML parsers) types that text only from the parameter's top-level `type`, so an untyped union arrives as a JSON string (`"60"`).
 
-`HarnessToolDefinition.RequiresStrictArguments` defaults to true. TensorFold alone honors an explicit false for an executable tool whose authoritative parser admits arguments before effects and returns a matching failed receipt for invalid input. The 23 base foreground tools with string-length constraints opt out of decoder enforcement because TensorFold's strict schema subset cannot enforce those keywords; their full schemas and runtime bounds remain unchanged. Playwright's nested uniqueness checks also remain in its parser. The nine remaining base tools keep strict decoding, as do every private submission function and JSON completion. Among conditional Cloak tools, `cloak_user` and `cloak_capture` use the same audited string-bound parser policy, while `cloak_streams` remains strict. The three conditional git tools also use it. This selection travels unchanged to child catalogs, generation, exact counting and runtime-system probes, and changes TensorFold's continuation fingerprint. Other providers retain their existing strict requests. Do not remove schema constraints or retry a refused strict request with weaker settings.
+`HarnessToolDefinition.RequiresStrictArguments` defaults to true. TensorFold alone honors an explicit false for an executable tool whose authoritative parser admits arguments before effects and returns a matching failed receipt for invalid input. The 23 base foreground tools with string-length constraints opt out of decoder enforcement because TensorFold's strict schema subset cannot enforce those keywords; their full schemas and runtime bounds remain unchanged. Playwright's nested uniqueness checks also remain in its parser. The nine remaining base tools keep strict decoding, as do every private submission function and JSON completion. Among conditional Cloak tools, `cloak_user` and `cloak_capture` use the same audited string-bound parser policy, while `cloak_streams` remains strict. The three conditional git tools and the conditional language tools `diagnostics` and `code_navigate` also use it. This selection travels unchanged to child catalogs, generation, exact counting and runtime-system probes, and changes TensorFold's continuation fingerprint. Other providers retain their existing strict requests. Do not remove schema constraints or retry a refused strict request with weaker settings.
 
 The memory curator's operation schema uses `anyOf` for the upsert/delete alternatives. Both branches require different `action` constants, so no input can satisfy both; this preserves the former `oneOf` contract while allowing strict decoders that support `anyOf`. All fields, required sets, runtime receipt validation and mutation guards remain unchanged.
 
@@ -122,10 +123,22 @@ sudo env HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:local-audit \
 
 It checks native owner-descriptor isolation, foreground timeout/disconnect/scope
 joins, detached background isolation, duplicate and delayed-request fencing,
-worktree build/plan policies (commands, background logs, a terminal), the
+worktree build/plan policies (commands, background logs, a terminal, and user
+project terminals with window retention), the
 sandboxed git runner (project setup, worktree commit, plan-mode read-only history,
 subcommand/root admission), and deliberately killed supervisor quarantine. Destroying that exact test container
 is required cleanup; it never treats killing a supervisor as child settlement.
+
+`scripts/test-language-runtime.mjs` uses the same fixture to run the four shipped
+language packs in that image (read-only tools mount, production 2 CPU / 3 GiB limits,
+no network). It needs an installed tools root; the prerequisites and the env-gated
+real-artifact tests are listed in [Language packs](language-packs.md#verification).
+
+The remote-storage integration check (`scripts/test-storage-helper`) mounts real NFS and SMB
+shares from disposable local server containers through a locally built helper image and checks
+git, Landlock and the stalled-share failure contract; see
+[Remote project storage](remote-storage.md#verification) for its prerequisites (root, Docker, the
+host `nfsd` module) and command.
 
 ### Isolated PostgreSQL
 

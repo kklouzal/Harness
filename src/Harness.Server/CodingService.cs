@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using Harness.Storage;
 using Npgsql;
 
 /// <summary>A coding conversation's worktree with its build descriptor and server-side paths.</summary>
@@ -10,6 +11,13 @@ internal sealed record CodingWorktree(CodingBranch Branch, string ServerPath, st
 }
 
 internal sealed record CodingRestoreOutcome(CodingRewind Rewind, CodingCheckpoint Checkpoint, int RestoredPaths, string? ResetTo);
+
+/// <summary>An edited turn was not admitted and the files it restored could not be put back.</summary>
+internal sealed class CodingEditRestoreKeptException(int checkpointSequence, bool rewindKept, string safetyRef, Exception cause)
+    : Exception($"The edited message was not sent, and the files restored to checkpoint {checkpointSequence} could not be put back. " +
+        (rewindKept
+            ? "The rewind stays pending: redo it to return the files, or send a message to keep it."
+            : $"The previous files and branch tip are kept under {safetyRef}/files and {safetyRef}/tip."), cause);
 
 internal sealed record CodingProjectCreated(CodingProject Project, ProjectImport.Result? Import, IReadOnlyList<string> OmittedFiles);
 
@@ -107,7 +115,10 @@ internal sealed class CodingService(
     ILogger<CodingService> logger,
     ExecJobStore? execJobs = null,
     AssistantDeltaBroadcaster? broadcaster = null,
-    UpstreamService? upstream = null)
+    UpstreamService? upstream = null,
+    ProjectStorage? projectStorage = null,
+    ProjectStorageCredentialStore? storageCredentials = null,
+    CodingTerminalService? terminals = null)
 {
     internal const int MaximumCountedProjects = 1024;
 
@@ -144,22 +155,61 @@ internal sealed class CodingService(
     /// sidecar, the upstream service fetches the default branch and saves the upstream, then HEAD
     /// and the project's default branch and main commit follow the repository's default branch.
     /// </summary>
+    // Appends the language packs' default ignores to an imported tree's .gitignore through the
+    // confined, revision-checked file write (the copy may already contain one).
+    private static async Task AppendGitIgnoreAsync(string tree, string addition, CancellationToken cancellationToken)
+    {
+        var existing = LanguagePackText.ReadConfined(tree, ".gitignore", 1 << 20);
+        if (existing.Exists && existing.Text is null)
+            throw new ArgumentException($"The imported .gitignore could not be extended: {existing.Problem}.");
+        var current = existing.Text ?? "";
+        var lines = current.Split('\n').Select(line => line.TrimEnd('\r')).ToHashSet(StringComparer.Ordinal);
+        var missing = addition.Split('\n').Where(line => line.Length > 0 && (line.StartsWith('#') || !lines.Contains(line))).ToArray();
+        if (missing.All(line => line.StartsWith('#'))) return;
+        var text = current + (current.Length > 0 && !current.EndsWith('\n') ? "\n" : "") + string.Join('\n', missing) + "\n";
+        var sha = existing.Text is null ? null
+            : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(existing.Text))).ToLowerInvariant();
+        var written = await FileTools.CreateAsync(new FileTools.CreateFileArguments(".gitignore", text, sha), tree, cancellationToken);
+        if (written.Outcome != "success")
+            throw new ArgumentException($"The imported .gitignore could not be extended: {written.Error}");
+    }
+
     internal async Task<CodingProjectCreated> CreateProjectAsync(Guid ownerUserId, string name, string defaultBranch,
         Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, Guid? importAgentId, string? importPath,
-        CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null)
+        CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null,
+        RemoteStorageSettings? storage = null, SmbCredential? storageCredential = null,
+        ProjectLanguageSettings? language = null, string? gitIgnoreAddition = null)
     {
+        if (!string.IsNullOrEmpty(gitIgnoreAddition) && cloneUrl is not null)
+            throw new ArgumentException("Default ignores apply to new and imported projects; a cloned history is not rewritten.");
         if (cloneUrl is not null && importAgentId is not null)
             throw new ArgumentException("A project is either imported from a workspace or cloned from GitHub, not both.");
         if (cloneUrl is not null && upstream is null)
             throw new InvalidOperationException("Cloning from GitHub is unavailable in this server.");
+        if (storage is not null)
+        {
+            if (projectStorage is null || storageCredentials is null)
+                throw new InvalidOperationException("Remote project storage is unavailable in this server.");
+            // Field-level errors before anything is created (the helper re-validates the same grammar).
+            RemoteStorageValidation.Validate(storage, storageCredential);
+        }
         var setupAgent = importAgentId ?? defaultAgentId ?? await AnyAgentAsync(ownerUserId, cancellationToken)
             ?? throw new CodingConflictException("Create an agent before creating a coding project.");
         var project = await Store.InsertProjectAsync(ownerUserId, name, defaultBranch, defaultAgentId, defaultProviderId,
-            defaultModel, cancellationToken);
+            defaultModel, cancellationToken, storage);
         var root = ExecRootDescriptor.Project(setupAgent, project.Id);
+        var ownsShareContent = false;
         try
         {
+            GitCompatibilityReport? compatibility = null;
+            if (storage is not null)
+            {
+                compatibility = await PrepareRemoteStorageAsync(project.Id, storage, storageCredential, cancellationToken);
+                ownsShareContent = true;
+            }
+            if (language is not null) await Store.SetLanguageSettingsAsync(project.Id, language, cancellationToken);
             await engine.InitializeRepositoryAsync(root, defaultBranch, cancellationToken);
+            if (compatibility is not null) await engine.ApplyStorageConfigAsync(root, compatibility.GitConfig, cancellationToken);
             WriteRepositoryExclude(project.Id);
             string main;
             ProjectImport.Result? imported = null;
@@ -183,6 +233,8 @@ internal sealed class CodingService(
                 {
                     var importTree = Path.Combine(ProjectPath(project.Id), ExecutionRootLayout.WorktreesDirectory, importId.ToString("D"));
                     imported = ProjectImport.Copy(workspaces.RootPath, agent, importPath ?? ".", importTree, cancellationToken);
+                    if (!string.IsNullOrEmpty(gitIgnoreAddition))
+                        await AppendGitIgnoreAsync(importTree, gitIgnoreAddition, cancellationToken);
                     var worktreeRoot = ExecRootDescriptor.Worktree(agent, project.Id, importId, CodingMode.Build);
                     var (commit, tree) = await engine.CommitImportAsync(worktreeRoot, importTree, defaultBranch,
                         $"Import {(importPath is null or "." ? "the agent workspace" : importPath)} into {name}", cancellationToken);
@@ -195,30 +247,81 @@ internal sealed class CodingService(
                 }
             }
             else
-                main = await engine.CreateInitialCommitAsync(root, defaultBranch, $"Initialize {name}", cancellationToken);
+                main = await engine.CreateInitialCommitAsync(root, defaultBranch, $"Initialize {name}", cancellationToken,
+                    string.IsNullOrEmpty(gitIgnoreAddition) ? null : Encoding.UTF8.GetBytes(gitIgnoreAddition));
             await Store.CompleteProjectAsync(project.Id, main, cancellationToken);
             return new((await Store.GetProjectAsync(ownerUserId, project.Id, cancellationToken))!, imported, omitted);
         }
         catch (Exception failure)
         {
-            await DiscardProjectAsync(ownerUserId, project.Id, failure);
+            await DiscardProjectAsync(ownerUserId, project.Id, failure, storage is not null, ownsShareContent);
             throw;
         }
     }
 
+    /// <summary>
+    /// Remote project setup (docs/remote-storage.md), before any git: store the SMB credential,
+    /// mount the share, probe git compatibility as the workspace user (a refusal stops the
+    /// creation with its reason), and require an empty share directory, so Harness never adopts or
+    /// overwrites existing files. Returns the report whose git config the repository then uses.
+    /// </summary>
+    private async Task<GitCompatibilityReport> PrepareRemoteStorageAsync(Guid projectId, RemoteStorageSettings storage,
+        SmbCredential? credential, CancellationToken cancellationToken)
+    {
+        if (credential is not null)
+            await storageCredentials!.UpdateAsync(projectId,
+                new("replace", credential.Username, credential.Password, credential.Domain), cancellationToken);
+        await projectStorage!.EnsureMountedAsync(projectId, storage, cancellationToken);
+        var report = await projectStorage.CheckGitCompatibilityAsync(projectId, cancellationToken);
+        if (!report.Supported)
+            throw new CodingConflictException($"The share cannot hold a git project: {report.RefusalReason}");
+        using (var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+                   ExecutionRootLayout.ProjectSegments(projectId)))
+        {
+            var existing = directory.EnumerateEntryNames().Take(3).ToArray();
+            if (existing.Length > 0)
+                throw new CodingConflictException(
+                    $"The share directory is not empty ({string.Join(", ", existing.Select(entry => TextBounds.BoundDiagnostic(entry, 80)))}); " +
+                    "create the project on an empty export, share or subdirectory. Harness never adopts or overwrites existing files.");
+        }
+        await Store.SetStorageCompatibilityAsync(projectId, report, cancellationToken);
+        return report;
+    }
+
     // A project whose setup failed is removed with its directory; the caller reports the error.
-    private async Task DiscardProjectAsync(Guid ownerUserId, Guid projectId, Exception failure)
+    // A remote project's share keeps everything that was there before; only content this failed
+    // setup created (the share was verified empty first) is removed, then the share is unmounted.
+    private async Task DiscardProjectAsync(Guid ownerUserId, Guid projectId, Exception failure, bool remote = false,
+        bool ownsShareContent = false)
     {
         try
         {
             await Store.DeleteProjectRowsAsync(ownerUserId, projectId, CancellationToken.None);
-            DeleteProjectDirectory(projectId);
+            if (!remote) DeleteProjectDirectory(projectId);
+            else
+            {
+                if (ownsShareContent && await projectStorage!.IsAvailableAsync(projectId, CancellationToken.None))
+                {
+                    using var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+                        ExecutionRootLayout.ProjectSegments(projectId));
+                    foreach (var entry in directory.EnumerateEntryNames().ToArray()) directory.DeleteTree(entry);
+                }
+                await RemoveRemoteStorageAsync(projectId, CancellationToken.None);
+            }
         }
         catch (Exception cleanup)
         {
             logger.LogError(new AggregateException(failure, cleanup),
                 "Project {ProjectId} setup failed and its partial state could not be removed", projectId);
         }
+    }
+
+    // Failed setup only: no binding or conversation can target a project that never became ready.
+    private async Task RemoveRemoteStorageAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await projectStorage!.UnmountAsync(projectId, removeMountPoint: true, cancellationToken);
+        await storageCredentials!.RemoveAsync(projectId, cancellationToken);
+        projectStorage.Forget(projectId);
     }
 
     internal void DeleteProjectDirectory(Guid projectId)
@@ -253,26 +356,76 @@ internal sealed class CodingService(
         return await command.ExecuteScalarAsync(cancellationToken) is Guid agent ? agent : null;
     }
 
+    /// <summary>
+    /// Deletes a project. A local project's directory is removed. A remote project's share is
+    /// unmounted first (refusing the deletion when that fails) and its content is left untouched:
+    /// the repository on the user's share is the user's data. The SMB credential is deleted.
+    /// </summary>
     internal async Task<bool> DeleteProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken)) return false;
-        DeleteProjectDirectory(projectId);
+        var project = await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken);
+        if (project is null) return false;
+        if (!project.IsRemote)
+        {
+            if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken)) return false;
+            DeleteProjectDirectory(projectId);
+            return true;
+        }
+        // Never DeleteTree a mount point: it would walk into the share. The unmount runs inside the
+        // locked row deletion after its blockers (bindings, conversations) are checked, so a refused
+        // deletion leaves the project mounted and its credential in place.
+        if (projectStorage is null || storageCredentials is null)
+            throw new InvalidOperationException("Remote project storage is unavailable in this server.");
+        if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken, UnmountAsync)) return false;
+        await storageCredentials.RemoveAsync(projectId, cancellationToken);
+        projectStorage.Forget(projectId);
         return true;
+
+        async Task UnmountAsync(CancellationToken token)
+        {
+            try { await projectStorage.UnmountAsync(projectId, removeMountPoint: true, token); }
+            catch (StorageHelperException failure)
+            {
+                throw new CodingConflictException(
+                    $"The project's share could not be unmounted, so the project was not deleted: {failure.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Replaces or removes an SMB project's stored credential (write-only). The live mount keeps
+    /// its session; an offline project is remounted with the new credential at once.
+    /// </summary>
+    internal async Task<SmbCredentialView> UpdateStorageCredentialAsync(CodingProject project, SmbCredentialUpdate update,
+        CancellationToken cancellationToken)
+    {
+        if (project.Storage?.Kind != "smb" || projectStorage is null || storageCredentials is null)
+            throw new ArgumentException("storageCredential applies only to a project on an SMB share.");
+        if (update.Action == "remove")
+            throw new ArgumentException("An SMB project needs its credential; replace it instead of removing it.");
+        var view = await storageCredentials.UpdateAsync(project.Id, update, cancellationToken);
+        if (update.Action == "replace" && !await projectStorage.IsAvailableAsync(project.Id, cancellationToken))
+            try { await projectStorage.EnsureMountedAsync(project.Id, project.Storage, cancellationToken); }
+            catch (ProjectStorageOfflineException) { } // The status reports why; the credential is saved.
+        return view;
     }
 
     /// <summary>
     /// Renames a local-only project's default branch (<c>git branch -m</c> in the bare repository,
     /// which also moves HEAD, the reflog and any worktree pointing at it). Refused while the project
     /// has a GitHub upstream (local main is then the upstream's mirror, and its fetch refspec and
-    /// pull-request base name it) or while any of its conversations has active work. The project
-    /// row and every conversation row of the project stay locked (the lock turn admission takes)
-    /// from the check through the rename, so no turn starts against a half-renamed branch.
+    /// pull-request base name it), while any of its conversations has active work (a turn, background
+    /// command, subagent or open terminal: <see cref="CodingStore.ActiveWorkSql"/>), or while its storage
+    /// is offline. The project row and every conversation row of the project stay locked (the lock
+    /// turn and terminal admission take) from the check through the rename, so nothing starts
+    /// against a half-renamed branch.
     /// </summary>
     internal async Task<CodingProject> RenameDefaultBranchAsync(Guid ownerUserId, Guid projectId, long expectedRevision,
         string newName, CancellationToken cancellationToken)
     {
         if (!CodingSchema.IsValidDefaultBranch(newName))
             throw new ArgumentException("defaultBranch must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
+        await engine.RequireProjectTreeAsync(projectId, cancellationToken);
         await using var connection = await Store.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         string current;
@@ -302,7 +455,7 @@ internal sealed class CodingService(
             await reader.ReadAsync(cancellationToken);
             if (reader.GetBoolean(0))
                 throw new CodingConflictException(
-                    "Cannot rename the default branch while a conversation of this project has an active or queued turn, a running background command or an unsettled subagent; stop or wait for them first.");
+                    "Cannot rename the default branch while a conversation of this project has an active or queued turn, a running background command, an open terminal or an unsettled subagent; stop, close or wait for them first.");
         }
         if (current == newName) return (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
         await using (var update = new NpgsqlCommand("""
@@ -379,6 +532,8 @@ internal sealed class CodingService(
         if (branch.WorktreeState == "present") return branch;
         if (branch.WorktreeState == "removed")
             throw new InvalidOperationException("This conversation's worktree was removed; it can no longer run commands.");
+        // An offline share is refused as such, not recorded as a worktree creation failure.
+        await engine.RequireProjectTreeAsync(branch.ProjectId, cancellationToken);
         using var lease = await gates.EnterAsync(branch.ConversationId, cancellationToken);
         var current = await Store.GetBranchAsync(branch.ConversationId, cancellationToken) ?? branch;
         if (current.WorktreeState == "present") return current;
@@ -605,7 +760,7 @@ internal sealed class CodingService(
     /// </summary>
     internal async Task<CodingRestoreOutcome> RestoreAsync(CodingWorktree worktree, CodingCheckpoint? checkpoint,
         IReadOnlyList<string>? paths, string scope, string origin, CancellationToken cancellationToken,
-        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
+        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null, Guid? editedRunId = null)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
         var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
@@ -651,7 +806,7 @@ internal sealed class CodingService(
             }
         }
         var rewind = await Store.InsertRewindAsync(branch.ConversationId, source, scope, origin, safetyBase, safetyCommit, tip,
-            resetTo, changed.Count, cancellationToken, lockedConnection, lockedTransaction);
+            resetTo, changed.Count, cancellationToken, lockedConnection, lockedTransaction, editedRunId);
         if (lockedTransaction is null) Notify(branch.OwnerUserId, branch.ConversationId);
         return new(rewind, source, changed.Count, resetTo);
     }
@@ -694,24 +849,103 @@ internal sealed class CodingService(
         using var lease = await gates.EnterAsync(conversationId, cancellationToken);
         var rewind = await Store.RedoableRewindAsync(conversationId, cancellationToken, connection, transaction)
                      ?? throw new CodingConflictException("There is no rewind to redo (a new turn started, or it was already redone).");
+        await ReturnToSafetyPointAsync(worktree, rewind, cancellationToken);
+        if (!await CodingStore.MarkRedoneAsync(connection, transaction, rewind.Id, cancellationToken))
+            throw new CodingConflictException("The rewind changed state while it was being redone.");
+        await transaction.CommitAsync(cancellationToken);
+        Notify(ownerUserId, conversationId);
+        return rewind with { State = "redone" };
+    }
+
+    // Redo's git part: the branch back to its old tip (when the rewind reset it) and the files back
+    // to the safety point. The caller holds the conversation's git lane.
+    private async Task ReturnToSafetyPointAsync(CodingWorktree worktree, CodingRewind rewind, CancellationToken cancellationToken)
+    {
         var root = worktree.Root;
         if (rewind.ResetTip is { } reset)
         {
             var tip = await engine.HeadAsync(root, cancellationToken);
             if (tip != reset)
                 throw new CodingConflictException("The branch moved since the rewind, so redo cannot restore it safely.");
-            await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", rewind.PreviousTip, reset, cancellationToken);
+            await engine.MoveRefAsync(root, $"refs/heads/{worktree.Branch.BranchName}", rewind.PreviousTip, reset, cancellationToken);
             await engine.ResetIndexAsync(root, cancellationToken);
         }
         var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
         var safetyTree = await engine.TreeOfAsync(root, rewind.SafetyCommit, cancellationToken);
         var changed = await engine.ChangedPathsAsync(root, safetyTree, current.TreeSha, null, cancellationToken);
         await engine.RestorePathsAsync(root, rewind.SafetyCommit, changed, cancellationToken);
-        if (!await CodingStore.MarkRedoneAsync(connection, transaction, rewind.Id, cancellationToken))
-            throw new CodingConflictException("The rewind changed state while it was being redone.");
-        await transaction.CommitAsync(cancellationToken);
-        Notify(ownerUserId, conversationId);
-        return rewind with { State = "redone" };
+    }
+
+    /// <summary>
+    /// Edit and resend in a coding conversation (the web's Edit on a user message), inside the
+    /// caller's transaction, which holds the conversation row lock and has refused active work and
+    /// validated <paramref name="runId"/> as a visible settled turn. Files return to how they were
+    /// when that turn started (<see cref="CodingStore.EditRestorePointAsync"/>), a files-and-
+    /// conversation rewind that also hides that turn is recorded pending, and <paramref name="admit"/>
+    /// admits the edited turn, which applies it. When the admission is refused the files and branch
+    /// are put back before the caller rolls back, so no rewind is left. If putting them back fails,
+    /// the transaction is committed with the rewind pending (so redo can return them) and
+    /// <see cref="CodingEditRestoreKeptException"/> says so.
+    /// </summary>
+    internal async Task<(CodingRestoreOutcome Restore, ConversationTurnAdmissionOutcome Admission)> EditTurnAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid conversationId, Guid runId,
+        Func<Task<ConversationTurnAdmissionOutcome>> admit, CancellationToken cancellationToken)
+    {
+        var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
+        var worktree = Worktree(branch);
+        var pointId = await CodingStore.EditRestorePointAsync(connection, transaction, conversationId, runId, cancellationToken)
+                      ?? throw new CodingConflictException("No checkpoint records this conversation's files before that turn.");
+        var point = await Store.GetCheckpointAsync(conversationId, pointId, cancellationToken)
+                    ?? throw new InvalidOperationException("The edit's restore checkpoint disappeared.");
+        var restore = await RestoreAsync(worktree, point, null, "files_and_conversation", "user", cancellationToken, connection,
+            transaction, runId);
+        ConversationTurnAdmissionOutcome admission;
+        try
+        {
+            admission = await admit();
+            if (admission.Status == ConversationTurnAdmissionStatus.Admitted) return (restore, admission);
+        }
+        catch (Exception failure)
+        {
+            await PutBackAsync(failure);
+            throw;
+        }
+        await PutBackAsync(null);
+        return (restore, admission);
+
+        // Not cancellable: once files moved, they are put back (or the rewind is kept) whatever the request does.
+        async Task PutBackAsync(Exception? admissionFailure)
+        {
+            using var lease = await gates.EnterAsync(conversationId, CancellationToken.None);
+            try
+            {
+                await ReturnToSafetyPointAsync(worktree, restore.Rewind, CancellationToken.None);
+            }
+            catch (Exception failure) when (failure is GitOperationException or CodingConflictException or InvalidOperationException
+                                                or IOException)
+            {
+                if (logger.IsEnabled(LogLevel.Error))
+                    logger.LogError(failure, "Files of conversation {ConversationId} could not be put back after a refused edit",
+                        conversationId);
+                // A refused (not failed) admission leaves the transaction usable: keep the rewind
+                // pending so redo returns the files. A failed one rolls back; the safety ref remains.
+                var kept = admissionFailure is null;
+                if (kept) await transaction.CommitAsync(CancellationToken.None);
+                throw new CodingEditRestoreKeptException(restore.Checkpoint.Sequence, kept, restore.Rewind.SafetyRef, failure);
+            }
+            // The rewind row rolls back, so its safety refs would be orphans.
+            try
+            {
+                await engine.DeleteRefsAsync(worktree.Branch.ProjectRoot,
+                    [restore.Rewind.SafetyRef + "/files", restore.Rewind.SafetyRef + "/tip"], CancellationToken.None);
+            }
+            catch (GitOperationException failure)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "Safety refs of a refused edit in conversation {ConversationId} could not be deleted",
+                        conversationId);
+            }
+        }
     }
 
     /// <summary>
@@ -735,25 +969,35 @@ internal sealed class CodingService(
 
     /// <summary>
     /// D1.5 mode switch. Refused while a turn is active. Switching to plan with running background
-    /// jobs requires <paramref name="cancelRunning"/>: their sandbox cannot be narrowed, so they are
-    /// cancelled and the switch proceeds.
+    /// jobs or open Build-mode terminals requires <paramref name="cancelRunning"/>: their sandbox
+    /// cannot be narrowed, so the jobs are cancelled, the terminals closed (confirmed) and the
+    /// switch proceeds. A terminal opened meanwhile refuses the switch again.
     /// </summary>
     internal async Task<(CodingMode Mode, long Revision)> SetModeAsync(Guid ownerUserId, Guid conversationId, CodingMode mode,
         long? expectedRevision, bool cancelRunning, CancellationToken cancellationToken)
     {
-        var (current, revision, running) = await Store.SetModeAsync(ownerUserId, conversationId, mode, expectedRevision,
-            allowRunningJobs: false, cancellationToken);
-        if (running.Count == 0)
+        var (current, revision, running, openTerminals) = await Store.SetModeAsync(ownerUserId, conversationId, mode,
+            expectedRevision, allowRunningJobs: false, cancellationToken);
+        if (running.Count == 0 && openTerminals.Count == 0)
         {
             Notify(ownerUserId, conversationId);
             return (current, revision);
         }
         if (!cancelRunning)
-            throw new CodingRunningJobsException(running);
-        var jobs = execJobs ?? throw new InvalidOperationException("Background job cancellation is unavailable.");
-        foreach (var job in running) await jobs.CancelAsync(ownerUserId, conversationId, job, cancellationToken);
-        var (changed, changedRevision, _) = await Store.SetModeAsync(ownerUserId, conversationId, mode, revision,
+            throw new CodingRunningJobsException(running, openTerminals);
+        if (running.Count > 0)
+        {
+            var jobs = execJobs ?? throw new InvalidOperationException("Background job cancellation is unavailable.");
+            foreach (var job in running) await jobs.CancelAsync(ownerUserId, conversationId, job, cancellationToken);
+        }
+        if (openTerminals.Count > 0
+            && !await (terminals ?? throw new InvalidOperationException("Terminal cleanup is unavailable."))
+                .CloseConversationAsync(ownerUserId, conversationId, openTerminals))
+            throw new CodingConflictException(
+                "A terminal could not be confirmed closed, so the mode is unchanged; its cleanup is retried. Close it in the Terminal pane, then switch.");
+        var (changed, changedRevision, _, reopened) = await Store.SetModeAsync(ownerUserId, conversationId, mode, revision,
             allowRunningJobs: true, cancellationToken);
+        if (reopened.Count > 0) throw new CodingRunningJobsException([], reopened);
         Notify(ownerUserId, conversationId);
         return (changed, changedRevision);
     }
@@ -976,9 +1220,13 @@ internal sealed class CodingService(
 
 }
 
-internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs) : Exception(
-    "Background commands of this conversation are still running with write access; switching to Plan mode needs them cancelled. " +
-    "Retry with cancel_running: true to cancel them and switch.")
+internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs, IReadOnlyList<Guid> terminals) : Exception(
+    (jobs.Count > 0 && terminals.Count > 0 ? "Background commands and terminals of this conversation are"
+        : jobs.Count > 0 ? "Background commands of this conversation are" : "Terminals of this conversation are") +
+    " still running with write access; switching to Plan mode needs them stopped. " +
+    "Retry with cancel_running: true to " + (terminals.Count == 0 ? "cancel them" : jobs.Count == 0 ? "close them" : "cancel and close them") +
+    " and switch.")
 {
     internal IReadOnlyList<Guid> Jobs { get; } = jobs;
+    internal IReadOnlyList<Guid> Terminals { get; } = terminals;
 }

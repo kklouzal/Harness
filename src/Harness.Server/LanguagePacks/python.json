@@ -1,0 +1,78 @@
+{
+  "schema": "harness.language-pack/1",
+  "id": "python",
+  "version": "2026.10.26",
+  "language": "Python",
+  "summary": "Pyright type checking and navigation, Ruff lint and format.",
+  "files": [
+    { "pattern": "*.py", "language_id": "python" },
+    { "pattern": "*.pyi", "language_id": "python" }
+  ],
+  "requires": [{ "name": "node", "path": "/usr/local/bin/node" }],
+  "components": [
+    {
+      "id": "pyright",
+      "name": "Pyright",
+      "version": "1.1.414",
+      "licence": "MIT",
+      "licence_url": "https://github.com/microsoft/pyright/blob/main/LICENSE.txt",
+      "artifact": {
+        "url": "https://registry.npmjs.org/pyright/-/pyright-1.1.414.tgz",
+        "bytes": 4226827,
+        "sha256": "bf5f473f6167c0d14175492c3263d783b4489a6956e1c06c18e15228e3a3fa42",
+        "archive": "tar.gz",
+        "strip_prefix": "package/",
+        "max_unpacked_bytes": 64000000,
+        "max_entries": 8000
+      }
+    },
+    {
+      "id": "ruff",
+      "name": "Ruff",
+      "version": "0.17.2",
+      "licence": "MIT",
+      "licence_url": "https://github.com/astral-sh/ruff/blob/main/LICENSE",
+      "artifact": {
+        "url": "https://github.com/astral-sh/ruff/releases/download/0.17.2/ruff-x86_64-unknown-linux-musl.tar.gz",
+        "bytes": 10398533,
+        "sha256": "d6407f429ef15e558cbe980d30a67f27d02e3d2f72780be141ee006b2fdf7df3",
+        "archive": "tar.gz",
+        "strip_prefix": "ruff-x86_64-unknown-linux-musl/",
+        "max_unpacked_bytes": 64000000,
+        "max_entries": 16
+      },
+      "executables": ["ruff"]
+    }
+  ],
+  "language_server": {
+    "id": "pyright",
+    "command": "${tool:node}",
+    "args": ["${component:pyright}/langserver.index.js", "--stdio"],
+    "environment": { "NODE_OPTIONS": "--max-old-space-size=640" },
+    "settings": { "python": { "analysis": { "typeCheckingMode": "standard", "diagnosticMode": "openFilesOnly" } } },
+    "memory_limit_mib": 768,
+    "startup_timeout_seconds": 30
+  },
+  "linters": [
+    {
+      "id": "ruff",
+      "command": "${component:ruff}/ruff",
+      "args": ["server"],
+      "memory_limit_mib": 256,
+      "startup_timeout_seconds": 10
+    }
+  ],
+  "formatter": {
+    "id": "ruff-format",
+    "command": "${component:ruff}/ruff",
+    "args": ["format", "--stdin-filename", "${file}", "-"],
+    "mode": "stdin",
+    "timeout_seconds": 10
+  },
+  "toolchain": {
+    "path": ["${component:ruff}"],
+    "environment": { "UV_LINK_MODE": "hardlink", "PIP_DISABLE_PIP_VERSION_CHECK": "1" }
+  },
+  "default_ignores": [".venv/", "__pycache__/", "*.pyc", ".ruff_cache/", ".pytest_cache/"],
+  "notes": "Pyright uses the python3 found on PATH; create a project virtual environment (python3 -m venv .venv) and point pyrightconfig.json or [tool.pyright] venvPath/venv at it so installed packages resolve. Ruff (on PATH) lints with its default rules and formats; it follows pyproject.toml/ruff.toml. Installers use hard links where the cache allows."
+}

@@ -7,6 +7,7 @@ import { messageUsageLabel } from './messageUsage.ts'
 import { hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
 import { renderTranscript, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
+import { isEditableTurnMessage } from './turnEdit.ts'
 import {
   AttachmentInlineMedia,
   ConversationCompactionBubble,
@@ -16,9 +17,9 @@ import {
   type QuestionAction,
   assistantInitial,
   attachmentKindLabel,
-  compactByteCount,
   useLoadedContent,
 } from './AppPrimitives.tsx'
+import { compactByteCount } from './byteCount.ts'
 
 export type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
 export type QuestionTool = ToolExecution & { question: NonNullable<ToolExecution['question']> }
@@ -42,6 +43,8 @@ type ChatTranscriptProps = {
   questionAction: QuestionAction | null
   /** The conversation's agent, which labels assistant messages; null shows the role. */
   assistantName: string | null
+  /** Edit and resend a turn's user message; null while editing is not possible (active work). */
+  editTurn: ((message: Message) => void) | null
 }
 
 /**
@@ -52,6 +55,7 @@ type ChatTranscriptProps = {
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
   presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
+  editTurn,
 }: ChatTranscriptProps) {
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
   // Every prop except `rows` is a renderer input: row elements are reused only while all
@@ -59,6 +63,7 @@ export const ChatTranscript = memo(function ChatTranscript({
   const elements = useMemo((): TranscriptElementCache => new Map(), [
     runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
     presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
+    editTurn,
   ])
   return renderTranscript(
     rows,
@@ -77,7 +82,8 @@ export const ChatTranscript = memo(function ChatTranscript({
           timestamp={message.createdAt}
           tool={questionTool}
         />
-      ) : <TranscriptMessage assistantName={assistantName} message={message} usage={usage} />
+      ) : <TranscriptMessage assistantName={assistantName} message={message} usage={usage}
+        onEdit={editTurn && isEditableTurnMessage(message) ? editTurn : null} />
     },
     (tools) => (
       <ToolGroupBubble
@@ -140,16 +146,19 @@ const isRewoundRow = (row: ChatTranscriptRow) => row.kind === 'message' ? row.me
  * decoded copies, so equality is by rendered value rather than identity; an
  * unchanged message never re-parses its markdown.
  */
-const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName }: {
+const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit }: {
   message: Message
   usage: string | null
   assistantName: string | null
+  onEdit: ((message: Message) => void) | null
 }) {
   return (
     <article data-role={message.role}>
       <div className="message-header">
         <span className="message-label"><strong data-initial={message.role === 'assistant' ? assistantInitial(assistantName) : undefined}>
           {message.role === 'assistant' && assistantName ? assistantName : message.role}</strong>{usage && <span>{usage}</span>}</span>
+        {onEdit && <button className="message-edit" onClick={() => onEdit(message)} type="button"
+          title="Edit this message and send it again; it and everything after it are hidden.">Edit</button>}
         <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
       </div>
       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
@@ -178,7 +187,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
     </article>
   )
 }, (previous, next) => previous.usage === next.usage && previous.assistantName === next.assistantName
-  && renderedMessageEqual(previous.message, next.message))
+  && previous.onEdit === next.onEdit && renderedMessageEqual(previous.message, next.message))
 
 /**
  * One durable reasoning row. Text that arrived with the row renders directly; otherwise it

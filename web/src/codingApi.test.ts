@@ -2,10 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   codingConversationBody, codingPaths, decodeCheckpointDiff, defaultBranchBody, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
-  decodeCodingSnapshot, decodeCodingState, decodeFileContent, decodeFileListing, decodeModeResult, decodeProject, decodeProjectCreated,
+  decodeCodingSnapshot, decodeCodingState, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProject, decodeProjectCreated,
   decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
-  runningJobsRefusal, upstreamDraft, upstreamRequestBody,
+  MAX_TERMINAL_INPUT_BYTES, runningJobsRefusal, terminalInputBody, upstreamDraft, upstreamRequestBody,
 } from './codingApi.ts'
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -14,7 +14,7 @@ const stamp = '2026-10-26T10:00:00.123456Z'
 const project = (overrides: Record<string, unknown> = {}) => ({
   id: id(1), name: 'Harness', defaultBranch: 'main', defaultAgentId: id(2), defaultProviderId: null, defaultModel: null,
   storageKind: 'local', state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3, revision: 3,
-  createdAt: stamp, updatedAt: stamp, ...overrides,
+  language: { packs: null, formatOnEdit: null }, createdAt: stamp, updatedAt: stamp, ...overrides,
 })
 const branch = (overrides: Record<string, unknown> = {}) => ({
   conversationId: id(10), projectId: id(1), agentId: id(2), title: 'Add tests', branchName: 'harness/add-tests-0000',
@@ -32,7 +32,8 @@ const diagnostic = (overrides: Record<string, unknown> = {}) => ({
 const snapshot = (overrides: Record<string, unknown> = {}) => ({
   projectId: id(1), projectName: 'Harness', branch: 'harness/add-tests-0000', base: 'main', mode: 'plan', modeRevision: 2,
   mainCommit: sha('a'), worktreeState: 'present', syncOperation: null, checkpointCount: 3, latestCheckpoint: checkpoint(3),
-  pendingRewind: null, buildRequested: null, diagnostics: [diagnostic()], ...overrides,
+  pendingRewind: null, buildRequested: null, diagnostics: [diagnostic()],
+  terminals: [{ id: id(400), mode: 'build', createdAt: stamp, cleanupError: null }], ...overrides,
 })
 const row = (overrides: Record<string, unknown> = {}) => ({ ...branch(), ahead: 2, behind: 0, pullRequest: null, ...overrides })
 const pendingRewind = (overrides: Record<string, unknown> = {}) => ({ rewindId: id(400), scope: 'files_and_conversation',
@@ -43,8 +44,11 @@ test('projects decode with their invariants', () => {
   assert.throws(() => decodeProjects([project(), project()]), /invalid/)
   for (const change of [{ state: 'ready', mainCommit: null }, { state: 'creating' }, { storageKind: 'nfs' }, { defaultBranch: '-x' },
     { defaultModel: 'gpt', defaultProviderId: null }, { name: '' }, { name: 'x'.repeat(101) }, { revision: 0 }, { softQuotaBytes: 0 },
-    { createdAt: 'yesterday' }, { id: 'project' }])
+    { createdAt: 'yesterday' }, { id: 'project' }, { language: null }, { language: { packs: ['Python'], formatOnEdit: null } },
+    { language: { packs: ['python', 'python'], formatOnEdit: null } }, { language: { packs: null, formatOnEdit: 'yes' } },
+    { language: { packs: Array.from({ length: 17 }, (_, index) => `p${index}`), formatOnEdit: null } }])
     assert.throws(() => decodeProject(project(change)), JSON.stringify(change))
+  assert.deepEqual(decodeProject(project({ language: { packs: ['python'], formatOnEdit: true } })).language, { packs: ['python'], formatOnEdit: true })
 })
 
 test('project creation reports the copy', () => {
@@ -65,6 +69,9 @@ test('project create bodies validate the source and branch', () => {
   assert.throws(() => projectCreateBody({ ...draft, defaultBranch: 'feature/x' }), /simple branch/)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importPath: 'a/../b' }), /relative path/)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importAgentId: '' }), /agent/)
+  assert.equal(projectCreateBody({ ...draft, addDefaultIgnores: true }).addDefaultIgnores, true)
+  assert.equal('addDefaultIgnores' in projectCreateBody(draft), false)
+  assert.equal('addDefaultIgnores' in projectCreateBody({ ...draft, source: 'clone', cloneUrl: 'https://github.com/a/b', addDefaultIgnores: true }), false)
 })
 
 test('a clone names its repository, sends a token only when given, and takes the repository default branch', () => {
@@ -81,7 +88,12 @@ test('project updates replace the editable settings at a revision', () => {
   const draft = projectSettingsDraft(decodeProject(project()))
   assert.equal(draft.softQuotaGiB, '10')
   assert.deepEqual(projectUpdateBody({ ...draft, defaultProviderId: id(4), defaultModel: ' m ' }, 3), {
-    revision: 3, name: 'Harness', defaultAgentId: id(2), defaultProviderId: id(4), defaultModel: 'm', softQuotaBytes: 10 * 1024 ** 3 })
+    revision: 3, name: 'Harness', defaultAgentId: id(2), defaultProviderId: id(4), defaultModel: 'm', softQuotaBytes: 10 * 1024 ** 3,
+    language: { packs: null, formatOnEdit: null } })
+  const selected = projectSettingsDraft(decodeProject(project({ language: { packs: ['typescript', 'python'], formatOnEdit: false } })))
+  assert.deepEqual([selected.languagePacks, selected.formatOnEdit], [['python', 'typescript'], 'off'])
+  assert.deepEqual(projectUpdateBody({ ...selected, formatOnEdit: 'on' }, 3).language, { packs: ['python', 'typescript'], formatOnEdit: true })
+  assert.throws(() => projectUpdateBody({ ...selected, languagePacks: Array.from({ length: 17 }, (_, index) => `p${index}`) }, 3), /at most 16/)
   assert.throws(() => projectUpdateBody({ ...draft, defaultModel: 'm' }, 3), /provider/)
   assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: '0' }, 3), /quota/)
   assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: 'ten' }, 3), /quota/)
@@ -116,9 +128,13 @@ test('the snapshot coding section is strict and bounded', () => {
   assert.equal(isCodingSnapshot(snapshot({ checkpointCount: 0, latestCheckpoint: null })), true)
   for (const change of [{ checkpointCount: 0 }, { latestCheckpoint: null }, { diagnostics: Array.from({ length: 11 }, (_, n) => diagnostic({ id: id(300 + n) })) },
     { diagnostics: [diagnostic({ kind: 'unknown' })] }, { diagnostics: [diagnostic({ code: 'Bad-Code' })] }, { mode: 'Plan' },
-    { worktreeState: 'deleted' }, { branch: 'main' }, { mainCommit: 'main' }, { pendingRewind: pendingRewind({ scope: 'all' }) },
-    { pendingRewind: pendingRewind({ sequence: 0 }) }, { buildRequested: { questionId: 'q' } }, { redoAvailable: true, pendingRewind: undefined }])
+    { worktreeState: 'deleted' }, { branch: 'main' }, { terminals: undefined }, { terminals: [{ id: 'x', mode: 'build', createdAt: stamp, cleanupError: null }] },
+    { terminals: [1, 2, 3].map(n => ({ id: id(400 + n), mode: 'build', createdAt: stamp, cleanupError: null })) },
+    { terminals: [{ id: id(400), mode: 'review', createdAt: stamp, cleanupError: null }] }, { mainCommit: 'main' },
+    { pendingRewind: pendingRewind({ scope: 'all' }) }, { pendingRewind: pendingRewind({ sequence: 0 }) }, { buildRequested: { questionId: 'q' } },
+    { redoAvailable: true, pendingRewind: undefined }])
     assert.equal(isCodingSnapshot(snapshot(change)), false, JSON.stringify(change))
+  assert.deepEqual(decodeCodingSnapshot(snapshot()).terminals, [{ id: id(400), mode: 'build', createdAt: stamp, cleanupError: null }])
   const rewound = decodeCodingSnapshot(snapshot({ pendingRewind: pendingRewind(), buildRequested: { questionId: id(500) } }))
   assert.deepEqual([rewound.pendingRewind?.sequence, rewound.pendingRewind?.scope, rewound.buildRequested?.questionId],
     [3, 'files_and_conversation', id(500)])
@@ -145,9 +161,12 @@ test('the live coding state names its conversation and plan path', () => {
 test('mode results and running-job refusals', () => {
   assert.deepEqual(decodeModeResult({ mode: 'plan', revision: 4 }), { mode: 'plan', revision: 4 })
   assert.throws(() => decodeModeResult({ mode: 'plan', revision: 0 }))
-  assert.deepEqual(runningJobsRefusal({ error: 'x', runningJobs: [id(7)] }), [id(7)])
+  assert.deepEqual(runningJobsRefusal({ error: 'x', runningJobs: [id(7)] }), { jobs: [id(7)], terminals: [] })
+  assert.deepEqual(runningJobsRefusal({ error: 'x', runningJobs: [], openTerminals: [id(8)] }), { jobs: [], terminals: [id(8)] })
   assert.equal(runningJobsRefusal({ error: 'A turn is running.' }), null)
   assert.equal(runningJobsRefusal({ runningJobs: ['job'] }), null)
+  assert.equal(runningJobsRefusal({ runningJobs: [], openTerminals: [] }), null)
+  assert.equal(runningJobsRefusal({ runningJobs: [], openTerminals: ['terminal'] }), null)
 })
 
 test('checkpoint pages are newest first', () => {
@@ -268,6 +287,25 @@ test('pull request checks keep their state consistent with their counts', () => 
     { state: 'none', total: 1, failed: 0, partial: false }, { state: 'unavailable', total: 0, failed: 0, partial: false },
     { state: 'passed', total: 1, failed: 0, partial: false }, { state: 'failure', total: 1, failed: 2, partial: false }])
     assert.throws(() => read(checks), JSON.stringify(checks))
+})
+
+test('project terminals decode their open session and encode bounded input', () => {
+  const session = { sessionId: id(501), status: 'running', exitCode: null, outputBytes: 2_500_000, rows: 30, columns: 120,
+    startedAt: stamp, completedAt: null, error: null }
+  const terminal = (overrides: Record<string, unknown> = {}) => ({ id: id(500), mode: 'plan', readOnly: true, state: 'open',
+    createdAt: stamp, cleanupError: null, session, ...overrides })
+  assert.equal(decodeCodingTerminal(terminal()).session?.outputBytes, 2_500_000, 'window offsets exceed the retained 1 MiB')
+  assert.equal(decodeCodingTerminal(terminal({ state: 'unsettled', session: null, cleanupError: 'Cleanup is unconfirmed.' })).session, null)
+  for (const change of [{ readOnly: false }, { state: 'open', session: null }, { state: 'starting' }, { mode: 'review' },
+    { session: { ...session, status: 'paused' } }, { session: { ...session, columns: 501 } }, { session: { ...session, sessionId: 'x' } }])
+    assert.throws(() => decodeCodingTerminal(terminal(change)), JSON.stringify(change))
+  assert.throws(() => decodeCodingTerminals([terminal(), terminal()]), 'duplicate terminals')
+  assert.deepEqual(terminalInputBody(new TextEncoder().encode('ls -la\r')), { data: 'bHMgLWxhDQ==' })
+  assert.equal(atob(terminalInputBody(new Uint8Array([0, 255, 3])).data), '\u0000\u00ff\u0003')
+  assert.throws(() => terminalInputBody(new Uint8Array(0)))
+  assert.throws(() => terminalInputBody(new Uint8Array(MAX_TERMINAL_INPUT_BYTES + 1)))
+  assert.equal(codingPaths.terminalEvents(id(10), id(500), 1_048_577),
+    `/api/conversations/${id(10)}/terminals/${id(500)}/events?offset=1048577`)
 })
 
 test('paths encode their parameters', () => {

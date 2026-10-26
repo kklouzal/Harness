@@ -180,16 +180,65 @@ internal sealed class UpstreamService(
             "remove" => null,
             _ => current?.CredentialCiphertext
         };
+        if (current is not null && repositoryChanged && await store.HasOpenPullRequestsAsync(projectId, cancellationToken))
+            throw RepositoryChangeBlocked();
+        // A new repository or default branch is fetched first, and the save waits for that check
+        // under the project's network gate (no sync of the old settings moves main in between).
+        using var entered = current is null || repositoryChanged
+                            || !string.Equals(current.DefaultBranch, defaultBranch, StringComparison.Ordinal)
+            ? await EnterAsync(projectId, cancellationToken)
+            : null;
+        if (entered is not null)
+            await VerifyHistoryAsync(project, canonical, token, defaultBranch, defaultBranch == info.DefaultBranch, cancellationToken);
         var (status, saved) = await store.SaveAsync(ownerUserId, projectId, update.ExpectedRevision,
             new(canonical, defaultBranch, prefix, update.AutoUpdatePullRequests, update.FetchIntervalSeconds, ciphertext,
                 credentialChanged, token is null ? null : info.TokenExpiresAt), cancellationToken);
-        if (status == UpstreamSaveStatus.RepositoryChangeBlocked)
-            throw new UpstreamException("repository_change_blocked",
-                "This project has open pull requests on its current repository. Finish or close them, or remove the upstream, before changing the repository.");
+        if (status == UpstreamSaveStatus.RepositoryChangeBlocked) throw RepositoryChangeBlocked();
         if (status != UpstreamSaveStatus.Saved)
             throw new UpstreamException("settings_conflict", "The upstream settings changed. Reload before saving; nothing was changed.");
         if (repositoryChanged || saved!.FetchIntervalSeconds is not null) wake.Signal();
         return View(project, saved);
+    }
+
+    private static UpstreamException RepositoryChangeBlocked() => new("repository_change_blocked",
+        "This project has open pull requests on its current repository. Finish or close them, or remove the upstream, before changing the repository.");
+
+    /// <summary>
+    /// Harness never writes the upstream default branch, and local main only ever fast-forwards to
+    /// it, so local main must already be the upstream default branch or one of its ancestors. A
+    /// dry-run fetch (no ref moved) lets git make that ancestry decision. An empty repository has no
+    /// default branch to mirror; a project created empty in Harness has only its own root commit,
+    /// which a repository contains only when that history was pushed to it outside Harness.
+    /// </summary>
+    private async Task VerifyHistoryAsync(UpstreamProjectRecord project, GitHubRepository repository, string? token,
+        string defaultBranch, bool repositoryDefault, CancellationToken cancellationToken)
+    {
+        IReadOnlyList<UpstreamFetchedRef> refs;
+        try
+        {
+            refs = await git.FetchDefaultBranchAsync(git.OpenRepository(project.ProjectId), repository, token, defaultBranch,
+                project.LocalDefaultBranch, UpstreamGitRunner.FetchTimeout, cancellationToken, dryRun: true);
+        }
+        catch (UpstreamException failure) when (failure.Code == "remote_ref_missing" && !repositoryDefault)
+        {
+            throw new UpstreamException("remote_ref_missing",
+                $"{repository.FullName} has no branch {defaultBranch}. Choose an existing branch as the default branch; nothing was saved.");
+        }
+        catch (UpstreamException failure) when (failure.Code == "remote_ref_missing")
+        {
+            throw new UpstreamException("repository_empty",
+                $"{repository.FullName} has no commits on {defaultBranch}. Harness never writes the upstream default branch, so an " +
+                "empty repository cannot become this project's upstream: push the project's history to that branch outside Harness first, " +
+                "or create a new project by cloning a repository that has commits.");
+        }
+        var main = refs.Single(item => item.LocalRef == "refs/heads/" + project.LocalDefaultBranch);
+        if (main.Rejected)
+            throw new UpstreamException("upstream_history_mismatch",
+                $"Local {project.LocalDefaultBranch} ({Short(main.OldCommit)}) is not contained in {repository.FullName} {defaultBranch} " +
+                $"({Short(main.NewCommit)}). Harness never writes the upstream default branch, so this project cannot be connected to it: " +
+                "create the project by cloning the repository from GitHub instead, or make the repository's default branch contain this " +
+                "project's main outside Harness first. A project created empty in Harness has only its own root commit, which no other " +
+                "repository contains. Nothing was saved.");
     }
 
     internal async Task<bool?> RemoveAsync(Guid ownerUserId, Guid projectId, long? expectedRevision, CancellationToken cancellationToken)
@@ -241,7 +290,7 @@ internal sealed class UpstreamService(
             throw new UpstreamException("invalid_settings", $"The default branch '{info.DefaultBranch}' collides with the branch prefix '{prefix}'.");
         var ciphertext = token is null ? null : protector.Protect(projectId, token);
         using var entered = await EnterAsync(projectId, cancellationToken);
-        var repositoryPath = git.OpenRepository(projectId);
+        var repositoryPath = await git.OpenRepositoryAsync(projectId, cancellationToken);
         IReadOnlyList<UpstreamFetchedRef> refs;
         try
         {
@@ -271,7 +320,7 @@ internal sealed class UpstreamService(
         try
         {
             var token = OptionalToken(upstream);
-            var refs = await git.FetchDefaultBranchAsync(git.OpenRepository(project.ProjectId), upstream.Repository, token,
+            var refs = await git.FetchDefaultBranchAsync(await git.OpenRepositoryAsync(project.ProjectId, cancellationToken), upstream.Repository, token,
                 upstream.DefaultBranch, project.LocalDefaultBranch, UpstreamGitRunner.FetchTimeout, cancellationToken);
             var mirror = refs.Single(item => item.LocalRef.StartsWith(UpstreamGitRunner.UpstreamRefPrefix, StringComparison.Ordinal));
             var main = refs.Single(item => item.LocalRef == "refs/heads/" + project.LocalDefaultBranch);
@@ -403,7 +452,7 @@ internal sealed class UpstreamService(
     private async Task<UpstreamPushResult> PushAsync(UpstreamProjectRecord project, UpstreamSettings upstream, string token,
         UpstreamPullRequestRecord record, string tip, bool rewritten, CancellationToken cancellationToken)
     {
-        var repository = git.OpenRepository(project.ProjectId);
+        var repository = await git.OpenRepositoryAsync(project.ProjectId, cancellationToken);
         var recorded = record.PushedCommit;
         var result = await git.PushAsync(repository, upstream.Repository, token, tip, record.RemoteBranch,
             rewritten && recorded is not null ? recorded : null, cancellationToken);

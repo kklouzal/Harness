@@ -26,7 +26,7 @@ internal sealed record GitInvariantViolation(string Code, string Message);
 /// worktree's git directory, reset to HEAD (keeping stat data of unchanged entries) before every capture, so the
 /// branch, the working tree and the agent's own index never move during a snapshot.
 /// </summary>
-internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timeProvider)
+internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timeProvider, IProjectTreeGate? projectTrees = null)
 {
     internal const long LargeFileBytes = 5 * 1024 * 1024;
     internal const string SnapshotIndex = "harness-index";
@@ -82,10 +82,28 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
             await RequireAsync(project, ["config", key, value], token: token);
     }
 
-    internal async Task<string> CreateInitialCommitAsync(ExecRootDescriptor project, string defaultBranch, string message,
+    /// <summary>
+    /// The git behaviour probed on a remote share (<c>core.symlinks</c>, <c>core.filemode</c>,
+    /// <c>core.ignorecase</c>), set in the bare repository's config, which every worktree shares.
+    /// </summary>
+    internal async Task ApplyStorageConfigAsync(ExecRootDescriptor project, IReadOnlyDictionary<string, string> config,
         CancellationToken token)
     {
-        var tree = await TextAsync(project, ["mktree"], token: token);
+        foreach (var (key, value) in config.OrderBy(item => item.Key, StringComparer.Ordinal))
+        {
+            if (key is not ("core.symlinks" or "core.filemode" or "core.ignorecase") || value is not ("true" or "false"))
+                throw new ArgumentException($"Storage git config {key}={value} is not one Harness applies.");
+            await RequireAsync(project, ["config", key, value], token: token);
+        }
+    }
+
+    /// <summary>The root commit of a new project: an empty tree, or one with the given <c>.gitignore</c>.</summary>
+    internal async Task<string> CreateInitialCommitAsync(ExecRootDescriptor project, string defaultBranch, string message,
+        CancellationToken token, byte[]? gitIgnore = null)
+    {
+        var entries = gitIgnore is null ? []
+            : Encoding.UTF8.GetBytes($"100644 blob {await TextAsync(project, ["hash-object", "-w", "--stdin"], null, gitIgnore, token)}\t.gitignore\n");
+        var tree = await TextAsync(project, ["mktree"], null, entries, token);
         var commit = await TextAsync(project, ["commit-tree", tree, "-F", "-"], HarnessIdentity(),
             Encoding.UTF8.GetBytes(message + "\n"), token);
         await RequireAsync(project, ["update-ref", $"refs/heads/{defaultBranch}", commit, ZeroSha], token: token);
@@ -419,6 +437,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         string serverAdministration, string branch, string defaultBranch, string? recordedMain, string? syncOperation,
         CancellationToken token)
     {
+        if (root.ProjectId is { } project) await RequireProjectTreeAsync(project, token);
         var violations = new List<GitInvariantViolation>();
         var markers = OperationMarkers.Where(marker => Path.Exists(Path.Combine(serverAdministration, marker))).ToArray();
         if (syncOperation is null && markers.Length > 0)
@@ -477,6 +496,7 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
 
     internal async Task AbortSyncAsync(ExecRootDescriptor root, string serverAdministration, bool merge, CancellationToken token)
     {
+        if (root.ProjectId is { } project) await RequireProjectTreeAsync(project, token);
         if (!SyncInProgress(serverAdministration, merge)) return;
         await RequireAsync(root, merge ? ["merge", "--abort"] : ["rebase", "--abort"], token: token, timeout: MaintenanceTimeout);
     }
@@ -577,10 +597,19 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
 
     // Runner ---------------------------------------------------------------------------------------
 
-    internal Task<GitRunResult> RunAsync(ExecRootDescriptor root, IReadOnlyList<string> arguments,
+    // Every Harness git operation on a project passes the storage gate first: a remote project
+    // whose share is offline is refused before the sidecar touches the tree.
+    internal async Task<GitRunResult> RunAsync(ExecRootDescriptor root, IReadOnlyList<string> arguments,
         IReadOnlyDictionary<string, string>? environment = null, ReadOnlyMemory<byte> stdin = default,
-        CancellationToken token = default, TimeSpan? timeout = null) =>
-        git.RunAsync(root, arguments, environment, stdin, timeout ?? OperationTimeout, token);
+        CancellationToken token = default, TimeSpan? timeout = null)
+    {
+        if (root.ProjectId is { } project) await RequireProjectTreeAsync(project, token);
+        return await git.RunAsync(root, arguments, environment, stdin, timeout ?? OperationTimeout, token);
+    }
+
+    /// <summary>The storage gate for server-side access to a project's tree outside git (see <see cref="IProjectTreeGate"/>).</summary>
+    internal Task RequireProjectTreeAsync(Guid projectId, CancellationToken token) =>
+        projectTrees?.RequireTreeAvailableAsync(projectId, token) ?? Task.CompletedTask;
 
     private async Task RequireAsync(ExecRootDescriptor root, IReadOnlyList<string> arguments,
         IReadOnlyDictionary<string, string>? environment = null, ReadOnlyMemory<byte> stdin = default,

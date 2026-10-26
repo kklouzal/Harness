@@ -31,7 +31,7 @@ internal static partial class CodingSchema
             default_provider_id uuid,
             default_model text CHECK (default_model IS NULL OR (default_model = btrim(default_model)
                 AND char_length(default_model) BETWEEN 1 AND 500)),
-            storage_kind text NOT NULL DEFAULT 'local' CHECK (storage_kind = 'local'),
+            storage_kind text NOT NULL DEFAULT 'local' CHECK (storage_kind IN ('local', 'nfs', 'smb')),
             state text NOT NULL CHECK (state IN ('creating', 'ready')),
             main_commit text CHECK (main_commit IS NULL OR main_commit ~ '{{ShaPattern}}'),
             soft_quota_bytes bigint NOT NULL DEFAULT 10737418240 CHECK (soft_quota_bytes > 0),
@@ -48,6 +48,27 @@ internal static partial class CodingSchema
             CHECK ((state = 'ready') = (main_commit IS NOT NULL))
         );
         CREATE UNIQUE INDEX IF NOT EXISTS projects_owner_name_idx ON projects(owner_user_id, lower(name));
+        -- Remote storage (docs/remote-storage.md): non-secret share settings and the git
+        -- compatibility report probed at creation; the SMB password lives in the server-only
+        -- credential store, never here. A project's storage kind never changes after creation.
+        ALTER TABLE projects ADD COLUMN IF NOT EXISTS storage_settings jsonb
+            CHECK (storage_settings IS NULL OR jsonb_typeof(storage_settings) = 'object');
+        ALTER TABLE projects ADD COLUMN IF NOT EXISTS storage_compatibility jsonb
+            CHECK (storage_compatibility IS NULL OR jsonb_typeof(storage_compatibility) = 'object');
+        DO $project_storage_kind$ BEGIN
+            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'projects'::regclass
+                AND conname = 'projects_storage_kind_check'
+                AND pg_get_constraintdef(oid) NOT LIKE '%smb%') THEN
+                ALTER TABLE projects DROP CONSTRAINT projects_storage_kind_check;
+                ALTER TABLE projects ADD CONSTRAINT projects_storage_kind_check
+                    CHECK (storage_kind IN ('local', 'nfs', 'smb'));
+            END IF;
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'projects'::regclass
+                AND conname = 'projects_storage_settings_kind_check') THEN
+                ALTER TABLE projects ADD CONSTRAINT projects_storage_settings_kind_check
+                    CHECK ((storage_kind = 'local') = (storage_settings IS NULL));
+            END IF;
+        END $project_storage_kind$;
 
         CREATE TABLE IF NOT EXISTS project_branches (
             conversation_id uuid PRIMARY KEY,
@@ -101,6 +122,9 @@ internal static partial class CodingSchema
             CHECK ((sync_operation IS NULL) = (sync_started_at IS NULL))
         );
 
+        -- Set when the first turn of a forked conversation delivered where the fork started (CodingOverlay).
+        ALTER TABLE coding_conversations ADD COLUMN IF NOT EXISTS fork_noted_at timestamptz;
+
         CREATE TABLE IF NOT EXISTS coding_checkpoints (
             id uuid PRIMARY KEY,
             conversation_id uuid NOT NULL REFERENCES project_branches(conversation_id) ON DELETE CASCADE,
@@ -149,6 +173,15 @@ internal static partial class CodingSchema
         CREATE INDEX IF NOT EXISTS coding_rewinds_conversation_idx ON coding_rewinds(conversation_id, created_at DESC);
         CREATE UNIQUE INDEX IF NOT EXISTS coding_rewinds_one_pending_idx ON coding_rewinds(conversation_id)
             WHERE state = 'pending';
+        -- Edit and resend: the edited turn (target_run_id) is hidden too, so no prefix stays visible.
+        ALTER TABLE coding_rewinds ADD COLUMN IF NOT EXISTS hides_target boolean NOT NULL DEFAULT false;
+        DO $coding_rewinds_hides_target$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'coding_rewinds'::regclass
+                AND conname = 'coding_rewinds_hides_target_check') THEN
+                ALTER TABLE coding_rewinds ADD CONSTRAINT coding_rewinds_hides_target_check CHECK (NOT hides_target
+                    OR (scope = 'files_and_conversation' AND visible_through_run_sequence IS NULL));
+            END IF;
+        END $coding_rewinds_hides_target$;
 
         CREATE TABLE IF NOT EXISTS coding_maintenance (
             project_id uuid NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
@@ -228,6 +261,21 @@ internal static partial class CodingSchema
             run_id uuid PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
             settled_at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
+
+        -- Project terminals (CodingTerminalService): a row from admission until the PTY's cleanup
+        -- is confirmed. Mode switches, rewinds, deletion and worktree removal read it; a server
+        -- start removes the previous lifetime's rows after the runtime closed every PTY.
+        CREATE TABLE IF NOT EXISTS coding_terminals (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            agent_id uuid NOT NULL,
+            mode text NOT NULL CHECK (mode IN ('build', 'plan')),
+            cleanup_error text CHECK (cleanup_error IS NULL OR char_length(cleanup_error) BETWEEN 1 AND {{MaximumDiagnosticMessageLength}}),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations(id, owner_user_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS coding_terminals_conversation_idx ON coding_terminals(conversation_id, created_at);
         """;
 
     /// <summary>
@@ -294,7 +342,18 @@ internal enum CodingCheckpointKind { Base, Snapshot, Turn, Milestone, Sync }
 internal sealed record CodingProject(
     Guid Id, Guid OwnerUserId, string Name, string DefaultBranch, Guid? DefaultAgentId, Guid? DefaultProviderId,
     string? DefaultModel, string StorageKind, string State, string? MainCommit, long SoftQuotaBytes,
-    long Revision, DateTime CreatedAt, DateTime UpdatedAt);
+    long Revision, DateTime CreatedAt, DateTime UpdatedAt,
+    Harness.Storage.RemoteStorageSettings? Storage = null, Harness.Storage.GitCompatibilityReport? StorageCompatibility = null,
+    ProjectLanguageSettings? Language = null)
+{
+    internal bool IsRemote => Storage is not null;
+}
+
+/// <summary>
+/// A project's language-pack settings (docs/language-packs.md#project-settings): <c>Packs</c> null =
+/// every installed pack applies; <c>FormatOnEdit</c> null = the root's <c>.harness/format.json</c> decides.
+/// </summary>
+internal sealed record ProjectLanguageSettings(IReadOnlyList<string>? Packs, bool? FormatOnEdit);
 
 /// <summary>One branch/worktree record joined with its live conversation state (when the conversation exists).</summary>
 internal sealed record CodingBranch(
@@ -362,7 +421,7 @@ internal sealed class CodingConflictException(string message) : Exception(messag
 /// worktree exists, also after its conversation was deleted) and the pending-rewind source for
 /// turn admission.
 /// </summary>
-internal sealed class CodingStore(string connectionString) : ICodingRootSource, IPendingConversationRewindSource
+internal sealed class CodingStore(string connectionString) : ICodingRootSource, IPendingConversationRewindSource, IRemoteProjectSource
 {
     internal CodingStore(IConfiguration configuration)
         : this(configuration.GetConnectionString("Postgres")
@@ -374,7 +433,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     private const string ProjectColumns = """
         p.id, p.owner_user_id, p.name, p.default_branch, p.default_agent_id, p.default_provider_id, p.default_model,
-        p.storage_kind, p.state, p.main_commit, p.soft_quota_bytes, p.revision, p.created_at, p.updated_at
+        p.storage_kind, p.state, p.main_commit, p.soft_quota_bytes, p.revision, p.created_at, p.updated_at,
+        p.storage_settings::text, p.storage_compatibility::text, p.language_packs, p.format_on_edit
         """;
 
     private const string BranchColumns = """
@@ -473,15 +533,16 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// in one transaction; <see cref="CompleteProjectAsync"/> marks it ready once git is set up.
     /// </summary>
     internal async Task<CodingProject> InsertProjectAsync(Guid ownerUserId, string name, string defaultBranch,
-        Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, CancellationToken cancellationToken)
+        Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, CancellationToken cancellationToken,
+        Harness.Storage.RemoteStorageSettings? storage = null)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         CodingProject project;
         await using (var command = new NpgsqlCommand($"""
             INSERT INTO projects AS p(id, owner_user_id, name, default_branch, default_agent_id, default_provider_id,
-                default_model, state)
-            SELECT @id, @owner, @name, @branch, @agent, @provider, @model, 'creating'
+                default_model, state, storage_kind, storage_settings)
+            SELECT @id, @owner, @name, @branch, @agent, @provider, @model, 'creating', @storage_kind, @storage_settings::jsonb
             WHERE (@agent IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner))
               AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND owner_user_id = @owner))
             ON CONFLICT DO NOTHING
@@ -495,6 +556,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             command.Parameters.Add(new NpgsqlParameter("agent", NpgsqlDbType.Uuid) { Value = (object?)defaultAgentId ?? DBNull.Value });
             command.Parameters.Add(new NpgsqlParameter("provider", NpgsqlDbType.Uuid) { Value = (object?)defaultProviderId ?? DBNull.Value });
             command.Parameters.Add(new NpgsqlParameter("model", NpgsqlDbType.Text) { Value = (object?)defaultModel ?? DBNull.Value });
+            command.Parameters.AddWithValue("storage_kind", storage?.Kind ?? "local");
+            command.Parameters.Add(new NpgsqlParameter("storage_settings", NpgsqlDbType.Text)
+            {
+                Value = storage is null ? DBNull.Value : JsonSerializer.Serialize(storage, StorageJson)
+            });
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
             {
@@ -531,6 +597,49 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    internal async Task SetStorageCompatibilityAsync(Guid projectId, Harness.Storage.GitCompatibilityReport report,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE projects SET storage_compatibility = @report::jsonb WHERE id = @id;", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("report", JsonSerializer.Serialize(report, StorageJson));
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // IRemoteProjectSource: remote projects for the storage monitor and the tree gate.
+    public async Task<IReadOnlyList<RemoteProject>> ListAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT id, storage_settings::text FROM projects WHERE storage_kind <> 'local' AND state = 'ready' ORDER BY id;", connection);
+        var projects = new List<RemoteProject>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            projects.Add(new(reader.GetGuid(0), JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(reader.GetString(1), StorageJson)!));
+        return projects;
+    }
+
+    public async Task<RemoteProject?> FindAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT storage_settings::text FROM projects WHERE id = @id AND storage_kind <> 'local';", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        return await command.ExecuteScalarAsync(cancellationToken) is string settings
+            ? new(projectId, JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(settings, StorageJson)!)
+            : null;
+    }
+
+    internal async Task<long> CountConversationsAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT count(*) FROM coding_conversations WHERE project_id = @id;", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        return (long)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
     internal async Task<IReadOnlyList<CodingProject>> ListProjectsAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
@@ -557,12 +666,15 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// <summary>Applies the settings; <paramref name="expectedRevision"/> guards against lost updates.</summary>
     internal async Task<CodingProject?> UpdateProjectAsync(Guid ownerUserId, Guid projectId, long expectedRevision,
         string name, Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, long softQuotaBytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, ProjectLanguageSettings? language = null)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand($"""
             UPDATE projects p SET name = @name, default_agent_id = @agent, default_provider_id = @provider,
-                default_model = @model, soft_quota_bytes = @quota, revision = p.revision + 1, updated_at = clock_timestamp()
+                default_model = @model, soft_quota_bytes = @quota,
+                language_packs = CASE WHEN @set_language THEN @language_packs ELSE p.language_packs END,
+                format_on_edit = CASE WHEN @set_language THEN @format_on_edit ELSE p.format_on_edit END,
+                revision = p.revision + 1, updated_at = clock_timestamp()
             WHERE p.id = @id AND p.owner_user_id = @owner AND p.revision = @revision
               AND (@agent IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner))
               AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND owner_user_id = @owner))
@@ -576,6 +688,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.Add(new NpgsqlParameter("provider", NpgsqlDbType.Uuid) { Value = (object?)defaultProviderId ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("model", NpgsqlDbType.Text) { Value = (object?)defaultModel ?? DBNull.Value });
         command.Parameters.AddWithValue("quota", softQuotaBytes);
+        AddLanguage(command, language);
         try
         {
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -599,7 +712,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// through their own settled deletion (processes, browsers), never bypassed here. Returns false
     /// when absent.
     /// </summary>
-    internal async Task<bool> DeleteProjectRowsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    internal async Task<bool> DeleteProjectRowsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? beforeDelete = null)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -638,6 +752,10 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                 throw new CodingConflictException(
                     $"The project still has {count} conversation(s); delete them first (their deletion settles their commands and browsers).");
         }
+        // Runs with the project row locked and every blocker checked, so nothing can start
+        // targeting the project between the external step (a remote unmount) and the delete;
+        // a failure rolls the deletion back.
+        if (beforeDelete is not null) await beforeDelete(cancellationToken);
         await using (var delete = new NpgsqlCommand(
                          "DELETE FROM projects WHERE id = @id AND owner_user_id = @owner;", connection, transaction))
         {
@@ -658,6 +776,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                  OR (active_job.started_at IS NOT NULL AND active_job.process_settled_at IS NULL)))
         OR EXISTS(SELECT 1 FROM subagent_tasks active_child WHERE active_child.parent_conversation_id = {conversation}
             AND active_child.settled_at IS NULL)
+        OR EXISTS(SELECT 1 FROM coding_terminals open_terminal WHERE open_terminal.conversation_id = {conversation})
         """;
 
     // Branches and coding conversations -----------------------------------------------------------
@@ -831,7 +950,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// jobs of the conversation the caller must have cancelled them first (the returned job IDs are
     /// those still running when <paramref name="allowRunningJobs"/> is false).
     /// </summary>
-    internal async Task<(CodingMode Mode, long Revision, IReadOnlyList<Guid> RunningJobs)> SetModeAsync(
+    /// <summary>
+    /// Switches the mode under the conversation lock. Returns the unchanged mode with the running
+    /// background jobs (unless <paramref name="allowRunningJobs"/>) and the open Build-mode
+    /// terminals that block a switch to Plan; terminals always block, because their sandbox
+    /// cannot be narrowed and closing them is the caller's confirmed step.
+    /// </summary>
+    internal async Task<(CodingMode Mode, long Revision, IReadOnlyList<Guid> RunningJobs, IReadOnlyList<Guid> OpenTerminals)> SetModeAsync(
         Guid ownerUserId, Guid conversationId, CodingMode mode, long? expectedRevision, bool allowRunningJobs,
         CancellationToken cancellationToken)
     {
@@ -857,12 +982,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         if (expectedRevision is { } expected && expected != revision)
             throw new CodingConflictException("The conversation's mode changed since it was read; reload and retry.");
         var target = mode == CodingMode.Plan ? "plan" : "build";
-        if (current == target) return (mode, revision, []);
+        if (current == target) return (mode, revision, [], []);
         await using (var active = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @id AND status IN ('queued', 'running'));
             SELECT id FROM exec_jobs WHERE conversation_id = @id
                 AND (status IN ('queued', 'running') OR (started_at IS NOT NULL AND process_settled_at IS NULL))
             ORDER BY created_at, id;
+            SELECT id FROM coding_terminals WHERE conversation_id = @id AND mode = 'build' ORDER BY created_at, id;
             """, connection, transaction))
         {
             active.Parameters.AddWithValue("id", conversationId);
@@ -874,8 +1000,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             await reader.NextResultAsync(cancellationToken);
             var jobs = new List<Guid>();
             while (await reader.ReadAsync(cancellationToken)) jobs.Add(reader.GetGuid(0));
-            if (jobs.Count > 0 && mode == CodingMode.Plan && !allowRunningJobs)
-                return (current == "plan" ? CodingMode.Plan : CodingMode.Build, revision, jobs);
+            await reader.NextResultAsync(cancellationToken);
+            var terminals = new List<Guid>();
+            while (await reader.ReadAsync(cancellationToken)) terminals.Add(reader.GetGuid(0));
+            if (mode == CodingMode.Plan && (jobs.Count > 0 && !allowRunningJobs || terminals.Count > 0))
+                return (current == "plan" ? CodingMode.Plan : CodingMode.Build, revision, allowRunningJobs ? [] : jobs, terminals);
         }
         await using (var update = new NpgsqlCommand("""
             UPDATE coding_conversations SET mode = @mode, mode_revision = mode_revision + 1, mode_changed_at = clock_timestamp()
@@ -887,7 +1016,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             revision = (long)(await update.ExecuteScalarAsync(cancellationToken))!;
         }
         await transaction.CommitAsync(cancellationToken);
-        return (mode, revision, []);
+        return (mode, revision, [], []);
     }
 
     internal async Task SetSyncOperationAsync(Guid conversationId, string? operation, CancellationToken cancellationToken)
@@ -951,6 +1080,40 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadCheckpoint(reader, 0) : null;
+    }
+
+    /// <summary>
+    /// The checkpoint holding the files as they were when <paramref name="runId"/> started (edit and
+    /// resend): the newest of the latest checkpoint recorded before that turn (a turn of this
+    /// conversation ordered before it, the branch creation, or a subagent's checkpoint recorded before
+    /// it) and the checkpoint the latest earlier rewind that was not redone restored the files to.
+    /// Read inside the caller's locked transaction.
+    /// </summary>
+    internal static async Task<Guid?> EditRestorePointAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid conversationId, Guid runId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            WITH target AS (SELECT created_at, id FROM runs WHERE id = @run AND conversation_id = @conversation),
+            recorded AS (
+                SELECT k.id, k.created_at FROM coding_checkpoints k, target
+                WHERE k.conversation_id = @conversation
+                  AND (k.run_id IS NULL
+                       OR EXISTS(SELECT 1 FROM runs earlier WHERE earlier.id = k.run_id AND earlier.conversation_id = @conversation
+                           AND (earlier.created_at, earlier.id) < (target.created_at, target.id))
+                       OR (NOT EXISTS(SELECT 1 FROM runs own WHERE own.id = k.run_id AND own.conversation_id = @conversation)
+                           AND k.created_at < target.created_at))
+                ORDER BY k.sequence DESC LIMIT 1
+            ), restored AS (
+                SELECT w.checkpoint_id AS id, w.created_at FROM coding_rewinds w, target
+                WHERE w.conversation_id = @conversation AND w.created_at < target.created_at AND w.state <> 'redone'
+                ORDER BY w.created_at DESC LIMIT 1
+            )
+            SELECT id FROM (SELECT * FROM recorded UNION ALL SELECT * FROM restored) point
+            ORDER BY created_at DESC LIMIT 1;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return await command.ExecuteScalarAsync(cancellationToken) is Guid id ? id : null;
     }
 
     /// <summary>A checkpoint of any branch of the project (fork source), owner-scoped.</summary>
@@ -1064,7 +1227,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await reader.ReadAsync(cancellationToken);
         if (reader.GetBoolean(0))
             throw new CodingConflictException(
-                $"Cannot {operation} while the conversation has an active or queued turn, a running background command or an unsettled subagent; stop or wait for them first.");
+                $"Cannot {operation} while the conversation has an active or queued turn, a running background command, an open terminal or an unsettled subagent; stop, close or wait for them first.");
     }
 
     /// <summary>
@@ -1094,11 +1257,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return null;
     }
 
-    /// <summary>Records a completed file restore; older open rewinds of the conversation are superseded.</summary>
+    /// <summary>
+    /// Records a completed file restore; older open rewinds of the conversation are superseded. A
+    /// files-and-conversation rewind rewinds the transcript to the checkpoint's run, or, with
+    /// <paramref name="editedRunId"/> (edit and resend), to just before that turn, which is hidden too.
+    /// </summary>
     internal async Task<CodingRewind> InsertRewindAsync(Guid conversationId, CodingCheckpoint checkpoint, string scope,
         string origin, string safetyRef, string safetyCommit, string previousTip, string? resetTip, int restoredPaths,
-        CancellationToken cancellationToken, NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
+        CancellationToken cancellationToken, NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null,
+        Guid? editedRunId = null)
     {
+        if (editedRunId is not null && scope != "files_and_conversation")
+            throw new ArgumentException("An edited turn rewinds files and conversation.", nameof(editedRunId));
         await using var owned = lockedConnection is null ? await OpenAsync(cancellationToken) : null;
         var connection = lockedConnection ?? owned!;
         await using var ownedTransaction = lockedTransaction is null ? await connection.BeginTransactionAsync(cancellationToken) : null;
@@ -1113,9 +1283,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         }
         await using var command = new NpgsqlCommand($"""
             INSERT INTO coding_rewinds AS w(id, conversation_id, checkpoint_id, scope, origin, target_run_id,
-                visible_through_run_sequence, safety_ref, safety_commit, previous_tip, reset_tip, restored_paths, state)
+                visible_through_run_sequence, safety_ref, safety_commit, previous_tip, reset_tip, restored_paths, state, hides_target)
             VALUES (@id, @conversation, @checkpoint, @scope, @origin, @run, @visible, @safety_ref, @safety_commit,
-                @previous, @reset, @paths, CASE WHEN @scope = 'files' THEN 'restored' ELSE 'pending' END)
+                @previous, @reset, @paths, CASE WHEN @scope = 'files' THEN 'restored' ELSE 'pending' END, @hides_target)
             RETURNING {RewindColumns};
             """, connection, transaction);
         command.Parameters.AddWithValue("id", Guid.NewGuid());
@@ -1123,13 +1293,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("checkpoint", checkpoint.Id);
         command.Parameters.AddWithValue("scope", scope);
         command.Parameters.AddWithValue("origin", origin);
-        command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid) { Value = (object?)checkpoint.RunId ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid)
+        {
+            Value = (object?)editedRunId ?? (object?)checkpoint.RunId ?? DBNull.Value
+        });
         // A turn checkpoint keeps its whole run visible; a tool-group checkpoint keeps the
         // transcript through the group it follows (always a tool-group boundary).
         command.Parameters.Add(new NpgsqlParameter("visible", NpgsqlDbType.Integer)
         {
-            Value = checkpoint.Kind == CodingCheckpointKind.Turn ? DBNull.Value : (object?)checkpoint.RunSequence ?? DBNull.Value
+            Value = editedRunId is not null || checkpoint.Kind == CodingCheckpointKind.Turn
+                ? DBNull.Value : (object?)checkpoint.RunSequence ?? DBNull.Value
         });
+        command.Parameters.AddWithValue("hides_target", editedRunId is not null);
         command.Parameters.AddWithValue("safety_ref", safetyRef);
         command.Parameters.AddWithValue("safety_commit", safetyCommit);
         command.Parameters.AddWithValue("previous", previousTip);
@@ -1227,7 +1402,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         Guid conversationId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT id, target_run_id, visible_through_run_sequence FROM coding_rewinds
+            SELECT id, target_run_id, visible_through_run_sequence, hides_target FROM coding_rewinds
             WHERE conversation_id = @conversation AND state = 'pending'
             ORDER BY created_at DESC LIMIT 1
             FOR UPDATE;
@@ -1235,7 +1410,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        return new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetInt32(2));
+        return new(reader.GetGuid(0), reader.GetGuid(1), reader.IsDBNull(2) ? null : reader.GetInt32(2), reader.GetBoolean(3));
     }
 
     public async Task MarkAppliedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId,
@@ -1326,6 +1501,40 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     // Readers ------------------------------------------------------------------------------------
 
+    private static void AddLanguage(NpgsqlCommand command, ProjectLanguageSettings? language)
+    {
+        command.Parameters.AddWithValue("set_language", language is not null);
+        command.Parameters.Add(new NpgsqlParameter("language_packs", NpgsqlDbType.Array | NpgsqlDbType.Text)
+        { Value = (object?)language?.Packs?.ToArray() ?? DBNull.Value });
+        command.Parameters.Add(new NpgsqlParameter("format_on_edit", NpgsqlDbType.Boolean)
+        { Value = (object?)language?.FormatOnEdit ?? DBNull.Value });
+    }
+
+    /// <summary>Sets a project's language settings during creation (no revision change).</summary>
+    internal async Task SetLanguageSettingsAsync(Guid projectId, ProjectLanguageSettings language, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE projects SET language_packs = @language_packs, format_on_edit = @format_on_edit WHERE id = @id AND @set_language;",
+            connection);
+        command.Parameters.AddWithValue("id", projectId);
+        AddLanguage(command, language);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>The language settings of a project, or null when it does not exist.</summary>
+    internal async Task<ProjectLanguageSettings?> GetLanguageSettingsAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT language_packs, format_on_edit FROM projects WHERE id = @id;", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new ProjectLanguageSettings(reader.IsDBNull(0) ? null : reader.GetFieldValue<string[]>(0),
+                reader.IsDBNull(1) ? null : reader.GetBoolean(1))
+            : null;
+    }
+
     private static CodingProject ReadProject(NpgsqlDataReader reader, int offset) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetString(offset + 2), reader.GetString(offset + 3),
         reader.IsDBNull(offset + 4) ? null : reader.GetGuid(offset + 4),
@@ -1334,7 +1543,15 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         reader.GetString(offset + 7), reader.GetString(offset + 8),
         reader.IsDBNull(offset + 9) ? null : reader.GetString(offset + 9),
         reader.GetInt64(offset + 10), reader.GetInt64(offset + 11), reader.GetDateTime(offset + 12),
-        reader.GetDateTime(offset + 13));
+        reader.GetDateTime(offset + 13),
+        reader.IsDBNull(offset + 14) ? null
+            : JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(reader.GetString(offset + 14), StorageJson),
+        reader.IsDBNull(offset + 15) ? null
+            : JsonSerializer.Deserialize<Harness.Storage.GitCompatibilityReport>(reader.GetString(offset + 15), StorageJson),
+        new ProjectLanguageSettings(reader.IsDBNull(offset + 16) ? null : reader.GetFieldValue<string[]>(offset + 16),
+            reader.IsDBNull(offset + 17) ? null : reader.GetBoolean(offset + 17)));
+
+    internal static readonly JsonSerializerOptions StorageJson = new(JsonSerializerDefaults.Web);
 
     private static CodingBranch ReadBranch(NpgsqlDataReader reader, int offset) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetGuid(offset + 2), reader.GetGuid(offset + 3),

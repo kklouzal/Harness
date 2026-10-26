@@ -10,6 +10,7 @@
 | Browser work across turns | `playwright_page`; conversation-scoped managed browser, subject to idle expiry. |
 | Read one public web page as text | `web_fetch`; Core-executed, private-network guarded, no browser or JavaScript ([Web Fetch](web-fetch.md)). |
 | Files | `file_list`, `file_search`, `file_read`, `file_create`, `file_edit`; confined to the conversation's execution root. |
+| Compiler/type-checker problems, semantic navigation | `diagnostics`, `code_navigate`; offered while a [language pack](language-packs.md) is installed. |
 | Scheduled independent work | `cron_list` / `cron_edit` or the Cron UI. |
 | Resume this work after a delay | `yield_until`; persist a wake and end the current turn. |
 | Parallel bounded analysis/work | `subagent_create`, `subagent_status`, `subagent_cancel`, `subagent_wait`. |
@@ -23,7 +24,7 @@ The fixed catalogue and each tool’s parser are authoritative for exact fields.
 
 Foreground/background default timeouts are 900/3,600 seconds and are adjustable in Runtime Settings. A foreground shell that leaves owned descendants behind fails and those descendants are terminated. Cancellation/timeouts target the complete owned process group; a successful shell exit alone is not permission to retain untracked daemon work.
 
-The command environment is deliberately bounded: Bash and trusted tool PATH, the root’s `.tools/bin`, `.home`, `.tmp`, locale/time zone, and the documented noninteractive/Playwright settings; a worktree root adds its project's dependency-cache variables. No server/database/identity/Codex/channel secrets, `BASH_ENV`, profile or arbitrary workspace environment file is inherited. `TMPDIR` is persistent per-agent scratch; global `/tmp` and `/dev/shm` remain bounded shared volatile mounts.
+The command environment is deliberately bounded: Bash and trusted tool PATH, the root’s `.tools/bin`, `.home`, `.tmp`, locale/time zone, and the documented noninteractive/Playwright settings; a worktree root adds its project's dependency-cache variables; installed [language packs](language-packs.md) add their toolchains (for example `dotnet` with `DOTNET_ROOT`, placed after `.tools/bin` on PATH). No server/database/identity/Codex/channel secrets, `BASH_ENV`, profile or arbitrary workspace environment file is inherited. `TMPDIR` is persistent per-agent scratch; global `/tmp` and `/dev/shm` remain bounded shared volatile mounts.
 
 System packages cannot be installed at runtime. The reviewed exec image provides `esbuild` 0.28.2 on `PATH`. Bake other common dependencies into the reviewed exec image; put occasional user-owned tools in the workspace. New agent-workspace ignores cover `.harness`, `.tools`, `.home`, `.tmp` and Playwright state without replacing an existing user-maintained ignore file; worktrees are never seeded with one (their runtime directories are excluded through the repository's `info/exclude`). No automatic `STATE.md` is created to compete with the goal ledger.
 
@@ -37,7 +38,7 @@ Every conversation has one execution root, resolved by `ExecutionRootResolver` f
 | Worktree | `/workspaces/projects/<project-id>/worktrees/<conversation-id>` | `Workspaces:RootPath/projects/...` (same layout) |
 | Project setup (git only) | `/workspaces/projects/<project-id>` | same layout |
 
-The project directory also holds the shared bare repository `repo.git` and the per-project dependency caches `caches/{npm,pnpm-store,uv,pip,nuget,ccache}`. Worktree commands get `HOME=<worktree>/.home`, `TMPDIR=<worktree>/.tmp`, `<worktree>/.tools/bin` first on `PATH`, and `npm_config_cache`, `npm_config_store_dir`, `UV_CACHE_DIR`, `UV_LINK_MODE=hardlink`, `PIP_CACHE_DIR`, `NUGET_PACKAGES` and `CCACHE_DIR` pointing at those caches, created on demand. Harness-managed attachment areas are `inbox/` and `outbox/` in an agent workspace and `.harness/inbox/` and `.harness/outbox/` in a worktree, so uploads never become repository content. Absolute paths that file tools accept are the root's own exec path (`/workspaces/<agent-id>/…` or the worktree path).
+A project on a remote NFS or SMB share has exactly this layout: the share is mounted at the project directory itself ([Remote project storage](remote-storage.md)). The project directory also holds the shared bare repository `repo.git` and the per-project dependency caches `caches/{npm,pnpm-store,uv,pip,nuget,ccache}`. Worktree commands get `HOME=<worktree>/.home`, `TMPDIR=<worktree>/.tmp`, `<worktree>/.tools/bin` first on `PATH`, and `npm_config_cache`, `npm_config_store_dir`, `UV_CACHE_DIR`, `UV_LINK_MODE=hardlink`, `PIP_CACHE_DIR`, `NUGET_PACKAGES` and `CCACHE_DIR` pointing at those caches, created on demand. Harness-managed attachment areas are `inbox/` and `outbox/` in an agent workspace and `.harness/inbox/` and `.harness/outbox/` in a worktree, so uploads never become repository content. Absolute paths that file tools accept are the root's own exec path (`/workspaces/<agent-id>/…` or the worktree path).
 
 The server never sends filesystem paths to the sidecar. Requests carry a root descriptor; the sidecar maps its IDs to the fixed layout, opens every component with symbolic links refused, creates only the runtime directories (`.home`, `.tmp`, `.tools/bin`, `.harness/{plans,exec-output,exec-jobs}`, `repo.git/logs`, caches), and builds the policy itself. A layout that is missing or contains links is refused before anything is created. Policies (classes `rw` every right, `ro` read, `rx` read and execute, `tmp` write without execute or device creation):
 
@@ -108,7 +109,7 @@ Private runtime replies have operation-specific deadlines covering headers and
 body reads. Foreground and finite background commands allow their rounded-up
 native timeout plus 20 seconds; explicitly unlimited background services remain
 caller-owned without a reply deadline. Interactive actions allow their requested
-wait plus 20 seconds, browser actions 75+20 seconds, PTY reads their requested wait
+wait plus 20 seconds (a project terminal's start waits 0), browser actions 75+20 seconds, PTY reads their requested wait
 plus 5 seconds, and PTY lists 5 seconds. Scoped/startup closure allows 35 seconds,
 file cancellation 25 seconds, and fenced startup recovery 40 seconds, derived
 from the native 20-second join and bounded availability/receipt allowances.
@@ -117,7 +118,10 @@ not that the action was unreceived or processes settled: mutating requests are
 never replayed, and existing scope cleanup or background lease quarantine applies.
 
 The private control protocol is versioned (`ControlProtocolVersion`, currently 3:
-root descriptors on execute/interactive-start and the git runner). These private
+root descriptors on execute/interactive-start and the git runner). Interactive
+start requests may add `retention` and session listings report it; this is
+additive, and the server refuses project terminals from a runtime whose listing
+does not report `window` rather than running them with bounded retention. These private
 server/sidecar protocol changes require matching new server and
 execution images at an authorized cutover. Mixed-version cleanup responses are
 rejected, not interpreted as confirmation. Source development does not alter the
@@ -144,6 +148,8 @@ A successful `file_edit`, and a `file_create` that replaces a file, returns `dif
 `file_create` content is capped at 61,440 UTF-8 bytes (the same per-call bound as `file_edit` text). Without `expected_sha256` it only creates new files. Its `already_exists` conflict reports the current size and sha256 and the exact retry (`expected_sha256` set to that sha256) for a deliberate whole-file replacement; a stale hash or a hash for a missing file writes nothing and says what to do. `file_create` and artifact paths reject escapes/symlinks according to their confined filesystem contracts.
 
 File tools and `attach_file` take root-relative paths. An absolute path that lexically names the conversation's own execution root, as exec shows it (`/workspaces/<agent-id>/…` or `/workspaces/projects/<project-id>/worktrees/<conversation-id>/…`) or as the server stores it, is converted to the equivalent relative path and the result carries a `note`; dot segments are resolved first and the converted path passes the same confinement, so this never reaches another workspace, a symlink target or `/tmp`. Other absolute paths are rejected with the workspace root and the `.tmp/` alternative. Unsupported-property errors list the tool's supported properties, and invalid-JSON errors include the parser's position.
+
+When an installed language pack handles the file, a changing `file_edit` or `file_create` also returns a bounded `diagnostics` delta (new and resolved problems relative to the file before the call) and, when the root enables it in `.harness/format.json`, a reported `format` result with the formatter's sha256 and diff; neither can fail the edit or block it beyond its bound. See [Language packs](language-packs.md#after-file_edit-and-file_create).
 
 A successful `file_read`, `file_edit`, `file_create` or `file_list` below a subdirectory with its own `AGENTS.md` (or `CLAUDE.md`) appends that file once per context as a `project_instructions` object; see [project instructions](context.md#project-instructions).
 
@@ -187,6 +193,8 @@ Input is bounded to 16 KiB per action; result text to 32 KiB; retained output to
 
 The browser’s terminal inspector is read-only. It has an independent output cursor and cannot consume the model’s cursor or submit input. Ambiguous omitted session IDs reject rather than choose a terminal arbitrarily. A new run cannot adopt the preceding run’s PTY.
 
+**Retention.** A start chooses how its PTY retains output (`retention` on the private start request). Agent sessions use `bounded`: the first 1 MiB, then the session ends with `output_limit_exceeded`, so the model's cursor never loses bytes. The user's [project terminals](coding.md#project-terminals) use `window`: the newest 512 KiB–1 MiB stay readable and older output is dropped (down to half the buffer at a time, the cut moved to a UTF-8 lead byte); offsets stay absolute stream positions, a reader behind the window resumes at its oldest byte (the result's start offset then exceeds the requested one), and control replies (input, resize) carry state but no output copy. Session listings report each session's `retention`; a start reply from a runtime that does not report `window` is refused and closed. A project terminal is the one PTY of its own scope (its terminal ID in place of a run ID), so the per-run limit is irrelevant to it and closing it fences, closes and joins exactly that scope; it shares the process-wide cap of 32.
+
 ## Deny rules
 
 Deny rules are guardrails the user sets in **Settings → Rules** (and, for a coding project, in the versioned `.harness/rules` file). They refuse matching tool calls **before** anything runs. They are not the security boundary: the sandbox and credential separation remain that boundary.
@@ -196,7 +204,7 @@ Deny rules are guardrails the user sets in **Settings → Rules** (and, for a co
 | Kind | Pattern | Checked on |
 |---|---|---|
 | `tool` | One exact Harness tool name. | Every call of that tool. The tool stays in the advertised catalogue (changing the request would drop prompt caches and native threads); its calls are refused. |
-| `shell` | Command words (below). | `exec` commands (foreground and background) and `exec_interactive` **start** commands. Input sent to a running PTY is keystrokes, not analysable shell text, and is not checked. |
+| `shell` | Command words (below). | `exec` commands (foreground and background) and `exec_interactive` **start** commands. Input sent to a running PTY is keystrokes, not analysable shell text, and is not checked. The user's [project terminals](coding.md#project-terminals) are not agent tool calls and are not checked either; their sandbox applies. |
 | `path` (`read`, `write`, `read_write`) | Gitignore-style glob, root-relative. | `file_read`, `attach_file`, `media_view` (read); `file_create` (write); `file_edit` (both); `file_list`/`file_search` (the path read; entries/matches under read-denied paths are removed from results with a note); shell redirect targets and the file operands of well-known commands. |
 
 `network` kind and the `ask` effect exist in the schema for later and are refused at creation.

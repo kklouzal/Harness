@@ -4,5 +4,7 @@ resources:
   - namespace.yaml
   - tls-automation-rbac.yaml
   - workspace-storage.yaml
+  - storage-credentials.yaml
   - server.yaml
   - web.yaml
+  - storage-helper.yaml

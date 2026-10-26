@@ -454,12 +454,22 @@ public sealed class UpstreamPostgreSqlTests
         await BranchRowAsync(harness.Owner.Id, harness.ProjectId, conversation, "closing", harness.Seed);
         using (var noUpstream = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
             Assert.Equal("no_upstream", (await Json(noUpstream)).GetProperty("code").GetString());
-        await Configure(harness, new { url = "https://github.com/octo/widgets", autoUpdatePullRequests = true, fetchIntervalSeconds = (int?)null });
+        // A new upstream is fetched before it is saved (the fixture needs the token), so a fetch-only
+        // upstream is the token's removal from a verified one.
+        await ConfigureWithToken(harness);
+        await Configure(harness, new
+        {
+            expectedRevision = 1,
+            url = "https://github.com/octo/widgets",
+            autoUpdatePullRequests = true,
+            fetchIntervalSeconds = (int?)null,
+            credentialAction = "remove"
+        });
         using (var noToken = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
             Assert.Equal("credential_missing", (await Json(noToken)).GetProperty("code").GetString());
         await Configure(harness, new
         {
-            expectedRevision = 1,
+            expectedRevision = 2,
             url = "https://github.com/octo/widgets",
             autoUpdatePullRequests = true,
             fetchIntervalSeconds = (int?)null,
@@ -521,7 +531,20 @@ public sealed class UpstreamPostgreSqlTests
     {
         await using var harness = await StartAsync();
         var token = TestContext.Current.CancellationToken;
-        await Configure(harness, new { url = "https://github.com/octo/widgets", autoUpdatePullRequests = true, fetchIntervalSeconds = 900 });
+        // Anonymous fetch of a public repository: the fixture git server requires the token, and a
+        // new upstream is fetched before it is saved.
+        Assert.Equal("credentials_rejected", (await Configure(harness,
+            new { url = "https://github.com/octo/widgets", autoUpdatePullRequests = true, fetchIntervalSeconds = 900 },
+            HttpStatusCode.UnprocessableEntity)).GetProperty("code").GetString());
+        await ConfigureWithToken(harness);
+        await Configure(harness, new
+        {
+            expectedRevision = 1,
+            url = "https://github.com/octo/widgets",
+            autoUpdatePullRequests = true,
+            fetchIntervalSeconds = 900,
+            credentialAction = "remove"
+        });
 
         async Task<JsonElement> Sync()
         {
@@ -530,12 +553,11 @@ public sealed class UpstreamPostgreSqlTests
             return await Json(response);
         }
 
-        // Anonymous fetch of a public repository: the fixture git server requires the token.
         using (var anonymous = await harness.Client.PostAsync($"/api/projects/{harness.ProjectId}/upstream/sync", null, token))
             Assert.Equal("credentials_rejected", (await Json(anonymous)).GetProperty("code").GetString());
         await Configure(harness, new
         {
-            expectedRevision = 1,
+            expectedRevision = 2,
             url = "https://github.com/octo/widgets",
             autoUpdatePullRequests = true,
             fetchIntervalSeconds = 900,
@@ -573,6 +595,63 @@ public sealed class UpstreamPostgreSqlTests
         Assert.Equal("diverged", lastFetch.GetProperty("status").GetString());
         Assert.Equal(later, lastFetch.GetProperty("upstreamCommit").GetString());
         Assert.Equal([harness.Seed, upstreamNext], harness.Directory.DefaultBranchUpdates.Select(update => update.Commit));
+    }
+
+    [PostgreSqlFact]
+    public async Task AnUpstreamIsSavedOnlyWhenItsDefaultBranchContainsLocalMain()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        async Task<bool> ConfiguredAsync() => (await harness.Service.GetAsync(harness.Owner.Id, harness.ProjectId, token))!.Configured;
+
+        // A project created empty in Harness: its own root commit is not in the repository.
+        var root = FixtureGit.Commit(harness.ProjectRepository, null, "", "Harness root");
+        FixtureGit.Run(harness.ProjectRepository, "update-ref", "refs/heads/main", root);
+        var mismatch = await Configure(harness, new
+        {
+            url = "https://github.com/octo/widgets",
+            autoUpdatePullRequests = true,
+            fetchIntervalSeconds = 900,
+            credentialAction = "replace",
+            token = Token
+        }, HttpStatusCode.Conflict);
+        Assert.Equal("upstream_history_mismatch", mismatch.GetProperty("code").GetString());
+        Assert.Contains("cloning", mismatch.GetProperty("error").GetString(), StringComparison.Ordinal);
+        Assert.False(await ConfiguredAsync());
+        // The check is a dry run: no ref moved or appeared.
+        Assert.Equal(root, FixtureGit.Ref(harness.ProjectRepository, "refs/heads/main"));
+        Assert.Null(FixtureGit.Ref(harness.ProjectRepository, "refs/remotes/upstream/main"));
+
+        // A default branch that does not exist, and an empty repository, are refused too.
+        Assert.Equal("remote_ref_missing", (await Configure(harness, new
+        {
+            url = "https://github.com/octo/widgets",
+            defaultBranch = "release",
+            autoUpdatePullRequests = true,
+            fetchIntervalSeconds = 900,
+            credentialAction = "replace",
+            token = Token
+        }, HttpStatusCode.UnprocessableEntity)).GetProperty("code").GetString());
+        harness.Api.Name = "empty";
+        FixtureGit.InitBare(harness.Git.Repository("octo", "empty"));
+        Assert.Equal("repository_empty", (await Configure(harness, new
+        {
+            url = "https://github.com/octo/empty",
+            autoUpdatePullRequests = true,
+            fetchIntervalSeconds = 900,
+            credentialAction = "replace",
+            token = Token
+        }, HttpStatusCode.UnprocessableEntity)).GetProperty("code").GetString());
+        harness.Api.Name = "widgets";
+        Assert.False(await ConfiguredAsync());
+
+        // Local main behind the repository's default branch: saved, and only sync moves main.
+        FixtureGit.Run(harness.ProjectRepository, "fetch", "--quiet", harness.Upstream, "+refs/heads/main:refs/heads/main");
+        var next = FixtureGit.Commit(harness.Upstream, harness.Seed, "next", "next");
+        FixtureGit.Run(harness.Upstream, "update-ref", "refs/heads/main", next);
+        Assert.Equal(1, (await ConfigureWithToken(harness)).GetProperty("revision").GetInt64());
+        Assert.Equal(harness.Seed, FixtureGit.Ref(harness.ProjectRepository, "refs/heads/main"));
+        Assert.Empty(harness.Directory.DefaultBranchUpdates);
     }
 
     [PostgreSqlFact]

@@ -2,8 +2,8 @@ import { memo, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, 
 import { api } from './appApi.ts'
 import {
   codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing,
-  type CheckpointDiffBase, type CodingCheckpoint, type CodingDiagnostic, type CodingDiff, type FileContent, type FileEntry,
-  type FileListing, type FileSource, type InvariantViolation, type PendingRewindView, type RewindScope,
+  type CheckpointDiffBase, type CodingCheckpoint, type CodingDiagnostic, type CodingDiff, type CodingMode, type CodingTerminalEntry,
+  type FileContent, type FileEntry, type FileListing, type FileSource, type InvariantViolation, type PendingRewindView, type RewindScope,
 } from './codingApi.ts'
 import {
   changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, diffBlocks, groupCheckpoints, joinPath, orderEntries,
@@ -11,18 +11,21 @@ import {
 } from './codingModel.ts'
 import { failureText, type Loadable } from './codingHooks.ts'
 import { parseGitPatch, splitPath, type ParsedPatch, type PatchFile } from './gitPatch.ts'
-import { compactByteCount, Dialog, SegmentedControl } from './AppPrimitives.tsx'
+import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
+import { compactByteCount } from './byteCount.ts'
 import { CodingIssues } from './CodingBar.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
+import { TerminalPane } from './CodingTerminals.tsx'
 
-export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'runtime'
+export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'terminal' | 'runtime'
 
 const tabs: readonly { id: CodingInspectorTab; label: string; icon: IconName }[] = [
   { id: 'changes', label: 'Changes', icon: 'diff' },
   { id: 'checkpoints', label: 'Checkpoints', icon: 'checkpoint' },
   { id: 'files', label: 'Files', icon: 'folder' },
+  { id: 'terminal', label: 'Terminal', icon: 'console' },
   { id: 'runtime', label: 'Runtime', icon: 'terminal' },
 ]
 
@@ -49,12 +52,17 @@ type CodingInspectorProps = {
   redo: () => void
   fork: (checkpoint: CodingCheckpoint) => void
   pullRequestOpen: boolean
+  /** The conversation's mode, for the Terminal pane (new terminals in Plan mode are read-only). */
+  mode: CodingMode
+  /** The snapshot's open project terminals. */
+  terminals: readonly CodingTerminalEntry[]
 }
 
 /**
  * The chat inspector of a coding conversation: Changes (diff against the base or the last turn
  * commit), Checkpoints (turns and tool-group snapshots, both rewinds, redo), Files (read-only
- * browser of the live working tree, the branch or the base) and the existing Runtime panel. Panes read over REST on
+ * browser of the live working tree, the branch or the base), Terminal (the user's shells in the
+ * worktree) and the existing Runtime panel. Panes read over REST on
  * demand and abort their reads when they close or the conversation changes. On narrow layouts
  * an open inspector takes the content pane's place (styles.css).
  */
@@ -62,7 +70,8 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
   const { open, toggle, tab, setTab, checkpointCount, runtimeCount, conversationId } = props
   const tabRefs = useRef(new Map<CodingInspectorTab, HTMLButtonElement>())
   const baseId = useId()
-  const counts: Partial<Record<CodingInspectorTab, number>> = { checkpoints: checkpointCount, runtime: runtimeCount }
+  const counts: Partial<Record<CodingInspectorTab, number>> = { checkpoints: checkpointCount, terminal: props.terminals.length,
+    runtime: runtimeCount }
   const issues = props.violations.length + historyDiagnostics(props.diagnostics).length
   const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
     const index = tabs.findIndex(item => item.id === tab)
@@ -111,6 +120,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
         {tab === 'changes' && <ChangesPane {...props} />}
         {tab === 'checkpoints' && <CheckpointsPane {...props} />}
         {tab === 'files' && <FilesPane {...props} />}
+        {tab === 'terminal' && <TerminalPane conversationId={conversationId} mode={props.mode} terminals={props.terminals} />}
         {tab === 'runtime' && props.runtime}
       </div>}
     </aside>

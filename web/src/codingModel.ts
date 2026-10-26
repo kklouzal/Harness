@@ -133,19 +133,20 @@ export function effectiveMode(snapshot: Pick<CodingSnapshot, 'mode' | 'modeRevis
 export type ModeSwitch =
   | { status: 'idle' }
   | { status: 'pending'; target: CodingMode; cancelRunning: boolean }
-  | { status: 'jobs'; target: CodingMode; jobs: string[] }
+  | { status: 'jobs'; target: CodingMode; jobs: string[]; terminals: string[] }
   | { status: 'failed'; target: CodingMode; message: string }
 
 export type ModeSwitchEvent =
   | { type: 'request'; target: CodingMode; cancelRunning?: boolean }
   | { type: 'succeeded' }
-  | { type: 'running_jobs'; jobs: string[] }
+  | { type: 'running_jobs'; jobs: string[]; terminals: string[] }
   | { type: 'failed'; message: string }
   | { type: 'dismiss' }
 
 /**
  * Plan/Build toggle flow (PHASE2-DESIGN D1.5): a switch to Plan with running background commands
- * is refused until the user explicitly asks to cancel them; any other refusal is reported.
+ * or open Build-mode terminals is refused until the user explicitly asks to stop them; any other
+ * refusal is reported.
  */
 export function modeSwitchReducer(state: ModeSwitch, event: ModeSwitchEvent): ModeSwitch {
   switch (event.type) {
@@ -157,10 +158,30 @@ export function modeSwitchReducer(state: ModeSwitch, event: ModeSwitchEvent): Mo
       // Cancelling was already requested: a second refusal is a failure, not a new prompt.
       if (state.status !== 'pending') return state
       return state.cancelRunning
-        ? { status: 'failed', target: state.target, message: 'Background commands are still running; switching was refused again.' }
-        : { status: 'jobs', target: state.target, jobs: event.jobs }
+        ? { status: 'failed', target: state.target, message: event.jobs.length > 0
+          ? 'Background commands are still running; switching was refused again.'
+          : 'A terminal was opened meanwhile; switching was refused again.' }
+        : { status: 'jobs', target: state.target, jobs: event.jobs, terminals: event.terminals }
     case 'failed': return state.status === 'pending' ? { status: 'failed', target: state.target, message: event.message } : state
     case 'dismiss': return state.status === 'pending' ? state : { status: 'idle' }
+  }
+}
+
+const plural = (count: number, one: string, many: string) => `${count} ${count === 1 ? one : many}`
+
+/** The refusal notice of a switch to Plan: what still has write access and the action that stops it. */
+export function modeSwitchBusyText(jobs: number, terminals: number): { description: string; action: string } {
+  if (terminals === 0) return {
+    description: `${plural(jobs, 'background command is', 'background commands are')} still running with write access.`,
+    action: `Cancel ${plural(jobs, 'job', 'jobs')} and switch`,
+  }
+  if (jobs === 0) return {
+    description: `${plural(terminals, 'terminal is', 'terminals are')} open with write access.`,
+    action: `Close ${plural(terminals, 'terminal', 'terminals')} and switch`,
+  }
+  return {
+    description: `${plural(jobs, 'background command', 'background commands')} and ${plural(terminals, 'terminal', 'terminals')} still have write access.`,
+    action: 'Stop them and switch',
   }
 }
 

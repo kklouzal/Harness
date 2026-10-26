@@ -152,6 +152,14 @@ public sealed class CodingContractTests
         var child = CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, coding with { Child = true });
         Assert.Contains(SubagentTools.SystemPrompt, child);
         Assert.DoesNotContain(GitTools.SyncName, child);
+        // Installed packs' notes are part of the stable block, bounded, in the loader's order.
+        var packs = coding with { LanguagePacks = [new("Python", "Use uv run."), new("C#", ""), new("Huge", new string('n', CodingOverlay.MaximumLanguageNotesCharacters))] };
+        var withPacks = CodingOverlay.Block(packs);
+        Assert.Equal(withPacks, CodingOverlay.Block(packs with { }));
+        Assert.Contains("- Python: Use uv run.\n- C#.\n", withPacks);
+        Assert.DoesNotContain("- Huge", withPacks);
+        Assert.EndsWith("[/Harness coding mode]", withPacks);
+        Assert.DoesNotContain("Language packs here", CodingOverlay.Block(coding));
         Assert.Equal("Agent prompt.", CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, null));
         Assert.Equal("Agent prompt.\n\n" + SubagentTools.SystemPrompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, null));
     }
@@ -168,6 +176,23 @@ public sealed class CodingContractTests
         var note = CodingOverlay.FrameContent(CodingMode.Build, "build", Conversation,
             [new(Guid.NewGuid(), 4, "turn", new DateTime(2026, 10, 26, 12, 0, 0, DateTimeKind.Utc), 3)])!;
         Assert.StartsWith("[Harness coding notice]\nThe user restored this conversation's files to checkpoint 4 (turn, 2026-10-26 12:00:00Z): 3 file(s)", note);
+    }
+
+    [Fact]
+    public void AForkNoteNamesItsSourceConversationAndCheckpointAndJoinsAModeNotice()
+    {
+        var commit = new string('a', 40);
+        var fork = CodingOverlay.FrameContent(CodingMode.Build, null, Conversation, [],
+            new("Fix the \"parser\"", 3, "turn", "Coder: Parse numbers", commit))!;
+        Assert.Equal("[Harness coding notice]\nThis conversation was forked from the conversation \"Fix the \"parser\"\" at its " +
+            "checkpoint 3 (turn: Coder: Parse numbers, commit aaaaaaaaaaaa). This branch and its files start from that checkpoint, " +
+            "but that conversation's messages are not part of this transcript; use git_inspect (history, diff) to see what the " +
+            "branch already contains.\n[/Harness coding notice]", fork);
+        var deleted = CodingOverlay.FrameContent(CodingMode.Plan, null, Conversation, [], new(null, 1, "base", null, commit))!;
+        Assert.StartsWith("[Harness coding notice: Plan mode]", deleted);
+        Assert.Contains("forked from a conversation that no longer exists at its checkpoint 1 (base, commit aaaaaaaaaaaa)", deleted);
+        var long_ = CodingOverlay.FrameContent(CodingMode.Build, null, Conversation, [], new(new string('t', 5000), 2, "snapshot", null, commit))!;
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(long_) <= CodingSchema.MaximumFrameContentBytes);
     }
 
     [Fact]
