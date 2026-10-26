@@ -682,15 +682,6 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task TouchBranchAsync(Guid conversationId, CancellationToken cancellationToken)
-    {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(
-            "UPDATE project_branches SET last_activity_at = clock_timestamp() WHERE conversation_id = @id;", connection);
-        command.Parameters.AddWithValue("id", conversationId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
     /// <summary>
     /// Changes the conversation's mode. Refused while a run is active; with unsettled background
     /// jobs of the conversation the caller must have cancelled them first (the returned job IDs are

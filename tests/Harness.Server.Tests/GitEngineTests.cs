@@ -9,8 +9,6 @@ namespace Harness.Server.Tests;
 /// </summary>
 internal sealed class ManagedGitRuntime(WorkspaceSettings workspaces) : IExecRuntime
 {
-    internal int GitRuns;
-
     // Like NoopExecRuntime: no browser processes are owned, proven by an explicit empty catalogue,
     // so conversation deletion can settle.
     private readonly ExecFileFence _browserFixtureFence = new(Guid.NewGuid(), 0);
@@ -20,7 +18,6 @@ internal sealed class ManagedGitRuntime(WorkspaceSettings workspaces) : IExecRun
 
     public async Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token)
     {
-        Interlocked.Increment(ref GitRuns);
         GitRunRequest.Validate(request);
         var root = ExecSandboxRoots.Prepare(workspaces, request.Root);
         return await GitRunner.ExecuteAsync(root, request, token, useTrustedLauncher: false);

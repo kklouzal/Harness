@@ -1,6 +1,4 @@
-using System.Collections.Concurrent;
 using System.Text;
-using System.Text.Json;
 using Npgsql;
 
 /// <summary>A coding conversation's worktree with its build descriptor and server-side paths.</summary>
@@ -821,7 +819,6 @@ internal sealed class CodingService(
     private void Notify(Guid ownerUserId, Guid conversationId) =>
         broadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
 
-    internal static string JsonList(IEnumerable<string> values) => JsonSerializer.Serialize(values);
 }
 
 internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs) : Exception(
