@@ -194,6 +194,44 @@ public sealed class CodingProjectsPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ImportRefusesAnotherOwnersAgentWorkspace()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-import-owner");
+        _ = await CreateAgentAsync(harness.Client);
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(harness.ConnectionString,
+            $"coding-import-other-{Guid.NewGuid():N}", "Other owner"));
+        try
+        {
+            var foreign = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+            {
+                await connection.OpenAsync(Token);
+                await using var seed = new NpgsqlCommand(
+                    "INSERT INTO agents(id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'Foreign', 'x');", connection);
+                seed.Parameters.AddWithValue("agent", foreign);
+                seed.Parameters.AddWithValue("owner", other.Id);
+                await seed.ExecuteNonQueryAsync(Token);
+            }
+            var workspace = Path.Combine(harness.Root, foreign.ToString("D"), "app");
+            Directory.CreateDirectory(workspace);
+            await File.WriteAllTextAsync(Path.Combine(workspace, "secret.txt"), "another owner's data\n", Token);
+
+            using var refused = await harness.Client.PostAsJsonAsync("/api/projects",
+                new { name = "Stolen", import = new { agentId = foreign, path = "app" } }, Token);
+            Assert.Equal(HttpStatusCode.NotFound, refused.StatusCode);
+            using var listing = await harness.Client.GetAsync("/api/projects", Token);
+            Assert.Empty((await Json(listing)).EnumerateArray());
+            var projects = Path.Combine(harness.Root, "projects");
+            Assert.False(Directory.Exists(projects) && Directory.EnumerateFileSystemEntries(projects).Any());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(harness.ConnectionString, other.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ConversationsGetLockedWorktreesTheRootSourceResolvesThemAndSnapshotsRecordOnlyChanges()
     {
         SkipWithoutGit();

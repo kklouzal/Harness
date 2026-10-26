@@ -193,6 +193,9 @@ internal sealed class CodingService(
             // Field-level errors before anything is created (the helper re-validates the same grammar).
             RemoteStorageValidation.Validate(storage, storageCredential);
         }
+        // The import copies <workspaces>/<agent id>: only an agent of this owner may be the source.
+        if (importAgentId is { } source && !await OwnsAgentAsync(ownerUserId, source, cancellationToken))
+            throw new KeyNotFoundException("The import agent was not found.");
         var setupAgent = importAgentId ?? defaultAgentId ?? await AnyAgentAsync(ownerUserId, cancellationToken)
             ?? throw new CodingConflictException("Create an agent before creating a coding project.");
         var project = await Store.InsertProjectAsync(ownerUserId, name, defaultBranch, defaultAgentId, defaultProviderId,
@@ -354,6 +357,16 @@ internal sealed class CodingService(
             "SELECT id FROM agents WHERE owner_user_id = @owner ORDER BY name, id LIMIT 1;", connection);
         command.Parameters.AddWithValue("owner", ownerUserId);
         return await command.ExecuteScalarAsync(cancellationToken) is Guid agent ? agent : null;
+    }
+
+    private async Task<bool> OwnsAgentAsync(Guid ownerUserId, Guid agentId, CancellationToken cancellationToken)
+    {
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner);", connection);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     /// <summary>
