@@ -32,6 +32,9 @@ builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRe
 // conversation executes in its agent workspace.
 builder.Services.AddSingleton<ICodingRootSource>(NoCodingRootSource.Instance);
 builder.Services.AddSingleton<ExecutionRootResolver>();
+// The coding-projects store replaces this source; until then no conversation
+// has a pending files-and-conversation rewind.
+builder.Services.AddSingleton<IPendingConversationRewindSource>(NoPendingConversationRewindSource.Instance);
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => GoalLedgerSettings.FromConfiguration(

@@ -53,7 +53,7 @@ internal sealed partial class MemoryMaintenanceStore
 
     internal async Task EnsureDueRunsAsync(CancellationToken cancellationToken = default)
     {
-        const string sql = """
+        var sql = $"""
             INSERT INTO memory_maintenance_runs (
                 id, owner_user_id, agent_id, conversation_id, kind, cutoff_at,
                 dream_idle_tail_eligible)
@@ -139,6 +139,7 @@ internal sealed partial class MemoryMaintenanceStore
                         WHERE message.owner_user_id=conversation.owner_user_id
                           AND message.conversation_id=conversation.id
                           AND message.role IN ('user','assistant')
+                          AND {TranscriptVisibility.MessageSql("message")}
                           AND (message.run_id IS NULL
                             OR (source_run.completed_at IS NOT NULL AND (
                                 (message.role='user' AND source_run.status IN (
@@ -362,7 +363,7 @@ internal sealed partial class MemoryMaintenanceStore
     {
         if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null)
             return new([], false);
-        const string sql = $"""
+        var sql = $"""
             SELECT message.id, message.conversation_id, message.role,
                    message.content, message.created_at, message.run_id,
                    CASE WHEN @legacy_stage_one THEN (
@@ -383,6 +384,7 @@ internal sealed partial class MemoryMaintenanceStore
               AND conversation.id = @conversation_id
               AND message.created_at <= @cutoff_at
               AND message.role IN ('user','assistant')
+              AND {TranscriptVisibility.MessageSql("message")}
               AND (message.run_id IS NULL
                    OR (run.completed_at <= @cutoff_at AND (
                        (message.role='user' AND run.status IN ('succeeded','failed','cancelled'))
@@ -1939,6 +1941,7 @@ internal sealed partial class MemoryMaintenanceStore
               AND message.conversation_id=@conversation_id
               AND message.created_at <= @cutoff_at
               AND message.role IN ('user','assistant')
+              AND {TranscriptVisibility.MessageSql("message")}
               AND (message.run_id IS NULL
                 OR (source_run.completed_at <= @cutoff_at AND (
                     (message.role='user' AND source_run.status IN (

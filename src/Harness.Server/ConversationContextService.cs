@@ -140,6 +140,7 @@ internal sealed class ConversationContextService(
             WHERE m.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
               AND m.execution_scope_id=@scope_id
+              AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
@@ -153,6 +154,7 @@ internal sealed class ConversationContextService(
               AND c.owner_user_id = @owner_user_id
               AND EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=te.run_id
                   AND source_run.execution_scope_id=@scope_id)
+              AND {TranscriptVisibility.ToolSql("te")}
               AND te.status NOT IN ('pending', 'running')
               AND te.provider_tool_name IS NOT NULL
               AND (te.provider_arguments_json IS NOT NULL OR te.raw_payload_retired_at IS NOT NULL)

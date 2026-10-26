@@ -87,7 +87,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         string sourceContent;
         Guid scopeId;
         long evidenceEpoch;
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             SELECT m.id,m.created_at,sha256(convert_to(m.content,'UTF8')),s.id,s.evidence_epoch,s.kind,
                 COALESCE(ledger.failed_generation>=ledger.dirty_generation
                     AND ledger.dirty_generation>ledger.observed_generation,FALSE),m.content
@@ -99,6 +99,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
               AND m.owner_user_id=@owner AND m.conversation_id=@conversation
               AND m.role='user'
               AND (s.context_reset_at IS NULL OR m.created_at>s.context_reset_at)
+              AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at DESC,m.id DESC LIMIT 1;
             """, connection, transaction))
         {
@@ -130,7 +131,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         var previousLedger = PersistentGoalProjection.Create(scopeId, persisted.State, persisted.State.Complete ? 0 : 1);
 
         var candidates = new List<GoalLedgerObservedEvent>();
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             WITH evidence AS (
                 SELECT m.id,COALESCE(m.goal_ledger_changed_at,m.created_at) AS at,0 AS kind,m.role,
                   m.content || COALESCE((SELECT E'\n[Attachment metadata]\n' || string_agg(
@@ -142,6 +143,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                 WHERE m.owner_user_id=@owner AND m.conversation_id=@conversation
                   AND m.execution_scope_id=@scope AND m.role IN ('user','assistant')
                   AND (s.context_reset_at IS NULL OR m.created_at>s.context_reset_at)
+                  AND {TranscriptVisibility.MessageSql("m")}
                 UNION ALL
                 SELECT t.id,COALESCE(t.goal_ledger_changed_at,t.completed_at),1,'tool',
                   'Tool ' || COALESCE(t.provider_tool_name,'exec') || '; status=' || t.status
@@ -156,6 +158,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                   AND source_run.execution_scope_id=@scope AND t.completed_at IS NOT NULL
                   AND (s.context_reset_at IS NULL OR t.completed_at>s.context_reset_at)
                   AND t.provider_tool_name IS DISTINCT FROM 'skill_lookup'
+                  AND {TranscriptVisibility.ToolSql("t")}
             ), pending AS (
                 SELECT *,CASE WHEN (at,kind,id)=(@at,@kind,@event)
                     AND (@hash::text IS NULL OR encode(sha256(convert_to(content,'UTF8')),'hex')=@hash)
@@ -411,7 +414,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             .Select(Guid.Parse).Distinct().Where(id => !suppliedIds.Contains(id)).ToArray();
         if (ids.Length > 0)
         {
-            await using var read = new NpgsqlCommand("""
+            await using var read = new NpgsqlCommand($"""
                 WITH evidence AS (
                     SELECT m.id,m.role,m.content || COALESCE((SELECT E'\n[Attachment metadata]\n' || string_agg(
                         a.original_file_name || '; ' || a.kind || '; ' || COALESCE(a.media_type,'unknown')
@@ -419,6 +422,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                         FROM message_attachments a WHERE a.message_id=m.id),'') AS content,
                         COALESCE(m.goal_ledger_changed_at,m.created_at) AS at,0 AS kind
                     FROM messages m WHERE m.id=ANY(@ids) AND m.execution_scope_id=@scope AND m.role IN ('user','assistant')
+                      AND {TranscriptVisibility.MessageSql("m")}
                     UNION ALL
                     SELECT tool.id,'tool',
                         'Tool ' || COALESCE(provider_tool_name,'exec') || '; status=' || tool.status
@@ -429,6 +433,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                     FROM tool_executions tool JOIN runs run ON run.id=tool.run_id
                     WHERE tool.id=ANY(@ids) AND run.execution_scope_id=@scope AND tool.completed_at IS NOT NULL
                       AND tool.provider_tool_name IS DISTINCT FROM 'skill_lookup'
+                      AND {TranscriptVisibility.ToolSql("tool")}
                 )
                 SELECT id,role,substring(content FROM 1 FOR CASE WHEN (at,kind,id)=(@frontier,@kind,@event)
                         THEN LEAST(@characters,@offset) ELSE @characters END),at,char_length(content),kind,

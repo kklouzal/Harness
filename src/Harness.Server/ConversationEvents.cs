@@ -525,7 +525,8 @@ internal static class ConversationEvents
                 SELECT candidate.*, count(*) OVER () AS window_count,
                        sum(octet_length(content)::bigint) OVER () AS window_bytes,
                        sum(octet_length(content)::bigint) OVER (ORDER BY created_at DESC, id DESC) AS input_bytes
-                FROM (SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens
+                FROM (SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens,
+                        NOT {{TranscriptVisibility.MessageSql("messages")}} AS rewound
                     FROM messages WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id
                     ORDER BY created_at DESC, id DESC LIMIT {{(liveWindow ? MaxMessages + 1 : MaxMessages)}}) candidate
             ) measured
@@ -535,7 +536,7 @@ internal static class ConversationEvents
             SELECT agent_id FROM conversations
             WHERE id = @conversation_id AND owner_user_id = @owner_user_id;
 
-            SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens,
+            SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens, rewound,
                    window_count, window_bytes FROM ({{messageWindowSql}}) recent_messages
             ORDER BY created_at, id;
 
@@ -549,7 +550,8 @@ internal static class ConversationEvents
               AND attachment.message_id IN (SELECT id FROM ({{messageWindowSql}}) selected_messages)
             ORDER BY attachment.message_id, attachment.ordinal;
 
-            SELECT id, conversation_id, run_id, run_sequence, {{(liveWindow ? "octet_length(content)" : "content")}}, created_at
+            SELECT id, conversation_id, run_id, run_sequence, {{(liveWindow ? "octet_length(content)" : "content")}}, created_at,
+                   NOT {{TranscriptVisibility.ToolSql("recent_reasoning")}}
             FROM (
                 SELECT id, conversation_id, run_id, run_sequence, content, created_at
                 FROM reasoning_messages
@@ -576,7 +578,7 @@ internal static class ConversationEvents
                        THEN te.provider_arguments_json ELSE NULL END,
                    te.command, te.status,
                    {{ToolOutputColumns.Output("te", includeToolOutput, transactionTime: true)}}, te.error, te.exit_code, te.requested_at, te.started_at,
-                   te.completed_at{{ToolOutputColumns.Sizes("te", includeToolOutput)}}
+                   te.completed_at, NOT {{TranscriptVisibility.ToolSql("te")}}{{ToolOutputColumns.Sizes("te", includeToolOutput)}}
                    {{(liveWindow ? ", te.window_count, te.window_bytes" : "")}}
             FROM (
               SELECT te.*, selected_tools.run_created_at, selected_tools.ordered_run_id,
@@ -769,7 +771,7 @@ internal static class ConversationEvents
         while (await reader.ReadAsync(cancellationToken))
         {
             messages.Add(MessageResponse.Read(reader));
-            if (liveWindow) messagesComplete = reader.GetInt64(8) <= MaxMessages && reader.GetDecimal(9) <= MaxWindowContentBytes;
+            if (liveWindow) messagesComplete = reader.GetInt64(9) <= MaxMessages && reader.GetDecimal(10) <= MaxWindowContentBytes;
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -795,7 +797,7 @@ internal static class ConversationEvents
         while (await reader.ReadAsync(cancellationToken))
         {
             tools.Add(ToolExecutionResponse.Read(reader));
-            if (liveWindow) toolsComplete = reader.GetInt64(includeToolOutput ? 20 : 22) <= MaxTools && reader.GetDecimal(includeToolOutput ? 21 : 23) <= MaxWindowContentBytes;
+            if (liveWindow) toolsComplete = reader.GetInt64(includeToolOutput ? 21 : 23) <= MaxTools && reader.GetDecimal(includeToolOutput ? 22 : 24) <= MaxWindowContentBytes;
         }
 
         await reader.NextResultAsync(cancellationToken);
