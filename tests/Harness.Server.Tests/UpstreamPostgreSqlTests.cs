@@ -390,6 +390,58 @@ public sealed class UpstreamPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task HeadCommitChecksAreReadConditionallyAtPollTimeAndRefusedSourcesAreReportedNotFailed()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        await ConfigureWithToken(harness);
+        var (conversation, _) = await StartBranchAsync(harness, "checked");
+        using (var opened = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+            Assert.Equal(JsonValueKind.Null, (await Json(opened)).GetProperty("pullRequest").GetProperty("checks").ValueKind);
+        int Reads(string source) => harness.Api.Requests.Count(line => line.Contains("/commits/", StringComparison.Ordinal)
+            && line.Contains(source, StringComparison.Ordinal));
+        async Task<JsonElement> ChecksAsync()
+        {
+            using var read = await harness.Client.GetAsync($"/api/conversations/{conversation}/pull-request", token);
+            return (await Json(read)).GetProperty("pullRequest").GetProperty("checks");
+        }
+
+        harness.Api.Statuses.Add("success");
+        harness.Api.CheckRuns.AddRange([("completed", "failure"), ("queued", null)]);
+        await MakePollDue(conversation);
+        await harness.Service.RunDueWorkAsync(16, token);
+        var checks = await ChecksAsync();
+        Assert.Equal(("failure", 3, 1, false), (checks.GetProperty("state").GetString(), checks.GetProperty("total").GetInt32(),
+            checks.GetProperty("failed").GetInt32(), checks.GetProperty("partial").GetBoolean()));
+        Assert.Equal((1, 1), (Reads("/status"), Reads("/check-runs")));
+
+        // Unchanged checks answer 304 to the stored tags; the summary stays.
+        await MakePollDue(conversation);
+        await harness.Service.RunDueWorkAsync(16, token);
+        Assert.Equal((2, 2), (Reads("/status"), Reads("/check-runs")));
+        Assert.Equal("failure", (await ChecksAsync()).GetProperty("state").GetString());
+
+        // A source the token may not read (check runs for a fine-grained token) is reported as partial,
+        // is not a poll failure, and is not asked again on every poll.
+        harness.Api.ChecksVersion++;
+        harness.Api.CheckRunsReadable = false;
+        await MakePollDue(conversation);
+        await harness.Service.RunDueWorkAsync(16, token);
+        checks = await ChecksAsync();
+        Assert.Equal(("success", 1, 0, true), (checks.GetProperty("state").GetString(), checks.GetProperty("total").GetInt32(),
+            checks.GetProperty("failed").GetInt32(), checks.GetProperty("partial").GetBoolean()));
+        Assert.Null((await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!.PollError);
+        await MakePollDue(conversation);
+        await harness.Service.RunDueWorkAsync(16, token);
+        Assert.Equal((4, 3), (Reads("/status"), Reads("/check-runs")));
+
+        // The Coding rail lists each conversation's pull request without reading GitHub.
+        var summary = (await harness.Service.ListPullRequestSummariesAsync(harness.Owner.Id, harness.ProjectId, token))[conversation];
+        Assert.Equal((1, "open"), (summary.Number, summary.State));
+        Assert.EndsWith("/pull/1", summary.Url, StringComparison.Ordinal);
+    }
+
+    [PostgreSqlFact]
     public async Task ClosedPullRequestsKeepTheConversationUsableAndExistingOnesAreAdopted()
     {
         await using var harness = await StartAsync();

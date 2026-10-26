@@ -16,9 +16,13 @@ internal sealed class ManagedGitRuntime(WorkspaceSettings workspaces) : IExecRun
     public Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken) =>
         Task.FromResult(new PlaywrightOwnershipCatalog(_browserFixtureFence, []));
 
+    /// <summary>Every git argv run, in order (tests observe which work was repeated).</summary>
+    internal System.Collections.Concurrent.ConcurrentQueue<IReadOnlyList<string>> Calls { get; } = new();
+
     public async Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token)
     {
         GitRunRequest.Validate(request);
+        Calls.Enqueue(request.Arguments);
         var root = ExecSandboxRoots.Prepare(workspaces, request.Root);
         return await GitRunner.ExecuteAsync(root, request, token, useTrustedLauncher: false);
     }
@@ -132,6 +136,34 @@ public sealed class GitEngineTests : IDisposable
         await _fixture.Engine.RemoveWorktreeAsync(_fixture.Project, conversation, Token);
         Assert.False(Directory.Exists(_fixture.Worktree(conversation)));
         await _fixture.Engine.RemoveWorktreeAsync(_fixture.Project, conversation, Token); // Idempotent.
+    }
+
+    [Fact]
+    public async Task BranchTipsAndAheadBehindAreReadInBoundedCallsAtTheCountedCommits()
+    {
+        SkipWithoutGit();
+        var initial = await _fixture.InitializeAsync(Token);
+        var first = await _fixture.AddConversationAsync("harness/first-1234abcd", initial, Token);
+        await _fixture.AddConversationAsync("harness/second-1234abcd", initial, Token);
+        var build = _fixture.Build(first);
+        await File.WriteAllTextAsync(Path.Combine(_fixture.Worktree(first), "a.txt"), "a\n", Token);
+        await _fixture.Git(build, Token, "add", "a.txt");
+        await _fixture.Git(build, Token, "commit", "-q", "-m", "one");
+        await _fixture.Git(build, Token, "commit", "-q", "--allow-empty", "-m", "two");
+        // main moves on by one commit the branches lack.
+        var tree = await _fixture.Git(_fixture.Project, Token, "rev-parse", "main^{tree}");
+        var main = await _fixture.Engine.CommitTreeAsync(_fixture.Project, tree, [initial], "upstream", _fixture.Engine.HarnessIdentity(), Token);
+        await _fixture.Engine.MoveRefAsync(_fixture.Project, "refs/heads/main", main, initial, Token);
+
+        var tips = await _fixture.Engine.BranchTipsAsync(_fixture.Project, "main", Token);
+        Assert.Equal(["refs/heads/harness/first-1234abcd", "refs/heads/harness/second-1234abcd", "refs/heads/main"], tips.Keys.Order());
+        Assert.Equal(main, tips["refs/heads/main"]);
+        var counts = await _fixture.Engine.AheadBehindAsync(_fixture.Project, main,
+            ["refs/heads/harness/first-1234abcd", "refs/heads/harness/second-1234abcd", "refs/heads/harness/gone-1234abcd"], Token);
+        Assert.Equal((tips["refs/heads/harness/first-1234abcd"], 2, 1), counts["refs/heads/harness/first-1234abcd"]);
+        Assert.Equal((initial, 0, 1), counts["refs/heads/harness/second-1234abcd"]);
+        Assert.False(counts.ContainsKey("refs/heads/harness/gone-1234abcd"), "a missing ref is absent, not zero");
+        await Assert.ThrowsAsync<ArgumentException>(() => _fixture.Engine.AheadBehindAsync(_fixture.Project, "main", [], Token));
     }
 
     [Fact]

@@ -207,6 +207,14 @@ export function projectUpdateBody(draft: ProjectSettingsDraft, revision: number)
   }
 }
 
+/** PUT /api/projects/{id}/default-branch: renames a local-only project's default branch at `revision`. */
+export function defaultBranchBody(name: string, revision: number) {
+  const trimmed = name.trim()
+  if (!DEFAULT_BRANCH_PATTERN.test(trimmed) || trimmed.endsWith('.lock') || trimmed.includes('..') || trimmed === 'HEAD')
+    throw new Error('The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”.')
+  return { revision, name: trimmed }
+}
+
 // Coding conversations -----------------------------------------------------------------------
 
 /** `merged` is written by the upstream integration when a pull request merges (docs/upstream.md). */
@@ -256,8 +264,37 @@ export function decodeCodingConversation(value: unknown, projectId?: string): Co
   }
 }
 
-export const decodeCodingConversations = (value: unknown, projectId: string): CodingConversation[] =>
-  list(value, item => decodeCodingConversation(item, projectId), 'The conversation list', item => item.conversationId)
+/** A pull request as the rail lists it. */
+export type PullRequestSummary = { number: number; state: 'open' | 'closed' | 'merged'; url: string }
+
+/** A row of GET /api/projects/{id}/conversations: the conversation with its branch details. */
+export type CodingConversationRow = CodingConversation & {
+  /** Against the default branch; null while the branch does not exist (pending, archived) or git is unavailable. */
+  ahead: number | null
+  behind: number | null
+  pullRequest: PullRequestSummary | null
+}
+
+const pullRequestUrl = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/
+
+function decodeCodingConversationRow(value: unknown, projectId: string): CodingConversationRow {
+  const label = 'The conversation list'
+  const conversation = decodeCodingConversation(value, projectId)
+  if (!isRecord(value) || (value.ahead === null) !== (value.behind === null)
+    || !(value.ahead === null || isCount(value.ahead)) || !(value.behind === null || isCount(value.behind))) invalid(label)
+  let pullRequest: PullRequestSummary | null = null
+  if (value.pullRequest !== null) {
+    const raw = value.pullRequest
+    if (!isRecord(raw) || !Number.isSafeInteger(raw.number) || (raw.number as number) < 1
+      || !oneOf(['open', 'closed', 'merged'] as const, raw.state) || typeof raw.url !== 'string' || !pullRequestUrl.test(raw.url))
+      invalid(label)
+    pullRequest = { number: raw.number as number, state: raw.state, url: raw.url }
+  }
+  return { ...conversation, ahead: value.ahead as number | null, behind: value.behind as number | null, pullRequest }
+}
+
+export const decodeCodingConversations = (value: unknown, projectId: string): CodingConversationRow[] =>
+  list(value, item => decodeCodingConversationRow(item, projectId), 'The conversation list', item => item.conversationId)
 
 export type CodingConversationCreated = { conversation: CodingConversation; worktreeError: string | null }
 
@@ -354,19 +391,52 @@ export function decodeDiagnostic(value: unknown): CodingDiagnostic {
   }
 }
 
+export type RewindScope = 'files' | 'files_and_conversation'
+
+/** The redoable user rewind: shown (with Redo) until the next message is admitted or it is redone. */
+export type PendingRewindView = {
+  rewindId: string
+  scope: RewindScope
+  checkpointId: string
+  sequence: number
+  restoredFileCount: number
+  createdAt: string
+}
+
+function decodePendingRewind(value: unknown, label: string): PendingRewindView | null {
+  if (value === null) return null
+  if (!isRecord(value) || !isId(value.rewindId) || !oneOf(['files', 'files_and_conversation'] as const, value.scope)
+    || !isId(value.checkpointId) || !Number.isSafeInteger(value.sequence) || (value.sequence as number) < 1
+    || !isCount(value.restoredFileCount) || !isTimestamp(value.createdAt)) invalid(label)
+  return { rewindId: value.rewindId, scope: value.scope, checkpointId: value.checkpointId, sequence: value.sequence as number,
+    restoredFileCount: value.restoredFileCount, createdAt: value.createdAt }
+}
+
+/** The Plan-mode question asking to switch to Build (`ask_user` intent `request_build_mode`), by tool execution ID. */
+export type BuildRequest = { questionId: string }
+
+function decodeBuildRequest(value: unknown, label: string): BuildRequest | null {
+  if (value === null) return null
+  if (!isRecord(value) || !isId(value.questionId)) invalid(label)
+  return { questionId: value.questionId }
+}
+
 /** The bounded, database-only `coding` section of a conversation-state snapshot. */
 export type CodingSnapshot = {
   projectId: string
   projectName: string
   branch: string
   base: string
+  /** The recorded default-branch commit; it changes when upstream main fast-forwards. */
+  mainCommit: string | null
   mode: CodingMode
   modeRevision: number
   worktreeState: WorktreeState
   syncOperation: 'rebase' | 'merge' | null
   checkpointCount: number
   latestCheckpoint: CodingCheckpoint | null
-  redoAvailable: boolean
+  pendingRewind: PendingRewindView | null
+  buildRequested: BuildRequest | null
   diagnostics: CodingDiagnostic[]
 }
 
@@ -374,17 +444,20 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
   const label = 'The coding state'
   if (!isRecord(value) || !isId(value.projectId) || !isText(value.projectName, MAX_PROJECT_NAME_LENGTH)
     || typeof value.branch !== 'string' || !branchPattern.test(value.branch) || typeof value.base !== 'string'
-    || !DEFAULT_BRANCH_PATTERN.test(value.base) || !oneOf(modes, value.mode) || !Number.isSafeInteger(value.modeRevision)
+    || !DEFAULT_BRANCH_PATTERN.test(value.base) || !(value.mainCommit === null || isSha(value.mainCommit))
+    || !oneOf(modes, value.mode) || !Number.isSafeInteger(value.modeRevision)
     || (value.modeRevision as number) < 1 || !oneOf(worktreeStates, value.worktreeState)
     || !(value.syncOperation === null || oneOf(syncOperations, value.syncOperation)) || !isCount(value.checkpointCount)
-    || typeof value.redoAvailable !== 'boolean' || !Array.isArray(value.diagnostics) || value.diagnostics.length > 10)
+    || !Array.isArray(value.diagnostics) || value.diagnostics.length > 10)
     invalid(label)
   const latestCheckpoint = value.latestCheckpoint === null ? null : decodeCheckpoint(value.latestCheckpoint)
   if ((latestCheckpoint === null) !== (value.checkpointCount === 0)) invalid(label)
   return {
-    projectId: value.projectId, projectName: value.projectName, branch: value.branch, base: value.base, mode: value.mode,
+    projectId: value.projectId, projectName: value.projectName, branch: value.branch, base: value.base,
+    mainCommit: value.mainCommit as string | null, mode: value.mode,
     modeRevision: value.modeRevision as number, worktreeState: value.worktreeState, syncOperation: value.syncOperation,
-    checkpointCount: value.checkpointCount, latestCheckpoint, redoAvailable: value.redoAvailable,
+    checkpointCount: value.checkpointCount, latestCheckpoint, pendingRewind: decodePendingRewind(value.pendingRewind, label),
+    buildRequested: decodeBuildRequest(value.buildRequested, label),
     diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),
   }
 }
@@ -414,7 +487,8 @@ export type CodingState = {
   git: CodingGitState | null
   gitError: string | null
   latestCheckpoint: CodingCheckpoint | null
-  redoAvailable: boolean
+  pendingRewind: PendingRewindView | null
+  buildRequested: BuildRequest | null
   diagnostics: CodingDiagnostic[]
 }
 
@@ -422,7 +496,7 @@ export function decodeCodingState(value: unknown, conversationId: string): Codin
   const label = 'The coding state'
   if (!isRecord(value) || typeof value.base !== 'string' || !DEFAULT_BRANCH_PATTERN.test(value.base)
     || typeof value.planPath !== 'string' || value.planPath !== `.harness/plans/${conversationId.toLowerCase()}.md`
-    || !optionalText(value.gitError, 4000) || typeof value.redoAvailable !== 'boolean') invalid(label)
+    || !optionalText(value.gitError, 4000)) invalid(label)
   const conversation = decodeCodingConversation(value.conversation)
   if (conversation.conversationId.toLowerCase() !== conversationId.toLowerCase()) invalid(label)
   let git: CodingGitState | null = null
@@ -448,7 +522,8 @@ export function decodeCodingState(value: unknown, conversationId: string): Codin
   return {
     conversation, base: value.base, planPath: value.planPath, git, gitError: value.gitError,
     latestCheckpoint: value.latestCheckpoint === null ? null : decodeCheckpoint(value.latestCheckpoint),
-    redoAvailable: value.redoAvailable, diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),
+    pendingRewind: decodePendingRewind(value.pendingRewind, label), buildRequested: decodeBuildRequest(value.buildRequested, label),
+    diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),
   }
 }
 
@@ -489,17 +564,33 @@ export function decodeCodingDiff(value: unknown): CodingDiff {
   }
 }
 
-export type CheckpointDiff = { checkpoint: CodingCheckpoint; from: string | null; diff: string; truncated: boolean }
+/**
+ * What a checkpoint diff compares against: `parent` (a turn commit or milestone against the branch
+ * tip before it, so the whole turn, matching its stats), `previous` (a step or sync against the
+ * checkpoint before it), `checkpoint` (an explicitly chosen one) or `none` (the branch start).
+ */
+export type CheckpointDiffBase = 'parent' | 'previous' | 'checkpoint' | 'none'
 
-export function decodeCheckpointDiff(value: unknown, checkpointId: string): CheckpointDiff {
-  if (!isRecord(value) || !optionalId(value.from) || typeof value.diff !== 'string' || typeof value.truncated !== 'boolean')
-    invalid('The checkpoint diff')
-  const checkpoint = decodeCheckpoint(value.checkpoint)
-  if (checkpoint.id !== checkpointId) invalid('The checkpoint diff')
-  return { checkpoint, from: value.from, diff: value.diff, truncated: value.truncated }
+export type CheckpointDiff = {
+  checkpoint: CodingCheckpoint
+  base: CheckpointDiffBase
+  from: string | null
+  fromCommit: string | null
+  diff: string
+  truncated: boolean
 }
 
-export type RewindScope = 'files' | 'files_and_conversation'
+export function decodeCheckpointDiff(value: unknown, checkpointId: string): CheckpointDiff {
+  const label = 'The checkpoint diff'
+  if (!isRecord(value) || !oneOf(['parent', 'previous', 'checkpoint', 'none'] as const, value.base) || !optionalId(value.from)
+    || !(value.fromCommit === null || isSha(value.fromCommit)) || typeof value.diff !== 'string' || typeof value.truncated !== 'boolean'
+    || (value.from === null) !== (value.base === 'parent' || value.base === 'none')
+    || (value.fromCommit === null) !== (value.base === 'none')) invalid(label)
+  const checkpoint = decodeCheckpoint(value.checkpoint)
+  if (checkpoint.id !== checkpointId) invalid(label)
+  return { checkpoint, base: value.base, from: value.from, fromCommit: value.fromCommit as string | null, diff: value.diff,
+    truncated: value.truncated }
+}
 
 export type RewindOutcome = {
   rewindId: string
@@ -533,13 +624,19 @@ export function decodeRedoOutcome(value: unknown): { rewindId: string; state: 'r
 
 export type FileEntryType = 'directory' | 'file' | 'symlink' | 'submodule'
 export type FileEntry = { name: string; type: FileEntryType; mode: string; size: number | null }
-export type FileListing = { commit: string; path: string; entries: FileEntry[]; truncated: boolean }
+/** `commit` is null for the live working tree (no commit holds that state). */
+export type FileListing = { commit: string | null; path: string; entries: FileEntry[]; truncated: boolean }
+
+/** What the files API reads: a branch or commit, or a conversation's live working tree. */
+export type FileSource = { ref: string } | { worktree: string }
 
 const entryTypes = ['directory', 'file', 'symlink', 'submodule'] as const
 
-export function decodeFileListing(value: unknown, path: string): FileListing {
+const sourceCommit = (value: unknown, source: FileSource) => 'worktree' in source ? value === null : isSha(value)
+
+export function decodeFileListing(value: unknown, path: string, source: FileSource): FileListing {
   const label = 'The file listing'
-  if (!isRecord(value) || !isSha(value.commit) || value.path !== path || typeof value.truncated !== 'boolean'
+  if (!isRecord(value) || !sourceCommit(value.commit, source) || value.path !== path || typeof value.truncated !== 'boolean'
     || !Array.isArray(value.entries) || value.entries.length > 1000) invalid(label)
   const entries = list(value.entries, entry => {
     if (!isRecord(entry) || !isText(entry.name, 4096) || entry.name.includes('/') || !oneOf(entryTypes, entry.type)
@@ -547,16 +644,17 @@ export function decodeFileListing(value: unknown, path: string): FileListing {
       invalid(label)
     return { name: entry.name, type: entry.type, mode: entry.mode, size: entry.size }
   }, label, entry => entry.name)
-  return { commit: value.commit, path: value.path, entries, truncated: value.truncated }
+  return { commit: value.commit as string | null, path: value.path, entries, truncated: value.truncated }
 }
 
-export type FileContent = { commit: string; path: string; size: number; binary: boolean; content: string | null; truncated: boolean }
+export type FileContent = { commit: string | null; path: string; size: number; binary: boolean; content: string | null; truncated: boolean }
 
-export function decodeFileContent(value: unknown, path: string): FileContent {
-  if (!isRecord(value) || !isSha(value.commit) || value.path !== path || !isCount(value.size) || typeof value.binary !== 'boolean'
+export function decodeFileContent(value: unknown, path: string, source: FileSource): FileContent {
+  if (!isRecord(value) || !sourceCommit(value.commit, source) || value.path !== path || !isCount(value.size) || typeof value.binary !== 'boolean'
     || !(value.content === null ? value.binary : typeof value.content === 'string' && !value.binary)
     || typeof value.truncated !== 'boolean') invalid('The file')
-  return { commit: value.commit, path: value.path, size: value.size, binary: value.binary, content: value.content as string | null, truncated: value.truncated }
+  return { commit: value.commit as string | null, path: value.path, size: value.size, binary: value.binary,
+    content: value.content as string | null, truncated: value.truncated }
 }
 
 export type StorageMeasurement = {
@@ -725,6 +823,12 @@ export function decodeUpstreamSync(value: unknown): UpstreamSyncResult {
 
 export type PullRequestError = { code: string; message: string | null }
 
+export const checkStates = ['pending', 'success', 'failure', 'neutral', 'none', 'unavailable'] as const
+export type CheckState = typeof checkStates[number]
+
+/** CI results of the pull request's head commit (commit statuses and check runs); null until read for it. */
+export type PullRequestChecks = { state: CheckState; total: number; failed: number; partial: boolean }
+
 export type PullRequest = {
   conversationId: string
   projectId: string
@@ -743,9 +847,17 @@ export type PullRequest = {
   pushError: PullRequestError | null
   pollError: PullRequestError | null
   mergeSettled: boolean
+  checks: PullRequestChecks | null
 }
 
-const pullRequestUrl = /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/\d+$/
+function decodeChecks(value: unknown): PullRequestChecks | null {
+  if (value === null) return null
+  if (!isRecord(value) || !oneOf(checkStates, value.state) || !isCount(value.total) || !isCount(value.failed)
+    || value.failed > value.total || typeof value.partial !== 'boolean'
+    || (value.state === 'failure') !== (value.failed > 0) || (value.state === 'none' || value.state === 'unavailable') !== (value.total === 0)
+    || (value.state === 'unavailable' && !value.partial)) invalid('The pull request')
+  return { state: value.state, total: value.total, failed: value.failed, partial: value.partial }
+}
 
 function decodePullRequestError(value: unknown): PullRequestError | null {
   if (value === null) return null
@@ -773,7 +885,7 @@ export function decodePullRequest(value: unknown, conversationId: string): PullR
     closedAt: value.closedAt, pushedCommit: value.pushedCommit as string | null, pushedAt: value.pushedAt,
     forcedAt: value.forcedAt, pendingCommit: value.pendingCommit as string | null,
     pushError: decodePullRequestError(value.pushError), pollError: decodePullRequestError(value.pollError),
-    mergeSettled: value.mergeSettled,
+    mergeSettled: value.mergeSettled, checks: decodeChecks(value.checks),
   }
 }
 
@@ -795,15 +907,18 @@ export function decodePullRequestOpened(value: unknown, conversationId: string):
 // Paths ---------------------------------------------------------------------------------------
 
 const segment = encodeURIComponent
+const sourceQuery = (source: FileSource) =>
+  'worktree' in source ? `ref=worktree&conversationId=${segment(source.worktree)}` : `ref=${segment(source.ref)}`
 
 export const codingPaths = {
   projects: '/api/projects',
   project: (projectId: string) => `/api/projects/${segment(projectId)}`,
   conversations: (projectId: string) => `/api/projects/${segment(projectId)}/conversations`,
-  files: (projectId: string, path: string, ref: string) =>
-    `/api/projects/${segment(projectId)}/files?path=${segment(path)}&ref=${segment(ref)}`,
-  file: (projectId: string, path: string, ref: string) =>
-    `/api/projects/${segment(projectId)}/file?path=${segment(path)}&ref=${segment(ref)}`,
+  files: (projectId: string, path: string, source: FileSource) =>
+    `/api/projects/${segment(projectId)}/files?path=${segment(path)}&${sourceQuery(source)}`,
+  file: (projectId: string, path: string, source: FileSource) =>
+    `/api/projects/${segment(projectId)}/file?path=${segment(path)}&${sourceQuery(source)}`,
+  defaultBranch: (projectId: string) => `/api/projects/${segment(projectId)}/default-branch`,
   storage: (projectId: string, refresh = false) => `/api/projects/${segment(projectId)}/storage${refresh ? '?refresh=true' : ''}`,
   upstream: (projectId: string) => `/api/projects/${segment(projectId)}/upstream`,
   upstreamSync: (projectId: string) => `/api/projects/${segment(projectId)}/upstream/sync`,

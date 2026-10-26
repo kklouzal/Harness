@@ -341,6 +341,10 @@ internal sealed record CodingRewind(
     int? VisibleThroughRunSequence, string SafetyRef, string SafetyCommit, string PreviousTip, string? ResetTip,
     int RestoredPaths, string State, DateTime CreatedAt);
 
+/// <summary>The redoable user rewind as the UI names it (API <c>pendingRewind</c>).</summary>
+internal sealed record CodingPendingRewind(Guid RewindId, string Scope, Guid CheckpointId, int Sequence, int RestoredFileCount,
+    DateTime CreatedAt);
+
 internal sealed record CodingDiagnostic(
     Guid Id, Guid ProjectId, Guid? ConversationId, Guid? RunId, string Kind, string Code, string Message,
     int Occurrences, DateTime CreatedAt, DateTime LastSeenAt);
@@ -1162,6 +1166,49 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadRewind(reader, 0) : null;
+    }
+
+    /// <summary>
+    /// The redoable user rewind (as <see cref="RedoableRewindAsync"/>) with its checkpoint's sequence,
+    /// for the API and the conversation state stream: what the pending-rewind banner names.
+    /// </summary>
+    internal static async Task<CodingPendingRewind?> PendingRewindAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT w.id, w.scope, w.checkpoint_id, k.sequence, w.restored_paths, w.created_at
+            FROM coding_rewinds w JOIN coding_checkpoints k ON k.id = w.checkpoint_id
+            WHERE {RedoableSql}
+            ORDER BY w.created_at DESC LIMIT 1;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new(reader.GetGuid(0), reader.GetString(1), reader.GetGuid(2), reader.GetInt32(3), reader.GetInt32(4), reader.GetDateTime(5))
+            : null;
+    }
+
+    /// <summary>
+    /// The pending <c>ask_user</c> question with intent <c>request_build_mode</c> of a coding
+    /// conversation in Plan mode (its tool execution ID), or null. The executed arguments are
+    /// re-parsed like every question projection, so an unparsable row never claims the intent.
+    /// </summary>
+    internal static async Task<Guid?> BuildRequestAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT te.id, te.provider_arguments_json
+            FROM pending_user_questions q
+            JOIN tool_executions te ON te.id = q.tool_execution_id
+            JOIN coding_conversations cc ON cc.conversation_id = q.conversation_id AND cc.mode = 'plan'
+            WHERE q.conversation_id = @conversation AND te.provider_tool_name = 'ask_user' AND te.status = 'succeeded';
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken) || reader.IsDBNull(1)) return null;
+        return AskUserTool.TryParseArguments(reader.GetString(1), out var arguments, out _)
+               && arguments!.Intent == AskUserTool.RequestBuildModeIntent
+            ? reader.GetGuid(0) : null;
     }
 
     internal static async Task<bool> MarkRedoneAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId,

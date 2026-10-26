@@ -1,5 +1,6 @@
 import type {
-  BranchStatus, CodingCheckpoint, CodingMode, CodingSnapshot, FileEntry, PullRequest, RewindOutcome, StorageKind, StorageReport,
+  BranchStatus, CheckpointDiffBase, CodingCheckpoint, CodingMode, CodingSnapshot, FileEntry, PendingRewindView, PullRequest,
+  PullRequestChecks, StorageKind, StorageReport,
 } from './codingApi.ts'
 
 // Pure presentation and state rules of the Coding UI, kept out of the components so they are
@@ -72,7 +73,7 @@ export const changeSummary = (item: { filesChanged: number; insertions: number; 
 export type Tone = 'neutral' | 'positive' | 'info' | 'warning' | 'danger' | 'merged'
 
 /** The rail badge for a branch: its status, refined by its pull request when one is known. */
-export function branchStatusPresentation(status: BranchStatus, pullRequest: PullRequest | null): { label: string; tone: Tone } {
+export function branchStatusPresentation(status: BranchStatus, pullRequest: Pick<PullRequest, 'state' | 'number'> | null): { label: string; tone: Tone } {
   if (status === 'merged' || pullRequest?.state === 'merged') return { label: 'Merged', tone: 'merged' }
   if (status === 'abandoned') return { label: 'Abandoned', tone: 'neutral' }
   if (pullRequest?.state === 'open') return { label: `PR #${pullRequest.number} open`, tone: 'positive' }
@@ -89,6 +90,32 @@ export function pullRequestPresentation(pullRequest: PullRequest): { label: stri
     case 'closed': return { label: `#${pullRequest.number} Closed`, tone: 'warning',
       detail: 'Closed without merging. Opening it again creates a new pull request for this branch.' }
     case null: return { label: 'Not opened', tone: 'warning', detail: 'The branch was not pushed yet.' }
+  }
+}
+
+/** The checks chip of an open pull request: CI of its head commit (commit statuses and check runs). */
+export function checksPresentation(checks: PullRequestChecks): { label: string; tone: Tone; detail: string } {
+  const partial = checks.partial
+    ? ' Some results are not shown: the token may not read check runs (fine-grained tokens cannot) or commit statuses.' : ''
+  const count = `${checks.total} ${checks.total === 1 ? 'check' : 'checks'}`
+  switch (checks.state) {
+    case 'success': return { label: 'Checks passed', tone: 'positive', detail: `All ${count} passed.${partial}` }
+    case 'failure': return { label: `${checks.failed} failing`, tone: 'danger', detail: `${checks.failed} of ${count} failed.${partial}` }
+    case 'pending': return { label: 'Checks running', tone: 'info', detail: `${count}; some have not finished yet.${partial}` }
+    case 'neutral': return { label: 'Checks neutral', tone: 'neutral', detail: `${count}, none passed or failed (skipped or neutral).${partial}` }
+    case 'none': return { label: 'No checks', tone: 'neutral', detail: `GitHub reports no checks for the latest commit.${partial}` }
+    case 'unavailable': return { label: 'Checks unavailable', tone: 'warning',
+      detail: 'The token may read neither check runs nor commit statuses. A fine-grained token needs Commit statuses: Read; check runs need a classic token.' }
+  }
+}
+
+/** The caption above a checkpoint's diff, by what it compares against (CheckpointDiffBase). */
+export function checkpointDiffCaption(base: CheckpointDiffBase, kind: CodingCheckpoint['kind'], fromSequence: number | null): string {
+  switch (base) {
+    case 'parent': return kind === 'turn' ? 'Changes in this turn' : 'Changes in this milestone'
+    case 'previous': return 'Changes since the previous checkpoint'
+    case 'checkpoint': return fromSequence === null ? 'Changes since the chosen checkpoint' : `Changes since checkpoint #${fromSequence}`
+    case 'none': return 'Changes in this checkpoint'
   }
 }
 
@@ -139,23 +166,12 @@ export function modeSwitchReducer(state: ModeSwitch, event: ModeSwitchEvent): Mo
 
 // Rewind --------------------------------------------------------------------------------------
 
-/** A rewind made in this tab, shown until a turn is admitted (the snapshot's redo flag clears) or redone. */
-export type PendingRewind = { conversationId: string; outcome: RewindOutcome | null }
-
-/** Keeps the in-tab rewind details while the server still reports a redoable rewind. */
-export function reconcilePendingRewind(local: PendingRewind | null, conversationId: string, redoAvailable: boolean): PendingRewind | null {
-  if (!redoAvailable) return null
-  if (local?.conversationId === conversationId) return local
-  return { conversationId, outcome: null }
-}
-
-export function rewindSummary(pending: PendingRewind): string {
-  const outcome = pending.outcome
-  if (!outcome) return 'This conversation’s files were rewound. Redo restores them as they were before the rewind.'
-  const files = `${outcome.restoredFiles.length} ${outcome.restoredFiles.length === 1 ? 'file' : 'files'} restored`
-  return outcome.conversationHiddenAtNextMessage
-    ? `Files rewound to checkpoint #${outcome.checkpoint.sequence} (${files}). The later messages are hidden when you send your next message; until then you can redo.`
-    : `Files rewound to checkpoint #${outcome.checkpoint.sequence} (${files}). The transcript is kept, and the agent is told the files changed.`
+/** The pending-rewind banner, from the server's record of the rewind (so it survives reloads). */
+export function rewindSummary(rewind: PendingRewindView): string {
+  const files = `${rewind.restoredFileCount} ${rewind.restoredFileCount === 1 ? 'file' : 'files'} restored`
+  return rewind.scope === 'files_and_conversation'
+    ? `Files and conversation rewound to checkpoint #${rewind.sequence} (${files}). The later messages are hidden when you send your next message; until then you can redo.`
+    : `Files rewound to checkpoint #${rewind.sequence} (${files}). The transcript is kept, and the agent is told the files changed.`
 }
 
 // Storage -------------------------------------------------------------------------------------

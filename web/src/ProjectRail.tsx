@@ -1,10 +1,9 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Agent } from './appTypes.ts'
-import type { CodingConversation, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
+import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
 import { aheadBehindLabel, branchStatusPresentation } from './codingModel.ts'
-import { codingRowKey, createCodingRowLoader, type CodingProjects, type CodingRowDetails } from './codingHooks.ts'
-import type { ContentLoader } from './contentLoader.ts'
-import { CountBadge, useLoadedContent, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import type { CodingProjects } from './codingHooks.ts'
+import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { Icon } from './icons.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 
@@ -37,13 +36,6 @@ export const ProjectRail = memo(function ProjectRail({
 }: ProjectRailProps) {
   const { projects, conversations, upstreams, reloadProjects, reloadConversations, reloadUpstream } = coding
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-  // Owned by the mounted rail: an effect creates and disposes it (also across StrictMode's remount).
-  const [rowLoader, setRowLoader] = useState<ContentLoader<CodingRowDetails> | null>(null)
-  useEffect(() => {
-    const loader = createCodingRowLoader()
-    setRowLoader(loader)
-    return () => loader.dispose()
-  }, [])
   const selectedProjectId = selected?.snapshot.projectId ?? null
   const revealId = revealProjectId ?? selectedProjectId
   const items = projects?.status === 'loaded' ? projects.value : []
@@ -60,8 +52,10 @@ export const ProjectRail = memo(function ProjectRail({
       if (!upstreams[projectId]) reloadUpstream(projectId)
     }
   }, [conversations, expanded, reloadConversations, reloadUpstream, upstreams])
-  // The selected branch's list row follows its snapshot (mode, new checkpoints, status).
-  const selectedKey = selected ? `${selected.snapshot.modeRevision}|${selected.snapshot.checkpointCount}|${selected.snapshot.worktreeState}` : null
+  // The project's rows follow the selected conversation's snapshot: its mode, checkpoints and
+  // rewinds, and the default branch commit (a fast-forward of main changes every row's counts).
+  const selectedKey = selected ? [selected.snapshot.modeRevision, selected.snapshot.checkpointCount, selected.snapshot.worktreeState,
+    selected.snapshot.pendingRewind?.rewindId ?? '', selected.snapshot.mainCommit ?? ''].join('|') : null
   const followed = useRef<{ projectId: string; key: string } | null>(null)
   useEffect(() => {
     if (!selectedProjectId || selectedKey === null) return
@@ -135,7 +129,6 @@ export const ProjectRail = memo(function ProjectRail({
                 conversation={conversation}
                 key={conversation.conversationId}
                 live={conversation.conversationId === selectedConversationId ? selected : null}
-                loader={rowLoader}
                 open={() => openConversation(conversation)}
                 selected={conversation.conversationId === selectedConversationId}
               />)}
@@ -152,22 +145,18 @@ export const ProjectRail = memo(function ProjectRail({
   )
 })
 
-function CodingConversationRow({ conversation, agentName, base, selected, live, loader, open }: {
-  conversation: CodingConversation
+function CodingConversationRow({ conversation, agentName, base, selected, live, open }: {
+  conversation: CodingConversationRow
   agentName: string | null
   base: string
   selected: boolean
   live: ProjectRailProps['selected']
-  loader: ContentLoader<CodingRowDetails> | null
   open: () => void
 }) {
-  // Rows other than the selected one read their branch details once per activity change.
-  const key = live || conversation.status !== 'active' ? null : codingRowKey(conversation)
-  const loaded = useLoadedContent(loader, key)
-  useEffect(() => { if (key !== null) loader?.request(key) }, [key, loader])
-  const details = loaded?.status === 'loaded' ? loaded.value : null
-  const ahead = live?.state?.git ? { ahead: live.state.git.ahead, behind: live.state.git.behind } : details
-  const pullRequest = live ? live.pullRequest : details && details.pullRequest !== 'unavailable' ? details.pullRequest : null
+  // The selected row shows its live state; the others show what the list read reported.
+  const ahead = live?.state?.git ? { ahead: live.state.git.ahead, behind: live.state.git.behind }
+    : conversation.ahead !== null && conversation.behind !== null ? { ahead: conversation.ahead, behind: conversation.behind } : null
+  const pullRequest = live?.pullRequest ?? conversation.pullRequest
   const status = branchStatusPresentation(conversation.status, pullRequest)
   const mode = live ? live.mode : conversation.mode
   return (

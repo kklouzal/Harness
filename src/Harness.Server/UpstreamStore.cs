@@ -66,7 +66,8 @@ internal sealed record UpstreamPullRequestRecord(
     string? PollError,
     DateTime? MergeSettledAt,
     DateTime CreatedAt,
-    DateTime UpdatedAt);
+    DateTime UpdatedAt,
+    string? ChecksJson = null);
 
 internal enum UpstreamSaveStatus { Saved, Conflict, RepositoryChangeBlocked }
 
@@ -170,6 +171,9 @@ internal sealed class UpstreamStore(IConfiguration configuration)
             CHECK (state = 'merged' OR merge_settled_at IS NULL),
             CHECK ((lease_id IS NULL) = (lease_expires_at IS NULL))
         );
+        -- The latest CI summary of the pull request's head commit (UpstreamService.PullRequestChecks).
+        ALTER TABLE project_pull_requests ADD COLUMN IF NOT EXISTS checks jsonb
+            CHECK (checks IS NULL OR (jsonb_typeof(checks) = 'object' AND octet_length(checks::text) <= 4096));
         CREATE INDEX IF NOT EXISTS project_pull_requests_due_idx ON project_pull_requests(next_poll_at)
             WHERE next_poll_at IS NOT NULL;
         CREATE INDEX IF NOT EXISTS project_pull_requests_push_due_idx ON project_pull_requests(next_push_at)
@@ -187,7 +191,7 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         conversation_id, project_id, owner_user_id, remote_branch, link_url, pushed_commit, pushed_at, forced_at,
         pending_commit, pending_rewritten, next_push_at, push_error_code, push_error, number, html_url, state,
         head_commit, merge_commit, merged_at, closed_at, etag, next_poll_at, last_polled_at, poll_error_code,
-        poll_error, merge_settled_at, created_at, updated_at
+        poll_error, merge_settled_at, created_at, updated_at, checks::text
         """;
 
     internal async Task<UpstreamSettings?> GetAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
@@ -335,6 +339,24 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         return await reader.ReadAsync(cancellationToken) ? ReadPullRequest(reader) : null;
     }
 
+    /// <summary>The project's conversations that have a GitHub pull request: number, state and link, by conversation.</summary>
+    internal async Task<IReadOnlyDictionary<Guid, (int Number, string State, string Url)>> ListPullRequestSummariesAsync(
+        Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT conversation_id, number, state, html_url FROM project_pull_requests
+            WHERE project_id=@project AND owner_user_id=@owner AND number IS NOT NULL
+            """, connection);
+        command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        var summaries = new Dictionary<Guid, (int, string, string)>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            summaries[reader.GetGuid(0)] = (reader.GetInt32(1), reader.GetString(2), reader.GetString(3));
+        return summaries;
+    }
+
     /// <summary>The conversation's branch record, created on first use. A different pushed branch name is kept.</summary>
     internal async Task<UpstreamPullRequestRecord> EnsurePullRequestAsync(Guid ownerUserId, Guid projectId,
         Guid conversationId, string remoteBranch, CancellationToken cancellationToken)
@@ -440,6 +462,18 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         command.Parameters.Add(Text("code", errorCode));
         command.Parameters.Add(Text("error", Bounded(error)));
         command.Parameters.Add(Time("next_poll", nextPollAt));
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    /// <summary>Stores the head commit's CI summary (serialized by the upstream service).</summary>
+    internal async Task RecordChecksAsync(Guid conversationId, string checksJson, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE project_pull_requests SET checks=@checks::jsonb, updated_at=clock_timestamp() WHERE conversation_id=@conversation
+            """, connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("checks", checksJson);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -588,7 +622,7 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         reader.IsDBNull(13) ? null : reader.GetInt32(13), NullableText(reader, 14), NullableText(reader, 15),
         NullableText(reader, 16), NullableText(reader, 17), NullableTime(reader, 18), NullableTime(reader, 19),
         NullableText(reader, 20), NullableTime(reader, 21), NullableTime(reader, 22), NullableText(reader, 23),
-        NullableText(reader, 24), NullableTime(reader, 25), reader.GetDateTime(26), reader.GetDateTime(27));
+        NullableText(reader, 24), NullableTime(reader, 25), reader.GetDateTime(26), reader.GetDateTime(27), NullableText(reader, 28));
 
     private static string? NullableText(NpgsqlDataReader reader, int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
 

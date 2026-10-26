@@ -94,8 +94,9 @@ internal static class CodingOverlay
                 .Append("This conversation is in Plan mode: investigate and plan, but do not change the project. ")
                 .Append("file_edit and file_create work only under ").Append(PlanDirectory).Append("/; write the plan to ")
                 .Append(PlanPath(codingConversationId)).Append(". git_checkpoint and git_sync are refused. exec runs with the worktree ")
-                .Append("read-only (only .harness/plans, .home and .tmp are writable). When the plan is ready, call ask_user to ask ")
-                .Append("the user to switch to Build mode (the Plan/Build toggle or /build).\n");
+                .Append("read-only (only .harness/plans, .home and .tmp are writable). When the plan is ready, call ask_user with ")
+                .Append("intent request_build_mode to ask the user to switch to Build mode (they get a Switch to Build control; ")
+                .Append("the Plan/Build toggle and /build also switch).\n");
         else if (modeDue)
             builder.Append("[Harness coding notice: Build mode]\n")
                 .Append("This conversation is now in Build mode: you may change files, run commands with write access and use ")
@@ -214,10 +215,10 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
                 when operation.Paths.Count > 0 && operation.Paths.All(path => IsPlanPath(path.Path, subject.WorkspaceRoot)) => null,
             FileTools.EditName or FileTools.CreateName =>
                 $"{operation.ToolName} was not run: this conversation is in Plan mode, where files change only under {CodingOverlay.PlanDirectory}/. " +
-                $"Write the plan to {plan}, then ask the user (ask_user) to switch to Build mode to make this change.",
+                $"Write the plan to {plan}, then ask the user to switch to Build mode (ask_user with intent request_build_mode) to make this change.",
             GitTools.CheckpointName or GitTools.SyncName =>
                 $"{operation.ToolName} was not run: this conversation is in Plan mode, which does not change the branch or files. " +
-                "Ask the user (ask_user) to switch to Build mode first; git_inspect still works.",
+                "Ask the user to switch to Build mode first (ask_user with intent request_build_mode); git_inspect still works.",
             _ => null
         };
         return error is null

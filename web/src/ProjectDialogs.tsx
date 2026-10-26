@@ -2,7 +2,7 @@ import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'reac
 import { api, jsonRequest } from './appApi.ts'
 import type { Agent } from './appTypes.ts'
 import {
-  codingConversationBody, codingPaths, decodeCodingConversationCreated, decodeProject, decodeProjectCreated, decodeStorageReport,
+  codingConversationBody, codingPaths, decodeCodingConversationCreated, defaultBranchBody, decodeProject, decodeProjectCreated, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, MAX_CODING_TITLE_LENGTH, MAX_IMPORT_PATH_LENGTH, MAX_PROJECT_NAME_LENGTH,
   projectCreateBody, projectSettingsDraft, projectUpdateBody, upstreamDraft, upstreamRequestBody,
   type CodingCheckpoint, type CodingConversationCreated, type CodingProject, type ProjectCreated, type ProjectDraft,
@@ -105,7 +105,7 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, close }: 
         <label>Default branch
           <input disabled={busy} maxLength={63} onChange={event => set({ defaultBranch: event.target.value })} spellCheck={false}
             value={draft.defaultBranch} /></label>
-        <small>The read-only mirror that conversations branch from. It cannot be changed later.</small>
+        <small>The branch conversations start from; Harness never commits to it. A project without a GitHub upstream can rename it later in its settings.</small>
       </details>}
       {error && <p className="error" role="alert">{error}</p>}
     </form>
@@ -250,7 +250,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
     </div>
     <div aria-labelledby={`${baseId}-${tab}`} className="dialog-tab-panel" id={`${baseId}-panel`} role="tabpanel">
       {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={() => openRules(project)} project={project}
-        providers={providers} saving={saving} setDraft={setDraft} />}
+        providers={providers} saved={saved} saving={saving} setDraft={setDraft} upstream={upstream} />}
       {tab === 'github' && <UpstreamSettings changed={upstreamChanged} project={project} reload={reloadUpstream} upstream={upstream} />}
       {tab === 'storage' && <StorageSettings draft={draft} project={project} saving={saving} setDraft={setDraft} />}
       {tab === 'project' && <DeleteProject deleted={() => { deleted(project.id); close() }} project={project} />}
@@ -258,7 +258,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
   </Dialog>
 }
 
-function GeneralSettings({ project, agents, providers, draft, setDraft, saving, openRules }: {
+function GeneralSettings({ project, agents, providers, draft, setDraft, saving, openRules, upstream, saved }: {
   project: CodingProject
   agents: readonly Agent[]
   providers: readonly ProviderRecord[]
@@ -266,6 +266,8 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
   setDraft: (draft: ProjectSettingsDraft) => void
   saving: boolean
   openRules: () => void
+  upstream: Loadable<UpstreamView> | undefined
+  saved: (project: CodingProject) => void
 }) {
   const [catalog, setCatalog] = useState<Loadable<ProviderModelCatalog> | null>(null)
   const providerId = draft.defaultProviderId
@@ -286,7 +288,7 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
   return <fieldset className="dialog-form plain" disabled={saving}>
     <label>Name<input data-autofocus maxLength={MAX_PROJECT_NAME_LENGTH} onChange={event => set({ name: event.target.value })} required value={draft.name} /></label>
     <div className="dialog-facts">
-      <p><Icon name="branch" /><span>Default branch <code>{project.defaultBranch}</code>: a read-only mirror, set when the project was created.</span></p>
+      <DefaultBranch project={project} saved={saved} upstream={upstream} />
       <p><Icon name="folder" /><span>Stored on: {storageKindLabel[project.storageKind]}.</span></p>
     </div>
     <label>Default agent
@@ -320,6 +322,55 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
       <button className="secondary-button" onClick={openRules} type="button">Open in Settings → Rules</button>
     </div>
   </fieldset>
+}
+
+/**
+ * The default branch, which conversations branch from and Harness never commits to. A local-only
+ * project can rename it (refused by the server while a conversation is busy); with a GitHub
+ * upstream it mirrors the repository's default branch and is renamed on GitHub.
+ */
+function DefaultBranch({ project, upstream, saved }: {
+  project: CodingProject
+  upstream: Loadable<UpstreamView> | undefined
+  saved: (project: CodingProject) => void
+}) {
+  const [name, setName] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const mirrored = upstream?.status === 'loaded' && upstream.value.configured
+  const known = upstream?.status === 'loaded'
+  async function rename() {
+    setError(null)
+    let body: ReturnType<typeof defaultBranchBody>
+    try { body = defaultBranchBody(name ?? '', project.revision) } catch (failure) { setError(failureText(failure, 'Check the name.')); return }
+    setBusy(true)
+    try {
+      saved(decodeProject(await api<unknown>(codingPaths.defaultBranch(project.id), jsonRequest(body, 'PUT'))))
+      setName(null)
+    } catch (failure) {
+      setError(failureText(failure, 'The default branch was not renamed.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+  if (name === null) return <p><Icon name="branch" /><span>Default branch <code>{project.defaultBranch}</code>{mirrored
+    ? ': a read-only mirror of the GitHub repository’s default branch; rename it on GitHub.'
+    : ': conversations branch from it; Harness never commits to it.'}
+    {known && !mirrored && <> <button className="ghost-button inline-rename" disabled={project.state !== 'ready'} onClick={() => setName(project.defaultBranch)}
+      type="button">Rename</button></>}</span></p>
+  return <div className="default-branch-rename">
+    <label>New default branch name
+      <input data-autofocus disabled={busy} maxLength={63} onChange={event => setName(event.target.value)}
+        spellCheck={false} value={name} /></label>
+    <small>Renames <code>{project.defaultBranch}</code> in the repository. Every conversation compares against the new name from its next
+      turn; it is refused while a conversation is working.</small>
+    <div className="dialog-actions">
+      <button className="secondary-button" disabled={busy} onClick={() => { setName(null); setError(null) }} type="button">Cancel</button>
+      <button className="primary-button" disabled={busy || name.trim() === project.defaultBranch} onClick={() => void rename()}
+        type="button">{busy ? 'Renaming…' : 'Rename branch'}</button>
+    </div>
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>
 }
 
 function UpstreamSettings({ project, upstream, changed, reload }: {

@@ -4,7 +4,7 @@ import {
   codingPaths, decodeFileContent, type CodingDiagnostic, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
 } from './codingApi.ts'
-import { aheadBehindLabel, pullRequestPresentation, type ModeSwitch } from './codingModel.ts'
+import { aheadBehindLabel, checksPresentation, pullRequestPresentation, type ModeSwitch } from './codingModel.ts'
 import { failureText, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { MessageBody } from './messageBody.ts'
@@ -180,17 +180,23 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, op
     {dialog && confirm}
   </>
   const presentation = pullRequestPresentation(known)
+  // CI of the head commit, for an open pull request (a merged or closed one's checks no longer matter here).
+  const checks = known.state === 'open' && known.checks ? checksPresentation(known.checks) : null
   return <div className="pr-control">
     <button aria-controls={detailsId} aria-expanded={detailsOpen} className={`pr-chip tone-${presentation.tone}`}
       onClick={() => setDetailsOpen(open => !open)} type="button">
       <Icon name="pullRequest" /><span>PR {presentation.label}</span>
       {(known.pushError || known.pollError) && <Icon className="pr-chip-warning" name="warning" />}
     </button>
+    {checks && <span className={`tone-badge tone-${checks.tone} pr-checks`} title={checks.detail}>
+      {checks.label}<span className="visually-hidden">. {checks.detail}</span>
+    </span>}
     {detailsOpen && <div className="pr-popover" id={detailsId} onKeyDown={event => { if (event.key === 'Escape') setDetailsOpen(false) }}>
       <p className="pr-popover-title"><strong>Pull request #{known.number}</strong> · {repository}</p>
       <p>{presentation.detail}</p>
       <dl className="pr-facts">
         <div><dt>Branch on GitHub</dt><dd><code>{known.remoteBranch}</code></dd></div>
+        {checks && <div><dt>Checks</dt><dd>{checks.detail}</dd></div>}
         {known.pushedAt && <div><dt>Last push</dt><dd><time dateTime={known.pushedAt}>{new Date(known.pushedAt).toLocaleString()}</time>
           {known.pushedCommit && <> · <code>{known.pushedCommit.slice(0, 10)}</code></>}</dd></div>}
       </dl>
@@ -259,8 +265,8 @@ function PlanDialog({ project, branch, planPath, close }: { project: CodingProje
     if (!planPath) return
     const controller = new AbortController()
     setPlan({ status: 'loading' })
-    api<unknown>(codingPaths.file(project.id, planPath, branch), { signal: controller.signal })
-      .then(value => setPlan({ status: 'loaded', value: decodeFileContent(value, planPath) }))
+    api<unknown>(codingPaths.file(project.id, planPath, { ref: branch }), { signal: controller.signal })
+      .then(value => setPlan({ status: 'loaded', value: decodeFileContent(value, planPath, { ref: branch }) }))
       .catch(failure => {
         if (controller.signal.aborted) return
         setPlan(failure instanceof ApiError && failure.status === 404 ? { status: 'loaded', value: null }

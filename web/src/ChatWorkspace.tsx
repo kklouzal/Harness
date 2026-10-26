@@ -2663,6 +2663,24 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableConfirmConversationDeletion = useStableCallback(confirmConversationDeletion)
   const stableAnswerQuestion = useStableCallback(answerQuestion)
   const stableDismissQuestion = useStableCallback((executionId: string) => { void dismissQuestion(executionId) })
+  // A Plan-mode question asking to switch to Build (ask_user intent request_build_mode): one
+  // control switches the mode, then answers the question so the agent continues in Build mode.
+  const buildRequestId = selectedCoding?.buildRequested?.questionId ?? null
+  const [switchingToBuild, setSwitchingToBuild] = useState(false)
+  const switchToBuild = useStableCallback(async (questionId: string) => {
+    setSwitchingToBuild(true)
+    try {
+      if (await codingSession.setMode('build'))
+        answerQuestion(questionId, 'Switched to Build mode. Go ahead and make the planned changes.')
+    } finally {
+      setSwitchingToBuild(false)
+    }
+  })
+  const buildQuestionAction = useMemo(() => buildRequestId && codingSession.mode?.mode === 'plan' ? {
+    questionId: buildRequestId, label: 'Switch to Build', busy: switchingToBuild,
+    detail: 'Switches this conversation to Build mode and answers that you approve the plan.',
+    run: () => void switchToBuild(buildRequestId),
+  } : null, [buildRequestId, codingSession.mode?.mode, switchToBuild, switchingToBuild])
   const stablePostMessage = useStableCallback(postMessage)
   const stableSubmitComposer = useStableCallback(submitComposer)
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
@@ -3007,6 +3025,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               dismissQuestion={stableDismissQuestion}
               expandReasoningBlocks={expandReasoningBlocks}
               presentedQuestionIds={presentedQuestionIds}
+              questionAction={buildQuestionAction}
               questionByTerminalMessageId={questionByTerminalMessageId}
               queuedQuestionIds={queuedQuestionIds}
               reasoningContent={reasoningContent}
@@ -3145,7 +3164,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         projectId={selectedCoding.projectId}
         pullRequestOpen={codingSession.pullRequest?.value?.state === 'open'}
         redo={codingSession.redo}
-        refreshKey={`${selectedCoding.latestCheckpoint?.id ?? ''}|${selectedCoding.redoAvailable}|${codingSession.revision}`}
+        refreshKey={`${selectedCoding.latestCheckpoint?.id ?? ''}|${selectedCoding.pendingRewind?.rewindId ?? ''}|${codingSession.revision}`}
         rewind={codingSession.rewind}
         rewindAction={codingSession.action?.kind === 'rewind' || codingSession.action?.kind === 'redo' ? codingSession.action : null}
         runtime={codingRuntime}

@@ -105,7 +105,11 @@ public sealed class ToolSchemaParityTests
             """{"delay_seconds":60,"reason":"Check the remote result."}""",
             """{"wake_at_utc":"2099-01-01T00:00:00Z","reason":"Check the remote result."}"""
         ],
-        ["ask_user"] = ["""{"prompt":"Which scope?","choices":[{"label":"Test","description":"Only tests"},{"label":"None"}],"allow_multiple":true,"allow_custom_response":true}"""],
+        ["ask_user"] =
+        [
+            """{"prompt":"Which scope?","choices":[{"label":"Test","description":"Only tests"},{"label":"None"}],"allow_multiple":true,"allow_custom_response":true}""",
+            """{"prompt":"The plan is ready. Switch to Build mode?","choices":[{"label":"Switch to Build"},{"label":"Keep planning"}],"intent":"request_build_mode"}"""
+        ],
         ["subagent_create"] = ["""{"title":"Review parser","prompt":"Report edge cases."}"""],
         ["subagent_status"] = ["{}", $$"""{"subagent_id":"{{Id}}"}"""],
         ["subagent_cancel"] = [$$"""{"subagent_id":"{{Id}}"}"""],

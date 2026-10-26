@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  codingConversationBody, codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
+  codingConversationBody, codingPaths, decodeCheckpointDiff, defaultBranchBody, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
   decodeCodingSnapshot, decodeCodingState, decodeFileContent, decodeFileListing, decodeModeResult, decodeProject, decodeProjectCreated,
   decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
@@ -31,9 +31,12 @@ const diagnostic = (overrides: Record<string, unknown> = {}) => ({
 })
 const snapshot = (overrides: Record<string, unknown> = {}) => ({
   projectId: id(1), projectName: 'Harness', branch: 'harness/add-tests-0000', base: 'main', mode: 'plan', modeRevision: 2,
-  worktreeState: 'present', syncOperation: null, checkpointCount: 3, latestCheckpoint: checkpoint(3), redoAvailable: false,
-  diagnostics: [diagnostic()], ...overrides,
+  mainCommit: sha('a'), worktreeState: 'present', syncOperation: null, checkpointCount: 3, latestCheckpoint: checkpoint(3),
+  pendingRewind: null, buildRequested: null, diagnostics: [diagnostic()], ...overrides,
 })
+const row = (overrides: Record<string, unknown> = {}) => ({ ...branch(), ahead: 2, behind: 0, pullRequest: null, ...overrides })
+const pendingRewind = (overrides: Record<string, unknown> = {}) => ({ rewindId: id(400), scope: 'files_and_conversation',
+  checkpointId: id(103), sequence: 3, restoredFileCount: 2, createdAt: stamp, ...overrides })
 
 test('projects decode with their invariants', () => {
   assert.equal(decodeProjects([project(), project({ id: id(3), state: 'creating', mainCommit: null })]).length, 2)
@@ -85,11 +88,24 @@ test('project updates replace the editable settings at a revision', () => {
 })
 
 test('coding conversations must belong to the listed project', () => {
-  assert.equal(decodeCodingConversations([branch(), branch({ conversationId: id(11), status: 'merged', mode: 'plan' })], id(1)).length, 2)
-  assert.throws(() => decodeCodingConversations([branch({ projectId: id(9) })], id(1)))
+  assert.equal(decodeCodingConversations([row(), row({ conversationId: id(11), status: 'merged', mode: 'plan' })], id(1)).length, 2)
+  assert.throws(() => decodeCodingConversations([row({ projectId: id(9) })], id(1)))
   for (const change of [{ branchName: 'main' }, { status: 'deleted' }, { worktree: { state: 'gone', error: null } }, { mode: 'ask' },
     { syncOperation: 'cherry-pick' }, { modeRevision: 0 }, { baseCommit: 'abc' }])
-    assert.throws(() => decodeCodingConversations([branch(change)], id(1)), JSON.stringify(change))
+    assert.throws(() => decodeCodingConversations([row(change)], id(1)), JSON.stringify(change))
+})
+
+test('conversation rows carry ahead/behind and their pull request', () => {
+  const [listed, pending] = decodeCodingConversations([
+    row({ pullRequest: { number: 7, state: 'open', url: 'https://github.com/kklouzal/Harness/pull/7' } }),
+    row({ conversationId: id(11), ahead: null, behind: null }),
+  ], id(1))
+  assert.deepEqual([listed?.ahead, listed?.behind, listed?.pullRequest?.number], [2, 0, 7])
+  assert.deepEqual([pending?.ahead, pending?.pullRequest], [null, null])
+  for (const change of [{ ahead: null }, { behind: -1 }, { ahead: 1.5 }, { pullRequest: { number: 0, state: 'open', url: 'https://github.com/a/b/pull/0' } },
+    { pullRequest: { number: 1, state: 'draft', url: 'https://github.com/a/b/pull/1' } }, { pullRequest: { number: 1, state: 'open', url: 'https://example.com/pull/1' } }])
+    assert.throws(() => decodeCodingConversations([row(change)], id(1)), JSON.stringify(change))
+  assert.throws(() => decodeCodingConversations([branch()], id(1)), 'a row without its branch details')
   assert.deepEqual(codingConversationBody({ title: ' ', agentId: id(2), forkFromCheckpointId: null }),
     { title: null, agentId: id(2), forkFromCheckpointId: null })
   assert.throws(() => codingConversationBody({ title: '', agentId: '', forkFromCheckpointId: null }), /agent/)
@@ -100,8 +116,12 @@ test('the snapshot coding section is strict and bounded', () => {
   assert.equal(isCodingSnapshot(snapshot({ checkpointCount: 0, latestCheckpoint: null })), true)
   for (const change of [{ checkpointCount: 0 }, { latestCheckpoint: null }, { diagnostics: Array.from({ length: 11 }, (_, n) => diagnostic({ id: id(300 + n) })) },
     { diagnostics: [diagnostic({ kind: 'unknown' })] }, { diagnostics: [diagnostic({ code: 'Bad-Code' })] }, { mode: 'Plan' },
-    { worktreeState: 'deleted' }, { branch: 'main' }])
+    { worktreeState: 'deleted' }, { branch: 'main' }, { mainCommit: 'main' }, { pendingRewind: pendingRewind({ scope: 'all' }) },
+    { pendingRewind: pendingRewind({ sequence: 0 }) }, { buildRequested: { questionId: 'q' } }, { redoAvailable: true, pendingRewind: undefined }])
     assert.equal(isCodingSnapshot(snapshot(change)), false, JSON.stringify(change))
+  const rewound = decodeCodingSnapshot(snapshot({ pendingRewind: pendingRewind(), buildRequested: { questionId: id(500) } }))
+  assert.deepEqual([rewound.pendingRewind?.sequence, rewound.pendingRewind?.scope, rewound.buildRequested?.questionId],
+    [3, 'files_and_conversation', id(500)])
   assert.throws(() => decodeCodingSnapshot(snapshot({ latestCheckpoint: checkpoint(1, { kind: 'stash' }) })))
 })
 
@@ -109,16 +129,17 @@ test('the live coding state names its conversation and plan path', () => {
   const state = decodeCodingState({ conversation: branch(), base: 'main', planPath: `.harness/plans/${id(10)}.md`, gitError: null,
     git: { head: 'harness/add-tests-0000', ahead: 2, behind: 1, changed: [{ status: ' M', path: 'a.ts' }], changedTruncated: false,
       conflicts: [], invariantViolations: [{ code: 'branch_switched', message: 'The worktree is on main.' }] },
-    latestCheckpoint: null, redoAvailable: true, diagnostics: [] }, id(10))
+    latestCheckpoint: null, pendingRewind: pendingRewind({ scope: 'files' }), buildRequested: null, diagnostics: [] }, id(10))
   assert.equal(state.git?.ahead, 2)
   assert.equal(state.git?.invariantViolations[0]?.code, 'branch_switched')
+  assert.equal(state.pendingRewind?.scope, 'files')
   assert.throws(() => decodeCodingState({ conversation: branch(), base: 'main', planPath: '.harness/plans/other.md', git: null,
-    gitError: null, latestCheckpoint: null, redoAvailable: false, diagnostics: [] }, id(10)))
+    gitError: null, latestCheckpoint: null, pendingRewind: null, buildRequested: null, diagnostics: [] }, id(10)))
   assert.throws(() => decodeCodingState({ conversation: branch(), base: 'main', planPath: `.harness/plans/${id(10)}.md`, gitError: null,
     git: { head: null, ahead: 0, behind: 0, changed: [{ status: 'M', path: 'a' }], changedTruncated: false, conflicts: [],
-      invariantViolations: [] }, latestCheckpoint: null, redoAvailable: false, diagnostics: [] }, id(10)))
+      invariantViolations: [] }, latestCheckpoint: null, pendingRewind: null, buildRequested: null, diagnostics: [] }, id(10)))
   assert.throws(() => decodeCodingState({ conversation: branch(), base: 'main', planPath: `.harness/plans/${id(10)}.md`, git: null,
-    gitError: null, latestCheckpoint: null, redoAvailable: false, diagnostics: [] }, id(11)))
+    gitError: null, latestCheckpoint: null, pendingRewind: null, buildRequested: null, diagnostics: [] }, id(11)))
 })
 
 test('mode results and running-job refusals', () => {
@@ -134,9 +155,19 @@ test('checkpoint pages are newest first', () => {
     .checkpoints.length, 3)
   assert.throws(() => decodeCheckpointPage({ checkpoints: [checkpoint(2), checkpoint(3)], more: false }))
   assert.throws(() => decodeCheckpointPage({ checkpoints: [checkpoint(2, { omittedFiles: [1] })], more: false }))
-  const diff = decodeCheckpointDiff({ checkpoint: checkpoint(2), from: id(101), diff: 'diff --git a/x b/x\n', truncated: false }, id(102))
+  const diff = decodeCheckpointDiff({ checkpoint: checkpoint(2), base: 'previous', from: id(101), fromCommit: sha('c'),
+    diff: 'diff --git a/x b/x\n', truncated: false }, id(102))
   assert.equal(diff.from, id(101))
-  assert.throws(() => decodeCheckpointDiff({ checkpoint: checkpoint(2), from: null, diff: '', truncated: false }, id(103)))
+  const turn = decodeCheckpointDiff({ checkpoint: checkpoint(4, { kind: 'turn' }), base: 'parent', from: null, fromCommit: sha('a'),
+    diff: '', truncated: false }, id(104))
+  assert.deepEqual([turn.base, turn.fromCommit], ['parent', sha('a')])
+  assert.equal(decodeCheckpointDiff({ checkpoint: checkpoint(1, { kind: 'base', runId: null }), base: 'none', from: null, fromCommit: null,
+    diff: '', truncated: false }, id(101)).base, 'none')
+  for (const change of [{ base: 'parent', from: id(101) }, { base: 'previous', from: null }, { base: 'none', fromCommit: sha('a') },
+    { base: 'parent', fromCommit: null }, { base: 'start' }])
+    assert.throws(() => decodeCheckpointDiff({ checkpoint: checkpoint(2), from: id(101), fromCommit: sha('c'), diff: '', truncated: false, ...change },
+      id(102)), JSON.stringify(change))
+  assert.throws(() => decodeCheckpointDiff({ checkpoint: checkpoint(2), base: 'none', from: null, fromCommit: null, diff: '', truncated: false }, id(103)))
 })
 
 test('diffs, rewinds and redo', () => {
@@ -153,14 +184,20 @@ test('diffs, rewinds and redo', () => {
 })
 
 test('file listings and contents', () => {
+  const at = { ref: 'main' }, worktree = { worktree: id(10) }
   const listing = decodeFileListing({ commit: sha('d'), path: 'src', truncated: false, entries: [
-    { name: 'app', type: 'directory', mode: '040000', size: null }, { name: 'main.ts', type: 'file', mode: '100644', size: 12 }] }, 'src')
+    { name: 'app', type: 'directory', mode: '040000', size: null }, { name: 'main.ts', type: 'file', mode: '100644', size: 12 }] }, 'src', at)
   assert.equal(listing.entries.length, 2)
-  assert.throws(() => decodeFileListing({ commit: sha('d'), path: 'lib', truncated: false, entries: [] }, 'src'))
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: 'lib', truncated: false, entries: [] }, 'src', at))
   assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false,
-    entries: [{ name: 'a/b', type: 'file', mode: '100644', size: 1 }] }, ''))
-  assert.equal(decodeFileContent({ commit: sha('d'), path: 'a.png', size: 9, binary: true, content: null, truncated: false }, 'a.png').binary, true)
-  assert.throws(() => decodeFileContent({ commit: sha('d'), path: 'a', size: 1, binary: true, content: 'x', truncated: false }, 'a'))
+    entries: [{ name: 'a/b', type: 'file', mode: '100644', size: 1 }] }, '', at))
+  assert.equal(decodeFileContent({ commit: sha('d'), path: 'a.png', size: 9, binary: true, content: null, truncated: false }, 'a.png', at).binary, true)
+  assert.throws(() => decodeFileContent({ commit: sha('d'), path: 'a', size: 1, binary: true, content: 'x', truncated: false }, 'a', at))
+  // The working tree is no commit's state: its reads carry no commit, and a branch read must.
+  assert.equal(decodeFileListing({ commit: null, path: '', truncated: false, entries: [] }, '', worktree).commit, null)
+  assert.equal(decodeFileContent({ commit: null, path: 'a', size: 1, binary: false, content: 'x', truncated: false }, 'a', worktree).content, 'x')
+  assert.throws(() => decodeFileListing({ commit: null, path: '', truncated: false, entries: [] }, '', at))
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false, entries: [] }, '', worktree))
 })
 
 test('storage reports', () => {
@@ -207,7 +244,7 @@ const pullRequest = (overrides: Record<string, unknown> = {}) => ({
   conversationId: id(10), projectId: id(1), remoteBranch: 'harness/harness/add-tests-0000', number: 12,
   url: 'https://github.com/kklouzal/Harness/pull/12', state: 'open', headCommit: sha('e'), mergeCommit: null, mergedAt: null, closedAt: null,
   pushedCommit: sha('e'), pushedAt: stamp, forcedAt: null, pendingCommit: null, pushError: null, pollError: null, mergeSettled: false,
-  ...overrides,
+  checks: null, ...overrides,
 })
 
 test('pull requests', () => {
@@ -222,8 +259,23 @@ test('pull requests', () => {
   assert.throws(() => decodePullRequestOpened({ pullRequest: pullRequest(), created: true, push: 'rejected' }, id(10)))
 })
 
+test('pull request checks keep their state consistent with their counts', () => {
+  const read = (checks: unknown) => decodePullRequestRead({ pullRequest: pullRequest({ checks }) }, id(10))?.checks
+  assert.deepEqual(read({ state: 'failure', total: 5, failed: 2, partial: true }), { state: 'failure', total: 5, failed: 2, partial: true })
+  assert.equal(read({ state: 'none', total: 0, failed: 0, partial: false })?.state, 'none')
+  assert.equal(read({ state: 'unavailable', total: 0, failed: 0, partial: true })?.state, 'unavailable')
+  for (const checks of [{ state: 'success', total: 2, failed: 1, partial: false }, { state: 'failure', total: 2, failed: 0, partial: false },
+    { state: 'none', total: 1, failed: 0, partial: false }, { state: 'unavailable', total: 0, failed: 0, partial: false },
+    { state: 'passed', total: 1, failed: 0, partial: false }, { state: 'failure', total: 1, failed: 2, partial: false }])
+    assert.throws(() => read(checks), JSON.stringify(checks))
+})
+
 test('paths encode their parameters', () => {
-  assert.equal(codingPaths.file(id(1), 'a b/c#.ts', 'harness/x'), `/api/projects/${id(1)}/file?path=a%20b%2Fc%23.ts&ref=harness%2Fx`)
+  assert.equal(codingPaths.file(id(1), 'a b/c#.ts', { ref: 'harness/x' }), `/api/projects/${id(1)}/file?path=a%20b%2Fc%23.ts&ref=harness%2Fx`)
+  assert.equal(codingPaths.files(id(1), 'src', { worktree: id(10) }), `/api/projects/${id(1)}/files?path=src&ref=worktree&conversationId=${id(10)}`)
+  assert.deepEqual(defaultBranchBody(' trunk ', 4), { revision: 4, name: 'trunk' })
+  for (const name of ['feature/x', 'a..b', 'x.lock', 'HEAD', '-x'])
+    assert.throws(() => defaultBranchBody(name, 4), /simple branch/, name)
   assert.equal(codingPaths.diff(id(10), 'head', { path: 'x.ts' }), `/api/conversations/${id(10)}/diff?base=head&maxBytes=131072&path=x.ts`)
   assert.equal(codingPaths.checkpoints(id(10), 7), `/api/conversations/${id(10)}/checkpoints?limit=50&before=7`)
 })

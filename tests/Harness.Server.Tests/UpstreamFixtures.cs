@@ -249,6 +249,15 @@ internal sealed class FakeGitHubApi : IAsyncDisposable
     internal ConcurrentQueue<string> Requests { get; } = new();
     internal ConcurrentQueue<Func<HttpContext, Task<bool>>> Failures { get; } = new();
     internal int Creates { get; private set; }
+
+    /// <summary>Commit statuses (state per context) and check runs (status, conclusion) reported for every commit.</summary>
+    internal List<string> Statuses { get; } = [];
+    internal List<(string Status, string? Conclusion)> CheckRuns { get; } = [];
+    internal bool StatusesReadable { get; set; } = true;
+    /// <summary>GitHub refuses check runs to fine-grained personal access tokens.</summary>
+    internal bool CheckRunsReadable { get; set; } = true;
+    /// <summary>Bumped when the checks change; part of their ETags.</summary>
+    internal int ChecksVersion { get; set; }
     internal int BodyUpdates { get; private set; }
 
     internal IReadOnlyList<PullRequest> Pulls
@@ -405,6 +414,37 @@ internal sealed class FakeGitHubApi : IAsyncDisposable
                 return;
             }
             await Json(context, 201, Describe(created));
+            return;
+        }
+        if (rest.StartsWith("/commits/", StringComparison.Ordinal) && request.Method == "GET"
+            && (rest.EndsWith("/status", StringComparison.Ordinal) || rest.EndsWith("/check-runs", StringComparison.Ordinal)))
+        {
+            var runs = rest.EndsWith("/check-runs", StringComparison.Ordinal);
+            if (!(runs ? CheckRunsReadable : StatusesReadable))
+            {
+                await Json(context, 403, new { message = "Resource not accessible by personal access token" });
+                return;
+            }
+            var tag = $"\"{(runs ? "runs" : "status")}-{ChecksVersion}-{rest.Split('/')[2]}\"";
+            if (request.Headers.IfNoneMatch.ToString() == tag)
+            {
+                context.Response.StatusCode = 304;
+                return;
+            }
+            context.Response.Headers.ETag = tag;
+            if (runs)
+                await Json(context, 200, new
+                {
+                    total_count = CheckRuns.Count,
+                    check_runs = CheckRuns.Select(run => new { status = run.Status, conclusion = run.Conclusion, name = "ci" }).ToArray()
+                });
+            else
+                await Json(context, 200, new
+                {
+                    state = Statuses.Count == 0 ? "pending" : Statuses.Contains("failure") ? "failure" : "success",
+                    total_count = Statuses.Count,
+                    statuses = Statuses.Select(state => new { state, context = "ci" }).ToArray()
+                });
             return;
         }
         if (rest.StartsWith("/pulls/", StringComparison.Ordinal) && int.TryParse(rest["/pulls/".Length..], out var number))

@@ -375,6 +375,232 @@ public sealed class CodingProjectsPostgreSqlTests
         _ = project;
     }
 
+    private static async Task<JsonElement> GetJsonAsync(Harness harness, string path, HttpStatusCode expected = HttpStatusCode.OK)
+    {
+        using var response = await harness.Client.GetAsync(path, Token);
+        Assert.True(expected == response.StatusCode, $"GET {path}: {response.StatusCode} {await response.Content.ReadAsStringAsync(Token)}");
+        return await Json(response);
+    }
+
+    private static async Task<CodingStateSnapshot.State> SnapshotAsync(Harness harness, Guid conversation)
+    {
+        await using var connection = new NpgsqlConnection(harness.ConnectionString);
+        await connection.OpenAsync(Token);
+        await using var transaction = await connection.BeginTransactionAsync(Token);
+        return (await CodingStateSnapshot.ReadAsync(connection, transaction, harness.Owner.Id, conversation, Token))!;
+    }
+
+    [PostgreSqlFact]
+    public async Task ConversationListCountsMovedBranchesOnlyTurnDiffsMatchTheirStatsAndPendingRewindsAreNamed()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-rows");
+        var git = (ManagedGitRuntime)harness.Factory.Services.GetRequiredService<IExecRuntime>();
+        int Walks() => git.Calls.Count(call => call.Any(argument => argument.Contains("%(ahead-behind:", StringComparison.Ordinal)));
+        var agent = await CreateAgentAsync(harness.Client, "Ada");
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        using (var second = await harness.Client.PostAsJsonAsync($"/api/projects/{project}/conversations", new { title = "Idle" }, Token))
+            Assert.Equal(HttpStatusCode.Created, second.StatusCode);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+
+        var run = await AdmitTurnAsync(harness, conversation, "Add two files");
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "a.txt"), "a\n", Token);
+        var step = (await harness.Service.SnapshotAsync(worktree, harness.Owner.Id, run, 2, Token))!;
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "b.txt"), "b\nb\n", Token);
+        var turn = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token))!;
+        await FinishRunAsync(harness, run);
+        Assert.Equal((2, 3), (turn.FilesChanged, turn.Insertions));
+
+        // Every row carries its counts and pull request; repeated reads walk history only for moved branches.
+        var rows = (await GetJsonAsync(harness, $"/api/projects/{project}/conversations")).EnumerateArray().ToArray();
+        var row = Assert.Single(rows, item => item.GetProperty("conversationId").GetGuid() == conversation);
+        Assert.Equal((1, 0), (row.GetProperty("ahead").GetInt32(), row.GetProperty("behind").GetInt32()));
+        Assert.Equal(JsonValueKind.Null, row.GetProperty("pullRequest").ValueKind);
+        Assert.Equal(branch.BranchName, row.GetProperty("branchName").GetString());
+        var idle = Assert.Single(rows, item => item.GetProperty("conversationId").GetGuid() != conversation);
+        Assert.Equal(0, idle.GetProperty("ahead").GetInt32());
+        Assert.Equal(1, Walks());
+        await GetJsonAsync(harness, $"/api/projects/{project}/conversations");
+        Assert.Equal(1, Walks());
+
+        // A turn commit's diff is the whole turn (from its parent), matching its stats; a step's is since the previous checkpoint.
+        var turnDiff = await GetJsonAsync(harness, $"/api/conversations/{conversation}/checkpoints/{turn.Id}/diff");
+        Assert.Equal("parent", turnDiff.GetProperty("base").GetString());
+        Assert.Equal(branch.BaseCommit, turnDiff.GetProperty("fromCommit").GetString());
+        Assert.Equal(JsonValueKind.Null, turnDiff.GetProperty("from").ValueKind);
+        Assert.Contains("a.txt", turnDiff.GetProperty("diff").GetString());
+        Assert.Contains("b.txt", turnDiff.GetProperty("diff").GetString());
+        var stepDiff = await GetJsonAsync(harness, $"/api/conversations/{conversation}/checkpoints/{step.Id}/diff");
+        Assert.Equal("previous", stepDiff.GetProperty("base").GetString());
+        Assert.Contains("a.txt", stepDiff.GetProperty("diff").GetString());
+        Assert.DoesNotContain("b.txt", stepDiff.GetProperty("diff").GetString());
+        var baseCheckpoint = (await harness.Store.ListCheckpointsAsync(conversation, 10, null, Token)).Single(item => item.Kind == CodingCheckpointKind.Base);
+        var chosen = await GetJsonAsync(harness, $"/api/conversations/{conversation}/checkpoints/{turn.Id}/diff?from={baseCheckpoint.Id}");
+        Assert.Equal(("checkpoint", baseCheckpoint.Id), (chosen.GetProperty("base").GetString(), chosen.GetProperty("from").GetGuid()));
+        Assert.Equal("none", (await GetJsonAsync(harness, $"/api/conversations/{conversation}/checkpoints/{baseCheckpoint.Id}/diff"))
+            .GetProperty("base").GetString());
+        await GetJsonAsync(harness, $"/api/conversations/{conversation}/checkpoints/{turn.Id}/diff?from={Guid.NewGuid()}", HttpStatusCode.NotFound);
+
+        // A rewind is named (checkpoint, scope, files) by the API and the state stream until it is redone.
+        Assert.Equal(JsonValueKind.Null, (await GetJsonAsync(harness, $"/api/conversations/{conversation}/coding")).GetProperty("pendingRewind").ValueKind);
+        using (var rewound = await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/rewind",
+                   new { checkpointId = step.Id, scope = "files" }, Token))
+            Assert.Equal(HttpStatusCode.OK, rewound.StatusCode);
+        var pending = (await GetJsonAsync(harness, $"/api/conversations/{conversation}/coding")).GetProperty("pendingRewind");
+        Assert.Equal(("files", step.Id, step.Sequence, 1), (pending.GetProperty("scope").GetString(), pending.GetProperty("checkpointId").GetGuid(),
+            pending.GetProperty("sequence").GetInt32(), pending.GetProperty("restoredFileCount").GetInt32()));
+        var streamed = await SnapshotAsync(harness, conversation);
+        Assert.NotNull(streamed.PendingRewind);
+        Assert.Equal(branch.BaseCommit, (await harness.Service.Engine.HeadAsync(worktree.Root, Token)));
+        // The rewind moved the branch back: only that branch is counted again.
+        row = Assert.Single((await GetJsonAsync(harness, $"/api/projects/{project}/conversations")).EnumerateArray(),
+            item => item.GetProperty("conversationId").GetGuid() == conversation);
+        Assert.Equal(0, row.GetProperty("ahead").GetInt32());
+        Assert.Equal(2, Walks());
+        using (var redo = await harness.Client.PostAsync($"/api/conversations/{conversation}/rewind/redo", null, Token))
+            Assert.Equal(HttpStatusCode.OK, redo.StatusCode);
+        Assert.Null((await SnapshotAsync(harness, conversation)).PendingRewind);
+    }
+
+    [PostgreSqlFact]
+    public async Task WorktreeFilesAreReadConfinedBuildRequestsAreExposedAndTheDefaultBranchRenamesOnlyForIdleLocalProjects()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-worktree");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "notes.txt"), "not committed\n", Token);
+        Directory.CreateDirectory(Path.Combine(worktree.ServerPath, "docs"));
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "docs", "x.md"), "# X\n", Token);
+        // A directory outside the worktree (inside the fixture, which cleanup owns) behind a link.
+        var outsideTarget = Path.Combine(harness.Root, "outside-target");
+        Directory.CreateDirectory(outsideTarget);
+        await File.WriteAllTextAsync(Path.Combine(outsideTarget, "hostname"), "secret\n", Token);
+        File.CreateSymbolicLink(Path.Combine(worktree.ServerPath, "outside"), outsideTarget);
+        File.CreateSymbolicLink(Path.Combine(worktree.ServerPath, "alias.txt"), "notes.txt");
+        var at = $"ref=worktree&conversationId={conversation}";
+
+        var listing = await GetJsonAsync(harness, $"/api/projects/{project}/files?{at}");
+        Assert.Equal(JsonValueKind.Null, listing.GetProperty("commit").ValueKind);
+        var entries = listing.GetProperty("entries").EnumerateArray()
+            .ToDictionary(entry => entry.GetProperty("name").GetString()!, entry => entry.GetProperty("type").GetString());
+        Assert.Equal("file", entries["notes.txt"]);
+        Assert.Equal("directory", entries["docs"]);
+        Assert.Equal("symlink", entries["outside"]);
+        Assert.False(entries.ContainsKey(".git"), "the worktree's .git link is not content");
+        Assert.Equal(["alias.txt", "docs", "notes.txt", "outside"], entries.Keys.Where(name => !name.StartsWith('.')).ToArray());
+        var file = await GetJsonAsync(harness, $"/api/projects/{project}/file?path=notes.txt&{at}");
+        Assert.Equal(("not committed\n", 14L), (file.GetProperty("content").GetString(), file.GetProperty("size").GetInt64()));
+        Assert.Equal("# X\n", (await GetJsonAsync(harness, $"/api/projects/{project}/file?path=docs/x.md&{at}")).GetProperty("content").GetString());
+        // No symbolic link is followed, at the leaf or in between, and git's metadata stays out.
+        await GetJsonAsync(harness, $"/api/projects/{project}/file?path=alias.txt&{at}", HttpStatusCode.NotFound);
+        await GetJsonAsync(harness, $"/api/projects/{project}/files?path=outside&{at}", HttpStatusCode.NotFound);
+        await GetJsonAsync(harness, $"/api/projects/{project}/file?path=outside/hostname&{at}", HttpStatusCode.NotFound);
+        await GetJsonAsync(harness, $"/api/projects/{project}/file?path=.git&{at}", HttpStatusCode.NotFound);
+        await GetJsonAsync(harness, $"/api/projects/{project}/files?ref=main&conversationId={conversation}", HttpStatusCode.BadRequest);
+        await GetJsonAsync(harness, $"/api/projects/{project}/files?ref=worktree&conversationId={Guid.NewGuid()}", HttpStatusCode.NotFound);
+        await GetJsonAsync(harness, $"/api/projects/{project}/files?ref=worktree", HttpStatusCode.BadRequest);
+        File.Delete(Path.Combine(worktree.ServerPath, "outside"));
+        // The committed view is unchanged: the branch does not have the uncommitted file.
+        Assert.DoesNotContain((await GetJsonAsync(harness, $"/api/projects/{project}/files?ref={branch.BranchName}")).GetProperty("entries")
+            .EnumerateArray(), entry => entry.GetProperty("name").GetString() == "notes.txt");
+
+        // A Plan-mode question asking to switch to Build is exposed for its one control.
+        using (var plan = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "plan" }, Token))
+            Assert.Equal(HttpStatusCode.OK, plan.StatusCode);
+        var question = await InsertPendingQuestionAsync(harness, agent, conversation,
+            """{"prompt":"Switch to Build mode?","choices":[{"label":"Yes"},{"label":"Not yet"}],"intent":"request_build_mode"}""");
+        Assert.Equal(question, (await GetJsonAsync(harness, $"/api/conversations/{conversation}/coding"))
+            .GetProperty("buildRequested").GetProperty("questionId").GetGuid());
+        Assert.NotNull((await SnapshotAsync(harness, conversation)).BuildRequested);
+        await InsertPendingQuestionAsync(harness, agent, conversation, """{"prompt":"Which parser?","choices":["A","B"]}""");
+        Assert.Null((await SnapshotAsync(harness, conversation)).BuildRequested);
+        using (var build = await harness.Client.PutAsJsonAsync($"/api/conversations/{conversation}/coding/mode", new { mode = "build" }, Token))
+            Assert.Equal(HttpStatusCode.OK, build.StatusCode);
+
+        // The default branch of a local-only project renames (ref, HEAD and every conversation's base) while idle.
+        var current = (await harness.Store.GetProjectAsync(harness.Owner.Id, project, Token))!;
+        using (var invalid = await harness.Client.PutAsJsonAsync($"/api/projects/{project}/default-branch",
+                   new { revision = current.Revision, name = "feature/x" }, Token))
+            Assert.Equal(HttpStatusCode.BadRequest, invalid.StatusCode);
+        using (var stale = await harness.Client.PutAsJsonAsync($"/api/projects/{project}/default-branch",
+                   new { revision = current.Revision + 5, name = "trunk" }, Token))
+            Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        var busy = await AdmitTurnAsync(harness, conversation, "Busy");
+        using (var refused = await harness.Client.PutAsJsonAsync($"/api/projects/{project}/default-branch",
+                   new { revision = current.Revision, name = "trunk" }, Token))
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+        await FinishRunAsync(harness, busy);
+        using (var renamed = await harness.Client.PutAsJsonAsync($"/api/projects/{project}/default-branch",
+                   new { revision = current.Revision, name = "trunk" }, Token))
+        {
+            Assert.Equal(HttpStatusCode.OK, renamed.StatusCode);
+            var body = await Json(renamed);
+            Assert.Equal(("trunk", current.Revision + 1), (body.GetProperty("defaultBranch").GetString(), body.GetProperty("revision").GetInt64()));
+        }
+        var projectRoot = ExecRootDescriptor.Project(agent, project);
+        Assert.Equal("refs/heads/trunk", await GitAsync(harness, projectRoot, "symbolic-ref", "HEAD"));
+        Assert.Equal(current.MainCommit, await harness.Service.Engine.ResolveAsync(projectRoot, "refs/heads/trunk", Token));
+        Assert.Null(await harness.Service.Engine.ResolveAsync(projectRoot, "refs/heads/main", Token));
+        var state = await GetJsonAsync(harness, $"/api/conversations/{conversation}/coding");
+        Assert.Equal("trunk", state.GetProperty("base").GetString());
+        Assert.Empty(state.GetProperty("git").GetProperty("invariantViolations").EnumerateArray());
+        Assert.Equal(0, Assert.Single((await GetJsonAsync(harness, $"/api/projects/{project}/conversations")).EnumerateArray())
+            .GetProperty("behind").GetInt32());
+
+        // With a GitHub upstream the default branch is its mirror and is renamed on GitHub instead.
+        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var upstream = new NpgsqlCommand("""
+                INSERT INTO project_upstreams(project_id, owner_user_id, repository_owner, repository_name, default_branch, branch_prefix)
+                VALUES (@project, @owner, 'octo', 'widgets', 'trunk', 'harness/demo/');
+                """, connection);
+            upstream.Parameters.AddWithValue("project", project);
+            upstream.Parameters.AddWithValue("owner", harness.Owner.Id);
+            await upstream.ExecuteNonQueryAsync(Token);
+        }
+        using (var mirrored = await harness.Client.PutAsJsonAsync($"/api/projects/{project}/default-branch",
+                   new { revision = current.Revision + 1, name = "main" }, Token))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, mirrored.StatusCode);
+            Assert.Contains("GitHub upstream", (await Json(mirrored)).GetProperty("error").GetString());
+        }
+    }
+
+    private static async Task<Guid> InsertPendingQuestionAsync(Harness harness, Guid agent, Guid conversation, string arguments)
+    {
+        var run = Guid.NewGuid();
+        var execution = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(harness.ConnectionString);
+        await connection.OpenAsync(Token);
+        await using var insert = new NpgsqlCommand("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, execution_scope_id, status)
+            VALUES (@run, @owner, @conversation, (SELECT id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary'),
+                'succeeded');
+            INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id,
+                provider_turn_id, provider_tool_name, provider_arguments_json, provider_result_content, command, status, exit_code,
+                requested_at, completed_at)
+            VALUES (@execution, @owner, @agent, @conversation, @run, 1, 1, 'pending-question', @turn, 'ask_user', @arguments,
+                '{"status":"awaiting_user"}', 'ask_user', 'succeeded', 0, clock_timestamp() - interval '1 second', clock_timestamp());
+            INSERT INTO pending_user_questions (conversation_id, owner_user_id, run_id, tool_execution_id)
+            VALUES (@conversation, @owner, @run, @execution)
+            ON CONFLICT (conversation_id) DO UPDATE SET run_id = EXCLUDED.run_id, tool_execution_id = EXCLUDED.tool_execution_id;
+            """, connection);
+        insert.Parameters.AddWithValue("run", run);
+        insert.Parameters.AddWithValue("owner", harness.Owner.Id);
+        insert.Parameters.AddWithValue("agent", agent);
+        insert.Parameters.AddWithValue("conversation", conversation);
+        insert.Parameters.AddWithValue("execution", execution);
+        insert.Parameters.AddWithValue("turn", Guid.NewGuid());
+        insert.Parameters.AddWithValue("arguments", arguments);
+        await insert.ExecuteNonQueryAsync(Token);
+        return execution;
+    }
+
     [PostgreSqlFact]
     public async Task ModeChangesAreRevisionedValidatedAndVisibleToTheRootSourceAndStateStream()
     {

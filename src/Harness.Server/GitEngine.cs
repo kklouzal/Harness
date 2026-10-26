@@ -284,6 +284,58 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         return (int.Parse(parts[1], CultureInfo.InvariantCulture), int.Parse(parts[0], CultureInfo.InvariantCulture));
     }
 
+    /// <summary>
+    /// The commits of the default branch and of every conversation branch (<c>refs/heads/harness/</c>),
+    /// by full ref name: one ref listing, no history walk.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<string, string>> BranchTipsAsync(ExecRootDescriptor root, string defaultBranch,
+        CancellationToken token)
+    {
+        var result = await RunAsync(root, ["for-each-ref", "--format=%(objectname) %(refname)", $"refs/heads/{defaultBranch}",
+            "refs/heads/harness/"], token: token);
+        Require("list branches", result);
+        if (result.StdoutTruncated) throw new GitOperationException("Too many branches to list in one pass.");
+        var tips = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var line in Encoding.UTF8.GetString(result.Stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.Length < 42 || line[40] != ' ' || !IsSha(line[..40]))
+                throw new GitOperationException("git for-each-ref returned an unexpected line.");
+            tips[line[41..]] = line[..40];
+        }
+        return tips;
+    }
+
+    /// <summary>
+    /// Commits each of <paramref name="references"/> (full ref names) has that <paramref name="baseCommit"/>
+    /// lacks (ahead) and the reverse (behind), in one walk (<c>%(ahead-behind:...)</c>, git 2.41+), with
+    /// the commit the counts were taken at. References that no longer exist are absent from the result.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<string, (string Tip, int Ahead, int Behind)>> AheadBehindAsync(ExecRootDescriptor root,
+        string baseCommit, IReadOnlyList<string> references, CancellationToken token)
+    {
+        if (!IsSha(baseCommit)) throw new ArgumentException("The base must be a full commit ID.", nameof(baseCommit));
+        var counts = new Dictionary<string, (string, int, int)>(StringComparer.Ordinal);
+        // Each ref name is one exact for-each-ref pattern; chunks stay within the runner's argument bound.
+        foreach (var chunk in references.Chunk(GitRunRequest.MaximumArguments - 8))
+        {
+            var result = await RunAsync(root,
+                ["for-each-ref", $"--format=%(objectname) %(refname) %(ahead-behind:{baseCommit})", .. chunk],
+                token: token, timeout: MaintenanceTimeout);
+            Require("count ahead and behind", result);
+            if (result.StdoutTruncated) throw new GitOperationException("git for-each-ref output exceeded its bound.");
+            foreach (var line in Encoding.UTF8.GetString(result.Stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var parts = line.Split(' ');
+                if (parts.Length != 4 || !IsSha(parts[0])
+                    || !int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var ahead)
+                    || !int.TryParse(parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out var behind))
+                    throw new GitOperationException("git for-each-ref returned an unexpected ahead-behind line.");
+                counts[parts[1]] = (parts[0], ahead, behind);
+            }
+        }
+        return counts;
+    }
+
     /// <summary>The agent's view of its changes: porcelain v1 status of the real index and worktree.</summary>
     internal async Task<(IReadOnlyList<(string Status, string Path)> Entries, bool Truncated)> StatusAsync(
         ExecRootDescriptor root, int limit, CancellationToken token)

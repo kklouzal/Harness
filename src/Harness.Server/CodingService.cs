@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using Npgsql;
 
@@ -108,8 +109,20 @@ internal sealed class CodingService(
     AssistantDeltaBroadcaster? broadcaster = null,
     UpstreamService? upstream = null)
 {
+    internal const int MaximumCountedProjects = 1024;
+
+    // Per project: ahead/behind of each conversation branch against the default branch, keyed by
+    // the exact commits they were counted at, so a rail read walks history only for moved branches.
+    private readonly ConcurrentDictionary<Guid, BranchCounts> _branchCounts = new();
+
+    private sealed record BranchCounts(string Main, IReadOnlyDictionary<string, (string Tip, int Ahead, int Behind)> Branches);
+
     internal CodingStore Store => store;
     internal GitEngine Engine => engine;
+
+    /// <summary>The project descriptor for Harness reads of a project's repository (the files API, branch counts).</summary>
+    internal static ExecRootDescriptor ProjectRoot(CodingProject project) =>
+        ExecRootDescriptor.Project(project.DefaultAgentId ?? project.Id, project.Id);
 
     internal string ProjectPath(Guid projectId) =>
         Path.Combine(workspaces.RootPath, ExecutionRootLayout.ProjectsDirectory, projectId.ToString("D"));
@@ -245,6 +258,83 @@ internal sealed class CodingService(
         if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken)) return false;
         DeleteProjectDirectory(projectId);
         return true;
+    }
+
+    /// <summary>
+    /// Renames a local-only project's default branch (<c>git branch -m</c> in the bare repository,
+    /// which also moves HEAD, the reflog and any worktree pointing at it). Refused while the project
+    /// has a GitHub upstream (local main is then the upstream's mirror, and its fetch refspec and
+    /// pull-request base name it) or while any of its conversations has active work. The project
+    /// row and every conversation row of the project stay locked (the lock turn admission takes)
+    /// from the check through the rename, so no turn starts against a half-renamed branch.
+    /// </summary>
+    internal async Task<CodingProject> RenameDefaultBranchAsync(Guid ownerUserId, Guid projectId, long expectedRevision,
+        string newName, CancellationToken cancellationToken)
+    {
+        if (!CodingSchema.IsValidDefaultBranch(newName))
+            throw new ArgumentException("defaultBranch must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        string current;
+        await using (var command = new NpgsqlCommand($"""
+            SELECT p.default_branch, p.revision, p.state, EXISTS(SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id)
+            FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner FOR UPDATE;
+            SELECT c.id FROM conversations c JOIN coding_conversations cc ON cc.conversation_id = c.id
+            WHERE cc.project_id = @project ORDER BY c.id FOR UPDATE OF c;
+            SELECT EXISTS(SELECT 1 FROM coding_conversations active WHERE active.project_id = @project
+                AND ({CodingStore.ActiveWorkSql("active.conversation_id")}));
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("project", projectId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) throw new KeyNotFoundException("The project was not found.");
+            current = reader.GetString(0);
+            if (reader.GetInt64(1) != expectedRevision)
+                throw new CodingConflictException("The project changed since it was read; reload it and retry.");
+            if (reader.GetString(2) != "ready") throw new CodingConflictException("The project is still being created.");
+            if (reader.GetBoolean(3))
+                throw new CodingConflictException(
+                    $"This project's {current} mirrors its GitHub upstream's default branch, so it cannot be renamed here. Rename the branch on GitHub, or remove the upstream first.");
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) { }
+            await reader.NextResultAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            if (reader.GetBoolean(0))
+                throw new CodingConflictException(
+                    "Cannot rename the default branch while a conversation of this project has an active or queued turn, a running background command or an unsettled subagent; stop or wait for them first.");
+        }
+        if (current == newName) return (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
+        await using (var update = new NpgsqlCommand("""
+            UPDATE projects SET default_branch = @branch, revision = revision + 1, updated_at = clock_timestamp() WHERE id = @project;
+            """, connection, transaction))
+        {
+            update.Parameters.AddWithValue("project", projectId);
+            update.Parameters.AddWithValue("branch", newName);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+        var project = (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
+        var root = ProjectRoot(project);
+        var renamed = await engine.RunAsync(root, ["branch", "-m", current, newName], token: cancellationToken);
+        if (renamed.Status != "succeeded")
+            throw new GitOperationException($"The default branch could not be renamed: {TextBounds.BoundDiagnostic(Encoding.UTF8.GetString(renamed.Stderr).Trim(), 400)}");
+        try
+        {
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch (Exception failure)
+        {
+            // The row still names the old branch: put the ref back, or report both failures.
+            var restored = await engine.RunAsync(root, ["branch", "-m", newName, current], token: CancellationToken.None);
+            if (restored.Status != "succeeded")
+                throw new AggregateException(
+                    $"The rename of {current} to {newName} could not be recorded, and the branch could not be renamed back; rename it back with git.",
+                    failure);
+            throw;
+        }
+        foreach (var branch in await Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
+            if (branch.ConversationExists) Notify(ownerUserId, branch.ConversationId);
+        return (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
     }
 
     // Conversations and worktrees --------------------------------------------------------------------
@@ -683,6 +773,35 @@ internal sealed class CodingService(
     }
 
     // Inspection and sync ---------------------------------------------------------------------------
+
+    /// <summary>
+    /// Ahead/behind of every conversation branch (by full ref name) against the default branch tip.
+    /// One ref listing reads the current tips (agents may move their branch with git at any time);
+    /// only branches whose tip or base moved since the last count are walked, in one bounded call.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<string, (int Ahead, int Behind)>> BranchAheadBehindAsync(CodingProject project,
+        CancellationToken cancellationToken)
+    {
+        var root = ProjectRoot(project);
+        var tips = await engine.BranchTipsAsync(root, project.DefaultBranch, cancellationToken);
+        if (!tips.TryGetValue($"refs/heads/{project.DefaultBranch}", out var main))
+            throw new GitOperationException($"The project's {project.DefaultBranch} branch is missing.");
+        _branchCounts.TryGetValue(project.Id, out var cached);
+        var counts = new Dictionary<string, (string Tip, int Ahead, int Behind)>(StringComparer.Ordinal);
+        var moved = new List<string>();
+        foreach (var (name, tip) in tips)
+        {
+            if (!name.StartsWith("refs/heads/harness/", StringComparison.Ordinal)) continue;
+            if (cached?.Main == main && cached.Branches.TryGetValue(name, out var known) && known.Tip == tip) counts[name] = known;
+            else moved.Add(name);
+        }
+        if (moved.Count > 0)
+            foreach (var (name, value) in await engine.AheadBehindAsync(root, main, moved, cancellationToken)) counts[name] = value;
+        // Bounded: a server with more projects than the bound recounts instead of growing.
+        if (_branchCounts.Count >= MaximumCountedProjects && !_branchCounts.ContainsKey(project.Id)) _branchCounts.Clear();
+        _branchCounts[project.Id] = new(main, counts);
+        return counts.ToDictionary(entry => entry.Key, entry => (entry.Value.Ahead, entry.Value.Behind), StringComparer.Ordinal);
+    }
 
     /// <summary>The worktree as a tree (private index), serialized with the conversation's other git work.</summary>
     internal async Task<GitWorktreeTree> CaptureAsync(CodingWorktree worktree, CancellationToken cancellationToken)

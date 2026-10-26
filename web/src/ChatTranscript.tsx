@@ -13,6 +13,7 @@ import {
   LoadedContentStatus,
   ToolGroupBubble,
   UserQuestionCard,
+  type QuestionAction,
   assistantInitial,
   attachmentKindLabel,
   compactByteCount,
@@ -37,6 +38,8 @@ type ChatTranscriptProps = {
   toolOutput: ContentLoader<ToolOutput> | null
   answerQuestion: (executionId: string, content: string) => boolean
   dismissQuestion: (executionId: string) => void
+  /** A one-step answer for one question (Coding mode's Switch to Build); memoized by the owner. */
+  questionAction: QuestionAction | null
   /** The conversation's agent, which labels assistant messages; null shows the role. */
   assistantName: string | null
 }
@@ -48,14 +51,14 @@ type ChatTranscriptProps = {
  */
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-  presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, assistantName,
+  presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
 }: ChatTranscriptProps) {
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
   // Every prop except `rows` is a renderer input: row elements are reused only while all
   // of them are unchanged, so moving the history window re-renders only rows it adds.
   const elements = useMemo((): TranscriptElementCache => new Map(), [
     runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-    presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, assistantName,
+    presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
   ])
   return renderTranscript(
     rows,
@@ -64,6 +67,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       const questionTool = questionByTerminalMessageId.get(message.id)
       return questionTool ? (
         <UserQuestionCard
+          action={questionAction}
           contextLabel={usage}
           interaction={questionTool.id === activeQuestionId
             ? 'active'
@@ -81,6 +85,7 @@ export const ChatTranscript = memo(function ChatTranscript({
         deferredQuestionIds={deferredQuestionIds}
         onQuestionAnswer={answerQuestion}
         outputLoader={toolOutput}
+        questionAction={questionAction}
         presentedQuestionIds={presentedQuestionIds}
         queuedQuestionIds={queuedQuestionIds}
         tools={tools}

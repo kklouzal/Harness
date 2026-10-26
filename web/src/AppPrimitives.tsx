@@ -641,6 +641,12 @@ function ToolBubble({ tool, groupOpen, outputLoader }: {
 
 type QuestionInteractionState = 'active' | 'queued' | 'closed'
 
+/**
+ * A one-step answer a surface offers for one question, beside its choices: Coding mode's
+ * "Switch to Build" for a Plan-mode request (`ask_user` intent `request_build_mode`).
+ */
+export type QuestionAction = { questionId: string; label: string; detail: string; busy: boolean; run: () => void }
+
 export function UserQuestionCard({
   tool,
   interaction,
@@ -648,9 +654,12 @@ export function UserQuestionCard({
   onDismiss,
   contextLabel,
   timestamp,
+  action,
 }: {
   tool: ToolExecution & { question: NonNullable<ToolExecution['question']> }
   interaction: QuestionInteractionState
+  /** Shown while the question is active when it is meant for this question. */
+  action?: QuestionAction | null | undefined
   onAnswer?: ((executionId: string, content: string) => boolean) | undefined
   onDismiss?: ((executionId: string) => void) | undefined
   contextLabel?: string | null | undefined
@@ -736,6 +745,14 @@ export function UserQuestionCard({
             </label>
           )}
         </fieldset>
+        {state === 'active' && action?.questionId === tool.id && (
+          <div className="ask-user-actions ask-user-quick-action">
+            <button className="primary-button" disabled={action.busy} onClick={action.run} type="button">
+              {action.busy ? 'Switching…' : action.label}
+            </button>
+            <small>{action.detail}</small>
+          </div>
+        )}
         {state === 'active' && (
           <div className="ask-user-actions">
             <button className="ask-user-submit" disabled={!answer} type="submit">
@@ -759,6 +776,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   deferredQuestionIds = new Set<string>(),
   onQuestionAnswer,
   outputLoader,
+  questionAction = null,
 }: {
   tools: ToolExecution[]
   presentedQuestionIds?: ReadonlySet<string>
@@ -768,6 +786,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   onQuestionAnswer?: (executionId: string, content: string) => boolean
   /** Reads output of rows listed without it; stable for the conversation's lifetime. */
   outputLoader?: ContentLoader<ToolOutput> | null
+  questionAction?: QuestionAction | null
 }) {
   const questions = tools.filter((tool): tool is ToolExecution & {
     question: NonNullable<ToolExecution['question']>
@@ -812,6 +831,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
           interaction={tool.id === activeQuestionId
             ? 'active'
             : queuedQuestionIds.has(tool.id) ? 'queued' : 'closed'}
+          action={questionAction}
           key={tool.id}
           onAnswer={onQuestionAnswer}
           tool={tool}
