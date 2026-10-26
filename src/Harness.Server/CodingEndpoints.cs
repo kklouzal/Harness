@@ -21,6 +21,7 @@ internal static class CodingEndpoints
         app.MapGet("/api/projects/{projectId:guid}", GetProjectAsync);
         app.MapPut("/api/projects/{projectId:guid}", UpdateProjectAsync);
         app.MapDelete("/api/projects/{projectId:guid}", DeleteProjectAsync);
+        app.MapPut("/api/projects/{projectId:guid}/default-branch", RenameDefaultBranchAsync);
         app.MapGet("/api/projects/{projectId:guid}/conversations", ListConversationsAsync);
         app.MapPost("/api/projects/{projectId:guid}/conversations", CreateConversationAsync);
         app.MapGet("/api/projects/{projectId:guid}/files", ListFilesAsync);
@@ -64,6 +65,8 @@ internal static class CodingEndpoints
 
     /// <summary>Absent: settings unchanged (update) or defaults (create); present: replaces both values.</summary>
     internal sealed record ProjectLanguageRequest(string[]? Packs, bool? FormatOnEdit);
+
+    internal sealed record DefaultBranchRequest(long? Revision, string? Name);
 
     internal sealed record CreateConversationRequest(string? Title, Guid? AgentId, Guid? ForkFromCheckpointId);
 
@@ -161,7 +164,7 @@ internal static class CodingEndpoints
         branch.ForkedFromCheckpointId,
         branch.Status,
         worktree = new { state = branch.WorktreeState, error = branch.WorktreeError },
-        mode = branch.Mode == CodingMode.Plan ? "plan" : "build",
+        mode = CodingModes.Name(branch.Mode),
         branch.ModeRevision,
         branch.SyncOperation,
         branch.LastActivityAt,
@@ -288,6 +291,17 @@ internal static class CodingEndpoints
         return Results.Ok(ToResponse(project));
     });
 
+    private static Task<IResult> RenameDefaultBranchAsync(Guid projectId, DefaultBranchRequest request, CodingService service,
+        CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
+    {
+        if (request.Revision is not > 0) return Invalid("revision must be the project's current positive revision.");
+        var name = request.Name?.Trim() ?? "";
+        if (!CodingSchema.IsValidDefaultBranch(name))
+            return Invalid("name must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
+        return Results.Ok(ToResponse(await service.RenameDefaultBranchAsync(identity.User.Id, projectId, request.Revision.Value, name,
+            cancellationToken)));
+    });
+
     private static bool SameStorage(RemoteStorageSettings? requested, RemoteStorageSettings? current) =>
         requested is null || current is null
             ? requested is null && current is null
@@ -299,12 +313,58 @@ internal static class CodingEndpoints
         CancellationToken cancellationToken) => GuardAsync(async () =>
         await service.DeleteProjectAsync(identity.User.Id, projectId, cancellationToken) ? Results.NoContent() : Results.NotFound());
 
-    private static async Task<IResult> ListConversationsAsync(Guid projectId, CodingService service, CurrentIdentity identity,
-        CancellationToken cancellationToken)
+    /// <summary>
+    /// The live conversations with each branch's ahead/behind against the default branch (null while
+    /// its branch does not exist: worktree pending, archived, or git unavailable) and its pull request.
+    /// </summary>
+    private static async Task<IResult> ListConversationsAsync(Guid projectId, CodingService service, UpstreamService upstream,
+        CurrentIdentity identity, ILogger<CodingService> logger, CancellationToken cancellationToken)
     {
-        if (await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken) is null) return Results.NotFound();
-        var branches = await service.Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken);
-        return Results.Ok(branches.Where(branch => branch.ConversationExists).Select(ToResponse));
+        var project = await service.Store.GetProjectAsync(identity.User.Id, projectId, cancellationToken);
+        if (project is null) return Results.NotFound();
+        var branches = (await service.Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
+            .Where(branch => branch.ConversationExists).ToArray();
+        IReadOnlyDictionary<string, (int Ahead, int Behind)> counts = new Dictionary<string, (int, int)>();
+        if (project.State == "ready" && branches.Length > 0)
+        {
+            try { counts = await service.BranchAheadBehindAsync(project, cancellationToken); }
+            // The git calls pass the storage gate (GitEngine.RunAsync). An offline share leaves the rows
+            // (database state) listed with unknown counts, as the coding state reports it in gitError.
+            catch (ProjectStorageOfflineException) { }
+            catch (Exception failure) when (failure is GitOperationException or InvalidOperationException or IOException)
+            {
+                // The rail shows unknown counts; the selected conversation's coding state reports git errors.
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "Branch counts of project {ProjectId} could not be read", projectId);
+            }
+        }
+        var pulls = await upstream.ListPullRequestSummariesAsync(identity.User.Id, projectId, cancellationToken);
+        return Results.Ok(branches.Select(branch =>
+        {
+            var known = counts.TryGetValue($"refs/heads/{branch.BranchName}", out var count);
+            // ToResponse's fields plus the rail's branch details.
+            return new
+            {
+                branch.ConversationId,
+                branch.ProjectId,
+                branch.AgentId,
+                branch.Title,
+                branch.BranchName,
+                branch.BaseCommit,
+                branch.ForkedFromCheckpointId,
+                branch.Status,
+                worktree = new { state = branch.WorktreeState, error = branch.WorktreeError },
+                mode = CodingModes.Name(branch.Mode),
+                branch.ModeRevision,
+                branch.SyncOperation,
+                branch.LastActivityAt,
+                branch.CreatedAt,
+                ahead = known ? count.Ahead : (int?)null,
+                behind = known ? count.Behind : (int?)null,
+                pullRequest = pulls.TryGetValue(branch.ConversationId, out var pull)
+                    ? new { number = pull.Number, state = pull.State, url = pull.Url } : null
+            };
+        }));
     }
 
     private static Task<IResult> CreateConversationAsync(Guid projectId, CreateConversationRequest request, CodingService service,
@@ -330,7 +390,13 @@ internal static class CodingEndpoints
         if (branch is null || !branch.ConversationExists) return Results.NotFound();
         var diagnostics = await service.Store.ListOpenDiagnosticsAsync(branch.ProjectId, branch.ConversationId, 20, cancellationToken);
         var latest = await service.Store.LatestCheckpointAsync(conversationId, cancellationToken);
-        var redo = await service.Store.RedoableRewindAsync(conversationId, cancellationToken);
+        CodingPendingRewind? pendingRewind;
+        Guid? buildRequest;
+        await using (var connection = await service.Store.OpenAsync(cancellationToken))
+        {
+            pendingRewind = await CodingStore.PendingRewindAsync(connection, null, conversationId, cancellationToken);
+            buildRequest = await CodingStore.BuildRequestAsync(connection, null, conversationId, cancellationToken);
+        }
         object? git = null;
         string? gitError = null;
         if (branch.WorktreeState == "present")
@@ -366,7 +432,8 @@ internal static class CodingEndpoints
             git,
             gitError,
             latestCheckpoint = latest is null ? null : CheckpointResponse(latest),
-            redoAvailable = redo is not null,
+            pendingRewind = PendingRewindResponse(pendingRewind),
+            buildRequested = BuildRequestedResponse(buildRequest),
             diagnostics
         });
     });
@@ -384,8 +451,21 @@ internal static class CodingEndpoints
         if (request.Revision is <= 0) return Invalid("revision must be positive when given.");
         var (current, revision) = await service.SetModeAsync(identity.User.Id, conversationId, mode.Value, request.Revision,
             request.CancelRunning == true, cancellationToken);
-        return Results.Ok(new { mode = current == CodingMode.Plan ? "plan" : "build", revision });
+        return Results.Ok(new { mode = CodingModes.Name(current), revision });
     });
+
+    internal static object? PendingRewindResponse(CodingPendingRewind? rewind) => rewind is null ? null : new
+    {
+        rewindId = rewind.RewindId,
+        scope = rewind.Scope,
+        checkpointId = rewind.CheckpointId,
+        sequence = rewind.Sequence,
+        restoredFileCount = rewind.RestoredFileCount,
+        createdAt = rewind.CreatedAt
+    };
+
+    /// <summary>The Plan-mode question that asks to switch to Build (<c>ask_user</c> intent), by tool execution ID.</summary>
+    internal static object? BuildRequestedResponse(Guid? questionId) => questionId is { } id ? new { questionId = id } : null;
 
     internal static object CheckpointResponse(CodingCheckpoint checkpoint) => new
     {
@@ -416,20 +496,55 @@ internal static class CodingEndpoints
         return Results.Ok(new { checkpoints = page.Take(size).Select(CheckpointResponse), more = page.Count > size });
     }
 
-    private static Task<IResult> CheckpointDiffAsync(Guid conversationId, Guid checkpointId, bool? statOnly, int? maxBytes,
+    /// <summary>
+    /// A checkpoint's change, from the base that its recorded stats count: a turn commit or a
+    /// milestone against its parent commit (the branch tip before it, so the whole turn), a step
+    /// or a sync against the previous checkpoint, the branch start against nothing. <c>from</c>
+    /// (a checkpoint of this conversation) overrides the base.
+    /// </summary>
+    private static Task<IResult> CheckpointDiffAsync(Guid conversationId, Guid checkpointId, Guid? from, bool? statOnly, int? maxBytes,
         CodingService service, CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
         if (!ValidBound(maxBytes, out var bound)) return Invalid($"maxBytes must be from {GitTools.MinMaxBytes} to {GitTools.MaxMaxBytes}.");
         var branch = await service.RequireLiveBranchAsync(identity.User.Id, conversationId, cancellationToken);
         var checkpoint = await service.Store.GetCheckpointAsync(conversationId, checkpointId, cancellationToken)
                          ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
-        var previous = checkpoint.Sequence == 1 ? null
-            : (await service.Store.ListCheckpointsAsync(conversationId, 1, checkpoint.Sequence, cancellationToken)).FirstOrDefault();
         var worktree = service.Worktree(branch);
-        var from = previous?.TreeSha ?? checkpoint.TreeSha;
-        var (text, truncated) = await service.Engine.DiffAsync(worktree.Root, from, checkpoint.TreeSha, null, statOnly == true, bound,
+        string @base;
+        CodingCheckpoint? fromCheckpoint = null;
+        string? fromCommit = null;
+        if (from is { } requested)
+        {
+            fromCheckpoint = await service.Store.GetCheckpointAsync(conversationId, requested, cancellationToken)
+                             ?? throw new KeyNotFoundException("The from checkpoint was not found in this conversation.");
+            @base = "checkpoint";
+        }
+        else if (checkpoint.Kind is CodingCheckpointKind.Turn or CodingCheckpointKind.Milestone)
+        {
+            fromCommit = await service.Engine.ResolveAsync(worktree.Root, checkpoint.CommitSha + "^1", cancellationToken)
+                         ?? throw new CodingConflictException("The commit before this checkpoint is no longer available.");
+            @base = "parent";
+        }
+        else
+        {
+            fromCheckpoint = checkpoint.Sequence == 1 ? null
+                : (await service.Store.ListCheckpointsAsync(conversationId, 1, checkpoint.Sequence, cancellationToken)).FirstOrDefault();
+            @base = fromCheckpoint is null ? "none" : "previous";
+        }
+        fromCommit ??= fromCheckpoint?.CommitSha;
+        var fromTree = fromCheckpoint?.TreeSha
+                       ?? (fromCommit is null ? checkpoint.TreeSha : await service.Engine.TreeOfAsync(worktree.Root, fromCommit, cancellationToken));
+        var (text, truncated) = await service.Engine.DiffAsync(worktree.Root, fromTree, checkpoint.TreeSha, null, statOnly == true, bound,
             cancellationToken);
-        return Results.Ok(new { checkpoint = CheckpointResponse(checkpoint), from = previous?.Id, diff = text, truncated });
+        return Results.Ok(new
+        {
+            checkpoint = CheckpointResponse(checkpoint),
+            @base,
+            from = fromCheckpoint?.Id,
+            fromCommit,
+            diff = text,
+            truncated
+        });
     });
 
     private static Task<IResult> DiffAsync(Guid conversationId, string? @base, string? path, bool? statOnly, int? maxBytes,
@@ -454,20 +569,16 @@ internal static class CodingEndpoints
         IReadOnlyList<string>? paths = null;
         if (path is not null)
             paths = [GitTools.RelativePath(path, worktree.ServerPath) ?? throw new ArgumentException("path is outside the worktree.")];
-        var tree = await service.CaptureAsync(worktree, cancellationToken);
-        var fromTree = await engine.TreeOfAsync(worktree.Root, from, cancellationToken);
-        var stats = await engine.DiffStatsAsync(worktree.Root, fromTree, tree.TreeSha, cancellationToken);
-        var (text, truncated) = await engine.DiffAsync(worktree.Root, fromTree, tree.TreeSha, paths, statOnly == true, bound,
-            cancellationToken);
+        var diff = await service.WorktreeDiffAsync(worktree, from, paths, statOnly == true, bound, cancellationToken);
         return Results.Ok(new
         {
             from,
-            stats.FilesChanged,
-            stats.Insertions,
-            stats.Deletions,
-            diff = text,
-            truncated,
-            omittedFiles = tree.OmittedFiles.Take(GitEngine.MaximumOmittedReported)
+            diff.Stats.FilesChanged,
+            diff.Stats.Insertions,
+            diff.Stats.Deletions,
+            diff = diff.Text,
+            truncated = diff.Truncated,
+            omittedFiles = diff.OmittedFiles.Take(GitEngine.MaximumOmittedReported)
         });
     });
 
@@ -510,14 +621,15 @@ internal static class CodingEndpoints
     {
         var project = await service.Store.GetProjectAsync(owner, projectId, cancellationToken);
         if (project is not { State: "ready" }) return null;
-        var root = ExecRootDescriptor.Project(project.DefaultAgentId ?? project.Id, projectId);
+        var root = CodingService.ProjectRoot(project);
         var name = reference?.Trim() is { Length: > 0 } text ? text : project.DefaultBranch;
         string revision;
-        if (name.Length == 40 && name.All(char.IsAsciiHexDigitLower)) revision = name + "^{commit}";
+        if (GitEngine.IsSha(name)) revision = name + "^{commit}";
         else if (name == project.DefaultBranch || name.StartsWith("harness/", StringComparison.Ordinal)
                  && name.Length <= 80 && name.All(character => char.IsAsciiLetterOrDigit(character) || character is '/' or '-'))
             revision = $"refs/heads/{name}";
-        else throw new ArgumentException("ref must be the default branch, a conversation branch (harness/...) or a full commit hash.");
+        else throw new ArgumentException(
+            "ref must be the default branch, a conversation branch (harness/...), a full commit hash, or worktree with conversationId.");
         var commit = await service.Engine.ResolveAsync(root, revision, cancellationToken)
                      ?? throw new KeyNotFoundException("The ref was not found in this project.");
         return (project, root, commit);
@@ -530,11 +642,39 @@ internal static class CodingEndpoints
         return normalized is null || normalized == "." || normalized.StartsWith('-') ? normalized == "." ? "" : null : normalized;
     }
 
-    private static Task<IResult> ListFilesAsync(Guid projectId, string? path, string? @ref, CodingService service,
+    internal const string WorktreeRef = "worktree";
+
+    /// <summary>
+    /// The live worktree of a conversation of this project for <c>ref=worktree&amp;conversationId=</c>:
+    /// its server path, or why it cannot be read. Null when no worktree read was requested.
+    /// </summary>
+    private static async Task<(string? Path, IResult? Refusal)?> WorktreeAsync(CodingService service, Guid owner, Guid projectId,
+        string? reference, Guid? conversationId, CancellationToken cancellationToken)
+    {
+        if (conversationId is not { } id) return null;
+        if (reference != WorktreeRef) return (null, Invalid("conversationId reads a working tree: pass ref=worktree with it."));
+        var branch = await service.Store.GetBranchAsync(owner, id, cancellationToken);
+        if (branch is null || !branch.ConversationExists || branch.ProjectId != projectId)
+            return (null, Results.NotFound(new { error = "The coding conversation was not found in this project." }));
+        // The storage gate for server-side tree access outside git: an offline share is 503.
+        await service.Engine.RequireProjectTreeAsync(projectId, cancellationToken);
+        if (branch.WorktreeState == "present") return (service.Worktree(branch).ServerPath, null);
+        var error = branch.WorktreeState == "removed"
+            ? "This conversation's worktree was removed (its branch was merged or abandoned); browse its branch or a commit instead."
+            : "This conversation's worktree is not created yet; it is created before the next turn runs.";
+        return (null, Results.Conflict(new { error }));
+    }
+
+    // The worktree's .git file is git's link to its administration, not project content.
+    private static bool IsGitMetadata(string relative) => relative == ".git" || relative.StartsWith(".git/", StringComparison.Ordinal);
+
+    private static Task<IResult> ListFilesAsync(Guid projectId, string? path, string? @ref, Guid? conversationId, CodingService service,
         CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
         var relative = BrowserPath(path);
         if (relative is null) return Invalid("path must be a relative path inside the repository.");
+        if (await WorktreeAsync(service, identity.User.Id, projectId, @ref, conversationId, cancellationToken) is { } worktree)
+            return worktree.Refusal ?? ListWorktree(worktree.Path!, relative);
         if (await ResolveRefAsync(service, identity.User.Id, projectId, @ref, cancellationToken) is not { } resolved)
             return Results.NotFound();
         var treeish = relative.Length == 0 ? resolved.Commit + "^{tree}" : $"{resolved.Commit}:{relative}";
@@ -560,11 +700,61 @@ internal static class CodingEndpoints
         return Results.Ok(new { commit = resolved.Commit, path = relative, entries, truncated });
     });
 
-    private static Task<IResult> ReadFileAsync(Guid projectId, string? path, string? @ref, CodingService service,
+    /// <summary>
+    /// A directory of the live worktree, with the file tools' confinement: every component is opened
+    /// beneath the worktree on owned descriptors without following symbolic or magic links, and
+    /// entries are inspected without following links. Special files are not listed; names sort
+    /// ordinally. <c>commit</c> is null: this is no commit's state.
+    /// </summary>
+    private static IResult ListWorktree(string worktree, string relative)
+    {
+        if (IsGitMetadata(relative)) return Results.NotFound(new { error = "The path is not a directory in the working tree." });
+        List<(string Name, WorkspaceFileSystem.EntryInfo Info)> found = [];
+        var truncated = false;
+        try
+        {
+            using var directory = new WorkspaceFileSystem.DirectoryHandle(
+                WorkspaceFileSystem.OpenDirectory(worktree, relative.Length == 0 ? "." : relative), ".");
+            foreach (var name in directory.EnumerateEntryNames().Order(StringComparer.Ordinal))
+            {
+                if (relative.Length == 0 && name == ".git" || !TextBounds.IsPersistable(name)) continue;
+                var info = directory.Inspect(name);
+                if (info.Kind is WorkspaceFileSystem.EntryKind.Missing or WorkspaceFileSystem.EntryKind.Other) continue;
+                if (found.Count == MaxBrowserEntries) { truncated = true; break; }
+                found.Add((name, info));
+            }
+        }
+        catch (IOException)
+        {
+            return Results.NotFound(new { error = "The path is not a directory in the working tree (or passes through a symbolic link)." });
+        }
+        var entries = found.Select(entry => new
+        {
+            name = entry.Name,
+            type = entry.Info.Kind switch
+            {
+                WorkspaceFileSystem.EntryKind.Directory => "directory",
+                WorkspaceFileSystem.EntryKind.SymbolicLink => "symlink",
+                _ => "file"
+            },
+            mode = entry.Info.Kind switch
+            {
+                WorkspaceFileSystem.EntryKind.Directory => "040000",
+                WorkspaceFileSystem.EntryKind.SymbolicLink => "120000",
+                _ => entry.Info.Executable ? "100755" : "100644"
+            },
+            size = entry.Info.Kind == WorkspaceFileSystem.EntryKind.Directory ? (long?)null : entry.Info.Size
+        });
+        return Results.Ok(new { commit = (string?)null, path = relative, entries, truncated });
+    }
+
+    private static Task<IResult> ReadFileAsync(Guid projectId, string? path, string? @ref, Guid? conversationId, CodingService service,
         CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
         var relative = BrowserPath(path);
         if (string.IsNullOrEmpty(relative)) return Invalid("path must name a file inside the repository.");
+        if (await WorktreeAsync(service, identity.User.Id, projectId, @ref, conversationId, cancellationToken) is { } worktree)
+            return worktree.Refusal ?? await ReadWorktreeFileAsync(worktree.Path!, relative, cancellationToken);
         if (await ResolveRefAsync(service, identity.User.Id, projectId, @ref, cancellationToken) is not { } resolved)
             return Results.NotFound();
         var spec = $"{resolved.Commit}:{relative}";
@@ -575,12 +765,42 @@ internal static class CodingEndpoints
             token: cancellationToken)).Stdout).Trim(), CultureInfo.InvariantCulture);
         var blob = await service.Engine.RunAsync(resolved.Root, ["cat-file", "blob", spec], token: cancellationToken);
         if (blob.Status != "succeeded") return Results.Conflict(new { error = "The file could not be read." });
-        var bytes = blob.Stdout.AsSpan(0, Math.Min(blob.Stdout.Length, MaxFileBytes));
+        return FileResponse(resolved.Commit, relative, size, blob.Stdout.AsSpan(0, Math.Min(blob.Stdout.Length, MaxFileBytes)));
+    });
+
+    /// <summary>A regular file of the live worktree, opened with the file tools' confinement (no links, no special files).</summary>
+    private static async Task<IResult> ReadWorktreeFileAsync(string worktree, string relative, CancellationToken cancellationToken)
+    {
+        if (IsGitMetadata(relative)) return Results.NotFound(new { error = "The path is not a file in the working tree." });
+        FileStream stream;
+        try { stream = WorkspaceFileSystem.OpenFileForRead(relative, worktree); }
+        catch (IOException)
+        {
+            return Results.NotFound(new { error = "The path is not a regular file in the working tree (or passes through a symbolic link)." });
+        }
+        await using (stream)
+        {
+            var size = stream.Length;
+            var buffer = new byte[(int)Math.Min(size, MaxFileBytes)];
+            var read = 0;
+            while (read < buffer.Length)
+            {
+                var count = await stream.ReadAsync(buffer.AsMemory(read), cancellationToken);
+                if (count == 0) break;
+                read += count;
+            }
+            // A file the agent is rewriting may have shrunk since its size was read.
+            return FileResponse(null, relative, Math.Max(size, read), buffer.AsSpan(0, read));
+        }
+    }
+
+    /// <summary>Text up to <see cref="MaxFileBytes"/> (a cut keeps whole UTF-8 sequences), or binary without content.</summary>
+    private static IResult FileResponse(string? commit, string relative, long size, ReadOnlySpan<byte> bytes)
+    {
         var binary = bytes[..Math.Min(bytes.Length, 8000)].Contains((byte)0);
         string? content = null;
         if (!binary)
         {
-            // A cut text keeps whole UTF-8 sequences only.
             var take = bytes.Length;
             if (size > take)
             {
@@ -591,8 +811,8 @@ internal static class CodingEndpoints
             try { content = new UTF8Encoding(false, true).GetString(bytes[..take]); }
             catch (DecoderFallbackException) { binary = true; }
         }
-        return Results.Ok(new { commit = resolved.Commit, path = relative, size, binary, content, truncated = size > MaxFileBytes });
-    });
+        return Results.Ok(new { commit, path = relative, size, binary, content, truncated = size > MaxFileBytes });
+    }
 
     private static async Task<IResult> StorageAsync(Guid projectId, bool? refresh, CodingService service, WorkspaceSettings workspaces,
         ProjectStorage projectStorage, ProjectStorageCredentialStore credentials, CurrentIdentity identity,
@@ -693,9 +913,9 @@ internal static class CodingEndpoints
 /// <summary>The bounded, database-only <c>coding</c> section of the conversation state stream.</summary>
 internal static class CodingStateSnapshot
 {
-    internal sealed record State(Guid ProjectId, string ProjectName, string Branch, string Base, string Mode, long ModeRevision,
-        string WorktreeState, string? SyncOperation, int CheckpointCount, object? LatestCheckpoint, bool RedoAvailable,
-        IReadOnlyList<CodingDiagnostic> Diagnostics, IReadOnlyList<Terminal> Terminals);
+    internal sealed record State(Guid ProjectId, string ProjectName, string Branch, string Base, string? MainCommit, string Mode,
+        long ModeRevision, string WorktreeState, string? SyncOperation, int CheckpointCount, object? LatestCheckpoint,
+        object? PendingRewind, object? BuildRequested, IReadOnlyList<CodingDiagnostic> Diagnostics, IReadOnlyList<Terminal> Terminals);
 
     /// <summary>An open (or cleanup-unconfirmed) project terminal; its live state comes from the terminal API.</summary>
     internal sealed record Terminal(Guid Id, string Mode, DateTime CreatedAt, string? CleanupError);
@@ -705,16 +925,12 @@ internal static class CodingStateSnapshot
     {
         Guid projectId;
         string projectName, branch, baseBranch, mode, worktree;
-        string? sync;
+        string? sync, mainCommit;
         long revision;
         int count;
-        bool redo;
         await using (var command = new NpgsqlCommand("""
             SELECT p.id, p.name, b.branch_name, p.default_branch, cc.mode, cc.mode_revision, b.worktree_state, cc.sync_operation,
-                (SELECT count(*)::int FROM coding_checkpoints k WHERE k.conversation_id = b.conversation_id),
-                EXISTS(SELECT 1 FROM coding_rewinds w WHERE w.conversation_id = b.conversation_id AND w.origin = 'user'
-                    AND w.state IN ('pending', 'restored')
-                    AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id = w.conversation_id AND r.created_at > w.created_at))
+                (SELECT count(*)::int FROM coding_checkpoints k WHERE k.conversation_id = b.conversation_id), p.main_commit
             FROM coding_conversations cc
             JOIN project_branches b ON b.conversation_id = cc.conversation_id
             JOIN projects p ON p.id = b.project_id
@@ -734,12 +950,11 @@ internal static class CodingStateSnapshot
             worktree = reader.GetString(6);
             sync = reader.IsDBNull(7) ? null : reader.GetString(7);
             count = reader.GetInt32(8);
-            redo = reader.GetBoolean(9);
+            mainCommit = reader.IsDBNull(9) ? null : reader.GetString(9);
         }
         object? latest = null;
         await using (var command = new NpgsqlCommand($"""
-            SELECT k.id, k.conversation_id, k.sequence, k.kind, k.run_id, k.run_sequence, k.ref_name, k.commit_sha, k.tree_sha,
-                k.label, k.files_changed, k.insertions, k.deletions, k.omitted_files::text, k.created_at, k.ref_deleted_at IS NOT NULL
+            SELECT {CodingStore.CheckpointColumns}
             FROM coding_checkpoints k WHERE k.conversation_id = @conversation ORDER BY k.sequence DESC LIMIT 1;
             """, connection, transaction))
         {
@@ -748,6 +963,8 @@ internal static class CodingStateSnapshot
             if (await reader.ReadAsync(cancellationToken))
                 latest = CodingEndpoints.CheckpointResponse(CodingStore.ReadCheckpoint(reader, 0));
         }
+        var pendingRewind = await CodingStore.PendingRewindAsync(connection, transaction, conversationId, cancellationToken);
+        var buildRequest = await CodingStore.BuildRequestAsync(connection, transaction, conversationId, cancellationToken);
         var diagnostics = await CodingStore.ListOpenDiagnosticsAsync(connection, transaction, projectId, conversationId, 10,
             cancellationToken);
         var terminals = new List<Terminal>();
@@ -762,6 +979,7 @@ internal static class CodingStateSnapshot
             while (await reader.ReadAsync(cancellationToken))
                 terminals.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetDateTime(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
         }
-        return new(projectId, projectName, branch, baseBranch, mode, revision, worktree, sync, count, latest, redo, diagnostics, terminals);
+        return new(projectId, projectName, branch, baseBranch, mainCommit, mode, revision, worktree, sync, count, latest,
+            CodingEndpoints.PendingRewindResponse(pendingRewind), CodingEndpoints.BuildRequestedResponse(buildRequest), diagnostics, terminals);
     }
 }

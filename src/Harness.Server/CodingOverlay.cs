@@ -3,7 +3,7 @@ using Npgsql;
 
 /// <summary>The project/branch a coding conversation (or a subagent child of one) works in.</summary>
 internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
-    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null);
+    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false);
 
 /// <summary>An installed language pack that applies to the project, with its toolchain notes.</summary>
 internal sealed record LanguagePackNote(string Language, string Notes);
@@ -44,7 +44,9 @@ internal static class CodingOverlay
         builder.Append("Stay on this branch: do not switch branches, rewrite ").Append(coding.BaseBranch)
             .Append(coding.Child ? ", or leave a rebase or merge in progress. Changes reach " : ", or leave a rebase or merge in progress outside git_sync. Changes reach ")
             .Append(coding.BaseBranch)
-            .Append(" only through pull requests, which this local project does not have yet; never merge into it yourself.\n");
+            .Append(coding.HasUpstream
+                ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
+                : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
         builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
         builder.Append("playwright_page stays rooted at the agent workspace, not this worktree.\n");
         // Toolchain notes live here, not in a frame: they are standing instructions that change only
@@ -75,7 +77,8 @@ internal static class CodingOverlay
         CodingOverlayContext? context;
         Guid project;
         await using (var command = new NpgsqlCommand("""
-            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation, p.id
+            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation, p.id,
+                   EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id)
             FROM project_branches b
             JOIN projects p ON p.id = b.project_id
             JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
@@ -88,7 +91,8 @@ internal static class CodingOverlay
             command.Parameters.AddWithValue("conversation", conversationId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return null;
-            context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4));
+            context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4),
+                HasUpstream: reader.GetBoolean(6));
             project = reader.GetGuid(5);
         }
         // Installed packs the project's selection admits (all of them when it has none).
@@ -125,7 +129,7 @@ internal static class CodingOverlay
     internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
         IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null)
     {
-        var current = mode == CodingMode.Plan ? "plan" : "build";
+        var current = CodingModes.Name(mode);
         var modeDue = current != (lastNoticedMode ?? "build");
         if (!modeDue && rewinds.Count == 0 && fork is null) return null;
         var builder = new StringBuilder();
@@ -134,8 +138,9 @@ internal static class CodingOverlay
                 .Append("This conversation is in Plan mode: investigate and plan, but do not change the project. ")
                 .Append("file_edit and file_create work only under ").Append(PlanDirectory).Append("/; write the plan to ")
                 .Append(PlanPath(codingConversationId)).Append(". git_checkpoint and git_sync are refused. exec runs with the worktree ")
-                .Append("read-only (only .harness/plans, .home and .tmp are writable). When the plan is ready, call ask_user to ask ")
-                .Append("the user to switch to Build mode (the Plan/Build toggle or /build).\n");
+                .Append("read-only (only .harness/plans, .home and .tmp are writable). When the plan is ready, call ask_user with ")
+                .Append("intent request_build_mode to ask the user to switch to Build mode (they get a Switch to Build control; ")
+                .Append("the Plan/Build toggle and /build also switch).\n");
         else if (modeDue)
             builder.Append("[Harness coding notice: Build mode]\n")
                 .Append("This conversation is now in Build mode: you may change files, run commands with write access and use ")
@@ -253,7 +258,7 @@ internal static class CodingOverlay
         command.Parameters.AddWithValue("scope", scopeId);
         command.Parameters.AddWithValue("window", windowKey);
         command.Parameters.AddWithValue("anchor", anchorMessageId);
-        command.Parameters.AddWithValue("mode", mode == CodingMode.Plan ? "plan" : "build");
+        command.Parameters.AddWithValue("mode", CodingModes.Name(mode));
         command.Parameters.AddWithValue("content", content);
         command.Parameters.AddWithValue("rewinds", notedRewinds.ToArray());
         command.Parameters.AddWithValue("fork", forkNoted);
@@ -293,10 +298,10 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
                 when operation.Paths.Count > 0 && operation.Paths.All(path => IsPlanPath(path.Path, subject.WorkspaceRoot)) => null,
             FileTools.EditName or FileTools.CreateName =>
                 $"{operation.ToolName} was not run: this conversation is in Plan mode, where files change only under {CodingOverlay.PlanDirectory}/. " +
-                $"Write the plan to {plan}, then ask the user (ask_user) to switch to Build mode to make this change.",
+                $"Write the plan to {plan}, then ask the user to switch to Build mode (ask_user with intent request_build_mode) to make this change.",
             GitTools.CheckpointName or GitTools.SyncName =>
                 $"{operation.ToolName} was not run: this conversation is in Plan mode, which does not change the branch or files. " +
-                "Ask the user (ask_user) to switch to Build mode first; git_inspect still works.",
+                "Ask the user to switch to Build mode first (ask_user with intent request_build_mode); git_inspect still works.",
             _ => null
         };
         return error is null

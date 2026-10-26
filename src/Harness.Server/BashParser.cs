@@ -83,8 +83,6 @@ internal sealed class BashSyntaxTree
     internal int StartByte(int node) => _start[node];
     internal int EndByte(int node) => _end[node];
     internal bool IsNamed(int node) => (_flags[node] & NamedFlag) != 0;
-    internal bool IsError(int node) => (_flags[node] & ErrorFlag) != 0;
-    internal bool IsMissing(int node) => (_flags[node] & MissingFlag) != 0;
 
     internal IEnumerable<int> Children(int node)
     {

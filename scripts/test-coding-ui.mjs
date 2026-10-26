@@ -21,14 +21,14 @@ const sha = (c) => c.repeat(40)
 const stamp = (minutes) => new Date(Date.UTC(2026, 9, 26, 9, minutes)).toISOString()
 const agentA = uuid(1), agentB = uuid(2)
 const plain = uuid(11), c1 = uuid(31), c2 = uuid(32), c3 = uuid(33), created = uuid(34)
-const p1 = uuid(21), p2 = uuid(22), p3 = uuid(23)
-const runA = uuid(41), runB = uuid(42), job = uuid(51)
-const providerId = uuid(61)
+const p1 = uuid(21), p2 = uuid(22), p3 = uuid(23), p4 = uuid(26), c4 = uuid(36)
+const runA = uuid(41), runB = uuid(42), runQ = uuid(43), job = uuid(51), questionTool = uuid(61), questionMessage = uuid(802)
+const providerId = uuid(62)
 const checks = [], failures = []
 let server, browser
 
 const project = (id, name, overrides = {}) => ({ id, name, defaultBranch: 'main', defaultAgentId: agentA, defaultProviderId: null,
-  defaultModel: null, storageKind: 'local', state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3,
+  defaultModel: null, storageKind: 'local', storage: null, state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3,
   language: { packs: null, formatOnEdit: null }, revision: 1, createdAt: stamp(0), updatedAt: stamp(0), ...overrides })
 const languagePack = (id, language, installed) => ({ id, language, version: '2026.10.26', summary: `${language} diagnostics.`,
   fileTypes: ['*.py'], features: { diagnostics: true, navigation: true, formatter: null, linters: [] }, requires: [], downloadBytes: 1_000,
@@ -78,10 +78,72 @@ function fixture() {
     checkpoints: { [c1]: [checkpoint(6, 'turn', runB, 'Coder: Wire the inspector panes', 30, 3, 40, 6),
       checkpoint(5, 'snapshot', runB, null, 28, 2, 31, 4), checkpoint(4, 'turn', runA, 'Coder: Add the coding rail', 20, 2, 18, 2),
       checkpoint(3, 'snapshot', runA, null, 18), checkpoint(2, 'snapshot', runA, null, 15), checkpoint(1, 'base', null, null, 1, 0, 0, 0)] },
-    redo: { [c1]: false },
+    // Branch details the list reports per row (GET /api/projects/{id}/conversations); merged branches are archived.
+    counts: { [c1]: { ahead: 3, behind: 1 }, [c2]: { ahead: 0, behind: 2 } },
+    rewinds: {},
+    buildRequests: {},
+    transcripts: {},
+    pendingQuestions: [],
     terminals: {},
     bodies: [],
+    // Remote shares (GET .../storage `location`): state, reason and the stored SMB credential view, per project.
+    shares: {},
   }
+}
+
+const nasSettings = { kind: 'nfs', server: 'nas.lan', export: '/srv/exports/code', share: null, subdirectory: 'team', options: ['vers=4.1'] }
+/** A project on an NFS share with one conversation; its share starts offline. */
+function addRemoteProject(state) {
+  state.projects.push(project(p4, 'Shared NAS', { storageKind: 'nfs', storage: nasSettings }))
+  state.projectConversations[p4] = [branch(c4, p4, agentA, 'Tune the build', 'tune-the-build-1000')]
+  state.agentConversations[agentA].push(conversation(c4, agentA, 'Tune the build'))
+  state.checkpoints[c4] = [checkpoint(2, 'turn', runA, 'Coder: Cache the toolchain', 20), checkpoint(1, 'base', null, null, 1, 0, 0, 0)]
+  state.shares[p4] = { state: 'offline', reason: 'The share did not answer a probe within 5 s.', checkedAt: stamp(30), credential: null }
+}
+const shareOffline = (state, projectId) => state.shares[projectId]?.state === 'offline'
+const offlineRefusal = (state, projectId) => ({ status: 503, json: { code: 'project_storage_offline',
+  error: `Project storage is offline: ${state.shares[projectId].reason} Runs, rewinds and pull-request actions are refused until the share is reachable; Harness never falls back to local storage.` } })
+const location = (state, value) => {
+  const share = state.shares[value.id]
+  if (!value.storage) return { kind: 'local', state: 'online', reason: null, differences: [] }
+  return { kind: value.storageKind, state: share.state, reason: share.state === 'online' ? null : share.reason, checkedAt: share.checkedAt,
+    probeMilliseconds: share.state === 'online' ? 7 : null,
+    source: value.storage.kind === 'nfs' ? `${value.storage.server}:${value.storage.export}${value.storage.subdirectory ? `/${value.storage.subdirectory}` : ''}`
+      : `//${value.storage.server}/${value.storage.share}`, settings: value.storage,
+    credential: value.storage.kind === 'smb' ? share.credential : null,
+    gitConfig: value.storage.kind === 'smb' ? { 'core.symlinks': 'true', 'core.filemode': 'false', 'core.ignorecase': 'true' }
+      : { 'core.symlinks': 'true', 'core.filemode': 'true', 'core.ignorecase': 'false' },
+    differences: ['Hard links cannot cross between local storage and the share; dependency caches live on the share with the project.',
+      'If the share stops answering, the project goes offline: runs, rewinds, git and pull-request actions are refused until it answers again; nothing falls back to local storage.',
+      ...value.storage.kind === 'smb' ? ['SMB stores symbolic links as mfsymlinks files and gives every file the same mode and owner (uid/gid 1654); chmod is ignored.',
+        'Executable bits are not stored: git ignores mode changes (core.filemode=false).'] : [],
+      'Language-server file watching sees only changes made through Harness, not changes made directly on the file server.'] }
+}
+
+const listRow = (state, item) => ({ ...item, ahead: state.counts[item.conversationId]?.ahead ?? null,
+  behind: state.counts[item.conversationId]?.behind ?? null,
+  pullRequest: state.pullRequests[item.conversationId]?.number ? { number: state.pullRequests[item.conversationId].number,
+    state: state.pullRequests[item.conversationId].state, url: state.pullRequests[item.conversationId].url } : null })
+
+// A finished Plan-mode turn whose last tool asked to switch to Build (ask_user intent request_build_mode).
+function planQuestion(state, conversationId, agentId) {
+  const run = { id: runQ, ownerUserId: 'fixture-user', conversationId, status: 'succeeded', createdAt: stamp(10), startedAt: stamp(10),
+    completedAt: stamp(12), error: null, promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null,
+    cacheWritePromptTokens: null, providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model',
+    providerReasoningEffort: null }
+  const tool = { id: questionTool, ownerUserId: 'fixture-user', agentId, conversationId, runId: runQ, sequence: 1, runSequence: 1,
+    providerCallId: 'call-plan-ready', providerTurnId: null, providerToolName: 'ask_user', command: null, status: 'succeeded', stdout: '',
+    stderr: '', error: null, exitCode: null, requestedAt: stamp(11), startedAt: stamp(11), completedAt: stamp(11),
+    question: { id: questionTool.replaceAll('-', ''), prompt: 'The plan is ready in .harness/plans. Switch to Build mode so I can make the change?',
+      allowMultiple: false, allowCustomResponse: true, choices: [{ id: '1', label: 'Switch to Build', description: null },
+        { id: '2', label: 'Keep planning', description: null }] } }
+  state.transcripts[conversationId] = {
+    messages: [{ id: uuid(801), conversationId, runId: runQ, runSequence: 0, role: 'user', content: 'Plan the parser change.', createdAt: stamp(10) },
+      { id: questionMessage, conversationId, runId: runQ, runSequence: 2, role: 'assistant', content: tool.question.prompt, createdAt: stamp(12) }],
+    runs: [run], toolExecutions: [tool] }
+  state.buildRequests[conversationId] = questionTool
+  state.pendingQuestions = [{ conversationId, agentId, runId: runQ, executionId: questionTool, conversationTitle: 'Explore the parser',
+    agentName: 'Reviewer', createdAt: stamp(12), reminderDueAt: stamp(27) }]
 }
 
 // Project terminals of the fixture: GET/POST .../terminals views (CodingTerminalView).
@@ -105,8 +167,9 @@ const codingSection = (state, conversationId) => {
   const items = state.checkpoints[conversationId] ?? []
   const mode = state.modes[conversationId] ?? { mode: entry.mode, revision: entry.modeRevision }
   return { projectId: entry.projectId, projectName: state.projects.find(item => item.id === entry.projectId).name, branch: entry.branchName,
-    base: 'main', mode: mode.mode, modeRevision: mode.revision, worktreeState: 'present', syncOperation: null, checkpointCount: items.length,
-    latestCheckpoint: items[0] ?? null, redoAvailable: state.redo[conversationId] ?? false,
+    base: 'main', mainCommit: sha('a'), mode: mode.mode, modeRevision: mode.revision, worktreeState: 'present', syncOperation: null,
+    checkpointCount: items.length, latestCheckpoint: items[0] ?? null, pendingRewind: state.rewinds[conversationId] ?? null,
+    buildRequested: mode.mode === 'plan' && state.buildRequests[conversationId] ? { questionId: state.buildRequests[conversationId] } : null,
     terminals: (state.terminals[conversationId] ?? []).map(item => ({ id: item.id, mode: item.mode, createdAt: item.createdAt, cleanupError: null })),
     diagnostics: entry.projectId === p1 ? [{ id: uuid(71), projectId: p1, conversationId: null, runId: null, kind: 'storage_warning',
       code: 'project_quota', message: 'The project uses 10.4 GiB, above its soft quota of 10.0 GiB. Remove finished conversations or raise the quota.',
@@ -114,8 +177,10 @@ const codingSection = (state, conversationId) => {
 }
 const snapshot = (state, conversationId, agentId) => {
   const coding = codingSection(state, conversationId)
-  return { conversationId, agentId, messages: [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
-    content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: [], reasoningMessages: [], toolExecutions: [], execJobs: [],
+  const transcript = state.transcripts[conversationId]
+  return { conversationId, agentId, messages: transcript?.messages ?? [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
+    content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
+  toolExecutions: transcript?.toolExecutions ?? [], execJobs: [],
   interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [], ...(coding ? { coding } : {}) }
 }
 
@@ -159,7 +224,7 @@ async function route(state, request) {
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ providerId: p.split('/')[3], providerType: 'fixture', availability: 'available',
     error: null, models: [{ id: 'fixture-model', name: null, displayName: 'Fixture model', description: null, contextMaximum: 262144,
       supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] })
-  if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
+  if (p === '/api/notifications/state') return json({ pendingQuestions: state.pendingQuestions })
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
   if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
     canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
@@ -185,8 +250,21 @@ async function route(state, request) {
     const request = body()
     if (state.projects.some(item => item.name.toLowerCase() === request.name.toLowerCase()))
       return json({ error: 'A project with that name already exists.' }, 409)
-    const value = project(state.projects.some(item => item.id === p3) ? uuid(24) : p3, request.name,
-      { defaultBranch: request.clone ? 'trunk' : request.defaultBranch, defaultAgentId: request.defaultAgentId })
+    const storage = request.storage
+    if (storage && state.createDelayMs) await new Promise(resolve => setTimeout(resolve, state.createDelayMs))
+    // The fixture's refusals: a server field error, an incompatible share (the probe's reason) and a non-empty one.
+    if (storage?.server === 'refused.lan') return json({ error: 'Server must be a DNS hostname or an IPv4/IPv6 address (no port, user, path or spaces).',
+      field: 'storage.server' }, 400)
+    if (storage?.share === 'fat32') return json({ error: 'The share cannot hold a git project: The share does not honour exclusive create (O_EXCL), which git\'s lock files (index.lock, ref locks) rely on; concurrent git operations could corrupt the repository.' }, 409)
+    if (storage?.export === '/srv/used') return json({ error: 'The share directory is not empty (old.txt); create the project on an empty export, share or subdirectory. Harness never adopts or overwrites existing files.' }, 409)
+    const id = state.projects.some(item => item.id === p3) ? uuid(24) : p3
+    const settings = storage ? { kind: storage.kind, server: storage.server, export: storage.export ?? null, share: storage.share ?? null,
+      subdirectory: storage.subdirectory ?? null, options: storage.options ?? [] } : null
+    if (storage) state.shares[id] = { state: 'online', reason: null, checkedAt: stamp(41),
+      credential: storage.credential ? { configured: true, username: storage.credential.username, domain: storage.credential.domain ?? null } : null }
+    const value = project(id, request.name,
+      { defaultBranch: request.clone ? 'trunk' : request.defaultBranch, defaultAgentId: request.defaultAgentId,
+        storageKind: storage?.kind ?? 'local', storage: settings })
     state.projects.push(value)
     state.projectConversations[value.id] ??= []
     return json({ project: value, omittedFiles: request.import ? ['assets/video.mp4'] : [], import: request.import ? { files: 128, directories: 14,
@@ -200,13 +278,21 @@ async function route(state, request) {
     if (!tail && method === 'PUT') {
       const request = body()
       if (request.revision !== current.revision) return json({ error: 'The project changed; reload it.' }, 409)
+      if (request.storageCredential?.action === 'replace') {
+        if (request.storageCredential.username === 'refused') return json({ error: 'SMB username must be 1-256 characters without control characters.',
+          field: 'storage.credential.username' }, 400)
+        const share = state.shares[id]
+        share.credential = { configured: true, username: request.storageCredential.username, domain: request.storageCredential.domain ?? null }
+        // An offline project is remounted with the new credential at once.
+        if (share.state === 'offline') Object.assign(share, { state: 'online', reason: null, checkedAt: stamp(46) })
+      }
       Object.assign(current, { name: request.name, defaultAgentId: request.defaultAgentId, defaultProviderId: request.defaultProviderId,
         defaultModel: request.defaultModel, softQuotaBytes: request.softQuotaBytes, language: request.language ?? current.language,
         revision: current.revision + 1 })
       return json(current)
     }
     if (!tail && method === 'DELETE') return json({ error: 'The project still has 3 conversations; delete them first.' }, 409)
-    if (tail === 'conversations' && method === 'GET') return json(state.projectConversations[id])
+    if (tail === 'conversations' && method === 'GET') return json(state.projectConversations[id].map(item => listRow(state, item)))
     if (tail === 'conversations' && method === 'POST') {
       const request = body()
       const value = branch(created, id, request.agentId, request.title ?? 'New coding conversation', 'fix-the-build-1000',
@@ -226,24 +312,33 @@ async function route(state, request) {
       return json(upstreamView(state, id))
     }
     if (tail === 'upstream/sync') return json({ status: 'up_to_date', upstreamCommit: sha('a'), localCommit: sha('a'), message: 'main is up to date with GitHub.' })
-    if (tail === 'storage') return json({ measurement: { historyBytes: 1_200_000_000, worktreeBytes: 8_900_000_000, dependencyBytes: 6_100_000_000,
+    if (tail === 'storage') return json({ location: location(state, current), measurement: { historyBytes: 1_200_000_000, worktreeBytes: 8_900_000_000, dependencyBytes: 6_100_000_000,
       cacheBytes: 1_100_000_000, worktrees: 3, truncated: false, measuredAt: stamp(4) }, measuredAt: stamp(4),
     refreshRequested: url.searchParams.get('refresh') === 'true', snapshotCount: 42, softQuotaBytes: current.softQuotaBytes,
-    disk: { totalBytes: 238_000_000_000, freeBytes: 132_000_000_000 }, warnings: [] })
+    disk: current.storage ? null : { totalBytes: 238_000_000_000, freeBytes: 132_000_000_000 }, warnings: [] })
+    // Every route that needs the tree of an offline project is refused with the storage code.
+    if (['files', 'file'].includes(tail) && shareOffline(state, id)) return offlineRefusal(state, id)
+    if (tail === 'conversations' && method === 'POST' && shareOffline(state, id)) return offlineRefusal(state, id)
+    // ref=worktree&conversationId= reads the live working tree: no commit, and an uncommitted file.
+    const worktree = url.searchParams.get('ref') === 'worktree'
+    if (worktree && !url.searchParams.get('conversationId')) return json({ error: 'ref=worktree needs conversationId.' }, 400)
+    const commit = worktree ? null : sha(url.searchParams.get('ref') === 'main' ? 'a' : 'b')
     if (tail === 'files') {
       const path = url.searchParams.get('path') ?? ''
       const entries = path === '' ? [{ name: 'README.md', type: 'file', mode: '100644', size: readme.length },
-        { name: 'src', type: 'directory', mode: '040000', size: null }, { name: 'package.json', type: 'file', mode: '100644', size: 512 }]
+        { name: 'src', type: 'directory', mode: '040000', size: null }, { name: 'package.json', type: 'file', mode: '100644', size: 512 },
+        ...(worktree ? [{ name: 'notes.txt', type: 'file', mode: '100644', size: 18 }] : [])]
         : path === 'src' ? [{ name: 'App.tsx', type: 'file', mode: '100644', size: 8400 }, { name: 'codingApi.ts', type: 'file', mode: '100644', size: 3000 }]
           : null
-      return entries ? json({ commit: sha(url.searchParams.get('ref') === 'main' ? 'a' : 'b'), path, entries, truncated: false })
+      return entries ? json({ commit, path, entries, truncated: false })
         : json({ error: 'The path is not a directory at this ref.' }, 404)
     }
     if (tail === 'file') {
       const path = url.searchParams.get('path')
-      if (path === `.harness/plans/${c1}.md`) return json({ commit: sha('b'), path, size: 120, binary: false, truncated: false,
+      if (path === `.harness/plans/${c1}.md`) return json({ commit, path, size: 120, binary: false, truncated: false,
         content: '# Plan\n\n1. Add the **projects rail**.\n2. Wire the inspector panes.\n3. Verify phone layouts at 320 px.\n' })
-      if (path === 'README.md') return json({ commit: sha('b'), path, size: readme.length, binary: false, content: readme, truncated: false })
+      if (path === 'README.md') return json({ commit, path, size: readme.length, binary: false, content: readme, truncated: false })
+      if (path === 'notes.txt' && worktree) return json({ commit, path, size: 18, binary: false, content: 'not committed yet\n', truncated: false })
       return json({ error: 'The path is not a file at this ref.' }, 404)
     }
   }
@@ -253,13 +348,22 @@ async function route(state, request) {
   if (conversationMatch) {
     const [, id, tail] = conversationMatch
     const entry = Object.values(state.projectConversations).flat().find(item => item.conversationId === id)
+    const offline = entry && shareOffline(state, entry.projectId)
+    if (offline && (['diff', 'rewind', 'rewind/redo'].includes(tail) || /^checkpoints\/[^/]+\/diff$/.test(tail)
+      || (tail === 'pull-request' && method === 'POST') || (tail === 'terminals' && method === 'POST'))) {
+      if (method !== 'GET') body()
+      return offlineRefusal(state, entry.projectId)
+    }
     if (tail === 'coding') {
       if (!entry) return json({ error: 'Not a coding conversation.' }, 404)
       const mode = state.modes[id] ?? { mode: entry.mode, revision: entry.modeRevision }
+      // The git view of an offline project reports the refusal as gitError (CodingStateAsync).
       return json({ conversation: { ...entry, mode: mode.mode, modeRevision: mode.revision }, base: 'main', planPath: `.harness/plans/${id}.md`,
-        git: { head: entry.branchName, ahead: id === c1 ? 3 : 0, behind: id === c1 ? 1 : 2, changed: [], changedTruncated: false, conflicts: [],
-          invariantViolations: [] }, gitError: null, latestCheckpoint: state.checkpoints[id]?.[0] ?? null, redoAvailable: state.redo[id] ?? false,
-        diagnostics: [] })
+        git: offline ? null : { head: entry.branchName, ahead: state.counts[id]?.ahead ?? 0, behind: state.counts[id]?.behind ?? 0, changed: [], changedTruncated: false, conflicts: [],
+          invariantViolations: [] }, gitError: offline ? offlineRefusal(state, entry.projectId).json.error : null,
+        latestCheckpoint: state.checkpoints[id]?.[0] ?? null,
+        pendingRewind: state.rewinds[id] ?? null,
+        buildRequested: mode.mode === 'plan' && state.buildRequests[id] ? { questionId: state.buildRequests[id] } : null, diagnostics: [] })
     }
     if (tail === 'coding/mode') {
       const request = body()
@@ -301,7 +405,10 @@ async function route(state, request) {
       const checkpointId = tail.split('/')[1]
       const item = state.checkpoints[id].find(value => value.id === checkpointId)
       const previous = state.checkpoints[id].find(value => value.sequence === item.sequence - 1)
-      return json({ checkpoint: item, from: previous?.id ?? null, diff: patch, truncated: false })
+      // A turn commit or milestone is diffed from its parent commit (the whole turn); a step from the previous checkpoint.
+      const base = item.kind === 'turn' || item.kind === 'milestone' ? 'parent' : previous ? 'previous' : 'none'
+      return json({ checkpoint: item, base, from: base === 'previous' ? previous.id : null,
+        fromCommit: base === 'parent' ? sha('f') : base === 'previous' ? previous.commit : null, diff: patch, truncated: false })
     }
     if (tail === 'diff') return json(url.searchParams.get('base') === 'head'
       ? { from: sha('6'), filesChanged: 0, insertions: 0, deletions: 0, diff: '', truncated: false, omittedFiles: [] }
@@ -309,24 +416,40 @@ async function route(state, request) {
     if (tail === 'rewind') {
       const request = body()
       const item = state.checkpoints[id].find(value => value.id === request.checkpointId)
-      state.redo[id] = true
-      return json({ rewindId: uuid(95), scope: request.scope, state: 'pending', checkpoint: item, restoredFiles: ['README.md', 'src/codingApi.ts'],
+      state.rewindCount = (state.rewindCount ?? 0) + 1
+      state.rewinds[id] = { rewindId: uuid(950 + state.rewindCount), scope: request.scope, checkpointId: item.id, sequence: item.sequence, restoredFileCount: 2,
+        createdAt: stamp(45) }
+      return json({ rewindId: state.rewinds[id].rewindId, scope: request.scope, state: 'pending', checkpoint: item, restoredFiles: ['README.md', 'src/codingApi.ts'],
         branchResetTo: item.kind === 'turn' ? item.commit : null, conversationHiddenAtNextMessage: request.scope === 'files_and_conversation' })
     }
-    if (tail === 'rewind/redo') { state.bodies.push({ method, path: p, body: null }); state.redo[id] = false; return json({ rewindId: uuid(95), state: 'redone' }) }
+    if (tail === 'rewind/redo') {
+      state.bodies.push({ method, path: p, body: null })
+      const redone = state.rewinds[id].rewindId
+      delete state.rewinds[id]
+      return json({ rewindId: redone, state: 'redone' })
+    }
     if (tail === 'pull-request' && method === 'GET') return entry ? json({ pullRequest: state.pullRequests[id] ?? null })
       : json({ error: 'Not a coding conversation.', code: 'not_coding_conversation' }, 404)
     if (tail === 'pull-request' && method === 'POST') {
       body()
       state.pullRequests[id] = { conversationId: id, projectId: entry.projectId, remoteBranch: `harness/harness-web/${entry.branchName.slice(8)}`, number: 12,
         url: 'https://github.com/example/harness-web/pull/12', state: 'open', headCommit: sha('6'), mergeCommit: null, mergedAt: null, closedAt: null,
-        pushedCommit: sha('6'), pushedAt: stamp(31), forcedAt: null, pendingCommit: null, pushError: null, pollError: null, mergeSettled: false }
+        pushedCommit: sha('6'), pushedAt: stamp(31), forcedAt: null, pendingCommit: null, pushError: null, pollError: null, mergeSettled: false,
+        checks: { state: 'failure', total: 4, failed: 1, partial: true } }
       return json({ pullRequest: state.pullRequests[id], created: true, push: 'created' })
     }
-    if (tail === 'messages') return json([{ id: uuid(800), conversationId: id, runId: null, runSequence: null, role: 'user',
-      content: 'Build the Coding mode UI.', createdAt: stamp(2) }])
-    if (['runs', 'compactions', 'exec-jobs', 'attachments'].includes(tail)) return json([])
-    if (tail === 'reasoning-messages' || tail === 'tool-executions') return json([])
+    if (tail === 'messages') return json(state.transcripts[id]?.messages ?? [{ id: uuid(800), conversationId: id, runId: null, runSequence: null,
+      role: 'user', content: 'Build the Coding mode UI.', createdAt: stamp(2) }])
+    if (tail === 'runs') return json(state.transcripts[id]?.runs ?? [])
+    if (tail === 'tool-executions') return json(state.transcripts[id]?.toolExecutions ?? [])
+    if (tail === 'turns' && method === 'POST') {
+      const request = body()
+      return json({ message: { id: uuid(803), conversationId: id, runId: uuid(44), runSequence: 0, role: 'user', content: request.content,
+        createdAt: stamp(50) }, run: { ...state.transcripts[id].runs[0], id: uuid(44), status: 'queued', startedAt: null, completedAt: null,
+        createdAt: stamp(50) } }, 202)
+    }
+    if (['compactions', 'exec-jobs', 'attachments'].includes(tail)) return json([])
+    if (tail === 'reasoning-messages') return json([])
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
     if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
       candidateMessageTokens: 0, availableTokens: 262044 })
@@ -339,8 +462,9 @@ async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: (error.stack ?? String(error)).split('\n').slice(0, 6).join(' | ') }) }
 }
 
-async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', forcedColors = 'none' } = {}) {
+async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', forcedColors = 'none', setup = null } = {}) {
   const state = fixture()
+  setup?.(state)
   const context = await browser.newContext({ viewport, locale: 'en-US', colorScheme, forcedColors, reducedMotion: 'reduce' })
   const page = await context.newPage()
   page.setDefaultTimeout(10_000)
@@ -355,7 +479,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
     const request = handle.request(), url = new URL(request.url())
     if (url.origin !== origin) { state.errors.push('external request: ' + url.origin); return handle.abort() }
     if (!url.pathname.startsWith('/api/')) return handle.continue()
-    state.requests.push({ method: request.method(), path: url.pathname, search: url.search })
+    state.requests.push({ method: request.method(), path: url.pathname, search: url.search, at: Date.now() })
     if (url.pathname.endsWith('/events')) return handle.abort()
     const response = await route(state, request)
     if (response) return handle.fulfill(response).catch(() => {})
@@ -411,10 +535,12 @@ try {
       await rail.locator('.coding-row', { hasText: 'Old spike' }).getByText('Merged').waitFor()
       await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).getByText('↑3 ↓1').waitFor()
       assert.equal(await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).locator('.ahead-behind .visually-hidden').textContent(), '3 commits ahead of main, 1 behind')
+      await rail.locator('.coding-row', { hasText: 'Explore the parser' }).getByText('↑0 ↓2').waitFor()
+      assert.equal(await rail.locator('.coding-row', { hasText: 'Old spike' }).locator('.ahead-behind').count(), 0, 'an archived branch has no counts')
       await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).getByText('harness/add-the-coding-ui-1000').waitFor()
       await shot('desktop-projects-rail')
-      // Merged branches are not read for details; active ones are.
-      assert.equal(state.requests.filter(r => r.path === `/api/conversations/${c3}/coding`).length, 0)
+      // The list read carries every row's details: no per-row coding or pull-request reads.
+      assert.deepEqual(state.requests.filter(r => /^\/api\/conversations\/[^/]+\/(coding|pull-request)$/.test(r.path)), [])
     })
     await check('a project is created from a copy of an agent workspace', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
@@ -532,7 +658,7 @@ try {
       await dialog.getByRole('button', { name: 'Rewind files & conversation' }).click()
       await dialog.waitFor({ state: 'detached' })
       await emitState(c1, agentA)
-      await inspector.getByText(/Files rewound to checkpoint #3 \(2 files restored\)/).waitFor()
+      await inspector.getByText(/Files and conversation rewound to checkpoint #3 \(2 files restored\)/).waitFor()
       await page.locator('.rewind-notice', { hasText: 'hidden when you send your next message' }).waitFor()
       await shot('desktop-checkpoints-rewound')
       await page.locator('.rewind-notice').getByRole('button', { name: 'Redo' }).click()
@@ -545,15 +671,28 @@ try {
       assert.equal(await filesOnly.getByRole('radio', { name: /Files only/ }).isChecked(), true)
       await filesOnly.getByRole('button', { name: 'Rewind files' }).click()
       await filesOnly.waitFor({ state: 'detached' })
-      await inspector.getByText(/The transcript is kept/).waitFor()
+      await emitState(c1, agentA)
+      await inspector.getByText(/^Files rewound to checkpoint #3 \(2 files restored\)\. The transcript is kept/).waitFor()
       const rewinds = state.bodies.filter(item => item.path.endsWith('/rewind')).map(item => item.body)
       assert.deepEqual(rewinds, [{ checkpointId: uuid(103), scope: 'files_and_conversation' }, { checkpointId: uuid(103), scope: 'files' }])
       assert.equal(state.bodies.filter(item => item.path.endsWith('/rewind/redo')).length, 1)
       await inspector.getByRole('button', { name: 'Redo' }).click()
       await inspector.getByText(/The transcript is kept/).waitFor({ state: 'detached' })
+      // A turn commit's diff is the whole turn (from its parent commit), matching its stats.
+      await inspector.getByRole('button', { name: /Turn commit #6/ }).click()
+      await inspector.getByText('Changes in this turn').waitFor()
     })
-    await check('Files browses the branch tree, views a file with line numbers and switches to main', async () => {
+    await check('Files opens on the working tree (uncommitted files included), then browses the branch and main', async () => {
       await inspector.getByRole('tab', { name: /Files/ }).click()
+      assert.equal(await inspector.getByRole('button', { name: 'Working tree' }).getAttribute('aria-pressed'), 'true')
+      await inspector.getByText(/as it is on disk now, including changes not yet committed/).waitFor()
+      await inspector.getByRole('button', { name: /notes\.txt/ }).click()
+      await inspector.locator('.file-line', { hasText: 'not committed yet' }).waitFor()
+      await inspector.getByRole('button', { name: 'All files' }).click()
+      assert.ok(state.requests.some(r => r.path === `/api/projects/${p1}/file` && r.search.includes(`ref=worktree&conversationId=${c1}`)))
+      await inspector.getByRole('button', { name: 'This branch' }).click()
+      await inspector.getByText(/committed files only/).waitFor()
+      assert.equal(await inspector.getByRole('button', { name: /notes\.txt/ }).count(), 0)
       await inspector.getByText('src', { exact: true }).click()
       await inspector.getByRole('button', { name: /codingApi\.ts/ }).waitFor()
       await inspector.getByRole('button', { name: /README\.md/ }).click()
@@ -577,6 +716,8 @@ try {
       await dialog.waitFor({ state: 'detached' })
       const posted = state.bodies.find(item => item.path === `/api/conversations/${c1}/pull-request`).body
       assert.match(posted.conversationUrl, new RegExp(`/\\?agent=${agentA}&conversation=${c1}#/chat$`))
+      await bar.locator('.pr-checks', { hasText: '1 failing' }).waitFor()
+      assert.match(await bar.locator('.pr-checks').getAttribute('title'), /1 of 4 checks failed\. Some results are not shown/)
       await bar.getByRole('button', { name: 'PR #12 Open' }).click()
       await bar.getByText('Updated after each turn', { exact: false }).waitFor()
       assert.equal(await bar.getByRole('link', { name: 'View on GitHub' }).getAttribute('href'), 'https://github.com/example/harness-web/pull/12')
@@ -630,6 +771,35 @@ try {
       await page.getByText('Another project.').waitFor()
     })
     await check('no unexpected requests or page errors (conversation)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 3. After a reload: the rewind banner comes from the server, and a Plan-mode question asks to switch to Build.
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, agentId: agentB, conversationId: c2 } })
+    planQuestion(state, c2, agentB)
+    state.rewinds[c2] = { rewindId: uuid(96), scope: 'files', checkpointId: uuid(103), sequence: 3, restoredFileCount: 1, createdAt: stamp(9) }
+    await page.reload()
+    await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
+    await emitState(c2, agentB)
+    await check('a reloaded conversation names its pending rewind’s checkpoint and scope', async () => {
+      await page.locator('.rewind-notice', { hasText: /^Files rewound to checkpoint #3 \(1 file restored\)\. The transcript is kept/ }).waitFor()
+    })
+    await check('Switch to Build on the Plan-mode question switches the mode and answers the question', async () => {
+      const card = page.getByRole('article', { name: 'Assistant question' })
+      await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
+      await shot('desktop-switch-to-build')
+      await card.getByRole('button', { name: 'Switch to Build' }).click()
+      await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'build')
+      const deadline = Date.now() + 5000
+      while (!state.bodies.some(item => item.path === `/api/conversations/${c2}/turns`) && Date.now() < deadline) await page.waitForTimeout(50)
+      assert.deepEqual(state.bodies.filter(item => item.path === `/api/conversations/${c2}/coding/mode`).map(item => item.body),
+        [{ mode: 'build', revision: 2, cancelRunning: false }])
+      const turn = state.bodies.find(item => item.path === `/api/conversations/${c2}/turns`)?.body
+      assert.equal(turn?.answerToQuestionId, questionTool)
+      assert.match(turn?.content ?? '', /^Switched to Build mode/)
+    })
+    await check('no unexpected requests or page errors (reload)', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
 
@@ -741,7 +911,223 @@ try {
     await context.close()
   }
 
-  // 3. Phone layouts and the forced-colors palette.
+  // 5. Remote project storage: NFS and SMB creation, settings, credential replacement, offline state and recovery.
+  {
+    const { context, page, state, shot } = await open()
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    await rail.getByRole('button', { name: 'Coding', exact: true }).click()
+    await rail.getByRole('heading', { name: 'Projects' }).waitFor()
+    const creations = () => state.bodies.filter(item => item.method === 'POST' && item.path === '/api/projects')
+    await check('NFS creation: inline grammar errors, typed options, forced options, a server field error and a non-empty export', async () => {
+      await rail.getByRole('button', { name: /New project/ }).click()
+      const dialog = page.getByRole('dialog', { name: 'New project' })
+      await dialog.getByLabel('Name').fill('NAS project')
+      const kind = dialog.getByRole('group', { name: 'Storage' })
+      assert.equal(await kind.getByRole('button', { name: 'This server' }).getAttribute('aria-pressed'), 'true', 'this server is the default')
+      await kind.getByRole('button', { name: 'NFS share' }).click()
+      await dialog.getByText('must be empty', { exact: false }).waitFor()
+      await dialog.getByText('Harness mounts the share on the workspace node', { exact: false }).waitFor()
+      await dialog.getByRole('textbox', { name: 'Server' }).fill('nas.lan')
+      const exportField = dialog.getByRole('textbox', { name: 'Export' })
+      await exportField.fill('srv/code')
+      await exportField.blur()
+      await dialog.getByText('NFS export must be an absolute path such as /srv/exports/code.').waitFor()
+      assert.equal(await exportField.getAttribute('aria-invalid'), 'true')
+      assert.match(await exportField.evaluate(element => document.getElementById(element.getAttribute('aria-describedby').split(' ').at(-1))?.textContent),
+        /absolute path/, 'the error describes the input')
+      await dialog.getByText('Mount options').click()
+      await dialog.getByRole('textbox', { name: 'Retransmit timeout (timeo)' }).fill('5')
+      for (const option of ['hard', 'proto=tcp', 'retry=0', 'nosuid', 'nodev'])
+        await dialog.getByRole('list', { name: 'Options Harness always sets' }).getByText(option, { exact: true }).waitFor()
+      await dialog.getByLabel('NFS version').selectOption('3')
+      await dialog.getByRole('list', { name: 'Options Harness always sets' }).getByText('nolock', { exact: true }).waitFor()
+      await dialog.getByLabel('NFS version').selectOption('')
+      await dialog.getByRole('button', { name: 'Create project' }).click()
+      await dialog.getByText('Mount option “timeo” must be an integer from 10 to 600.').waitFor()
+      assert.equal(creations().length, 0, 'an invalid draft is not sent')
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-storage-field')), 'export', 'focus moves to the first invalid field')
+      await shot('desktop-new-project-nfs-errors')
+      await exportField.fill('/srv/code')
+      await dialog.getByRole('textbox', { name: 'Retransmit timeout (timeo)' }).fill('50')
+      await dialog.getByRole('textbox', { name: 'Server' }).fill('refused.lan')
+      await dialog.getByRole('button', { name: 'Create project' }).click()
+      const server = dialog.getByRole('textbox', { name: 'Server' })
+      await dialog.getByText(/Server must be a DNS hostname/).waitFor()
+      assert.equal(await server.getAttribute('aria-invalid'), 'true', 'the server field error is on its input')
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('data-storage-field')), 'server')
+      await server.fill('nas.lan')
+      assert.equal(await server.getAttribute('aria-invalid'), null, 'editing the field clears its server error')
+      await exportField.fill('/srv/used')
+      await dialog.getByRole('button', { name: 'Create project' }).click()
+      await dialog.getByRole('alert').getByText(/The share directory is not empty \(old\.txt\)/).waitFor()
+      await exportField.fill('/srv/code')
+      await dialog.getByRole('button', { name: 'Create project' }).click()
+      const done = page.getByRole('dialog', { name: 'Project created' })
+      await done.getByText('Executable bits are kept.').waitFor()
+      await done.getByText(/Language-server file watching sees only changes made through Harness/).waitFor()
+      assert.deepEqual(creations().at(-1).body, { name: 'NAS project', defaultBranch: 'main', defaultAgentId: agentA,
+        storage: { kind: 'nfs', server: 'nas.lan', export: '/srv/code', options: ['timeo=50'] } })
+      await shot('desktop-new-project-nfs-created')
+      await done.getByRole('button', { name: 'Done' }).click()
+      await rail.locator('.project-toggle', { hasText: 'NAS project' }).locator('abbr[title="NFS share"]', { hasText: 'NFS' }).waitFor()
+    })
+    const password = 'S3cret, = ;$()'
+    await check('SMB creation: the incompatible share’s reason, honest progress, and the password is never echoed', async () => {
+      await rail.getByRole('button', { name: /New project/ }).click()
+      const dialog = page.getByRole('dialog', { name: 'New project' })
+      await dialog.getByLabel('Name').fill('Windows share')
+      await dialog.getByRole('group', { name: 'Storage' }).getByRole('button', { name: 'SMB share' }).click()
+      await dialog.getByRole('textbox', { name: 'Server' }).fill('files.lan')
+      await dialog.getByRole('textbox', { name: 'Share' }).fill('fat32')
+      await dialog.getByRole('textbox', { name: 'Username' }).fill('coder')
+      await dialog.getByRole('textbox', { name: 'Domain (optional)' }).fill('LAN')
+      const secret = dialog.getByLabel('Password')
+      await secret.fill(password)
+      assert.equal(await secret.getAttribute('type'), 'password')
+      assert.equal(await secret.getAttribute('autocomplete'), 'new-password')
+      await dialog.getByRole('button', { name: 'Create project' }).click()
+      await dialog.getByRole('alert').getByText(/The share cannot hold a git project: The share does not honour exclusive create/).waitFor()
+      await shot('desktop-new-project-smb-incompatible')
+      await dialog.getByRole('textbox', { name: 'Share' }).fill('projects')
+      state.createDelayMs = 1500
+      await dialog.getByRole('button', { name: 'Create project' }).click()
+      await dialog.getByRole('status').getByText('Setting up the SMB share').waitFor()
+      await dialog.getByText('Check that git works on it', { exact: false }).waitFor()
+      assert.equal(await dialog.getByRole('button', { name: 'Setting up the share…' }).isDisabled(), true)
+      await shot('desktop-new-project-smb-progress')
+      const done = page.getByRole('dialog', { name: 'Project created' })
+      await done.getByText('Executable bits are not stored; git ignores mode changes.').waitFor()
+      state.createDelayMs = 0
+      assert.deepEqual(creations().at(-1).body.storage, { kind: 'smb', server: 'files.lan', share: 'projects',
+        credential: { username: 'coder', password, domain: 'LAN' } })
+      await done.getByRole('button', { name: 'Done' }).click()
+      await done.waitFor({ state: 'detached' })
+      assert.equal(await page.evaluate((value) => document.body.innerText.includes(value)
+        || [...document.querySelectorAll('input')].some(input => input.value === value), password), false, 'the password is not shown or kept in a field')
+    })
+    await check('settings → Storage: kind, location, state, git settings, credential view and an explained fixed location', async () => {
+      const group = rail.locator('.project-group', { hasText: 'Windows share' })
+      await group.getByRole('button', { name: 'Settings for Windows share' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Project settings' })
+      await dialog.getByRole('tab', { name: 'Storage' }).click()
+      const share = dialog.locator('.share-location')
+      await share.getByRole('heading', { name: 'SMB share' }).waitFor()
+      await share.getByText('Online', { exact: true }).waitFor()
+      await share.getByText('//files.lan/projects', { exact: true }).waitFor()
+      await share.getByText('The share answers (probe 7 ms).', { exact: false }).waitFor()
+      await share.getByText('core.symlinks=true · core.filemode=false · core.ignorecase=true').waitFor()
+      await share.getByText(/Mounts as/).getByText('LAN\\coder').waitFor()
+      await share.getByText(/Storage is fixed at creation and cannot be changed here/).waitFor()
+      assert.equal(await dialog.getByRole('textbox', { name: 'Server' }).count() + await dialog.getByRole('textbox', { name: 'Share' }).count(), 0,
+        'no edit form for the location')
+      assert.equal(await dialog.getByText('Workspace disk free').count(), 0, 'a share has no workspace disk figure')
+      await share.getByRole('button', { name: 'Check now' }).click()
+      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true'); attempt++)
+        await page.waitForTimeout(50)
+      assert.ok(state.requests.some(r => r.path === `/api/projects/${uuid(24)}/storage` && r.search === '?refresh=true'), 'Check now re-probes')
+      await shot('desktop-settings-storage-smb')
+    })
+    await check('settings → Storage: Replace credential is write-only and maps a refused field to its input', async () => {
+      const dialog = page.getByRole('dialog', { name: 'Project settings' })
+      await dialog.getByRole('button', { name: 'Replace credential' }).click()
+      const username = dialog.getByRole('textbox', { name: 'Username' })
+      assert.equal(await username.inputValue(), 'coder')
+      assert.equal(await dialog.getByLabel('New password').inputValue(), '', 'the password is never prefilled')
+      await username.fill('refused')
+      await dialog.getByLabel('New password').fill('N3w-pass')
+      await dialog.getByRole('button', { name: 'Save credential' }).click()
+      await dialog.getByText('SMB username must be 1-256 characters without control characters.').waitFor()
+      assert.equal(await username.getAttribute('aria-invalid'), 'true')
+      await username.fill('builder')
+      await dialog.getByRole('button', { name: 'Save credential' }).click()
+      await dialog.getByRole('status').getByText('Credential replaced.').waitFor()
+      await dialog.getByText(/Mounts as/).getByText('LAN\\builder').waitFor()
+      const put = state.bodies.findLast(item => item.method === 'PUT' && item.path === `/api/projects/${uuid(24)}`).body
+      assert.deepEqual(put.storageCredential, { action: 'replace', username: 'builder', password: 'N3w-pass', domain: 'LAN' })
+      assert.equal('storage' in put, false, 'the location is never sent')
+      assert.equal(await dialog.getByLabel('New password').count(), 0)
+      assert.equal(await page.evaluate(() => document.body.innerText.includes('N3w-pass')), false)
+      await shot('desktop-settings-credential-replaced')
+      await page.keyboard.press('Escape')
+    })
+    await check('storage: no unexpected requests or page errors (creation and settings)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, conversationId: c4 }, setup: addRemoteProject })
+    const bar = page.locator('.coding-bar')
+    const inspector = page.locator('.coding-inspector')
+    const rail = page.locator('.project-rail')
+    await page.locator('#messages-title', { hasText: 'Tune the build' }).waitFor()
+    await emitState(c4, agentA)
+    const plainReads = () => state.requests.filter(r => r.path === `/api/projects/${p4}/storage` && r.search === '')
+    await check('offline: a clear, non-destructive state in the coding bar, rail and inspector, with disabled actions', async () => {
+      const notice = bar.locator('.storage-offline')
+      await notice.getByText('Project storage is offline.').waitFor()
+      await notice.getByText('The share did not answer a probe within 5 s.').waitFor()
+      await notice.getByText(/checks every 10 seconds, last at/).waitFor()
+      assert.equal(await bar.getByRole('button', { name: 'Plan file' }).isDisabled(), true)
+      await page.waitForFunction(() => [...document.querySelectorAll('.coding-bar [role="status"]')].some(item => item.textContent.startsWith('Project storage is offline')))
+      await rail.locator('.project-group', { hasText: 'Shared NAS' }).locator('.project-storage-badge', { hasText: 'Offline' }).waitFor()
+      assert.equal(await rail.locator('.project-group', { hasText: 'Shared NAS' }).getByRole('button', { name: 'New conversation' }).isDisabled(), true)
+      await inspector.getByRole('tab', { name: /Changes/ }).click()
+      await inspector.getByText('Changes are read from the worktree on the share.', { exact: false }).waitFor()
+      assert.equal(await inspector.locator('.pane-error').count(), 0, 'no generic error')
+      await inspector.getByRole('tab', { name: /Files/ }).click()
+      await inspector.getByText('Files are read from the share.', { exact: false }).waitFor()
+      await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
+      await inspector.getByRole('button', { name: /Turn commit #2/ }).click()
+      assert.equal(await inspector.getByRole('button', { name: 'Rewind files only' }).isDisabled(), true)
+      assert.equal(await inspector.getByRole('button', { name: 'Fork new conversation' }).isDisabled(), true)
+      await inspector.getByText('Rewinds, forks and checkpoint diffs are available again when the share answers.').waitFor()
+      await inspector.getByRole('tab', { name: /^Terminal/ }).click()
+      assert.equal(await inspector.getByRole('button', { name: 'New terminal' }).isDisabled(), true)
+      assert.equal(state.requests.some(r => r.path.endsWith('/diff') || r.path.endsWith('/files') || r.path.endsWith('/file')), false,
+        'panes that read the share wait instead of failing')
+      await inspector.getByRole('tab', { name: /Changes/ }).click()
+      await shot('desktop-storage-offline')
+      await bar.getByRole('button', { name: 'Check now' }).click()
+      for (let attempt = 0; attempt < 50 && !state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true'); attempt++)
+        await page.waitForTimeout(50)
+      assert.ok(state.requests.some(r => r.path === `/api/projects/${p4}/storage` && r.search === '?refresh=true'), 'Check now re-probes')
+    })
+    await check('recovery: the bounded poll sees the share answer, the views read again, and polling stops', async () => {
+      const before = plainReads().length
+      const flipped = Date.now()
+      state.shares[p4] = { ...state.shares[p4], state: 'online', reason: null, checkedAt: stamp(50) }
+      state.counts[c4] = { ahead: 1, behind: 0 }
+      await bar.locator('.storage-offline').waitFor({ state: 'detached', timeout: 15_000 })
+      const recoveredAfter = Date.now() - flipped
+      assert.ok(recoveredAfter <= 11_500, `recovered within one poll interval (${recoveredAfter} ms)`)
+      await page.waitForFunction(() => [...document.querySelectorAll('.coding-bar [role="status"]')].some(item => item.textContent === 'Project storage is online again.'))
+      await rail.locator('.project-storage-badge').waitFor({ state: 'detached' })
+      await inspector.getByText('3 files changed').waitFor()
+      await rail.locator('.coding-row', { hasText: 'Tune the build' }).getByText('↑1 ↓0').waitFor()
+      assert.equal(await bar.getByRole('button', { name: 'Plan file' }).isDisabled(), false)
+      // While offline the share was read every 10 s (after the first read and the poll's immediate one), never faster.
+      const reads = plainReads().map(r => r.at)
+      const gaps = reads.slice(2).map((at, index) => at - reads[index + 1])
+      assert.ok(reads.length >= before && gaps.every(gap => gap >= 9_500), `poll gaps ${JSON.stringify(gaps)}`)
+      const settled = plainReads().length
+      await page.waitForTimeout(10_500)
+      assert.equal(plainReads().length, settled, 'no storage polling once the share is online')
+      await shot('desktop-storage-recovered')
+    })
+    await check('a 503 project_storage_offline from any coding route marks the project offline at once, without a generic error', async () => {
+      // The share stops answering between polls: the client still believes it online until a route is refused.
+      state.shares[p4] = { ...state.shares[p4], state: 'offline', reason: 'The share was force-detached after 30 s of silence.', checkedAt: stamp(55) }
+      await inspector.getByRole('button', { name: 'Refresh changes' }).click()
+      const notice = bar.locator('.storage-offline')
+      await notice.waitFor()
+      await notice.getByText('The share was force-detached after 30 s of silence.').waitFor()
+      assert.equal(await inspector.locator('.pane-error').count(), 0, 'the refused diff is shown as the offline state')
+      await inspector.getByText('Changes are read from the worktree on the share.', { exact: false }).waitFor()
+    })
+    await check('storage: no unexpected requests or page errors (offline and recovery)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 6. Phone layouts and the forced-colors palette.
   for (const width of [390, 320]) {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
@@ -795,6 +1181,38 @@ try {
     })
     await check(`phone ${width}px: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
     await context.close()
+    {
+      const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 },
+        navigation: { ...coding, conversationId: c4 }, setup: addRemoteProject })
+      await page.locator('#messages-title', { hasText: 'Tune the build' }).waitFor()
+      await emitState(c4, agentA)
+      await check(`phone ${width}px: the offline notice, the rail badge and the share form fit one pane`, async () => {
+        await page.locator('.coding-bar .storage-offline').getByText('The share did not answer a probe within 5 s.').waitFor()
+        assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+        await shot(`phone-${width}-storage-offline`)
+        await page.getByRole('button', { name: /open the coding inspector/ }).click()
+        await page.locator('.coding-inspector.open .storage-offline').waitFor()
+        assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+        await page.getByRole('button', { name: 'Back to the conversation' }).click()
+        await page.getByRole('button', { name: 'Projects' }).click()
+        await page.locator('.project-rail .project-storage-badge', { hasText: 'Offline' }).waitFor()
+        assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+        await shot(`phone-${width}-storage-rail`)
+        await page.locator('.project-rail').getByRole('button', { name: /New project/ }).click()
+        const dialog = page.getByRole('dialog', { name: 'New project' })
+        await dialog.getByRole('group', { name: 'Storage' }).getByRole('button', { name: 'SMB share' }).click()
+        await dialog.getByText('Mount options').click()
+        await dialog.getByRole('textbox', { name: 'File mode' }).fill('0570')
+        await dialog.getByRole('textbox', { name: 'File mode' }).blur()
+        await dialog.getByText('Mount option “file_mode” must give the workspace user read and write access.').waitFor()
+        assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+        await dialog.getByRole('textbox', { name: 'Server' }).scrollIntoViewIfNeeded()
+        await shot(`phone-${width}-new-project-smb`)
+        await page.keyboard.press('Escape')
+      })
+      await check(`phone ${width}px storage: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
+      await context.close()
+    }
   }
   {
     const { context, page, state, emitState, shot } = await open({ navigation: coding, forcedColors: 'active' })
@@ -809,6 +1227,21 @@ try {
       await shot('desktop-forced-colors')
     })
     await check('forced colors: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, conversationId: c4 }, setup: addRemoteProject, forcedColors: 'active' })
+    await page.locator('#messages-title', { hasText: 'Tune the build' }).waitFor()
+    await emitState(c4, agentA)
+    await check('forced colors: the offline notice and rail badge keep a system-colour outline', async () => {
+      const notice = page.locator('.coding-bar .storage-offline')
+      await notice.getByText('The share did not answer a probe within 5 s.').waitFor()
+      const canvasText = await page.evaluate(() => { const probe = document.createElement('span'); probe.style.color = 'CanvasText'; document.body.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value })
+      for (const element of [notice, page.locator('.project-storage-badge')])
+        assert.equal(await element.evaluate(item => `${getComputedStyle(item).borderTopStyle} ${getComputedStyle(item).borderTopColor}`), `solid ${canvasText}`)
+      await shot('desktop-forced-colors-storage-offline')
+    })
+    await check('forced colors storage: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
 } catch (error) {

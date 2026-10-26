@@ -2096,36 +2096,15 @@ internal static class FileTools
 
         IgnoreScope? LoadIgnoreScope(IgnoreScope? parent, string directory)
         {
-            var path = directory == "." ? GitIgnoreRules.FileName : $"{directory}/{GitIgnoreRules.FileName}";
-            var remaining = MaxIgnoreBytes - state.IgnoreBytes;
-            try
-            {
-                using var stream = WorkspaceFileSystem.OpenFileForRead(path, workspace);
-                if (stream.Length > Math.Min(GitIgnoreRules.MaxFileBytes, remaining))
-                {
-                    state.UnappliedIgnoreFiles++;
-                    return parent;
-                }
-                var buffer = new byte[stream.Length];
-                stream.ReadExactly(buffer);
-                state.IgnoreBytes += buffer.Length;
-                var rules = GitIgnoreRules.Parse(StrictUtf8.GetString(buffer), directory == "." ? "" : directory);
-                // Each entry is checked against every pattern of its directory chain, so the chain's
-                // pattern count (not only its bytes) bounds the work per entry.
-                var patterns = (parent?.Patterns ?? 0) + rules.PatternCount;
-                if (patterns > GitIgnoreRules.MaxApplicablePatterns)
-                {
-                    state.UnappliedIgnoreFiles++;
-                    return parent;
-                }
+            var rules = GitIgnoreRules.TryLoad(workspace, directory, MaxIgnoreBytes - state.IgnoreBytes, out var read);
+            state.IgnoreBytes += read;
+            // Each entry is checked against every pattern of its directory chain, so the chain's
+            // pattern count (not only its bytes) bounds the work per entry.
+            var patterns = (parent?.Patterns ?? 0) + (rules?.PatternCount ?? 0);
+            if (rules is not null && patterns <= GitIgnoreRules.MaxApplicablePatterns)
                 return new IgnoreScope(parent, rules, patterns);
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-                                                  or DecoderFallbackException)
-            {
-                state.UnappliedIgnoreFiles++;
-                return parent;
-            }
+            state.UnappliedIgnoreFiles++;
+            return parent;
         }
     }
 

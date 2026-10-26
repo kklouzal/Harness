@@ -1,122 +1,379 @@
-import { useEffect, useId, useState, type FormEvent, type ReactNode } from 'react'
+import { useEffect, useId, useRef, useState, type FormEvent, type InputHTMLAttributes, type ReactNode } from 'react'
 import { api, jsonRequest } from './appApi.ts'
 import type { Agent } from './appTypes.ts'
 import {
-  codingConversationBody, codingPaths, decodeCodingConversationCreated, decodeProject, decodeProjectCreated, decodeStorageReport,
+  codingConversationBody, codingPaths, decodeCodingConversationCreated, defaultBranchBody, decodeProject, decodeProjectCreated, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, MAX_CODING_TITLE_LENGTH, MAX_IMPORT_PATH_LENGTH, MAX_PROJECT_NAME_LENGTH,
   projectCreateBody, projectSettingsDraft, projectUpdateBody, upstreamDraft, upstreamRequestBody,
   type CodingCheckpoint, type CodingConversationCreated, type CodingProject, type ProjectCreated, type ProjectDraft,
-  type ProjectSettingsDraft, type StorageReport, type UpstreamDraft, type UpstreamSyncResult, type UpstreamView,
+  type ProjectSettingsDraft, type StorageCredentialView, type StorageLocation, type StorageReport, type UpstreamDraft, type UpstreamSyncResult, type UpstreamView,
 } from './codingApi.ts'
-import { fetchIntervals, storageKindLabel, storageUsage } from './codingModel.ts'
+import {
+  fetchIntervals, gitConfigFacts, storageKindLabel, storageSourceLabel, storageStateLabel, storageUsage,
+} from './codingModel.ts'
+import {
+  DEFAULT_SMB_MODE, expectedStorageDifferences, forcedStorageOptions, isStorageOffline, nfsIntegerOptions, nfsVersions, smbCacheModes,
+  credentialDraftErrors, smbEchoInterval, smbVersions, storageCredentialBody, StorageDraftError, storageChoiceLabel, storageDraftErrors,
+  storageErrorField, type CredentialDraft, type IntegerOption, type RemoteStorageKind, type StorageDraft, type StorageErrors, type StorageField,
+} from './remoteStorage.ts'
 import { failureText, type Loadable } from './codingHooks.ts'
 import { decodeProviderModelCatalog, providerModelLabel, type ProviderModelCatalog } from './providerSelection.ts'
 import type { ProviderRecord } from './providerRegistry.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
-import { ConfirmButton, Dialog } from './AppPrimitives.tsx'
+import { ConfirmButton, Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { readLanguagePackCatalog, type LanguagePackCatalog } from './languagePacks.ts'
 import { Icon } from './icons.tsx'
 
 // Project creation -----------------------------------------------------------------------------
 
-/** New project: an empty repository, or a copy of a folder of an agent workspace (never moved). */
-export function ProjectCreateDialog({ agents, defaultAgentId, created, close }: {
+/** New project: an empty repository, or a copy of a folder of an agent workspace (never moved), on this server or a share. */
+export function ProjectCreateDialog({ agents, defaultAgentId, created, storageObserved, close }: {
   agents: readonly Agent[]
   defaultAgentId: string
   /** With the notice text describing what was created and copied. */
   created: (result: ProjectCreated, summary: string) => void
+  /** The created remote project's first storage read, shared with the rail and the coding bar. */
+  storageObserved: (projectId: string, location: StorageLocation) => void
   close: () => void
 }) {
   const [draft, setDraft] = useState<ProjectDraft>(() => emptyProjectDraft(defaultAgentId))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  /** Client errors show for fields left once and for every field after a submit; server ones until their field changes. */
+  const [touched, setTouched] = useState<ReadonlySet<StorageField>>(() => new Set())
+  const [submitted, setSubmitted] = useState(false)
+  const [serverError, setServerError] = useState<{ field: StorageField; message: string } | null>(null)
+  const [done, setDone] = useState<{ project: CodingProject; location: Loadable<StorageLocation> } | null>(null)
   const set = (change: Partial<ProjectDraft>) => setDraft(current => ({ ...current, ...change }))
+  const setStorage = (change: Partial<StorageDraft>, field?: StorageField) => {
+    setDraft(current => ({ ...current, storage: { ...current.storage, ...change } }))
+    if (field && serverError?.field === field) setServerError(null)
+  }
   const formId = useId()
+  const form = useRef<HTMLFormElement>(null)
+  const remote = draft.storage.kind !== 'local'
+  const clientErrors = storageDraftErrors(draft.storage)
+  const shownErrors: StorageErrors = Object.fromEntries(Object.entries(clientErrors).filter(([field]) => submitted || touched.has(field as StorageField)))
+  if (serverError) shownErrors[serverError.field] = serverError.message
+  // The field to focus once the form is enabled again (a refused request re-enables it in the same update).
+  const focusTarget = useRef<StorageField | null>(null)
+  const focusField = (field: StorageField) => { focusTarget.current = field; setFocusRequest(value => value + 1) }
+  const [focusRequest, setFocusRequest] = useState(0)
+  useEffect(() => {
+    if (busy || focusTarget.current === null) return
+    form.current?.querySelector<HTMLElement>(`[data-storage-field="${focusTarget.current}"]`)?.focus()
+    focusTarget.current = null
+  }, [busy, focusRequest])
+
   async function submit(event: FormEvent) {
     event.preventDefault()
     setError(null)
+    setSubmitted(true)
     let body: ReturnType<typeof projectCreateBody>
-    try { body = projectCreateBody(draft) } catch (failure) { setError(failureText(failure, 'Check the project.')); return }
+    try { body = projectCreateBody(draft) } catch (failure) {
+      if (failure instanceof StorageDraftError) {
+        if (failure.field.startsWith('option.')) (form.current?.querySelector('.storage-options') as HTMLDetailsElement | null)?.setAttribute('open', '')
+        focusField(failure.field)
+      } else setError(failureText(failure, 'Check the project.'))
+      return
+    }
     setBusy(true)
     try {
       const result = decodeProjectCreated(await api<unknown>(codingPaths.projects, jsonRequest(body)))
       created(result, importSummary(result))
-      close()
+      if (result.project.storageKind === 'local') { close(); return }
+      // The share's probed differences and git settings are known only now; the dialog shows them before it closes.
+      setDraft(emptyProjectDraft(defaultAgentId))
+      setDone({ project: result.project, location: { status: 'loading' } })
+      setBusy(false)
+      try {
+        const location = decodeStorageReport(await api<unknown>(codingPaths.storage(result.project.id))).location
+        storageObserved(result.project.id, location)
+        setDone({ project: result.project, location: { status: 'loaded', value: location } })
+      } catch (failure) {
+        setDone({ project: result.project, location: { status: 'failed', error: failureText(failure, 'The share’s details could not be read.') } })
+      }
     } catch (failure) {
-      setError(failureText(failure, 'The project was not created.'))
+      const field = storageErrorField(failure)
+      // A field without an input of the chosen kind (kind, an NFS credential) cannot come from this form; it is shown whole.
+      if (field && field !== 'kind' && !(field.startsWith('credential') && draft.storage.kind !== 'smb')) {
+        setServerError({ field, message: failureText(failure, 'The share settings were refused.') })
+        if (field === 'options') (form.current?.querySelector('.storage-options') as HTMLDetailsElement | null)?.setAttribute('open', '')
+        focusField(field)
+      } else if (remote && isStorageOffline(failure)) {
+        setError(`The share could not be mounted or did not answer, so no project was created. ${failure.message}`)
+      } else setError(failureText(failure, 'The project was not created.'))
       setBusy(false)
     }
   }
+  if (done) return <Dialog description={`${done.project.name} · ${done.project.storage ? storageSourceLabel(done.project.storage) : ''}`}
+    onClose={close} title="Project created"
+    footer={<button className="primary-button" data-autofocus onClick={close} type="button">Done</button>}>
+    <p>The share is mounted on the workspace node and holds the new repository. Harness configured git for what the share supports.</p>
+    {done.location.status === 'loading' && <p className="muted" role="status">Reading what the share supports…</p>}
+    {done.location.status === 'failed' && <p className="coding-notice warning compact" role="alert">{done.location.error} Project settings → Storage shows them later.</p>}
+    {done.location.status === 'loaded' && <StorageDifferences location={done.location.value} />}
+  </Dialog>
   return <Dialog busy={busy} description="A git repository that Harness manages. Every coding conversation gets its own branch and worktree."
     onClose={close} title="New project"
     footer={<>
       <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
       <button className="primary-button" disabled={busy} form={formId} type="submit">
-        {busy ? draft.source === 'clone' ? 'Cloning from GitHub…' : 'Creating…' : 'Create project'}</button>
+        {busy ? remote ? 'Setting up the share…' : draft.source === 'clone' ? 'Cloning from GitHub…' : 'Creating…' : 'Create project'}</button>
     </>}>
-    <form className="dialog-form" id={formId} onSubmit={submit}>
-      <label>Name
-        <input data-autofocus disabled={busy} maxLength={MAX_PROJECT_NAME_LENGTH} onChange={event => set({ name: event.target.value })}
-          required value={draft.name} /></label>
-      <fieldset className="choice-group" disabled={busy}>
-        <legend>Start from</legend>
-        <label className="choice-card">
-          <input checked={draft.source === 'empty'} name="project-source" onChange={() => set({ source: 'empty' })} type="radio" />
-          <span><strong>An empty repository</strong><small>The default branch starts with an empty commit.</small></span>
-        </label>
-        <label className="choice-card">
-          <input checked={draft.source === 'import'} name="project-source" onChange={() => set({ source: 'import' })} type="radio" />
-          <span><strong>A copy of an agent workspace</strong>
-            <small>Copies a folder into the new repository; the agent workspace is left untouched.</small></span>
-        </label>
-        <label className="choice-card">
-          <input checked={draft.source === 'clone'} name="project-source" onChange={() => set({ source: 'clone' })} type="radio" />
-          <span><strong>A clone of a GitHub repository</strong>
-            <small>Starts from the repository’s default branch, with the repository as the project’s upstream for pull requests.</small></span>
-        </label>
-      </fieldset>
-      {draft.source === 'clone' && <div className="dialog-grid">
-        <label className="dialog-grid-wide">Repository URL
-          <input disabled={busy} onChange={event => set({ cloneUrl: event.target.value })} placeholder="https://github.com/OWNER/REPOSITORY"
-            required spellCheck={false} type="url" value={draft.cloneUrl} /></label>
-        <label className="dialog-grid-wide">Access token (optional for a public repository)
-          <input autoComplete="off" disabled={busy} onChange={event => set({ cloneToken: event.target.value })} placeholder="github_pat_…"
-            spellCheck={false} type="password" value={draft.cloneToken} /></label>
-        <small className="dialog-grid-wide">Write-only: stored encrypted for this project and never shown again; agents never see it. Pull requests need a
-          fine-grained token for this repository with <strong>Contents</strong> and <strong>Pull requests</strong> read and write.</small>
-      </div>}
-      {draft.source === 'import' && <div className="dialog-grid">
-        <label>Agent workspace
-          <select disabled={busy} onChange={event => set({ importAgentId: event.target.value })} required value={draft.importAgentId}>
+    <form className="dialog-form" id={formId} onSubmit={submit} ref={form}>
+      <fieldset className="dialog-form plain" disabled={busy}>
+        <label>Name
+          <input data-autofocus maxLength={MAX_PROJECT_NAME_LENGTH} onChange={event => set({ name: event.target.value })}
+            required value={draft.name} /></label>
+        <fieldset className="choice-group">
+          <legend>Start from</legend>
+          <label className="choice-card">
+            <input checked={draft.source === 'empty'} name="project-source" onChange={() => set({ source: 'empty' })} type="radio" />
+            <span><strong>An empty repository</strong><small>The default branch starts with an empty commit.</small></span>
+          </label>
+          <label className="choice-card">
+            <input checked={draft.source === 'import'} name="project-source" onChange={() => set({ source: 'import' })} type="radio" />
+            <span><strong>A copy of an agent workspace</strong>
+              <small>Copies a folder into the new repository; the agent workspace is left untouched.</small></span>
+          </label>
+          <label className="choice-card">
+            <input checked={draft.source === 'clone'} name="project-source" onChange={() => set({ source: 'clone' })} type="radio" />
+            <span><strong>A clone of a GitHub repository</strong>
+              <small>Starts from the repository’s default branch, with the repository as the project’s upstream for pull requests.</small></span>
+          </label>
+        </fieldset>
+        {draft.source === 'clone' && <div className="dialog-grid">
+          <label className="dialog-grid-wide">Repository URL
+            <input onChange={event => set({ cloneUrl: event.target.value })} placeholder="https://github.com/OWNER/REPOSITORY"
+              required spellCheck={false} type="url" value={draft.cloneUrl} /></label>
+          <label className="dialog-grid-wide">Access token (optional for a public repository)
+            <input autoComplete="off" onChange={event => set({ cloneToken: event.target.value })} placeholder="github_pat_…"
+              spellCheck={false} type="password" value={draft.cloneToken} /></label>
+          <small className="dialog-grid-wide">Write-only: stored encrypted for this project and never shown again; agents never see it. Pull requests need a
+            fine-grained token for this repository with <strong>Contents</strong> and <strong>Pull requests</strong> read and write.</small>
+        </div>}
+        {draft.source === 'import' && <div className="dialog-grid">
+          <label>Agent workspace
+            <select onChange={event => set({ importAgentId: event.target.value })} required value={draft.importAgentId}>
+              {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+            </select></label>
+          <label>Folder
+            <input maxLength={MAX_IMPORT_PATH_LENGTH} onChange={event => set({ importPath: event.target.value })}
+              placeholder="Whole workspace" spellCheck={false} value={draft.importPath} /></label>
+          <small className="dialog-grid-wide">A path relative to the workspace, such as <code>projects/site</code>. Links are copied as links;
+            runtime folders (<code>.home</code>, <code>.tmp</code>, <code>.tools</code>, Harness inboxes) and nested repositories are skipped.</small>
+        </div>}
+        <StorageChoiceFields draft={draft.storage} errors={shownErrors} leave={field => setTouched(current => new Set([...current, field]))}
+          set={setStorage} />
+        <label>Default agent
+          <select onChange={event => set({ defaultAgentId: event.target.value })} value={draft.defaultAgentId}>
+            <option value="">No default (choose per conversation)</option>
             {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
           </select></label>
-        <label>Folder
-          <input disabled={busy} maxLength={MAX_IMPORT_PATH_LENGTH} onChange={event => set({ importPath: event.target.value })}
-            placeholder="Whole workspace" spellCheck={false} value={draft.importPath} /></label>
-        <small className="dialog-grid-wide">A path relative to the workspace, such as <code>projects/site</code>. Links are copied as links;
-          runtime folders (<code>.home</code>, <code>.tmp</code>, <code>.tools</code>, Harness inboxes) and nested repositories are skipped.</small>
-      </div>}
-      <label>Default agent
-        <select disabled={busy} onChange={event => set({ defaultAgentId: event.target.value })} value={draft.defaultAgentId}>
-          <option value="">No default (choose per conversation)</option>
-          {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-        </select></label>
-      {draft.source !== 'clone' && <details className="dialog-more">
-        <summary>More options</summary>
-        <label>Default branch
-          <input disabled={busy} maxLength={63} onChange={event => set({ defaultBranch: event.target.value })} spellCheck={false}
-            value={draft.defaultBranch} /></label>
-        <small>The read-only mirror that conversations branch from. It cannot be changed later.</small>
-        <label className="checkbox-label dialog-checkbox">
-          <input checked={draft.addDefaultIgnores} disabled={busy} onChange={event => set({ addDefaultIgnores: event.target.checked })} type="checkbox" />
-          <span><strong>Add language-pack ignores to .gitignore</strong>
-            <small>Appends the ignore patterns of the installed language packs (build outputs, caches) in the first commit.</small></span>
-        </label>
-      </details>}
-      {error && <p className="error" role="alert">{error}</p>}
+        {draft.source !== 'clone' && <details className="dialog-more">
+          <summary>More options</summary>
+          <label>Default branch
+            <input maxLength={63} onChange={event => set({ defaultBranch: event.target.value })} spellCheck={false}
+              value={draft.defaultBranch} /></label>
+          <small>The branch conversations start from; Harness never commits to it. A project without a GitHub upstream can rename it later in its settings.</small>
+          <label className="checkbox-label dialog-checkbox">
+            <input checked={draft.addDefaultIgnores} onChange={event => set({ addDefaultIgnores: event.target.checked })} type="checkbox" />
+            <span><strong>Add language-pack ignores to .gitignore</strong>
+              <small>Appends the ignore patterns of the installed language packs (build outputs, caches) in the first commit.</small></span>
+          </label>
+        </details>}
+      </fieldset>
+      {busy && remote && <CreationProgress kind={draft.storage.kind as RemoteStorageKind} source={draft.source} />}
+      {error && <p className="error" key={error} ref={reveal} role="alert">{error}</p>}
     </form>
   </Dialog>
+}
+
+/** The create form is long: its progress and errors are placed under it and brought into view once when they appear. */
+function reveal(element: HTMLElement | null) { element?.scrollIntoView({ block: 'nearest' }) }
+
+/**
+ * Creation on a share is one request (docs/remote-storage.md "Projects integration"): the steps
+ * below run on the server in order and only the outcome is reported, so the dialog names them
+ * and counts the time without claiming which one is running.
+ */
+function CreationProgress({ kind, source }: { kind: RemoteStorageKind; source: ProjectDraft['source'] }) {
+  const [seconds, setSeconds] = useState(0)
+  useEffect(() => {
+    const timer = window.setInterval(() => setSeconds(value => value + 1), 1000)
+    return () => window.clearInterval(timer)
+  }, [])
+  return <div className="storage-progress" ref={reveal} role="status">
+    <p><strong>Setting up the {kind === 'nfs' ? 'NFS' : 'SMB'} share</strong> <span className="muted">· {seconds} s</span></p>
+    <ol>
+      <li>Mount the share on the workspace node{kind === 'smb' ? ' with the credential' : ''}</li>
+      <li>Check that git works on it (exclusive create, atomic rename, links, modes, case)</li>
+      <li>Check that it is empty</li>
+      <li>{source === 'clone' ? 'Clone the repository onto it' : source === 'import' ? 'Initialise the repository and copy the folder' : 'Initialise the repository'}</li>
+    </ol>
+    <small>Harness reports the outcome when every step has finished, not each step; a slow share can take up to about a minute.
+      If a step fails, Harness removes only what it created there and unmounts the share.</small>
+  </div>
+}
+
+/** The Storage choice of a new project and the fields of the chosen share. */
+function StorageChoiceFields({ draft, errors, set, leave }: {
+  draft: StorageDraft
+  errors: StorageErrors
+  set: (change: Partial<StorageDraft>, field?: StorageField) => void
+  leave: (field: StorageField) => void
+}) {
+  const labelId = useId()
+  const kind = draft.kind
+  const field = (name: StorageField, label: ReactNode, value: string, change: (value: string) => Partial<StorageDraft>,
+    input: InputHTMLAttributes<HTMLInputElement> = {}, hint?: ReactNode) =>
+    <StorageInput error={errors[name]} hint={hint} input={input} label={label} leave={() => leave(name)} name={name}
+      onChange={next => set(change(next), name)} value={value} />
+  return <section aria-labelledby={labelId} className="storage-choice">
+    <h3 className="storage-choice-title" id={labelId}>Storage</h3>
+    <SegmentedControl className="storage-kind" label="Storage" onChange={value => set({ kind: value }, 'kind')} options={[
+      { value: 'local', label: storageChoiceLabel.local, title: 'The workspace disk of this Harness server' },
+      { value: 'nfs', label: storageChoiceLabel.nfs, title: 'An NFS export the workspace node mounts' },
+      { value: 'smb', label: storageChoiceLabel.smb, title: 'An SMB (CIFS) share the workspace node mounts' },
+    ]} value={kind} />
+    {kind === 'local' && <small>The project lives on this server’s workspace disk.</small>}
+    {kind !== 'local' && <>
+      <div className="dialog-facts storage-facts">
+        <p><Icon name="folder" /><span>Harness mounts the share on the workspace node at this project’s directory; the whole project
+          (repository, worktrees, plans, caches) lives there.</span></p>
+        <p><Icon name="warning" /><span>The {kind === 'nfs' ? 'export' : 'share'} (or its subdirectory) <strong>must be empty</strong>: Harness never
+          adopts or overwrites existing files, and refuses a share that git cannot use safely.</span></p>
+        <p><Icon name="sliders" /><span>Storage is fixed at creation. Deleting the project unmounts the share and leaves its files there.</span></p>
+      </div>
+      <div className="dialog-grid">
+        {field('server', 'Server', draft.server, value => ({ server: value }),
+          { autoComplete: 'off', placeholder: kind === 'nfs' ? 'nas.lan or 10.0.0.5' : 'fileserver.lan or 10.0.0.5', spellCheck: false })}
+        {kind === 'nfs'
+          ? field('export', 'Export', draft.export, value => ({ export: value }), { placeholder: '/srv/exports/code', spellCheck: false })
+          : field('share', 'Share', draft.share, value => ({ share: value }), { placeholder: 'projects', spellCheck: false })}
+        {field('subdirectory', 'Subdirectory (optional)', draft.subdirectory, value => ({ subdirectory: value }),
+          { placeholder: 'team/site', spellCheck: false },
+          <>A relative path below the {kind === 'nfs' ? 'export' : 'share'}; it must exist. Empty uses its root.</>)}
+      </div>
+      {kind === 'smb' && <fieldset className="token-field storage-credential">
+        <legend>Credential</legend>
+        <div className="dialog-grid">
+          {field('credential.username', 'Username', draft.username, value => ({ username: value }), { autoComplete: 'off', spellCheck: false })}
+          {field('credential.domain', 'Domain (optional)', draft.domain, value => ({ domain: value }), { autoComplete: 'off', spellCheck: false })}
+          {field('credential.password', 'Password', draft.password, value => ({ password: value }), { autoComplete: 'new-password', type: 'password' })}
+        </div>
+        {errors.credential && <small className="field-error">{errors.credential}</small>}
+        <small>Write-only: kept only on the Harness server to mount the share, never shown again and never given to agents.</small>
+      </fieldset>}
+      <MountOptions draft={draft} errors={errors} field={field} set={set} />
+      <details className="dialog-more">
+        <summary>Known differences on a share</summary>
+        <ul className="storage-differences">{expectedStorageDifferences(kind).map(item => <li key={item}>{item}</li>)}</ul>
+        <small>Harness probes the share before it creates the repository; the project’s Storage settings then list what this share does.</small>
+      </details>
+    </>}
+  </section>
+}
+
+type FieldRenderer = (name: StorageField, label: ReactNode, value: string, change: (value: string) => Partial<StorageDraft>,
+  input?: InputHTMLAttributes<HTMLInputElement>, hint?: ReactNode) => ReactNode
+
+/** The allowlisted mount options with their types and ranges, and the ones Harness always sets (read-only). */
+function MountOptions({ draft, errors, field, set }: { draft: StorageDraft; errors: StorageErrors; field: FieldRenderer
+  set: (change: Partial<StorageDraft>, field?: StorageField) => void }) {
+  const numeric = (option: IntegerOption): InputHTMLAttributes<HTMLInputElement> =>
+    ({ inputMode: 'numeric', placeholder: option.fallback === null ? 'Not set' : String(option.fallback), spellCheck: false })
+  const range = (option: IntegerOption, unit: string) => `${option.minimum}–${option.maximum}${unit}`
+  if (draft.kind === 'local') return null
+  const nfs = draft.nfs, smb = draft.smb
+  return <details className="dialog-more storage-options">
+    <summary data-storage-field="options">Mount options</summary>
+    <div className="dialog-grid">
+      {draft.kind === 'nfs' ? <>
+        <label>NFS version
+          <select onChange={event => set({ nfs: { ...nfs, vers: event.target.value as StorageDraft['nfs']['vers'] } }, 'options')} value={nfs.vers}>
+            <option value="">4.2 (default)</option>
+            {nfsVersions.filter(version => version !== '4.2').map(version => <option key={version} value={version}>{version}</option>)}
+          </select></label>
+        {field('option.timeo', 'Retransmit timeout (timeo)', nfs.timeo, value => ({ nfs: { ...nfs, timeo: value } }),
+          numeric(nfsIntegerOptions.timeo), `${range(nfsIntegerOptions.timeo, '')} tenths of a second before the first retry.`)}
+        {field('option.retrans', 'Retries (retrans)', nfs.retrans, value => ({ nfs: { ...nfs, retrans: value } }),
+          numeric(nfsIntegerOptions.retrans), `${range(nfsIntegerOptions.retrans, '')} before the kernel reports “not responding”.`)}
+        {field('option.nconnect', 'Connections (nconnect)', nfs.nconnect, value => ({ nfs: { ...nfs, nconnect: value } }),
+          numeric(nfsIntegerOptions.nconnect), `${range(nfsIntegerOptions.nconnect, '')} TCP connections; empty uses one.`)}
+        {nfs.vers === '3' && <small className="dialog-grid-wide">NFSv3 mounts with <code>nolock</code>: byte-range locks stay on the Harness
+          node, so no other machine may write this export.</small>}
+      </> : <>
+        <label>SMB version
+          <select onChange={event => set({ smb: { ...smb, vers: event.target.value as StorageDraft['smb']['vers'] } }, 'options')} value={smb.vers}>
+            <option value="">3.1.1 (default)</option>
+            {smbVersions.filter(version => version !== '3.1.1').map(version => <option key={version} value={version}>
+              {version === '3' ? '3 (any SMB 3 dialect)' : version}</option>)}
+          </select></label>
+        <label>Caching
+          <select onChange={event => set({ smb: { ...smb, cache: event.target.value as StorageDraft['smb']['cache'] } }, 'options')} value={smb.cache}>
+            <option value="">strict (default)</option>
+            {smbCacheModes.filter(mode => mode !== 'strict').map(mode => <option key={mode} value={mode}>{mode}</option>)}
+          </select></label>
+        {field('option.echo_interval', 'Echo interval (s)', smb.echoInterval, value => ({ smb: { ...smb, echoInterval: value } }),
+          numeric(smbEchoInterval), `${range(smbEchoInterval, ' s')}. A silent server is given up after a few intervals; smaller is sooner.`)}
+        <label className="checkbox-label dialog-checkbox">
+          <input checked={smb.seal} onChange={event => set({ smb: { ...smb, seal: event.target.checked } }, 'options')} type="checkbox" />
+          <span><strong>Encrypt traffic (seal)</strong><small>Needs a server that supports SMB 3 encryption.</small></span>
+        </label>
+        {field('option.file_mode', 'File mode', smb.fileMode, value => ({ smb: { ...smb, fileMode: value } }),
+          { inputMode: 'numeric', placeholder: DEFAULT_SMB_MODE, spellCheck: false }, 'Octal; the workspace user needs read and write.')}
+        {field('option.dir_mode', 'Directory mode', smb.dirMode, value => ({ smb: { ...smb, dirMode: value } }),
+          { inputMode: 'numeric', placeholder: DEFAULT_SMB_MODE, spellCheck: false }, 'Octal; the workspace user needs read, write and search.')}
+      </>}
+    </div>
+    {errors.options && <p className="field-error" role="alert">{errors.options}</p>}
+    <div className="forced-options">
+      <span>Always set by Harness</span>
+      <ul aria-label="Options Harness always sets">{forcedStorageOptions(draft.kind, nfs.vers || undefined).map(option =>
+        <li key={option}><code>{option}</code></li>)}</ul>
+      <small>{draft.kind === 'nfs'
+        ? 'Hard mounts keep git objects consistent (soft mounts are refused); Harness’s stall watchdog, not timeo, bounds a silent server.'
+        : 'Files belong to the workspace user and links are stored as mfsymlinks; Kerberos and guest access are not supported.'}</small>
+    </div>
+  </details>
+}
+
+/** One storage input with its hint and error, described to assistive technology. */
+function StorageInput({ name, label, value, onChange, leave, error, hint, input }: {
+  name: StorageField
+  label: ReactNode
+  value: string
+  onChange: (value: string) => void
+  /** The field was left: its client error shows from now on. */
+  leave?: () => void
+  error: string | undefined
+  hint?: ReactNode
+  input: InputHTMLAttributes<HTMLInputElement>
+}) {
+  const id = useId()
+  const described = [hint ? `${id}-hint` : null, error ? `${id}-error` : null].filter(Boolean).join(' ') || undefined
+  return <div className="storage-field">
+    <label>{label}
+      <input {...input} aria-describedby={described} aria-invalid={error ? true : undefined} data-storage-field={name} onBlur={leave}
+        onChange={event => onChange(event.target.value)} value={value} /></label>
+    {hint && <small id={`${id}-hint`}>{hint}</small>}
+    {error && <small className="field-error" id={`${id}-error`}>{error}</small>}
+  </div>
+}
+
+/** A created share's git settings and known differences, as probed (GET .../storage `location`). */
+function StorageDifferences({ location }: { location: StorageLocation }) {
+  const facts = location.gitConfig ? gitConfigFacts(location.gitConfig) : []
+  return <>
+    {facts.length > 0 && <div className="dialog-facts">{facts.map(fact => <p key={fact}><Icon name="branch" /><span>{fact}</span></p>)}</div>}
+    {location.differences.length > 0 && <>
+      <h3 className="storage-subheading">Known differences on this share</h3>
+      <ul className="storage-differences">{location.differences.map(item => <li key={item}>{item}</li>)}</ul>
+    </>}
+  </>
 }
 
 /** The rail notice after a project was created (and, for an import, what was copied). */
@@ -196,7 +453,7 @@ const settingsTabs: readonly { id: ProjectSettingsTab; label: string }[] = [
 ]
 
 export function ProjectSettingsDialog({ project, agents, providers, upstream, initialTab, saved, upstreamChanged, reloadUpstream, deleted,
-  openRules, close }: {
+  openRules, storageObserved, close }: {
   project: CodingProject
   agents: readonly Agent[]
   /** Enabled chat providers. */
@@ -208,6 +465,8 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
   reloadUpstream: () => void
   deleted: (projectId: string) => void
   openRules: (project: CodingProject) => void
+  /** This tab's storage reads update the rail's and the coding bar's state of the share. */
+  storageObserved: (projectId: string, location: StorageLocation) => void
   close: () => void
 }) {
   const [tab, setTab] = useState(initialTab)
@@ -257,15 +516,16 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
     </div>
     <div aria-labelledby={`${baseId}-${tab}`} className="dialog-tab-panel" id={`${baseId}-panel`} role="tabpanel">
       {tab === 'general' && <GeneralSettings agents={agents} draft={draft} openRules={() => openRules(project)} project={project}
-        providers={providers} saving={saving} setDraft={setDraft} />}
+        providers={providers} saved={saved} saving={saving} setDraft={setDraft} upstream={upstream} />}
       {tab === 'github' && <UpstreamSettings changed={upstreamChanged} project={project} reload={reloadUpstream} upstream={upstream} />}
-      {tab === 'storage' && <StorageSettings draft={draft} project={project} saving={saving} setDraft={setDraft} />}
+      {tab === 'storage' && <StorageSettings draft={draft} observed={location => storageObserved(project.id, location)} project={project}
+        saved={saved} saving={saving} setDraft={setDraft} />}
       {tab === 'project' && <DeleteProject deleted={() => { deleted(project.id); close() }} project={project} />}
     </div>
   </Dialog>
 }
 
-function GeneralSettings({ project, agents, providers, draft, setDraft, saving, openRules }: {
+function GeneralSettings({ project, agents, providers, draft, setDraft, saving, openRules, upstream, saved }: {
   project: CodingProject
   agents: readonly Agent[]
   providers: readonly ProviderRecord[]
@@ -273,6 +533,8 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
   setDraft: (draft: ProjectSettingsDraft) => void
   saving: boolean
   openRules: () => void
+  upstream: Loadable<UpstreamView> | undefined
+  saved: (project: CodingProject) => void
 }) {
   const [catalog, setCatalog] = useState<Loadable<ProviderModelCatalog> | null>(null)
   const providerId = draft.defaultProviderId
@@ -293,8 +555,9 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
   return <fieldset className="dialog-form plain" disabled={saving}>
     <label>Name<input data-autofocus maxLength={MAX_PROJECT_NAME_LENGTH} onChange={event => set({ name: event.target.value })} required value={draft.name} /></label>
     <div className="dialog-facts">
-      <p><Icon name="branch" /><span>Default branch <code>{project.defaultBranch}</code>: a read-only mirror, set when the project was created.</span></p>
-      <p><Icon name="folder" /><span>Stored on: {storageKindLabel[project.storageKind]}.</span></p>
+      <DefaultBranch project={project} saved={saved} upstream={upstream} />
+      <p><Icon name="folder" /><span>Stored on: {storageKindLabel[project.storageKind]}{project.storage
+        ? <> <code>{storageSourceLabel(project.storage)}</code></> : null}.</span></p>
     </div>
     <label>Default agent
       <select onChange={event => set({ defaultAgentId: event.target.value })} value={draft.defaultAgentId}>
@@ -328,6 +591,55 @@ function GeneralSettings({ project, agents, providers, draft, setDraft, saving, 
       <button className="secondary-button" onClick={openRules} type="button">Open in Settings → Rules</button>
     </div>
   </fieldset>
+}
+
+/**
+ * The default branch, which conversations branch from and Harness never commits to. A local-only
+ * project can rename it (refused by the server while a conversation is busy); with a GitHub
+ * upstream it mirrors the repository's default branch and is renamed on GitHub.
+ */
+function DefaultBranch({ project, upstream, saved }: {
+  project: CodingProject
+  upstream: Loadable<UpstreamView> | undefined
+  saved: (project: CodingProject) => void
+}) {
+  const [name, setName] = useState<string | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const mirrored = upstream?.status === 'loaded' && upstream.value.configured
+  const known = upstream?.status === 'loaded'
+  async function rename() {
+    setError(null)
+    let body: ReturnType<typeof defaultBranchBody>
+    try { body = defaultBranchBody(name ?? '', project.revision) } catch (failure) { setError(failureText(failure, 'Check the name.')); return }
+    setBusy(true)
+    try {
+      saved(decodeProject(await api<unknown>(codingPaths.defaultBranch(project.id), jsonRequest(body, 'PUT'))))
+      setName(null)
+    } catch (failure) {
+      setError(failureText(failure, 'The default branch was not renamed.'))
+    } finally {
+      setBusy(false)
+    }
+  }
+  if (name === null) return <p><Icon name="branch" /><span>Default branch <code>{project.defaultBranch}</code>{mirrored
+    ? ': a read-only mirror of the GitHub repository’s default branch; rename it on GitHub.'
+    : ': conversations branch from it; Harness never commits to it.'}
+    {known && !mirrored && <> <button className="ghost-button inline-rename" disabled={project.state !== 'ready'} onClick={() => setName(project.defaultBranch)}
+      type="button">Rename</button></>}</span></p>
+  return <div className="default-branch-rename">
+    <label>New default branch name
+      <input data-autofocus disabled={busy} maxLength={63} onChange={event => setName(event.target.value)}
+        spellCheck={false} value={name} /></label>
+    <small>Renames <code>{project.defaultBranch}</code> in the repository. Every conversation compares against the new name from its next
+      turn; it is refused while a conversation is working.</small>
+    <div className="dialog-actions">
+      <button className="secondary-button" disabled={busy} onClick={() => { setName(null); setError(null) }} type="button">Cancel</button>
+      <button className="primary-button" disabled={busy || name.trim() === project.defaultBranch} onClick={() => void rename()}
+        type="button">{busy ? 'Renaming…' : 'Rename branch'}</button>
+    </div>
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>
 }
 
 /** docs/language-packs.md#project-settings: which installed packs apply here and the format switch. */
@@ -483,31 +795,48 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
   </form>
 }
 
-function StorageSettings({ project, draft, setDraft, saving }: {
+function StorageSettings({ project, draft, setDraft, saving, saved, observed }: {
   project: CodingProject
   draft: ProjectSettingsDraft
   setDraft: (draft: ProjectSettingsDraft) => void
   saving: boolean
+  saved: (project: CodingProject) => void
+  observed: (location: StorageLocation) => void
 }) {
   const [report, setReport] = useState<Loadable<StorageReport>>({ status: 'loading' })
   const [refresh, setRefresh] = useState<{ attempt: number; measure: boolean }>({ attempt: 0, measure: false })
+  /** A refresh read (re-probe and measure) is in flight. */
+  const [probing, setProbing] = useState(false)
+  const observedRef = useRef(observed)
+  observedRef.current = observed
   useEffect(() => {
     const controller = new AbortController()
     setReport(current => current.status === 'loaded' ? current : { status: 'loading' })
+    setProbing(refresh.measure)
     api<unknown>(codingPaths.storage(project.id, refresh.measure), { signal: controller.signal })
-      .then(value => setReport({ status: 'loaded', value: decodeStorageReport(value) }))
+      .then(value => {
+        const decoded = decodeStorageReport(value)
+        setReport({ status: 'loaded', value: decoded })
+        observedRef.current(decoded.location)
+      })
       .catch(failure => { if (!controller.signal.aborted) setReport({ status: 'failed', error: failureText(failure, 'Storage could not be read.') }) })
+      .finally(() => { if (!controller.signal.aborted) setProbing(false) })
     return () => controller.abort()
   }, [project.id, refresh])
   const value = report.status === 'loaded' ? report.value : null
   const usage = value ? storageUsage(value) : null
   const measurement = value?.measurement ?? null
+  const reread = (measure: boolean) => setRefresh(current => ({ attempt: current.attempt + 1, measure }))
   return <div className="dialog-form plain storage-settings">
-    <div className="dialog-facts"><p><Icon name="folder" /><span>Location: {storageKindLabel[project.storageKind]} (the existing workspace volume).</span></p></div>
+    {project.storageKind === 'local'
+      ? <div className="dialog-facts"><p><Icon name="folder" /><span>Location: {storageKindLabel.local} (the existing workspace volume).</span></p></div>
+      : value && <ShareLocation checking={probing} check={() => reread(true)}
+        location={value.location} project={project} reread={() => reread(false)} saved={saved} />}
     {report.status === 'loading' && <p className="muted" role="status">Reading storage…</p>}
     {report.status === 'failed' && <div className="pane-error" role="alert"><p>{report.error}</p>
-      <button className="secondary-button" onClick={() => setRefresh(current => ({ attempt: current.attempt + 1, measure: false }))} type="button">Retry</button></div>}
+      <button className="secondary-button" onClick={() => reread(false)} type="button">Retry</button></div>}
     {value && <>
+      <h3 className="storage-subheading">Usage</h3>
       {usage?.usedBytes !== null && usage && <div className={`quota-meter${usage.overQuota ? ' over' : usage.ratio !== null && usage.ratio > 0.8 ? ' near' : ''}`}>
         <div className="quota-meter-label">
           <strong>{compactByteCount(usage.usedBytes!)}</strong><span>of {compactByteCount(value.softQuotaBytes)} soft quota</span>
@@ -525,22 +854,137 @@ function StorageSettings({ project, draft, setDraft, saving }: {
         <div><dt>Dependencies</dt><dd>{measurement ? compactByteCount(measurement.dependencyBytes) : '—'}</dd></div>
         <div><dt>Package caches</dt><dd>{measurement ? compactByteCount(measurement.cacheBytes) : '—'}</dd></div>
         <div><dt>Snapshots kept</dt><dd>{value.snapshotCount.toLocaleString()}</dd></div>
-        <div><dt>Workspace disk free</dt><dd>{value.disk ? `${compactByteCount(value.disk.freeBytes)} of ${compactByteCount(value.disk.totalBytes)}` : '—'}</dd></div>
+        {project.storageKind === 'local' && <div><dt>Workspace disk free</dt>
+          <dd>{value.disk ? `${compactByteCount(value.disk.freeBytes)} of ${compactByteCount(value.disk.totalBytes)}` : '—'}</dd></div>}
       </dl>
       <p className="muted dialog-note">{measurement
         ? <>Measured <time dateTime={measurement.measuredAt}>{new Date(measurement.measuredAt).toLocaleString()}</time>
           {measurement.truncated ? ' (partial: very large trees are sampled)' : ''}. Dependencies are counted inside worktrees.</>
-        : 'Not measured yet.'}{value.refreshRequested ? ' A new measurement is scheduled; refresh in a moment.' : ''}</p>
+        : 'Not measured yet.'}{value.refreshRequested ? ' A new measurement is scheduled; refresh in a moment.' : ''}
+        {project.storageKind !== 'local' && ' The share’s free space is the file server’s; Harness does not read it.'}</p>
       <div className="dialog-actions">
-        <button className="secondary-button" onClick={() => setRefresh(current => ({ attempt: current.attempt + 1, measure: true }))} type="button">
-          <Icon name="refresh" />Measure now</button>
-        <button className="ghost-button" onClick={() => setRefresh(current => ({ attempt: current.attempt + 1, measure: false }))} type="button">Refresh</button>
+        <button className="secondary-button" onClick={() => reread(true)} type="button"><Icon name="refresh" />Measure now</button>
+        <button className="ghost-button" onClick={() => reread(false)} type="button">Refresh</button>
       </div>
     </>}
     <label>Soft quota (GiB)
       <input disabled={saving} inputMode="decimal" onChange={event => setDraft({ ...draft, softQuotaGiB: event.target.value })} value={draft.softQuotaGiB} /></label>
     <small>A warning threshold for history, worktrees and caches together; Harness never deletes work to stay under it.</small>
   </div>
+}
+
+/**
+ * A remote project's share (docs/remote-storage.md): its settings, live state, the git settings
+ * probed at creation, its known differences and, for SMB, the write-only credential. The location
+ * itself cannot be edited: storage is fixed at creation.
+ */
+function ShareLocation({ project, location, check, checking, reread, saved }: {
+  project: CodingProject
+  location: StorageLocation
+  check: () => void
+  checking: boolean
+  reread: () => void
+  saved: (project: CodingProject) => void
+}) {
+  const settings = location.settings
+  const state = storageStateLabel[location.state]
+  const facts = location.gitConfig ? gitConfigFacts(location.gitConfig) : []
+  const forced = settings ? forcedStorageOptions(settings.kind, settings.options.find(option => option.startsWith('vers='))?.slice(5)) : []
+  return <section aria-labelledby={`${project.id}-share`} className="share-location">
+    <div className="share-location-header">
+      <h3 className="storage-subheading" id={`${project.id}-share`}>{storageKindLabel[location.kind]}</h3>
+      <span className={`tone-badge tone-${state.tone}`}>{state.label}</span>
+      <button className="secondary-button" onClick={check} type="button"><Icon name="refresh" />{checking ? 'Checking…' : 'Check now'}</button>
+    </div>
+    <p className="muted share-state" role="status">{location.state === 'online'
+      ? <>The share answers{location.probeMilliseconds !== null ? ` (probe ${location.probeMilliseconds} ms)` : ''}.</>
+      : <>{location.reason}</>}
+      {location.checkedAt && <> Checked <time dateTime={location.checkedAt}>{new Date(location.checkedAt).toLocaleString()}</time>.</>}</p>
+    <dl className="share-facts">
+      <div><dt>Location</dt><dd><code>{location.source ?? (settings ? storageSourceLabel(settings) : '—')}</code></dd></div>
+      <div><dt>Your mount options</dt><dd>{settings && settings.options.length > 0
+        ? settings.options.map(option => <code key={option}>{option}</code>) : 'Harness defaults'}</dd></div>
+      <div><dt>Always set by Harness</dt><dd>{forced.map(option => <code key={option}>{option}</code>)}</dd></div>
+      {facts.length > 0 && <div><dt>Git on this share</dt><dd><ul>{facts.map(fact => <li key={fact}>{fact}</li>)}</ul>
+        <small>{Object.entries(location.gitConfig!).map(([key, setting]) => `${key}=${setting}`).join(' · ')}</small></dd></div>}
+    </dl>
+    {location.differences.length > 0 && <details className="dialog-more">
+      <summary>Known differences on this share ({location.differences.length})</summary>
+      <ul className="storage-differences">{location.differences.map(item => <li key={item}>{item}</li>)}</ul>
+    </details>}
+    {location.credential && <ShareCredential credential={location.credential} offline={location.state !== 'online'} project={project}
+      reread={reread} saved={saved} />}
+    <p className="muted dialog-note">Storage is fixed at creation and cannot be changed here. To move this project, create a new project on the other
+      storage (import or clone it), then delete this one; deleting unmounts the share and leaves its files there.</p>
+  </section>
+}
+
+/** Replace the SMB credential (PUT .../{id} `storageCredential: replace`): write-only, an offline share is remounted with it at once. */
+function ShareCredential({ project, credential, offline, reread, saved }: {
+  project: CodingProject
+  credential: StorageCredentialView
+  offline: boolean
+  reread: () => void
+  saved: (project: CodingProject) => void
+}) {
+  const [draft, setDraft] = useState<CredentialDraft | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<{ field: StorageField | null; message: string } | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [submitted, setSubmitted] = useState(false)
+  const errors = draft ? credentialDraftErrors(draft) : {}
+  const shown = (field: StorageField) => error?.field === field ? error.message : submitted ? errors[field] : undefined
+  const begin = () => { setDraft({ username: credential.username ?? '', password: '', domain: credential.domain ?? '' }); setNotice(null); setError(null); setSubmitted(false) }
+  async function replace(event: FormEvent) {
+    event.preventDefault()
+    if (!draft) return
+    setSubmitted(true)
+    setError(null)
+    let storageCredential: ReturnType<typeof storageCredentialBody>
+    try { storageCredential = storageCredentialBody(draft) } catch { return }
+    setBusy(true)
+    try {
+      const body = { ...projectUpdateBody(projectSettingsDraft(project), project.revision), storageCredential }
+      saved(decodeProject(await api<unknown>(codingPaths.project(project.id), jsonRequest(body, 'PUT'))))
+      setDraft(null)
+      setNotice(offline ? 'Credential replaced; Harness tried to mount the share with it. The state above shows the result.' : 'Credential replaced.')
+      reread()
+    } catch (failure) {
+      setError({ field: storageErrorField(failure), message: failureText(failure, 'The credential was not replaced.') })
+    } finally {
+      setBusy(false)
+    }
+  }
+  const input = (field: StorageField, label: string, value: string, change: (value: string) => CredentialDraft, props: InputHTMLAttributes<HTMLInputElement>) =>
+    <StorageInput error={shown(field)} input={props} label={label} name={field}
+      onChange={next => { setDraft(change(next)); if (error?.field === field) setError(null) }} value={value} />
+  return <fieldset className="token-field share-credential">
+    <legend>Credential <span className={`tone-badge tone-${credential.configured ? 'positive' : 'danger'}`}>
+      {credential.configured ? 'Saved' : 'Missing'}</span></legend>
+    {credential.configured
+      ? <p className="muted">Mounts as <code>{credential.domain ? `${credential.domain}\\` : ''}{credential.username}</code>. The password is
+        write-only and never shown.</p>
+      : <p className="muted">No credential is stored, so the share cannot be mounted. Enter one to mount it.</p>}
+    {draft === null
+      ? <div className="dialog-actions"><button className="secondary-button" onClick={begin} type="button">Replace credential</button></div>
+      : <form onSubmit={replace}>
+        <fieldset className="dialog-form plain" disabled={busy}>
+          <div className="dialog-grid">
+            {input('credential.username', 'Username', draft.username, value => ({ ...draft, username: value }), { autoComplete: 'off', autoFocus: true, spellCheck: false })}
+            {input('credential.domain', 'Domain (optional)', draft.domain, value => ({ ...draft, domain: value }), { autoComplete: 'off', spellCheck: false })}
+            {input('credential.password', 'New password', draft.password, value => ({ ...draft, password: value }), { autoComplete: 'new-password', type: 'password' })}
+          </div>
+          <small>{offline ? 'The share is offline: Harness mounts it with the new credential as soon as it is saved.'
+            : 'Used from the next mount (after a restart or an outage); the current mount stays.'}</small>
+        </fieldset>
+        {error && error.field === null && <p className="error" role="alert">{error.message}</p>}
+        <div className="dialog-actions">
+          <button className="secondary-button" disabled={busy} onClick={() => { setDraft(null); setError(null) }} type="button">Cancel</button>
+          <button className="primary-button" disabled={busy} type="submit">{busy ? 'Saving…' : 'Save credential'}</button>
+        </div>
+      </form>}
+    {notice && <p className="workspace-success" role="status">{notice}</p>}
+  </fieldset>
 }
 
 function DeleteProject({ project, deleted }: { project: CodingProject; deleted: () => void }) {
@@ -558,8 +1002,10 @@ function DeleteProject({ project, deleted }: { project: CodingProject; deleted: 
   }
   return <div className="danger-panel">
     <strong>Delete {project.name}</strong>
-    <p>Deletes the repository, its worktrees, checkpoints and project rules from this server. Branches already pushed to GitHub stay there.
-      A project with conversations cannot be deleted: delete its conversations first.</p>
+    <p>{project.storageKind === 'local'
+      ? 'Deletes the repository, its worktrees, checkpoints and project rules from this server.'
+      : 'Unmounts the share and deletes the project’s checkpoints, rules and credential from Harness; the repository and everything else on the share stay there.'}
+      {' '}Branches already pushed to GitHub stay there. A project with conversations cannot be deleted: delete its conversations first.</p>
     {error && <p className="error" role="alert">{error}</p>}
     <ConfirmButton className="danger-button" confirmLabel="Delete permanently" disabled={busy}
       message={`Delete “${project.name}” and everything Harness stores for it? This cannot be undone.`} onConfirm={() => void remove()}>

@@ -157,7 +157,7 @@ internal sealed class CodingTerminalService(
             await using var reader = await read.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) throw new KeyNotFoundException("Coding conversation was not found.");
             agent = reader.GetGuid(0);
-            mode = reader.GetString(1) == "plan" ? CodingMode.Plan : CodingMode.Build;
+            mode = CodingModes.Parse(reader.GetString(1));
             if (reader.GetString(2) != "active" || reader.GetString(3) != "present")
                 throw new CodingConflictException("Terminals need the conversation's live worktree; this branch is merged, abandoned or has no worktree.");
             if (reader.GetInt32(4) >= PerConversationLimit)
@@ -173,7 +173,7 @@ internal sealed class CodingTerminalService(
             insert.Parameters.AddWithValue("owner", branch.OwnerUserId);
             insert.Parameters.AddWithValue("conversation", branch.ConversationId);
             insert.Parameters.AddWithValue("agent", agent);
-            insert.Parameters.AddWithValue("mode", mode == CodingMode.Plan ? "plan" : "build");
+            insert.Parameters.AddWithValue("mode", CodingModes.Name(mode));
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
@@ -223,7 +223,10 @@ internal sealed class CodingTerminalService(
         lock (_gate) entry.LastActivity = clock.GetUtcNow();
     }
 
-    /// <summary>Closes one terminal; false when its cleanup is unconfirmed (the row stays and is retried).</summary>
+    /// <summary>
+    /// Closes one terminal; an unconfirmed cleanup throws <see cref="CodingTerminalUnavailableException"/>
+    /// (the row stays and is retried).
+    /// </summary>
     internal async Task CloseAsync(Guid ownerUserId, Guid conversationId, Guid terminalId)
     {
         EnsureReady();
@@ -442,7 +445,7 @@ internal sealed class CodingTerminalService(
     private CodingTerminalView View(Entry entry, InteractiveSessionSummary? session)
     {
         lock (_gate)
-            return new(entry.Id, entry.Mode == CodingMode.Plan ? "plan" : "build", entry.Mode == CodingMode.Plan,
+            return new(entry.Id, CodingModes.Name(entry.Mode), entry.Mode == CodingMode.Plan,
                 entry.State switch
                 {
                     TerminalState.Open when session is not null => "open",

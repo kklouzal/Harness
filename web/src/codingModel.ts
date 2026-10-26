@@ -1,5 +1,6 @@
 import type {
-  BranchStatus, CodingCheckpoint, CodingMode, CodingSnapshot, FileEntry, PullRequest, RewindOutcome, StorageKind, StorageReport,
+  BranchStatus, CheckpointDiffBase, CodingCheckpoint, CodingMode, CodingSnapshot, FileEntry, PendingRewindView, PullRequest,
+  PullRequestChecks, RemoteStorageSettings, StorageKind, StorageLocation, StorageReport, StorageState,
 } from './codingApi.ts'
 
 // Pure presentation and state rules of the Coding UI, kept out of the components so they are
@@ -72,7 +73,7 @@ export const changeSummary = (item: { filesChanged: number; insertions: number; 
 export type Tone = 'neutral' | 'positive' | 'info' | 'warning' | 'danger' | 'merged'
 
 /** The rail badge for a branch: its status, refined by its pull request when one is known. */
-export function branchStatusPresentation(status: BranchStatus, pullRequest: PullRequest | null): { label: string; tone: Tone } {
+export function branchStatusPresentation(status: BranchStatus, pullRequest: Pick<PullRequest, 'state' | 'number'> | null): { label: string; tone: Tone } {
   if (status === 'merged' || pullRequest?.state === 'merged') return { label: 'Merged', tone: 'merged' }
   if (status === 'abandoned') return { label: 'Abandoned', tone: 'neutral' }
   if (pullRequest?.state === 'open') return { label: `PR #${pullRequest.number} open`, tone: 'positive' }
@@ -89,6 +90,32 @@ export function pullRequestPresentation(pullRequest: PullRequest): { label: stri
     case 'closed': return { label: `#${pullRequest.number} Closed`, tone: 'warning',
       detail: 'Closed without merging. Opening it again creates a new pull request for this branch.' }
     case null: return { label: 'Not opened', tone: 'warning', detail: 'The branch was not pushed yet.' }
+  }
+}
+
+/** The checks chip of an open pull request: CI of its head commit (commit statuses and check runs). */
+export function checksPresentation(checks: PullRequestChecks): { label: string; tone: Tone; detail: string } {
+  const partial = checks.partial
+    ? ' Some results are not shown: the token may not read check runs (fine-grained tokens cannot) or commit statuses.' : ''
+  const count = `${checks.total} ${checks.total === 1 ? 'check' : 'checks'}`
+  switch (checks.state) {
+    case 'success': return { label: 'Checks passed', tone: 'positive', detail: `All ${count} passed.${partial}` }
+    case 'failure': return { label: `${checks.failed} failing`, tone: 'danger', detail: `${checks.failed} of ${count} failed.${partial}` }
+    case 'pending': return { label: 'Checks running', tone: 'info', detail: `${count}; some have not finished yet.${partial}` }
+    case 'neutral': return { label: 'Checks neutral', tone: 'neutral', detail: `${count}, none passed or failed (skipped or neutral).${partial}` }
+    case 'none': return { label: 'No checks', tone: 'neutral', detail: `GitHub reports no checks for the latest commit.${partial}` }
+    case 'unavailable': return { label: 'Checks unavailable', tone: 'warning',
+      detail: 'The token may read neither check runs nor commit statuses. A fine-grained token needs Commit statuses: Read; check runs need a classic token.' }
+  }
+}
+
+/** The caption above a checkpoint's diff, by what it compares against (CheckpointDiffBase). */
+export function checkpointDiffCaption(base: CheckpointDiffBase, kind: CodingCheckpoint['kind'], fromSequence: number | null): string {
+  switch (base) {
+    case 'parent': return kind === 'turn' ? 'Changes in this turn' : 'Changes in this milestone'
+    case 'previous': return 'Changes since the previous checkpoint'
+    case 'checkpoint': return fromSequence === null ? 'Changes since the chosen checkpoint' : `Changes since checkpoint #${fromSequence}`
+    case 'none': return 'Changes in this checkpoint'
   }
 }
 
@@ -160,28 +187,81 @@ export function modeSwitchBusyText(jobs: number, terminals: number): { descripti
 
 // Rewind --------------------------------------------------------------------------------------
 
-/** A rewind made in this tab, shown until a turn is admitted (the snapshot's redo flag clears) or redone. */
-export type PendingRewind = { conversationId: string; outcome: RewindOutcome | null }
-
-/** Keeps the in-tab rewind details while the server still reports a redoable rewind. */
-export function reconcilePendingRewind(local: PendingRewind | null, conversationId: string, redoAvailable: boolean): PendingRewind | null {
-  if (!redoAvailable) return null
-  if (local?.conversationId === conversationId) return local
-  return { conversationId, outcome: null }
-}
-
-export function rewindSummary(pending: PendingRewind): string {
-  const outcome = pending.outcome
-  if (!outcome) return 'This conversation’s files were rewound. Redo restores them as they were before the rewind.'
-  const files = `${outcome.restoredFiles.length} ${outcome.restoredFiles.length === 1 ? 'file' : 'files'} restored`
-  return outcome.conversationHiddenAtNextMessage
-    ? `Files rewound to checkpoint #${outcome.checkpoint.sequence} (${files}). The later messages are hidden when you send your next message; until then you can redo.`
-    : `Files rewound to checkpoint #${outcome.checkpoint.sequence} (${files}). The transcript is kept, and the agent is told the files changed.`
+/** The pending-rewind banner, from the server's record of the rewind (so it survives reloads). */
+export function rewindSummary(rewind: PendingRewindView): string {
+  const files = `${rewind.restoredFileCount} ${rewind.restoredFileCount === 1 ? 'file' : 'files'} restored`
+  return rewind.scope === 'files_and_conversation'
+    ? `Files and conversation rewound to checkpoint #${rewind.sequence} (${files}). The later messages are hidden when you send your next message; until then you can redo.`
+    : `Files rewound to checkpoint #${rewind.sequence} (${files}). The transcript is kept, and the agent is told the files changed.`
 }
 
 // Storage -------------------------------------------------------------------------------------
 
-export const storageKindLabel: Record<StorageKind, string> = { local: 'Workspace disk' }
+export const storageKindLabel: Record<StorageKind, string> = { local: 'Workspace disk', nfs: 'NFS share', smb: 'SMB share' }
+
+/** The mount source a share's settings name, as mount.nfs / mount.cifs receive it (IPv6 literals bracketed). */
+export function storageSourceLabel(settings: RemoteStorageSettings): string {
+  const subdirectory = settings.subdirectory === null ? '' : `/${settings.subdirectory}`
+  if (settings.kind === 'smb') return `//${settings.server}/${settings.share}${subdirectory}`
+  const host = settings.server.includes(':') && !settings.server.startsWith('[') ? `[${settings.server}]` : settings.server
+  const path = settings.export === '/' && subdirectory !== '' ? subdirectory : `${settings.export}${subdirectory}`
+  return `${host}:${path}`
+}
+
+export const storageStateLabel: Record<StorageState, { label: string; tone: Tone }> = {
+  online: { label: 'Online', tone: 'positive' },
+  offline: { label: 'Offline', tone: 'danger' },
+  unknown: { label: 'Not checked yet', tone: 'neutral' },
+}
+
+/** The probed git settings of a share in words (GitCompatibilityProbe). */
+export function gitConfigFacts(config: Record<string, 'true' | 'false'>): string[] {
+  const facts: string[] = []
+  if (config['core.symlinks']) facts.push(config['core.symlinks'] === 'true' ? 'Symbolic links are stored as links.'
+    : 'Symbolic links are checked out as small files holding the link target.')
+  if (config['core.filemode']) facts.push(config['core.filemode'] === 'true' ? 'Executable bits are kept.'
+    : 'Executable bits are not stored; git ignores mode changes.')
+  if (config['core.ignorecase']) facts.push(config['core.ignorecase'] === 'true' ? 'File names are case-insensitive.'
+    : 'File names are case-sensitive.')
+  return facts
+}
+
+/**
+ * What the web knows about a remote project's share: the latest storage read (GET .../storage
+ * `location`) or a `503 project_storage_offline` refusal. `recoveries` counts returns from offline
+ * (or not yet checked) to online, so views that failed while the share was away read again.
+ */
+export type ProjectStorageView = {
+  state: StorageState
+  reason: string | null
+  checkedAt: string | null
+  /** The user's Check now (a re-probe) is in flight; the background poll is not shown. */
+  checking: boolean
+  /** The storage endpoint itself could not be read; the share's state is the last known one. */
+  error: string | null
+  recoveries: number
+}
+
+export type StorageObservation =
+  | { type: 'checking' }
+  | { type: 'location'; location: Pick<StorageLocation, 'state' | 'reason' | 'checkedAt'> }
+  | { type: 'refused'; message: string }
+  | { type: 'read_failed'; message: string }
+
+export function observeStorage(current: ProjectStorageView | undefined, event: StorageObservation): ProjectStorageView {
+  const base: ProjectStorageView = current ?? { state: 'unknown', reason: null, checkedAt: null, checking: false, error: null, recoveries: 0 }
+  switch (event.type) {
+    case 'checking': return { ...base, checking: true }
+    case 'location': {
+      const { state, reason, checkedAt } = event.location
+      const recovered = current !== undefined && current.state !== 'online' && state === 'online'
+      return { state, reason, checkedAt, checking: false, error: null, recoveries: base.recoveries + (recovered ? 1 : 0) }
+    }
+    // A route refused because the share is offline: offline at once, with the refusal as the reason until a read says more.
+    case 'refused': return base.state === 'offline' ? base : { ...base, state: 'offline', reason: event.message }
+    case 'read_failed': return { ...base, checking: false, error: event.message }
+  }
+}
 
 export function storageUsage(report: StorageReport): { usedBytes: number | null; ratio: number | null; overQuota: boolean } {
   const measurement = report.measurement

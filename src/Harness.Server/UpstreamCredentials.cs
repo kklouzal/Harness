@@ -167,6 +167,10 @@ internal sealed class UpstreamException(string code, string message, DateTimeOff
     internal string Code { get; } = code;
     internal DateTimeOffset? RetryAt { get; } = retryAt;
 
+    /// <summary>Foreign text (git stderr, GitHub messages) quoted in an error: one line, at most <paramref name="maximum"/> characters.</summary>
+    internal static string Excerpt(string text, int maximum) =>
+        TextBounds.Ellipsize(new string(text.Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim(), maximum);
+
     // Never interpolate inner causes (they may carry foreign text) into ordinary logs.
     public override string ToString() => GetType().FullName + ": [" + Code + "] " + Message
         + (StackTrace is { Length: > 0 } stack ? Environment.NewLine + stack : string.Empty);

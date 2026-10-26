@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Text;
+using System.Text.Json;
 
 /// <summary>The settings a save requests. <see cref="Token"/> is set only with credential action <c>replace</c>.</summary>
 internal sealed record UpstreamSettingsUpdate(
@@ -60,7 +61,16 @@ internal sealed record PullRequestView(
     string? PendingCommit,
     object? PushError,
     object? PollError,
-    bool MergeSettled);
+    bool MergeSettled,
+    PullRequestChecks? Checks);
+
+/// <summary>
+/// CI results of the pull request's head commit: <c>State</c> is <c>pending</c>, <c>success</c>,
+/// <c>failure</c>, <c>neutral</c> (all completed without success or failure), <c>none</c> (nothing
+/// reported) or <c>unavailable</c> (the token may read neither source); <c>Partial</c> when one of
+/// the two sources (commit statuses, check runs) was refused.
+/// </summary>
+internal sealed record PullRequestChecks(string State, int Total, int Failed, bool Partial);
 
 /// <summary>What one open request did, for the reply the user sees.</summary>
 internal sealed record PullRequestOpenResult(PullRequestView PullRequest, bool Created, UpstreamPushOutcome Push);
@@ -90,6 +100,11 @@ internal sealed class UpstreamService(
     internal const string SummaryStart = "<!-- harness:summary:start -->";
     internal const string SummaryEnd = "<!-- harness:summary:end -->";
     private const int MaximumLinkLength = 500;
+
+    /// <summary>A checks source the token may not read is asked again after this long (or for a new head commit).</summary>
+    internal static readonly TimeSpan ChecksRefusalRetry = TimeSpan.FromHours(1);
+
+    private static readonly JsonSerializerOptions ChecksJson = new(JsonSerializerDefaults.Web);
 
     private readonly ConcurrentDictionary<Guid, SemaphoreSlim> gates = new();
 
@@ -336,6 +351,11 @@ internal sealed class UpstreamService(
 
     // ---- Pull requests ----
 
+    /// <summary>Number, state and link of each pull request of a project's conversations (the Coding rail rows).</summary>
+    internal Task<IReadOnlyDictionary<Guid, (int Number, string State, string Url)>> ListPullRequestSummariesAsync(Guid ownerUserId,
+        Guid projectId, CancellationToken cancellationToken) =>
+        store.ListPullRequestSummariesAsync(ownerUserId, projectId, cancellationToken);
+
     internal async Task<PullRequestView?> GetPullRequestAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         await store.GetPullRequestAsync(ownerUserId, conversationId, cancellationToken) is { } record ? View(record) : null;
 
@@ -578,12 +598,82 @@ internal sealed class UpstreamService(
                     if (pull.Merged && await store.GetPullRequestAsync(lease.OwnerUserId, lease.Key, cancellationToken) is { } mergedRecord)
                         await SettleMergeAsync(project, upstream, mergedRecord, cancellationToken);
                 }
+                // CI results change without the pull request changing: read them on every poll (conditionally).
+                if (await store.GetPullRequestAsync(lease.OwnerUserId, lease.Key, cancellationToken) is { State: "open" } polled)
+                    await RefreshChecksAsync(upstream, token, polled, cancellationToken);
             }
             catch (UpstreamException failure)
             {
                 await RecordWorkFailureAsync(record, failure, clock.GetUtcNow(), cancellationToken);
             }
         }
+    }
+
+    // ---- Checks ----
+
+    // Stored in project_pull_requests.checks: per source, its conditional-read tag and summary, or
+    // the refusal that keeps it from being asked again before ChecksRefusalRetry.
+    private sealed record StoredChecks(string Commit, StoredChecksPart Statuses, StoredChecksPart CheckRuns);
+
+    private sealed record StoredChecksPart(string? ETag, GitHubChecksPart? Summary, string? Refusal, DateTimeOffset? RefusedAt);
+
+    /// <summary>
+    /// Reads the head commit's commit statuses and check runs (conditionally: an unchanged source
+    /// answers 304 and costs no rate allowance) and stores the summary when it changed. A source the
+    /// token may not read is recorded as refused, not as a poll failure; other failures propagate.
+    /// </summary>
+    private async Task RefreshChecksAsync(UpstreamSettings upstream, string token, UpstreamPullRequestRecord record,
+        CancellationToken cancellationToken)
+    {
+        if (record.HeadCommit is not { } head) return;
+        var stored = ParseChecks(record.ChecksJson);
+        var previous = stored?.Commit == head ? stored : null;
+        var statuses = await ReadChecksPartAsync(previous?.Statuses,
+            etag => github.GetCommitStatusesAsync(upstream.Repository, token, head, etag, cancellationToken));
+        var runs = await ReadChecksPartAsync(previous?.CheckRuns,
+            etag => github.GetCheckRunsAsync(upstream.Repository, token, head, etag, cancellationToken));
+        var next = new StoredChecks(head, statuses, runs);
+        if (next != stored) await store.RecordChecksAsync(record.ConversationId, JsonSerializer.Serialize(next, ChecksJson), cancellationToken);
+    }
+
+    private async Task<StoredChecksPart> ReadChecksPartAsync(StoredChecksPart? previous, Func<string?, Task<GitHubChecksRead>> read)
+    {
+        var now = clock.GetUtcNow();
+        if (previous is { Refusal: not null, RefusedAt: { } refusedAt } && now - refusedAt < ChecksRefusalRetry) return previous;
+        try
+        {
+            var result = await read(previous?.Summary is null ? null : previous.ETag);
+            return result.NotModified ? previous! : new(result.ETag, result.Part, null, null);
+        }
+        catch (UpstreamException failure) when (failure.Code is "permission_missing" or "repository_not_found")
+        {
+            return new(null, null, failure.Code, now);
+        }
+    }
+
+    private static StoredChecks? ParseChecks(string? json)
+    {
+        if (json is null) return null;
+        // Derived state: an unreadable summary is unknown, and the next poll replaces it.
+        try { return JsonSerializer.Deserialize<StoredChecks>(json, ChecksJson); }
+        catch (JsonException) { return null; }
+    }
+
+    /// <summary>The summary of the current head commit's checks, or null before they were read for it.</summary>
+    internal static PullRequestChecks? Checks(string? checksJson, string? headCommit)
+    {
+        if (ParseChecks(checksJson) is not { } stored || stored.Commit != headCommit) return null;
+        StoredChecksPart[] sources = [stored.Statuses, stored.CheckRuns];
+        var partial = sources.Any(source => source.Refusal is not null);
+        var read = sources.Where(source => source.Summary is not null).Select(source => source.Summary!).ToArray();
+        if (read.Length == 0) return partial ? new("unavailable", 0, 0, true) : null;
+        var total = read.Sum(part => part.Total);
+        var failed = read.Sum(part => part.Failed);
+        // Runs beyond the page read are not known to have finished.
+        var pending = read.Sum(part => part.Pending + part.Total - part.Seen);
+        var state = total == 0 ? "none" : failed > 0 ? "failure" : pending > 0 ? "pending"
+            : read.Sum(part => part.Succeeded) > 0 ? "success" : "neutral";
+        return new(state, total, failed, partial);
     }
 
     /// <summary>Merged on GitHub: fetch main (fast-forward), then let the projects module mark and archive the branch.</summary>
@@ -668,7 +758,7 @@ internal sealed class UpstreamService(
     internal static string Title(UpstreamBranchRecord branch)
     {
         var title = Neutralize(string.IsNullOrWhiteSpace(branch.Title) ? $"Harness: {branch.BranchSlug}" : branch.Title.Trim());
-        return title.Length <= GitHubClient.MaximumTitleLength ? title : title[..(GitHubClient.MaximumTitleLength - 1)] + "…";
+        return TextBounds.Ellipsize(title, GitHubClient.MaximumTitleLength);
     }
 
     /// <summary>
@@ -694,7 +784,7 @@ internal sealed class UpstreamService(
             foreach (var summary in summaries.TakeLast(MaximumTurnSummaries))
             {
                 var line = Neutralize(summary.ReplaceLineEndings(" ").Trim());
-                builder.Append("- ").Append(line.Length <= MaximumSummaryLength ? line : line[..(MaximumSummaryLength - 1)] + "…").Append('\n');
+                builder.Append("- ").Append(TextBounds.Ellipsize(line, MaximumSummaryLength)).Append('\n');
             }
         }
         builder.Append(SummaryEnd);
@@ -748,7 +838,8 @@ internal sealed class UpstreamService(
         record.ForcedAt, record.PendingCommit,
         record.PushErrorCode is null ? null : new { code = record.PushErrorCode, message = record.PushError },
         record.PollErrorCode is null ? null : new { code = record.PollErrorCode, message = record.PollError },
-        record.MergeSettledAt is not null);
+        record.MergeSettledAt is not null,
+        Checks(record.ChecksJson, record.HeadCommit));
 }
 
 internal sealed class UpstreamWakeSignal : CoalescingWakeSignal;

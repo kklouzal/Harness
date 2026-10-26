@@ -1,10 +1,9 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Agent } from './appTypes.ts'
-import type { CodingConversation, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
-import { aheadBehindLabel, branchStatusPresentation } from './codingModel.ts'
-import { codingRowKey, createCodingRowLoader, type CodingProjects, type CodingRowDetails } from './codingHooks.ts'
-import type { ContentLoader } from './contentLoader.ts'
-import { CountBadge, useLoadedContent, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
+import { aheadBehindLabel, branchStatusPresentation, storageKindLabel } from './codingModel.ts'
+import type { CodingProjects } from './codingHooks.ts'
+import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { Icon } from './icons.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 
@@ -35,15 +34,8 @@ export const ProjectRail = memo(function ProjectRail({
   modeSwitch, agents, coding, selectedConversationId, selected, openConversation, createProject, openSettings, newConversation,
   manageControls, notice, revealProjectId,
 }: ProjectRailProps) {
-  const { projects, conversations, upstreams, reloadProjects, reloadConversations, reloadUpstream } = coding
+  const { projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, checkStorage } = coding
   const [expanded, setExpanded] = useState<ReadonlySet<string>>(() => new Set())
-  // Owned by the mounted rail: an effect creates and disposes it (also across StrictMode's remount).
-  const [rowLoader, setRowLoader] = useState<ContentLoader<CodingRowDetails> | null>(null)
-  useEffect(() => {
-    const loader = createCodingRowLoader()
-    setRowLoader(loader)
-    return () => loader.dispose()
-  }, [])
   const selectedProjectId = selected?.snapshot.projectId ?? null
   const revealId = revealProjectId ?? selectedProjectId
   const items = projects?.status === 'loaded' ? projects.value : []
@@ -58,10 +50,14 @@ export const ProjectRail = memo(function ProjectRail({
     for (const projectId of expanded) {
       if (!conversations[projectId]) reloadConversations(projectId)
       if (!upstreams[projectId]) reloadUpstream(projectId)
+      // A remote project's share state is read once when it is shown; refusals and polling keep it current.
+      if (!storage[projectId] && items.find(project => project.id === projectId)?.storageKind !== 'local') void checkStorage(projectId)
     }
-  }, [conversations, expanded, reloadConversations, reloadUpstream, upstreams])
-  // The selected branch's list row follows its snapshot (mode, new checkpoints, status).
-  const selectedKey = selected ? `${selected.snapshot.modeRevision}|${selected.snapshot.checkpointCount}|${selected.snapshot.worktreeState}` : null
+  }, [checkStorage, conversations, expanded, items, reloadConversations, reloadUpstream, storage, upstreams])
+  // The project's rows follow the selected conversation's snapshot: its mode, checkpoints and
+  // rewinds, and the default branch commit (a fast-forward of main changes every row's counts).
+  const selectedKey = selected ? [selected.snapshot.modeRevision, selected.snapshot.checkpointCount, selected.snapshot.worktreeState,
+    selected.snapshot.pendingRewind?.rewindId ?? '', selected.snapshot.mainCommit ?? ''].join('|') : null
   const followed = useRef<{ projectId: string; key: string } | null>(null)
   useEffect(() => {
     if (!selectedProjectId || selectedKey === null) return
@@ -103,6 +99,8 @@ export const ProjectRail = memo(function ProjectRail({
           const list = conversations[project.id]
           const upstream = upstreams[project.id]
           const listed = list?.status === 'loaded' ? list.value : null
+          const share = project.storageKind === 'local' ? null : storage[project.id] ?? null
+          const offline = share?.state === 'offline'
           return <section aria-labelledby={`project-${project.id}`} className="project-group" data-open={open || undefined} key={project.id} role="listitem">
             <div className="project-row">
               <button aria-controls={`project-${project.id}-conversations`} aria-expanded={open} className="project-toggle"
@@ -111,9 +109,12 @@ export const ProjectRail = memo(function ProjectRail({
                 <span className="project-copy">
                   <strong>{project.name}</strong>
                   <small>
+                    {offline && <span className="tone-badge tone-danger project-storage-badge" title={share.reason ?? undefined}>
+                      <Icon name="warning" />Offline</span>}
                     <Icon name="branch" />{project.defaultBranch}
                     {upstream?.status === 'loaded' && upstream.value.configured
                       ? <> · {upstream.value.repositoryOwner}/{upstream.value.repositoryName}</> : null}
+                    {project.storageKind !== 'local' && <> · <abbr title={storageKindLabel[project.storageKind]}>{project.storageKind.toUpperCase()}</abbr></>}
                     {project.state === 'creating' && ' · creating…'}
                   </small>
                 </span>
@@ -128,6 +129,8 @@ export const ProjectRail = memo(function ProjectRail({
                 <p>{list.error}</p>
                 <button className="secondary-button" onClick={() => reloadConversations(project.id)} type="button">Retry</button>
               </div>}
+              {offline && <p className="coding-notice danger compact project-offline-note">{share.reason ?? 'The share does not answer.'} New
+                conversations wait until it answers.</p>}
               {listed?.length === 0 && <p className="muted project-empty">No conversations yet. Each one starts its own branch from {project.defaultBranch}.</p>}
               {listed?.map(conversation => <CodingConversationRow
                 agentName={agents.find(agent => agent.id === conversation.agentId)?.name ?? null}
@@ -135,12 +138,12 @@ export const ProjectRail = memo(function ProjectRail({
                 conversation={conversation}
                 key={conversation.conversationId}
                 live={conversation.conversationId === selectedConversationId ? selected : null}
-                loader={rowLoader}
                 open={() => openConversation(conversation)}
                 selected={conversation.conversationId === selectedConversationId}
               />)}
-              <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready'}
-                onClick={() => newConversation(project)} type="button">
+              <button aria-haspopup="dialog" className="project-new-conversation" disabled={project.state !== 'ready' || offline}
+                onClick={() => newConversation(project)} title={offline ? 'A new conversation needs the project’s share, which is offline.' : undefined}
+                type="button">
                 <Icon name="plus" /><span>New conversation</span>
               </button>
             </div>}
@@ -152,22 +155,18 @@ export const ProjectRail = memo(function ProjectRail({
   )
 })
 
-function CodingConversationRow({ conversation, agentName, base, selected, live, loader, open }: {
-  conversation: CodingConversation
+function CodingConversationRow({ conversation, agentName, base, selected, live, open }: {
+  conversation: CodingConversationRow
   agentName: string | null
   base: string
   selected: boolean
   live: ProjectRailProps['selected']
-  loader: ContentLoader<CodingRowDetails> | null
   open: () => void
 }) {
-  // Rows other than the selected one read their branch details once per activity change.
-  const key = live || conversation.status !== 'active' ? null : codingRowKey(conversation)
-  const loaded = useLoadedContent(loader, key)
-  useEffect(() => { if (key !== null) loader?.request(key) }, [key, loader])
-  const details = loaded?.status === 'loaded' ? loaded.value : null
-  const ahead = live?.state?.git ? { ahead: live.state.git.ahead, behind: live.state.git.behind } : details
-  const pullRequest = live ? live.pullRequest : details && details.pullRequest !== 'unavailable' ? details.pullRequest : null
+  // The selected row shows its live state; the others show what the list read reported.
+  const ahead = live?.state?.git ? { ahead: live.state.git.ahead, behind: live.state.git.behind }
+    : conversation.ahead !== null && conversation.behind !== null ? { ahead: conversation.ahead, behind: conversation.behind } : null
+  const pullRequest = live?.pullRequest ?? conversation.pullRequest
   const status = branchStatusPresentation(conversation.status, pullRequest)
   const mode = live ? live.mode : conversation.mode
   return (

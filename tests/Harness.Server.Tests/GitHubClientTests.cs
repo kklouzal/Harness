@@ -21,6 +21,39 @@ public sealed class GitHubClientTests
             UpstreamEndpoints.Loopback(api, api), clock ?? TimeProvider.System);
 
     [Fact]
+    public async Task CommitStatusesAndCheckRunsAreSummarizedConditionallyAndRefusalsAreReported()
+    {
+        var token = TestContext.Current.CancellationToken;
+        var root = Path.Combine(Path.GetTempPath(), "harness-github-" + Guid.NewGuid().ToString("N"));
+        await using var git = await GitHttpFixture.StartAsync(root, Token);
+        await using var api = await FakeGitHubApi.StartAsync(git);
+        try
+        {
+            using var client = Client(api.BaseAddress);
+            var commit = new string('c', 40);
+            api.Statuses.AddRange(["success", "pending", "error"]);
+            api.CheckRuns.AddRange([("completed", "success"), ("completed", "timed_out"), ("in_progress", null), ("completed", "skipped")]);
+            var statuses = await client.GetCommitStatusesAsync(Repository, Token, commit, null, token);
+            Assert.Equal(new GitHubChecksPart(3, 3, 1, 1, 1), statuses.Part);
+            var runs = await client.GetCheckRunsAsync(Repository, Token, commit, null, token);
+            Assert.Equal(new GitHubChecksPart(4, 4, 1, 1, 1), runs.Part);
+            Assert.True((await client.GetCheckRunsAsync(Repository, Token, commit, runs.ETag, token)).NotModified);
+            Assert.True((await client.GetCommitStatusesAsync(Repository, Token, commit, statuses.ETag, token)).NotModified);
+            api.ChecksVersion++;
+            Assert.False((await client.GetCheckRunsAsync(Repository, Token, commit, runs.ETag, token)).NotModified);
+            Assert.Contains(api.Requests, line => line.Contains($"/commits/{commit}/check-runs?filter=latest&per_page=100", StringComparison.Ordinal));
+            api.CheckRunsReadable = false;
+            Assert.Equal("permission_missing", (await Assert.ThrowsAsync<UpstreamException>(() =>
+                client.GetCheckRunsAsync(Repository, Token, commit, null, token))).Code);
+            await Assert.ThrowsAsync<ArgumentException>(() => client.GetCommitStatusesAsync(Repository, Token, "main", null, token));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
     public async Task RepositoryPullRequestLifecycleUsesThePinnedApiAndConditionalReads()
     {
         var token = TestContext.Current.CancellationToken;
@@ -117,6 +150,16 @@ public sealed class GitHubClientTests
         Assert.Equal("github_protocol", await Code(context => FakeGitHubApi.Json(context, 200, new { name = "widgets" })));
         Assert.Equal("github_validation_failed", await Code(context =>
             FakeGitHubApi.Json(context, 422, new { message = "Validation Failed", errors = new[] { new { message = "bad\nthing" } } })));
+        // An unpaired surrogate escape in GitHub's error body is not quoted; the status still maps.
+        responses.Enqueue(async context =>
+        {
+            context.Response.StatusCode = 422;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync("{\"message\":\"Validation \\ud83d failed\"}");
+        });
+        var invalid = await Assert.ThrowsAsync<UpstreamException>(() => client.GetRepositoryAsync(Repository, Token, token));
+        Assert.Equal("github_validation_failed", invalid.Code);
+        Assert.Contains("no details", invalid.Message, StringComparison.Ordinal);
         responses.Enqueue(context => FakeGitHubApi.Json(context, 422, new
         {
             message = "Validation Failed",

@@ -5,6 +5,9 @@ internal static class AskUserTool
 {
     internal const string Name = "ask_user";
 
+    /// <summary>The one <c>intent</c>: a coding conversation in Plan mode asks the user to switch to Build mode.</summary>
+    internal const string RequestBuildModeIntent = "request_build_mode";
+
     internal const string ChildDescription =
         "Report a blocking choice or missing authorization to the parent as one structured question (2..12 " +
         "choices; free-form optional). Final tool: end this child. The parent receives the blocker; do not " +
@@ -65,6 +68,13 @@ internal static class AskUserTool
                     type = "boolean",
                     @default = false,
                     description = "Allow free-form text instead of a listed choice."
+                },
+                intent = new
+                {
+                    type = "string",
+                    @enum = new[] { RequestBuildModeIntent },
+                    description = "Only in a coding conversation in Plan mode: request_build_mode when the plan is ready and " +
+                        "this question asks the user to switch to Build mode (the user gets a Switch to Build control)."
                 }
             },
             required = new[] { "prompt", "choices" },
@@ -112,10 +122,10 @@ internal static class AskUserTool
                     error = $"ask_user arguments contain duplicate property '{TextBounds.BoundDiagnostic(property.Name, 100)}'.";
                     return false;
                 }
-                if (property.Name is not ("prompt" or "choices" or "allow_multiple" or "allow_custom_response"))
+                if (property.Name is not ("prompt" or "choices" or "allow_multiple" or "allow_custom_response" or "intent"))
                 {
                     error = $"ask_user arguments contain unsupported property '{TextBounds.BoundDiagnostic(property.Name, 100)}'; " +
-                        "use only prompt, choices, allow_multiple and allow_custom_response.";
+                        "use only prompt, choices, allow_multiple, allow_custom_response and intent.";
                     return false;
                 }
             }
@@ -138,6 +148,16 @@ internal static class AskUserTool
             {
                 error = "ask_user allow_multiple and allow_custom_response must be booleans (true or false) when present.";
                 return false;
+            }
+            string? intent = null;
+            if (root.TryGetProperty("intent", out var intentValue))
+            {
+                if (intentValue.ValueKind != JsonValueKind.String || intentValue.GetString() != RequestBuildModeIntent)
+                {
+                    error = $"ask_user intent must be \"{RequestBuildModeIntent}\" (a coding conversation in Plan mode asking to switch to Build mode), or omitted.";
+                    return false;
+                }
+                intent = RequestBuildModeIntent;
             }
 
             var choices = new List<Choice>();
@@ -197,7 +217,8 @@ internal static class AskUserTool
             arguments = new(prompt!, choices.AsReadOnly(), allowMultiple, allowCustom,
                 ToolResultNote.Join(
                     convertedStrings ? "Read string choices as labels; send choices as {\"label\":...} objects." : null,
-                    droppedDescriptions ? "Dropped empty choice descriptions; omit description when there is none." : null));
+                    droppedDescriptions ? "Dropped empty choice descriptions; omit description when there is none." : null),
+                intent);
             return true;
         }
         catch (JsonException)
@@ -210,6 +231,22 @@ internal static class AskUserTool
             error = "ask_user arguments must contain valid Unicode.";
             return false;
         }
+    }
+
+    /// <summary>
+    /// Why this call's intent does not apply here, or null: <c>request_build_mode</c> is valid only
+    /// in a coding conversation's own run (not a subagent child) while it is in Plan mode. A refused
+    /// call asks nothing, so the model can ask again without the intent.
+    /// </summary>
+    internal static string? IntentRefusal(Arguments arguments, bool subagent, bool coding, CodingMode mode)
+    {
+        if (arguments.Intent != RequestBuildModeIntent) return null;
+        var reason = subagent ? "a subagent cannot change its parent's mode; report the finished plan to the parent instead"
+            : !coding ? "this is not a coding conversation"
+            : mode != CodingMode.Plan ? "this conversation is already in Build mode, so you may change files now"
+            : null;
+        return reason is null ? null
+            : $"ask_user was not run: intent {RequestBuildModeIntent} asks the user to switch a coding conversation from Plan to Build mode, but {reason}. Ask without intent if you still need an answer.";
     }
 
     internal static UserQuestion ToQuestion(Guid executionId, Arguments arguments) =>
@@ -277,5 +314,6 @@ internal static class AskUserTool
         IReadOnlyList<Choice> Choices,
         bool AllowMultiple,
         bool AllowCustomResponse,
-        string? Note = null);
+        string? Note = null,
+        string? Intent = null);
 }

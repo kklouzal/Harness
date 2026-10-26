@@ -15,6 +15,10 @@ type TerminalPaneProps = {
   mode: CodingMode
   /** The snapshot's open terminals: the set changes when one opens or closes anywhere. */
   terminals: readonly CodingTerminalEntry[]
+  /** The project's share is offline: a new terminal would be refused. */
+  offline: boolean
+  /** Marks the project offline when a request was refused for its storage. */
+  reportStorageFailure: (failure: unknown) => boolean
 }
 
 type Ended = { terminal: CodingTerminal; final: InteractiveTerminalEvent | null }
@@ -24,7 +28,7 @@ type Ended = { terminal: CodingTerminal; final: InteractiveTerminalEvent | null 
  * sessions in the conversation's worktree, typed into here and reattached by output offset after
  * a reload. A terminal whose shell ended stays shown, with its output, until dismissed.
  */
-export function TerminalPane({ conversationId, mode, terminals }: TerminalPaneProps) {
+export function TerminalPane({ conversationId, mode, terminals, offline, reportStorageFailure }: TerminalPaneProps) {
   const [views, setViews] = useState<CodingTerminal[] | null>(null)
   const [ended, setEnded] = useState<Ended[]>([])
   const [selected, setSelected] = useState<string | null>(null)
@@ -58,6 +62,7 @@ export function TerminalPane({ conversationId, mode, terminals }: TerminalPanePr
       setViews(items => [...(items ?? []).filter(item => item.id !== view.id), view])
       setSelected(view.id)
     } catch (failure) {
+      reportStorageFailure(failure)
       setError(failureText(failure, 'The terminal could not be opened.'))
     } finally {
       setBusy(null)
@@ -95,8 +100,9 @@ export function TerminalPane({ conversationId, mode, terminals }: TerminalPanePr
           {ended.some(item => item.terminal.id === terminal.id) && <span className="coding-terminal-badge">Ended</span>}
         </button>)}
       </div>}
-      <button className="secondary-button" disabled={busy !== null || atLimit || views === null} onClick={() => { void open() }}
-        title={atLimit ? `A conversation has at most ${MAX_CODING_TERMINALS} open terminals` : undefined} type="button">
+      <button className="secondary-button" disabled={busy !== null || atLimit || views === null || offline} onClick={() => { void open() }}
+        title={offline ? 'The worktree is on the offline share.' : atLimit ? `A conversation has at most ${MAX_CODING_TERMINALS} open terminals` : undefined}
+        type="button">
         <Icon name="plus" />{busy === 'opening' ? 'Opening…' : 'New terminal'}
       </button>
       {current && <button className="secondary-button" disabled={busy !== null} onClick={() => { void close(current) }} type="button">

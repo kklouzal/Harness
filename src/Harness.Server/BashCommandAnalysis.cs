@@ -1453,7 +1453,7 @@ internal sealed class BashCommandAnalyzer
                     return;
                 }
             case "simple_expansion" or "expansion" when resolver is not null && ExpandedName(tree, node) is { } expanded
-                                                       && Substitute(tree, node, expanded, quoted, resolver) is { } value:
+                                                       && Substitute(node, expanded, quoted, resolver) is { } value:
                 {
                     var leading = tree.Text(node).IndexOf('$');
                     if (leading > 0) parts.Add(new(tree.Text(node)[..leading], true, false));
@@ -1485,7 +1485,7 @@ internal sealed class BashCommandAnalyzer
         return parameter is { } value ? (tree.Text(value), tree.Kind(value) == "special_variable_name") : null;
     }
 
-    private static IEnumerable<ShellWordPart>? Substitute(BashSyntaxTree tree, int node, (string Name, bool Special) parameter,
+    private static IEnumerable<ShellWordPart>? Substitute(int node, (string Name, bool Special) parameter,
         bool quoted, ShellWordResolver resolver)
     {
         ShellWord? value;

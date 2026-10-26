@@ -36,7 +36,20 @@ internal sealed record GitHubPullRequestRead(GitHubPullRequest? PullRequest, str
 }
 
 /// <summary>
-/// Typed GitHub REST client for the upstream workflow (no Octokit: six fixed endpoints do not
+/// One source of a commit's CI results (commit statuses, or check runs): how many GitHub reports
+/// (<c>Total</c>), how many this read saw (at most one page of 100), and how those ended.
+/// Completed check runs that are neutral, skipped or stale count only toward the totals.
+/// </summary>
+internal sealed record GitHubChecksPart(int Total, int Seen, int Failed, int Pending, int Succeeded);
+
+/// <summary>A conditional checks read: unchanged since <c>ETag</c> (<c>Part</c> null), or the new summary.</summary>
+internal sealed record GitHubChecksRead(GitHubChecksPart? Part, string? ETag)
+{
+    internal bool NotModified => Part is null;
+}
+
+/// <summary>
+/// Typed GitHub REST client for the upstream workflow (no Octokit: eight fixed endpoints do not
 /// justify a dependency and its transitive surface). Fixed API host (<see cref="UpstreamEndpoints"/>),
 /// pinned <c>X-GitHub-Api-Version</c>, no redirects or cookies, a 20-second deadline and a 1 MiB
 /// response bound per request. Primary (<c>X-RateLimit-Remaining: 0</c>) and secondary
@@ -171,6 +184,92 @@ internal sealed class GitHubClient : IDisposable
         return ParsePullRequest(document.RootElement);
     }
 
+    internal const int ChecksPageSize = 100;
+
+    /// <summary>
+    /// The combined commit status of <paramref name="commit"/> (one page: GitHub returns the latest
+    /// status of each context). Fine-grained tokens need <c>Commit statuses: Read</c>. Conditional
+    /// with <paramref name="etag"/>: unchanged statuses cost no rate allowance.
+    /// </summary>
+    internal async Task<GitHubChecksRead> GetCommitStatusesAsync(GitHubRepository repository, string token, string commit,
+        string? etag, CancellationToken cancellationToken)
+    {
+        if (!UpstreamRefNames.IsCommit(commit)) throw new ArgumentException("A full commit ID is required.", nameof(commit));
+        using var response = await SendAsync(HttpMethod.Get,
+            $"repos/{repository.FullName}/commits/{commit}/status?per_page={ChecksPageSize}", token, null, etag, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotModified) return new(null, etag);
+        using var document = await ReadAsync(response, cancellationToken);
+        try
+        {
+            var root = document.RootElement;
+            var total = root.GetProperty("total_count").GetInt32();
+            var statuses = root.GetProperty("statuses");
+            if (total < 0 || statuses.ValueKind != JsonValueKind.Array) throw Protocol();
+            int seen = 0, failed = 0, pending = 0, succeeded = 0;
+            foreach (var status in statuses.EnumerateArray())
+            {
+                seen++;
+                switch (status.GetProperty("state").GetString())
+                {
+                    case "success": succeeded++; break;
+                    case "pending": pending++; break;
+                    case "failure" or "error": failed++; break;
+                    default: throw Protocol();
+                }
+            }
+            return new(new(Math.Max(total, seen), seen, failed, pending, succeeded), Tag(response));
+        }
+        catch (Exception failure) when (failure is KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            throw Protocol();
+        }
+    }
+
+    /// <summary>
+    /// The check runs of <paramref name="commit"/> (GitHub Actions and other apps; the latest run of
+    /// each check, one page of 100). GitHub offers this endpoint to classic tokens and apps, not to
+    /// fine-grained personal access tokens, which are refused (<c>permission_missing</c>).
+    /// </summary>
+    internal async Task<GitHubChecksRead> GetCheckRunsAsync(GitHubRepository repository, string token, string commit,
+        string? etag, CancellationToken cancellationToken)
+    {
+        if (!UpstreamRefNames.IsCommit(commit)) throw new ArgumentException("A full commit ID is required.", nameof(commit));
+        using var response = await SendAsync(HttpMethod.Get,
+            $"repos/{repository.FullName}/commits/{commit}/check-runs?filter=latest&per_page={ChecksPageSize}", token, null, etag,
+            cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotModified) return new(null, etag);
+        using var document = await ReadAsync(response, cancellationToken);
+        try
+        {
+            var root = document.RootElement;
+            var total = root.GetProperty("total_count").GetInt32();
+            var runs = root.GetProperty("check_runs");
+            if (total < 0 || runs.ValueKind != JsonValueKind.Array) throw Protocol();
+            int seen = 0, failed = 0, pending = 0, succeeded = 0;
+            foreach (var run in runs.EnumerateArray())
+            {
+                seen++;
+                if (run.GetProperty("status").GetString() != "completed")
+                {
+                    pending++;
+                    continue;
+                }
+                var conclusion = run.TryGetProperty("conclusion", out var value) && value.ValueKind == JsonValueKind.String
+                    ? value.GetString() : null;
+                if (conclusion == "success") succeeded++;
+                else if (conclusion is "failure" or "timed_out" or "cancelled" or "action_required" or "startup_failure") failed++;
+            }
+            return new(new(Math.Max(total, seen), seen, failed, pending, succeeded), Tag(response));
+        }
+        catch (Exception failure) when (failure is KeyNotFoundException or InvalidOperationException or FormatException)
+        {
+            throw Protocol();
+        }
+    }
+
+    private static string? Tag(HttpResponseMessage response) =>
+        response.Headers.ETag?.ToString() is { Length: <= 200 } tag ? tag : null;
+
     private async Task<HttpResponseMessage> SendAsync(HttpMethod method, string path, string? token, object? json,
         string? etag, CancellationToken cancellationToken)
     {
@@ -274,10 +373,12 @@ internal sealed class GitHubClient : IDisposable
                     if (error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out var detail)
                         && detail.ValueKind == JsonValueKind.String)
                         parts.Add(detail.GetString()!);
-            var text = new string(string.Join("; ", parts).Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
-            return text.Length == 0 ? "no details" : text.Length <= MaximumMessageLength ? text : text[..MaximumMessageLength] + "…";
+            var text = UpstreamException.Excerpt(string.Join("; ", parts), MaximumMessageLength);
+            return text.Length == 0 ? "no details" : text;
         }
-        catch (Exception failure) when (failure is JsonException or UpstreamException or HttpRequestException or IOException)
+        // JsonElement.GetString throws InvalidOperationException for an unpaired surrogate escape.
+        catch (Exception failure) when (failure is JsonException or UpstreamException or HttpRequestException or IOException
+                                            or InvalidOperationException)
         {
             return "no details";
         }
@@ -320,7 +421,7 @@ internal sealed class GitHubClient : IDisposable
                 || mergeCommit is not null && !UpstreamRefNames.IsCommit(mergeCommit))
                 throw Protocol();
             return new(number, state, merged, mergedAt, OptionalTime(value, "closed_at"), mergeCommit, url, headRef!,
-                headCommit!, baseRef!, title.Length <= MaximumTitleLength ? title : title[..MaximumTitleLength],
+                headCommit!, baseRef!, TextBounds.Truncate(title, MaximumTitleLength),
                 body is { Length: <= MaximumBodyLength } ? body : null);
         }
         catch (Exception failure) when (failure is KeyNotFoundException or InvalidOperationException or FormatException)

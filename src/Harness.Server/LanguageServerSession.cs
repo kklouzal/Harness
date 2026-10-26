@@ -934,7 +934,8 @@ internal static class LanguageDiagnosticConverter
             if (result.Count >= limit) break;
             if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("range", out var range)
                 || !TryPosition(range, "start", out var startLine, out var startCharacter)
-                || !TryPosition(range, "end", out var endLine, out var endCharacter)
+                // A diagnostic needs a complete range; only its start is reported.
+                || !TryPosition(range, "end", out _, out _)
                 || !item.TryGetProperty("message", out var messageElement) || messageElement.ValueKind != JsonValueKind.String)
                 continue;
             var severity = item.TryGetProperty("severity", out var severityElement) && severityElement.ValueKind == JsonValueKind.Number
@@ -953,8 +954,7 @@ internal static class LanguageDiagnosticConverter
                 : null;
             var message = Clip(messageElement.GetString()!.Trim());
             result.Add(new LanguageDiagnostic(severity, startLine + 1,
-                LanguagePositions.ToColumn(LineAt(lines, startLine), startCharacter, encoding), endLine + 1,
-                LanguagePositions.ToColumn(LineAt(lines, endLine), endCharacter, encoding), message, source, code));
+                LanguagePositions.ToColumn(LineAt(lines, startLine), startCharacter, encoding), message, source, code));
         }
         return result;
     }

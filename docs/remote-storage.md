@@ -190,7 +190,7 @@ otherwise one bounded helper probe decides):
 | Run start, background jobs, command templates, attachments, job-log readers, channel ingress | `ExecutionRootResolver.ResolveAsync` for a worktree root | the run fails with the storage reason; APIs return `503 project_storage_offline` |
 | Lazy worktree creation | `CodingService.EnsureWorktreeAsync` (before any directory check) | offline, not a worktree diagnostic |
 | Tool calls (file tools, `exec`, git tools, media, deny-rule file reads) | `ProjectStorageToolPolicy`, first in the dispatch chain; `ask_user` stays | refused receipt naming the reason |
-| Snapshots, turn commits, rewinds/redo, checkpoints, diffs, files, coding state, git tools, sync | `GitEngine.RunAsync` and its server-side reads (invariant guard, sync state) | `503` / diagnostic / tool error |
+| Snapshots, turn commits, rewinds/redo, checkpoints, diffs, files (also `ref=worktree` reads), coding state, branch counts, default-branch rename, git tools, sync | `GitEngine.RunAsync` and its server-side reads (invariant guard, sync state, `GitEngine.RequireProjectTreeAsync` before working-tree reads) | `503` / diagnostic / tool error; the conversation list keeps its rows with unknown counts |
 | Maintenance (pack, reconcile, retention, reclaim, measure) | `CodingMaintenance.RunOneAsync` | deferred 15 minutes, no failure diagnostic |
 | Upstream fetch, push, clone, pull requests | `UpstreamGitRunner.OpenRepositoryAsync` | upstream code `storage_offline` (`503`) |
 

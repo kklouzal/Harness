@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using System.Text.Json;
 using Harness.Storage;
 
@@ -55,23 +54,7 @@ internal sealed class StorageHelperClient : IStorageHelper, IDisposable
     private string? _token;
 
     internal StorageHelperClient(ProjectStorageSettings settings)
-        : this(new HttpClient(new SocketsHttpHandler
-        {
-            ConnectCallback = async (_, cancellationToken) =>
-            {
-                var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                try
-                {
-                    await socket.ConnectAsync(new UnixDomainSocketEndPoint(settings.HelperSocketPath), cancellationToken);
-                    return new NetworkStream(socket, ownsSocket: true);
-                }
-                catch
-                {
-                    socket.Dispose();
-                    throw;
-                }
-            }
-        })
+        : this(new HttpClient(UnixSocketHttp.Handler(settings.HelperSocketPath))
         {
             BaseAddress = new Uri("http://harness-storage-helper/")
         }, settings.HelperTokenPath)

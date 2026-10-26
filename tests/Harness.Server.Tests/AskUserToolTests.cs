@@ -42,6 +42,28 @@ public sealed class AskUserToolTests
         Assert.False(providerResult.RootElement.TryGetProperty("question", out _));
     }
 
+    [Fact]
+    public void BuildModeIntentParsesStrictlyAndAppliesOnlyToACodingConversationInPlanMode()
+    {
+        const string asked = "{\"prompt\":\"Switch to Build mode?\",\"choices\":[{\"label\":\"Yes\"},{\"label\":\"Not yet\"}],\"intent\":\"request_build_mode\"}";
+        Assert.True(AskUserTool.TryParseArguments(asked, out var arguments, out var error), error);
+        Assert.Equal(AskUserTool.RequestBuildModeIntent, arguments!.Intent);
+        Assert.False(AskUserTool.TryParseArguments(asked.Replace("request_build_mode", "build"), out _, out error));
+        Assert.Contains("request_build_mode", error);
+        Assert.False(AskUserTool.TryParseArguments(asked.Replace("\"request_build_mode\"", "true"), out _, out _));
+        Assert.True(AskUserTool.TryParseArguments("{\"prompt\":\"Which?\",\"choices\":[\"A\",\"B\"]}", out var plain, out _));
+        Assert.Null(plain!.Intent);
+
+        Assert.Null(AskUserTool.IntentRefusal(arguments, subagent: false, coding: true, CodingMode.Plan));
+        Assert.Null(AskUserTool.IntentRefusal(plain, subagent: true, coding: false, CodingMode.Build));
+        Assert.Contains("not a coding conversation", AskUserTool.IntentRefusal(arguments, false, false, CodingMode.Build));
+        Assert.Contains("already in Build mode", AskUserTool.IntentRefusal(arguments, false, true, CodingMode.Build));
+        Assert.Contains("subagent", AskUserTool.IntentRefusal(arguments, true, true, CodingMode.Plan));
+        // The intent is not part of the projected question: every surface renders it unchanged.
+        var question = AskUserTool.ProjectQuestion(Guid.NewGuid(), AskUserTool.Name, "succeeded", asked)!;
+        Assert.Equal(["Yes", "Not yet"], question.Choices.Select(choice => choice.Label));
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"Only\"}]}")]

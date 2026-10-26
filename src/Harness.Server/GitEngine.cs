@@ -104,9 +104,8 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         var entries = gitIgnore is null ? []
             : Encoding.UTF8.GetBytes($"100644 blob {await TextAsync(project, ["hash-object", "-w", "--stdin"], null, gitIgnore, token)}\t.gitignore\n");
         var tree = await TextAsync(project, ["mktree"], null, entries, token);
-        var commit = await TextAsync(project, ["commit-tree", tree, "-F", "-"], HarnessIdentity(),
-            Encoding.UTF8.GetBytes(message + "\n"), token);
-        await RequireAsync(project, ["update-ref", $"refs/heads/{defaultBranch}", commit, ZeroSha], token: token);
+        var commit = await CommitTreeAsync(project, tree, [], message, HarnessIdentity(), token);
+        await CreateRefAsync(project, $"refs/heads/{defaultBranch}", commit, token);
         return commit;
     }
 
@@ -120,9 +119,8 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         string serverWorktree, string defaultBranch, string message, CancellationToken token)
     {
         var tree = await CaptureTreeAsync(worktree, serverWorktree, token, readHead: false);
-        var commit = await TextAsync(worktree, ["commit-tree", tree.TreeSha, "-F", "-"], HarnessIdentity(),
-            Encoding.UTF8.GetBytes(message + "\n"), token);
-        await RequireAsync(worktree, ["update-ref", $"refs/heads/{defaultBranch}", commit, ZeroSha], token: token);
+        var commit = await CommitTreeAsync(worktree, tree.TreeSha, [], message, HarnessIdentity(), token);
+        await CreateRefAsync(worktree, $"refs/heads/{defaultBranch}", commit, token);
         return (commit, tree);
     }
 
@@ -300,6 +298,58 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         var parts = text.Split((char[])['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
         if (parts.Length != 2) throw new GitOperationException("git rev-list returned an unexpected count.");
         return (int.Parse(parts[1], CultureInfo.InvariantCulture), int.Parse(parts[0], CultureInfo.InvariantCulture));
+    }
+
+    /// <summary>
+    /// The commits of the default branch and of every conversation branch (<c>refs/heads/harness/</c>),
+    /// by full ref name: one ref listing, no history walk.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<string, string>> BranchTipsAsync(ExecRootDescriptor root, string defaultBranch,
+        CancellationToken token)
+    {
+        var result = await RunAsync(root, ["for-each-ref", "--format=%(objectname) %(refname)", $"refs/heads/{defaultBranch}",
+            "refs/heads/harness/"], token: token);
+        Require("list branches", result);
+        if (result.StdoutTruncated) throw new GitOperationException("Too many branches to list in one pass.");
+        var tips = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var line in Encoding.UTF8.GetString(result.Stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (line.Length < 42 || line[40] != ' ' || !IsSha(line[..40]))
+                throw new GitOperationException("git for-each-ref returned an unexpected line.");
+            tips[line[41..]] = line[..40];
+        }
+        return tips;
+    }
+
+    /// <summary>
+    /// Commits each of <paramref name="references"/> (full ref names) has that <paramref name="baseCommit"/>
+    /// lacks (ahead) and the reverse (behind), in one walk (<c>%(ahead-behind:...)</c>, git 2.41+), with
+    /// the commit the counts were taken at. References that no longer exist are absent from the result.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<string, (string Tip, int Ahead, int Behind)>> AheadBehindAsync(ExecRootDescriptor root,
+        string baseCommit, IReadOnlyList<string> references, CancellationToken token)
+    {
+        if (!IsSha(baseCommit)) throw new ArgumentException("The base must be a full commit ID.", nameof(baseCommit));
+        var counts = new Dictionary<string, (string, int, int)>(StringComparer.Ordinal);
+        // Each ref name is one exact for-each-ref pattern; chunks stay within the runner's argument bound.
+        foreach (var chunk in references.Chunk(GitRunRequest.MaximumArguments - 8))
+        {
+            var result = await RunAsync(root,
+                ["for-each-ref", $"--format=%(objectname) %(refname) %(ahead-behind:{baseCommit})", .. chunk],
+                token: token, timeout: MaintenanceTimeout);
+            Require("count ahead and behind", result);
+            if (result.StdoutTruncated) throw new GitOperationException("git for-each-ref output exceeded its bound.");
+            foreach (var line in Encoding.UTF8.GetString(result.Stdout).Split('\n', StringSplitOptions.RemoveEmptyEntries))
+            {
+                var parts = line.Split(' ');
+                if (parts.Length != 4 || !IsSha(parts[0])
+                    || !int.TryParse(parts[2], NumberStyles.None, CultureInfo.InvariantCulture, out var ahead)
+                    || !int.TryParse(parts[3], NumberStyles.None, CultureInfo.InvariantCulture, out var behind))
+                    throw new GitOperationException("git for-each-ref returned an unexpected ahead-behind line.");
+                counts[parts[1]] = (parts[0], ahead, behind);
+            }
+        }
+        return counts;
     }
 
     /// <summary>The agent's view of its changes: porcelain v1 status of the real index and worktree.</summary>
@@ -506,30 +556,20 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal IReadOnlyDictionary<string, string> HarnessIdentity() => Identity(HarnessName, HarnessEmail);
 
     /// <summary>D1.6: author is the agent, committer is Harness.</summary>
-    internal IReadOnlyDictionary<string, string> AgentIdentity(string agentName, Guid agentId)
+    internal IReadOnlyDictionary<string, string> AgentIdentity(string agentName, Guid agentId) =>
+        Identity(IdentityName(agentName), $"agent-{agentId:D}@harness.local");
+
+    // The committer of every Harness-made commit is Harness.
+    private IReadOnlyDictionary<string, string> Identity(string authorName, string authorEmail)
     {
         var date = Date();
         return new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["GIT_AUTHOR_NAME"] = IdentityName(agentName),
-            ["GIT_AUTHOR_EMAIL"] = $"agent-{agentId:D}@harness.local",
+            ["GIT_AUTHOR_NAME"] = authorName,
+            ["GIT_AUTHOR_EMAIL"] = authorEmail,
             ["GIT_AUTHOR_DATE"] = date,
             ["GIT_COMMITTER_NAME"] = HarnessName,
             ["GIT_COMMITTER_EMAIL"] = HarnessEmail,
-            ["GIT_COMMITTER_DATE"] = date
-        };
-    }
-
-    private IReadOnlyDictionary<string, string> Identity(string name, string email)
-    {
-        var date = Date();
-        return new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["GIT_AUTHOR_NAME"] = name,
-            ["GIT_AUTHOR_EMAIL"] = email,
-            ["GIT_AUTHOR_DATE"] = date,
-            ["GIT_COMMITTER_NAME"] = name,
-            ["GIT_COMMITTER_EMAIL"] = email,
             ["GIT_COMMITTER_DATE"] = date
         };
     }

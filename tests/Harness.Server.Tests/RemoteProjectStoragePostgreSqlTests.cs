@@ -381,6 +381,16 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             await AssertOfflineAsync(files);
         using (var diff = await harness.Client.GetAsync($"/api/conversations/{conversationId}/diff", Token))
             await AssertOfflineAsync(diff);
+        using (var worktree = await harness.Client.GetAsync($"/api/projects/{id}/files?ref=worktree&conversationId={conversationId}", Token))
+            await AssertOfflineAsync(worktree);
+        using (var rename = await harness.Client.PutAsJsonAsync($"/api/projects/{id}/default-branch", new { revision = 1, name = "trunk" }, Token))
+            await AssertOfflineAsync(rename);
+        // The rail keeps listing the conversations (database state); their counts are unknown.
+        using (var rows = await harness.Client.GetAsync($"/api/projects/{id}/conversations", Token))
+        {
+            Assert.Equal(HttpStatusCode.OK, rows.StatusCode);
+            Assert.Equal(JsonValueKind.Null, Assert.Single((await Json(rows)).EnumerateArray()).GetProperty("ahead").ValueKind);
+        }
         using (var state = await harness.Client.GetAsync($"/api/conversations/{conversationId}/coding", Token))
         {
             Assert.Equal(HttpStatusCode.OK, state.StatusCode);
