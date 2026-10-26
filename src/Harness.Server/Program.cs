@@ -140,6 +140,17 @@ builder.Services.AddSingleton<ChannelVoiceOutboxStore>();
 builder.Services.AddSingleton<ChannelVoiceIngressQueue>();
 builder.Services.AddSingleton<ChannelVoiceContextStore>();
 builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
+// One command registry for web and channels. Feature modules add commands with
+// AddSingleton<ICommandModule, ...>(); the interpolation policy is the deny-rule seam.
+builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
+builder.Services.AddSingleton<ICommandInterpolationPolicy, SandboxCommandInterpolationPolicy>();
+builder.Services.AddSingleton<CommandInterpolationRunner>();
+builder.Services.AddSingleton<CommandExecutionRoots>();
+builder.Services.AddSingleton<CommandTemplateStore>();
+builder.Services.AddSingleton<CommandTemplateExpander>();
+builder.Services.AddSingleton<CommandTemplateCatalog>();
+builder.Services.AddSingleton<CommandRegistry>();
+builder.Services.AddSingleton(sp => sp.GetRequiredService<CommandRegistry>().NativeChannelCommands);
 builder.Services.AddSingleton<ChannelCommandService>();
 builder.Services.AddSingleton<CloakRuntimeControl>();
 builder.Services.AddSingleton<CloakRuntimeHost>();
@@ -467,6 +478,7 @@ app.MapPut("/api/settings", async (
 });
 
 app.MapHarnessFeatures();
+app.MapCommandEndpoints();
 app.MapToolCallDetails();
 app.MapGoalLedger();
 app.MapSkills();

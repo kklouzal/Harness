@@ -44,7 +44,20 @@ import { prepareTranscript } from './transcriptView.ts'
 import { hasRunDiagnostic } from './transcript.ts'
 import type { ComposerSessionState } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
-import { dispatchQueuedHead } from './queuedTurnDispatch.ts'
+import { applyAcceptedTurn, dispatchQueuedHead } from './queuedTurnDispatch.ts'
+import {
+  commandExecutionPath,
+  commandExecutionRequest,
+  commandResultNotice,
+  composerSubmission,
+  createCommandCatalog,
+  decodeCommandResult,
+  type CommandListing,
+  type CommandNotice,
+  type CommandResult,
+  type SlashCommandInvocation,
+} from './slashCommands.ts'
+import { SlashCommandNotice } from './SlashCommandMenu.tsx'
 import {
   canDeleteConversation,
   describeLocalUnsentWork,
@@ -332,6 +345,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [resumeRuns, setResumeRuns] = useState<Record<string, string>>({})
   const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
   const dispatchingConversationIdsRef = useRef(new Set<string>())
+  // Slash commands: listings shared by the composer menu and submission, the
+  // conversations with a command submission in flight, and the latest result.
+  const [commandCatalog] = useState(() => createCommandCatalog(api))
+  const commandSubmissionsRef = useRef(new Set<string>())
+  const [commandNotice, setCommandNotice] = useState<CommandNotice | null>(null)
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [execJobsOpen, setExecJobsOpen] = useState(false)
   const [execJobs, setExecJobs] = useState<ExecJob[]>([])
@@ -1394,6 +1412,24 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversationReload((current) => current + 1)
   }
 
+  /** Opens a conversation the server just created unless the user navigated since requesting it. */
+  function openCreatedConversation(request: { agentId: string; explicitNavigationGeneration: number }, created: Conversation) {
+    const navigation = createdConversationNavigation(
+      request,
+      selectedAgentIdRef.current,
+      explicitNavigationGenerationRef.current,
+      created,
+    )
+    if (!navigation) return
+    pendingUnsentNavigationRef.current = {
+      generation: ++unsentNavigationGenerationRef.current,
+      agentId: navigation.agentId,
+      conversationId: navigation.conversationId,
+    }
+    if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
+    else setSelectedAgentId(navigation.agentId)
+  }
+
   async function createConversation(event: FormEvent) {
     event.preventDefault()
     if (!newConversationAgent || creatingConversationRef.current) return
@@ -1418,21 +1454,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         setChannelError('mutation', 'The conversation was created, but the server returned invalid conversation data. Reload Harness to open it; do not create it again.')
         return
       }
-      const navigation = createdConversationNavigation(
-        request,
-        selectedAgentIdRef.current,
-        explicitNavigationGenerationRef.current,
-        created,
-      )
-      if (navigation) {
-        pendingUnsentNavigationRef.current = {
-          generation: ++unsentNavigationGenerationRef.current,
-          agentId: navigation.agentId,
-          conversationId: navigation.conversationId,
-        }
-        if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
-        else setSelectedAgentId(navigation.agentId)
-      }
+      openCreatedConversation(request, created)
     } catch (reason) {
       if (reason instanceof AcknowledgedResponseError) setConversationTitle('')
       setChannelError(
@@ -1977,6 +1999,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   function postMessage(event: FormEvent) {
     event.preventDefault()
+    submitComposer(null)
+  }
+
+  /** `loaded` is a command listing read for this very submission (see submitSlashCommand). */
+  function submitComposer(loaded: { conversationId: string; listing: CommandListing } | null) {
     const content = messageContent
     if (selectedConversationId && editedQueuedTurn) {
       if (!content.trim() && (editedQueuedTurn.attachmentIds?.length ?? 0) === 0) return
@@ -1998,6 +2025,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         || attachmentUploadRef.current?.batch.conversationId === selectedConversationId
         || (!content.trim() && visibleStagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
+    if (submitSlashCommand(conversationId, content, loaded)) return
     if (!currentExecutionScopes) return
     if (currentExecutionScopes.selectionRequired && !resumeRuns[conversationId]) {
       setChannelError('mutation', 'Choose the conversation or scheduled occurrence to continue.')
@@ -2010,6 +2038,92 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     )
     setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
     chooseStagedAttachments([])
+  }
+
+  /** Runs a draft that names a listed slash command; false sends the draft as a message. */
+  function submitSlashCommand(conversationId: string, content: string,
+    loaded: { conversationId: string; listing: CommandListing } | null): boolean {
+    const decision = composerSubmission(
+      content,
+      loaded?.conversationId === conversationId ? loaded.listing : commandCatalog.latest(conversationId),
+      visibleStagedAttachments.length,
+    )
+    if (decision.kind === 'message') return false
+    // The draft is kept until acceptance, so a repeated submit must not run it twice.
+    if (commandSubmissionsRef.current.has(conversationId)) return true
+    if (decision.kind === 'attachments-staged') {
+      setChannelError('mutation', `/${decision.name} is a command, and commands do not take attachments. Remove the staged files to run it.`, { conversationId })
+    } else if (decision.kind === 'load-commands') {
+      void loadCommandsAndSubmit(conversationId, content, decision.name)
+    } else {
+      void runSlashCommand(conversationId, content, decision.invocation)
+    }
+    return true
+  }
+
+  async function loadCommandsAndSubmit(conversationId: string, content: string, name: string) {
+    commandSubmissionsRef.current.add(conversationId)
+    let listing: CommandListing
+    try {
+      listing = await commandCatalog.load(conversationId)
+    } catch (reason) {
+      if (selectedConversationIdRef.current === conversationId)
+        setChannelError('mutation', `Slash commands could not be loaded, so /${name} was neither run nor sent. ${
+          reason instanceof Error ? reason.message : 'Retry when the server is reachable.'}`, { conversationId })
+      return
+    } finally {
+      commandSubmissionsRef.current.delete(conversationId)
+    }
+    // Decide for the draft that was submitted, never one edited or replaced meanwhile.
+    if (selectedConversationIdRef.current === conversationId
+        && composerDraft(composerSessionRef.current.drafts, conversationId) === content)
+      stableSubmitComposer({ conversationId, listing })
+  }
+
+  async function runSlashCommand(conversationId: string, content: string, invocation: SlashCommandInvocation) {
+    const explicitNavigationGeneration = explicitNavigationGenerationRef.current
+    const label = `/${invocation.name}`
+    let notice: CommandNotice | null = null
+    // Acceptance consumes the submitted draft, not text typed while the command ran.
+    const consumeDraft = () => setComposerDrafts((current) => composerDraft(current, conversationId) === content
+      ? setComposerDraft(current, conversationId, '')
+      : current)
+    commandSubmissionsRef.current.add(conversationId)
+    setChannelError('mutation', null)
+    setCommandNotice({ conversationId, tone: 'info', text: `Running ${label}…`, pending: true })
+    try {
+      const value = await api<unknown>(
+        commandExecutionPath(conversationId),
+        jsonRequest(commandExecutionRequest(invocation, createRequestId())),
+      )
+      consumeDraft()
+      let result: CommandResult
+      try { result = decodeCommandResult(value) } catch {
+        if (selectedConversationIdRef.current === conversationId)
+          setChannelError('mutation', `${label} was accepted, but the server returned an invalid result. Reload Harness to see its effect; do not run it again.`, { conversationId })
+        return
+      }
+      if (result.conversation?.id === conversationId) applyConversationProviderSelection(conversationId, result.conversation)
+      if (result.outcome === 'conversation' && result.conversation) {
+        // A template may name another agent, so the response chooses the agent to open.
+        openCreatedConversation({ agentId: result.conversation.agentId, explicitNavigationGeneration }, result.conversation)
+      } else if (result.outcome === 'turn' && selectedConversationIdRef.current === conversationId) {
+        applyAcceptedTurn({
+          forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
+          setToolCallStarts, setProviderProgress, setChannelError,
+        }, conversationId, result.turn)
+      }
+      notice = commandResultNotice(conversationId, result)
+    } catch (reason) {
+      if (reason instanceof AcknowledgedResponseError) consumeDraft()
+      if (selectedConversationIdRef.current === conversationId)
+        setChannelError('mutation', reason instanceof AcknowledgedResponseError
+          ? `${label} was accepted, but its response could not be read. Reload Harness to see its effect; do not run it again.`
+          : reason instanceof Error ? reason.message : `${label} could not be run.`, { conversationId })
+    } finally {
+      commandSubmissionsRef.current.delete(conversationId)
+      setCommandNotice((current) => current?.conversationId === conversationId && current.pending ? notice : current)
+    }
   }
 
   function compactConversation() {
@@ -2486,6 +2600,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableAnswerQuestion = useStableCallback(answerQuestion)
   const stableDismissQuestion = useStableCallback((executionId: string) => { void dismissQuestion(executionId) })
   const stablePostMessage = useStableCallback(postMessage)
+  const stableSubmitComposer = useStableCallback(submitComposer)
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
   const stableUploadAttachments = useStableCallback((files: Iterable<File> | null) => { void uploadAttachments(files) })
   const stableRemoveStagedAttachment = useStableCallback((attachmentId: string) => { void removeStagedAttachment(attachmentId) })
@@ -2737,6 +2852,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           Conversation contexts unavailable. {currentExecutionScopes ? 'Showing the last verified choices. ' : ''}{currentExecutionScopeRead.error}{' '}
           <button type="button" onClick={() => setExecutionScopeReload(revision => revision + 1)}>Retry contexts</button>
         </p>}
+        {selectedConversation && commandNotice?.conversationId === selectedConversation.id && <SlashCommandNotice
+          dismiss={() => setCommandNotice(null)} notice={commandNotice} />}
         {selectedConversation && <ChatComposer
           activeRun={activeRun}
           attachmentError={[attachmentError, attachmentAdmissionError].filter(Boolean).join(' ') || null}
@@ -2745,6 +2862,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           cancelQueuedTurnEdit={stableCancelQueuedTurnEdit}
           clearConversationContext={stableClearConversationContext}
           clearingContext={clearingContext}
+          commandCatalog={commandCatalog}
           compactConversation={stableCompactConversation}
           contextEmpty={conversationContextEmpty}
           contextStatus={contextStatus}

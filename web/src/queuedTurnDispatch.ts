@@ -44,6 +44,32 @@ export type QueuedTurnDispatchEnvironment = {
   setChannelError: (channel: 'mutation', error: string | null, scope?: { conversationId: string }) => void
 }
 
+/** The chat owner's state seams that publish an admitted turn. */
+export type AcceptedTurnEnvironment = Pick<QueuedTurnDispatchEnvironment, 'forceMessagesScrollToBottom' | 'setMessages'
+  | 'setRuns' | 'setPartialAssistant' | 'setPartialReasoning' | 'setToolCallStarts' | 'setProviderProgress' | 'setChannelError'>
+
+/** Publishes a turn admission (`{ message, run }`) for the selected conversation. */
+export function applyAcceptedTurn(environment: AcceptedTurnEnvironment, conversationId: string, value: unknown): void {
+  const {
+    forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
+    setToolCallStarts, setProviderProgress, setChannelError,
+  } = environment
+  forceMessagesScrollToBottom()
+  const { message: acceptedMessage, run: acceptedRun, problem } = decodeAcceptedTurn(value, conversationId)
+  if (acceptedMessage) setMessages((current) => current.some((message) => message.id === acceptedMessage.id)
+    ? current : mergeOrdered(current, [acceptedMessage]))
+  if (acceptedRun) {
+    // A fast provider can stream before this creation response returns. Preserve
+    // live state for the validated run while discarding unrelated residue.
+    setPartialAssistant((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+    setPartialReasoning((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+    setToolCallStarts((current) => retainToolCallStartsForRun(current, acceptedRun.id))
+    setProviderProgress((current) => current?.runId === acceptedRun.id ? current : null)
+    setRuns((current) => reconcileRuns(current, [acceptedRun]))
+  }
+  setChannelError('mutation', problem, problem === null ? undefined : { conversationId })
+}
+
 /**
  * Sends the selected conversation's dispatchable queue head at most once at a
  * time. The per-conversation guard stays held through asynchronous conflict
@@ -53,9 +79,7 @@ export type QueuedTurnDispatchEnvironment = {
 export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): void {
   const {
     selectedConversationId, loadingMessages, activeRun, latestRun, runs, queuedTurns,
-    dispatchingConversationIdsRef, selectedConversationIdRef, api, forceMessagesScrollToBottom,
-    setQueuedTurnsByConversation, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
-    setToolCallStarts, setProviderProgress, setChannelError,
+    dispatchingConversationIdsRef, selectedConversationIdRef, api, setQueuedTurnsByConversation, setRuns, setChannelError,
   } = environment
   const conversationId = selectedConversationId
   if (!conversationId || loadingMessages || dispatchingConversationIdsRef.current.has(conversationId)) return
@@ -82,22 +106,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
       ...current,
       [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
     }))
-    if (selectedConversationIdRef.current === conversationId) {
-      forceMessagesScrollToBottom()
-      const { message: acceptedMessage, run: acceptedRun, problem } = decodeAcceptedTurn(value, conversationId)
-      if (acceptedMessage) setMessages((current) => current.some((message) => message.id === acceptedMessage.id)
-        ? current : mergeOrdered(current, [acceptedMessage]))
-      if (acceptedRun) {
-        // A fast provider can stream before this creation response returns. Preserve
-        // live state for the validated run while discarding unrelated residue.
-        setPartialAssistant((current) => retainPartialAssistantForRun(current, acceptedRun.id))
-        setPartialReasoning((current) => retainPartialAssistantForRun(current, acceptedRun.id))
-        setToolCallStarts((current) => retainToolCallStartsForRun(current, acceptedRun.id))
-        setProviderProgress((current) => current?.runId === acceptedRun.id ? current : null)
-        setRuns((current) => reconcileRuns(current, [acceptedRun]))
-      }
-      setChannelError('mutation', problem, problem === null ? undefined : { conversationId })
-    }
+    if (selectedConversationIdRef.current === conversationId) applyAcceptedTurn(environment, conversationId, value)
   }).catch((reason: unknown) => {
     const conflict = reason instanceof ApiError && reason.status === 409
       && (reason.code === 'conversation_busy' || reason.code === 'conversation_wake_pending')

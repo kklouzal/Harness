@@ -791,7 +791,7 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
 
     [Fact]
     public void QuestionMapperRejectsCorrelationOnCommands() =>
-        Assert.Throws<ChannelProtocolException>(() => CloakInboundMapper.Parse(Inbound("cancel", Guid.NewGuid().ToString())));
+        Assert.Throws<ChannelProtocolException>(() => CloakInboundMapper.Parse(Inbound("command", Guid.NewGuid().ToString())));
 
     private static CloakSpoolOwnership Spools(string root) => new(new CloakAdapterSettings(
         new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
@@ -801,6 +801,7 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
     {
         eventKey = "interaction:one",
         kind,
+        commandName = kind == "command" ? "stop" : null,
         conversationKind = "group",
         scopeId = "server",
         conversationId = "channel",

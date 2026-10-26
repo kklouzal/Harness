@@ -29,7 +29,7 @@ function fixture(t, { advertised = 'wss://regional-sfu.example.test', override }
 test('server regional SFU reaches the existing reconnect media handoff', async t => {
   const { client, requests } = fixture(t)
   const config = parseStartup({ mode: 'runtime', token: 'fixture.token.secret',
-    keystorePath: '/tmp/fixture-keys.json', mediaRoot: '/tmp/fixture-voice' })
+    keystorePath: '/tmp/fixture-keys.json', mediaRoot: '/tmp/fixture-voice', commands: [] })
   assert.equal(config.livekitUrl, undefined, 'hosted startup must not override server routing')
   const connection = await client.joinVoice('server', 'channel', { groupId: 'group' })
   assert.equal(connection.url, 'wss://regional-sfu.example.test')

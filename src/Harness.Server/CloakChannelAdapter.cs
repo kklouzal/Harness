@@ -764,6 +764,7 @@ internal sealed class CloakBridgeLauncher(
     CloakAdapterSettings settings,
     CloakCredentialStore credentials,
     CloakSpoolOwnership spools,
+    ChannelNativeCommandSet nativeCommands,
     ILogger<CloakBridgeLauncher> logger) : ICloakBridgeLauncher, IAsyncDisposable
 {
     private const int MaximumProcesses = 16;
@@ -1005,7 +1006,20 @@ internal sealed class CloakBridgeLauncher(
                 gatewayUrl = configuration.GatewayUrl,
                 restUrl = configuration.RestUrl,
                 livekitUrl = configuration.LivekitUrl,
-                allowInsecure = configuration.AllowInsecure
+                allowInsecure = configuration.AllowInsecure,
+                // Native registration is global per bot client, so only registry
+                // built-ins are registered; templates arrive as "/name args" text.
+                commands = nativeCommands.Commands.Select(command => new
+                {
+                    name = command.Name,
+                    description = command.Description,
+                    kind = command.Kind,
+                    option = command.OptionName is null ? null : new
+                    {
+                        name = command.OptionName,
+                        description = command.OptionDescription
+                    }
+                })
             }, cancellationToken);
             return bridgeProcess;
         }

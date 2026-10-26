@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Writable } from 'node:stream'
-import { ChannelType, CloakActionError, CloakSendTimeoutError, Op } from '@cloak-software/bot-sdk'
+import { ChannelType, CloakActionError, CloakSendTimeoutError, CommandRegistry, Op } from '@cloak-software/bot-sdk'
 import { selectThreadRecoveryMessages } from './thread-recovery.mjs'
 import {
   classifySendError,
@@ -56,6 +56,10 @@ import {
   parseStartup,
   parseDirectControl,
   parseRecoveredServerControl,
+  nativeCommandTable,
+  commandMessageText,
+  commandEnvelope,
+  registerNativeCommands,
   permissionsEnvelope,
   PcmUtteranceSegmenter,
   PcmBufferBudget,
@@ -205,11 +209,11 @@ test('Cloak attachment kinds use a conservative safe fallback', () => {
 
 test('startup validates every Cloak service endpoint and keeps self-hosted REST explicit', () => {
   const base = { mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [] }
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'not-a-token',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }), /Invalid Cloak bridge startup/)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [] }), /Invalid Cloak bridge startup/)
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'a..secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }), /Invalid Cloak bridge startup/)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [] }), /Invalid Cloak bridge startup/)
   assert.equal(parseStartup({ ...base, gatewayUrl: null }).gatewayUrl, undefined)
   assert.throws(() => parseStartup({ ...base,
     gatewayUrl: 'wss://cloak.local:2001' }), /requires its explicit REST URL/)
@@ -4131,40 +4135,136 @@ test('attachment commands and topology events fail closed on malformed identity'
   }), /topology event identity/)
 })
 
-test('channel controls translate Cloak syntax into provider-neutral operations', () => {
-  assert.deepEqual(parseDirectControl('/new'), { kind: 'start_fresh', argument: null })
-  assert.deepEqual(parseDirectControl('/STOP'), { kind: 'cancel', argument: null })
-  assert.deepEqual(parseDirectControl('/cancel'), { kind: 'cancel', argument: null })
-  assert.deepEqual(parseDirectControl('/model provider/model name'),
-    { kind: 'model', argument: 'provider/model name' })
-  assert.deepEqual(parseDirectControl('/think high'), { kind: 'think', argument: 'high' })
-  assert.deepEqual(parseDirectControl('/status'), { kind: 'status', argument: null })
-  assert.deepEqual(parseDirectControl('/help'), { kind: 'help', argument: null })
-  assert.equal(parseDirectControl('/new extra'), null)
-  assert.deepEqual(parseRecoveredServerControl('/status'), {
-    kind: 'status', argument: null,
+// The registry built-ins the server sends at startup (CommandRegistry.NativeChannelCommands;
+// CommandRegistryTests pins the same list on the server side).
+const NATIVE_COMMANDS = [
+  { name: 'new', description: 'Start a fresh Harness conversation', kind: 'control', option: null },
+  { name: 'stop', description: 'Stop the active Harness response', kind: 'control', option: null },
+  { name: 'cancel', description: 'Cancel the active Harness response', kind: 'control', option: null },
+  { name: 'model', description: 'Show or select the Harness model', kind: 'control',
+    option: { name: 'model', description: 'Exact provider model ID; omit to show models' } },
+  { name: 'think', description: 'Show or select the thinking level', kind: 'control',
+    option: { name: 'level', description: 'Exact thinking level; use default to reset' } },
+  { name: 'status', description: 'Show the current Harness conversation status', kind: 'control', option: null },
+  { name: 'help', description: 'Show available Harness commands', kind: 'control', option: null },
+  { name: 'compact', description: 'Summarize older conversation history now', kind: 'control', option: null },
+  { name: 'init', description: 'Create or improve AGENTS.md for this workspace', kind: 'turn',
+    option: { name: 'focus', description: 'Optional focus or constraints for AGENTS.md' } },
+]
+
+test('channel controls translate Cloak syntax into generic registry commands', () => {
+  const commands = nativeCommandTable(NATIVE_COMMANDS)
+  assert.deepEqual(parseDirectControl('/new', commands), { name: 'new', argument: null })
+  assert.deepEqual(parseDirectControl('/STOP', commands), { name: 'stop', argument: null })
+  assert.deepEqual(parseDirectControl('/cancel', commands), { name: 'cancel', argument: null })
+  assert.deepEqual(parseDirectControl('/model provider/model name', commands),
+    { name: 'model', argument: 'provider/model name' })
+  assert.deepEqual(parseDirectControl('/think high', commands), { name: 'think', argument: 'high' })
+  assert.deepEqual(parseDirectControl('/status', commands), { name: 'status', argument: null })
+  assert.deepEqual(parseDirectControl('/help', commands), { name: 'help', argument: null })
+  assert.deepEqual(parseDirectControl('/compact', commands), { name: 'compact', argument: null })
+  assert.equal(parseDirectControl('/new extra', commands), null)
+  assert.deepEqual(parseRecoveredServerControl('/status', commands), {
+    name: 'status', argument: null,
   })
-  assert.deepEqual(parseRecoveredServerControl('/new extra'), {
-    kind: 'help', argument: null,
+  assert.deepEqual(parseRecoveredServerControl('/new extra', commands), {
+    name: 'help', argument: null,
   })
-  assert.equal(parseRecoveredServerControl('ordinary message'), null)
-  assert.equal(parseDirectControl('/unknown'), null)
-  assert.equal(parseDirectControl(`/model ${'x'.repeat(501)}`), null)
-  assert.equal(isRegisteredControlText('/new extra'), true)
-  assert.equal(isRegisteredControlText('/model'), true)
-  assert.equal(isRegisteredControlText('/model-name'), false)
-  assert.equal(isRegisteredControlText('/unknown'), false)
+  assert.equal(parseRecoveredServerControl('ordinary message', commands), null)
+  assert.equal(parseDirectControl('/unknown', commands), null)
+  assert.equal(parseDirectControl(`/model ${'x'.repeat(501)}`, commands), null)
+  assert.equal(isRegisteredControlText('/new extra', commands), true)
+  assert.equal(isRegisteredControlText('/model', commands), true)
+  assert.equal(isRegisteredControlText('/model-name', commands), false)
+  assert.equal(isRegisteredControlText('/unknown', commands), false)
+  // Turn commands and templates are message text resolved by the server.
+  assert.equal(parseDirectControl('/init focus on tests', commands), null)
+  assert.equal(isRegisteredControlText('/init', commands), false)
+  assert.equal(parseRecoveredServerControl('/init', commands), null)
+  assert.equal(parseDirectControl('/review 42', commands), null)
+  assert.equal(commandMessageText('init'), '/init')
+  assert.equal(commandMessageText('init', 'focus on tests'), '/init focus on tests')
+  // Without a server registration a name is ordinary text.
+  assert.equal(parseDirectControl('/new', nativeCommandTable([])), null)
 
   const msg = { content: '/model next', authorId: 'user', authorName: 'User',
     messageId: 'command', serverId: null, channelId: 'dm', isDM: true,
     createdAt: new Date('2026-01-02T03:04:05Z') }
   assert.deepEqual(controlEnvelope(msg, null, 'model', 'next'), {
-    type: 'inbound', eventKey: 'message:command', kind: 'model', messageId: 'command',
+    type: 'inbound', eventKey: 'message:command', kind: 'command', commandName: 'model',
+    messageId: 'command',
     scopeId: null, conversationId: 'dm', threadId: null, conversationKind: 'direct',
     userId: 'user', userDisplayName: 'User', content: 'next',
     occurredAt: '2026-01-02T03:04:05.000Z', groupId: null,
     repliedTo: null, mentions: [], attachments: [],
   })
+})
+
+test('native registration keeps every current declaration and routes turn commands as text', () => {
+  const registry = new CommandRegistry()
+  const emitted = []
+  registerNativeCommands(registry, nativeCommandTable(NATIVE_COMMANDS),
+    (message, command, argument) => emitted.push([message, command.name, command.kind, argument]))
+  // The pinned SDK validates each declaration; the pre-registry ones are unchanged.
+  const declarations = Object.fromEntries(registry.list().map((declaration) => [declaration.name, declaration]))
+  assert.deepEqual(declarations.new, { name: 'new', description: 'Start a fresh Harness conversation' })
+  assert.deepEqual(declarations.stop, { name: 'stop', description: 'Stop the active Harness response' })
+  assert.deepEqual(declarations.cancel, { name: 'cancel', description: 'Cancel the active Harness response' })
+  assert.deepEqual(declarations.model, { name: 'model', description: 'Show or select the Harness model',
+    options: [{ name: 'model', description: 'Exact provider model ID; omit to show models',
+      type: 'string', required: false }] })
+  assert.deepEqual(declarations.think, { name: 'think', description: 'Show or select the thinking level',
+    options: [{ name: 'level', description: 'Exact thinking level; use default to reset',
+      type: 'string', required: false }] })
+  assert.deepEqual(declarations.status, { name: 'status', description: 'Show the current Harness conversation status' })
+  assert.deepEqual(declarations.help, { name: 'help', description: 'Show available Harness commands' })
+  assert.equal(registry.size, NATIVE_COMMANDS.length)
+
+  const context = (name, args) => ({ message: { messageId: name }, getString: (key) => args[key] ?? null })
+  registry.get('model').handler(context('model', { model: 'next' }))
+  registry.get('stop').handler(context('stop', {}))
+  registry.get('init').handler(context('init', { focus: 'tests first' }))
+  assert.deepEqual(emitted.map(([, name, kind, argument]) => [name, kind, argument]), [
+    ['model', 'control', 'next'], ['stop', 'control', null], ['init', 'turn', 'tests first'],
+  ])
+
+  const msg = { content: '', authorId: 'user', authorName: 'User', messageId: 'native',
+    serverId: 'server', channelId: 'channel', isDM: false, createdAt: new Date('2026-01-02T03:04:05Z') }
+  const commands = nativeCommandTable(NATIVE_COMMANDS)
+  const turn = commandEnvelope(msg, null, commands.get('init'), 'tests first')
+  assert.equal(turn.kind, 'message')
+  assert.equal(turn.content, '/init tests first')
+  assert.equal(turn.eventKey, 'message:native')
+  assert.equal(commandEnvelope({ ...msg, content: '/init' }, null, commands.get('init')).content, '/init')
+  const control = commandEnvelope({ ...msg, content: '/status' }, null, commands.get('status'))
+  assert.equal(control.kind, 'command')
+  assert.equal(control.commandName, 'status')
+  assert.equal(control.content, null)
+})
+
+test('startup accepts only bounded, well-formed native command registrations', () => {
+  const base = { mode: 'runtime', token: 'a.b.secret',
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }
+  const config = parseStartup({ ...base, commands: NATIVE_COMMANDS })
+  assert.deepEqual([...config.commands.keys()],
+    ['new', 'stop', 'cancel', 'model', 'think', 'status', 'help', 'compact', 'init'])
+  assert.deepEqual(config.commands.get('model').option,
+    { name: 'model', description: 'Exact provider model ID; omit to show models' })
+  assert.equal(config.commands.get('init').kind, 'turn')
+  for (const invalid of [
+    undefined,
+    'new',
+    [{ name: 'New', description: 'x', kind: 'control', option: null }],
+    [{ name: '-new', description: 'x', kind: 'control', option: null }],
+    [{ name: 'new', description: '', kind: 'control', option: null }],
+    [{ name: 'new', description: 'x'.repeat(101), kind: 'control', option: null }],
+    [{ name: 'new', description: 'x', kind: 'other', option: null }],
+    [{ name: 'new', description: 'x', kind: 'control', option: { name: 'Bad', description: 'x' } }],
+    [{ name: 'new', description: 'x', kind: 'control', option: null },
+      { name: 'new', description: 'y', kind: 'control', option: null }],
+    Array.from({ length: 41 }, (_, index) => ({ name: `c${index}`, description: 'x', kind: 'control', option: null })),
+  ])
+    assert.throws(() => parseStartup({ ...base, commands: invalid }), /Invalid Cloak bridge startup/)
 })
 
 test('large outbound text is split on unicode boundaries within the byte ceiling', () => {

@@ -258,10 +258,14 @@ internal static class CloakInboundMapper
     internal static ChannelInboundEnvelope Parse(JsonElement value)
     {
         var kind = Required(value, "kind", 50);
-        if (kind is not ("message" or "start_fresh" or "cancel" or "status"
-                or "model" or "think" or "help"))
+        if (kind is not ("message" or "command"))
             throw new ChannelProtocolException(
                 "Cloak bridge returned an unknown event kind.");
+        var commandName = Optional(value, "commandName", CommandNames.MaximumLength);
+        if (kind == "command" != (commandName is not null)
+            || commandName is not null && !CommandNames.IsValid(commandName))
+            throw new ChannelProtocolException(
+                "Cloak bridge returned an invalid command name.");
         var conversationKind = Required(value, "conversationKind", 20);
         if (conversationKind is not ("direct" or "group"))
             throw new ChannelProtocolException(
@@ -273,11 +277,9 @@ internal static class CloakInboundMapper
             || conversationKind == "group" && address.ScopeId is null)
             throw new ChannelProtocolException(
                 "Cloak bridge returned inconsistent message topology.");
-        var acceptsArgument = kind is "model" or "think";
-        var content = Optional(value, "content", kind == "message" ? 20_000 : 500);
+        var content = Optional(value, "content", kind == "message" ? 20_000 : ChannelCommandArgument.MaximumLength);
         if (kind == "message" && string.IsNullOrWhiteSpace(content)
-            || !acceptsArgument && kind != "message" && content is not null
-            || acceptsArgument && content is not null
+            || kind == "command" && content is not null
                 && (string.IsNullOrWhiteSpace(content) || content != content.Trim()))
             throw new ChannelProtocolException(
                 "Cloak bridge returned invalid event content.");
@@ -304,7 +306,8 @@ internal static class CloakInboundMapper
             Required(value, "messageId", 500), Optional(value, "groupId", 500),
             content, occurredAt, RepliedTo: ReadReply(value),
             Mentions: ReadMentions(value),
-            Attachments: ReadAttachments(value, address), QuestionId: questionId);
+            Attachments: ReadAttachments(value, address), QuestionId: questionId,
+            CommandName: commandName);
     }
 
     private static ChannelNativeReply? ReadReply(JsonElement value)

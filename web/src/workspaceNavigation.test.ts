@@ -52,3 +52,10 @@ test('Channel Bindings restores independently of the Settings registry', () => {
     assert.deepEqual(readWorkspaceNavigation(storage), value)
   }
 })
+
+test('the Commands settings section persists and restores', () => {
+  const value: WorkspaceNavigation = { ...navigation, view: 'settings', settingsSection: 'commands' }
+  const storage = storageWith(null)
+  writeWorkspaceNavigation(storage, value)
+  assert.deepEqual(readWorkspaceNavigation(storage), value)
+})

@@ -5,6 +5,7 @@ import { parseStartup } from './bridge.mjs'
 const startup = {
   mode: 'runtime', token: 'fixture.payload.signature',
   keystorePath: '/tmp/owned-native-observation.keys', mediaRoot: '/tmp/owned-native-observation-media',
+  commands: [],
 }
 const generation = (name) => import(`./bridge.mjs?native-observation-test=${name}`)
 const scopeEvent = (bridge, wall) => bridge.topologyEnvelope('scope_available', { id: 'owned-scope' }, wall)

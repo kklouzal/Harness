@@ -6,9 +6,13 @@ import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './compo
 import { providerMetricsLabel } from './providerTelemetry.ts'
 import { AttachmentInlineMedia, ConfirmButton, attachmentKindLabel, compactByteCount } from './AppPrimitives.tsx'
 import { Icon } from './icons.tsx'
+import { useSlashCommandMenu } from './SlashCommandMenu.tsx'
+import type { CommandCatalog } from './slashCommands.ts'
 
 type ChatComposerProps = {
   selectedConversationId: string | null
+  /** Slash-command listings for the autocomplete menu (shared with submission). */
+  commandCatalog: CommandCatalog
   messageLabel: string
   messageContent: string
   executionScopes: ExecutionScopes | null
@@ -49,7 +53,7 @@ type ChatComposerProps = {
 /** The selected conversation's composer and local turn queue. Memoized so
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
-  selectedConversationId, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
+  selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
   queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
   attachmentError, attachmentInputRef, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
@@ -57,6 +61,16 @@ export const ChatComposer = memo(function ChatComposer({
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
   compactConversation,
 }: ChatComposerProps) {
+  const slashMenu = useSlashCommandMenu({
+    catalog: commandCatalog,
+    conversationId: selectedConversationId,
+    draft: messageContent,
+    enabled: !editedQueuedTurn,
+    complete: (draft) => {
+      const conversationId = selectedConversationId
+      if (conversationId) setComposerDrafts((current) => setComposerDraft(current, conversationId, draft))
+    },
+  })
   return (
     <form className="message-form" onSubmit={postMessage}>
       <label htmlFor="message">{messageLabel}</label>
@@ -80,6 +94,7 @@ export const ChatComposer = memo(function ChatComposer({
         </div>
       )}
       <textarea
+        {...slashMenu.inputProps}
         aria-describedby="message-queue-status"
         aria-keyshortcuts="Enter"
         id="message"
@@ -98,6 +113,7 @@ export const ChatComposer = memo(function ChatComposer({
           void uploadAttachments(files)
         }}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
+          if (slashMenu.handleKeyDown(event)) return
           if (!shouldSubmitComposerKey(
             event.key,
             event.shiftKey,
@@ -108,6 +124,7 @@ export const ChatComposer = memo(function ChatComposer({
           event.currentTarget.form?.requestSubmit()
         }}
       />
+      {slashMenu.menu}
       <div className="attachment-controls">
         <input
           disabled={Boolean(editedQueuedTurn)}
