@@ -334,7 +334,10 @@ internal sealed class LanguagePackManager(
     private volatile IReadOnlyList<InstalledLanguagePack> _installed = [];
     private volatile string? _volumeError = "The tools volume has not been checked yet.";
 
-    private sealed record Operation(string PackId, string Kind, Guid Id, LanguagePackManifest? Manifest, byte[]? Bytes);
+    // Each operation owns its progress entry: a finishing operation removes only its own,
+    // never one a later request for the same pack published after the row was released.
+    private sealed record Operation(string PackId, string Kind, Guid Id, LanguagePackManifest? Manifest, byte[]? Bytes,
+        LanguagePackProgress Progress);
 
     internal LanguagePackCatalog Catalog => catalog;
     public IReadOnlyList<InstalledLanguagePack> Installed => _installed;
@@ -382,11 +385,12 @@ internal sealed class LanguagePackManager(
         if (catalog.Find(id) is not { } shipped) return "unknown_pack";
         if (_volumeError is not null) return "tools_volume_unavailable";
         if (_installed.Any(pack => pack.Id == id && pack.Manifest.Sha256 == shipped.Manifest.Sha256)) return "already_installed";
-        var operation = new Operation(id, "install", Guid.NewGuid(), shipped.Manifest, shipped.Bytes);
+        var operation = new Operation(id, "install", Guid.NewGuid(), shipped.Manifest, shipped.Bytes,
+            new LanguagePackProgress("install", shipped.Manifest.Version, shipped.Manifest.DownloadBytes,
+                timeProvider.GetUtcNow()));
         if (!await store.BeginAsync(id, "install", shipped.Manifest.Version, operation.Id, requestedBy, cancellationToken))
             return "operation_in_progress";
-        _progress[id] = new LanguagePackProgress("install", shipped.Manifest.Version, shipped.Manifest.DownloadBytes,
-            timeProvider.GetUtcNow());
+        _progress[id] = operation.Progress;
         _queue.Writer.TryWrite(operation);
         return "accepted";
     }
@@ -401,17 +405,18 @@ internal sealed class LanguagePackManager(
                                           or UnauthorizedAccessException)
         { return "tools_volume_unavailable"; }
         if (published is null) return "not_installed";
-        var operation = new Operation(id, "uninstall", Guid.NewGuid(), null, null);
+        var operation = new Operation(id, "uninstall", Guid.NewGuid(), null, null,
+            new LanguagePackProgress("uninstall", published.Version, 0, timeProvider.GetUtcNow()));
         if (!await store.BeginAsync(id, "uninstall", published.Version, operation.Id, requestedBy, cancellationToken))
             return "operation_in_progress";
-        _progress[id] = new LanguagePackProgress("uninstall", published.Version, 0, timeProvider.GetUtcNow());
+        _progress[id] = operation.Progress;
         _queue.Writer.TryWrite(operation);
         return "accepted";
     }
 
     private async Task RunAsync(Operation operation, CancellationToken stoppingToken)
     {
-        var progress = _progress[operation.PackId];
+        var progress = operation.Progress;
         try
         {
             try { installer.Files.DeleteExpiredRetirements(); }
@@ -456,7 +461,7 @@ internal sealed class LanguagePackManager(
         }
         finally
         {
-            _progress.TryRemove(operation.PackId, out _);
+            _progress.TryRemove(KeyValuePair.Create(operation.PackId, progress));
         }
     }
 }
