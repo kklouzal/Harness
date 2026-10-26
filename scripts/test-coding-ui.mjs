@@ -168,8 +168,10 @@ async function route(state, request) {
     const request = body()
     if (state.projects.some(item => item.name.toLowerCase() === request.name.toLowerCase()))
       return json({ error: 'A project with that name already exists.' }, 409)
-    const value = project(p3, request.name, { defaultBranch: request.defaultBranch, defaultAgentId: request.defaultAgentId })
+    const value = project(state.projects.some(item => item.id === p3) ? uuid(24) : p3, request.name,
+      { defaultBranch: request.clone ? 'trunk' : request.defaultBranch, defaultAgentId: request.defaultAgentId })
     state.projects.push(value)
+    state.projectConversations[value.id] ??= []
     return json({ project: value, omittedFiles: request.import ? ['assets/video.mp4'] : [], import: request.import ? { files: 128, directories: 14,
       symbolicLinks: 1, bytes: 2_400_000, skippedSpecial: 0, skippedRuntime: 3, skippedRepositories: 0 } : null }, 201)
   }
@@ -397,6 +399,21 @@ try {
       await emitState(created, agentA)
       await page.locator('.coding-bar').getByText('harness/fix-the-build-1000').waitFor()
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Fix the build' }).waitFor()
+    })
+    await check('a project is cloned from GitHub with a write-only token', async () => {
+      await rail.getByRole('button', { name: /New project/ }).click()
+      const dialog = page.getByRole('dialog', { name: 'New project' })
+      await dialog.getByLabel('Name').fill('Upstream clone')
+      await dialog.getByText('A clone of a GitHub repository').click()
+      assert.equal(await dialog.getByText('More options').count(), 0, 'a clone takes the repository default branch')
+      await dialog.getByRole('textbox', { name: 'Repository URL' }).fill('https://github.com/example/upstream-clone')
+      await dialog.getByLabel(/Access token/).fill('github_pat_fixture')
+      assert.equal(await dialog.getByLabel(/Access token/).getAttribute('type'), 'password')
+      await dialog.getByRole('button', { name: 'Create project' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(state.bodies.filter(item => item.path === '/api/projects').at(-1).body, { name: 'Upstream clone', defaultAgentId: agentA,
+        clone: { url: 'https://github.com/example/upstream-clone', token: 'github_pat_fixture' } })
+      await rail.locator('.project-toggle', { hasText: 'Upstream clone' }).getByText('trunk').waitFor()
     })
     await check('no unexpected requests or page errors (creation)', () => assert.deepEqual(state.errors, []))
     await context.close()

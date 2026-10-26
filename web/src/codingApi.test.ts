@@ -64,6 +64,16 @@ test('project create bodies validate the source and branch', () => {
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importAgentId: '' }), /agent/)
 })
 
+test('a clone names its repository, sends a token only when given, and takes the repository default branch', () => {
+  const draft = { ...emptyProjectDraft(id(2)), name: 'Site', source: 'clone' as const, cloneUrl: ' https://github.com/example/site.git ' }
+  assert.deepEqual(projectCreateBody(draft), { name: 'Site', defaultAgentId: id(2), clone: { url: 'https://github.com/example/site.git' } })
+  assert.deepEqual(projectCreateBody({ ...draft, cloneToken: ' github_pat_1 ', defaultBranch: 'not/simple' }).clone,
+    { url: 'https://github.com/example/site.git', token: 'github_pat_1' })
+  for (const url of ['https://gitlab.com/a/b', 'http://github.com/a/b', 'https://github.com/a', 'https://github.com/-a/b', 'https://github.com/a/b/'])
+    assert.throws(() => projectCreateBody({ ...draft, cloneUrl: url }), /github\.com/, url)
+  assert.throws(() => projectCreateBody({ ...draft, cloneToken: 'two words' }), /token/)
+})
+
 test('project updates replace the editable settings at a revision', () => {
   const draft = projectSettingsDraft(decodeProject(project()))
   assert.equal(draft.softQuotaGiB, '10')

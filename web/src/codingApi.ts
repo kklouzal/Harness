@@ -12,6 +12,8 @@ const branchPattern = /^harness\/[a-z0-9][a-z0-9-]{0,62}$/
 /** A project's default branch (CodingSchema.IsValidDefaultBranch). */
 export const DEFAULT_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
 const codePattern = /^[a-z][a-z_]{0,63}$/
+/** The only upstream address form the server accepts (GitHubRepository.TryParse). */
+const githubUrl = /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\/[A-Za-z0-9._-]{1,100}?(?:\.git)?$/i
 
 /** CodingSchema.MaximumProjectNameLength. */
 export const MAX_PROJECT_NAME_LENGTH = 100
@@ -124,29 +126,42 @@ export function decodeProjectCreated(value: unknown): ProjectCreated {
 
 export type ProjectDraft = {
   name: string
-  source: 'empty' | 'import'
+  source: 'empty' | 'import' | 'clone'
   importAgentId: string
   importPath: string
+  cloneUrl: string
+  /** Write-only: sent once with the clone request, never shown again. */
+  cloneToken: string
   defaultBranch: string
   defaultAgentId: string
 }
 
 export const emptyProjectDraft = (agentId: string): ProjectDraft => ({
-  name: '', source: 'empty', importAgentId: agentId, importPath: '', defaultBranch: 'main', defaultAgentId: agentId,
+  name: '', source: 'empty', importAgentId: agentId, importPath: '', cloneUrl: '', cloneToken: '', defaultBranch: 'main',
+  defaultAgentId: agentId,
 })
 
-/** POST /api/projects. Field errors name the field the server would reject. */
+/** POST /api/projects. Field errors name the field the server would reject. A clone takes the
+ * repository's default branch, so the body names none. */
 export function projectCreateBody(draft: ProjectDraft) {
   const name = draft.name.trim()
   if (name.length === 0 || name.length > MAX_PROJECT_NAME_LENGTH)
     throw new Error(`Enter a project name of 1 to ${MAX_PROJECT_NAME_LENGTH} characters.`)
   const defaultBranch = draft.defaultBranch.trim() || 'main'
-  if (!DEFAULT_BRANCH_PATTERN.test(defaultBranch))
+  if (draft.source !== 'clone' && !DEFAULT_BRANCH_PATTERN.test(defaultBranch))
     throw new Error('The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”.')
   if (draft.defaultAgentId !== '' && !isId(draft.defaultAgentId)) throw new Error('Choose a listed default agent.')
-  const body: { name: string; defaultBranch: string; defaultAgentId: string | null; import?: { agentId: string; path: string } } = {
-    name, defaultBranch, defaultAgentId: draft.defaultAgentId === '' ? null : draft.defaultAgentId,
+  const body: { name: string; defaultBranch?: string; defaultAgentId: string | null; import?: { agentId: string; path: string };
+    clone?: { url: string; token?: string } } = { name, defaultAgentId: draft.defaultAgentId === '' ? null : draft.defaultAgentId }
+  if (draft.source === 'clone') {
+    const url = draft.cloneUrl.trim()
+    if (!githubUrl.test(url)) throw new Error('Enter the repository as https://github.com/OWNER/REPOSITORY.')
+    const token = draft.cloneToken.trim()
+    if (/\s/.test(token)) throw new Error('A token contains no spaces or line breaks.')
+    body.clone = token === '' ? { url } : { url, token }
+    return body
   }
+  body.defaultBranch = defaultBranch
   if (draft.source === 'import') {
     if (!isId(draft.importAgentId)) throw new Error('Choose the agent whose workspace is copied.')
     const path = draft.importPath.trim().replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
@@ -674,7 +689,6 @@ export const upstreamDraft = (view: UpstreamView): UpstreamDraft => ({
   credentialAction: view.credentialConfigured ? 'keep' : 'replace', token: '',
 })
 
-const githubUrl = /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\/[A-Za-z0-9._-]{1,100}?(?:\.git)?$/i
 
 /** PUT /api/projects/{id}/upstream. The token is sent only with action `replace` and never kept. */
 export function upstreamRequestBody(draft: UpstreamDraft, expectedRevision: number | null) {

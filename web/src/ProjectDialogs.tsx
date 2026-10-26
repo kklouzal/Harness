@@ -50,7 +50,8 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, close }: 
     onClose={close} title="New project"
     footer={<>
       <button className="secondary-button" disabled={busy} onClick={close} type="button">Cancel</button>
-      <button className="primary-button" disabled={busy} form={formId} type="submit">{busy ? 'Creating…' : 'Create project'}</button>
+      <button className="primary-button" disabled={busy} form={formId} type="submit">
+        {busy ? draft.source === 'clone' ? 'Cloning from GitHub…' : 'Creating…' : 'Create project'}</button>
     </>}>
     <form className="dialog-form" id={formId} onSubmit={submit}>
       <label>Name
@@ -67,7 +68,22 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, close }: 
           <span><strong>A copy of an agent workspace</strong>
             <small>Copies a folder into the new repository; the agent workspace is left untouched.</small></span>
         </label>
+        <label className="choice-card">
+          <input checked={draft.source === 'clone'} name="project-source" onChange={() => set({ source: 'clone' })} type="radio" />
+          <span><strong>A clone of a GitHub repository</strong>
+            <small>Starts from the repository’s default branch, with the repository as the project’s upstream for pull requests.</small></span>
+        </label>
       </fieldset>
+      {draft.source === 'clone' && <div className="dialog-grid">
+        <label className="dialog-grid-wide">Repository URL
+          <input disabled={busy} onChange={event => set({ cloneUrl: event.target.value })} placeholder="https://github.com/OWNER/REPOSITORY"
+            required spellCheck={false} type="url" value={draft.cloneUrl} /></label>
+        <label className="dialog-grid-wide">Access token (optional for a public repository)
+          <input autoComplete="off" disabled={busy} onChange={event => set({ cloneToken: event.target.value })} placeholder="github_pat_…"
+            spellCheck={false} type="password" value={draft.cloneToken} /></label>
+        <small className="dialog-grid-wide">Write-only: stored encrypted for this project and never shown again; agents never see it. Pull requests need a
+          fine-grained token for this repository with <strong>Contents</strong> and <strong>Pull requests</strong> read and write.</small>
+      </div>}
       {draft.source === 'import' && <div className="dialog-grid">
         <label>Agent workspace
           <select disabled={busy} onChange={event => set({ importAgentId: event.target.value })} required value={draft.importAgentId}>
@@ -84,14 +100,13 @@ export function ProjectCreateDialog({ agents, defaultAgentId, created, close }: 
           <option value="">No default (choose per conversation)</option>
           {agents.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
         </select></label>
-      <details className="dialog-more">
+      {draft.source !== 'clone' && <details className="dialog-more">
         <summary>More options</summary>
         <label>Default branch
           <input disabled={busy} maxLength={63} onChange={event => set({ defaultBranch: event.target.value })} spellCheck={false}
             value={draft.defaultBranch} /></label>
         <small>The read-only mirror that conversations branch from. It cannot be changed later.</small>
-      </details>
-      <p className="muted dialog-note">Cloning from GitHub is not offered here: add a GitHub upstream in the project’s settings after creating it.</p>
+      </details>}
       {error && <p className="error" role="alert">{error}</p>}
     </form>
   </Dialog>

@@ -394,14 +394,15 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
     {open && <div className="checkpoint-details" id={detailsId}>
       {checkpoint.omittedFiles.length > 0 && <p className="coding-notice warning compact">Left out (large untracked files): {checkpoint.omittedFiles.join(', ')}</p>}
       <div className="checkpoint-actions">
-        <button className="primary-button" disabled={runActive || !checkpoint.available} onClick={() => request(checkpoint, 'files_and_conversation')} type="button">
-          <Icon name="rewind" />Rewind files &amp; conversation</button>
+        {checkpoint.kind !== 'base' && <button className="primary-button" disabled={runActive || !checkpoint.available}
+          onClick={() => request(checkpoint, 'files_and_conversation')} type="button"><Icon name="rewind" />Rewind files &amp; conversation</button>}
         <button className="secondary-button" disabled={runActive || !checkpoint.available} onClick={() => request(checkpoint, 'files')} type="button">
           Rewind files only</button>
         <button aria-haspopup="dialog" className="ghost-button" disabled={!checkpoint.available} onClick={() => fork(checkpoint)} type="button">
           <Icon name="branch" />Fork new conversation</button>
       </div>
       {!checkpoint.available && <p className="muted">This snapshot was pruned by retention; it can no longer be restored.</p>}
+      {checkpoint.kind === 'base' && <p className="muted">The branch start belongs to no turn, so only its files can be restored.</p>}
       {checkpoint.kind !== 'base' && checkpoint.available && <CheckpointDiff checkpoint={checkpoint} conversationId={conversationId} />}
     </div>}
   </li>
@@ -423,10 +424,14 @@ function CheckpointDiff({ conversationId, checkpoint }: { conversationId: string
   }, [attempt, checkpoint.id, conversationId])
   if (data.status === 'loading') return <p className="muted pane-status" role="status">Loading the diff…</p>
   if (data.status === 'failed') return <PaneError message={data.error} retry={() => setAttempt(value => value + 1)} />
+  // A turn commit's diff is against the checkpoint before it (usually the turn's last step), so it
+  // holds only what changed after that step; its stats count the whole turn.
+  const turn = checkpoint.kind === 'turn'
   return <div className="checkpoint-diff">
-    <p className="checkpoint-diff-caption">{data.value.first ? 'Changes in this checkpoint' : 'Changes since the previous checkpoint'}</p>
+    <p className="checkpoint-diff-caption">{data.value.first ? 'Changes in this checkpoint' : turn ? 'Changes after the previous step'
+      : 'Changes since the previous checkpoint'}</p>
     {data.value.patch.files.length === 0 && !data.value.truncated
-      ? <p className="muted">No file changes since the previous checkpoint.</p>
+      ? <p className="muted">{turn ? 'Nothing changed after the last step; the turn’s changes are in its steps.' : 'No file changes since the previous checkpoint.'}</p>
       : <PatchFileList patch={data.value.patch} truncated={data.value.truncated} />}
   </div>
 }
@@ -455,7 +460,7 @@ function RewindDialog({ checkpoint, scope: initialScope, pullRequestOpen, action
     </>}>
     <fieldset className="choice-group" disabled={busy}>
       <legend>What to rewind</legend>
-      {choice('files_and_conversation', 'Files and conversation',
+      {checkpoint.kind !== 'base' && choice('files_and_conversation', 'Files and conversation',
         'Restores the files this conversation changed after this point. The later messages stay visible until you send your next message; then they are hidden from the transcript and from the model. Until then, Redo undoes the rewind.')}
       {choice('files', 'Files only',
         'Restores the files and keeps the whole transcript. A note in the transcript tells the agent that the files changed underneath it.')}
