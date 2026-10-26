@@ -1,0 +1,208 @@
+using System.Text.Json.Nodes;
+
+/// <summary>Who makes a tool call and where it runs.</summary>
+/// <param name="WorkspaceRoot">The execution root on the server (agent workspace, or a coding worktree).</param>
+/// <param name="ProjectId">The coding project, when the conversation codes in one; selects project-scope rules
+/// and the root's versioned <c>.harness/rules</c> file.</param>
+internal sealed record ToolPolicySubject(
+    Guid OwnerUserId,
+    Guid AgentId,
+    Guid ConversationId,
+    string WorkspaceRoot,
+    Guid? ProjectId = null);
+
+/// <summary>A path a tool call reads or writes, as the model supplied it.</summary>
+internal sealed record ToolPathAccess(string Path, PathAccess Access);
+
+/// <summary>What an accepted tool call would do, described for policies before it executes.</summary>
+/// <param name="ShellCommand">Shell text the call runs: <c>exec</c> commands and <c>exec_interactive</c> start commands.</param>
+internal sealed record ToolPolicyOperation(string ToolName, string? ShellCommand, IReadOnlyList<ToolPathAccess> Paths);
+
+/// <summary>A refused call: <paramref name="Error"/> is the bounded audit error, <paramref name="Content"/> the model-facing receipt.</summary>
+internal sealed record ToolPolicyRefusal(string Policy, string Error, string Content);
+
+/// <param name="HiddenPath">For listing and search tools: workspace-relative entries to omit from results.</param>
+internal sealed record ToolPolicyDecision(ToolPolicyRefusal? Refusal, Func<string, bool>? HiddenPath = null)
+{
+    internal static readonly ToolPolicyDecision Allowed = new(Refusal: null);
+}
+
+/// <summary>
+/// A check applied to every accepted tool call at dispatch, before it executes
+/// (RunWorker.ExecuteAcceptedToolAsync). Deny rules implement it; plan mode adds another
+/// implementation. A policy must not execute anything and must fail closed.
+/// </summary>
+internal interface IToolCallPolicy
+{
+    string Name { get; }
+    ValueTask<ToolPolicyDecision> EvaluateAsync(ToolPolicySubject subject, ToolPolicyOperation operation,
+        CancellationToken cancellationToken);
+}
+
+/// <summary>Applies every registered policy in order; the first refusal wins and hidden-path filters combine.</summary>
+internal sealed class ToolCallPolicyChain(IEnumerable<IToolCallPolicy> policies, ILogger<ToolCallPolicyChain>? logger = null)
+{
+    private readonly IToolCallPolicy[] _policies = policies.ToArray();
+
+    internal async ValueTask<ToolPolicyDecision> EvaluateAsync(ToolPolicySubject subject, ToolPolicyOperation operation,
+        CancellationToken cancellationToken)
+    {
+        Func<string, bool>? hidden = null;
+        foreach (var policy in _policies)
+        {
+            ToolPolicyDecision decision;
+            try
+            {
+                decision = await policy.EvaluateAsync(subject, operation, cancellationToken);
+            }
+            catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger?.IsEnabled(LogLevel.Warning) == true)
+                    logger.LogWarning(exception, "Tool policy {Policy} failed for {Tool} in conversation {ConversationId}; the call is refused",
+                        policy.Name, operation.ToolName, subject.ConversationId);
+                const string error = "The tool call was not run because its rules could not be evaluated. Retry once; if it fails again, tell the user that rule evaluation is failing.";
+                return new(new(policy.Name, error, ModelInputJson.Serialize(new { status = "refused", error, policy = policy.Name })));
+            }
+            if (decision.Refusal is not null) return decision;
+            if (decision.HiddenPath is { } next)
+            {
+                var previous = hidden;
+                hidden = previous is null ? next : path => previous(path) || next(path);
+            }
+        }
+        return hidden is null ? ToolPolicyDecision.Allowed : new(null, hidden);
+    }
+}
+
+/// <summary>Removes entries hidden by a policy from listing and search results.</summary>
+internal static class ToolPolicyResultFilter
+{
+    internal static FileTools.ListFileResult Apply(FileTools.ListFileResult result, Func<string, bool>? hidden)
+    {
+        if (hidden is null || result.Entries.Count == 0) return result;
+        var entries = result.Entries.Where(entry => !hidden(entry.Path)).ToArray();
+        return entries.Length == result.Entries.Count ? result : result with
+        {
+            Entries = entries,
+            Note = Combine(result.Note, $"{result.Entries.Count - entries.Length} entries are hidden by read deny rules.")
+        };
+    }
+
+    internal static FileTools.SearchFileResult Apply(FileTools.SearchFileResult result, Func<string, bool>? hidden)
+    {
+        if (hidden is null || result.Matches.Count == 0) return result;
+        var matches = result.Matches.Where(match => !hidden(match.Path)).ToArray();
+        return matches.Length == result.Matches.Count ? result : result with
+        {
+            Matches = matches,
+            Note = Combine(result.Note, $"{result.Matches.Count - matches.Length} matches in files hidden by read deny rules were removed.")
+        };
+    }
+
+    private static string Combine(string? note, string addition) => note is null ? addition : note + " " + addition;
+}
+
+/// <summary>Deny rules (Settings → Rules and the project's <c>.harness/rules</c>) as a dispatch policy.</summary>
+internal sealed class DenyRuleToolPolicy(DenyRuleStore store, BashParserLibrary parser) : IToolCallPolicy
+{
+    private const int MaxReportedDenials = 5;
+
+    public string Name => "deny_rules";
+
+    public async ValueTask<ToolPolicyDecision> EvaluateAsync(ToolPolicySubject subject, ToolPolicyOperation operation,
+        CancellationToken cancellationToken)
+    {
+        var rules = await LoadRuleSetAsync(store, subject.OwnerUserId, subject.AgentId, subject.ProjectId,
+            subject.ProjectId is null ? null : subject.WorkspaceRoot, cancellationToken);
+        var evaluation = Evaluate(rules, subject.WorkspaceRoot, operation);
+        if (evaluation.Denials.Count > 0) return new(Refusal(Name, evaluation.Denials));
+        if (operation.ToolName is FileTools.ListName or FileTools.SearchName && HasReadPathDenies(rules))
+            return new(null, path => DenyRuleEvaluator.Evaluate(rules, new(null, null, [(path, PathAccess.Read)]),
+                () => throw new InvalidOperationException("Path checks do not analyse shell text."), null).Denials.Count > 0);
+        return ToolPolicyDecision.Allowed;
+    }
+
+    internal DenyRuleEvaluation Evaluate(DenyRuleSet rules, string? workspaceRoot, ToolPolicyOperation operation)
+    {
+        var paths = new List<(string, PathAccess)>();
+        foreach (var access in operation.Paths)
+        {
+            if (workspaceRoot is null) break;
+            if (DenyRuleEvaluator.NormalizeToolPath(access.Path, workspaceRoot) is { } normalized)
+                paths.Add((normalized, access.Access));
+        }
+        var root = workspaceRoot is null ? null
+            : new ShellPathRoot(WorkspacePathNormalization.ExecVisibleRoot(workspaceRoot), workspaceRoot);
+        return DenyRuleEvaluator.Evaluate(rules, new(operation.ToolName, operation.ShellCommand, paths),
+            () => new BashCommandAnalyzer(parser.Parser, parser.Diagnostic,
+                workspaceRoot is null ? null : new WorkspaceShellScriptReader(workspaceRoot), root), root);
+    }
+
+    private static bool HasReadPathDenies(DenyRuleSet rules) => rules.Scopes().Any(scope => scope.Rules.Any(rule =>
+        rule.Rule is { Kind: DenyRuleKind.Path, Effect: DenyRuleEffect.Deny } && (rule.Rule.Access!.Value & PathAccess.Read) != 0));
+
+    /// <summary>Loads Settings rules and, for a project root, its <c>.harness/rules</c> file.</summary>
+    internal static async Task<DenyRuleSet> LoadRuleSetAsync(DenyRuleStore store, Guid ownerUserId, Guid? agentId,
+        Guid? projectId, string? projectRoot, CancellationToken cancellationToken)
+    {
+        var stored = await store.LoadApplicableAsync(ownerUserId, agentId, projectId, cancellationToken);
+        IReadOnlyList<DenyRule>? fileRules = null;
+        string? fileError = null;
+        if (projectId is not null && projectRoot is not null)
+        {
+            var read = new WorkspaceShellScriptReader(projectRoot).Read(ProjectRulesFile.RelativePath, ProjectRulesFile.MaxBytes);
+            switch (read.Status)
+            {
+                case ShellScriptReadStatus.Found:
+                    fileRules = ProjectRulesFile.Parse(read.Content!, projectId, out fileError);
+                    break;
+                case ShellScriptReadStatus.TooLarge:
+                    fileError = $"{ProjectRulesFile.RelativePath} exceeds {ProjectRulesFile.MaxBytes / 1024} KiB.";
+                    break;
+                case ShellScriptReadStatus.Unreadable:
+                    fileError = $"{ProjectRulesFile.RelativePath} could not be read ({read.Error}); it must be a regular file, not a symbolic link.";
+                    break;
+            }
+        }
+        return DenyRuleSet.Create(stored, fileRules, fileError);
+    }
+
+    internal static ToolPolicyRefusal Refusal(string policy, IReadOnlyList<DenyRuleDenial> denials)
+    {
+        var first = denials[0];
+        var error = TextBounds.BoundDiagnostic($"Refused by deny rules; nothing was run. {first.Reason} {first.Suggestion}", 1000);
+        var listed = new JsonArray();
+        foreach (var denial in denials.Take(MaxReportedDenials))
+        {
+            var entry = new JsonObject
+            {
+                ["subject"] = TextBounds.BoundDiagnostic(denial.Subject, 300),
+                ["construct"] = denial.Construct,
+                ["reason"] = TextBounds.BoundDiagnostic(denial.Reason, 1000),
+                ["suggestion"] = denial.Suggestion,
+            };
+            if (denial.Uncertain) entry["uncertain"] = true;
+            if (denial.Rule is { } rule)
+                entry["rule"] = new JsonObject
+                {
+                    ["scope"] = DenyRuleNames.Scope(rule.Scope),
+                    ["kind"] = DenyRuleNames.Kind(rule.Kind),
+                    ["pattern"] = rule.Pattern,
+                    ["access"] = DenyRuleNames.Access(rule.Access),
+                    ["note"] = rule.Note.Length == 0 ? null : TextBounds.BoundDiagnostic(rule.Note, 300),
+                    ["source"] = rule.Source == DenyRuleSource.ProjectFile ? ProjectRulesFile.RelativePath : "settings",
+                };
+            listed.Add(entry);
+        }
+        var payload = new JsonObject
+        {
+            ["status"] = "refused",
+            ["policy"] = policy,
+            ["error"] = error,
+            ["denials"] = listed,
+        };
+        if (denials.Count > MaxReportedDenials) payload["more_denials"] = denials.Count - MaxReportedDenials;
+        payload["note"] = "Rules are set by the user in Settings → Rules (and a project's .harness/rules). Do not try to evade them with other spellings, wrappers or scripts.";
+        return new(policy, error, payload.ToJsonString(ModelInputJson.Options));
+    }
+}

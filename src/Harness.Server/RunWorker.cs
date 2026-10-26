@@ -40,7 +40,8 @@ internal sealed class RunWorker(
     SkillProviderActivity? skillActivity = null,
     SubagentStore? subagents = null,
     WebSearchService? webSearch = null,
-    ICloakToolService? cloakTools = null) : BackgroundService
+    ICloakToolService? cloakTools = null,
+    ToolCallPolicyChain? toolPolicy = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -184,7 +185,7 @@ internal sealed class RunWorker(
                     assistantAttachments,
                     goalLedgerObserver,
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
-                    voiceOutboxWakeSignal: voiceWakeSignal);
+                    voiceOutboxWakeSignal: voiceWakeSignal, toolPolicy: toolPolicy);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -528,7 +529,8 @@ internal sealed class RunWorker(
         SubagentStore? subagents = null,
         WebSearchService? webSearch = null,
         ICloakToolService? cloakTools = null,
-        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null)
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null,
+        ToolCallPolicyChain? toolPolicy = null)
     {
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId);
         await toolCatalog.RefreshAsync(cancellationToken);
@@ -671,7 +673,7 @@ internal sealed class RunWorker(
                 ledgerRefresh,
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
-                voiceOutboxWakeSignal);
+                voiceOutboxWakeSignal, toolPolicy);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1092,7 +1094,7 @@ internal sealed class RunWorker(
                 conversationWakeStore,
                 assistantAttachments,
                 contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
-                PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools);
+                PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1277,7 +1279,7 @@ internal sealed class RunWorker(
         ConversationCompactionMaintenance? conversationCompactionMaintenance,
         SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch,
         ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
-        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, ToolCallPolicyChain? toolPolicy)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -1381,7 +1383,8 @@ internal sealed class RunWorker(
             conversationWakeStore,
             assistantAttachments,
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
-            PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation);
+            PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
+            ToolPolicy: toolPolicy);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -2619,6 +2622,22 @@ internal sealed class RunWorker(
             string? error;
             Guid? observedExecJobId = null;
 
+            // Dispatch policies (deny rules) decide before anything executes.
+            Func<string, bool>? hiddenPath = null;
+            if (context.ToolPolicy is { } policy)
+            {
+                var decision = await policy.EvaluateAsync(new(context.Claim.OwnerUserId, context.AgentId,
+                    context.Claim.ConversationId, context.Workspace), PolicyOperation(call), cancellationToken);
+                if (decision.Refusal is { } refusal)
+                {
+                    await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                        call.ExecutionId, refusal.Content, "execution_failed", refusal.Error, cancellationToken);
+                    NotifyChanged();
+                    return new(refusal.Content, Success: false);
+                }
+                hiddenPath = decision.HiddenPath;
+            }
+
             if (context.Claim.IsSubagent && call.Call.Name.StartsWith("subagent_", StringComparison.Ordinal))
                 throw new InvalidOperationException("Subagents cannot invoke subagent controls or create nested subagents.");
             if (context.Claim.IsSubagent && call.YieldUntil is not null)
@@ -2926,16 +2945,16 @@ internal sealed class RunWorker(
             }
             else if (call.FileList is not null)
             {
-                var result = FileTools.List(
-                    call.FileList, context.Workspace, cancellationToken);
+                var result = ToolPolicyResultFilter.Apply(FileTools.List(
+                    call.FileList, context.Workspace, cancellationToken), hiddenPath);
                 content = FileTools.ProviderContent(result);
                 status = result.Outcome == "success" ? "succeeded" : "execution_failed";
                 error = result.Outcome == "success" ? null : result.Error ?? result.Code;
             }
             else if (call.FileSearch is not null)
             {
-                var result = await FileTools.SearchAsync(
-                    call.FileSearch, context.Workspace, cancellationToken);
+                var result = ToolPolicyResultFilter.Apply(await FileTools.SearchAsync(
+                    call.FileSearch, context.Workspace, cancellationToken), hiddenPath);
                 content = FileTools.ProviderContent(result);
                 status = result.Outcome == "success" ? "succeeded" : "execution_failed";
                 error = result.Outcome == "success" ? null : result.Error ?? result.Code;
@@ -3403,6 +3422,22 @@ internal sealed class RunWorker(
         void NotifyChanged() =>
             context.DeltaBroadcaster?.NotifyDurableStateChanged(
                 context.Claim.OwnerUserId, context.Claim.ConversationId);
+    }
+
+    /// <summary>What a parsed call would run or touch, for dispatch policies.</summary>
+    private static ToolPolicyOperation PolicyOperation(ParsedToolCall call)
+    {
+        var paths = new List<ToolPathAccess>();
+        if (call.ReadFile is not null) paths.Add(new(call.ReadFile.Path, PathAccess.Read));
+        if (call.EditFile is not null) paths.Add(new(call.EditFile.Path, PathAccess.ReadWrite));
+        if (call.CreateFile is not null) paths.Add(new(call.CreateFile.Path, PathAccess.Write));
+        if (call.FileList is not null) paths.Add(new(call.FileList.Path, PathAccess.Read));
+        if (call.FileSearch is not null) paths.Add(new(call.FileSearch.Path, PathAccess.Read));
+        if (call.Attachment is not null) paths.Add(new(call.Attachment.Path, PathAccess.Read));
+        if (call.MediaViewPath is not null) paths.Add(new(call.MediaViewPath, PathAccess.Read));
+        // Interactive input after the start command is keystrokes, not analysable shell text.
+        var shell = call.Command ?? (call.Interactive is { Action: "start" } ? call.Interactive.Command : null);
+        return new(call.Call.Name, shell, paths);
     }
 
     private static string CronListProviderContent(
@@ -5728,7 +5763,8 @@ internal sealed class RunWorker(
         bool SupportsAudioToolResults = false,
         IProviderPromptMetricsCapability? PromptMetrics = null,
         IReadOnlyList<HarnessToolDefinition>? AdvertisedTools = null,
-        bool NativeContinuation = false);
+        bool NativeContinuation = false,
+        ToolCallPolicyChain? ToolPolicy = null);
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,
