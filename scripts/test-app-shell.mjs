@@ -2477,6 +2477,50 @@ try {
   }
 
   {
+    const { context, page, state } = await open({ viewport: { width: 390, height: 844 } })
+    await page.goto(origin)
+    await check('phone navigation menu names the current view, navigates, and closes on choice, Escape, or an outside press', async () => {
+      const toggle = page.getByRole('button', { name: /^Navigation: Chat/ })
+      const nav = page.getByRole('navigation', { name: 'Primary navigation' })
+      await toggle.waitFor()
+      assert.equal(await nav.isVisible(), false)
+      await toggle.click()
+      assert.equal(await toggle.getAttribute('aria-expanded'), 'true')
+      await page.getByRole('button', { name: 'Cron', exact: true }).click()
+      await page.waitForFunction(() => window.location.hash === '#/cron')
+      const cronToggle = page.getByRole('button', { name: /^Navigation: Cron/ })
+      assert.equal(await cronToggle.getAttribute('aria-expanded'), 'false')
+      assert.equal(await nav.isVisible(), false)
+      await cronToggle.click()
+      await page.getByRole('button', { name: 'Help', exact: true }).focus()
+      await page.keyboard.press('Escape')
+      assert.equal(await nav.isVisible(), false)
+      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('nav-menu-toggle')), true, 'Escape returns focus to the menu button')
+      await cronToggle.click()
+      await page.mouse.click(195, 600)
+      assert.equal(await cronToggle.getAttribute('aria-expanded'), 'false', 'a press outside the header closes the menu')
+      assert.deepEqual(state.errors, [])
+    })
+    await check('phone panes keep keyboard focus in the pane that is shown', async () => {
+      await page.getByRole('button', { name: /^Navigation: Cron/ }).click()
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+      await page.waitForFunction(() => Boolean(document.activeElement?.closest('.workspace-rail')))
+      assert.equal(await page.getByRole('heading', { name: 'Alpha conversation' }).isVisible(), false)
+      await page.getByRole('button', { name: 'Empty conversation', exact: true }).click()
+      await page.getByRole('heading', { name: 'Empty conversation' }).waitFor()
+      await page.waitForFunction(() => document.activeElement?.closest('.workspace-pane-switch') !== null)
+      await page.setViewportSize({ width: 1400, height: 1000 })
+      assert.deepEqual(await page.evaluate(() => ['.workspace-pane-switch', '.nav-menu-toggle', '.workspace-rail', '.primary-navigation']
+        .map((selector) => getComputedStyle(document.querySelector(selector)).display !== 'none')), [false, false, true, true],
+        'wider layouts show both panes and inline navigation')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
     // A restored selection with a queued turn: nothing is sent before that
     // conversation's runs are observed, and a running run then holds the turn.
     const queued = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'queued-turn-1', content: 'Queued work', phase: 'pending' }] },
