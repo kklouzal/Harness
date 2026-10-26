@@ -98,7 +98,8 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
-import { compactByteCount, WorkspaceContent, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
+import { WorkspaceContent, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
+import { compactByteCount } from './byteCount.ts'
 import type {
   Agent,
   Attachment,

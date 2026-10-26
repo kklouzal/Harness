@@ -143,12 +143,12 @@ internal sealed class LanguagePackStore(string connectionString)
             last_error text NULL CHECK (last_error IS NULL OR length(last_error) <= 2000),
             last_error_at timestamptz NULL,
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
-            CONSTRAINT language_pack_installations_active_check
+            CONSTRAINT language_pack_installations_active_state
                 CHECK ((active_version IS NULL) = (active_manifest_sha256 IS NULL) AND (active_version IS NULL) = (installed_at IS NULL)),
-            CONSTRAINT language_pack_installations_operation_check
+            CONSTRAINT language_pack_installations_operation_state
                 CHECK ((operation IS NULL) = (operation_id IS NULL) AND (operation IS NULL) = (operation_version IS NULL)
                     AND (operation IS NULL) = (operation_started_at IS NULL)),
-            CONSTRAINT language_pack_installations_error_check CHECK ((last_error IS NULL) = (last_error_at IS NULL))
+            CONSTRAINT language_pack_installations_error_state CHECK ((last_error IS NULL) = (last_error_at IS NULL))
         );
         """;
 

@@ -111,6 +111,10 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
     title: 'Web Search',
     description: 'Owner-wide Brave search, protected credentials, and access defaults.',
   },
+  'language-packs': {
+    title: 'Language packs',
+    description: 'Language servers, formatters and toolchains installed onto the shared tools volume.',
+  },
   storage: {
     title: 'Storage',
     description: 'Durable data usage and housekeeping policy.',

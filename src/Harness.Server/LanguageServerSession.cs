@@ -397,8 +397,7 @@ internal sealed class LanguageSession
     {
         lock (_gate)
         {
-            var state = _state == "restarting" && _crashes.Count == 0 ? "crashed" : _state;
-            return new LanguageSessionStatus(Pack.Id, Pack.Version, Root.Key, state, _resident, StartedAt, LastUsed,
+            return new LanguageSessionStatus(Pack.Id, Pack.Version, Root.Key, _state, _resident, StartedAt, LastUsed,
                 _restarts, _documents.Count, _error);
         }
     }
