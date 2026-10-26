@@ -118,7 +118,8 @@ internal sealed class CodingService(
     UpstreamService? upstream = null,
     ProjectStorage? projectStorage = null,
     ProjectStorageCredentialStore? storageCredentials = null,
-    CodingTerminalService? terminals = null)
+    CodingTerminalService? terminals = null,
+    RunExecutionSettlement? settlement = null)
 {
     internal const int MaximumCountedProjects = 1024;
 
@@ -801,27 +802,53 @@ internal sealed class CodingService(
         var sourceTree = checkpoint?.TreeSha ?? await engine.TreeOfAsync(root, tip, cancellationToken);
         var changed = await engine.ChangedPathsAsync(root, sourceTree, current.TreeSha,
             relative?.Where(path => path != ".").ToArray() is { Length: > 0 } filtered ? filtered : null, cancellationToken);
-        await engine.RestorePathsAsync(root, sourceCommit, changed, cancellationToken);
+        // From the first file write on, the restore is completed and recorded, or undone: a
+        // cancelled request never leaves files half-restored without a rewind row (each git step
+        // is bounded by the runner's timeout).
+        var mutation = CancellationToken.None;
         string? resetTo = null;
-        if (checkpoint is not null && relative is null)
+        try
         {
-            foreach (var candidate in await Store.BranchCheckpointsThroughAsync(branch.ConversationId, checkpoint.Sequence, 50,
-                         cancellationToken))
+            await engine.RestorePathsAsync(root, sourceCommit, changed, mutation);
+            if (checkpoint is not null && relative is null)
             {
-                if (!await engine.IsAncestorAsync(root, candidate.CommitSha, tip, cancellationToken)) continue;
-                if (candidate.CommitSha != tip)
+                foreach (var candidate in await Store.BranchCheckpointsThroughAsync(branch.ConversationId, checkpoint.Sequence, 50,
+                             mutation))
                 {
-                    await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", candidate.CommitSha, tip, cancellationToken);
-                    await engine.ResetIndexAsync(root, cancellationToken);
-                    resetTo = candidate.CommitSha;
+                    if (!await engine.IsAncestorAsync(root, candidate.CommitSha, tip, mutation)) continue;
+                    if (candidate.CommitSha != tip)
+                    {
+                        await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", candidate.CommitSha, tip, mutation);
+                        resetTo = candidate.CommitSha;
+                        await engine.ResetIndexAsync(root, mutation);
+                    }
+                    break;
                 }
-                break;
             }
+            var rewind = await Store.InsertRewindAsync(branch.ConversationId, source, scope, origin, safetyBase, safetyCommit, tip,
+                resetTo, changed.Count, mutation, lockedConnection, lockedTransaction, editedRunId);
+            if (lockedTransaction is null) Notify(branch.OwnerUserId, branch.ConversationId);
+            return new(rewind, source, changed.Count, resetTo);
         }
-        var rewind = await Store.InsertRewindAsync(branch.ConversationId, source, scope, origin, safetyBase, safetyCommit, tip,
-            resetTo, changed.Count, cancellationToken, lockedConnection, lockedTransaction, editedRunId);
-        if (lockedTransaction is null) Notify(branch.OwnerUserId, branch.ConversationId);
-        return new(rewind, source, changed.Count, resetTo);
+        catch (Exception failure)
+        {
+            // Nothing records this restore: put the files and branch back to the safety point.
+            try
+            {
+                await ReturnToSafetyPointAsync(worktree, safetyCommit, tip, resetTo, mutation);
+            }
+            catch (Exception putBack)
+            {
+                if (logger.IsEnabled(LogLevel.Error))
+                    logger.LogError(new AggregateException(failure, putBack),
+                        "A failed restore of conversation {ConversationId} could not be put back", branch.ConversationId);
+                throw new CodingConflictException(
+                    $"The restore failed ({TextBounds.BoundDiagnostic(failure.Message, 300)}) and the files could not be put back " +
+                    $"({TextBounds.BoundDiagnostic(putBack.Message, 300)}). The previous files and branch tip are kept under " +
+                    $"{safetyBase}/files and {safetyBase}/tip.");
+            }
+            throw;
+        }
     }
 
     /// <summary>
@@ -842,8 +869,10 @@ internal sealed class CodingService(
             && await CodingStore.ConversationRewindRefusalAsync(connection, transaction, conversationId, checkpoint, cancellationToken)
                 is { } refusal)
             throw new ArgumentException(refusal);
+        RequireSettled(conversationId, "rewind");
         var outcome = await RestoreAsync(Worktree(branch), checkpoint, null, scope, "user", cancellationToken, connection, transaction);
-        await transaction.CommitAsync(cancellationToken);
+        // The files moved: record the rewind whatever the request does.
+        await transaction.CommitAsync(CancellationToken.None);
         Notify(ownerUserId, conversationId);
         return outcome;
     }
@@ -859,34 +888,54 @@ internal sealed class CodingService(
         await using var connection = await Store.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "redo", cancellationToken);
+        RequireSettled(conversationId, "redo");
         using var lease = await gates.EnterAsync(conversationId, cancellationToken);
         var rewind = await Store.RedoableRewindAsync(conversationId, cancellationToken, connection, transaction)
                      ?? throw new CodingConflictException("There is no rewind to redo (a new turn started, or it was already redone).");
-        await ReturnToSafetyPointAsync(worktree, rewind, cancellationToken);
-        if (!await CodingStore.MarkRedoneAsync(connection, transaction, rewind.Id, cancellationToken))
+        // Once files move, the redo runs to its recorded end whatever the request does; a failed
+        // redo leaves the rewind redoable, and a retry continues from a branch already moved back.
+        await ReturnToSafetyPointAsync(worktree, rewind, CancellationToken.None);
+        if (!await CodingStore.MarkRedoneAsync(connection, transaction, rewind.Id, CancellationToken.None))
             throw new CodingConflictException("The rewind changed state while it was being redone.");
-        await transaction.CommitAsync(cancellationToken);
+        await transaction.CommitAsync(CancellationToken.None);
         Notify(ownerUserId, conversationId);
         return rewind with { State = "redone" };
     }
 
-    // Redo's git part: the branch back to its old tip (when the rewind reset it) and the files back
+    private Task ReturnToSafetyPointAsync(CodingWorktree worktree, CodingRewind rewind, CancellationToken cancellationToken) =>
+        ReturnToSafetyPointAsync(worktree, rewind.SafetyCommit, rewind.PreviousTip, rewind.ResetTip, cancellationToken);
+
+    // Redo's git part (also the undo of a restore that could not be recorded): the branch back to
+    // its old tip (when the restore reset it; a branch already back there stays) and the files back
     // to the safety point. The caller holds the conversation's git lane.
-    private async Task ReturnToSafetyPointAsync(CodingWorktree worktree, CodingRewind rewind, CancellationToken cancellationToken)
+    private async Task ReturnToSafetyPointAsync(CodingWorktree worktree, string safetyCommit, string previousTip, string? resetTip,
+        CancellationToken cancellationToken)
     {
         var root = worktree.Root;
-        if (rewind.ResetTip is { } reset)
+        if (resetTip is { } reset)
         {
             var tip = await engine.HeadAsync(root, cancellationToken);
-            if (tip != reset)
+            if (tip != reset && tip != previousTip)
                 throw new CodingConflictException("The branch moved since the rewind, so redo cannot restore it safely.");
-            await engine.MoveRefAsync(root, $"refs/heads/{worktree.Branch.BranchName}", rewind.PreviousTip, reset, cancellationToken);
-            await engine.ResetIndexAsync(root, cancellationToken);
+            if (tip == reset)
+            {
+                await engine.MoveRefAsync(root, $"refs/heads/{worktree.Branch.BranchName}", previousTip, reset, cancellationToken);
+                await engine.ResetIndexAsync(root, cancellationToken);
+            }
         }
         var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
-        var safetyTree = await engine.TreeOfAsync(root, rewind.SafetyCommit, cancellationToken);
+        var safetyTree = await engine.TreeOfAsync(root, safetyCommit, cancellationToken);
         var changed = await engine.ChangedPathsAsync(root, safetyTree, current.TreeSha, null, cancellationToken);
-        await engine.RestorePathsAsync(root, rewind.SafetyCommit, changed, cancellationToken);
+        await engine.RestorePathsAsync(root, safetyCommit, changed, cancellationToken);
+    }
+
+    // The run's settlement (its turn commit included) follows its terminal status. A rewind, redo
+    // or edit in that window would race the turn commit on the conversation's files and branch.
+    private void RequireSettled(Guid conversationId, string operation)
+    {
+        if (settlement?.HoldsConversation(conversationId) == true)
+            throw new CodingConflictException(
+                $"Cannot {operation} while the conversation's last turn is still settling (its changes are being committed); retry in a moment.");
     }
 
     /// <summary>
@@ -904,6 +953,7 @@ internal sealed class CodingService(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid conversationId, Guid runId,
         Func<Task<ConversationTurnAdmissionOutcome>> admit, CancellationToken cancellationToken)
     {
+        RequireSettled(conversationId, "edit a message");
         var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
         var worktree = Worktree(branch);
         var pointId = await CodingStore.EditRestorePointAsync(connection, transaction, conversationId, runId, cancellationToken)
