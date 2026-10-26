@@ -5948,9 +5948,13 @@ internal sealed class DatabaseInitializer(
             await subagentScopes.ExecuteNonQueryAsync(cancellationToken);
         await using (var goals = new NpgsqlCommand(PersistentGoalStore.SchemaSql, connection, transaction))
             await goals.ExecuteNonQueryAsync(cancellationToken);
+        // The legacy goal migration reads messages through the rewind visibility predicate, so the
+        // visibility columns must exist before it runs on a database upgraded from before rewinds.
+        await using (var visibility = new NpgsqlCommand(TranscriptVisibility.SchemaSql, connection, transaction))
+            await visibility.ExecuteNonQueryAsync(cancellationToken);
         await PersistentGoalStore.MigrateAsync(connection, transaction, cancellationToken);
         await DenyRuleStore.MigrateAsync(connection, transaction, cancellationToken);
-        foreach (var schema in new[] { TranscriptVisibility.SchemaSql, SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CommandTemplateStore.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql })
+        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CommandTemplateStore.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql })
         {
             await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);
             await skillSchema.ExecuteNonQueryAsync(cancellationToken);
