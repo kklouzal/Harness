@@ -23,6 +23,7 @@ internal static class WorkspaceFileSystem
     private const ushort DirectoryFileType = 0x4000;
     private const ushort SymbolicLinkFileType = 0xa000;
     private const uint StatxMode = 0x0002;
+    private const uint StatxNlink = 0x0004;
     private const ushort OwnerExecute = 0x40;
     private const uint StatxUid = 0x0008;
     private const ushort FileTypeMask = 0xf000;
@@ -334,8 +335,12 @@ internal static class WorkspaceFileSystem
 
     internal enum EntryKind { Missing, Directory, RegularFile, SymbolicLink, Other }
 
-    /// <summary>One entry's own metadata (never a symbolic link's target); <c>Executable</c> is the owner's execute bit.</summary>
-    internal readonly record struct EntryInfo(EntryKind Kind, long Size, long AllocatedBytes, bool Executable = false);
+    /// <summary>
+    /// One entry's own metadata (never a symbolic link's target); <c>Executable</c> is the owner's execute bit,
+    /// <c>LinkCount</c> the number of hard links to the inode.
+    /// </summary>
+    internal readonly record struct EntryInfo(EntryKind Kind, long Size, long AllocatedBytes, bool Executable = false,
+        long LinkCount = 1);
 
     /// <summary>Allocated bytes and entries beneath a tree; Truncated when the entry bound stopped the walk.</summary>
     internal readonly record struct TreeUsage(long AllocatedBytes, long Entries, bool Truncated);
@@ -398,7 +403,8 @@ internal static class WorkspaceFileSystem
         internal EntryInfo Inspect(string name)
         {
             ValidateEntryName(name);
-            if (Statx(_handle, name, AtSymlinkNoFollow, StatxType | StatxMode | StatxSize | StatxBlocks, out var metadata) != 0)
+            if (Statx(_handle, name, AtSymlinkNoFollow, StatxType | StatxMode | StatxSize | StatxBlocks | StatxNlink,
+                    out var metadata) != 0)
             {
                 var error = Marshal.GetLastPInvokeError();
                 if (error is ErrorNotFound or ErrorNotDirectory) return new(EntryKind.Missing, 0, 0);
@@ -415,7 +421,9 @@ internal static class WorkspaceFileSystem
             };
             var size = (metadata.Mask & StatxSize) != 0 ? checked((long)metadata.Size) : 0;
             var allocated = (metadata.Mask & StatxBlocks) != 0 ? checked((long)metadata.Blocks * 512) : size;
-            return new(kind, size, allocated, (metadata.Mask & StatxMode) != 0 && (metadata.Mode & OwnerExecute) != 0);
+            var links = (metadata.Mask & StatxNlink) != 0 ? metadata.Nlink : 1;
+            return new(kind, size, allocated, (metadata.Mask & StatxMode) != 0 && (metadata.Mode & OwnerExecute) != 0,
+                links);
         }
 
         // Removes an entry and everything beneath it on owned descriptors: directories are
@@ -455,6 +463,45 @@ internal static class WorkspaceFileSystem
             }
             Walk(this, name, 0);
             return new(bytes, Math.Min(entries, maximumEntries), truncated);
+        }
+
+        // Severs any hard link shared with a file outside this subtree, by copying each
+        // regular file whose link count is above one to a fresh inode and renaming it back.
+        // Plan mode makes a few runtime directories writable inside an otherwise read-only
+        // worktree; a link planted there in Build mode would otherwise let a plan-mode write
+        // reach a tracked worktree or git file (Landlock authorizes by path, not inode). The
+        // switch to plan already cancels the conversation's Build processes, so no writer races
+        // this. Links wholly inside the writable subtree are harmless but are still broken; the
+        // walk is bounded and a file too large to copy safely fails plan preparation closed.
+        internal void BreakSharedHardLinks(string name, long maximumEntries, long maximumFileBytes, int depth = 0)
+        {
+            if (--maximumEntries < 0) throw new IOException("Plan-writable tree exceeds the supported entry count.");
+            var info = Inspect(name);
+            if (info.Kind == EntryKind.Directory)
+            {
+                if (depth > MaximumTreeDepth) throw new IOException("Plan-writable tree exceeds the supported depth.");
+                using var child = OpenExistingDirectory(name);
+                foreach (var nested in child.EnumerateEntryNames().ToArray())
+                    child.BreakSharedHardLinks(nested, maximumEntries, maximumFileBytes, depth + 1);
+                return;
+            }
+            if (info.Kind != EntryKind.RegularFile || info.LinkCount <= 1) return;
+            if (info.Size > maximumFileBytes)
+                throw new IOException(
+                    $"A plan-writable file is a hard link larger than {maximumFileBytes} bytes and cannot be made private; no command was run.");
+            var temporaryName = $".{name}.harness-unlink-{Guid.NewGuid():N}";
+            try
+            {
+                using (var source = OpenFileForRead(name))
+                using (var copy = CreateNewFile(temporaryName))
+                    source.CopyTo(copy);
+                Publish(temporaryName, name, overwrite: true);
+            }
+            catch
+            {
+                TryDeleteFile(temporaryName);
+                throw;
+            }
         }
 
         internal string? ReadSymbolicLink(string name)
@@ -762,6 +809,7 @@ internal static class WorkspaceFileSystem
     private struct FileTypeMetadata
     {
         [FieldOffset(0)] internal uint Mask;
+        [FieldOffset(16)] internal uint Nlink;
         [FieldOffset(20)] internal uint Uid;
         [FieldOffset(28)] internal ushort Mode;
         [FieldOffset(40)] internal ulong Size;

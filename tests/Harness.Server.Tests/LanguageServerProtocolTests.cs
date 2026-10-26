@@ -157,6 +157,42 @@ public sealed class LanguageServerProtocolTests
     }
 
     [Fact]
+    public async Task AnErrorReplyWithANonNumericCodeFailsOnlyItsRequest()
+    {
+        await using var wire = new Wire((_, _) => null);
+        var token = TestContext.Current.CancellationToken;
+        var failed = wire.Connection.RequestAsync("textDocument/rename", null, TimeSpan.FromSeconds(10), token);
+        var request = await wire.ReceiveAsync();
+        await wire.SendAsync(new { jsonrpc = "2.0", id = request.GetProperty("id").GetInt64(), error = new { code = "x", message = "m" } });
+        Assert.Equal(0, (await Assert.ThrowsAsync<LspResponseException>(() => failed)).Code);
+        var next = wire.Connection.RequestAsync("textDocument/hover", null, TimeSpan.FromSeconds(10), token);
+        var nextRequest = await wire.ReceiveAsync();
+        await wire.SendAsync(new { jsonrpc = "2.0", id = nextRequest.GetProperty("id").GetInt64(), result = 2 });
+        Assert.Equal(2, (await next).GetInt32());
+        Assert.False(wire.Connection.Completion.IsCompleted);
+    }
+
+    [Theory]
+    [InlineData("/root/a\0b")]
+    [InlineData("file:///root/a%00b")]
+    public void ServerPathsWithNulAreNeverInsideTheRoot(string uri)
+    {
+        var decoded = uri.Replace("\\0", "\0", StringComparison.Ordinal);
+        Assert.Equal(decoded, LanguageUri.Key(decoded));
+        Assert.Null(LanguageUri.ToRelative(decoded, "/root"));
+    }
+
+    [Theory]
+    [InlineData(int.MaxValue, "utf-32", 4)]
+    [InlineData(int.MaxValue, "utf-16", 4)]
+    [InlineData(1, "utf-32", 2)]
+    public void ColumnsPastTheLineEndAreTheLineEnd(int character, string encoding, int expected)
+    {
+        Assert.Equal(expected, LanguagePositions.ToColumn("abc", character, encoding));
+        Assert.Equal(int.MaxValue, LanguagePositions.ToColumn(null, int.MaxValue, encoding));
+    }
+
+    [Fact]
     public async Task EndOfOutputFailsPendingAndLaterRequests()
     {
         await using var wire = new Wire((_, _) => null);

@@ -41,6 +41,16 @@ public sealed class GitIgnoreRulesTests : IDisposable
     [InlineData("Case", "case", false, null)]
     [InlineData("# comment", "# comment", false, null)]
     [InlineData("a***b", "axyb", false, true)]
+    [InlineData("[[:alpha:]]", "a", false, true)]
+    [InlineData("[[:alpha:]]", "1", false, null)]
+    [InlineData("[![:digit:]]x", "ax", false, true)]
+    [InlineData("[![:digit:]]x", "1x", false, null)]
+    [InlineData("[[:upper:][:digit:]_]*", "_tmp", false, true)]
+    [InlineData("[[:space:]]", " ", false, true)]
+    [InlineData("[[:nope:]]", "n", false, null)]
+    [InlineData("[[:]x", ":x", false, true)]
+    [InlineData("x\\", "x\\", false, null)]
+    [InlineData("x\\\\", "x\\", false, true)]
     public void SinglePatternDecisionsFollowGitSemantics(string pattern, string path, bool directory, bool? expected)
     {
         Assert.Equal(expected, GitIgnoreRules.Parse(pattern, "").Decide(path, directory));
@@ -132,6 +142,25 @@ public sealed class GitIgnoreRulesTests : IDisposable
 
         Assert.Equal("x", Assert.Single(result.Matches).Path);
         Assert.Contains(".gitignore file(s) could not be read", result.Warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task PatternsBeyondTheApplicableBoundAreReportedAndNotApplied()
+    {
+        // Every entry is checked against every pattern of its directory chain; the bound keeps a
+        // hostile .gitignore from making one scan cost minutes.
+        Write(".gitignore", "x\n");
+        Write("pkg/.gitignore", string.Concat(Enumerable.Range(0, GitIgnoreRules.MaxApplicablePatterns).Select(index => $"*q{index}z\n")));
+        Write("pkg/x", "needle\n");
+        Write("pkg/y", "needle\n");
+
+        var result = await Search(new("needle", ".", null, false, true, false, 50));
+
+        // The root file still applies; the nested one, which would exceed the bound, does not.
+        Assert.Equal("pkg/y", Assert.Single(result.Matches).Path);
+        Assert.Contains(".gitignore file(s) could not be read", result.Warning, StringComparison.Ordinal);
+        Assert.Equal(GitIgnoreRules.MaxApplicablePatterns,
+            GitIgnoreRules.Parse(string.Concat(Enumerable.Repeat("a\n", GitIgnoreRules.MaxApplicablePatterns)), "").PatternCount);
     }
 
     [Fact]

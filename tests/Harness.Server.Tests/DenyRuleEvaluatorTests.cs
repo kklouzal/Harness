@@ -136,7 +136,7 @@ public sealed class DenyRuleEvaluatorTests
         DenyRule[] rules = [Shell(DenyRuleScope.Global, DenyRuleEffect.Deny, "git push *")];
         // A literal basename decides; a partly known basename could match.
         Assert.False(Assert.Single(Evaluate(rules, "\"$tools/git\" push origin").Denials).Uncertain);
-        Assert.True(Assert.Single(Evaluate(rules, "\"$x\"it push origin").Denials).Uncertain);
+        Assert.True(Assert.Single(Evaluate(rules, "\"$x\"git push origin").Denials).Uncertain);
         Assert.Empty(Evaluate(rules, "\"$dir/proof-lifecycle\" push").Denials);
         Assert.Empty(Evaluate(rules, "\"$dir/proof-lifecycle\" --run").Analysis!.Opaque);
         // A propagated literal name is a definite match.
@@ -144,6 +144,34 @@ public sealed class DenyRuleEvaluatorTests
         // Bound parameters let the rule see the wrapped command.
         Assert.Single(Evaluate(rules, "run() { \"$@\"; }; run git push --force").Denials);
         Assert.Empty(Evaluate(rules, "run() { \"$@\"; }; run git status").Denials);
+    }
+
+    [Fact]
+    public void UnquotedGlobsAndBracesInACommandNameAreOpaque()
+    {
+        DenyRule[] rules = [Shell(DenyRuleScope.Global, DenyRuleEffect.Deny, "git push *")];
+        // An unquoted glob in the command name expands before running, so the real program cannot be
+        // read: deny by default rather than treating the literal 'git*' text as a non-match.
+        foreach (var command in new[] { "git* push origin", "rm* -rf", "*sh script" })
+            Assert.Contains(Evaluate(rules, command).Analysis!.Opaque,
+                opaque => opaque.Construct == "command name with a glob or brace");
+        // '?', '[' and '{' command names do not parse in bash; they are denied as opaque anyway.
+        foreach (var command in new[] { "g?t push origin", "[g]it push origin", "{git,hg} push origin" })
+            Assert.NotEmpty(Evaluate(rules, command).Analysis!.Opaque);
+        // A quoted name is literal and does not expand, so a non-match stays a non-match.
+        Assert.Empty(Evaluate(rules, "'git*' push origin").Denials);
+        Assert.Empty(Evaluate(rules, "'git*' push origin").Analysis!.Opaque);
+    }
+
+    [Fact]
+    public void RunTimePathOperandsArePossibleMatchesOfPathRules()
+    {
+        DenyRule[] rules = [Rule(DenyRuleScope.Global, DenyRuleKind.Path, DenyRuleEffect.Deny, ".env*", PathAccess.Read)];
+        // A fully run-time operand could name a denied path.
+        Assert.True(Assert.Single(Evaluate(rules, "cat \"$f\"").Denials).Uncertain);
+        Assert.True(Assert.Single(Evaluate(rules, "f=.env; cat \"$dir/$f\"").Denials).Uncertain);
+        // An unrelated literal operand is not a match.
+        Assert.Empty(Evaluate(rules, "cat README.md").Denials);
     }
 
     [Fact]
@@ -181,6 +209,60 @@ public sealed class DenyRuleEvaluatorTests
         var denial = Assert.Single(evaluation.Denials);
         Assert.Equal("git push origin main", denial.Subject);
         Assert.Contains("script run by path 'release.sh'", denial.Construct, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("regular")]
+    [InlineData("missing")]
+    [InlineData("link_inside")]
+    [InlineData("link_outside")]
+    public void TheProjectRulesFileIsReadOnlyAsARegularFileInsideTheRoot(string layout)
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Confined reads use openat2.");
+        var directory = Directory.CreateTempSubdirectory("harness-rules-file-");
+        try
+        {
+            var root = Path.Combine(directory.FullName, "root");
+            Directory.CreateDirectory(Path.Combine(root, ".harness"));
+            const string valid = "{\"version\":1,\"rules\":[{\"effect\":\"deny\",\"kind\":\"tool\",\"pattern\":\"exec\"}]}";
+            var rulesPath = Path.Combine(root, ProjectRulesFile.RelativePath);
+            switch (layout)
+            {
+                case "regular":
+                    File.WriteAllText(rulesPath, valid);
+                    break;
+                case "link_inside":
+                    File.WriteAllText(Path.Combine(root, "rules.json"), valid);
+                    File.CreateSymbolicLink(rulesPath, "../rules.json");
+                    break;
+                case "link_outside":
+                    var outside = Path.Combine(directory.FullName, "outside.json");
+                    File.WriteAllText(outside, valid);
+                    File.CreateSymbolicLink(rulesPath, outside);
+                    break;
+            }
+            var rules = DenyRuleToolPolicy.ReadProjectRulesFile(root, Guid.NewGuid(), out var error);
+            switch (layout)
+            {
+                case "regular":
+                    Assert.Null(error);
+                    Assert.Single(rules!);
+                    break;
+                case "missing":
+                    Assert.Null(error);
+                    Assert.Null(rules);
+                    break;
+                default:
+                    // A link fails closed instead of silently dropping (or following) the project's rules.
+                    Assert.Null(rules);
+                    Assert.Contains("not a symbolic link", error, StringComparison.Ordinal);
+                    break;
+            }
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
     }
 
     [Fact]

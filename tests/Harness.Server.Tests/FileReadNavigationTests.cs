@@ -103,6 +103,22 @@ public sealed class FileReadNavigationTests : IDisposable
     }
 
     [Fact]
+    public async Task PathsHiddenByReadDenyRulesAreNeverSuggested()
+    {
+        Write("secrets/api.key", "x");
+        Write("public/api.key", "x");
+        Assert.True(FileTools.TryParseReadArguments("""{"path":"secret/api.key"}""", out var parsed, out var error), error);
+
+        var open = await FileTools.ReadAsync(parsed!, _workspace);
+        Assert.Contains("secrets/api.key", open.Suggestions!);
+
+        var hidden = await FileTools.ReadAsync(parsed!, _workspace,
+            hiddenPath: path => path.StartsWith("secrets/", StringComparison.Ordinal));
+        Assert.Equal(new[] { "public/api.key" }, hidden.Suggestions);
+        Assert.DoesNotContain("secrets/", hidden.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public async Task SuggestionsAreLimitedAndNeverFollowSymbolicLinks()
     {
         foreach (var directory in new[] { "a", "b", "c", "d" }) Write($"{directory}/config.json", "{}");

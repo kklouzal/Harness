@@ -261,7 +261,7 @@ canonical Harness Service. A different owner is a hard stop:
 )
 ```
 
-Create the host directories on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, `install -d -m 0700 /srv/harness/claude`, `install -d -m 0700 /srv/harness/channels`, `install -d -m 0700 /srv/harness/web-search`, `install -d -m 0700 /srv/harness/storage-credentials`, and `install -d -m 0755 /srv/harness/tools`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Keep the Codex, Claude, channel-state and web-search directories private and back them up as credential-bearing state. Existing deployments that already have the Claude volume apply only the two updated Deployments and preserve all five PV/PVC specs, identities and bindings. Add the Claude PV/PVC only when that claim is absent. For an existing five-volume deployment, prepare and review the two Deployment objects before applying:
+Create the host directories on `k8s-cp-01` as root (`install -d -m 1770 -g 1654 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, `install -d -m 0700 /srv/harness/claude`, `install -d -m 0700 /srv/harness/channels`, `install -d -m 0700 /srv/harness/web-search`, `install -d -m 0700 /srv/harness/storage-credentials`, and `install -d -m 0755 /srv/harness/tools`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image, except that the workspace root stays `root:1654` mode `1770` (see [Remote storage](../../docs/remote-storage.md), "Workspace layout"). Keep the Codex, Claude, channel-state and web-search directories private and back them up as credential-bearing state. Existing deployments that already have the Claude volume apply only the two updated Deployments and preserve all five PV/PVC specs, identities and bindings. Add the Claude PV/PVC only when that claim is absent. For an existing five-volume deployment, prepare and review the two Deployment objects before applying:
 
 ```bash
 # Use the reviewed release file containing exactly the server and web Deployments.
@@ -312,7 +312,11 @@ uses `Recreate`, so schedule it: it interrupts live voice sessions):
    `kubectl apply -f deploy/kubernetes/storage-helper.yaml` and
    `kubectl -n harness-storage rollout status daemonset/harness-storage-helper --timeout=2m`.
    On the node, `ls -l /run/harness-storage` must show `helper.sock` (`0660 root:1654`) and `token`
-   (`0640 root:1654`).
+   (`0640 root:1654`). The helper takes ownership of `/srv/harness/workspaces` and its `projects`
+   directory at start: both become `root:1654` mode `1770` (`stat -c '%a %U:%G'` shows
+   `1770 root:1654`; the server's init container sets the same on the workspace root), which
+   [Remote storage](../../docs/remote-storage.md) explains. Existing agent workspaces and local
+   projects keep their `1654` ownership.
 5. Apply the reviewed server Deployment (this is the one restart), then
    `kubectl -n harness rollout status deployment/harness-server --timeout=5m` and the health checks
    from [Build, distribute, and deploy](#build-distribute-and-deploy).

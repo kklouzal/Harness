@@ -148,6 +148,89 @@ public sealed class ProjectStorageTests : IDisposable
     }
 
     [Fact]
+    public async Task OneFailingProjectDoesNotEndTheMonitorPassForTheOthers()
+    {
+        var broken = Guid.NewGuid();
+        // For example an unreadable credential file or settings that no longer validate.
+        _helper.StatusThrows = project => project == broken ? new InvalidOperationException("The stored credential is corrupt.") : null;
+        await _storage.MonitorAsync([new(broken, Nfs), new(_project, Nfs)], TestContext.Current.CancellationToken);
+
+        Assert.True(_storage.GetStatus(_project).IsOnline);
+        var failed = _storage.GetStatus(broken);
+        Assert.Equal(ProjectStorageStatus.Offline, failed.State);
+        Assert.Contains("credential is corrupt", failed.Reason, StringComparison.Ordinal);
+
+        var missing = Guid.NewGuid(); // An SMB project without its credential: validation fails in the pass.
+        _helper.StatusThrows = null;
+        _helper.Mounted = false;
+        await _storage.MonitorAsync([new(missing, Smb)], TestContext.Current.CancellationToken);
+        Assert.Contains("could not check or mount", _storage.GetStatus(missing).Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AProjectWithUnreadableStoredSettingsIsOfflineWithItsReasonAndOthersStillMount()
+    {
+        var damaged = Guid.NewGuid();
+        _helper.Mounted = false;
+        // The fake helper's mount state is shared by all projects, so each pass names one project.
+        await _storage.MonitorAsync([new(damaged, null, "'$.kind' is not a string")], TestContext.Current.CancellationToken);
+        var status = _storage.GetStatus(damaged);
+        Assert.Equal(ProjectStorageStatus.Offline, status.State);
+        Assert.Contains("stored storage settings could not be read", status.Reason, StringComparison.Ordinal);
+        Assert.Contains("'$.kind' is not a string", status.Reason, StringComparison.Ordinal);
+        Assert.Equal(0, _helper.Mounts);
+
+        await _storage.MonitorAsync([new(_project, Nfs)], TestContext.Current.CancellationToken);
+        Assert.Equal(1, _helper.Mounts);
+        Assert.True(_storage.GetStatus(_project).IsOnline);
+    }
+
+    [Fact]
+    public async Task AProjectWhoseMountPointIsBeingRemovedIsNotRemountedByAStalePass()
+    {
+        var source = new ListedSource([new(_project, Nfs)]);
+        var storage = new ProjectStorage(_helper, _credentials,
+            new(StorageHelperProtocol.DefaultSocketPath, StorageHelperProtocol.DefaultTokenPath, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)),
+            _clock, NullLogger<ProjectStorage>.Instance, source);
+        var listed = new[] { new RemoteProject(_project, Nfs) };
+        await storage.MonitorAsync(listed, TestContext.Current.CancellationToken);
+        Assert.Equal(1, _helper.Mounts);
+
+        // Deletion unmounts inside its transaction; a pass that listed the project before the commit runs after it.
+        await storage.UnmountAsync(_project, removeMountPoint: true, TestContext.Current.CancellationToken);
+        await storage.MonitorAsync(listed, TestContext.Current.CancellationToken);
+        Assert.Equal(1, _helper.Mounts);
+        Assert.Contains("being deleted", storage.GetStatus(_project).Reason, StringComparison.Ordinal);
+
+        // A deletion that was refused or rolled back leaves the project, which is mounted again after the hold.
+        _clock.Advance(ProjectStorage.RetirementHold + TimeSpan.FromSeconds(1));
+        await storage.MonitorAsync(listed, TestContext.Current.CancellationToken);
+        Assert.Equal(2, _helper.Mounts);
+        Assert.True(storage.GetStatus(_project).IsOnline);
+    }
+
+    [Fact]
+    public async Task ConcurrentRequestsShareOneProbeAndARunningEarlierProbeIsNotOffline()
+    {
+        await _storage.EnsureMountedAsync(_project, Nfs, TestContext.Current.CancellationToken);
+        _clock.Advance(TimeSpan.FromSeconds(21));
+        _helper.ProbeRelease = new TaskCompletionSource();
+        var first = _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken);
+        var second = _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken);
+        _helper.ProbeRelease.SetResult();
+        Assert.True(await first);
+        Assert.True(await second);
+        Assert.Equal(1, _helper.Probes);
+
+        // The helper reports an earlier probe still running: no new fact, the known state stands.
+        _helper.ProbeRelease = null;
+        _helper.EarlierProbeRunning = true;
+        _clock.Advance(TimeSpan.FromSeconds(21));
+        await _storage.RequireAvailableAsync(_project, TestContext.Current.CancellationToken);
+        Assert.True(_storage.GetStatus(_project).IsOnline);
+    }
+
+    [Fact]
     public async Task UnmountForgetsTheProjectWhenItsMountPointIsRemoved()
     {
         await _storage.EnsureMountedAsync(_project, Nfs, TestContext.Current.CancellationToken);
@@ -345,6 +428,9 @@ public sealed class ProjectStorageTests : IDisposable
         internal int ForcedUnmounts;
         internal StorageHelperException? MountFailure;
         internal StorageHelperException? StatusFailure;
+        internal Func<Guid, Exception?>? StatusThrows;
+        internal TaskCompletionSource? ProbeRelease;
+        internal bool EarlierProbeRunning;
         internal SmbCredential? LastCredential;
         private string? _source;
 
@@ -359,11 +445,16 @@ public sealed class ProjectStorageTests : IDisposable
             return Task.FromResult(Status(projectId, probed: true));
         }
 
-        public Task<StorageMountStatus> GetStatusAsync(Guid projectId, bool probe, CancellationToken cancellationToken)
+        public async Task<StorageMountStatus> GetStatusAsync(Guid projectId, bool probe, CancellationToken cancellationToken)
         {
             if (StatusFailure is not null) throw StatusFailure;
-            if (probe) Probes++;
-            return Task.FromResult(Status(projectId, probe));
+            if (StatusThrows?.Invoke(projectId) is { } failure) throw failure;
+            if (probe) Interlocked.Increment(ref Probes);
+            if (ProbeRelease is { } release) await release.Task.WaitAsync(cancellationToken);
+            var status = Status(projectId, probe);
+            return EarlierProbeRunning && status.Mounted
+                ? status with { Responsive = null, Detail = "A previous probe of this share is still running." }
+                : status;
         }
 
         public Task<StorageMountList> ListAsync(CancellationToken cancellationToken) => throw new NotSupportedException();

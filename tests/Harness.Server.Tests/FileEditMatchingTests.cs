@@ -106,6 +106,40 @@ public sealed class FileEditMatchingTests : IDisposable
     }
 
     [Fact]
+    public async Task ALineEndMatchIsFoundWithoutRejectingEveryEarlierCandidate()
+    {
+        // Every offset of the long run matches the trimmed old_text, but only the last one ends a
+        // line. Rejecting candidates one by one took tens of seconds here (O(file × old_text)).
+        var run = new string('a', 2_000_000);
+        await File.WriteAllBytesAsync(Path("long.txt"), Bytes(run + "\nend\n"));
+        var started = System.Diagnostics.Stopwatch.StartNew();
+
+        var result = await Edit("long.txt", new string('a', 20_000) + " ", "b");
+
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(5), $"matching took {started.Elapsed}");
+        Assert.Equal(("success", "trailing_whitespace"), (result.Outcome, result.Match));
+        Assert.Equal(Bytes(new string('a', 2_000_000 - 20_000) + "b\nend\n"), await File.ReadAllBytesAsync(Path("long.txt")));
+    }
+
+    [Fact]
+    public void MatchingObservesCancellation()
+    {
+        using var cancelled = new CancellationTokenSource();
+        cancelled.Cancel();
+        Assert.Throws<OperationCanceledException>(() => FileEditMatcher.Find("foo  \nbar\n", "foo \nbar", cancelled.Token));
+    }
+
+    [Theory]
+    [InlineData("x foo\tbar\nfoo", "foo ", 10)]
+    [InlineData("foo\nfoo\tbar\n", "foo ", 0)]
+    public void ALineEndMatchMayEndTheTextOrALine(string text, string oldText, int start)
+    {
+        var match = FileEditMatcher.Find(text, oldText);
+        Assert.Equal((FileEditMatcher.Outcome.Unique, FileEditMatcher.Tier.TrailingWhitespace, start),
+            (match.Outcome, match.Tier, match.Start));
+    }
+
+    [Fact]
     public async Task InteriorWhitespaceAndIndentationAreStillNeverMatched()
     {
         await File.WriteAllBytesAsync(Path("i.py"), Bytes("if x:\n        y()\n"));

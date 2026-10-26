@@ -39,7 +39,9 @@ internal sealed class StorageHelperClient : IStorageHelper, IDisposable
 {
     internal static readonly TimeSpan MountDeadline = TimeSpan.FromSeconds(75);
     internal static readonly TimeSpan StatusDeadline = TimeSpan.FromSeconds(20);
-    internal static readonly TimeSpan UnmountDeadline = TimeSpan.FromSeconds(45);
+    // The helper's worst unmount: a normal unmount and four forced detaches of stacked mounts,
+    // each a 10 s child plus its 2 s kill grace (60 s), so the server never abandons one mid-way.
+    internal static readonly TimeSpan UnmountDeadline = TimeSpan.FromSeconds(75);
     internal static readonly TimeSpan CompatibilityDeadline = TimeSpan.FromSeconds(50);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {

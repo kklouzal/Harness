@@ -605,8 +605,24 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         var projects = new List<RemoteProject>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            projects.Add(new(reader.GetGuid(0), JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(reader.GetString(1), StorageJson)!));
+            projects.Add(ReadRemoteProject(reader.GetGuid(0), reader.GetString(1)));
         return projects;
+    }
+
+    // One unreadable row is that project's problem only (ProjectStorage reports it offline with the
+    // reason); it must not fail the listing every other project's monitoring depends on.
+    private static RemoteProject ReadRemoteProject(Guid projectId, string settings)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(settings, StorageJson) is { } parsed
+                ? new(projectId, parsed)
+                : new(projectId, null, "the stored settings are empty");
+        }
+        catch (JsonException failure)
+        {
+            return new(projectId, null, TextBounds.BoundDiagnostic(failure.Message, 200));
+        }
     }
 
     public async Task<RemoteProject?> FindAsync(Guid projectId, CancellationToken cancellationToken)
@@ -616,7 +632,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             "SELECT storage_settings::text FROM projects WHERE id = @id AND storage_kind <> 'local';", connection);
         command.Parameters.AddWithValue("id", projectId);
         return await command.ExecuteScalarAsync(cancellationToken) is string settings
-            ? new(projectId, JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(settings, StorageJson)!)
+            ? ReadRemoteProject(projectId, settings)
             : null;
     }
 

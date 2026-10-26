@@ -194,7 +194,7 @@ internal sealed class CodingService(
             if (projectStorage is null || storageCredentials is null)
                 throw new InvalidOperationException("Remote project storage is unavailable in this server.");
             // Field-level errors before anything is created (the helper re-validates the same grammar).
-            RemoteStorageValidation.Validate(storage, storageCredential);
+            RemoteStorageValidation.Validate(storage, storageCredential, projectStorage.DeniedNetworks);
         }
         var setupAgent = importAgentId ?? defaultAgentId ?? await AnyAgentAsync(ownerUserId, cancellationToken)
             ?? throw new CodingConflictException("Create an agent before creating a coding project.");

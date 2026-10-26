@@ -880,18 +880,20 @@ internal static class FileTools
         ReadFileArguments arguments,
         string workspace,
         CancellationToken cancellationToken = default,
-        Func<Task>? beforeMetadata = null)
+        Func<Task>? beforeMetadata = null,
+        Func<string, bool>? hiddenPath = null)
     {
         var mappedPath = WorkspacePathNormalization.Normalize(arguments.Path, workspace, out var pathNote);
         if (pathNote is not null)
         {
-            var mapped = await ReadAsync(arguments with { Path = mappedPath }, workspace, cancellationToken, beforeMetadata);
+            var mapped = await ReadAsync(arguments with { Path = mappedPath }, workspace, cancellationToken, beforeMetadata,
+                hiddenPath);
             return mapped with { Note = pathNote };
         }
         if (!TryResolveFile(arguments.Path, workspace, out _, out var code, out var message))
         {
             if (code != "not_found") return ReadError(arguments, code!, message!);
-            var suggestions = SuggestPaths(arguments.Path, workspace, cancellationToken);
+            var suggestions = SuggestPaths(arguments.Path, workspace, hiddenPath, cancellationToken);
             return ReadError(arguments, code, suggestions.Count == 0
                 ? "File does not exist; use file_list or file_search to find the right path."
                 : $"File does not exist. Did you mean {string.Join(", ", suggestions)}? Otherwise use file_list " +
@@ -1132,7 +1134,8 @@ internal static class FileTools
                     "retry with the new sha256 if the edit still applies.");
             }
             var failure = ApplyEdits(
-                arguments, currentText, currentBytes.Length, currentHash, strategy, staleRevision, out var applied);
+                arguments, currentText, currentBytes.Length, currentHash, strategy, staleRevision, cancellationToken,
+                out var applied);
             if (failure is not null) return failure;
             var outcomes = applied!.Outcomes;
             if (string.Equals(applied.Content, currentText, StringComparison.Ordinal))
@@ -1248,6 +1251,7 @@ internal static class FileTools
         string currentHash,
         string strategy,
         bool staleRevision,
+        CancellationToken cancellationToken,
         out AppliedEdits? applied)
     {
         applied = null;
@@ -1309,7 +1313,7 @@ internal static class FileTools
                 continue;
             }
 
-            var match = FileEditMatcher.Find(working, edit.OldText);
+            var match = FileEditMatcher.Find(working, edit.OldText, cancellationToken);
             if (match.Outcome == FileEditMatcher.Outcome.Missing)
                 return Conflict("missing_match",
                     $"{label}old_text was not found exactly, nor as a unique line-ending, typographic or " +
@@ -1668,9 +1672,9 @@ internal static class FileTools
     // close names (edit distance), nearer the requested directory first. The scan starts at
     // the nearest existing ancestor directory, shares the bounded traversal of file_search
     // (no symlinks, .gitignore honoured, hidden entries only when the request names one) and
-    // never leaves the workspace.
+    // never leaves the workspace. Paths hidden by read deny rules are never suggested.
     private static IReadOnlyList<string> SuggestPaths(
-        string relativePath, string workspace, CancellationToken cancellationToken)
+        string relativePath, string workspace, Func<string, bool>? hiddenPath, CancellationToken cancellationToken)
     {
         var requested = NormalizeRelativePath(relativePath).Trim('/');
         var segments = requested.Split('/', StringSplitOptions.RemoveEmptyEntries);
@@ -1701,7 +1705,7 @@ internal static class FileTools
                          root, workspace, recursive: true, includeHidden, new WorkspaceScanState(),
                          cancellationToken, breadthFirst: true, respectIgnores: true))
             {
-                if (entry.Type != "file") continue;
+                if (entry.Type != "file" || hiddenPath?.Invoke(entry.WorkspaceRelativePath) == true) continue;
                 int rank;
                 var distance = 0;
                 if (string.Equals(entry.WorkspaceRelativePath, requested, StringComparison.OrdinalIgnoreCase)) rank = 0;
@@ -2048,8 +2052,13 @@ internal static class FileTools
                 if (entries.Any(entry => entry is { Name: GitIgnoreRules.FileName, Type: "file" }))
                     scope = LoadIgnoreScope(scope, workspaceRelativeDirectory);
                 // git never treats a .git directory (or gitdir file) as worktree content.
-                var kept = entries.Where(entry => entry.Name != ".git"
-                    && scope?.IsIgnored(entry.WorkspaceRelativePath, entry.Type == "directory") != true).ToList();
+                var kept = new List<WorkspaceEntry>(entries.Count);
+                foreach (var entry in entries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (entry.Name != ".git" && scope?.IsIgnored(entry.WorkspaceRelativePath, entry.Type == "directory") != true)
+                        kept.Add(entry);
+                }
                 state.IgnoredEntries += entries.Count - kept.Count;
                 entries = kept;
             }
@@ -2089,14 +2098,19 @@ internal static class FileTools
         {
             var rules = GitIgnoreRules.TryLoad(workspace, directory, MaxIgnoreBytes - state.IgnoreBytes, out var read);
             state.IgnoreBytes += read;
-            if (rules is not null) return new IgnoreScope(parent, rules);
+            // Each entry is checked against every pattern of its directory chain, so the chain's
+            // pattern count (not only its bytes) bounds the work per entry.
+            var patterns = (parent?.Patterns ?? 0) + (rules?.PatternCount ?? 0);
+            if (rules is not null && patterns <= GitIgnoreRules.MaxApplicablePatterns)
+                return new IgnoreScope(parent, rules, patterns);
             state.UnappliedIgnoreFiles++;
             return parent;
         }
     }
 
     // Applies the deepest .gitignore that decides first, as git does.
-    private sealed record IgnoreScope(IgnoreScope? Parent, GitIgnoreRules Rules)
+    // Patterns: the chain's total pattern count (GitIgnoreRules.MaxApplicablePatterns).
+    private sealed record IgnoreScope(IgnoreScope? Parent, GitIgnoreRules Rules, int Patterns)
     {
         internal bool IsIgnored(string workspaceRelativePath, bool isDirectory)
         {

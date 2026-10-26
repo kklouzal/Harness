@@ -60,9 +60,9 @@ internal static class FileEditMatcher
         _ => "when line endings, typographic characters and trailing whitespace are ignored"
     };
 
-    internal static Match Find(string text, string oldText)
+    internal static Match Find(string text, string oldText, CancellationToken cancellationToken = default)
     {
-        var exact = Candidates(text, oldText, null, false);
+        var exact = Candidates(text, oldText, null, false, cancellationToken);
         if (exact.Count == 1)
             return new(Outcome.Unique, Tier.Exact, exact.First, exact.First + oldText.Length, 1, exact.Lines, 1);
         if (exact.Count > 1) return new(Outcome.Ambiguous, Tier.Exact, 0, 0, exact.Count, exact.Lines, exact.Listed);
@@ -80,7 +80,7 @@ internal static class FileEditMatcher
             // otherwise "foo  " could replace the "foo" in "foo bar".
             var endAtLineEnd = tier == Tier.TrailingWhitespace
                 && oldText.Length > 0 && IsHorizontalSpace(View.MapTypographic(oldText[^1]));
-            var found = Candidates(textView.Text, oldView.Text, textView, endAtLineEnd);
+            var found = Candidates(textView.Text, oldView.Text, textView, endAtLineEnd, cancellationToken);
             if (found.Count > 1) return new(Outcome.Ambiguous, tier, 0, 0, found.Count, found.Lines, found.Listed);
             if (found.Count == 0) continue;
             var (start, end) = textView.MapToOriginal(text, found.First, found.First + oldView.Text.Length);
@@ -149,7 +149,11 @@ internal static class FileEditMatcher
     private readonly record struct CandidateSet(int Count, int First, IReadOnlyList<int> Lines, int Listed);
 
     // Overlapping candidates, as an exact unique match requires: "aa" occurs twice in "aaa".
-    private static CandidateSet Candidates(string text, string needle, View? view, bool endAtLineEnd)
+    // A match that must end a line is searched with its line break (and once at the end of the
+    // text), so IndexOf never returns a candidate that is then rejected for its end: rejecting
+    // candidates one by one costs O(text × old_text) work that the match cap does not bound.
+    private static CandidateSet Candidates(string text, string needle, View? view, bool endAtLineEnd,
+        CancellationToken cancellationToken)
     {
         var count = 0;
         var listed = 0;
@@ -158,14 +162,21 @@ internal static class FileEditMatcher
         var line = 1;
         var lineOffset = 0;
         var offset = 0;
+        var search = endAtLineEnd ? needle + "\n" : needle;
+        var atEnd = endAtLineEnd && text.EndsWith(needle, StringComparison.Ordinal) ? text.Length - needle.Length : -1;
         while (count < MaxCountedMatches && offset <= text.Length - needle.Length)
         {
-            var at = text.IndexOf(needle, offset, StringComparison.Ordinal);
-            if (at < 0) break;
+            cancellationToken.ThrowIfCancellationRequested();
+            var at = offset <= text.Length - search.Length ? text.IndexOf(search, offset, StringComparison.Ordinal) : -1;
+            if (at < 0)
+            {
+                // The only remaining candidate of a line-ending match is the one ending the text.
+                if (atEnd < offset) break;
+                at = atEnd;
+            }
             offset = at + 1;
             var end = at + needle.Length;
             if (view is not null && !view.IsBoundary(at, end)) continue;
-            if (endAtLineEnd && end < text.Length && text[end] != '\n') continue;
             count++;
             if (first < 0) first = at;
             if (lines.Count < MaxListedLines)

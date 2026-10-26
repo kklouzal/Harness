@@ -45,8 +45,11 @@ spec:
             - pipefail
             - -c
             - |
-              chown 1654:1654 /var/lib/harness/workspaces
-              chmod 0750 /var/lib/harness/workspaces
+              # Root-owned, group 1654, sticky (docs/remote-storage.md "Workspace layout"):
+              # the workspace user creates and removes its own entries but cannot rename
+              # the storage helper's root-owned projects directory or mount points.
+              chown 0:1654 /var/lib/harness/workspaces
+              chmod 1770 /var/lib/harness/workspaces
               chown 1654:1654 /var/lib/harness/codex
               chmod 0700 /var/lib/harness/codex
               chown 1654:1654 /var/lib/harness/claude
@@ -245,6 +248,10 @@ spec:
               value: /run/harness-storage/token
             - name: ProjectStorage__CredentialPath
               value: /var/lib/harness/storage-credentials
+            # This cluster's pod (--cluster-cidr) and service (--service-cluster-ip-range) networks;
+            # must equal the storage helper's HARNESS_STORAGE_DENIED_NETWORKS (docs/remote-storage.md).
+            - name: ProjectStorage__DeniedNetworks
+              value: 172.16.64.0/18,10.96.0.0/12
             - name: CODEX_HOME
               value: /var/lib/harness/codex
             - name: Codex__ExecutablePath

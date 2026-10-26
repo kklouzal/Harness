@@ -101,6 +101,69 @@ public sealed class RemoteStorageValidationTests
     public void InvalidServersAreRefused(string server) =>
         Assert.Equal("server", FieldOf(() => RemoteStorageValidation.Validate(Nfs(server: server), null)));
 
+    [Theory]
+    [InlineData("127.0.0.1", "loopback")]
+    [InlineData("127.8.9.10", "loopback")]
+    [InlineData("::1", "loopback")]
+    [InlineData("::ffff:127.0.0.1", "loopback")]
+    [InlineData("169.254.169.254", "link-local")]
+    [InlineData("fe80::1", "link-local")]
+    [InlineData("0.0.0.0", "unspecified")]
+    [InlineData("0.1.2.3", "unspecified")]
+    [InlineData("::", "unspecified")]
+    [InlineData("224.0.0.1", "multicast")]
+    [InlineData("ff02::1", "multicast")]
+    [InlineData("255.255.255.255", "broadcast")]
+    [InlineData("172.16.64.10", "172.16.64.0/18")]
+    [InlineData("172.16.127.255", "172.16.64.0/18")]
+    [InlineData("10.96.0.1", "10.96.0.0/12")]
+    [InlineData("10.111.255.1", "10.96.0.0/12")]
+    public void NodeLocalAndClusterAddressesAreRefusedWithTheirReason(string server, string reason)
+    {
+        var refused = Assert.Throws<RemoteStorageValidationException>(() => RemoteStorageValidation.Validate(Nfs(server: server), null));
+        Assert.Equal("server", refused.Field);
+        Assert.Contains(reason, refused.Message);
+    }
+
+    [Theory]
+    [InlineData("192.168.1.10")]
+    [InlineData("10.0.0.5")]
+    [InlineData("172.16.8.20")]
+    [InlineData("172.16.128.1")]
+    [InlineData("10.95.255.255")]
+    [InlineData("fd12::5")]
+    [InlineData("nas.lan")]
+    public void LanAddressesAndHostnamesPassTheSharedCheck(string server) =>
+        Assert.Equal("nfs4", RemoteStorageValidation.Validate(Nfs(server: server), null).FileSystemType);
+
+    [Fact]
+    public void TheDeniedNetworksAreConfigurable()
+    {
+        var custom = RemoteStorageAddressPolicy.ParseNetworks("192.168.10.0/24, 10.200.0.0/16", "test");
+        Assert.Equal(["192.168.10.0/24", "10.200.0.0/16"], custom.Select(network => network.ToString()));
+        Assert.Equal("server", FieldOf(() => RemoteStorageValidation.Validate(Nfs(server: "192.168.10.9"), null, custom)));
+        // The default cluster ranges no longer apply, the fixed refusals still do.
+        Assert.Equal("nfs4", RemoteStorageValidation.Validate(Nfs(server: "10.96.0.1"), null, custom).FileSystemType);
+        Assert.Equal("server", FieldOf(() => RemoteStorageValidation.Validate(Nfs(server: "127.0.0.1"), null, [])));
+
+        Assert.Same(RemoteStorageAddressPolicy.DefaultDeniedNetworks, RemoteStorageAddressPolicy.ParseNetworks(null, "test"));
+        Assert.Same(RemoteStorageAddressPolicy.DefaultDeniedNetworks, RemoteStorageAddressPolicy.ParseNetworks("  ", "test"));
+        Assert.Empty(RemoteStorageAddressPolicy.ParseNetworks("none", "test"));
+        Assert.Throws<InvalidOperationException>(() => RemoteStorageAddressPolicy.ParseNetworks("10.96.0.1/12", "test"));
+        Assert.Throws<InvalidOperationException>(() => RemoteStorageAddressPolicy.ParseNetworks("not-a-network", "test"));
+    }
+
+    [Fact]
+    public void SourcesCanNameTheServerByAValidatedAddress()
+    {
+        var nfs = RemoteStorageValidation.Validate(Nfs(server: "nas.lan"), null);
+        Assert.Null(nfs.ServerAddress);
+        Assert.Equal("192.168.10.5:/srv/exports/code", nfs.SourceFor(System.Net.IPAddress.Parse("192.168.10.5")));
+        Assert.Equal("[fd12::5]:/srv/exports/code", nfs.SourceFor(System.Net.IPAddress.Parse("fd12::5")));
+        Assert.Equal(System.Net.IPAddress.Parse("192.168.1.10"),
+            RemoteStorageValidation.Validate(Nfs(server: "192.168.1.10"), null).ServerAddress);
+    }
+
     [Fact]
     public void OverlongHostnamesAndLabelsAreRefused()
     {

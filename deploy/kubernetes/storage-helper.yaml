@@ -78,6 +78,11 @@ spec:
               value: /run/harness-storage/token
             - name: HARNESS_STORAGE_CREDENTIAL_DIRECTORY
               value: /run/harness-storage-helper/credentials
+            # Share servers are refused in these networks (this cluster's pod and service CIDRs),
+            # besides loopback, link-local, unspecified, multicast and broadcast; must equal the
+            # server's ProjectStorage__DeniedNetworks (docs/remote-storage.md "Server addresses").
+            - name: HARNESS_STORAGE_DENIED_NETWORKS
+              value: 172.16.64.0/18,10.96.0.0/12
             - name: DOTNET_EnableDiagnostics
               value: "0"
           resources:

@@ -127,7 +127,8 @@ public sealed class LanguageServerRuntimeTests
     public async Task ProtocolViolationsEndTheServerAndAreReportedNotHung(string flag)
     {
         await using var fixture = new LanguageRuntimeFixture(new LanguageRuntimeOptions { MaximumMessageBytes = 1 << 20 });
-        var pack = fixture.Publish(LanguagePackTestKit.Manifest(serverArgs: [flag]));
+        var marker = Path.Combine(fixture.Directory.FullName, "starts");
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest(serverArgs: [flag, "--marker=" + marker]));
         var token = TestContext.Current.CancellationToken;
         var started = System.Diagnostics.Stopwatch.StartNew();
         LanguageSyncResult? result = null;
@@ -137,6 +138,21 @@ public sealed class LanguageServerRuntimeTests
         Assert.True(result is null || !result.Complete);
         var state = await WaitForStateAsync(fixture, "restarting");
         Assert.NotNull(state.Error);
+        // The violating server would otherwise keep running unread (it exits only on stdin EOF).
+        var pid = int.Parse(Assert.Single(File.ReadAllLines(marker)).Split(' ')[1], System.Globalization.CultureInfo.InvariantCulture);
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (ProcessRuns(pid) && DateTime.UtcNow < deadline) await Task.Delay(50, token);
+        Assert.False(ProcessRuns(pid), $"language server process {pid} was not stopped after its protocol violation");
+    }
+
+    private static bool ProcessRuns(int pid)
+    {
+        try
+        {
+            using var process = System.Diagnostics.Process.GetProcessById(pid);
+            return !process.HasExited;
+        }
+        catch (ArgumentException) { return false; }
     }
 
     [Fact]

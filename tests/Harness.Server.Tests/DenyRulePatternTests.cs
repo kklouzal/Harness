@@ -152,7 +152,8 @@ public sealed class DenyRulePatternTests
 
     [Theory]
     [InlineData("cat \"$dir/.env\"", "Definite")]
-    [InlineData("cat \"$file\"", "None")]
+    // A fully run-time operand could name a denied path: a possible match, not a free pass.
+    [InlineData("cat \"$file\"", "Possible")]
     [InlineData("cat .e*", "Possible")]
     [InlineData("cat .*", "Possible")]
     [InlineData("cat *", "None")]

@@ -251,29 +251,50 @@ internal static class ProjectInstructions
     }
 
     // Third-party and generated trees are not the user's project: an AGENTS.md
-    // inside node_modules, .git or any gitignored directory (for example a vendored
-    // package) must not be delivered as the user's instructions. Directories are
-    // nearest first; once a directory is excluded, everything below it is too.
+    // inside node_modules, .git, any gitignored directory (for example a vendored
+    // package) or another repository (a submodule or nested checkout: a directory with
+    // its own .git entry) must not be delivered as the user's instructions. Directories
+    // are nearest first; once a directory is excluded, everything below it is too.
     internal static readonly string[] ExcludedDirectoryNames = [".git", "node_modules"];
 
-    // An unreadable or oversized .gitignore adds no rules; the walk still applies
-    // the fixed exclusions.
+    // An unreadable or oversized .gitignore (or one beyond the walk's aggregate budget)
+    // adds no rules; the walk still applies the fixed exclusions.
     internal static IReadOnlyList<string> ProjectOwnedDirectories(string root,
         IReadOnlyList<string> nearestFirst, CancellationToken cancellationToken)
     {
         var owned = new List<string>(nearestFirst.Count);
         var rules = new List<GitIgnoreRules>();
-        if (GitIgnoreRules.TryLoad(root, ".", GitIgnoreRules.MaxFileBytes, out _) is { } rootRules) rules.Add(rootRules);
+        // The same aggregate .gitignore budget as one file-tool scan.
+        long remaining = FileTools.MaxIgnoreBytes;
+        if (GitIgnoreRules.TryLoad(root, ".", remaining, out var rootBytes) is { } rootRules) rules.Add(rootRules);
+        remaining -= rootBytes;
         for (var index = nearestFirst.Count - 1; index >= 0; index--)
         {
             cancellationToken.ThrowIfCancellationRequested();
             var directory = nearestFirst[index].Replace(Path.DirectorySeparatorChar, '/');
             var name = directory[(directory.LastIndexOf('/') + 1)..];
-            if (ExcludedDirectoryNames.Contains(name, StringComparer.Ordinal) || IsIgnored(rules, directory)) break;
+            if (ExcludedDirectoryNames.Contains(name, StringComparer.Ordinal) || IsIgnored(rules, directory)
+                || IsOtherRepository(root, directory)) break;
             owned.Insert(0, nearestFirst[index]);
-            if (GitIgnoreRules.TryLoad(root, directory, GitIgnoreRules.MaxFileBytes, out _) is { } nested) rules.Add(nested);
+            if (GitIgnoreRules.TryLoad(root, directory, remaining, out var nestedBytes) is { } nested) rules.Add(nested);
+            remaining -= nestedBytes;
         }
         return owned;
+    }
+
+    // A .git file or directory (never followed) marks a submodule or nested repository. A
+    // directory whose entries cannot be checked is not treated as the user's either.
+    private static bool IsOtherRepository(string root, string directory)
+    {
+        try
+        {
+            using var parent = WorkspaceFileSystem.OpenParent(root, $"{directory}/.git", createParents: false);
+            return parent.EntryExists();
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return true;
+        }
     }
 
     // Deepest .gitignore that decides wins, as in the file tools' search.
@@ -287,10 +308,11 @@ internal static class ProjectInstructions
     // Appends nested instructions that are not in the current context to a
     // successful file-tool JSON result. renderedTools is the run's loaded context
     // (after compaction projection). Files beyond the per-result bound wait for a
-    // later touch.
+    // later touch. hiddenPath (read deny rules) withholds instruction files the agent may not read.
     internal static async Task<string> AppendNestedAsync(string connectionString, RunWorker.RunClaim claim,
         Guid scopeId, IReadOnlyList<HarnessDurableToolExecution> renderedTools, Guid toolExecutionId,
-        string root, string touchedPath, bool touchedIsDirectory, string content, CancellationToken cancellationToken)
+        string root, string touchedPath, bool touchedIsDirectory, string content, CancellationToken cancellationToken,
+        Func<string, bool>? hiddenPath = null)
     {
         var directories = NestedDirectories(root, touchedPath, touchedIsDirectory);
         if (directories.Count == 0) return content;
@@ -299,7 +321,8 @@ internal static class ProjectInstructions
         var touched = Path.GetRelativePath(Path.GetFullPath(root), Path.GetFullPath(Path.Combine(root, touchedPath)));
         var candidates = new List<(string Directory, Source Source, string Sha256)>();
         foreach (var directory in directories)
-            if (await ReadAsync(root, directory, cancellationToken) is { } source && source.Path != touched)
+            if (await ReadAsync(root, directory, cancellationToken) is { } source && source.Path != touched
+                && hiddenPath?.Invoke(source.Path.Replace(Path.DirectorySeparatorChar, '/')) != true)
                 candidates.Add((directory, source, StateSha256(source)));
         if (candidates.Count == 0) return content;
 
