@@ -1,5 +1,4 @@
 using System.Net.Http.Json;
-using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -112,96 +111,10 @@ public sealed class LanguageToolsTests
         Assert.True(LanguageTools.TryParseNavigateArguments("{\"action\":\"definition\",\"path\":\"src/app.py\",\"line\":12,\"column\":5}", out _, out _));
     }
 
-    private sealed class Packs(params InstalledLanguagePack[] packs) : ILanguagePackSource
-    {
-        public IReadOnlyList<InstalledLanguagePack> Installed { get; set; } = packs;
-    }
-
-    // The server-side client against the real sidecar endpoints (TestServer) and runtime.
-    private sealed class SidecarRuntime(HttpClient client) : IExecRuntime
-    {
-        private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
-        { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict };
-
-        public async Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken)
-        {
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            deadline.CancelAfter(budget);
-            using var response = await client.PostAsJsonAsync(path, request, deadline.Token);
-            if (!response.IsSuccessStatusCode)
-                throw new InvalidOperationException($"HTTP {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync(deadline.Token)}");
-            return (await response.Content.ReadFromJsonAsync<T>(Json, deadline.Token))!;
-        }
-
-        public Task<ExecTool.ExecResult> ExecuteAsync(Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<InteractiveResult> ExecuteInteractiveAsync(Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
-        public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
-    }
-
-    private sealed class Harness : IAsyncDisposable
-    {
-        private readonly WebApplication _sidecar;
-        internal LanguageRuntimeFixture Fixture { get; }
-        internal LanguageToolService Tools { get; }
-        internal InstalledLanguagePack Pack { get; }
-        internal Packs Source { get; }
-        internal HttpClient Client => _sidecar.GetTestClient();
-
-        private Harness(LanguageRuntimeFixture fixture, WebApplication sidecar, InstalledLanguagePack pack)
-        {
-            Fixture = fixture;
-            _sidecar = sidecar;
-            Pack = pack;
-            Source = new Packs(pack);
-            Tools = new LanguageToolService(Source, new SidecarRuntime(sidecar.GetTestClient()));
-        }
-
-        internal static async Task<Harness> StartAsync(JsonObject manifest)
-        {
-            var fixture = new LanguageRuntimeFixture();
-            var pack = fixture.Publish(manifest);
-            var builder = WebApplication.CreateSlimBuilder();
-            builder.WebHost.UseTestServer();
-            builder.Services.ConfigureHttpJsonOptions(options =>
-                options.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict);
-            var app = builder.Build();
-            app.MapLanguageServerEndpoints(fixture.Workspaces, fixture.Manager);
-            await app.StartAsync(TestContext.Current.CancellationToken);
-            return new Harness(fixture, app, pack);
-        }
-
-        internal async Task<JsonObject> EditAsync(string path, string oldText, string newText)
-        {
-            var token = TestContext.Current.CancellationToken;
-            var baseline = await Tools.CaptureBaselineAsync(Fixture.Workspace, path, token);
-            var result = await FileTools.EditAsync(new FileTools.EditFileArguments(path, [new(oldText, newText)], null), Fixture.Workspace, token);
-            var content = await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, Fixture.AgentId, Fixture.Workspace, token);
-            return JsonNode.Parse(content)!.AsObject();
-        }
-
-        internal async Task<JsonObject> CreateAsync(string path, string content, string? expected = null)
-        {
-            var token = TestContext.Current.CancellationToken;
-            var baseline = await Tools.CaptureBaselineAsync(Fixture.Workspace, path, token);
-            var result = await FileTools.CreateAsync(new FileTools.CreateFileArguments(path, content, expected), Fixture.Workspace, token);
-            return JsonNode.Parse(await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, Fixture.AgentId, Fixture.Workspace, token))!.AsObject();
-        }
-
-        public async ValueTask DisposeAsync()
-        {
-            await _sidecar.DisposeAsync();
-            await Fixture.DisposeAsync();
-        }
-    }
-
     [Fact]
     public async Task EditsReportANewAndResolvedDiagnosticsDeltaThroughTheSidecarWire()
     {
-        await using var harness = await Harness.StartAsync(LanguagePackTestKit.Manifest());
+        await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest());
         var created = await harness.CreateAsync("src/a.fake", "ok\nERROR: first\n");
         var diagnostics = created["diagnostics"]!;
         Assert.Equal((LanguageStatus.Ok, "before_edit", true), (diagnostics["status"]!.GetValue<string>(),
@@ -227,13 +140,13 @@ public sealed class LanguageToolsTests
     [Fact]
     public async Task UnhandledFilesFailedEditsAndUnavailableRuntimesLeaveResultsExplicit()
     {
-        await using var harness = await Harness.StartAsync(LanguagePackTestKit.Manifest());
+        await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest());
         var plain = await harness.CreateAsync("notes.txt", "ERROR: not code\n");
         Assert.Null(plain["diagnostics"]);
         var conflict = await harness.EditAsync("missing.fake", "a", "b");
         Assert.Null(conflict["diagnostics"]);
 
-        var unavailable = new LanguageToolService(harness.Source, new SidecarRuntime(new HttpClient(new FailingHandler()) { BaseAddress = new Uri("http://sidecar/") }));
+        var unavailable = new LanguageToolService(harness.Source, new TestSidecarRuntime(new HttpClient(new FailingHandler()) { BaseAddress = new Uri("http://sidecar/") }));
         var token = TestContext.Current.CancellationToken;
         var baseline = await unavailable.CaptureBaselineAsync(harness.Fixture.Workspace, "b.fake", token);
         var created = await FileTools.CreateAsync(new FileTools.CreateFileArguments("b.fake", "x\n"), harness.Fixture.Workspace, token);
@@ -255,7 +168,7 @@ public sealed class LanguageToolsTests
     [InlineData("in_place")]
     public async Task EnabledFormattingRewritesReportsTheNewShaAndDiffAndDiagnosesTheFormattedText(string mode)
     {
-        await using var harness = await Harness.StartAsync(LanguagePackTestKit.Manifest(formatter: LanguagePackTestKit.Formatter(mode)));
+        await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest(formatter: LanguagePackTestKit.Formatter(mode)));
         harness.Fixture.Write(".harness/format.json", "{\"format_on_edit\":[\"fake\"]}");
         var created = await harness.CreateAsync("a.fake", "x   \nERROR: e  \n");
         var format = created["format"]!;
@@ -276,7 +189,7 @@ public sealed class LanguageToolsTests
     [Fact]
     public async Task FormatterFailuresAndBadSwitchesKeepTheEdit()
     {
-        await using var harness = await Harness.StartAsync(LanguagePackTestKit.Manifest(formatter: LanguagePackTestKit.Formatter("stdin", "--fail")));
+        await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest(formatter: LanguagePackTestKit.Formatter("stdin", "--fail")));
         harness.Fixture.Write(".harness/format.json", "{\"format_on_edit\":true}");
         var failed = await harness.CreateAsync("a.fake", "x  \n");
         Assert.Equal((LanguageStatus.Failed, false), (failed["format"]!["status"]!.GetValue<string>(), failed["format"]!["formatted"]!.GetValue<bool>()));
@@ -292,7 +205,7 @@ public sealed class LanguageToolsTests
     [Fact]
     public async Task TheDiagnosticsAndNavigateToolsRouteByPackAndReportUnsupportedFiles()
     {
-        await using var harness = await Harness.StartAsync(LanguagePackTestKit.Manifest());
+        await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest());
         var token = TestContext.Current.CancellationToken;
         harness.Fixture.Write("src/a.fake", "def go\nERROR: e1\nWARN: w1\ngo\n");
         var (file, ok) = await harness.Tools.DiagnosticsToolAsync(harness.Fixture.AgentId, harness.Fixture.Workspace,
@@ -332,7 +245,7 @@ public sealed class LanguageToolsTests
     [Fact]
     public async Task SidecarEndpointsRejectMalformedRequests()
     {
-        await using var harness = await Harness.StartAsync(LanguagePackTestKit.Manifest());
+        await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest());
         var token = TestContext.Current.CancellationToken;
         var root = new { kind = "agent", agentId = harness.Fixture.AgentId };
         var pack = new { id = harness.Pack.Id, version = harness.Pack.Version };

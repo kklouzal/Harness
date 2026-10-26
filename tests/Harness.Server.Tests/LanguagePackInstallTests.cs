@@ -1,3 +1,5 @@
+// Pack trees and their Unix modes are a Linux tools-volume contract.
+#pragma warning disable CA1416
 using System.Formats.Tar;
 using System.IO.Compression;
 using System.Net;

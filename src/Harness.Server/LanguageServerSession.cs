@@ -101,6 +101,7 @@ internal sealed class LanguageSession
     private async Task<bool> StartAsync()
     {
         var started = new List<LanguageServerInstance>();
+        var linterProblems = new List<string>();
         try
         {
             var primary = await LanguageServerInstance.StartAsync(this, Pack.Manifest.LanguageServer, primary: true, _options);
@@ -111,7 +112,9 @@ internal sealed class LanguageSession
                 catch (Exception exception) when (exception is IOException or TimeoutException or LanguageOperationException
                                                   or InvalidOperationException or System.ComponentModel.Win32Exception)
                 {
-                    // Linters are optional diagnostics sources; the language server keeps serving.
+                    // Linters are optional diagnostics sources; the language server keeps serving
+                    // and the session status names the missing linter.
+                    linterProblems.Add($"linter {linter.Id} did not start: {exception.Message}");
                     _logger?.LogWarning(exception, "Linter {Linter} of pack {Pack} did not start", linter.Id, Pack.Id);
                 }
             }
@@ -125,6 +128,7 @@ internal sealed class LanguageSession
                 _instances = started;
                 foreach (var document in _documents.Values) document.Version = 0;
                 _state = "ready";
+                _error = linterProblems.Count == 0 ? null : TextBounds.BoundDiagnostic(string.Join("; ", linterProblems), 500);
             }
             return true;
         }

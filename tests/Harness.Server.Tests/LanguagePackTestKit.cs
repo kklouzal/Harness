@@ -1,5 +1,11 @@
+using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.DependencyInjection;
+using Xunit;
 
 namespace Harness.Server.Tests;
 
@@ -85,14 +91,16 @@ internal static class LanguagePackTestKit
 /// <summary>A temporary workspace root with one agent workspace and a tools root.</summary>
 internal sealed class LanguageRuntimeFixture : IAsyncDisposable
 {
-    internal LanguageRuntimeFixture(LanguageRuntimeOptions? options = null, TimeProvider? time = null)
+    /// <param name="toolsInsideWorkspace">The managed fallback sandbox grants execute only to the workspace and
+    /// /usr, so native pack binaries run from a tools root inside it (the image's launcher grants /opt).</param>
+    internal LanguageRuntimeFixture(LanguageRuntimeOptions? options = null, TimeProvider? time = null, bool toolsInsideWorkspace = false)
     {
         Directory = System.IO.Directory.CreateTempSubdirectory("harness-language-");
         Workspaces = new WorkspaceSettings(Path.Combine(Directory.FullName, "workspaces"));
         System.IO.Directory.CreateDirectory(Workspaces.RootPath);
         AgentId = Guid.NewGuid();
         Workspace = Workspaces.EnsureAgentWorkspace(AgentId);
-        ToolsRoot = Path.Combine(Directory.FullName, "tools");
+        ToolsRoot = toolsInsideWorkspace ? Path.Combine(Workspace, ".pack-tools") : Path.Combine(Directory.FullName, "tools");
         Manager = new LanguageServerManager((options ?? new LanguageRuntimeOptions()) with
         {
             UseTrustedLauncher = false,
@@ -132,3 +140,95 @@ internal sealed class ManualLanguageClock(DateTimeOffset now) : TimeProvider
     public override DateTimeOffset GetUtcNow() => _now;
     internal void Advance(TimeSpan by) => _now += by;
 }
+
+internal sealed class TestPackSource(params InstalledLanguagePack[] packs) : ILanguagePackSource
+{
+    public IReadOnlyList<InstalledLanguagePack> Installed { get; set; } = packs;
+}
+
+/// <summary>The server-side client against the real sidecar endpoints (TestServer) and runtime.</summary>
+internal sealed class TestSidecarRuntime(HttpClient client) : IExecRuntime
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
+    { NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict };
+
+    public async Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(budget);
+        using var response = await client.PostAsJsonAsync(path, request, deadline.Token);
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException($"HTTP {(int)response.StatusCode}: {await response.Content.ReadAsStringAsync(deadline.Token)}");
+        return (await response.Content.ReadFromJsonAsync<T>(Json, deadline.Token))!;
+    }
+
+    public Task<ExecTool.ExecResult> ExecuteAsync(Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<InteractiveResult> ExecuteInteractiveAsync(Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments, int? activeSessionLimit, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId, PlaywrightPageTool.Arguments arguments, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken) => throw new NotSupportedException();
+    public Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+}
+
+/// <summary>Language tools wired to in-process sidecar endpoints over a fixture.</summary>
+internal sealed class LanguageToolHarness : IAsyncDisposable
+{
+    private readonly WebApplication _sidecar;
+    internal LanguageRuntimeFixture Fixture { get; }
+    internal LanguageToolService Tools { get; }
+    internal InstalledLanguagePack Pack { get; }
+    internal TestPackSource Source { get; }
+    internal HttpClient Client => _sidecar.GetTestClient();
+
+    private LanguageToolHarness(LanguageRuntimeFixture fixture, WebApplication sidecar, InstalledLanguagePack[] packs)
+    {
+        Fixture = fixture;
+        _sidecar = sidecar;
+        Pack = packs[0];
+        Source = new TestPackSource(packs);
+        Tools = new LanguageToolService(Source, new TestSidecarRuntime(sidecar.GetTestClient()));
+    }
+
+    internal static Task<LanguageToolHarness> StartAsync(JsonObject manifest)
+    {
+        var fixture = new LanguageRuntimeFixture();
+        return StartAsync(fixture, fixture.Publish(manifest));
+    }
+
+    internal static async Task<LanguageToolHarness> StartAsync(LanguageRuntimeFixture fixture, params InstalledLanguagePack[] packs)
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.WebHost.UseTestServer();
+        builder.Services.ConfigureHttpJsonOptions(options =>
+            options.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict);
+        var app = builder.Build();
+        app.MapLanguageServerEndpoints(fixture.Workspaces, fixture.Manager);
+        await app.StartAsync(TestContext.Current.CancellationToken);
+        return new LanguageToolHarness(fixture, app, packs);
+    }
+
+    internal async Task<JsonObject> EditAsync(string path, string oldText, string newText)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var baseline = await Tools.CaptureBaselineAsync(Fixture.Workspace, path, token);
+        var result = await FileTools.EditAsync(new FileTools.EditFileArguments(path, [new(oldText, newText)], null), Fixture.Workspace, token);
+        var content = await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, Fixture.AgentId, Fixture.Workspace, token);
+        return JsonNode.Parse(content)!.AsObject();
+    }
+
+    internal async Task<JsonObject> CreateAsync(string path, string content, string? expected = null)
+    {
+        var token = TestContext.Current.CancellationToken;
+        var baseline = await Tools.CaptureBaselineAsync(Fixture.Workspace, path, token);
+        var result = await FileTools.CreateAsync(new FileTools.CreateFileArguments(path, content, expected), Fixture.Workspace, token);
+        return JsonNode.Parse(await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, Fixture.AgentId, Fixture.Workspace, token))!.AsObject();
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _sidecar.DisposeAsync();
+        await Fixture.DisposeAsync();
+    }
+}
+
