@@ -208,10 +208,11 @@ try {
     runtimeFails: true, authenticationReads: 0 }
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
-    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, showThinking: true, showTokenUsage: true,
+    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [] }
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
     if (request.path === '/api/channel-accounts' && request.method === 'GET') return { json: channelState.accounts }
     if (request.path === '/api/channel-bindings') return { json: [voiceBinding] }
     const match = /^\/api\/channel-accounts\/([^/]+)(?:\/(runtime|authentication))?$/.exec(request.path)
@@ -328,6 +329,7 @@ try {
   const nameTriggerSaves = []
   await scenario('Voice agent-name trigger', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [nameTriggerPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
     if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
     if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: nameTriggerBindings }
     if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
@@ -462,6 +464,7 @@ try {
   }
   await scenario('Channel selected-model thinking', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
     if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
     if (request.path === '/api/channel-bindings') return { json: [{ ...voiceBinding, channelMode: 'text', displayName: 'Model binding' }] }
     if (request.path === `/api/providers/${providerId}/models`) return { json: modelCatalog(request) }
@@ -964,6 +967,7 @@ try {
   const runtimeRead = (request) => /\/runtime$/.test(request.path)
   await scenario('Channel polling', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
     if (request.path === '/api/channel-plugins') return { json: [{ ...channelPlugin, capabilityNames: ['inboundText', 'inboundGroupMessages'] }] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
     if (request.path === '/api/channel-accounts') return { json: [{ ...account(accountA, 'Primary', 'notRequired', true, 1), bindingCount: 0 }] }
     if (request.path === '/api/channel-bindings') return { json: [] }
     if (runtimeRead(request)) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null, connectedAt: null,

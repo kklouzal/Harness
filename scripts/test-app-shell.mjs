@@ -358,6 +358,7 @@ try {
         canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
       if (channels) {
         if (p === '/api/channel-plugins') return json(channels.plugins)
+        if (p === '/api/projects') return json([])
         if (p === '/api/channel-accounts' && request.method() === 'POST') {
           const created = { ...channels.accounts[0], id: uuid(806), ...request.postDataJSON(), enabled: false,
             authenticationState: 'unconfigured', revision: 1, bindingCount: 0 }
@@ -429,7 +430,7 @@ try {
           return json(saved, request.method() === 'POST' ? 201 : 200)
         }
       }
-      if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(p)) return json([])
+      if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings', '/api/projects'].includes(p)) return json([])
       if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
       if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
       if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
@@ -1910,7 +1911,7 @@ try {
     const binding = { id: uuid(801), accountId: account.id, accountName: account.name, channelType: account.type,
       agentId: agentA, agentName: 'Alpha agent', conversationId: alpha, providerId: 'provider-a', providerName: 'Fixture provider',
       selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Text room', conversationKind: 'group', nativeScopeId: 'server',
-      nativeConversationId: 'text-room', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
+      nativeConversationId: 'text-room', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false, projectId: null, projectName: null, attachDiff: false,
       showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null,
       nativeObservedAt: null, revision: 3, createdAt: stamp(0), updatedAt: stamp(0),
       allowedUsers: [{ id: uuid(850), nativeUserId: 'speaker', displayName: 'Speaker', enabled: true, createdAt: stamp(0), updatedAt: stamp(0) },
