@@ -41,7 +41,7 @@ public sealed class StorageHelperTests : IDisposable
         Directory.Delete(_root, recursive: true);
     }
 
-    private StorageHelperOptions Options => new(Path.Combine(_root, "workspaces"), Path.Combine(_root, "credentials"),
+    private StorageHelperOptions Options => new(Path.Combine(_root, "workspaces"),
         "/fake/mount.nfs", "/fake/mount.cifs", "/fake/umount", "/fake/stat", "/fake/setpriv")
     {
         GuardUserId = (int)Native.EffectiveUserId,
