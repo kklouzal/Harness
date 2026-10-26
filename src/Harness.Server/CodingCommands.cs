@@ -19,21 +19,24 @@ internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
         !route.IsSubagentChild && await Store.GetBranchAsync(route.OwnerUserId, route.ConversationId, token)
             is { ConversationExists: true };
 
+    // Commands that run git on the worktree (/undo, /redo, /diff: up to the runner's timeouts) or
+    // wait for job cancellation and terminal cleanup (/plan) are LongRunning: channels run them
+    // beside the inbox loop, so /stop and other routes are not held behind them.
     public IEnumerable<CommandDefinition> Commands =>
     [
         new("plan", "Switch this coding conversation to Plan mode", CommandKind.Control, PlanAsync,
             new("cancel", "cancel: also cancel running background commands", "[cancel]"),
-            Availability: CodingConversation, HelpSummary: "plan without changing files"),
+            Availability: CodingConversation, HelpSummary: "plan without changing files", LongRunning: true),
         new("build", "Switch this coding conversation to Build mode", CommandKind.Control, BuildAsync,
             Availability: CodingConversation, HelpSummary: "allow changes again"),
         new("undo", "Rewind files and conversation to before the last turn", CommandKind.Control, UndoAsync,
-            Availability: CodingConversation, HelpSummary: "undo the last turn's changes"),
+            Availability: CodingConversation, HelpSummary: "undo the last turn's changes", LongRunning: true),
         new("redo", "Redo the last rewind before the next message", CommandKind.Control, RedoAsync,
-            Availability: CodingConversation, HelpSummary: "redo the last rewind"),
+            Availability: CodingConversation, HelpSummary: "redo the last rewind", LongRunning: true),
         new("checkpoints", "List this conversation's recent checkpoints", CommandKind.Control, CheckpointsAsync,
             Availability: CodingConversation, HelpSummary: "list recent checkpoints"),
         new("diff", "Summarize this branch's changes against its base", CommandKind.Control, DiffAsync,
-            Availability: CodingConversation, HelpSummary: "show changed files against the base"),
+            Availability: CodingConversation, HelpSummary: "show changed files against the base", LongRunning: true),
     ];
 
     // The route must still be the invoker's (a channel binding can rotate between listing and invoking).
