@@ -41,7 +41,7 @@ type LocalUnsentWorkSummary = {
 }
 
 /** A navigation that opens an agent's conversation once its list has loaded (unsent work,
- * notifications, created conversations, a Chat mode switch). A mode switch names its `mode`,
+ * notifications, created conversations, a Chat page mode switch). A mode switch names its `mode`,
  * accepts only that mode's conversation, and may name none (that mode's empty state). */
 export type UnsentNavigationRequest = {
   generation: number

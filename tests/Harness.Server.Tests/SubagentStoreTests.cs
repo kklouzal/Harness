@@ -220,13 +220,15 @@ public sealed partial class SubagentStoreTests
         using var cancellation = new RunCancellationCoordinator();
         using var runWake = new RunWorkerWakeSignal();
         using var conversationWake = new ConversationWakeSignal();
+        using var broadcaster = new AssistantDeltaBroadcaster();
         var token = TestContext.Current.CancellationToken;
         try
         {
             var provider = (await new ProviderRegistryStore(configuration).GetDefaultChatAsync(owner.Id, token))!;
             var parent = new RunWorker.RunClaim(Guid.NewGuid(), owner.Id, Guid.NewGuid(), provider.Id,
                 provider.Name, provider.Type, provider.BaseUrl, provider.Model, null, provider.RequestTimeout, AgentId: Guid.NewGuid());
-            var fixture = new Fixture(cs, parent, new SubagentStore(configuration, cancellation, runWake, conversationWake), cancellation, token);
+            var fixture = new Fixture(cs, parent, new SubagentStore(configuration, cancellation, runWake, conversationWake, broadcaster),
+                cancellation, broadcaster, token);
             await fixture.Execute("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Delegator','Original instructions');
                 INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
@@ -244,13 +246,14 @@ public sealed partial class SubagentStoreTests
 
     private sealed record Child(Guid Id, Guid Conversation);
 
-    private sealed class Fixture(string cs, RunWorker.RunClaim parent, SubagentStore store,
-        RunCancellationCoordinator cancellation, CancellationToken token)
+    private sealed partial class Fixture(string cs, RunWorker.RunClaim parent, SubagentStore store,
+        RunCancellationCoordinator cancellation, AssistantDeltaBroadcaster broadcaster, CancellationToken token)
     {
         internal string ConnectionString => cs;
         internal RunWorker.RunClaim Parent => parent;
         internal SubagentStore Store => store;
         internal RunCancellationCoordinator Cancellation => cancellation;
+        internal AssistantDeltaBroadcaster Broadcaster => broadcaster;
         internal CancellationToken Token => token;
         private int toolSequence;
 

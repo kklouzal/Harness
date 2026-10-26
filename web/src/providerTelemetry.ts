@@ -114,7 +114,7 @@ function duration(milliseconds: number): string {
   return `${(milliseconds / 1000).toLocaleString(undefined, { maximumFractionDigits: 1 })} s`
 }
 
-function rate(tokensPerSecond: number): string {
+export function tokensPerSecondLabel(tokensPerSecond: number): string {
   return `${tokensPerSecond.toLocaleString(undefined, { maximumFractionDigits: 1 })} tok/s`
 }
 
@@ -151,14 +151,31 @@ export function providerMetricsLabel(metrics: ProviderMetrics): string {
   if (metrics.meanInterTokenLatencyMilliseconds !== null)
     parts.push(`mean ITL ${duration(metrics.meanInterTokenLatencyMilliseconds)}`)
   if (metrics.inputTokensPerSecond !== null)
-    parts.push(`input ${rate(metrics.inputTokensPerSecond)}`)
+    parts.push(`input ${tokensPerSecondLabel(metrics.inputTokensPerSecond)}`)
   if (metrics.outputTokensPerSecond !== null)
-    parts.push(`output ${rate(metrics.outputTokensPerSecond)}`)
+    parts.push(`output ${tokensPerSecondLabel(metrics.outputTokensPerSecond)}`)
   if (metrics.overallOutputTokensPerSecond !== null)
-    parts.push(`overall ${rate(metrics.overallOutputTokensPerSecond)}`)
+    parts.push(`overall ${tokensPerSecondLabel(metrics.overallOutputTokensPerSecond)}`)
   if (metrics.derivedInputTokensPerSecond != null)
-    parts.push(`derived input phase average ${rate(metrics.derivedInputTokensPerSecond)}`)
+    parts.push(`derived input phase average ${tokensPerSecondLabel(metrics.derivedInputTokensPerSecond)}`)
   if (metrics.derivedOutputTokensPerSecond != null)
-    parts.push(`derived output phase average ${rate(metrics.derivedOutputTokensPerSecond)}`)
+    parts.push(`derived output phase average ${tokensPerSecondLabel(metrics.derivedOutputTokensPerSecond)}`)
   return parts.join(' · ')
+}
+
+/**
+ * The live tail's "Assistant working" text while a run is active and nothing more specific is shown (no streamed
+ * text, started tool call, executing tool or pending compaction); goal analysis shows even then. Null hides it.
+ */
+export function providerActivityText(activity: {
+  activeRun: { id: string; status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled' } | null
+  goalAnalysisActive: boolean
+  otherActivityVisible: boolean
+  providerProgress: ProviderProgress | null
+}): string | null {
+  const { activeRun, goalAnalysisActive, otherActivityVisible, providerProgress } = activity
+  if (!activeRun || (!goalAnalysisActive && otherActivityVisible)) return null
+  if (activeRun.status === 'queued') return 'Waiting to start…'
+  if (goalAnalysisActive) return 'Processing goal ledger…'
+  return providerProgress?.runId === activeRun.id ? providerProgressLabel(providerProgress) : 'Waiting for provider output…'
 }

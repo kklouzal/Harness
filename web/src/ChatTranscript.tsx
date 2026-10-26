@@ -8,6 +8,9 @@ import { hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
 import { renderTranscript, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
+import type { QuestionTool } from './askUser.ts'
+import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
+import { subagentReportIds } from './subagents.ts'
 import {
   AttachmentInlineMedia,
   ConversationCompactionBubble,
@@ -22,7 +25,6 @@ import {
 import { compactByteCount } from './byteCount.ts'
 
 export type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
-export type QuestionTool = ToolExecution & { question: NonNullable<ToolExecution['question']> }
 
 type ChatTranscriptProps = {
   rows: ChatTranscriptRow[]
@@ -45,6 +47,8 @@ type ChatTranscriptProps = {
   assistantName: string | null
   /** Edit and resend a turn's user message; null while editing is not possible (active work). */
   editTurn: ((message: Message) => void) | null
+  /** "Open subagent" on subagent controls and reports; null where none can be opened (a child's own transcript). */
+  subagentLinks: SubagentLinks | null
 }
 
 /**
@@ -55,7 +59,7 @@ type ChatTranscriptProps = {
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
   presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
-  editTurn,
+  editTurn, subagentLinks,
 }: ChatTranscriptProps) {
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
   // Every prop except `rows` is a renderer input: row elements are reused only while all
@@ -63,7 +67,7 @@ export const ChatTranscript = memo(function ChatTranscript({
   const elements = useMemo((): TranscriptElementCache => new Map(), [
     runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
     presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
-    editTurn,
+    editTurn, subagentLinks,
   ])
   return renderTranscript(
     rows,
@@ -83,7 +87,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           tool={questionTool}
         />
       ) : <TranscriptMessage assistantName={assistantName} message={message} usage={usage}
-        onEdit={editTurn && isEditableTurnMessage(message) ? editTurn : null} />
+        onEdit={editTurn && isEditableTurnMessage(message) ? editTurn : null} subagentLinks={subagentLinks} />
     },
     (tools) => (
       <ToolGroupBubble
@@ -94,6 +98,7 @@ export const ChatTranscript = memo(function ChatTranscript({
         questionAction={questionAction}
         presentedQuestionIds={presentedQuestionIds}
         queuedQuestionIds={queuedQuestionIds}
+        subagentLinks={subagentLinks}
         tools={tools}
       />
     ),
@@ -146,12 +151,16 @@ const isRewoundRow = (row: ChatTranscriptRow) => row.kind === 'message' ? row.me
  * decoded copies, so equality is by rendered value rather than identity; an
  * unchanged message never re-parses its markdown.
  */
-const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit }: {
+const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName, onEdit, subagentLinks }: {
   message: Message
   usage: string | null
   assistantName: string | null
   onEdit: ((message: Message) => void) | null
+  subagentLinks: SubagentLinks | null
 }) {
+  // A wake turn's input carries the reports of the subagents it resumes the parent for.
+  const reports = useMemo(() => subagentLinks && message.role === 'user' ? subagentReportIds(message.content) : [],
+    [message.content, message.role, subagentLinks])
   return (
     <article data-role={message.role}>
       <div className="message-header">
@@ -162,6 +171,8 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
         <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
       </div>
       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
+      {subagentLinks && reports.length > 0 && <SubagentLink label={reports.length === 1 ? 'Open subagent' : 'Open reporting subagents'}
+        links={subagentLinks} selector={{ subagentIds: reports }} />}
       {(message.attachments?.length ?? 0) > 0 && (
         <ul className="message-attachments" aria-label="Message files">
           {message.attachments!.map((attachment) => (
@@ -187,7 +198,8 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
     </article>
   )
 }, (previous, next) => previous.usage === next.usage && previous.assistantName === next.assistantName
-  && previous.onEdit === next.onEdit && renderedMessageEqual(previous.message, next.message))
+  && previous.onEdit === next.onEdit && previous.subagentLinks === next.subagentLinks
+  && renderedMessageEqual(previous.message, next.message))
 
 /**
  * One durable reasoning row. Text that arrived with the row renders directly; otherwise it

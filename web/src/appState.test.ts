@@ -254,7 +254,7 @@ test('post-delete selection falls back to preceding only when no following item 
   assert.equal(adjacentConversationIdAfterDelete(listed('preserve'), 'missing'), null)
 })
 
-test('post-delete selection stays within the deleted conversation’s Chat mode', () => {
+test('post-delete selection stays within the deleted conversation’s Chat page mode', () => {
   // The Conversation rail skips coding conversations; deleting a coding conversation shows Coding's empty state.
   assert.equal(adjacentConversationIdAfterDelete(listed('target', 'coding-next', 'following'), 'target'), 'following')
   assert.equal(adjacentConversationIdAfterDelete(listed('previous', 'target', 'coding-next'), 'target'), 'previous')

@@ -54,6 +54,25 @@ export function questionTerminalMessageIds(
   return result
 }
 
+/** A question card's tool: the execution and its projected question. */
+export type QuestionTool = ToolExecution & { question: NonNullable<ToolExecution['question']> }
+
+/** The question cards that replace their run's terminal message, and the tool rows they defer. */
+export function questionCards(
+  tools: readonly ToolExecution[],
+  terminalMessageIds: ReadonlyMap<string, string>,
+): { questionByTerminalMessageId: ReadonlyMap<string, QuestionTool>; deferredQuestionIds: ReadonlySet<string> } {
+  const questions = new Map<string, QuestionTool>()
+  const deferred = new Set<string>()
+  for (const tool of tools) {
+    const terminalMessageId = terminalMessageIds.get(tool.id)
+    if (!terminalMessageId || tool.question === null) continue
+    questions.set(terminalMessageId, { ...tool, question: tool.question })
+    deferred.add(tool.id)
+  }
+  return { questionByTerminalMessageId: questions, deferredQuestionIds: deferred }
+}
+
 export function userQuestionAnswer(
   question: UserQuestion,
   selectedIds: readonly string[],

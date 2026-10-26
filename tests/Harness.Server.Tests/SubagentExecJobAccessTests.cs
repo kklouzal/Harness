@@ -12,7 +12,7 @@ public sealed partial class SubagentStoreTests
         await WithStore(async f =>
         {
             var child = await f.Create();
-            var childClaim = f.Parent with { Id = child.Id, ConversationId = child.Conversation, IsSubagent = true };
+            var childClaim = f.Parent with { Id = child.Id, ConversationId = child.Conversation, ParentConversationId = f.Parent.ConversationId };
             var root = Directory.CreateTempSubdirectory("harness-subagent-jobs-").FullName;
             using var signal = new ExecJobWakeSignal();
             using var broadcast = new AssistantDeltaBroadcaster();
@@ -102,7 +102,7 @@ public sealed partial class SubagentStoreTests
         await WithStore(async f =>
         {
             var child = await f.Create();
-            var childClaim = f.Parent with { Id = child.Id, ConversationId = child.Conversation, IsSubagent = true };
+            var childClaim = f.Parent with { Id = child.Id, ConversationId = child.Conversation, ParentConversationId = f.Parent.ConversationId };
             var tool = await f.Tool(childClaim);
             var job = Guid.NewGuid();
             await f.Execute("""

@@ -5,7 +5,7 @@ import type { ChatMode, ChatSelection } from './workspaceNavigation.ts'
 // the shown conversation always belongs to the shown mode, and switching modes restores the
 // other mode's last selection or that mode's empty state.
 
-type ModeConversation = { id: string; projectId: string | null }
+type ModeConversation = { id: string; projectId: string | null; parentConversationId?: string | null }
 
 /** Each mode's last settled selection; null until the mode has shown one. */
 export type ChatModeSelections = Readonly<Record<ChatMode, ChatSelection | null>>
@@ -19,11 +19,21 @@ export function otherChatMode(mode: ChatMode): ChatMode {
 }
 
 /** The conversation a mode opens without an explicit choice (an agent change, or a restore whose
- * conversation is gone): Conversation mode's first ordinary conversation; none in Coding mode,
+ * conversation is gone): Chat mode's first ordinary conversation; none in Coding mode,
  * whose conversations are chosen in their project. */
 export function defaultModeConversationId(conversations: readonly ModeConversation[], mode: ChatMode): string | null {
   if (mode === 'coding') return null
-  return conversations.find((conversation) => conversationMode(conversation) === 'conversation')?.id ?? null
+  return conversations.find((conversation) => conversationMode(conversation) === 'conversation'
+    && !conversation.parentConversationId)?.id ?? null
+}
+
+/** A subagent child is shown only inside its parent: navigating to it (a link, notification or restored selection)
+ * opens the parent, in the parent's mode, with the child shown. Null when the parent is not listed. */
+export function subagentNavigation<T extends ModeConversation>(conversations: readonly T[], target: T):
+  { conversation: T; subagentConversationId: string | null } | null {
+  if (!target.parentConversationId) return { conversation: target, subagentConversationId: null }
+  const parent = conversations.find((conversation) => conversation.id === target.parentConversationId)
+  return parent && !parent.parentConversationId ? { conversation: parent, subagentConversationId: target.id } : null
 }
 
 /** Both modes' selections from a restored navigation snapshot (validated when they are shown). */
@@ -74,7 +84,7 @@ export type ModeSwitchStep =
 /** What switching to `mode` shows: its last selection while that agent exists, else the mode's
  * empty state on the current agent. A known conversation must still be listed and of the mode.
  * Coding mode's empty state belongs to no agent (its rail lists every agent's projects), so it
- * never changes the agent; Conversation mode's agent is its rail's agent choice. */
+ * never changes the agent; Chat mode's agent is its rail's agent choice. */
 export function modeSwitchStep(saved: ChatSelection | null, mode: ChatMode, current: {
   agentIds: readonly string[]
   agentId: string | null

@@ -6,6 +6,29 @@ namespace Harness.Server.Tests;
 public sealed class SubagentToolsTests
 {
     [Fact]
+    public void ChildRunChangesNotifyOnlyTheParentConversationStream()
+    {
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var owner = Guid.NewGuid();
+        var parent = Guid.NewGuid();
+        var child = Guid.NewGuid();
+        using var parentStream = broadcaster.Subscribe(owner, parent)!;
+        using var otherOwnerStream = broadcaster.Subscribe(Guid.NewGuid(), parent)!;
+        var claim = new RunWorker.RunClaim(Guid.NewGuid(), owner, child, Guid.NewGuid(), "Provider", "fixture", null, "model",
+            null, TimeSpan.FromSeconds(60));
+        Assert.False(claim.IsSubagent);
+        RunWorker.NotifySubagentParent(broadcaster, claim);
+        Assert.False(parentStream.DurableStateChanges.TryRead(out _));
+
+        var childClaim = claim with { ParentConversationId = parent };
+        Assert.True(childClaim.IsSubagent);
+        RunWorker.NotifySubagentParent(broadcaster, childClaim);
+        Assert.True(parentStream.DurableStateChanges.TryRead(out _));
+        Assert.False(otherOwnerStream.DurableStateChanges.TryRead(out _));
+        RunWorker.NotifySubagentParent(null, childClaim);
+    }
+
+    [Fact]
     public void DefinitionsMatchTheBoundedLifecycle()
     {
         Assert.Equal(new[] { "subagent_create", "subagent_status", "subagent_cancel", "subagent_wait" },

@@ -208,10 +208,12 @@ internal static class CommandEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name, c.selected_model, c.reasoning_effort, cc.project_id
+            SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name, c.selected_model, c.reasoning_effort, cc.project_id,
+                t.parent_conversation_id
             FROM conversations c
             INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
+            LEFT JOIN subagent_tasks t ON t.child_conversation_id = c.id
             WHERE c.id=@id AND c.owner_user_id=@owner;
             """, connection);
         command.Parameters.AddWithValue("id", conversationId);

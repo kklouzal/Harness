@@ -17,6 +17,7 @@ import { isProviderMetrics } from './providerTelemetry.ts'
 import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
 import { isCodingSnapshot } from './codingApi.ts'
+import { isSubagentList } from './subagents.ts'
 import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 
 // steered: delivered into the active run. pending: Harness owns delivery (the
@@ -318,16 +319,16 @@ export function transitionConversationDeletion(
   return { confirmation: selection, shouldDelete: false }
 }
 
-/** The conversation shown after deleting the shown one: its neighbour in the Conversation rail
+/** The conversation shown after deleting the shown one: its neighbour in the Chat rail
  * (ordinary conversations only); none for a coding conversation, so Coding mode shows its empty
  * state rather than a conversation of the other mode. */
 export function adjacentConversationIdAfterDelete(
-  conversations: readonly { id: string; projectId: string | null }[],
+  conversations: readonly { id: string; projectId: string | null; parentConversationId?: string | null }[],
   deletedConversationId: string,
 ): string | null {
   const deleted = conversations.find(({ id }) => id === deletedConversationId)
   if (!deleted || deleted.projectId !== null) return null
-  const listed = conversations.filter(({ projectId }) => projectId === null)
+  const listed = conversations.filter(({ projectId, parentConversationId }) => projectId === null && !parentConversationId)
   const deletedIndex = listed.indexOf(deleted)
   return listed[deletedIndex + 1]?.id ?? listed[deletedIndex - 1]?.id ?? null
 }
@@ -730,7 +731,8 @@ export function isConversationState(
       !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger) ||
       ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures)) ||
       ('coverage' in value && !isConversationLiveCoverage(value.coverage)) ||
-      ('coding' in value && !isCodingSnapshot(value.coding))) return false
+      ('coding' in value && !isCodingSnapshot(value.coding)) ||
+      ('subagents' in value && !isSubagentList(value.subagents, conversationId))) return false
 
   const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
   const runsValid = value.runs.every((run) => isRun(run, conversationId))

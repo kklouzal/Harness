@@ -124,7 +124,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             try
             {
                 // The child role shares the agent workspace and therefore its project.
-                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { IsSubagent = true };
+                var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ParentConversationId = Guid.NewGuid() };
                 await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspaceSettings, null, claim,
                     providerTurnExecutor: StatusRunExecutor(observed), providerPromptMetrics: new ChildPromptMetrics(),
                     providerCapabilities: ProviderCapabilities.DeferredToolExecution,

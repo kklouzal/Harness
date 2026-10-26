@@ -846,6 +846,7 @@ internal static class ConversationEvents
         var maintenanceFailures = await ConversationMaintenanceFailures.ReadAsync(
             connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         var coding = await CodingStateSnapshot.ReadAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var subagents = await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         if (goalLedger is not null && goalScope is { } deliveryScope)
         {
             var delivery = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, deliveryScope, cancellationToken);
@@ -880,6 +881,7 @@ internal static class ConversationEvents
             execJobs, interactiveSessions, compactions, goalLedger,
             MaintenanceFailures: maintenanceFailures,
             Coding: coding,
+            Subagents: subagents,
             InteractiveSessionsAvailable: listedInteractiveSessions is not null,
             Coverage: coverage);
     }
@@ -928,6 +930,9 @@ internal static class ConversationEvents
         // Coding conversations only: branch, mode, checkpoint summary and open diagnostics (bounded).
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         CodingStateSnapshot.State? Coding,
+        // The conversation's listed subagent children (SubagentStore.ReadListAsync); omitted when none is listed.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        SubagentStore.SubagentList? Subagents,
         [property: System.Text.Json.Serialization.JsonIgnore]
         bool InteractiveSessionsAvailable,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]

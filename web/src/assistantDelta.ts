@@ -53,6 +53,16 @@ export function reconcilePartialAssistant(
   ) ? null : partial
 }
 
+/** The in-progress text a live tail shows: the reconciled partial unless it is suppressed or blank; else null. */
+export function visiblePartialText(
+  partial: PartialAssistant | null,
+  messages: readonly DurableAssistantMessage[],
+  runs: readonly AssistantRunState[],
+): string | null {
+  const visible = reconcilePartialAssistant(partial, messages, runs)
+  return visible && !visible.suppressed && visible.content.trim().length > 0 ? visible.content : null
+}
+
 export function retainPartialAssistantForRun(
   partial: PartialAssistant | null,
   runId: string,

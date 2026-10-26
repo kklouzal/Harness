@@ -78,6 +78,7 @@ try {
       id: conversationId, ownerUserId: 'fixture-user', agentId, title: 'Fixture conversation',
       providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null,
       projectId: null,
+      parentConversationId: null,
     }] })
     if (pathname === `/api/conversations/${conversationId}/events`) return route.fulfill({ contentType: 'text/event-stream', body:
       'event: conversation-state\ndata: ' + JSON.stringify({ conversationId, agentId, messages,
@@ -284,7 +285,7 @@ try {
       capacity: { finiteRunning: 2, finiteLimit: 2, serviceRunning: 2, serviceLimit: 2, serviceOutstanding: 2,
         queued: 1, queuedLimit: 64, ownerOutstanding: 5, ownerLimit: 16 } } }]
   await page.goto(origin, { waitUntil: 'domcontentloaded' })
-  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
   await page.getByRole('alert', { name: 'Context maintenance failure' }).waitFor()
   assert.match(await page.getByRole('alert', { name: 'Context maintenance failure' }).innerText(), /18 failures/)
   await page.getByRole('button', { name: /^Runtime \d+ activity items, open inspector$/ }).click()
@@ -330,7 +331,7 @@ try {
   checks.push('Scoped index recovery acknowledges its write before a failed refresh, never claims indexing completion or replays POST')
   execJobs = execJobs.map(job => ({ ...job, startedAt: stamp,
     scheduling: { ...job.scheduling, started: true, leaseHeld: true, settlement: 'unconfirmed' } }))
-  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
   await page.reload({ waitUntil: 'domcontentloaded' })
   await page.getByRole('button', { name: /^Runtime \d+ activity items, open inspector$/ }).click()
   const settlementInspector = page.getByRole('complementary', { name: 'Runtime activity' })
