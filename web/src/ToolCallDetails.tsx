@@ -5,13 +5,13 @@ import { decodeToolCallDetail, type ToolCallDetail } from './toolCallDetails.ts'
 import type { FileDiff } from './fileToolDiff.ts'
 
 /** A file_edit/file_create result diff: one row per line with old/new numbers; +/- stay in the text. */
-export function FileDiffView({ diff }: { diff: FileDiff }) {
+export function FileDiffView({ diff, label = 'File diff' }: { diff: FileDiff; label?: string }) {
   return <div className="file-diff">
     <p className="file-diff-stat">
       <span className="file-diff-added">+{diff.added}</span> <span className="file-diff-removed">−{diff.removed}</span>
       {' '}lines{diff.truncated ? ' (diff truncated)' : ''}
     </p>
-    <KeyboardScrollable as="div" className="file-diff-rows" contentKey={diff.lines.length} label="File diff">
+    <KeyboardScrollable as="div" className="file-diff-rows" contentKey={diff.lines.length} label={label}>
       {diff.lines.map((line, index) => <div key={index} className={`file-diff-row file-diff-${line.kind}`}>
         <span className="file-diff-number" aria-hidden="true">{line.oldLine ?? ''}</span>
         <span className="file-diff-number" aria-hidden="true">{line.newLine ?? ''}</span>

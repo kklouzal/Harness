@@ -205,3 +205,6 @@ export function providerSelectionRequestIsCurrent(
 export function providerModelLabel(model: ProviderModel): string {
   return model.displayName ?? model.name ?? model.id
 }
+
+/** Why the conversation header's selections (provider, model, thinking, MCP tools) cannot change now. */
+export const conversationSelectionLockedNote = 'Conversation selection is locked while queued or running work exists.'

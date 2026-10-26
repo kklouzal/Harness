@@ -2,8 +2,8 @@ import { workspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
 
 export const WORKSPACE_NAVIGATION_KEY = 'harness.workspace-navigation.v1'
 
-export type SettingsSectionId = 'connections' | 'channels' | 'runtime' | 'storage' | 'web-search' | 'rules' | 'commands' | 'language-packs'
-export type SettingsRegistryId = 'providers' | 'channels'
+export type SettingsSectionId = 'connections' | 'channels' | 'mcp' | 'runtime' | 'storage' | 'web-search' | 'rules' | 'commands' | 'language-packs'
+export type SettingsRegistryId = 'providers' | 'channels' | 'mcp'
 /** The Chat page's rail: ordinary conversations, or coding projects and their conversations. */
 export type ChatMode = 'conversation' | 'coding'
 /** One Chat page mode's selection: the agent shown and, when one is open, its conversation of that mode. */
@@ -25,8 +25,8 @@ export type WorkspaceNavigation = {
 type StorageReader = Pick<Storage, 'getItem'>
 type StorageWriter = Pick<Storage, 'setItem'>
 
-const settingsSections: readonly SettingsSectionId[] = ['connections', 'channels', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs']
-const settingsRegistries: readonly SettingsRegistryId[] = ['providers', 'channels']
+const settingsSections: readonly SettingsSectionId[] = ['connections', 'channels', 'mcp', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs']
+const settingsRegistries: readonly SettingsRegistryId[] = ['providers', 'channels', 'mcp']
 const chatModes: readonly ChatMode[] = ['conversation', 'coding']
 
 function optionalId(value: unknown): string | null {
