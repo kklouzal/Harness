@@ -3579,6 +3579,14 @@ internal sealed class RunWorker(
                 status = result.Success ? "succeeded" : "execution_failed";
                 error = result.Error;
             }
+            else if (call.AskUser is not null
+                     && AskUserTool.IntentRefusal(call.AskUser, context.Claim.IsSubagent, context.Coding is not null,
+                         context.Root.Mode) is { } refusal)
+            {
+                content = ModelInputJson.Serialize(new { status = "refused", error = refusal });
+                status = "execution_failed";
+                error = refusal;
+            }
             else if (call.AskUser is not null)
             {
                 // The question itself is durable in provider_arguments_json.

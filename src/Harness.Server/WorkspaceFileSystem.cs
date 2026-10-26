@@ -23,6 +23,7 @@ internal static class WorkspaceFileSystem
     private const ushort DirectoryFileType = 0x4000;
     private const ushort SymbolicLinkFileType = 0xa000;
     private const uint StatxMode = 0x0002;
+    private const ushort OwnerExecute = 0x40;
     private const uint StatxUid = 0x0008;
     private const ushort FileTypeMask = 0xf000;
     private const ushort RegularFileType = 0x8000;
@@ -333,8 +334,8 @@ internal static class WorkspaceFileSystem
 
     internal enum EntryKind { Missing, Directory, RegularFile, SymbolicLink, Other }
 
-    /// <summary>One entry's own metadata (never a symbolic link's target).</summary>
-    internal readonly record struct EntryInfo(EntryKind Kind, long Size, long AllocatedBytes);
+    /// <summary>One entry's own metadata (never a symbolic link's target); <c>Executable</c> is the owner's execute bit.</summary>
+    internal readonly record struct EntryInfo(EntryKind Kind, long Size, long AllocatedBytes, bool Executable = false);
 
     /// <summary>Allocated bytes and entries beneath a tree; Truncated when the entry bound stopped the walk.</summary>
     internal readonly record struct TreeUsage(long AllocatedBytes, long Entries, bool Truncated);
@@ -397,7 +398,7 @@ internal static class WorkspaceFileSystem
         internal EntryInfo Inspect(string name)
         {
             ValidateEntryName(name);
-            if (Statx(_handle, name, AtSymlinkNoFollow, StatxType | StatxSize | StatxBlocks, out var metadata) != 0)
+            if (Statx(_handle, name, AtSymlinkNoFollow, StatxType | StatxMode | StatxSize | StatxBlocks, out var metadata) != 0)
             {
                 var error = Marshal.GetLastPInvokeError();
                 if (error is ErrorNotFound or ErrorNotDirectory) return new(EntryKind.Missing, 0, 0);
@@ -414,7 +415,7 @@ internal static class WorkspaceFileSystem
             };
             var size = (metadata.Mask & StatxSize) != 0 ? checked((long)metadata.Size) : 0;
             var allocated = (metadata.Mask & StatxBlocks) != 0 ? checked((long)metadata.Blocks * 512) : size;
-            return new(kind, size, allocated);
+            return new(kind, size, allocated, (metadata.Mask & StatxMode) != 0 && (metadata.Mode & OwnerExecute) != 0);
         }
 
         // Removes an entry and everything beneath it on owned descriptors: directories are

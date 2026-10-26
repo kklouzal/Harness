@@ -7,7 +7,8 @@ using NpgsqlTypes;
 /// repository through the sandboxed runner. A merged pull request marks the branch merged and
 /// schedules reconciliation, which removes its worktree and archives the branch (CodingMaintenance).
 /// </summary>
-internal sealed class CodingUpstreamDirectory(CodingStore store, GitEngine engine) : IUpstreamProjectDirectory
+internal sealed class CodingUpstreamDirectory(CodingStore store, GitEngine engine, AssistantDeltaBroadcaster? broadcaster = null)
+    : IUpstreamProjectDirectory
 {
     public async Task<UpstreamProjectRecord?> FindProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
         await store.GetProjectAsync(ownerUserId, projectId, cancellationToken) is { } project
@@ -58,6 +59,7 @@ internal sealed class CodingUpstreamDirectory(CodingStore store, GitEngine engin
             Value = GitEngine.IsSha(mergeCommit) ? mergeCommit! : DBNull.Value
         });
         await command.ExecuteNonQueryAsync(cancellationToken);
+        broadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
     }
 
     public async Task DefaultBranchUpdatedAsync(Guid ownerUserId, Guid projectId, string commit, CancellationToken cancellationToken)
@@ -72,5 +74,13 @@ internal sealed class CodingUpstreamDirectory(CodingStore store, GitEngine engin
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("commit", commit);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        // Every branch's behind count changed: the state streams carry the new main commit, which
+        // the Coding rail follows to re-read its rows.
+        await using var conversations = new NpgsqlCommand(
+            "SELECT conversation_id FROM coding_conversations WHERE project_id = @project AND owner_user_id = @owner;", connection);
+        conversations.Parameters.AddWithValue("project", projectId);
+        conversations.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await conversations.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) broadcaster?.NotifyDurableStateChanged(ownerUserId, reader.GetGuid(0));
     }
 }

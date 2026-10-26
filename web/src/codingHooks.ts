@@ -3,14 +3,12 @@ import { ApiError, api, jsonRequest } from './appApi.ts'
 import {
   codingPaths, decodeCodingConversations, decodeCodingState, decodeModeResult, decodeProjects, decodePullRequestOpened,
   decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeUpstream, runningJobsRefusal,
-  type CodingCheckpoint, type CodingConversation, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
+  type CodingCheckpoint, type CodingConversationRow, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
   type PullRequest, type RewindScope, type UpstreamView,
 } from './codingApi.ts'
-import { createContentLoader, type ContentLoader } from './contentLoader.ts'
-import { effectiveMode, modeSwitchReducer, reconcilePendingRewind, type PendingRewind } from './codingModel.ts'
+import { effectiveMode, modeSwitchReducer } from './codingModel.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 
-const isAbort = (failure: unknown) => failure instanceof DOMException && failure.name === 'AbortError'
 export const failureText = (failure: unknown, fallback: string) => failure instanceof Error ? failure.message : fallback
 
 export type Loadable<T> = { status: 'loading' } | { status: 'loaded'; value: T } | { status: 'failed'; error: string }
@@ -22,7 +20,7 @@ export type Loadable<T> = { status: 'loading' } | { status: 'loaded'; value: T }
  */
 export function useCodingProjects(enabled: boolean) {
   const [projects, setProjects] = useState<Loadable<CodingProject[]> | null>(null)
-  const [conversations, setConversations] = useState<Record<string, Loadable<CodingConversation[]>>>({})
+  const [conversations, setConversations] = useState<Record<string, Loadable<CodingConversationRow[]>>>({})
   const [upstreams, setUpstreams] = useState<Record<string, Loadable<UpstreamView>>>({})
   const projectRead = useRef<AbortController | null>(null)
   const conversationReads = useRef(new Map<string, AbortController>())
@@ -102,45 +100,6 @@ export function useCodingProjects(enabled: boolean) {
 
 export type CodingProjects = ReturnType<typeof useCodingProjects>
 
-/** Per-row branch details of the Coding rail (ahead/behind and pull request). */
-export type CodingRowDetails = { ahead: number; behind: number; pullRequest: PullRequest | null | 'unavailable' }
-
-/**
- * Reads rail-row details for conversations other than the selected one (whose live state the
- * header already holds). GET .../coding runs git, so rows are read one at a time per batch with
- * at most two batches in flight, and keyed by the branch's last activity: a row is read again
- * only after its conversation changed. A failed pull-request read leaves that part unavailable.
- */
-export function createCodingRowLoader(): ContentLoader<CodingRowDetails> {
-  return createContentLoader<CodingRowDetails>({
-    read: async (keys, signal) => {
-      const rows: { id: string; value: CodingRowDetails | null }[] = []
-      for (const key of keys) {
-        const conversationId = key.slice(0, key.indexOf('|'))
-        try {
-          const state = decodeCodingState(await api<unknown>(codingPaths.coding(conversationId), { signal }), conversationId)
-          let pullRequest: CodingRowDetails['pullRequest'] = 'unavailable'
-          try {
-            pullRequest = decodePullRequestRead(await api<unknown>(codingPaths.pullRequest(conversationId), { signal }), conversationId)
-          } catch (failure) {
-            if (isAbort(failure)) throw failure
-          }
-          rows.push({ id: key, value: state.git ? { ahead: state.git.ahead, behind: state.git.behind, pullRequest } : null })
-        } catch (failure) {
-          if (isAbort(failure)) throw failure
-          rows.push({ id: key, value: null })
-        }
-      }
-      return rows.filter(row => row.value !== null).map(row => ({ id: row.id, ...row.value }))
-    },
-    decodeRow: row => typeof row.id === 'string' && typeof row.ahead === 'number' && typeof row.behind === 'number'
-      ? { id: row.id, value: { ahead: row.ahead, behind: row.behind, pullRequest: row.pullRequest as CodingRowDetails['pullRequest'] } }
-      : null,
-  })
-}
-
-export const codingRowKey = (conversation: CodingConversation) => `${conversation.conversationId}|${conversation.lastActivityAt}`
-
 /**
  * Live coding state of the selected coding conversation: the SSE snapshot (`snapshot`) plus the
  * git view (GET .../coding, re-read when the snapshot changes), its pull request and the
@@ -157,21 +116,23 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   const [pullRequest, setPullRequest] = useState<{ conversationId: string; value: PullRequest | null; error: string | null } | null>(null)
   const [confirmedMode, setConfirmedMode] = useState<{ conversationId: string; mode: CodingMode; revision: number } | null>(null)
   const [modeSwitch, dispatchModeSwitch] = useReducer(modeSwitchReducer, { status: 'idle' })
-  const [pendingRewind, setPendingRewind] = useState<PendingRewind | null>(null)
+  /** A rewind this tab redid: its banner hides at once, before the snapshot reports it gone. */
+  const [redoneRewindId, setRedoneRewindId] = useState<string | null>(null)
   const [action, setAction] = useState<{ kind: 'rewind' | 'redo' | 'pull-request'; error: string | null; busy: boolean } | null>(null)
   /** Bumped after this tab changed the branch (rewind, redo) so panes re-read. */
   const [revision, setRevision] = useState(0)
   const conversationRef = useRef(conversationId)
   conversationRef.current = conversationId
   const snapshotKey = snapshot
-    ? [snapshot.latestCheckpoint?.id ?? '', snapshot.modeRevision, snapshot.redoAvailable, snapshot.syncOperation ?? '', snapshot.worktreeState].join('|')
+    ? [snapshot.latestCheckpoint?.id ?? '', snapshot.modeRevision, snapshot.pendingRewind?.rewindId ?? '', snapshot.mainCommit ?? '',
+      snapshot.syncOperation ?? '', snapshot.worktreeState].join('|')
     : null
 
   // Conversation switches drop the previous conversation's local state.
   const [owner, setOwner] = useState(conversationId)
   if (owner !== conversationId) {
     setOwner(conversationId)
-    setPendingRewind(null)
+    setRedoneRewindId(null)
     setAction(null)
     dispatchModeSwitch({ type: 'dismiss' })
   }
@@ -214,30 +175,30 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     return () => controller.abort()
   }, [conversationId, upstreamConfigured, latestCheckpointId, readPullRequest])
 
-  const redoAvailable = snapshot?.redoAvailable ?? false
-  const hasSnapshot = snapshot !== null
-  useEffect(() => {
-    if (conversationId && hasSnapshot) setPendingRewind(current => reconcilePendingRewind(current, conversationId, redoAvailable))
-  }, [conversationId, redoAvailable, hasSnapshot])
+  const snapshotRewind = snapshot?.pendingRewind ?? null
+  const pendingRewind = snapshotRewind && snapshotRewind.rewindId !== redoneRewindId ? snapshotRewind : null
 
   const confirmed = confirmedMode?.conversationId === conversationId ? confirmedMode : null
   const shown = snapshot ? effectiveMode(snapshot, confirmed) : null
   // Identity follows the values, so memoized controls keep their props between snapshot frames.
   const mode = useMemo(() => shown ? { mode: shown.mode, revision: shown.revision } : null, [shown?.mode, shown?.revision])
 
+  /** True when the server confirmed the switch. */
   const setMode = useCallback(async (target: CodingMode, cancelRunning = false) => {
-    if (!conversationId || !mode) return
+    if (!conversationId || !mode) return false
     dispatchModeSwitch({ type: 'request', target, cancelRunning })
     try {
       const result = decodeModeResult(await api<unknown>(codingPaths.mode(conversationId),
         jsonRequest({ mode: target, revision: mode.revision, cancelRunning }, 'PUT')))
-      if (conversationRef.current !== conversationId) return
+      if (conversationRef.current !== conversationId) return false
       setConfirmedMode({ conversationId, ...result })
       dispatchModeSwitch({ type: 'succeeded' })
+      return true
     } catch (failure) {
-      if (conversationRef.current !== conversationId) return
+      if (conversationRef.current !== conversationId) return false
       const busy = failure instanceof ApiError && failure.status === 409 ? runningJobsRefusal(failure.details) : null
       dispatchModeSwitch(busy ? { type: 'running_jobs', ...busy } : { type: 'failed', message: failureText(failure, 'The mode could not be changed.') })
+      return false
     }
   }, [conversationId, mode])
 
@@ -245,10 +206,10 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     if (!conversationId) return false
     setAction({ kind: 'rewind', error: null, busy: true })
     try {
-      const outcome = decodeRewindOutcome(await api<unknown>(codingPaths.rewind(conversationId),
+      // The banner follows the conversation state stream, which the rewind notifies.
+      decodeRewindOutcome(await api<unknown>(codingPaths.rewind(conversationId),
         jsonRequest({ checkpointId: checkpoint.id, scope })), checkpoint.id, scope)
       if (conversationRef.current !== conversationId) return false
-      setPendingRewind({ conversationId, outcome })
       setAction(null)
       setRevision(value => value + 1)
       return true
@@ -263,9 +224,9 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     if (!conversationId) return
     setAction({ kind: 'redo', error: null, busy: true })
     try {
-      decodeRedoOutcome(await api<unknown>(codingPaths.redo(conversationId), { method: 'POST' }))
+      const redone = decodeRedoOutcome(await api<unknown>(codingPaths.redo(conversationId), { method: 'POST' }))
       if (conversationRef.current !== conversationId) return
-      setPendingRewind(null)
+      setRedoneRewindId(redone.rewindId)
       setAction(null)
       setRevision(value => value + 1)
     } catch (failure) {
@@ -302,7 +263,7 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     modeSwitch,
     dismissModeSwitch,
     setMode,
-    pendingRewind: current(pendingRewind),
+    pendingRewind,
     action,
     dismissAction,
     rewind,

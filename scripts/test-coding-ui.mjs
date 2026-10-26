@@ -22,8 +22,8 @@ const stamp = (minutes) => new Date(Date.UTC(2026, 9, 26, 9, minutes)).toISOStri
 const agentA = uuid(1), agentB = uuid(2)
 const plain = uuid(11), c1 = uuid(31), c2 = uuid(32), c3 = uuid(33), created = uuid(34)
 const p1 = uuid(21), p2 = uuid(22), p3 = uuid(23)
-const runA = uuid(41), runB = uuid(42), job = uuid(51)
-const providerId = uuid(61)
+const runA = uuid(41), runB = uuid(42), runQ = uuid(43), job = uuid(51), questionTool = uuid(61), questionMessage = uuid(802)
+const providerId = uuid(62)
 const checks = [], failures = []
 let server, browser
 
@@ -78,10 +78,41 @@ function fixture() {
     checkpoints: { [c1]: [checkpoint(6, 'turn', runB, 'Coder: Wire the inspector panes', 30, 3, 40, 6),
       checkpoint(5, 'snapshot', runB, null, 28, 2, 31, 4), checkpoint(4, 'turn', runA, 'Coder: Add the coding rail', 20, 2, 18, 2),
       checkpoint(3, 'snapshot', runA, null, 18), checkpoint(2, 'snapshot', runA, null, 15), checkpoint(1, 'base', null, null, 1, 0, 0, 0)] },
-    redo: { [c1]: false },
+    // Branch details the list reports per row (GET /api/projects/{id}/conversations); merged branches are archived.
+    counts: { [c1]: { ahead: 3, behind: 1 }, [c2]: { ahead: 0, behind: 2 } },
+    rewinds: {},
+    buildRequests: {},
+    transcripts: {},
+    pendingQuestions: [],
     terminals: {},
     bodies: [],
   }
+}
+
+const listRow = (state, item) => ({ ...item, ahead: state.counts[item.conversationId]?.ahead ?? null,
+  behind: state.counts[item.conversationId]?.behind ?? null,
+  pullRequest: state.pullRequests[item.conversationId]?.number ? { number: state.pullRequests[item.conversationId].number,
+    state: state.pullRequests[item.conversationId].state, url: state.pullRequests[item.conversationId].url } : null })
+
+// A finished Plan-mode turn whose last tool asked to switch to Build (ask_user intent request_build_mode).
+function planQuestion(state, conversationId, agentId) {
+  const run = { id: runQ, ownerUserId: 'fixture-user', conversationId, status: 'succeeded', createdAt: stamp(10), startedAt: stamp(10),
+    completedAt: stamp(12), error: null, promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null,
+    cacheWritePromptTokens: null, providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model',
+    providerReasoningEffort: null }
+  const tool = { id: questionTool, ownerUserId: 'fixture-user', agentId, conversationId, runId: runQ, sequence: 1, runSequence: 1,
+    providerCallId: 'call-plan-ready', providerTurnId: null, providerToolName: 'ask_user', command: null, status: 'succeeded', stdout: '',
+    stderr: '', error: null, exitCode: null, requestedAt: stamp(11), startedAt: stamp(11), completedAt: stamp(11),
+    question: { id: questionTool.replaceAll('-', ''), prompt: 'The plan is ready in .harness/plans. Switch to Build mode so I can make the change?',
+      allowMultiple: false, allowCustomResponse: true, choices: [{ id: '1', label: 'Switch to Build', description: null },
+        { id: '2', label: 'Keep planning', description: null }] } }
+  state.transcripts[conversationId] = {
+    messages: [{ id: uuid(801), conversationId, runId: runQ, runSequence: 0, role: 'user', content: 'Plan the parser change.', createdAt: stamp(10) },
+      { id: questionMessage, conversationId, runId: runQ, runSequence: 2, role: 'assistant', content: tool.question.prompt, createdAt: stamp(12) }],
+    runs: [run], toolExecutions: [tool] }
+  state.buildRequests[conversationId] = questionTool
+  state.pendingQuestions = [{ conversationId, agentId, runId: runQ, executionId: questionTool, conversationTitle: 'Explore the parser',
+    agentName: 'Reviewer', createdAt: stamp(12), reminderDueAt: stamp(27) }]
 }
 
 // Project terminals of the fixture: GET/POST .../terminals views (CodingTerminalView).
@@ -105,8 +136,9 @@ const codingSection = (state, conversationId) => {
   const items = state.checkpoints[conversationId] ?? []
   const mode = state.modes[conversationId] ?? { mode: entry.mode, revision: entry.modeRevision }
   return { projectId: entry.projectId, projectName: state.projects.find(item => item.id === entry.projectId).name, branch: entry.branchName,
-    base: 'main', mode: mode.mode, modeRevision: mode.revision, worktreeState: 'present', syncOperation: null, checkpointCount: items.length,
-    latestCheckpoint: items[0] ?? null, redoAvailable: state.redo[conversationId] ?? false,
+    base: 'main', mainCommit: sha('a'), mode: mode.mode, modeRevision: mode.revision, worktreeState: 'present', syncOperation: null,
+    checkpointCount: items.length, latestCheckpoint: items[0] ?? null, pendingRewind: state.rewinds[conversationId] ?? null,
+    buildRequested: mode.mode === 'plan' && state.buildRequests[conversationId] ? { questionId: state.buildRequests[conversationId] } : null,
     terminals: (state.terminals[conversationId] ?? []).map(item => ({ id: item.id, mode: item.mode, createdAt: item.createdAt, cleanupError: null })),
     diagnostics: entry.projectId === p1 ? [{ id: uuid(71), projectId: p1, conversationId: null, runId: null, kind: 'storage_warning',
       code: 'project_quota', message: 'The project uses 10.4 GiB, above its soft quota of 10.0 GiB. Remove finished conversations or raise the quota.',
@@ -114,8 +146,10 @@ const codingSection = (state, conversationId) => {
 }
 const snapshot = (state, conversationId, agentId) => {
   const coding = codingSection(state, conversationId)
-  return { conversationId, agentId, messages: [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
-    content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: [], reasoningMessages: [], toolExecutions: [], execJobs: [],
+  const transcript = state.transcripts[conversationId]
+  return { conversationId, agentId, messages: transcript?.messages ?? [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
+    content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
+  toolExecutions: transcript?.toolExecutions ?? [], execJobs: [],
   interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [], ...(coding ? { coding } : {}) }
 }
 
@@ -159,7 +193,7 @@ async function route(state, request) {
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ providerId: p.split('/')[3], providerType: 'fixture', availability: 'available',
     error: null, models: [{ id: 'fixture-model', name: null, displayName: 'Fixture model', description: null, contextMaximum: 262144,
       supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] })
-  if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
+  if (p === '/api/notifications/state') return json({ pendingQuestions: state.pendingQuestions })
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
   if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
     canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
@@ -206,7 +240,7 @@ async function route(state, request) {
       return json(current)
     }
     if (!tail && method === 'DELETE') return json({ error: 'The project still has 3 conversations; delete them first.' }, 409)
-    if (tail === 'conversations' && method === 'GET') return json(state.projectConversations[id])
+    if (tail === 'conversations' && method === 'GET') return json(state.projectConversations[id].map(item => listRow(state, item)))
     if (tail === 'conversations' && method === 'POST') {
       const request = body()
       const value = branch(created, id, request.agentId, request.title ?? 'New coding conversation', 'fix-the-build-1000',
@@ -230,20 +264,26 @@ async function route(state, request) {
       cacheBytes: 1_100_000_000, worktrees: 3, truncated: false, measuredAt: stamp(4) }, measuredAt: stamp(4),
     refreshRequested: url.searchParams.get('refresh') === 'true', snapshotCount: 42, softQuotaBytes: current.softQuotaBytes,
     disk: { totalBytes: 238_000_000_000, freeBytes: 132_000_000_000 }, warnings: [] })
+    // ref=worktree&conversationId= reads the live working tree: no commit, and an uncommitted file.
+    const worktree = url.searchParams.get('ref') === 'worktree'
+    if (worktree && !url.searchParams.get('conversationId')) return json({ error: 'ref=worktree needs conversationId.' }, 400)
+    const commit = worktree ? null : sha(url.searchParams.get('ref') === 'main' ? 'a' : 'b')
     if (tail === 'files') {
       const path = url.searchParams.get('path') ?? ''
       const entries = path === '' ? [{ name: 'README.md', type: 'file', mode: '100644', size: readme.length },
-        { name: 'src', type: 'directory', mode: '040000', size: null }, { name: 'package.json', type: 'file', mode: '100644', size: 512 }]
+        { name: 'src', type: 'directory', mode: '040000', size: null }, { name: 'package.json', type: 'file', mode: '100644', size: 512 },
+        ...(worktree ? [{ name: 'notes.txt', type: 'file', mode: '100644', size: 18 }] : [])]
         : path === 'src' ? [{ name: 'App.tsx', type: 'file', mode: '100644', size: 8400 }, { name: 'codingApi.ts', type: 'file', mode: '100644', size: 3000 }]
           : null
-      return entries ? json({ commit: sha(url.searchParams.get('ref') === 'main' ? 'a' : 'b'), path, entries, truncated: false })
+      return entries ? json({ commit, path, entries, truncated: false })
         : json({ error: 'The path is not a directory at this ref.' }, 404)
     }
     if (tail === 'file') {
       const path = url.searchParams.get('path')
-      if (path === `.harness/plans/${c1}.md`) return json({ commit: sha('b'), path, size: 120, binary: false, truncated: false,
+      if (path === `.harness/plans/${c1}.md`) return json({ commit, path, size: 120, binary: false, truncated: false,
         content: '# Plan\n\n1. Add the **projects rail**.\n2. Wire the inspector panes.\n3. Verify phone layouts at 320 px.\n' })
-      if (path === 'README.md') return json({ commit: sha('b'), path, size: readme.length, binary: false, content: readme, truncated: false })
+      if (path === 'README.md') return json({ commit, path, size: readme.length, binary: false, content: readme, truncated: false })
+      if (path === 'notes.txt' && worktree) return json({ commit, path, size: 18, binary: false, content: 'not committed yet\n', truncated: false })
       return json({ error: 'The path is not a file at this ref.' }, 404)
     }
   }
@@ -258,8 +298,9 @@ async function route(state, request) {
       const mode = state.modes[id] ?? { mode: entry.mode, revision: entry.modeRevision }
       return json({ conversation: { ...entry, mode: mode.mode, modeRevision: mode.revision }, base: 'main', planPath: `.harness/plans/${id}.md`,
         git: { head: entry.branchName, ahead: id === c1 ? 3 : 0, behind: id === c1 ? 1 : 2, changed: [], changedTruncated: false, conflicts: [],
-          invariantViolations: [] }, gitError: null, latestCheckpoint: state.checkpoints[id]?.[0] ?? null, redoAvailable: state.redo[id] ?? false,
-        diagnostics: [] })
+          invariantViolations: [] }, gitError: null, latestCheckpoint: state.checkpoints[id]?.[0] ?? null,
+        pendingRewind: state.rewinds[id] ?? null,
+        buildRequested: mode.mode === 'plan' && state.buildRequests[id] ? { questionId: state.buildRequests[id] } : null, diagnostics: [] })
     }
     if (tail === 'coding/mode') {
       const request = body()
@@ -301,7 +342,10 @@ async function route(state, request) {
       const checkpointId = tail.split('/')[1]
       const item = state.checkpoints[id].find(value => value.id === checkpointId)
       const previous = state.checkpoints[id].find(value => value.sequence === item.sequence - 1)
-      return json({ checkpoint: item, from: previous?.id ?? null, diff: patch, truncated: false })
+      // A turn commit or milestone is diffed from its parent commit (the whole turn); a step from the previous checkpoint.
+      const base = item.kind === 'turn' || item.kind === 'milestone' ? 'parent' : previous ? 'previous' : 'none'
+      return json({ checkpoint: item, base, from: base === 'previous' ? previous.id : null,
+        fromCommit: base === 'parent' ? sha('f') : base === 'previous' ? previous.commit : null, diff: patch, truncated: false })
     }
     if (tail === 'diff') return json(url.searchParams.get('base') === 'head'
       ? { from: sha('6'), filesChanged: 0, insertions: 0, deletions: 0, diff: '', truncated: false, omittedFiles: [] }
@@ -309,24 +353,40 @@ async function route(state, request) {
     if (tail === 'rewind') {
       const request = body()
       const item = state.checkpoints[id].find(value => value.id === request.checkpointId)
-      state.redo[id] = true
-      return json({ rewindId: uuid(95), scope: request.scope, state: 'pending', checkpoint: item, restoredFiles: ['README.md', 'src/codingApi.ts'],
+      state.rewindCount = (state.rewindCount ?? 0) + 1
+      state.rewinds[id] = { rewindId: uuid(950 + state.rewindCount), scope: request.scope, checkpointId: item.id, sequence: item.sequence, restoredFileCount: 2,
+        createdAt: stamp(45) }
+      return json({ rewindId: state.rewinds[id].rewindId, scope: request.scope, state: 'pending', checkpoint: item, restoredFiles: ['README.md', 'src/codingApi.ts'],
         branchResetTo: item.kind === 'turn' ? item.commit : null, conversationHiddenAtNextMessage: request.scope === 'files_and_conversation' })
     }
-    if (tail === 'rewind/redo') { state.bodies.push({ method, path: p, body: null }); state.redo[id] = false; return json({ rewindId: uuid(95), state: 'redone' }) }
+    if (tail === 'rewind/redo') {
+      state.bodies.push({ method, path: p, body: null })
+      const redone = state.rewinds[id].rewindId
+      delete state.rewinds[id]
+      return json({ rewindId: redone, state: 'redone' })
+    }
     if (tail === 'pull-request' && method === 'GET') return entry ? json({ pullRequest: state.pullRequests[id] ?? null })
       : json({ error: 'Not a coding conversation.', code: 'not_coding_conversation' }, 404)
     if (tail === 'pull-request' && method === 'POST') {
       body()
       state.pullRequests[id] = { conversationId: id, projectId: entry.projectId, remoteBranch: `harness/harness-web/${entry.branchName.slice(8)}`, number: 12,
         url: 'https://github.com/example/harness-web/pull/12', state: 'open', headCommit: sha('6'), mergeCommit: null, mergedAt: null, closedAt: null,
-        pushedCommit: sha('6'), pushedAt: stamp(31), forcedAt: null, pendingCommit: null, pushError: null, pollError: null, mergeSettled: false }
+        pushedCommit: sha('6'), pushedAt: stamp(31), forcedAt: null, pendingCommit: null, pushError: null, pollError: null, mergeSettled: false,
+        checks: { state: 'failure', total: 4, failed: 1, partial: true } }
       return json({ pullRequest: state.pullRequests[id], created: true, push: 'created' })
     }
-    if (tail === 'messages') return json([{ id: uuid(800), conversationId: id, runId: null, runSequence: null, role: 'user',
-      content: 'Build the Coding mode UI.', createdAt: stamp(2) }])
-    if (['runs', 'compactions', 'exec-jobs', 'attachments'].includes(tail)) return json([])
-    if (tail === 'reasoning-messages' || tail === 'tool-executions') return json([])
+    if (tail === 'messages') return json(state.transcripts[id]?.messages ?? [{ id: uuid(800), conversationId: id, runId: null, runSequence: null,
+      role: 'user', content: 'Build the Coding mode UI.', createdAt: stamp(2) }])
+    if (tail === 'runs') return json(state.transcripts[id]?.runs ?? [])
+    if (tail === 'tool-executions') return json(state.transcripts[id]?.toolExecutions ?? [])
+    if (tail === 'turns' && method === 'POST') {
+      const request = body()
+      return json({ message: { id: uuid(803), conversationId: id, runId: uuid(44), runSequence: 0, role: 'user', content: request.content,
+        createdAt: stamp(50) }, run: { ...state.transcripts[id].runs[0], id: uuid(44), status: 'queued', startedAt: null, completedAt: null,
+        createdAt: stamp(50) } }, 202)
+    }
+    if (['compactions', 'exec-jobs', 'attachments'].includes(tail)) return json([])
+    if (tail === 'reasoning-messages') return json([])
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
     if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
       candidateMessageTokens: 0, availableTokens: 262044 })
@@ -411,10 +471,12 @@ try {
       await rail.locator('.coding-row', { hasText: 'Old spike' }).getByText('Merged').waitFor()
       await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).getByText('↑3 ↓1').waitFor()
       assert.equal(await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).locator('.ahead-behind .visually-hidden').textContent(), '3 commits ahead of main, 1 behind')
+      await rail.locator('.coding-row', { hasText: 'Explore the parser' }).getByText('↑0 ↓2').waitFor()
+      assert.equal(await rail.locator('.coding-row', { hasText: 'Old spike' }).locator('.ahead-behind').count(), 0, 'an archived branch has no counts')
       await rail.locator('.coding-row', { hasText: 'Add the coding UI' }).getByText('harness/add-the-coding-ui-1000').waitFor()
       await shot('desktop-projects-rail')
-      // Merged branches are not read for details; active ones are.
-      assert.equal(state.requests.filter(r => r.path === `/api/conversations/${c3}/coding`).length, 0)
+      // The list read carries every row's details: no per-row coding or pull-request reads.
+      assert.deepEqual(state.requests.filter(r => /^\/api\/conversations\/[^/]+\/(coding|pull-request)$/.test(r.path)), [])
     })
     await check('a project is created from a copy of an agent workspace', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
@@ -532,7 +594,7 @@ try {
       await dialog.getByRole('button', { name: 'Rewind files & conversation' }).click()
       await dialog.waitFor({ state: 'detached' })
       await emitState(c1, agentA)
-      await inspector.getByText(/Files rewound to checkpoint #3 \(2 files restored\)/).waitFor()
+      await inspector.getByText(/Files and conversation rewound to checkpoint #3 \(2 files restored\)/).waitFor()
       await page.locator('.rewind-notice', { hasText: 'hidden when you send your next message' }).waitFor()
       await shot('desktop-checkpoints-rewound')
       await page.locator('.rewind-notice').getByRole('button', { name: 'Redo' }).click()
@@ -545,15 +607,28 @@ try {
       assert.equal(await filesOnly.getByRole('radio', { name: /Files only/ }).isChecked(), true)
       await filesOnly.getByRole('button', { name: 'Rewind files' }).click()
       await filesOnly.waitFor({ state: 'detached' })
-      await inspector.getByText(/The transcript is kept/).waitFor()
+      await emitState(c1, agentA)
+      await inspector.getByText(/^Files rewound to checkpoint #3 \(2 files restored\)\. The transcript is kept/).waitFor()
       const rewinds = state.bodies.filter(item => item.path.endsWith('/rewind')).map(item => item.body)
       assert.deepEqual(rewinds, [{ checkpointId: uuid(103), scope: 'files_and_conversation' }, { checkpointId: uuid(103), scope: 'files' }])
       assert.equal(state.bodies.filter(item => item.path.endsWith('/rewind/redo')).length, 1)
       await inspector.getByRole('button', { name: 'Redo' }).click()
       await inspector.getByText(/The transcript is kept/).waitFor({ state: 'detached' })
+      // A turn commit's diff is the whole turn (from its parent commit), matching its stats.
+      await inspector.getByRole('button', { name: /Turn commit #6/ }).click()
+      await inspector.getByText('Changes in this turn').waitFor()
     })
-    await check('Files browses the branch tree, views a file with line numbers and switches to main', async () => {
+    await check('Files opens on the working tree (uncommitted files included), then browses the branch and main', async () => {
       await inspector.getByRole('tab', { name: /Files/ }).click()
+      assert.equal(await inspector.getByRole('button', { name: 'Working tree' }).getAttribute('aria-pressed'), 'true')
+      await inspector.getByText(/as it is on disk now, including changes not yet committed/).waitFor()
+      await inspector.getByRole('button', { name: /notes\.txt/ }).click()
+      await inspector.locator('.file-line', { hasText: 'not committed yet' }).waitFor()
+      await inspector.getByRole('button', { name: 'All files' }).click()
+      assert.ok(state.requests.some(r => r.path === `/api/projects/${p1}/file` && r.search.includes(`ref=worktree&conversationId=${c1}`)))
+      await inspector.getByRole('button', { name: 'This branch' }).click()
+      await inspector.getByText(/committed files only/).waitFor()
+      assert.equal(await inspector.getByRole('button', { name: /notes\.txt/ }).count(), 0)
       await inspector.getByText('src', { exact: true }).click()
       await inspector.getByRole('button', { name: /codingApi\.ts/ }).waitFor()
       await inspector.getByRole('button', { name: /README\.md/ }).click()
@@ -577,6 +652,8 @@ try {
       await dialog.waitFor({ state: 'detached' })
       const posted = state.bodies.find(item => item.path === `/api/conversations/${c1}/pull-request`).body
       assert.match(posted.conversationUrl, new RegExp(`/\\?agent=${agentA}&conversation=${c1}#/chat$`))
+      await bar.locator('.pr-checks', { hasText: '1 failing' }).waitFor()
+      assert.match(await bar.locator('.pr-checks').getAttribute('title'), /1 of 4 checks failed\. Some results are not shown/)
       await bar.getByRole('button', { name: 'PR #12 Open' }).click()
       await bar.getByText('Updated after each turn', { exact: false }).waitFor()
       assert.equal(await bar.getByRole('link', { name: 'View on GitHub' }).getAttribute('href'), 'https://github.com/example/harness-web/pull/12')
@@ -630,6 +707,35 @@ try {
       await page.getByText('Another project.').waitFor()
     })
     await check('no unexpected requests or page errors (conversation)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 3. After a reload: the rewind banner comes from the server, and a Plan-mode question asks to switch to Build.
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: { ...coding, agentId: agentB, conversationId: c2 } })
+    planQuestion(state, c2, agentB)
+    state.rewinds[c2] = { rewindId: uuid(96), scope: 'files', checkpointId: uuid(103), sequence: 3, restoredFileCount: 1, createdAt: stamp(9) }
+    await page.reload()
+    await page.locator('#messages-title', { hasText: 'Explore the parser' }).waitFor()
+    await emitState(c2, agentB)
+    await check('a reloaded conversation names its pending rewind’s checkpoint and scope', async () => {
+      await page.locator('.rewind-notice', { hasText: /^Files rewound to checkpoint #3 \(1 file restored\)\. The transcript is kept/ }).waitFor()
+    })
+    await check('Switch to Build on the Plan-mode question switches the mode and answers the question', async () => {
+      const card = page.getByRole('article', { name: 'Assistant question' })
+      await card.getByText(/Switch to Build mode so I can make the change/).waitFor()
+      await shot('desktop-switch-to-build')
+      await card.getByRole('button', { name: 'Switch to Build' }).click()
+      await page.waitForFunction(() => document.querySelector('.coding-bar')?.dataset.mode === 'build')
+      const deadline = Date.now() + 5000
+      while (!state.bodies.some(item => item.path === `/api/conversations/${c2}/turns`) && Date.now() < deadline) await page.waitForTimeout(50)
+      assert.deepEqual(state.bodies.filter(item => item.path === `/api/conversations/${c2}/coding/mode`).map(item => item.body),
+        [{ mode: 'build', revision: 2, cancelRunning: false }])
+      const turn = state.bodies.find(item => item.path === `/api/conversations/${c2}/turns`)?.body
+      assert.equal(turn?.answerToQuestionId, questionTool)
+      assert.match(turn?.content ?? '', /^Switched to Build mode/)
+    })
+    await check('no unexpected requests or page errors (reload)', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
 
@@ -741,7 +847,7 @@ try {
     await context.close()
   }
 
-  // 3. Phone layouts and the forced-colors palette.
+  // 5. Phone layouts and the forced-colors palette.
   for (const width of [390, 320]) {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()

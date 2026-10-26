@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { CodingCheckpoint, PullRequest, RewindOutcome, StorageReport } from './codingApi.ts'
+import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } from './codingApi.ts'
 import {
-  branchStatusPresentation, checkpointGroupTitle, checkpointLabel, diffBlocks, effectiveMode, groupCheckpoints, modeSwitchBusyText,
-  modeSwitchReducer, orderEntries, pullRequestPresentation, reconcilePendingRewind, rewindSummary, storageUsage, type ModeSwitch,
+  branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, diffBlocks, effectiveMode,
+  groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, orderEntries, pullRequestPresentation, rewindSummary, storageUsage,
+  type ModeSwitch,
 } from './codingModel.ts'
 
 const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
@@ -42,6 +43,7 @@ const pullRequest = (state: PullRequest['state']): PullRequest => ({
   conversationId: id(1), projectId: id(2), remoteBranch: 'harness/p/x', number: state ? 4 : null,
   url: state ? 'https://github.com/o/r/pull/4' : null, state, headCommit: null, mergeCommit: null, mergedAt: null, closedAt: null,
   pushedCommit: null, pushedAt: null, forcedAt: null, pendingCommit: null, pushError: null, pollError: null, mergeSettled: false,
+  checks: null,
 })
 
 test('branch and pull-request badges', () => {
@@ -88,16 +90,28 @@ test('the Plan refusal names what still has write access and how it stops', () =
     action: 'Stop them and switch' })
 })
 
-test('a pending rewind lasts while the server can redo it', () => {
-  const outcome: RewindOutcome = { rewindId: id(1), scope: 'files_and_conversation', state: 'pending',
-    checkpoint: checkpoint(4, 'snapshot', id(9)), restoredFiles: ['a', 'b'], branchResetTo: null, conversationHiddenAtNextMessage: true }
-  const local = { conversationId: id(3), outcome }
-  assert.equal(reconcilePendingRewind(local, id(3), true), local)
-  assert.equal(reconcilePendingRewind(local, id(3), false), null)
-  assert.deepEqual(reconcilePendingRewind(local, id(4), true), { conversationId: id(4), outcome: null })
-  assert.match(rewindSummary(local), /checkpoint #4 \(2 files restored\).*hidden when you send your next message/)
-  assert.match(rewindSummary({ ...local, outcome: { ...outcome, scope: 'files', conversationHiddenAtNextMessage: false } }), /transcript is kept/)
-  assert.match(rewindSummary({ conversationId: id(3), outcome: null }), /Redo restores/)
+test('the pending-rewind banner names the checkpoint and scope from the server record', () => {
+  const rewind: PendingRewindView = { rewindId: id(1), scope: 'files_and_conversation', checkpointId: id(4), sequence: 4,
+    restoredFileCount: 2, createdAt: '2026-10-26T10:00:00Z' }
+  assert.match(rewindSummary(rewind), /Files and conversation rewound to checkpoint #4 \(2 files restored\).*hidden when you send your next message/)
+  assert.match(rewindSummary({ ...rewind, scope: 'files', restoredFileCount: 1 }), /^Files rewound to checkpoint #4 \(1 file restored\).*transcript is kept/)
+})
+
+test('checkpoint diff captions follow the compared base', () => {
+  assert.equal(checkpointDiffCaption('parent', 'turn', null), 'Changes in this turn')
+  assert.equal(checkpointDiffCaption('parent', 'milestone', null), 'Changes in this milestone')
+  assert.equal(checkpointDiffCaption('previous', 'snapshot', null), 'Changes since the previous checkpoint')
+  assert.equal(checkpointDiffCaption('checkpoint', 'snapshot', 2), 'Changes since checkpoint #2')
+  assert.equal(checkpointDiffCaption('none', 'base', null), 'Changes in this checkpoint')
+})
+
+test('checks chips summarize the head commit', () => {
+  assert.deepEqual([checksPresentation({ state: 'failure', total: 4, failed: 1, partial: false }).label,
+    checksPresentation({ state: 'failure', total: 4, failed: 1, partial: false }).tone], ['1 failing', 'danger'])
+  assert.equal(checksPresentation({ state: 'success', total: 3, failed: 0, partial: false }).detail, 'All 3 checks passed.')
+  assert.match(checksPresentation({ state: 'pending', total: 1, failed: 0, partial: true }).detail, /may not read check runs/)
+  assert.equal(checksPresentation({ state: 'unavailable', total: 0, failed: 0, partial: true }).tone, 'warning')
+  assert.equal(checksPresentation({ state: 'none', total: 0, failed: 0, partial: false }).label, 'No checks')
 })
 
 test('storage usage uses the server quota total', () => {
