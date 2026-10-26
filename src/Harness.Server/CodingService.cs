@@ -1317,7 +1317,7 @@ internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs, IRead
     (jobs.Count > 0 && terminals.Count > 0 ? "Background commands and terminals of this conversation are"
         : jobs.Count > 0 ? "Background commands of this conversation are" : "Terminals of this conversation are") +
     " still running with write access; switching to Plan mode needs them stopped. " +
-    "Retry with cancel_running: true to " + (terminals.Count == 0 ? "cancel them" : jobs.Count == 0 ? "close them" : "cancel and close them") +
+    "Retry with cancelRunning: true to " + (terminals.Count == 0 ? "cancel them" : jobs.Count == 0 ? "close them" : "cancel and close them") +
     " and switch.")
 {
     internal IReadOnlyList<Guid> Jobs { get; } = jobs;
