@@ -20,8 +20,10 @@ An enabled, authenticated account, exact enabled available binding, and allowed-
 Use **Settings → Channels** to register and authenticate accounts, configure
 voice following, and inspect account runtime status. **Channel Bindings**, between
 Skill Library and Settings, has a searchable directory of individual bindings.
-Select one to inspect its native address, agent, model, availability, access and
-voice state, or use its edit, remove, fresh-conversation and Chat actions.
+Select one to inspect its native address, agent, model, coding project,
+availability, access and voice state, or use its edit, remove, fresh-conversation
+and Chat actions. A text binding can target a coding project
+([Coding bindings](#coding-bindings)).
 
 To add a Cloak binding, choose an account and enter the server ID. **Load channels**
 retrieves the visible channel names and actual text/voice/forum types. Filter by
@@ -114,6 +116,21 @@ explicitly advertised aliases. `/think default` clears the saved effort so the p
 controls its default; it does not pin the catalog's current default level. These commands
 retain the original provider snapshot for race checks and reject selection changes while
 the authorized conversation has queued/running work.
+
+## Coding bindings
+
+A text binding can target a [coding project](coding.md) of its owner (**Channel Bindings → Project**). Every conversation such a binding creates is a coding conversation of that project: the database rows (`project_branches`, `coding_conversations`) are written in the same transaction as the conversation, and the branch ref and worktree follow lazily before its first run, so routing never runs git.
+
+| Channel | Conversations |
+|---|---|
+| Forum (`subconversation`) | Each post is its own coding conversation, branch `harness/<binding-name>-<id8>` and worktree, started from the project's recorded default-branch commit. The binding's own conversation stays a plain provider/model/thinking template that children are cloned from. |
+| Text channel (`single`) | The canonical conversation is one coding conversation. `/new` (or **Start fresh**) rotates to a new coding conversation on a fresh branch from the current default branch; the previous conversation keeps its branch, its pull request and its transcript, and stays in the project's list. `/new` inside a forum post rotates only that post the same way. |
+
+- **Agent and model.** The agent is chosen explicitly, as for every binding (the web pre-fills the project's pinned agent). The `agent_id` is part of the binding's conversation key and an implicit project default would change routing when the project's default changes. Without an explicit provider selection the API uses the project's pinned provider/model. Later conversations clone the binding's current selection, as for any binding.
+- **Changing the project** starts a fresh canonical conversation and retires child mappings (after the same active-work checks as an agent change). Removing the project keeps all earlier conversations and branches in the project. A project bound by any binding cannot be deleted. The delete is refused with the binding names rather than detaching the bindings silently: detaching would turn the next channel message into a non-coding turn without the owner noticing.
+- **Commands.** `/plan`, `/build`, `/undo`, `/redo`, `/checkpoints`, `/diff` and, with a GitHub upstream, `/pr` are ordinary registry built-ins, available because the route's conversation is a coding conversation. They are registered natively with the other built-ins (within the limit of 40 names and aliases). Anyone on the binding's allowed-user list can use them. Harness adds no role list; restrict access on the Cloak side.
+- **Change summary.** After a turn that produced a turn commit, the run's final reply ends with a compact summary. It lists the files changed and the line counts, the branch and short commit, up to 10 paths (control characters replaced, 160 characters each, then "… and N more"), and the open pull request's link. In rich presentations the summary is a `Changes` detail section. The reply waits in the outbox until the turn commit was attempted (`coding_turn_settlements`, written for channel-originated runs). After 120 seconds without that record (for example a restart between the run's success and its commit) it is sent without a summary. A failed run's failure notice carries the summary the same way. The summary is written into the outbox row once, before the first send attempt, so retries resend exactly the same reply. Only file names, counts and the patch itself leave Harness; tool output and reasoning follow the normal presentation rules.
+- **Diff attachment.** With `attachDiff` the reply also carries the turn commit's patch as `<branch-slug>-<commit12>.diff` (`text/x-diff`). The exact patch bytes are cut at a line boundary at 256 KiB with a trailing marker naming the full commit, and stored with the outbox row. The diff is left out, with a note in the summary, when the reply already carries six files or the total would exceed Cloak's 25 MiB per-message upload. A git failure while listing files or reading the patch is stated in the summary instead of delaying the reply.
 
 ## Replies, questions and semantic presentation
 

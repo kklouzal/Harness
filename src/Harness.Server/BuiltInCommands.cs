@@ -221,7 +221,10 @@ internal sealed class BuiltInCommands(
             return outcome.Status switch
             {
                 ChannelConversationRotationStatus.Started or ChannelConversationRotationStatus.Replayed =>
-                    CommandResult.Completed("conversation_rotated", "Started a fresh Harness conversation."),
+                    CommandResult.Completed("conversation_rotated", "Started a fresh Harness conversation." +
+                        (outcome.Rotation!.BranchName is { } branch
+                            ? $" It works on the new branch {branch}, started from the project's default branch; the previous branch and its pull request are unchanged."
+                            : "")),
                 ChannelConversationRotationStatus.Busy => CommandResult.Failed("conversation_busy",
                     "The current Harness conversation is still running. Try /new again when it finishes."),
                 ChannelConversationRotationStatus.ProviderUnavailable => CommandResult.Failed("provider_unavailable",

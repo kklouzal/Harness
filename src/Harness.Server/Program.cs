@@ -38,6 +38,8 @@ builder.Services.AddSingleton<GitEngine>();
 builder.Services.AddSingleton<CodingService>();
 builder.Services.AddSingleton<CodingRunHooks>();
 builder.Services.AddSingleton<CodingMaintenance>();
+// Channel replies of coding runs carry the turn's change summary (docs/channels.md#coding-bindings).
+builder.Services.AddSingleton<IChannelTurnChangeSource, CodingChannelReplies>();
 builder.Services.AddHostedService<CodingMaintenanceWorker>();
 builder.Services.AddSingleton<ExecutionRootResolver>();
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
@@ -160,7 +162,8 @@ builder.Services.AddSingleton<ICommandModule, CodingCommands>();
 builder.Services.AddSingleton<ICommandInterpolationPolicy, ToolPolicyCommandInterpolationPolicy>();
 builder.Services.AddSingleton<CommandInterpolationRunner>();
 builder.Services.AddSingleton(sp => new CommandExecutionRoots(
-    new Lazy<ExecutionRootResolver>(sp.GetRequiredService<ExecutionRootResolver>)));
+    new Lazy<ExecutionRootResolver>(sp.GetRequiredService<ExecutionRootResolver>),
+    new Lazy<CodingRunHooks>(sp.GetRequiredService<CodingRunHooks>)));
 builder.Services.AddSingleton<CommandTemplateStore>();
 builder.Services.AddSingleton<CommandTemplateExpander>();
 builder.Services.AddSingleton<CommandTemplateCatalog>();

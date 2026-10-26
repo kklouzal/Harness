@@ -16,6 +16,8 @@ Every Harness git operation runs in the exec sidecar through the [sandboxed git 
 
 **Creating a conversation.** The branch starts at the default branch tip, or at a checkpoint of any conversation of the project (fork). Its worktree is created immediately; if that fails, the conversation is kept with its worktree `pending` and the next turn creates it (a run never falls back to the agent workspace). The branch start is recorded as the first (`base`) checkpoint. A pinned project provider/model applies to new conversations; any agent may be chosen.
 
+**From Cloak.** A [coding binding](channels.md#coding-bindings) creates the project's conversations from a channel: one per forum post, or one per text channel with `/new` starting the next. They start at the recorded default-branch commit (`main_commit`) with their worktree `pending` (created before the first run), appear in `GET /api/projects/{id}/conversations` like any other, and their final channel replies carry the turn commit's change summary. A project that a binding targets cannot be deleted.
+
 ## Checkpoints, turn commits and rewinds
 
 Change detection uses a private index (`repo.git/worktrees/<c>/harness-index`), reset to HEAD with `read-tree --reset` (stat data of unchanged entries kept) and updated with `add -A`, so the branch, the files and the agent's own index never move while Harness captures. Untracked files above **5 MiB** are left out of checkpoints and commits and reported (tool results, checkpoint `omittedFiles`, a `large_files_omitted` diagnostic); `.gitignore` is respected.
@@ -83,6 +85,6 @@ A project can have a GitHub upstream ([GitHub upstream](upstream.md)); the proje
 
 ## Not in this phase
 
-NFS/SMB storage, Cloak coding bindings and the Coding UI are separate slices. A local-only project's branches are browsable, diffable and restorable, but have no route into the default branch inside Harness.
+NFS/SMB storage and the Coding UI are separate slices. A local-only project's branches are browsable, diffable and restorable, but have no route into the default branch inside Harness.
 
 [Documentation index](README.md)

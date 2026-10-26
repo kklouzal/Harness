@@ -207,6 +207,27 @@ internal static partial class CodingSchema
                     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE;
             END IF;
         END $deny_rules_project$;
+
+        -- Coding bindings target a project of their owner. NO ACTION (neither cascade nor set
+        -- null): deleting a project that a binding still targets is refused (DeleteProjectRowsAsync
+        -- names the bindings); deleting the owner removes both sides in one statement.
+        DO $channel_bindings_project$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'channel_bindings'::regclass
+                AND conname = 'channel_bindings_project_fk') THEN
+                UPDATE channel_bindings b SET project_id = NULL, attach_diff = FALSE
+                WHERE b.project_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM projects p
+                    WHERE p.id = b.project_id AND p.owner_user_id = b.owner_user_id);
+                ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_project_fk
+                    FOREIGN KEY (project_id, owner_user_id) REFERENCES projects(id, owner_user_id);
+            END IF;
+        END $channel_bindings_project$;
+
+        -- The turn commit of a channel-originated coding run was attempted (committed or not); the
+        -- run's final channel reply waits for this row so it can carry the turn's change summary.
+        CREATE TABLE IF NOT EXISTS coding_turn_settlements (
+            run_id uuid PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+            settled_at timestamptz NOT NULL DEFAULT clock_timestamp()
+        );
         """;
 
     /// <summary>
@@ -569,8 +590,10 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     /// <summary>
     /// Deletes the project's rows (its branches, checkpoints and diagnostics cascade). Refused while
-    /// any conversation of the project still exists: conversations are deleted through their own
-    /// settled deletion (processes, browsers), never bypassed here. Returns false when absent.
+    /// a channel binding targets the project (the binding's owner decides whether to detach or
+    /// remove it) or any conversation of the project still exists: conversations are deleted
+    /// through their own settled deletion (processes, browsers), never bypassed here. Returns false
+    /// when absent.
     /// </summary>
     internal async Task<bool> DeleteProjectRowsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
@@ -582,6 +605,24 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             lockProject.Parameters.AddWithValue("id", projectId);
             lockProject.Parameters.AddWithValue("owner", ownerUserId);
             if (await lockProject.ExecuteScalarAsync(cancellationToken) is null) return false;
+        }
+        // A binding that sets project_id holds KEY SHARE on the project row until it commits, so
+        // after the lock above this read sees every binding that targets the project.
+        await using (var bindings = new NpgsqlCommand("""
+            SELECT count(*), string_agg(display_name, ', ' ORDER BY display_name, id) FILTER (WHERE rank <= 3)
+            FROM (SELECT display_name, id, row_number() OVER (ORDER BY display_name, id) AS rank
+                  FROM channel_bindings WHERE project_id = @id AND owner_user_id = @owner) targeting;
+            """, connection, transaction))
+        {
+            bindings.Parameters.AddWithValue("id", projectId);
+            bindings.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await bindings.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            var count = reader.GetInt64(0);
+            if (count > 0)
+                throw new CodingConflictException(
+                    $"The project is the target of {count} channel binding(s) ({reader.GetString(1)}{(count > 3 ? ", …" : "")}); " +
+                    "remove the project from those bindings or delete them first (Channel Bindings).");
         }
         await using (var live = new NpgsqlCommand("""
             SELECT count(*) FROM coding_conversations WHERE project_id = @id;
@@ -642,28 +683,43 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new KeyNotFoundException("The agent was not found.");
         }
-        await using (var coding = new NpgsqlCommand("""
-            INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit,
-                forked_from_checkpoint_id, worktree_state)
-            SELECT @id, p.id, @owner, @agent, @branch, @base, @fork, 'pending'
-            FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner AND p.state = 'ready';
-            INSERT INTO coding_conversations(conversation_id, owner_user_id, project_id)
-            SELECT @id, @owner, @project WHERE EXISTS(SELECT 1 FROM project_branches WHERE conversation_id = @id);
-            """, connection, transaction))
-        {
-            coding.Parameters.AddWithValue("id", conversationId);
-            coding.Parameters.AddWithValue("owner", ownerUserId);
-            coding.Parameters.AddWithValue("agent", agentId);
-            coding.Parameters.AddWithValue("project", project.Id);
-            coding.Parameters.AddWithValue("branch", CodingSchema.BranchName(title, conversationId));
-            coding.Parameters.AddWithValue("base", baseCommit);
-            coding.Parameters.Add(new NpgsqlParameter("fork", NpgsqlDbType.Uuid) { Value = (object?)forkedFromCheckpointId ?? DBNull.Value });
-            if (await coding.ExecuteNonQueryAsync(cancellationToken) != 2)
-                throw new CodingConflictException("The project is not ready for new conversations.");
-        }
+        if (!await TryInsertCodingRowsAsync(connection, transaction, ownerUserId, project.Id, conversationId, agentId, title,
+                baseCommit, forkedFromCheckpointId, cancellationToken))
+            throw new CodingConflictException("The project is not ready for new conversations.");
         await transaction.CommitAsync(cancellationToken);
         return await GetBranchAsync(ownerUserId, conversationId, cancellationToken)
                ?? throw new InvalidOperationException("The created coding conversation was not found.");
+    }
+
+    /// <summary>
+    /// Makes an existing conversation (inserted in the same transaction) a coding conversation of
+    /// a ready project: its branch record (<c>harness/&lt;slug of branchTitle&gt;-&lt;id8&gt;</c>, worktree
+    /// <c>pending</c>) and its live coding state. No git work: the branch ref and worktree are
+    /// created lazily (<see cref="CodingService.EnsureWorktreeAsync"/>). A null
+    /// <paramref name="baseCommit"/> starts at the project's recorded default-branch commit
+    /// (<c>main_commit</c>, which the upstream fetch keeps equal to the default branch). False when
+    /// the project is missing, another owner's or not ready.
+    /// </summary>
+    internal static async Task<bool> TryInsertCodingRowsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid projectId, Guid conversationId, Guid agentId, string branchTitle, string? baseCommit,
+        Guid? forkedFromCheckpointId, CancellationToken cancellationToken)
+    {
+        await using var coding = new NpgsqlCommand("""
+            INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit,
+                forked_from_checkpoint_id, worktree_state)
+            SELECT @id, p.id, @owner, @agent, @branch, COALESCE(@base, p.main_commit), @fork, 'pending'
+            FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner AND p.state = 'ready';
+            INSERT INTO coding_conversations(conversation_id, owner_user_id, project_id)
+            SELECT @id, @owner, @project WHERE EXISTS(SELECT 1 FROM project_branches WHERE conversation_id = @id);
+            """, connection, transaction);
+        coding.Parameters.AddWithValue("id", conversationId);
+        coding.Parameters.AddWithValue("owner", ownerUserId);
+        coding.Parameters.AddWithValue("agent", agentId);
+        coding.Parameters.AddWithValue("project", projectId);
+        coding.Parameters.AddWithValue("branch", CodingSchema.BranchName(branchTitle, conversationId));
+        coding.Parameters.Add(new NpgsqlParameter("base", NpgsqlDbType.Text) { Value = (object?)baseCommit ?? DBNull.Value });
+        coding.Parameters.Add(new NpgsqlParameter("fork", NpgsqlDbType.Uuid) { Value = (object?)forkedFromCheckpointId ?? DBNull.Value });
+        return await coding.ExecuteNonQueryAsync(cancellationToken) == 2;
     }
 
     internal async Task<CodingBranch?> GetBranchAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
@@ -703,6 +759,22 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) branches.Add(ReadBranch(reader, 0));
         return branches;
+    }
+
+    /// <summary>
+    /// Records that the turn commit of a channel-originated run was attempted, releasing its final
+    /// channel reply (<see cref="CodingChannelReplies"/>). Runs from other surfaces need no record.
+    /// </summary>
+    internal async Task RecordTurnSettledAsync(Guid runId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO coding_turn_settlements(run_id)
+            SELECT id FROM runs WHERE id = @run AND channel_origin_event_id IS NOT NULL
+            ON CONFLICT DO NOTHING;
+            """, connection);
+        command.Parameters.AddWithValue("run", runId);
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     internal async Task<string?> NotifiedTipAsync(Guid conversationId, CancellationToken cancellationToken)

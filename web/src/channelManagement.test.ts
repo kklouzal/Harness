@@ -8,11 +8,13 @@ import {
   decodeChannelBindings,
   decodeChannelConversationRotation,
   decodeChannelPlugins,
+  decodeChannelProjects,
   decodeChannelRuntime,
   decodeChannelVoiceSession,
   formatAllowedUsers,
   parseAllowedUsers,
   pluginSupportsInboundKind,
+  projectBindingDefaults,
 } from './channelManagement.ts'
 
 const timestamp = '2026-08-30T12:00:00Z'
@@ -153,6 +155,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     nativeConversationId: 'channel', nativeThreadId: 'thread', routingMode: 'single',
     channelMode: 'text', requireAgentName: false,
     showThinking: false, showTokenUsage: true,
+    projectId: null, projectName: null, attachDiff: false,
     enabled: true,
     nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp,
     revision: 1, createdAt: timestamp, updatedAt: timestamp,
@@ -173,6 +176,45 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
   assert.throws(() => decodeChannelBindings([{ ...binding, allowedUsers: [
     binding.allowedUsers[0], binding.allowedUsers[0],
   ] }]))
+})
+
+test('coding bindings carry their project and diff setting consistently', () => {
+  const base = {
+    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
+    agentId: 'agent', agentName: 'Coder', conversationId: 'template',
+    providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
+    displayName: 'builds', conversationKind: 'group', nativeScopeId: 'server',
+    nativeConversationId: 'forum', nativeThreadId: null, routingMode: 'subconversation',
+    channelMode: 'text', requireAgentName: false, showThinking: true, showTokenUsage: true,
+    projectId: 'project', projectName: 'Parser', attachDiff: true,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
+    revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
+  }
+  const [binding] = decodeChannelBindings([base])
+  assert.deepEqual([binding?.projectId, binding?.projectName, binding?.attachDiff], ['project', 'Parser', true])
+  for (const invalid of [
+    { projectName: null }, { projectId: null }, { projectId: null, projectName: null },
+    { attachDiff: 'true' }, { attachDiff: undefined }, { projectId: undefined },
+  ])
+    assert.throws(() => decodeChannelBindings([{ ...base, ...invalid }]), /bindings response is invalid/)
+  assert.equal(decodeChannelBindings([{ ...base, projectId: null, projectName: null, attachDiff: false }])[0]?.projectId, null)
+})
+
+test('projects pre-fill a coding binding with the pinned agent and model only when they still exist', () => {
+  const [ready, creating] = decodeChannelProjects([
+    { id: 'p1', name: 'Parser', state: 'ready', defaultAgentId: 'coder', defaultProviderId: 'local', defaultModel: 'qwen' },
+    { id: 'p2', name: 'Draft', state: 'creating', defaultAgentId: null, defaultProviderId: null, defaultModel: null },
+  ])
+  assert.ok(ready && creating)
+  assert.equal(ready.ready, true)
+  assert.equal(creating.ready, false)
+  assert.deepEqual(projectBindingDefaults(ready, ['coder'], [{ id: 'local', model: 'base' }]),
+    { agentId: 'coder', providerId: 'local', model: 'qwen', reasoningEffort: null })
+  assert.deepEqual(projectBindingDefaults({ ...ready, defaultModel: null }, ['coder'], [{ id: 'local', model: 'base' }]),
+    { agentId: 'coder', providerId: 'local', model: 'base', reasoningEffort: null })
+  assert.deepEqual(projectBindingDefaults(ready, ['other'], []), {})
+  assert.throws(() => decodeChannelProjects([{ id: 'p', name: 'x', state: 'gone', defaultAgentId: null, defaultProviderId: null, defaultModel: null }]))
+  assert.throws(() => decodeChannelProjects({}))
 })
 
 test('voice sessions expose media readiness without leaking transport details', () => {
