@@ -2223,7 +2223,7 @@ try {
     const { context, page, state } = await open({ channels, viewport: { width: 360, height: 800 },
       providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
     await page.goto(origin + '/#/channel-bindings')
-    await check('phone Channel Bindings keeps binding rows scrollable and binding forms within the page', async () => {
+    await check('phone Channel Bindings keeps every binding row reachable and binding forms within the page', async () => {
       // Phones show one pane: the detail first, the directory behind its back control.
       const rail = page.getByRole('complementary', { name: 'Binding directory', exact: true })
       const showDirectory = () => page.getByRole('button', { name: 'Bindings', exact: true }).click()
@@ -2514,6 +2514,17 @@ try {
       await page.getByRole('button', { name: 'Conversations', exact: true }).click()
       await page.waitForFunction(() => Boolean(document.activeElement?.closest('.workspace-rail')))
       assert.equal(await page.getByRole('heading', { name: 'Alpha conversation' }).isVisible(), false)
+      // The rail pane keeps the switch, so the content is reachable without choosing a rail item.
+      const hide = page.getByRole('button', { name: 'Hide Conversations', exact: true })
+      await hide.click()
+      await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
+      assert.equal(await page.locator('.workspace-rail').isVisible(), false)
+      assert.equal(await page.evaluate(() => document.activeElement?.closest('.workspace-pane-switch') !== null), true,
+        'focus stays on the pane switch')
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click()
+      // Revealing the rail focuses its current item, not the first control before it.
+      await page.waitForFunction(() => document.activeElement?.matches('.workspace-rail [aria-current="true"]')
+        && document.activeElement.textContent.includes('Alpha conversation'))
       await page.getByRole('button', { name: 'Empty conversation', exact: true }).click()
       await page.getByRole('heading', { name: 'Empty conversation' }).waitFor()
       await page.waitForFunction(() => document.activeElement?.closest('.workspace-pane-switch') !== null)

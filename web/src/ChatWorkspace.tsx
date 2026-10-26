@@ -387,6 +387,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
+  // The transcript's agent is the conversation's own: across an agent switch the old
+  // transcript is still rendered once before the conversation state resets.
+  const conversationAgentName = selectedConversation
+    ? agents.find((agent) => agent.id === selectedConversation.agentId)?.name ?? null
+    : null
   const selectedConversationModel = selectedConversation && conversationModelCatalog?.providerId === selectedConversation.providerId
     ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
     : null
@@ -2701,7 +2706,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <ChatTranscript
               activeQuestionId={activeQuestionId}
               answerQuestion={stableAnswerQuestion}
-              assistantName={selectedAgent?.name ?? null}
+              assistantName={conversationAgentName}
               deferredQuestionIds={deferredQuestionIds}
               dismissQuestion={stableDismissQuestion}
               expandReasoningBlocks={expandReasoningBlocks}
@@ -2714,7 +2719,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               toolOutput={toolOutput}
             />
             <ChatLiveTail
-              assistantName={selectedAgent?.name ?? null}
+              assistantName={conversationAgentName}
               completedCompactionForActiveRun={completedCompactionForActiveRun}
               expandReasoningBlocks={expandReasoningBlocks}
               latestFailedCompaction={latestFailedCompaction}

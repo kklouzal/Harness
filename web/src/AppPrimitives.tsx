@@ -199,8 +199,10 @@ export function ConversationCompactionBubble({
 /**
  * A view's rail beside its content. On phones (styles.css) only one pane is shown at a
  * time: the content, with a back control naming the rail, until that control reveals the
- * rail; choosing a rail item or submitting a rail form shows the content again. Wider
- * layouts show both panes and ignore the pane state, which then never changes.
+ * rail; choosing a rail item or submitting a rail form shows the content again, and the
+ * same control (now "Hide …") always does, since a rail may offer nothing to choose
+ * (Skill Library controls, an empty directory). Wider layouts show both panes and ignore
+ * the pane state, which then never changes.
  */
 export function WorkspaceFrame({
   view,
@@ -235,16 +237,27 @@ export function WorkspaceFrame({
       onSubmit={(event) => showContent(event.target)}
       ref={frame}
     >
-      {rail}
+      {/* First in the frame so it leads either pane; it stays shown, so focus stays on it. */}
       <div className="workspace-pane-switch">
         <button onClick={() => {
+          if (pane === 'rail') {
+            setPane('content')
+            return
+          }
           setPane('rail')
-          window.requestAnimationFrame(() => frame.current
-            ?.querySelector<HTMLElement>(`.${workspaceClasses.rail} [aria-current="true"], .${workspaceClasses.rail} button:not(:disabled)`)?.focus())
+          window.requestAnimationFrame(() => {
+            const shownRail = frame.current?.querySelector(`:scope > .${workspaceClasses.rail}`)
+            const target = shownRail?.querySelector<HTMLElement>('[aria-current="true"]')
+              ?? shownRail?.querySelector<HTMLElement>('button:not(:disabled), a[href]')
+            target?.focus()
+          })
         }} ref={back} type="button">
-          <Icon name="back" /><span>{railLabel}</span>
+          {pane === 'rail'
+            ? <><span>Hide {railLabel}</span><Icon className="pane-switch-hide" name="chevronDown" /></>
+            : <><Icon name="back" /><span>{railLabel}</span></>}
         </button>
       </div>
+      {rail}
       {children}
     </section>
   )

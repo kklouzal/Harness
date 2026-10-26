@@ -272,12 +272,13 @@ try {
   await focusPage.setViewportSize({ width: 390, height: 780 })
   await settle(focusPage)
   await check('phone layout shows one pane at a time with a reachable rail list, wraps action rows and names the status summary', async () => {
-    // WorkspaceFrame's data-pane and back control: the rail pane, then the content pane with its back control.
+    // WorkspaceFrame's data-pane and pane switch: the rail pane, which keeps the switch so the content stays
+    // reachable from a rail with nothing to choose, then the content pane with the switch as its back control.
     const layout = await focusPage.evaluate(() => {
       const frame = document.querySelector('.workspace-frame'), form = document.querySelector('.https-settings')
       const list = document.querySelector('.help-navigation'), content = document.querySelector('.workspace-content')
       const paneSwitch = Object.assign(document.createElement('div'), { className: 'workspace-pane-switch', innerHTML: '<button type="button">Help topics</button>' })
-      frame.querySelector('.workspace-rail').after(paneSwitch)
+      frame.querySelector('.workspace-rail').before(paneSwitch)
       const shown = element => getComputedStyle(element).display !== 'none' && element.getBoundingClientRect().height > 0
       frame.dataset.pane = 'rail'
       const listStyle = getComputedStyle(list), listBox = list.getBoundingClientRect()
@@ -288,7 +289,7 @@ try {
       paneSwitch.remove(); delete frame.dataset.pane
       return { rail, detail }
     })
-    assert.deepEqual(layout, { rail: { list: true, content: false, back: false }, detail: { rail: false, back: true, actionsFit: true } })
+    assert.deepEqual(layout, { rail: { list: true, content: false, back: true }, detail: { rail: false, back: true, actionsFit: true } })
     assert.match(await focusPage.locator('.system-status > summary').ariaSnapshot(), /System ready/)
     assert.doesNotMatch(await focusPage.locator('.system-status > summary').ariaSnapshot(), /[▾▴]/)
     assert.doesNotMatch(await focusPage.locator('.wiki-breadcrumbs').ariaSnapshot(), /\//)
