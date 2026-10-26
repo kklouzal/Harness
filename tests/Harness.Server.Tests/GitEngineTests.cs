@@ -19,10 +19,14 @@ internal sealed class ManagedGitRuntime(WorkspaceSettings workspaces) : IExecRun
     /// <summary>Every git argv run, in order (tests observe which work was repeated).</summary>
     internal System.Collections.Concurrent.ConcurrentQueue<IReadOnlyList<string>> Calls { get; } = new();
 
+    /// <summary>When set and returning a result, that result replaces the git run (failure injection).</summary>
+    internal Func<IReadOnlyList<string>, GitRunResult?>? Intercept { get; set; }
+
     public async Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token)
     {
         GitRunRequest.Validate(request);
         Calls.Enqueue(request.Arguments);
+        if (Intercept?.Invoke(request.Arguments) is { } injected) return injected;
         var root = ExecSandboxRoots.Prepare(workspaces, request.Root);
         return await GitRunner.ExecuteAsync(root, request, token, useTrustedLauncher: false);
     }

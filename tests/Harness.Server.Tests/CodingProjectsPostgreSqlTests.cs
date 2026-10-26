@@ -589,6 +589,32 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.True(File.Exists(Path.Combine(worktree, "node_modules", "left-pad", "index.js")));
     }
 
+    // A committed file whose size read fails after its type check (the repository changed or became
+    // unreadable underneath) is the type check's 404, never an unhandled parse failure.
+    [PostgreSqlFact]
+    public async Task AFileReadWhoseSizeReadFailsIsNotFound()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-file-size");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        var run = await AdmitTurnAsync(harness, conversation, "Write notes");
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "notes.txt"), "committed\n", Token);
+        Assert.NotNull(await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token));
+        await FinishRunAsync(harness, run);
+        var path = $"/api/projects/{project}/file?path=notes.txt&ref={Uri.EscapeDataString(branch.BranchName)}";
+        Assert.Equal("committed\n", (await GetJsonAsync(harness, path)).GetProperty("content").GetString());
+
+        var runtime = (ManagedGitRuntime)harness.Factory.Services.GetRequiredService<IExecRuntime>();
+        runtime.Intercept = arguments => arguments is ["cat-file", "-s", ..]
+            ? new GitRunResult("failed", 128, [], "fatal: unable to read object"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
+            : null;
+        Assert.Equal("The path is not a file at this ref.",
+            (await GetJsonAsync(harness, path, HttpStatusCode.NotFound)).GetProperty("error").GetString());
+    }
+
     [PostgreSqlFact]
     public async Task TurnCommitsRewindsAcrossThemAndRedoRestoresFilesAndBranch()
     {

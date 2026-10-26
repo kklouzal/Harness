@@ -762,8 +762,12 @@ internal static class CodingEndpoints
         var type = await service.Engine.RunAsync(resolved.Root, ["cat-file", "-t", spec], token: cancellationToken);
         if (type.Status != "succeeded" || Encoding.UTF8.GetString(type.Stdout).Trim() != "blob")
             return Results.NotFound(new { error = "The path is not a file at this ref." });
-        var size = long.Parse(Encoding.UTF8.GetString((await service.Engine.RunAsync(resolved.Root, ["cat-file", "-s", spec],
-            token: cancellationToken)).Stdout).Trim(), CultureInfo.InvariantCulture);
+        // Every git run passes the storage gate first (an offline share is 503); a read that still
+        // fails (the repository changed or became unreadable underneath) is the type check's 404.
+        var sized = await service.Engine.RunAsync(resolved.Root, ["cat-file", "-s", spec], token: cancellationToken);
+        if (sized.Status != "succeeded" || !long.TryParse(Encoding.UTF8.GetString(sized.Stdout).Trim(), NumberStyles.None,
+                CultureInfo.InvariantCulture, out var size))
+            return Results.NotFound(new { error = "The path is not a file at this ref." });
         var blob = await service.Engine.RunAsync(resolved.Root, ["cat-file", "blob", spec], token: cancellationToken);
         if (blob.Status != "succeeded") return Results.Conflict(new { error = "The file could not be read." });
         return FileResponse(resolved.Commit, relative, size, blob.Stdout.AsSpan(0, Math.Min(blob.Stdout.Length, MaxFileBytes)));
