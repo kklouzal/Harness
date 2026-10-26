@@ -151,7 +151,7 @@ Deny rules are guardrails the user sets in **Settings → Rules** (and, for a co
 
 | Kind | Pattern | Checked on |
 |---|---|---|
-| `tool` | One exact Harness tool name. | Every call of that tool. |
+| `tool` | One exact Harness tool name. | Every call of that tool. The tool stays in the advertised catalogue (changing the request would drop prompt caches and native threads); its calls are refused. |
 | `shell` | Command words (below). | `exec` commands (foreground and background) and `exec_interactive` **start** commands. Input sent to a running PTY is keystrokes, not analysable shell text, and is not checked. |
 | `path` (`read`, `write`, `read_write`) | Gitignore-style glob, root-relative. | `file_read`, `attach_file`, `media_view` (read); `file_create` (write); `file_edit` (both); `file_list`/`file_search` (the path read; entries/matches under read-denied paths are removed from results with a note); shell redirect targets and the file operands of well-known commands. |
 
