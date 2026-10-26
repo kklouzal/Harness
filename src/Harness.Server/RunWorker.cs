@@ -4531,6 +4531,7 @@ internal sealed class RunWorker(
                   WHERE scope.id=r.execution_scope_id AND scope.kind='ordinary'))
                   OR EXISTS (SELECT 1 FROM runs source WHERE source.id=m.run_id
                       AND source.execution_scope_id=r.execution_scope_id))
+              AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
@@ -4547,6 +4548,7 @@ internal sealed class RunWorker(
               AND active_run.status = 'running'
               AND EXISTS (SELECT 1 FROM runs source WHERE source.id=te.run_id
                   AND source.execution_scope_id=active_run.execution_scope_id)
+              AND {TranscriptVisibility.ToolSql("te")}
               AND te.status NOT IN ('pending', 'running')
               AND (NOT @completed_groups_only OR NOT EXISTS (
                   SELECT 1 FROM tool_executions sibling

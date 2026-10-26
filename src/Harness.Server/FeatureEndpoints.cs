@@ -1256,13 +1256,14 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at, m.completion_tokens
+            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at, m.completion_tokens,
+                   NOT {TranscriptVisibility.MessageSql("m")}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id AND c.owner_user_id = @owner_user_id
@@ -1340,7 +1341,8 @@ internal static class FeatureEndpoints
             );
 
             SELECT id, conversation_id, run_id, run_sequence,
-                   {(withContent ? "content" : "octet_length(content)")}, created_at
+                   {(withContent ? "content" : "octet_length(content)")}, created_at,
+                   NOT {TranscriptVisibility.ToolSql("reasoning_messages")}
             FROM reasoning_messages
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
@@ -1563,9 +1565,10 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
+        IPendingConversationRewindSource pendingRewinds,
         CancellationToken cancellationToken)
     {
-        const string load = """
+        var load = $"""
             SELECT scope.id, scope.active_compaction_id,
                    p.id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.configuration::text,
@@ -1577,9 +1580,11 @@ internal static class FeatureEndpoints
                    EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id=c.id
                        AND owner_user_id=c.owner_user_id AND status='pending'),
                    (SELECT m.id FROM messages m WHERE m.conversation_id=c.id
-                       AND m.owner_user_id=c.owner_user_id ORDER BY m.created_at DESC, m.id DESC LIMIT 1),
+                       AND m.owner_user_id=c.owner_user_id AND {TranscriptVisibility.MessageSql("m")}
+                       ORDER BY m.created_at DESC, m.id DESC LIMIT 1),
                    (SELECT m.run_id FROM messages m WHERE m.conversation_id=c.id
-                       AND m.owner_user_id=c.owner_user_id ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+                       AND m.owner_user_id=c.owner_user_id AND {TranscriptVisibility.MessageSql("m")}
+                       ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
             FROM conversations c
             INNER JOIN execution_scopes scope ON scope.conversation_id=c.id
                 AND scope.owner_user_id=c.owner_user_id AND scope.kind='ordinary'
@@ -1611,6 +1616,14 @@ internal static class FeatureEndpoints
         var lastMessageId = reader.GetGuid(11);
         var lastRunId = reader.IsDBNull(12) ? (Guid?)null : reader.GetGuid(12);
         await reader.DisposeAsync();
+        // A pending rewind hides history only at the next turn; a reset cut at its
+        // still-visible tail would be rolled back by that same turn.
+        if (await pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken) is not null)
+            return Results.Conflict(new
+            {
+                error = "A rewind is pending. Send the next message or redo the rewind before clearing context.",
+                code = "conversation_rewind_pending"
+            });
 
         var resetId = Guid.NewGuid();
         const string save = """
@@ -2169,7 +2182,7 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM runs
                 WHERE id = @run_id AND owner_user_id = @owner_user_id
@@ -2179,7 +2192,8 @@ internal static class FeatureEndpoints
                    sequence, run_sequence, provider_call_id, provider_turn_id,
                    provider_tool_name, provider_arguments_json,
                    command, status, stdout, stderr,
-                   error, exit_code, requested_at, started_at, completed_at
+                   error, exit_code, requested_at, started_at, completed_at,
+                   NOT {TranscriptVisibility.ToolSql("tool_executions")}
             FROM tool_executions
             WHERE run_id = @run_id AND owner_user_id = @owner_user_id
             ORDER BY run_sequence, id;
@@ -2233,7 +2247,7 @@ internal static class FeatureEndpoints
                    te.provider_tool_name, te.provider_arguments_json,
                    te.command, te.status,
                    {ToolOutputColumns.Output("te", withOutput)}, te.error, te.exit_code, te.requested_at, te.started_at,
-                   te.completed_at{ToolOutputColumns.Sizes("te", withOutput)}
+                   te.completed_at, NOT {TranscriptVisibility.ToolSql("te")}{ToolOutputColumns.Sizes("te", withOutput)}
             FROM runs recent_runs
             CROSS JOIN LATERAL (
                 SELECT id, owner_user_id, agent_id, conversation_id, run_id,
