@@ -131,6 +131,22 @@ public sealed class DenyRuleEvaluatorTests
     }
 
     [Fact]
+    public void ComputedProgramNamesAreMatchedAsPossibleMatches()
+    {
+        DenyRule[] rules = [Shell(DenyRuleScope.Global, DenyRuleEffect.Deny, "git push *")];
+        // A literal basename decides; a partly known basename could match.
+        Assert.False(Assert.Single(Evaluate(rules, "\"$tools/git\" push origin").Denials).Uncertain);
+        Assert.True(Assert.Single(Evaluate(rules, "\"$x\"it push origin").Denials).Uncertain);
+        Assert.Empty(Evaluate(rules, "\"$dir/proof-lifecycle\" push").Denials);
+        Assert.Empty(Evaluate(rules, "\"$dir/proof-lifecycle\" --run").Analysis!.Opaque);
+        // A propagated literal name is a definite match.
+        Assert.False(Assert.Single(Evaluate(rules, "g=git; \"$g\" push").Denials).Uncertain);
+        // Bound parameters let the rule see the wrapped command.
+        Assert.Single(Evaluate(rules, "run() { \"$@\"; }; run git push --force").Denials);
+        Assert.Empty(Evaluate(rules, "run() { \"$@\"; }; run git status").Denials);
+    }
+
+    [Fact]
     public void ToolRulesMatchExactNames()
     {
         DenyRule[] rules = [Rule(DenyRuleScope.Agent, DenyRuleKind.Tool, DenyRuleEffect.Deny, ExecInteractiveTool.Name, note: "Use exec.")];
