@@ -1277,7 +1277,10 @@ internal sealed class ChannelOutboxStore(
         var changes = IsFinalReply(source) && turnChanges is not null
             ? await ReadTurnChangesAsync(turnChanges, source, cancellationToken)
             : null;
-        if (changes is not null) projection = WithChanges(projection, changes.Summary);
+        // A summary that does not fit the reply is left out, and so is its diff: the diff is never
+        // sent without the summary that introduces it.
+        if (changes is not null && WithChanges(projection, changes.Summary) is { } withChanges) projection = withChanges;
+        else changes = null;
         const string updateSql = """
             UPDATE channel_outbox
             SET content=@content, presentation=@presentation,
@@ -1350,14 +1353,15 @@ internal sealed class ChannelOutboxStore(
 
     // The outbox content bound (channel_outbox.content); a reply already at it keeps its text
     // unchanged rather than failing every presentation attempt.
-    private const int MaxOutboxContentCharacters = 1_048_576;
+    internal const int MaxOutboxContentCharacters = 1_048_576;
 
-    private static ChannelPresentationProjection WithChanges(
+    /// <summary>The reply with the change summary appended, or null when it would exceed the outbox content bound.</summary>
+    internal static ChannelPresentationProjection? WithChanges(
         ChannelPresentationProjection projection,
         string summary)
     {
         var content = projection.Content.TrimEnd() + "\n\n" + summary;
-        if (content.Length > MaxOutboxContentCharacters) return projection;
+        if (content.Length > MaxOutboxContentCharacters) return null;
         if (projection.Presentation is not { } presentation
             || presentation.Sections.Count >= ChannelPresentationContract.MaxSections
             || summary.Length > ChannelPresentationContract.MaxSectionContentCharacters)
@@ -2054,7 +2058,7 @@ internal sealed class ChannelOutboxStore(
         bool AttachDiff,
         Guid? SourceMessageId);
 
-    private sealed record ChannelPresentationProjection(
+    internal sealed record ChannelPresentationProjection(
         string Content,
         ChannelMessagePresentation? Presentation);
 

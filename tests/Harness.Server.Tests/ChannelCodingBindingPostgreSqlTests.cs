@@ -305,6 +305,16 @@ public sealed class ChannelCodingBindingPostgreSqlTests
             Assert.Equal("control", Assert.Single(native, command => command.Name == name).Kind);
     }
 
+    [Fact]
+    public void AChangeSummaryThatDoesNotFitTheReplyIsLeftOutWithItsDiff()
+    {
+        var fits = ChannelOutboxStore.WithChanges(new("Done.", null), "Changed 1 file(s).");
+        Assert.Equal("Done.\n\nChanged 1 file(s).", fits?.Content);
+        // The caller then drops the generated diff too (it never travels without its summary).
+        Assert.Null(ChannelOutboxStore.WithChanges(new(new string('a', ChannelOutboxStore.MaxOutboxContentCharacters), null),
+            "Changed 1 file(s)."));
+    }
+
     [PostgreSqlFact]
     public async Task TheFirstMessageWithAnAttachmentCreatesThePendingWorktreeForItsInbox()
     {
