@@ -1,3 +1,4 @@
+import type { CodingSnapshot } from './codingApi.ts'
 import type { CurationFailureCount } from './curationRecovery.ts'
 import type { ProviderMetrics } from './providerTelemetry.ts'
 
@@ -546,4 +547,6 @@ export type ConversationState = {
   compactions: ConversationCompaction[]
   goalLedger: ConversationGoalLedger | null
   coverage?: ConversationLiveCoverage
+  /** Coding conversations only (codingApi.decodeCodingSnapshot). */
+  coding?: CodingSnapshot
 }

@@ -11,8 +11,14 @@ type AgentOption = { id: string; name: string }
 
 const message = (failure: unknown, fallback: string) => failure instanceof Error ? failure.message : fallback
 
-/** Settings → Rules: deny rules for tools, shell commands and paths, by scope. */
-export function RulesSettings({ agents, request = api }: { agents: readonly AgentOption[]; request?: typeof api }) {
+/** Settings → Rules: deny rules for tools, shell commands and paths, by scope. With `projectFilter`
+ * (opened from a coding project's settings) only the global rules and that project's rules are listed. */
+export function RulesSettings({ agents, request = api, projectFilter = null, clearProjectFilter }: {
+  agents: readonly AgentOption[]
+  request?: typeof api
+  projectFilter?: { id: string; name: string } | null
+  clearProjectFilter?: () => void
+}) {
   const [data, setData] = useState<DenyRuleList | null>(null)
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -60,7 +66,9 @@ export function RulesSettings({ agents, request = api }: { agents: readonly Agen
   function openEditor(rule: DenyRule | 'new') {
     setFormError(null); setNotice(null)
     setEditing(rule)
-    setDraft(rule === 'new' ? emptyRuleDraft() : ruleDraft(rule))
+    setDraft(rule === 'new'
+      ? projectFilter ? { ...emptyRuleDraft(), scope: 'project', projectId: projectFilter.id } : emptyRuleDraft()
+      : ruleDraft(rule))
   }
 
   async function save() {
@@ -128,11 +136,21 @@ export function RulesSettings({ agents, request = api }: { agents: readonly Agen
     }
   }
 
-  const groups = data ? groupRules(data.rules, agents) : []
+  const groups = (data ? groupRules(data.rules, agents) : [])
+    .filter(group => !projectFilter || group.scope === 'global' || group.key === `project:${projectFilter.id}`)
+    .map(group => projectFilter && group.key === `project:${projectFilter.id}` ? { ...group, title: `Project: ${projectFilter.name}` } : group)
+  if (projectFilter && data && !groups.some(group => group.scope === 'project'))
+    groups.push({ key: `project:${projectFilter.id}`, scope: 'project', title: `Project: ${projectFilter.name}`,
+      description: 'Coding conversations in this project.', rules: [] })
   return <section aria-labelledby="rules-title" className={`${workspaceClasses.surface} settings-group`} aria-busy={busy}>
     <WorkspaceSurfaceHeader description="Guardrails checked before each tool call runs." meta="Deny rules" title="Rules" titleId="rules-title" />
     <p>Rules refuse matching tool calls before they run; the agent receives the reason and the rule's note. Within a scope the last matching rule wins; a deny in any scope wins over an allow elsewhere. Shell commands are fully parsed, including pipes, substitutions, wrappers and workspace scripts; commands that build other commands at run time are refused while shell or path rules apply.</p>
     <p className="muted">Rules are guardrails, not a security boundary: the sandbox and credential separation remain the boundary. Interactive terminal input after a session starts is not checked.</p>
+    {projectFilter && <div className="rules-filter-banner" role="status">
+      <p>Showing the global rules and the rules of project <strong>{projectFilter.name}</strong>. Rules of the agent running a
+        conversation apply as well.</p>
+      {clearProjectFilter && <button className="secondary-button" onClick={clearProjectFilter} type="button">Show all rules</button>}
+    </div>}
     {data && !data.parser.available && <p className="error" role="alert">The shell parser is unavailable ({data.parser.error}). Every exec call is refused while shell or path rules apply.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {notice && <p className="workspace-success" role="status">{notice}</p>}

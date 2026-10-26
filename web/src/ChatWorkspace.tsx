@@ -1,4 +1,5 @@
 import {
+  lazy,
   memo,
   useEffect,
   useImperativeHandle,
@@ -87,6 +88,7 @@ import type { PendingUserQuestion } from './notifications.ts'
 import { isProviderProgress, providerProgressLabel, type ProviderProgress } from './providerTelemetry.ts'
 import {
   RuntimeInspector,
+  RuntimeInspectorBody,
   decodeExecJobDetail,
   execJobDetailRequestMatches,
   execJobDetailPath,
@@ -112,7 +114,7 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
-import { compactByteCount, WorkspaceContent, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
+import { compactByteCount, SegmentedControl, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import type {
   Agent,
   Attachment,
@@ -163,13 +165,30 @@ import { TurnTimer } from './TurnTimer.tsx'
 import { ChatComposer } from './ChatComposer.tsx'
 import { ChatLiveTail, GoalLedgerInspector } from './ChatLiveTail.tsx'
 import { ChatTranscript } from './ChatTranscript.tsx'
-import { ConversationRail } from './ConversationRail.tsx'
+import { ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
+import type { ChatMode } from './workspaceNavigation.ts'
+import { decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
+import { rewindSummary } from './codingModel.ts'
+import { useCodingConversation, useCodingProjects } from './codingHooks.ts'
+import type { ProjectSettingsTab } from './CodingBar.tsx'
+import type { CodingInspectorTab } from './CodingInspector.tsx'
+import { LazyView } from './ViewLoading.tsx'
+import { Icon } from './icons.tsx'
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 const EMPTY_ATTACHMENTS: Attachment[] = []
+const EMPTY_VIOLATIONS: InvariantViolation[] = []
 const ChatRuntimeInspector = memo(RuntimeInspector)
+// Coding mode's views are one lazily loaded chunk (CodingViews.tsx).
+const codingViews = () => import('./CodingViews.tsx')
+const ProjectRail = lazy(() => codingViews().then(module => ({ default: module.ProjectRail })))
+const CodingBar = lazy(() => codingViews().then(module => ({ default: module.CodingBar })))
+const CodingInspector = lazy(() => codingViews().then(module => ({ default: module.CodingInspector })))
+const ProjectCreateDialog = lazy(() => codingViews().then(module => ({ default: module.ProjectCreateDialog })))
+const CodingConversationDialog = lazy(() => codingViews().then(module => ({ default: module.CodingConversationDialog })))
+const ProjectSettingsDialog = lazy(() => codingViews().then(module => ({ default: module.ProjectSettingsDialog })))
 /** Consecutive invalid conversation snapshots tolerated before live updates stop. */
 const INVALID_SNAPSHOT_RECONNECTS = 3
 /** First reconnect delay after an invalid snapshot; doubles per consecutive one. */
@@ -241,8 +260,16 @@ type ChatWorkspaceProps = {
   initialQueues: Record<string, QueuedTurn[]>
   pendingQuestions: PendingUserQuestion[]
   agentMutations: RequestGuard
+  /** Which rail the Chat page shows (persisted per tab by the shell). */
+  chatMode: ChatMode
+  setChatMode: (mode: ChatMode) => void
   ref?: Ref<ChatWorkspaceHandle>
 }
+
+type CodingDialog =
+  | { kind: 'create-project' }
+  | { kind: 'new-conversation'; project: CodingProject; fork: { checkpoint: CodingCheckpoint; conversationTitle: string } | null }
+  | { kind: 'settings'; projectId: string; tab: ProjectSettingsTab }
 
 /**
  * Owner of the selected conversation: its durable/live state, SSE lifecycle,
@@ -252,14 +279,14 @@ type ChatWorkspaceProps = {
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
   loadingAgents, loadingConversations, providers, providerPlugins, runtimeSettings, contextControlRevision, composerDrafts,
-  queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, ref,
+  queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, chatMode, setChatMode, ref,
 }: ChatWorkspaceProps) {
   const {
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
     pendingUnsentNavigationRef, unsentNavigationGenerationRef, setConversations, setSelectedConversationId,
     setConversationListRevision, setSelectedAgentId, setComposerDrafts, setQueuedTurnsByConversation,
     setComposerConversations, setPendingQuestions, setPendingAttachmentWork, setChannelError, tryAcquireAgentMutation,
-    releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation,
+    releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation, openProjectRules,
   } = controls
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
@@ -405,6 +432,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [compactionAttemptPage, setCompactionAttemptPage] = useState<{ beforeId: string | null; hasMore: boolean } | null>(null)
   const [hasEarlierCompactions, setHasEarlierCompactions] = useState(false)
   const compactionSnapshotRef = useRef<{ items: ConversationCompaction[]; complete: boolean } | null>(null)
+  // Coding conversations: the snapshot's coding section, dialogs, rail notices and the inspector.
+  const [codingSnapshot, setCodingSnapshot] = useState<{ conversationId: string; value: CodingSnapshot } | null>(null)
+  const [codingDialog, setCodingDialog] = useState<CodingDialog | null>(null)
+  const [codingNotice, setCodingNotice] = useState<{ tone: 'success' | 'warning'; text: string; details: string[] } | null>(null)
+  const [codingInspector, setCodingInspector] = useState<{ open: boolean; tab: CodingInspectorTab }>(() => ({
+    open: typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 1101px)').matches, tab: 'changes' }))
 
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
@@ -491,6 +524,23 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const currentExecutionScopeRead = executionScopeRead?.conversationId === selectedConversationId ? executionScopeRead : null
   const attachmentScope = JSON.stringify([selectedAgentId, selectedConversationId])
   const visibleStagedAttachments = stagedOwnerRef.current === attachmentScope ? stagedAttachments : EMPTY_ATTACHMENTS
+  const selectedCoding = codingSnapshot !== null && codingSnapshot.conversationId === selectedConversationId ? codingSnapshot.value : null
+  const codingProjects = useCodingProjects(active && (chatMode === 'coding' || selectedCoding !== null))
+  const codingProject = selectedCoding && codingProjects.projects?.status === 'loaded'
+    ? codingProjects.projects.value.find(project => project.id === selectedCoding.projectId) ?? null : null
+  const codingUpstream = selectedCoding ? codingProjects.upstreams[selectedCoding.projectId] : undefined
+  const codingSession = useCodingConversation({
+    conversationId: selectedCoding ? selectedConversationId : null,
+    agentId: selectedConversation?.agentId ?? null,
+    snapshot: selectedCoding,
+    upstream: codingUpstream?.status === 'loaded' ? codingUpstream.value : null,
+  })
+  const { reloadUpstream: reloadCodingUpstream } = codingProjects
+  const selectedCodingProjectId = selectedCoding?.projectId ?? null
+  const codingUpstreamKnown = codingUpstream !== undefined
+  useEffect(() => {
+    if (selectedCodingProjectId && !codingUpstreamKnown) reloadCodingUpstream(selectedCodingProjectId)
+  }, [codingUpstreamKnown, reloadCodingUpstream, selectedCodingProjectId])
 
   useLayoutEffect(() => {
     attachmentScopeEpochRef.current++
@@ -832,6 +882,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setPartialReasoning(null)
     setReasoningContent(null)
     setToolOutput(null)
+    setCodingSnapshot(null)
     if (!selectedConversationId || !conversationLoadEnabled) return
 
     const conversationId = selectedConversationId
@@ -921,6 +972,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setExecJobs((current) => reconcileExecJobs(current, snapshot.execJobs))
       setInteractiveSessions(snapshot.interactiveSessions)
       setExecJobsConversationId(conversationId)
+      setCodingSnapshot(snapshot.coding ? { conversationId, value: decodeCodingSnapshot(snapshot.coding) } : null)
       setSettledConversationId(conversationId)
       if (membershipNeedsRead) requestHistoryReconciliation()
     }
@@ -1499,6 +1551,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         updated,
         selectedAgentIdRef.current,
       ))
+      if (codingSnapshot?.conversationId === conversationId) codingProjects.reloadConversations(codingSnapshot.value.projectId)
       const currentSelection = {
         agentId: selectedAgentIdRef.current,
         conversationId: selectedConversationIdRef.current,
@@ -1546,6 +1599,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!agentId || !conversationId) return
     const selectionVersion = conversationSelectionVersionRef.current
     const adjacentConversationId = adjacentConversationIdAfterDelete(conversations, conversationId)
+    const codingProjectId = codingSnapshot?.conversationId === conversationId ? codingSnapshot.value.projectId : null
     if (!tryAcquireConversationMutation(conversationId)) return
     setConversationDeletionConfirmation(null)
     setDeletingConversationId(conversationId)
@@ -1565,6 +1619,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       ).conversations)
       if (selectedAgentIdRef.current === agentId)
         setConversations((current) => current.filter((item) => item.id !== conversationId))
+      if (codingProjectId) codingProjects.reloadConversations(codingProjectId)
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
         setSelectedConversationId(adjacentConversationId)
         setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([])
@@ -2577,6 +2632,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setExecJobNotice(null)
     setPartialAssistant(null)
     setPartialReasoning(null)
+    setCodingSnapshot(null)
   }
   const stableReloadConversation = useStableCallback(reloadConversation)
   const stableResetConversationState = useStableCallback(resetConversationState)
@@ -2634,6 +2690,90 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           : 'Waiting for provider output…'
     : null
 
+  // Coding mode -----------------------------------------------------------------------------
+  const openCodingConversation = useStableCallback((conversation: CodingConversation) => {
+    if (conversation.agentId === selectedAgentIdRef.current && conversations.some(item => item.id === conversation.conversationId))
+      selectConversation(conversation.conversationId)
+    else openChannelConversation(conversation.agentId, conversation.conversationId)
+  })
+  const [codingContentRevision, setCodingContentRevision] = useState(0)
+  const codingConversationCreated = useStableCallback((result: CodingConversationCreated) => {
+    codingProjects.reloadConversations(result.conversation.projectId)
+    // On phones the rail stays shown under a dialog it opened; the new conversation is the content.
+    setCodingContentRevision(value => value + 1)
+    setCodingNotice(result.worktreeError ? { tone: 'warning', details: [],
+      text: `The conversation was created, but its worktree is not ready: ${result.worktreeError} Harness retries before the first turn.` } : null)
+    // The new conversation is not in the agent's loaded list yet: route through a list reload.
+    openChannelConversation(result.conversation.agentId, result.conversation.conversationId)
+  })
+  const openCreateProject = useStableCallback(() => setCodingDialog({ kind: 'create-project' }))
+  const openProjectSettings = useStableCallback((project: CodingProject, tab: ProjectSettingsTab = 'general') =>
+    setCodingDialog({ kind: 'settings', projectId: project.id, tab }))
+  const openNewCodingConversation = useStableCallback((project: CodingProject) =>
+    setCodingDialog({ kind: 'new-conversation', project, fork: null }))
+  const forkCodingConversation = useStableCallback((checkpoint: CodingCheckpoint) => {
+    if (codingProject) setCodingDialog({ kind: 'new-conversation', project: codingProject,
+      fork: { checkpoint, conversationTitle: selectedConversation?.title ?? 'this conversation' } })
+  })
+  const openCodingBarSettings = useStableCallback((tab: ProjectSettingsTab) => { if (codingProject) openProjectSettings(codingProject, tab) })
+  const toggleCodingInspector = useStableCallback(() => setCodingInspector(current => ({ ...current, open: !current.open })))
+  const setCodingInspectorTab = useStableCallback((tab: CodingInspectorTab) => setCodingInspector(current => ({ ...current, tab })))
+  const [revealedProjectId, setRevealedProjectId] = useState<string | null>(null)
+  // Where an open inspector replaces the conversation (styles.css, 900px), choosing another
+  // conversation shows that conversation rather than its inspector.
+  useEffect(() => {
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 900px)').matches)
+      setCodingInspector(current => current.open ? { ...current, open: false } : current)
+  }, [selectedConversationId])
+  const chatModeSwitch = useMemo(() => <div className="chat-mode-bar">
+    <SegmentedControl className="chat-mode-switch" label="Chat mode" onChange={setChatMode} options={[
+      { value: 'conversation', label: <><Icon name="chat" />Conversation</>, title: 'Conversations with your agents' },
+      { value: 'coding', label: <><Icon name="code" />Coding</>, title: 'Projects: each conversation works on its own git branch' },
+    ]} value={chatMode} />
+  </div>, [chatMode, setChatMode])
+  const codingRailSelected = useMemo(() => selectedCoding && codingSession.mode ? {
+    snapshot: selectedCoding, mode: codingSession.mode.mode, state: codingSession.state?.value ?? null,
+    pullRequest: codingSession.pullRequest?.value ?? null,
+  } : null, [codingSession.mode, codingSession.pullRequest, codingSession.state, selectedCoding])
+  const codingManageControls = useMemo(() => selectedCoding && selectedConversation ? <ConversationManageControls
+    conversationDeletionAllowed={conversationDeletionAllowed}
+    conversationDeletionAriaLabel={conversationDeletionAriaLabel}
+    conversationDeletionArmed={conversationDeletionArmed}
+    conversationEditStatus={conversationEditStatus}
+    deleting={deletingConversationId === selectedConversation.id}
+    editConversationTitle={editConversationTitle}
+    confirmConversationDeletion={stableConfirmConversationDeletion}
+    saveDisabled={selectedConversationMutating || selectedAgentMutating}
+    saving={savingConversationId === selectedConversation.id}
+    setEditConversationTitle={stableEditConversationTitle}
+    updateConversation={stableUpdateConversation}
+  /> : null, [conversationDeletionAllowed, conversationDeletionAriaLabel, conversationDeletionArmed, conversationEditStatus,
+    deletingConversationId, editConversationTitle, savingConversationId, selectedAgentMutating, selectedCoding, selectedConversation,
+    selectedConversationMutating, stableConfirmConversationDeletion, stableEditConversationTitle, stableUpdateConversation])
+  const codingRailNotice = useMemo(() => codingNotice ? <div className={`coding-notice ${codingNotice.tone} rail-notice`} role="status">
+    <p>{codingNotice.text}</p>
+    {codingNotice.details.length > 0 && <details><summary>{codingNotice.details.length} large {codingNotice.details.length === 1 ? 'file' : 'files'} left out of history</summary>
+      <ul>{codingNotice.details.map(path => <li key={path}><code>{path}</code></li>)}</ul></details>}
+    <div className="coding-notice-actions"><button className="secondary-button" onClick={() => setCodingNotice(null)} type="button">Dismiss</button></div>
+  </div> : null, [codingNotice])
+  const codingRuntime = useMemo(() => <RuntimeInspectorBody
+    cancellingJobId={cancellingExecJobId}
+    conversationId={selectedConversationId}
+    detail={execJobDetail}
+    detailLoading={execJobDetailLoading}
+    error={execJobError}
+    interactiveSessions={interactiveSessions}
+    jobs={visibleExecJobs}
+    notice={execJobNotice?.conversationId === selectedConversationId && execJobNotice.jobId === selectedExecJobId ? execJobNotice.text : null}
+    onCancel={stableCancelExecJob}
+    onSelect={setSelectedExecJobId}
+    onSettle={stableSettleExecJob}
+    selectedJobId={selectedExecJobId}
+  />, [cancellingExecJobId, execJobDetail, execJobDetailLoading, execJobError, execJobNotice, interactiveSessions, selectedConversationId,
+    selectedExecJobId, stableCancelExecJob, stableSettleExecJob, visibleExecJobs])
+  const settingsProject = codingDialog?.kind === 'settings' && codingProjects.projects?.status === 'loaded'
+    ? codingProjects.projects.value.find(project => project.id === codingDialog.projectId) ?? null : null
+
   async function cancelRun() {
     if (!activeRun || cancellingRunId) return
     const runId = activeRun.id
@@ -2670,11 +2810,26 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   })
 
   return (
-    active ? <WorkspaceFrame
-      labelledBy="conversations-title"
-      railLabel="Conversations"
+    active ? <><WorkspaceFrame
+      labelledBy={chatMode === 'coding' ? 'projects-title' : 'conversations-title'}
+      railLabel={chatMode === 'coding' ? 'Projects' : 'Conversations'}
+      contentRevision={codingContentRevision}
       view="chat"
-      rail={<ConversationRail
+      rail={chatMode === 'coding' ? <LazyView label="Projects" wrap={content => <WorkspaceRail className="project-rail" labelledBy="projects-title">
+        <WorkspaceHeader title="Projects" titleId="projects-title" />{chatModeSwitch}{content}</WorkspaceRail>}><ProjectRail
+        agents={agents}
+        coding={codingProjects}
+        createProject={openCreateProject}
+        manageControls={codingManageControls}
+        modeSwitch={chatModeSwitch}
+        newConversation={openNewCodingConversation}
+        notice={codingRailNotice}
+        openConversation={openCodingConversation}
+        openSettings={openProjectSettings}
+        revealProjectId={revealedProjectId}
+        selected={codingRailSelected}
+        selectedConversationId={selectedConversationId}
+      /></LazyView> : <ConversationRail
         agents={agents}
         conversations={conversations}
         pendingQuestions={pendingQuestions}
@@ -2706,11 +2861,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         selectAgent={selectAgent}
         selectView={selectView}
         openChannelConversation={openChannelConversation}
+        modeSwitch={chatModeSwitch}
       />}
     >
       <WorkspaceContent labelledBy="messages-title">
         <WorkspaceHeader
-          eyebrow="Messages"
+          eyebrow={selectedCoding ? `Coding · ${selectedCoding.projectName}` : 'Messages'}
           title={<span className="conversation-title-with-timer">
             <span>{selectedConversation?.title ?? 'No conversation selected'}</span>
             {selectedConversation && timerRun?.conversationId === selectedConversation.id
@@ -2787,6 +2943,23 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             </button>}
           </>) : undefined}
         />
+        {selectedCoding && codingSession.mode && <LazyView label="Coding controls" wrap={content => <div className="coding-bar">{content}</div>}><CodingBar
+          dismissModeSwitch={codingSession.dismissModeSwitch}
+          dismissPullRequestError={codingSession.dismissAction}
+          mode={codingSession.mode}
+          modeSwitch={codingSession.modeSwitch}
+          openPullRequest={codingSession.openPullRequest}
+          openSettings={openCodingBarSettings}
+          project={codingProject}
+          pullRequest={codingSession.pullRequest?.value ?? null}
+          pullRequestAction={codingSession.action?.kind === 'pull-request' ? codingSession.action : null}
+          pullRequestError={codingSession.pullRequest?.error ?? null}
+          runActive={Boolean(activeRun)}
+          setMode={codingSession.setMode}
+          snapshot={selectedCoding}
+          state={codingSession.state?.value ?? null}
+          upstream={codingUpstream}
+        /></LazyView>}
         {conversationProviderError && <p className="provider-switch-error" id="conversation-provider-error" role="alert">{conversationProviderError}</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
@@ -2865,6 +3038,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             Steering “{pendingSteering.preview}” reaches this run after its current tool step; if the run finishes first, it becomes the next turn.
           </p>
         )}
+        {selectedCoding && codingSession.pendingRewind && <div className="coding-notice info rewind-notice" role="status">
+          <Icon name="rewind" />
+          <p>{rewindSummary(codingSession.pendingRewind)}</p>
+          <button className="secondary-button" disabled={codingSession.action?.busy} onClick={() => void codingSession.redo()} type="button">
+            <Icon name="redo" />Redo</button>
+        </div>}
+        {selectedCoding && codingSession.action?.kind === 'redo' && codingSession.action.error && <p className="coding-notice danger rewind-notice" role="alert">
+          {codingSession.action.error}</p>}
         {selectedConversation && commandNotice?.conversationId === selectedConversation.id && <SlashCommandNotice
           dismiss={() => setCommandNotice(null)} notice={commandNotice} />}
         {selectedConversation && <ChatComposer
@@ -2950,7 +3131,30 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </div>
         </section>}
       </WorkspaceContent>
-      <ChatRuntimeInspector
+      {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
+        <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector
+        activeRunId={activeRun?.id ?? null}
+        base={selectedCoding.base}
+        branch={selectedCoding.branch}
+        checkpointCount={selectedCoding.checkpointCount}
+        conversationId={selectedConversationId}
+        diagnostics={selectedCoding.diagnostics}
+        fork={forkCodingConversation}
+        open={codingInspector.open}
+        pendingRewind={codingSession.pendingRewind}
+        projectId={selectedCoding.projectId}
+        pullRequestOpen={codingSession.pullRequest?.value?.state === 'open'}
+        redo={codingSession.redo}
+        refreshKey={`${selectedCoding.latestCheckpoint?.id ?? ''}|${selectedCoding.redoAvailable}|${codingSession.revision}`}
+        rewind={codingSession.rewind}
+        rewindAction={codingSession.action?.kind === 'rewind' || codingSession.action?.kind === 'redo' ? codingSession.action : null}
+        runtime={codingRuntime}
+        runtimeCount={visibleExecJobs.length + interactiveSessions.length}
+        setTab={setCodingInspectorTab}
+        tab={codingInspector.tab}
+        toggle={toggleCodingInspector}
+        violations={codingSession.state?.value?.git?.invariantViolations ?? EMPTY_VIOLATIONS}
+      /></LazyView> : <ChatRuntimeInspector
         cancellingJobId={cancellingExecJobId}
         conversationId={selectedConversationId}
         detail={execJobDetail}
@@ -2965,7 +3169,25 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         onToggle={toggleExecJobs}
         open={execJobsOpen}
         selectedJobId={selectedExecJobId}
-      />
-    </WorkspaceFrame> : null
+      />}
+    </WorkspaceFrame>
+    {codingDialog && <LazyView label="Coding dialog">
+    {codingDialog.kind === 'create-project' && <ProjectCreateDialog agents={agents} close={() => setCodingDialog(null)}
+      created={(result, summary) => {
+        codingProjects.upsertProject(result.project)
+        setRevealedProjectId(result.project.id)
+        setCodingNotice({ tone: 'success', text: summary, details: result.omittedFiles })
+      }} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} />}
+    {codingDialog.kind === 'new-conversation' && <CodingConversationDialog agents={agents} close={() => setCodingDialog(null)}
+      created={codingConversationCreated} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} fork={codingDialog.fork}
+      project={codingDialog.project} />}
+    {codingDialog.kind === 'settings' && settingsProject && <ProjectSettingsDialog agents={agents} close={() => setCodingDialog(null)}
+      deleted={projectId => { codingProjects.removeProject(projectId); setCodingNotice({ tone: 'success', text: `Project “${settingsProject.name}” deleted.`, details: [] }) }}
+      initialTab={codingDialog.tab} openRules={project => { setCodingDialog(null); openProjectRules(project) }} project={settingsProject}
+      providers={enabledProviders} reloadUpstream={() => codingProjects.reloadUpstream(settingsProject.id)}
+      saved={codingProjects.upsertProject} upstream={codingProjects.upstreams[settingsProject.id]}
+      upstreamChanged={view => codingProjects.setUpstream(settingsProject.id, view)} />}
+    </LazyView>}
+    </> : null
   )
 })
