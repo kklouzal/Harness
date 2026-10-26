@@ -298,11 +298,7 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
         .Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
         .Where(line => !line.StartsWith("hint:", StringComparison.Ordinal))));
 
-    private static string Bounded(string text)
-    {
-        var clean = new string(text.Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
-        return clean.Length <= MaximumErrorExcerpt ? clean : clean[..MaximumErrorExcerpt] + "…";
-    }
+    private static string Bounded(string text) => UpstreamException.Excerpt(text, MaximumErrorExcerpt);
 
     [GeneratedRegex("^([ +\\-t*!=]) ([0-9a-f]{40}) ([0-9a-f]{40}) (refs/[^ ]+)$")]
     private static partial Regex FetchLine();

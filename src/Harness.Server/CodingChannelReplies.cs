@@ -123,7 +123,7 @@ internal sealed class CodingChannelReplies(GitEngine engine, CodingStore store, 
         foreach (var rune in path.EnumerateRunes())
             builder.Append(Rune.IsControl(rune) ? new Rune('?') : rune);
         var text = builder.ToString();
-        return text.Length <= MaximumPathCharacters ? text : TextBounds.Truncate(text, MaximumPathCharacters - 1) + "…";
+        return TextBounds.Ellipsize(text, MaximumPathCharacters);
     }
 
     private static string Diagnostic(Exception failure) => TextBounds.BoundDiagnostic(failure.Message.ReplaceLineEndings(" "), 200);
