@@ -1031,6 +1031,21 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .tool-bubble .tool-phase-note { margin: var(--space-2) 0 0; color: var(--color-muted-strong); font-size: var(--text-xs); }
 .tool-bubble pre { max-height: 14rem; margin: var(--space-2) 0 0; padding: var(--space-2) var(--space-3); overflow: auto; border: 1px solid rgba(255, 255, 255, 0.04); border-radius: var(--radius-xs); white-space: pre-wrap; overflow-wrap: anywhere; color: #d9d6c6; background: #0c0b07; font-size: var(--text-2xs); line-height: 1.6; }
 .tool-bubble pre > strong { color: var(--color-muted); font-weight: 600; letter-spacing: 0.05em; text-transform: uppercase; }
+/* file_edit/file_create result diffs: the +/- marker stays in the text, so colour is not the only signal. */
+.tool-bubble .file-diff { margin-top: var(--space-2); }
+.tool-bubble .file-diff-stat { margin: 0 0 var(--space-1); color: var(--color-muted-strong); font-size: var(--text-xs); }
+.file-diff-added { color: var(--color-positive-text); }
+.file-diff-removed { color: var(--color-error-text); }
+.tool-bubble .file-diff-rows { max-height: 20rem; overflow: auto; border: 1px solid var(--color-tool-border); border-radius: var(--radius-xs);
+  background: var(--color-inset); font-family: var(--font-mono); font-size: var(--text-2xs); line-height: 1.6; }
+.file-diff-row { display: grid; grid-template-columns: 3.5em 3.5em minmax(0, 1fr); color: var(--color-text-soft); }
+.file-diff-row code { padding-inline: var(--space-2); white-space: pre-wrap; overflow-wrap: anywhere; color: inherit; font-size: inherit; }
+.file-diff-number { padding-inline: var(--space-1); text-align: right; color: var(--color-muted); user-select: none; }
+.file-diff-add { color: var(--color-positive-text); background: var(--color-positive-bg); }
+.file-diff-remove { color: var(--color-error-text); background: var(--color-failure-bg); }
+.file-diff-hunk { color: var(--color-info); background: var(--color-info-bg); }
+.file-diff-note { color: var(--color-muted-strong); font-style: italic; }
+.tool-bubble .tool-raw-result > summary { padding: var(--space-1) 0 0; color: var(--color-muted); }
 .messages article.ask-user-card { padding: 0; overflow: hidden; border-color: var(--color-positive-border); background: linear-gradient(180deg, #11302a, var(--color-positive-bg)); box-shadow: inset 2px 0 var(--color-positive), var(--shadow-md); font-size: var(--text-sm); }
 .ask-user-card > form { display: grid; gap: var(--space-3); padding: var(--space-4) var(--space-5) var(--space-4); }
 .ask-user-header { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-3); }
