@@ -230,6 +230,17 @@ builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
 builder.Services.AddSingleton<GitRunnerClient>();
 builder.Services.AddHostedService<ExecJobWorker>();
+// GitHub upstream and pull requests. The projects module replaces the directory default.
+builder.Services.AddSingleton<IUpstreamProjectDirectory>(NoUpstreamProjectDirectory.Instance);
+builder.Services.AddSingleton(UpstreamEndpoints.GitHub);
+builder.Services.AddSingleton<UpstreamCredentialProtector>();
+builder.Services.AddSingleton<UpstreamStore>();
+builder.Services.AddSingleton<UpstreamGitRunner>();
+builder.Services.AddSingleton<GitHubClient>();
+builder.Services.AddSingleton<UpstreamWakeSignal>();
+builder.Services.AddSingleton<UpstreamService>();
+builder.Services.AddSingleton<ICommandModule, UpstreamCommands>();
+builder.Services.AddHostedService<UpstreamWorker>();
 
 var app = builder.Build();
 // Channel descriptors are a startup contract. Force the otherwise-lazy singleton
@@ -504,6 +515,7 @@ app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();
 app.MapDenyRules();
+app.MapUpstream();
 app.MapMemoryWiki();
 app.MapStorageGovernance();
 app.MapProviderAuthentication();
