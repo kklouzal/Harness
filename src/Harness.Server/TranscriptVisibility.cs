@@ -28,6 +28,19 @@ internal static class TranscriptVisibility
                     CHECK (transcript_hidden_by IS NULL OR run_id IS NULL);
             END IF;
         END $transcript_visibility$;
+        -- Transcript-only rewinds (edit and resend in a conversation without a project). Each is
+        -- applied by the admission of its edited turn in the same transaction, so rows are only
+        -- ever applied; the hidden rows' transcript_hidden_by names them.
+        CREATE TABLE IF NOT EXISTS conversation_rewinds (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            target_run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            applied_run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations(id, owner_user_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS conversation_rewinds_conversation_idx ON conversation_rewinds(conversation_id, created_at);
         CREATE INDEX IF NOT EXISTS runs_transcript_hidden_idx
             ON runs (transcript_hidden_by) WHERE transcript_hidden_by IS NOT NULL;
         CREATE INDEX IF NOT EXISTS messages_transcript_hidden_idx
@@ -55,7 +68,7 @@ internal static class TranscriptVisibility
         """;
 
     /// <summary>
-    /// Makes a pending rewind final inside the admitting transaction, which already holds the
+    /// Makes a rewind final inside the admitting transaction, which already holds the
     /// conversation row lock and has refused active runs and pending compactions. Hides the
     /// later transcript, rolls the active compaction back to the newest one whose cutoff is still
     /// visible, clears the native continuation, resets the goal ledger (evidence epoch), revokes
@@ -95,6 +108,8 @@ internal static class TranscriptVisibility
             previousVisibleThrough = reader.IsDBNull(5) ? null : reader.GetInt32(5);
         }
         var visibleThrough = rewind.VisibleThroughRunSequence;
+        if (rewind.HidesTarget && visibleThrough is not null)
+            throw new InvalidOperationException("A rewind that hides its target run cannot keep part of it visible.");
         if (visibleThrough < 0)
             throw new InvalidOperationException("The rewind point must not precede the target run's user message.");
         if (visibleThrough > previousVisibleThrough)
@@ -137,7 +152,8 @@ internal static class TranscriptVisibility
             WITH hidden AS (
                 UPDATE runs SET transcript_hidden_by=@rewind
                 WHERE execution_scope_id=@scope AND owner_user_id=@owner AND conversation_id=@conversation
-                  AND transcript_hidden_by IS NULL AND (created_at, id) > (@target_created, @target)
+                  AND transcript_hidden_by IS NULL
+                  AND ((created_at, id) > (@target_created, @target) OR (@hides_target AND id=@target))
                 RETURNING status
             ), run_less AS (
                 UPDATE messages SET transcript_hidden_by=@rewind
@@ -162,6 +178,7 @@ internal static class TranscriptVisibility
             hide.Parameters.AddWithValue("target_started", NpgsqlDbType.TimestampTz, targetStartedAt);
             hide.Parameters.Add("through", NpgsqlDbType.Integer).Value = (object?)visibleThrough ?? DBNull.Value;
             hide.Parameters.AddWithValue("tail_hidden", tailHidden);
+            hide.Parameters.AddWithValue("hides_target", rewind.HidesTarget);
             await using var reader = await hide.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
             // Admission refuses queued/running runs before applying; a hit is a broken invariant.

@@ -185,6 +185,17 @@ test('decodes reply, turn and conversation command results', () => {
   assert.equal(created.conversation?.id, 'conversation-2')
 })
 
+test('a /btw answer becomes a side answer under its question; other replies stay status lines', () => {
+  const answered = decodeCommandResult({ ...reply, command: 'btw', disposition: 'side_answer', message: 'It is **42**.' })
+  assert.deepEqual(commandResultNotice('conversation-1', answered, { name: 'btw', arguments: ' what is the answer? ' }),
+    { conversationId: 'conversation-1', tone: 'info', text: 'It is **42**.', pending: false, sideQuestion: 'what is the answer?' })
+  const refused = decodeCommandResult({ ...reply, command: 'btw', disposition: 'side_question_busy', tone: 'warning',
+    message: 'The conversation is working on a turn.' })
+  assert.equal(commandResultNotice('conversation-1', refused, { name: 'btw', arguments: 'why?' })?.sideQuestion, undefined)
+  assert.equal(commandResultNotice('conversation-1', decodeCommandResult(reply), { name: 'status', arguments: null })?.sideQuestion,
+    undefined)
+})
+
 test('rejects malformed command results', () => {
   for (const change of [{ outcome: 'other' }, { command: 'Status' }, { tone: 'loud' }, { disposition: '' }, { message: null },
     { message: ' ' }, { turn: {} }, { turn: undefined }, { conversation: { id: 'x' } }, { conversation: undefined },

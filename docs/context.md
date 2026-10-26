@@ -50,7 +50,7 @@ Harness delivers the user's project instructions from the agent workspace to eve
 
 **Native providers.** Native Codex receives the frame in its user input: in the history of a new thread and in the single input of a resumed one, while the update path keeps the thread. Codex's own working-directory `AGENTS.md` discovery is disabled (`project_doc_max_bytes = 0`) so the content arrives once, with these update semantics. Native Claude Code receives the same user input; its own discovery stays disabled (`--setting-sources=` and an explicit system prompt). Nested results reach both through their Harness tool callbacks. Provider-internal opaque compaction can drop earlier user input that Harness cannot observe; a thread created before this release may also hold Codex's earlier copy of the file once.
 
-**Coding notices.** A coding conversation's mode notice and files-only rewind notes are a third frame kind (`coding_frames`) at the same anchor and window, recorded after the instruction frame so it wraps it; reload folds the frames in recording order. Plan mode is therefore announced again in every new window (after each compaction). See [Coding projects](coding.md#plan-mode).
+**Coding notices.** A coding conversation's mode notice, files-only rewind notes and (on a fork's first turn) where the fork started are a third frame kind (`coding_frames`) at the same anchor and window, recorded after the instruction frame so it wraps it; reload folds the frames in recording order. Plan mode is therefore announced again in every new window (after each compaction). See [Coding projects](coding.md#plan-mode).
 
 ## Automatic maintenance
 
@@ -136,9 +136,24 @@ While a rewind is pending, wake turns are held (they would continue the rewound 
 
 Hidden rows are never deleted. One predicate (`TranscriptVisibility`) excludes them from every model-facing reader before compaction projection: the run's provider context, context estimates and exact counts, conversation and tool-pair compaction, goal observation, skill learning, memory dreaming, message recall (`memory_search`, `memory_get`), and the model's `subagent_status` and job lists. The UI and REST/SSE readers return them flagged `rewound` and Chat collapses them. What a rewind does not retract: memory, Wiki pages, dream pages and skills already derived from hidden turns (explicit, owner-visible state; message index rows stay but are not recalled), messages already delivered to Cloak or other channels, and effects of tools outside the restored files.
 
+### Edit and resend
+
+`POST /api/conversations/{id}/edit-turn` (the web's **Edit** on a user message) returns the conversation to just before one of its turns and sends the edited text as the new turn, in one transaction under the conversation row lock: if the admission is refused, nothing is rewound. The rewind hides the edited turn itself along with everything after it (`PendingConversationRewind.HidesTarget`: the target run is hidden whole, no visible-through point is allowed), so later run-less messages created after that turn's message are hidden too and a compaction cut at or after it rolls back. The admission applies it exactly where it applies a pending rewind, with the same effects listed above. The edited turn must be a settled, visible user turn of the ordinary context. The request is refused while the conversation has an active or queued turn, a running or process-unsettled background command or an unsettled subagent, and while a compaction is pending. The edited text carries no attachments.
+
+- **Coding conversations** restore files first ([Coding projects](coding.md#checkpoints-turn-commits-and-rewinds)), record a files-and-conversation rewind that hides the turn, and let the admission apply it.
+- **Other conversations** have no files to restore and no redo window. Their transcript-only rewind is passed to the admission directly and recorded as applied in `conversation_rewinds` (target, applying run). That row is what `transcript_hidden_by` names.
+
+A retried request (same `requestId`) returns the turn it already admitted without rewinding again.
+
+In Chat, **Edit** appears on each visible turn-opening user message while the conversation is idle (no active or queued turn, no pending compaction, no queued messages). It puts the message text into the composer. A banner then says what sending hides, that a coding conversation's files are restored, and that the original attachments are not sent again. **Rewind & send** submits the edit, and **Cancel edit** restores the previous draft.
+
+### Side questions
+
+`/btw` ([Commands](commands.md#side-questions)) sends the projection the context estimate measures, the next turn's request with the question as its input, and stores nothing in the transcript.
+
 ## Implementation reference
 
-[`TranscriptVisibility.cs`](../src/Harness.Server/TranscriptVisibility.cs); [`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs); [`RuntimeStatusFrames.cs`](../src/Harness.Server/RuntimeStatusFrames.cs); [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs).
+[`TranscriptVisibility.cs`](../src/Harness.Server/TranscriptVisibility.cs); [`ConversationTurnEdit.cs`](../src/Harness.Server/ConversationTurnEdit.cs); [`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`SideQuestions.cs`](../src/Harness.Server/SideQuestions.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs); [`RuntimeStatusFrames.cs`](../src/Harness.Server/RuntimeStatusFrames.cs); [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)
 

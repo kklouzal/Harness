@@ -11,6 +11,13 @@ internal sealed record CodingWorktree(CodingBranch Branch, string ServerPath, st
 
 internal sealed record CodingRestoreOutcome(CodingRewind Rewind, CodingCheckpoint Checkpoint, int RestoredPaths, string? ResetTo);
 
+/// <summary>An edited turn was not admitted and the files it restored could not be put back.</summary>
+internal sealed class CodingEditRestoreKeptException(int checkpointSequence, bool rewindKept, string safetyRef, Exception cause)
+    : Exception($"The edited message was not sent, and the files restored to checkpoint {checkpointSequence} could not be put back. " +
+        (rewindKept
+            ? "The rewind stays pending: redo it to return the files, or send a message to keep it."
+            : $"The previous files and branch tip are kept under {safetyRef}/files and {safetyRef}/tip."), cause);
+
 internal sealed record CodingProjectCreated(CodingProject Project, ProjectImport.Result? Import, IReadOnlyList<string> OmittedFiles);
 
 internal sealed record CodingConversationCreated(CodingBranch Branch, string? WorktreeError);
@@ -633,7 +640,7 @@ internal sealed class CodingService(
     /// </summary>
     internal async Task<CodingRestoreOutcome> RestoreAsync(CodingWorktree worktree, CodingCheckpoint? checkpoint,
         IReadOnlyList<string>? paths, string scope, string origin, CancellationToken cancellationToken,
-        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
+        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null, Guid? editedRunId = null)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
         var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
@@ -679,7 +686,7 @@ internal sealed class CodingService(
             }
         }
         var rewind = await Store.InsertRewindAsync(branch.ConversationId, source, scope, origin, safetyBase, safetyCommit, tip,
-            resetTo, changed.Count, cancellationToken, lockedConnection, lockedTransaction);
+            resetTo, changed.Count, cancellationToken, lockedConnection, lockedTransaction, editedRunId);
         if (lockedTransaction is null) Notify(branch.OwnerUserId, branch.ConversationId);
         return new(rewind, source, changed.Count, resetTo);
     }
@@ -722,24 +729,103 @@ internal sealed class CodingService(
         using var lease = await gates.EnterAsync(conversationId, cancellationToken);
         var rewind = await Store.RedoableRewindAsync(conversationId, cancellationToken, connection, transaction)
                      ?? throw new CodingConflictException("There is no rewind to redo (a new turn started, or it was already redone).");
+        await ReturnToSafetyPointAsync(worktree, rewind, cancellationToken);
+        if (!await CodingStore.MarkRedoneAsync(connection, transaction, rewind.Id, cancellationToken))
+            throw new CodingConflictException("The rewind changed state while it was being redone.");
+        await transaction.CommitAsync(cancellationToken);
+        Notify(ownerUserId, conversationId);
+        return rewind with { State = "redone" };
+    }
+
+    // Redo's git part: the branch back to its old tip (when the rewind reset it) and the files back
+    // to the safety point. The caller holds the conversation's git lane.
+    private async Task ReturnToSafetyPointAsync(CodingWorktree worktree, CodingRewind rewind, CancellationToken cancellationToken)
+    {
         var root = worktree.Root;
         if (rewind.ResetTip is { } reset)
         {
             var tip = await engine.HeadAsync(root, cancellationToken);
             if (tip != reset)
                 throw new CodingConflictException("The branch moved since the rewind, so redo cannot restore it safely.");
-            await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", rewind.PreviousTip, reset, cancellationToken);
+            await engine.MoveRefAsync(root, $"refs/heads/{worktree.Branch.BranchName}", rewind.PreviousTip, reset, cancellationToken);
             await engine.ResetIndexAsync(root, cancellationToken);
         }
         var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
         var safetyTree = await engine.TreeOfAsync(root, rewind.SafetyCommit, cancellationToken);
         var changed = await engine.ChangedPathsAsync(root, safetyTree, current.TreeSha, null, cancellationToken);
         await engine.RestorePathsAsync(root, rewind.SafetyCommit, changed, cancellationToken);
-        if (!await CodingStore.MarkRedoneAsync(connection, transaction, rewind.Id, cancellationToken))
-            throw new CodingConflictException("The rewind changed state while it was being redone.");
-        await transaction.CommitAsync(cancellationToken);
-        Notify(ownerUserId, conversationId);
-        return rewind with { State = "redone" };
+    }
+
+    /// <summary>
+    /// Edit and resend in a coding conversation (the web's Edit on a user message), inside the
+    /// caller's transaction, which holds the conversation row lock and has refused active work and
+    /// validated <paramref name="runId"/> as a visible settled turn. Files return to how they were
+    /// when that turn started (<see cref="CodingStore.EditRestorePointAsync"/>), a files-and-
+    /// conversation rewind that also hides that turn is recorded pending, and <paramref name="admit"/>
+    /// admits the edited turn, which applies it. When the admission is refused the files and branch
+    /// are put back before the caller rolls back, so no rewind is left. If putting them back fails,
+    /// the transaction is committed with the rewind pending (so redo can return them) and
+    /// <see cref="CodingEditRestoreKeptException"/> says so.
+    /// </summary>
+    internal async Task<(CodingRestoreOutcome Restore, ConversationTurnAdmissionOutcome Admission)> EditTurnAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid conversationId, Guid runId,
+        Func<Task<ConversationTurnAdmissionOutcome>> admit, CancellationToken cancellationToken)
+    {
+        var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
+        var worktree = Worktree(branch);
+        var pointId = await CodingStore.EditRestorePointAsync(connection, transaction, conversationId, runId, cancellationToken)
+                      ?? throw new CodingConflictException("No checkpoint records this conversation's files before that turn.");
+        var point = await Store.GetCheckpointAsync(conversationId, pointId, cancellationToken)
+                    ?? throw new InvalidOperationException("The edit's restore checkpoint disappeared.");
+        var restore = await RestoreAsync(worktree, point, null, "files_and_conversation", "user", cancellationToken, connection,
+            transaction, runId);
+        ConversationTurnAdmissionOutcome admission;
+        try
+        {
+            admission = await admit();
+            if (admission.Status == ConversationTurnAdmissionStatus.Admitted) return (restore, admission);
+        }
+        catch (Exception failure)
+        {
+            await PutBackAsync(failure);
+            throw;
+        }
+        await PutBackAsync(null);
+        return (restore, admission);
+
+        // Not cancellable: once files moved, they are put back (or the rewind is kept) whatever the request does.
+        async Task PutBackAsync(Exception? admissionFailure)
+        {
+            using var lease = await gates.EnterAsync(conversationId, CancellationToken.None);
+            try
+            {
+                await ReturnToSafetyPointAsync(worktree, restore.Rewind, CancellationToken.None);
+            }
+            catch (Exception failure) when (failure is GitOperationException or CodingConflictException or InvalidOperationException
+                                                or IOException)
+            {
+                if (logger.IsEnabled(LogLevel.Error))
+                    logger.LogError(failure, "Files of conversation {ConversationId} could not be put back after a refused edit",
+                        conversationId);
+                // A refused (not failed) admission leaves the transaction usable: keep the rewind
+                // pending so redo returns the files. A failed one rolls back; the safety ref remains.
+                var kept = admissionFailure is null;
+                if (kept) await transaction.CommitAsync(CancellationToken.None);
+                throw new CodingEditRestoreKeptException(restore.Checkpoint.Sequence, kept, restore.Rewind.SafetyRef, failure);
+            }
+            // The rewind row rolls back, so its safety refs would be orphans.
+            try
+            {
+                await engine.DeleteRefsAsync(worktree.Branch.ProjectRoot,
+                    [restore.Rewind.SafetyRef + "/files", restore.Rewind.SafetyRef + "/tip"], CancellationToken.None);
+            }
+            catch (GitOperationException failure)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "Safety refs of a refused edit in conversation {ConversationId} could not be deleted",
+                        conversationId);
+            }
+        }
     }
 
     /// <summary>

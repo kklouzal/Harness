@@ -124,7 +124,7 @@ internal static class UpstreamApi
         "invalid_settings" or "invalid_request" or "invalid_branch" or "invalid_project" => 400,
         "settings_conflict" or "repository_change_blocked" or "remote_branch_changed" or "remote_branch_diverged"
             or "branch_record_conflict" or "repository_not_empty" or "default_branch_checked_out" or "default_branch_diverged"
-            or "project_offline" or "no_upstream" or "credential_missing" or "pull_request_merged" => 409,
+            or "upstream_history_mismatch" or "project_offline" or "no_upstream" or "credential_missing" or "pull_request_merged" => 409,
         "rate_limited" => 429,
         "credential_storage_unavailable" or "sandbox_unavailable" or "repository_unavailable" or "storage_offline" => 503,
         "github_unavailable" or "network_unavailable" or "git_timed_out" or "github_protocol" or "git_protocol"

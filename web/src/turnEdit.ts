@@ -1,0 +1,58 @@
+import type { Message } from './appTypes.ts'
+
+// Edit and resend (POST /api/conversations/{id}/edit-turn): the conversation returns to just
+// before one of its user turns, which is hidden with everything after it, and the edited text
+// is admitted as the new turn in the same request. Coding conversations also restore their
+// files to how they were when that turn started.
+
+/** One user message being edited in the composer. */
+export type TurnEdit = {
+  conversationId: string
+  runId: string
+  messageId: string
+  createdAt: string
+  /** Visible user turns the edit hides: the edited one and every later one. */
+  hiddenTurns: number
+  attachments: number
+  /** The draft the edit replaced, restored when it is cancelled. */
+  previousDraft: string
+  /** One idempotency key per edit, so a retried send cannot admit twice. */
+  requestId: string
+  /** Whether the conversation codes in a project (files are restored); null while unknown. */
+  coding: boolean | null
+}
+
+/** A turn's own (first) user message that no rewind has hidden. */
+export const isEditableTurnMessage = (message: Message): message is Message & { runId: string } =>
+  message.role === 'user' && message.runId !== null && message.runSequence === 0 && message.rewound !== true
+
+export function beginTurnEdit(message: Message & { runId: string }, messages: readonly Message[], previousDraft: string,
+  requestId: string): TurnEdit {
+  const hiddenTurns = messages.filter((candidate) => isEditableTurnMessage(candidate)
+    && (candidate.id === message.id || candidate.createdAt > message.createdAt
+      || (candidate.createdAt === message.createdAt && candidate.id > message.id))).length
+  return {
+    conversationId: message.conversationId, runId: message.runId, messageId: message.id, createdAt: message.createdAt,
+    hiddenTurns: Math.max(1, hiddenTurns), attachments: message.attachments?.length ?? 0, previousDraft, requestId,
+    coding: null,
+  }
+}
+
+export const turnEditPath = (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}/edit-turn`
+
+export const turnEditRequest = (edit: TurnEdit, content: string) => ({ runId: edit.runId, content, requestId: edit.requestId })
+
+/** What sending the edit does, shown while editing (the composer's confirmation). */
+export function turnEditNotice(edit: TurnEdit): string {
+  const later = edit.hiddenTurns - 1
+  const hidden = later === 0
+    ? 'Sending hides this message and the reply to it'
+    : `Sending hides this message, its reply and the ${later} later turn${later === 1 ? '' : 's'}`
+  const files = edit.coding === true
+    ? ' This project\'s files are restored to how they were before this message.'
+    : edit.coding === null ? ' In a coding conversation the files are also restored to how they were before it.' : ''
+  const attachments = edit.attachments > 0
+    ? ` Its ${edit.attachments} attached file${edit.attachments === 1 ? ' is' : 's are'} not sent again.`
+    : ''
+  return `${hidden} (they stay collapsed in the transcript), then sends the edited text as a new turn.${files}${attachments}`
+}

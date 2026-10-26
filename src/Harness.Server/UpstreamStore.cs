@@ -201,6 +201,16 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         return await reader.ReadAsync(cancellationToken) ? ReadSettings(reader) : null;
     }
 
+    /// <summary>Whether the project has an open pull request (advisory; <see cref="SaveAsync"/> decides under lock).</summary>
+    internal async Task<bool> HasOpenPullRequestsAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM project_pull_requests WHERE project_id=@project AND state='open')", connection);
+        command.Parameters.AddWithValue("project", projectId);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
     /// <summary>
     /// Creates (expected revision null) or replaces the settings at the expected revision. A
     /// changed repository is refused while a pull request of the project is open.

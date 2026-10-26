@@ -168,6 +168,8 @@ builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
 // AddSingleton<ICommandModule, ...>(); the interpolation policy is the deny-rule seam.
 builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
 builder.Services.AddSingleton<ICommandModule, CodingCommands>();
+builder.Services.AddSingleton<SideQuestionService>();
+builder.Services.AddSingleton<ICommandModule, SideQuestionCommands>();
 builder.Services.AddSingleton<ICommandInterpolationPolicy, ToolPolicyCommandInterpolationPolicy>();
 builder.Services.AddSingleton<CommandInterpolationRunner>();
 builder.Services.AddSingleton(sp => new CommandExecutionRoots(
@@ -220,6 +222,7 @@ builder.Services.AddSingleton<RunWorkerWakeSignal>();
 builder.Services.AddSingleton<RunExecutionSettlement>();
 builder.Services.AddSingleton<ConversationDeletionSettlement>();
 builder.Services.AddSingleton<ConversationTurnAdmissionService>();
+builder.Services.AddSingleton<ConversationTurnEditService>();
 builder.Services.AddSingleton<ConversationWakeSignal>();
 builder.Services.AddSingleton<ConversationWakeStore>();
 builder.Services.AddSingleton<CronJobWakeSignal>();
@@ -528,6 +531,7 @@ app.MapPut("/api/settings", async (
 
 app.MapHarnessFeatures();
 app.MapCommandEndpoints();
+app.MapConversationTurnEdits();
 app.MapToolCallDetails();
 app.MapGoalLedger();
 app.MapSkills();

@@ -407,11 +407,14 @@ internal sealed class ChannelInboxWorker(
                     continue;
                 }
                 // A message naming a command may run template shell interpolation for up
-                // to its time budget. It runs beside this loop (bounded), so controls such
-                // as /stop and other routes are not held behind it; its route stays
-                // ordered because the processing claim blocks later messages there.
+                // to its time budget, and a long-running control command (/btw) calls its
+                // provider. Both run beside this loop (bounded), so controls such as /stop
+                // and other routes are not held behind them; a route stays ordered because
+                // the processing claim blocks later messages there.
                 if (receipt.Kind == "message" && receipt.ChannelMode == "text"
-                    && CommandNames.TryParseInvocation(receipt.Content, out _, out _))
+                    && CommandNames.TryParseInvocation(receipt.Content, out _, out _)
+                    || receipt.Kind == "command" && receipt.CommandName is { } commandName
+                    && commandService.IsLongRunning(commandName))
                 {
                     if (_commandMessages.Wait(0))
                     {

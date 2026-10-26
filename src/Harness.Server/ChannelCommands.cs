@@ -56,6 +56,8 @@ internal sealed class ChannelCommandService(CommandRegistry registry)
           AND u.native_user_id=@user_id AND u.enabled
         """;
 
+    internal bool IsLongRunning(string name) => registry.FindBuiltIn(name) is { LongRunning: true };
+
     internal async Task<ChannelCommandOutcome> ExecuteAsync(
         ChannelInboundReceipt receipt,
         CancellationToken cancellationToken)
