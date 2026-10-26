@@ -217,10 +217,9 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     /// <summary>Hardened global options before the subcommand.</summary>
     private List<string> BuildArguments(IReadOnlyList<string> arguments)
     {
-        var built = new List<string>
+        var built = new List<string>(GitRunner.HardenedConfiguration)
         {
-            "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
-            "-c", "maintenance.auto=false", "-c", "protocol.allow=never", "-c", $"protocol.{Endpoints.GitProtocol}.allow=always",
+            "-c", $"protocol.{Endpoints.GitProtocol}.allow=always",
             "-c", "credential.helper=", "-c", "http.followRedirects=false", "-c", "http.sslVerify=true",
             "-c", "submodule.recurse=false", "-c", "fetch.recurseSubmodules=false", "-c", "push.recurseSubmodules=no",
             "-c", "fetch.writeCommitGraph=false", "-c", "transfer.credentialsInUrl=die"
@@ -229,21 +228,15 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
         return built;
     }
 
-    /// <summary>The complete git environment: nothing inherited, the credential only as a URL-scoped header.</summary>
+    /// <summary>
+    /// The complete git environment: the sidecar runner's isolated base (nothing inherited), the
+    /// repository and the credential only as a URL-scoped header. No TZ: fetch and push print no
+    /// dates, and the server image need not carry the execution time zone's zoneinfo.
+    /// </summary>
     private void ApplyEnvironment(ProcessStartInfo startInfo, UpstreamRepository repository, string? token)
     {
         var environment = startInfo.Environment;
-        environment.Clear();
-        environment["PATH"] = ExecTool.SystemPath;
-        environment["HOME"] = GitRunner.IsolatedHome;
-        environment["XDG_CONFIG_HOME"] = GitRunner.IsolatedHome;
-        environment["LANG"] = "C";
-        environment["LC_ALL"] = "C";
-        environment["GIT_CONFIG_NOSYSTEM"] = "1";
-        environment["GIT_CONFIG_GLOBAL"] = "/dev/null";
-        environment["GIT_ATTR_NOSYSTEM"] = "1";
-        environment["GIT_NO_REPLACE_OBJECTS"] = "1";
-        environment["GIT_TERMINAL_PROMPT"] = "0";
+        GitRunner.ApplyIsolatedEnvironment(environment);
         environment["GIT_DIR"] = repository.GitDirectory;
         if (token is null) return;
         if (!UpstreamCredentialProtector.ValidToken(token)) throw new ArgumentException("The token is invalid.", nameof(token));

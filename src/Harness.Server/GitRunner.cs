@@ -132,7 +132,8 @@ internal static class GitRunner
     // path that never exists, and the global config is the empty device.
     internal const string IsolatedHome = "/nonexistent";
 
-    private static readonly string[] HardenedConfiguration =
+    // Also the prefix of the server's network git (UpstreamGitRunner), which then allows its one transport.
+    internal static readonly string[] HardenedConfiguration =
     [
         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
         "-c", "maintenance.auto=false", "-c", "protocol.allow=never"
@@ -161,13 +162,34 @@ internal static class GitRunner
         if (root.GitDirectory is null)
             throw new InvalidOperationException("Git execution requires a project or worktree root.");
         var environment = startInfo.Environment;
+        ApplyIsolatedEnvironment(environment);
+        // Dates in log/show output follow the execution time zone (validated against the image's zoneinfo).
+        environment["TZ"] = ExecTool.ConfiguredTimeZone();
+        // Explicit repository identity; git never discovers one from the cwd
+        // or follows an agent-writable gitdir/commondir file.
+        environment["GIT_DIR"] = root.GitDirectory;
+        if (root.GitCommonDirectory is not null) environment["GIT_COMMON_DIR"] = root.GitCommonDirectory;
+        if (root.GitWorkTree is not null) environment["GIT_WORK_TREE"] = root.GitWorkTree;
+        foreach (var (name, value) in overlay ?? FrozenDictionary<string, string>.Empty)
+            environment[name] = name == GitRunRequest.IndexFileVariable
+                ? Path.Combine(root.GitDirectory, value)
+                : value;
+    }
+
+    /// <summary>
+    /// The environment every Harness-run git process starts from, built from scratch: no system,
+    /// global or user configuration, attributes or replace refs, no prompts, editors or pagers, no
+    /// optional locks. The caller adds the repository identity (and the server's network runner
+    /// its credential).
+    /// </summary>
+    internal static void ApplyIsolatedEnvironment(IDictionary<string, string?> environment)
+    {
         environment.Clear();
         environment["PATH"] = ExecTool.SystemPath;
         environment["HOME"] = IsolatedHome;
         environment["XDG_CONFIG_HOME"] = IsolatedHome;
         environment["LANG"] = "C";
         environment["LC_ALL"] = "C";
-        environment["TZ"] = ExecTool.ConfiguredTimeZone();
         environment["GIT_CONFIG_NOSYSTEM"] = "1";
         environment["GIT_CONFIG_GLOBAL"] = "/dev/null";
         environment["GIT_ATTR_NOSYSTEM"] = "1";
@@ -178,15 +200,6 @@ internal static class GitRunner
         environment["GIT_SEQUENCE_EDITOR"] = ":";
         environment["GIT_PAGER"] = "cat";
         environment["PAGER"] = "cat";
-        // Explicit repository identity; git never discovers one from the cwd
-        // or follows an agent-writable gitdir/commondir file.
-        environment["GIT_DIR"] = root.GitDirectory;
-        if (root.GitCommonDirectory is not null) environment["GIT_COMMON_DIR"] = root.GitCommonDirectory;
-        if (root.GitWorkTree is not null) environment["GIT_WORK_TREE"] = root.GitWorkTree;
-        foreach (var (name, value) in overlay ?? FrozenDictionary<string, string>.Empty)
-            environment[name] = name == GitRunRequest.IndexFileVariable
-                ? Path.Combine(root.GitDirectory, value)
-                : value;
     }
 
     internal static async Task<GitRunResult> ExecuteAsync(
