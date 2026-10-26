@@ -228,6 +228,21 @@ internal static partial class CodingSchema
             run_id uuid PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
             settled_at timestamptz NOT NULL DEFAULT clock_timestamp()
         );
+
+        -- Project terminals (CodingTerminalService): a row from admission until the PTY's cleanup
+        -- is confirmed. Mode switches, rewinds, deletion and worktree removal read it; a server
+        -- start removes the previous lifetime's rows after the runtime closed every PTY.
+        CREATE TABLE IF NOT EXISTS coding_terminals (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            agent_id uuid NOT NULL,
+            mode text NOT NULL CHECK (mode IN ('build', 'plan')),
+            cleanup_error text CHECK (cleanup_error IS NULL OR char_length(cleanup_error) BETWEEN 1 AND {{MaximumDiagnosticMessageLength}}),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            FOREIGN KEY (conversation_id, owner_user_id) REFERENCES conversations(id, owner_user_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS coding_terminals_conversation_idx ON coding_terminals(conversation_id, created_at);
         """;
 
     /// <summary>
@@ -654,6 +669,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                  OR (active_job.started_at IS NOT NULL AND active_job.process_settled_at IS NULL)))
         OR EXISTS(SELECT 1 FROM subagent_tasks active_child WHERE active_child.parent_conversation_id = {conversation}
             AND active_child.settled_at IS NULL)
+        OR EXISTS(SELECT 1 FROM coding_terminals open_terminal WHERE open_terminal.conversation_id = {conversation})
         """;
 
     // Branches and coding conversations -----------------------------------------------------------
@@ -827,7 +843,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// jobs of the conversation the caller must have cancelled them first (the returned job IDs are
     /// those still running when <paramref name="allowRunningJobs"/> is false).
     /// </summary>
-    internal async Task<(CodingMode Mode, long Revision, IReadOnlyList<Guid> RunningJobs)> SetModeAsync(
+    /// <summary>
+    /// Switches the mode under the conversation lock. Returns the unchanged mode with the running
+    /// background jobs (unless <paramref name="allowRunningJobs"/>) and the open Build-mode
+    /// terminals that block a switch to Plan; terminals always block, because their sandbox
+    /// cannot be narrowed and closing them is the caller's confirmed step.
+    /// </summary>
+    internal async Task<(CodingMode Mode, long Revision, IReadOnlyList<Guid> RunningJobs, IReadOnlyList<Guid> OpenTerminals)> SetModeAsync(
         Guid ownerUserId, Guid conversationId, CodingMode mode, long? expectedRevision, bool allowRunningJobs,
         CancellationToken cancellationToken)
     {
@@ -853,12 +875,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         if (expectedRevision is { } expected && expected != revision)
             throw new CodingConflictException("The conversation's mode changed since it was read; reload and retry.");
         var target = mode == CodingMode.Plan ? "plan" : "build";
-        if (current == target) return (mode, revision, []);
+        if (current == target) return (mode, revision, [], []);
         await using (var active = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @id AND status IN ('queued', 'running'));
             SELECT id FROM exec_jobs WHERE conversation_id = @id
                 AND (status IN ('queued', 'running') OR (started_at IS NOT NULL AND process_settled_at IS NULL))
             ORDER BY created_at, id;
+            SELECT id FROM coding_terminals WHERE conversation_id = @id AND mode = 'build' ORDER BY created_at, id;
             """, connection, transaction))
         {
             active.Parameters.AddWithValue("id", conversationId);
@@ -870,8 +893,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             await reader.NextResultAsync(cancellationToken);
             var jobs = new List<Guid>();
             while (await reader.ReadAsync(cancellationToken)) jobs.Add(reader.GetGuid(0));
-            if (jobs.Count > 0 && mode == CodingMode.Plan && !allowRunningJobs)
-                return (current == "plan" ? CodingMode.Plan : CodingMode.Build, revision, jobs);
+            await reader.NextResultAsync(cancellationToken);
+            var terminals = new List<Guid>();
+            while (await reader.ReadAsync(cancellationToken)) terminals.Add(reader.GetGuid(0));
+            if (mode == CodingMode.Plan && (jobs.Count > 0 && !allowRunningJobs || terminals.Count > 0))
+                return (current == "plan" ? CodingMode.Plan : CodingMode.Build, revision, allowRunningJobs ? [] : jobs, terminals);
         }
         await using (var update = new NpgsqlCommand("""
             UPDATE coding_conversations SET mode = @mode, mode_revision = mode_revision + 1, mode_changed_at = clock_timestamp()
@@ -883,7 +909,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             revision = (long)(await update.ExecuteScalarAsync(cancellationToken))!;
         }
         await transaction.CommitAsync(cancellationToken);
-        return (mode, revision, []);
+        return (mode, revision, [], []);
     }
 
     internal async Task SetSyncOperationAsync(Guid conversationId, string? operation, CancellationToken cancellationToken)
@@ -1060,7 +1086,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await reader.ReadAsync(cancellationToken);
         if (reader.GetBoolean(0))
             throw new CodingConflictException(
-                $"Cannot {operation} while the conversation has an active or queued turn, a running background command or an unsettled subagent; stop or wait for them first.");
+                $"Cannot {operation} while the conversation has an active or queued turn, a running background command, an open terminal or an unsettled subagent; stop, close or wait for them first.");
     }
 
     /// <summary>

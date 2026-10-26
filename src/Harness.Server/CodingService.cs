@@ -106,7 +106,8 @@ internal sealed class CodingService(
     ILogger<CodingService> logger,
     ExecJobStore? execJobs = null,
     AssistantDeltaBroadcaster? broadcaster = null,
-    UpstreamService? upstream = null)
+    UpstreamService? upstream = null,
+    CodingTerminalService? terminals = null)
 {
     internal CodingStore Store => store;
     internal GitEngine Engine => engine;
@@ -645,25 +646,35 @@ internal sealed class CodingService(
 
     /// <summary>
     /// D1.5 mode switch. Refused while a turn is active. Switching to plan with running background
-    /// jobs requires <paramref name="cancelRunning"/>: their sandbox cannot be narrowed, so they are
-    /// cancelled and the switch proceeds.
+    /// jobs or open Build-mode terminals requires <paramref name="cancelRunning"/>: their sandbox
+    /// cannot be narrowed, so the jobs are cancelled, the terminals closed (confirmed) and the
+    /// switch proceeds. A terminal opened meanwhile refuses the switch again.
     /// </summary>
     internal async Task<(CodingMode Mode, long Revision)> SetModeAsync(Guid ownerUserId, Guid conversationId, CodingMode mode,
         long? expectedRevision, bool cancelRunning, CancellationToken cancellationToken)
     {
-        var (current, revision, running) = await Store.SetModeAsync(ownerUserId, conversationId, mode, expectedRevision,
-            allowRunningJobs: false, cancellationToken);
-        if (running.Count == 0)
+        var (current, revision, running, openTerminals) = await Store.SetModeAsync(ownerUserId, conversationId, mode,
+            expectedRevision, allowRunningJobs: false, cancellationToken);
+        if (running.Count == 0 && openTerminals.Count == 0)
         {
             Notify(ownerUserId, conversationId);
             return (current, revision);
         }
         if (!cancelRunning)
-            throw new CodingRunningJobsException(running);
-        var jobs = execJobs ?? throw new InvalidOperationException("Background job cancellation is unavailable.");
-        foreach (var job in running) await jobs.CancelAsync(ownerUserId, conversationId, job, cancellationToken);
-        var (changed, changedRevision, _) = await Store.SetModeAsync(ownerUserId, conversationId, mode, revision,
+            throw new CodingRunningJobsException(running, openTerminals);
+        if (running.Count > 0)
+        {
+            var jobs = execJobs ?? throw new InvalidOperationException("Background job cancellation is unavailable.");
+            foreach (var job in running) await jobs.CancelAsync(ownerUserId, conversationId, job, cancellationToken);
+        }
+        if (openTerminals.Count > 0
+            && !await (terminals ?? throw new InvalidOperationException("Terminal cleanup is unavailable."))
+                .CloseConversationAsync(ownerUserId, conversationId, openTerminals))
+            throw new CodingConflictException(
+                "A terminal could not be confirmed closed, so the mode is unchanged; its cleanup is retried. Close it in the Terminal pane, then switch.");
+        var (changed, changedRevision, _, reopened) = await Store.SetModeAsync(ownerUserId, conversationId, mode, revision,
             allowRunningJobs: true, cancellationToken);
+        if (reopened.Count > 0) throw new CodingRunningJobsException([], reopened);
         Notify(ownerUserId, conversationId);
         return (changed, changedRevision);
     }
@@ -857,9 +868,13 @@ internal sealed class CodingService(
 
 }
 
-internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs) : Exception(
-    "Background commands of this conversation are still running with write access; switching to Plan mode needs them cancelled. " +
-    "Retry with cancel_running: true to cancel them and switch.")
+internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs, IReadOnlyList<Guid> terminals) : Exception(
+    (jobs.Count > 0 && terminals.Count > 0 ? "Background commands and terminals of this conversation are"
+        : jobs.Count > 0 ? "Background commands of this conversation are" : "Terminals of this conversation are") +
+    " still running with write access; switching to Plan mode needs them stopped. " +
+    "Retry with cancel_running: true to " + (terminals.Count == 0 ? "cancel them" : jobs.Count == 0 ? "close them" : "cancel and close them") +
+    " and switch.")
 {
     internal IReadOnlyList<Guid> Jobs { get; } = jobs;
+    internal IReadOnlyList<Guid> Terminals { get; } = terminals;
 }

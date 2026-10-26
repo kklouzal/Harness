@@ -1119,7 +1119,7 @@ internal static class FeatureEndpoints
         Guid agentId, IConfiguration configuration, CurrentIdentity currentIdentity,
         ConversationDeletionSettlement deletion, CronJobStore cronJobStore,
         CronJobWakeSignal cronJobWakeSignal, UserNotificationBroadcaster notificationBroadcaster,
-        CancellationToken cancellationToken)
+        CodingTerminalService terminals, CancellationToken cancellationToken)
     {
         IResult? refusal = null;
         var outcome = await deletion.ExecuteAgentAsync(currentIdentity.User.Id, agentId,
@@ -1127,6 +1127,10 @@ internal static class FeatureEndpoints
             {
                 refusal = await DeleteAgentPhaseAsync(agentId, configuration, currentIdentity, commit,
                     cronJobStore, token);
+                // Project terminals close once the deletion is otherwise admitted; the commit
+                // phase refuses a terminal opened meanwhile.
+                if (refusal is null && !commit && !await terminals.CloseAgentAsync(currentIdentity.User.Id, agentId, token))
+                    refusal = TerminalCleanupUnconfirmed();
                 return refusal is null ? ConversationDeletionStatus.Confirmed : ConversationDeletionStatus.Conflict;
             }, cancellationToken);
         if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome);
@@ -1191,6 +1195,17 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
                 return Results.Conflict(new { error = "Cannot delete an agent while a conversation has an active run or queued, running, or process-unsettled background exec job." });
+        }
+        if (commitDeletion)
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT EXISTS(SELECT 1 FROM coding_terminals t JOIN conversations c ON c.id = t.conversation_id
+                    WHERE t.owner_user_id = @owner_user_id AND (t.agent_id = @agent_id OR c.agent_id = @agent_id));
+                """, connection, transaction);
+            command.Parameters.AddWithValue("agent_id", agentId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
+                return Results.Conflict(new { error = "A project terminal of this agent was opened during deletion. Close it and delete again." });
         }
         if (!commitDeletion)
         {
@@ -1768,7 +1783,8 @@ internal static class FeatureEndpoints
     private static async Task<IResult> DeleteConversationAsync(
         Guid conversationId, IConfiguration configuration, CurrentIdentity currentIdentity,
         ConversationDeletionSettlement deletion, AssistantDeltaBroadcaster deltaBroadcaster,
-        UserNotificationBroadcaster notificationBroadcaster, CancellationToken cancellationToken)
+        UserNotificationBroadcaster notificationBroadcaster, CodingTerminalService terminals,
+        CancellationToken cancellationToken)
     {
         IResult? refusal = null;
         var outcome = await deletion.ExecuteConversationAsync(currentIdentity.User.Id, conversationId,
@@ -1776,6 +1792,10 @@ internal static class FeatureEndpoints
             {
                 refusal = await DeleteConversationPhaseAsync(conversationId, configuration, currentIdentity,
                     deletion, lease.AgentId, commit, token);
+                // Project terminals close once the deletion is otherwise admitted; the commit
+                // phase refuses a terminal opened meanwhile.
+                if (refusal is null && !commit && !await terminals.CloseConversationAsync(currentIdentity.User.Id, conversationId))
+                    refusal = TerminalCleanupUnconfirmed();
                 return refusal is null ? ConversationDeletionStatus.Confirmed : ConversationDeletionStatus.Conflict;
             }, cancellationToken);
         if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome);
@@ -1854,6 +1874,13 @@ internal static class FeatureEndpoints
             await transaction.CommitAsync(cancellationToken);
             return null;
         }
+        await using (var command = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM coding_terminals WHERE conversation_id = @conversation_id);", connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
+                return Results.Conflict(new { error = "A terminal was opened in this conversation during deletion. Close it and delete again." });
+        }
         await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -1871,6 +1898,11 @@ internal static class FeatureEndpoints
         ConversationDeletionStatus.Conflict => Results.Conflict(new { error = "The deletion target changed. Refresh before retrying." }),
         _ => BrowserDeletionUnavailable()
     };
+
+    private static IResult TerminalCleanupUnconfirmed() => Results.Json(new
+    {
+        error = "Cannot delete until the project terminals are confirmed closed. Data was retained; their cleanup is retried."
+    }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
     private static IResult BrowserDeletionUnavailable() => Results.Problem(
         "Cannot delete until browser cleanup is confirmed. Data was retained; recover the execution runtime before retrying.",
