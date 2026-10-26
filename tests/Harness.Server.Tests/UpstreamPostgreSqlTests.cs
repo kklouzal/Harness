@@ -41,7 +41,7 @@ public sealed class UpstreamPostgreSqlTests
         }
     }
 
-    private static async Task<Harness> StartAsync()
+    private static async Task<Harness> StartAsync(Action<IServiceCollection>? configureServices = null)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, $"upstream-{Guid.NewGuid():N}", "Upstream fixture"));
@@ -65,6 +65,7 @@ public sealed class UpstreamPostgreSqlTests
             services.AddSingleton(UpstreamEndpoints.Loopback(git.BaseAddress, api.BaseAddress));
             services.RemoveAll<UpstreamCredentialProtector>();
             services.AddSingleton(new UpstreamCredentialProtector(RandomNumberGenerator.GetBytes(32)));
+            configureServices?.Invoke(services);
         });
         return new Harness
         {
@@ -782,5 +783,46 @@ public sealed class UpstreamPostgreSqlTests
         var failed = (await Pr()).Body;
         Assert.Equal("command_pull_request_failed", failed.GetProperty("disposition").GetString());
         Assert.Equal("error", failed.GetProperty("tone").GetString());
+    }
+
+    // Settings verification fetches into the project's repository, so it passes the storage gate
+    // like every other network git: an offline share refuses the save before any fetch.
+    [PostgreSqlFact]
+    public async Task SettingsVerificationIsRefusedWhileTheProjectStorageIsOffline()
+    {
+        var storage = new SwitchableTreeGate { Offline = true };
+        await using var harness = await StartAsync(services =>
+        {
+            services.RemoveAll<IProjectTreeGate>();
+            services.AddSingleton<IProjectTreeGate>(storage);
+        });
+        var offline = await Configure(harness, new
+        {
+            url = "https://github.com/octo/widgets",
+            autoUpdatePullRequests = true,
+            fetchIntervalSeconds = 900,
+            credentialAction = "replace",
+            token = Token
+        }, HttpStatusCode.ServiceUnavailable);
+        Assert.Equal("storage_offline", offline.GetProperty("code").GetString());
+        Assert.Contains(harness.ProjectId, storage.Checked);
+        using (var view = await harness.Client.GetAsync($"/api/projects/{harness.ProjectId}/upstream",
+                   TestContext.Current.CancellationToken))
+            Assert.False((await Json(view)).GetProperty("configured").GetBoolean());
+
+        storage.Offline = false;
+        Assert.True((await ConfigureWithToken(harness)).GetProperty("configured").GetBoolean());
+    }
+
+    private sealed class SwitchableTreeGate : IProjectTreeGate
+    {
+        internal volatile bool Offline;
+        internal System.Collections.Concurrent.ConcurrentBag<Guid> Checked { get; } = [];
+
+        public Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken)
+        {
+            Checked.Add(projectId);
+            return Offline ? throw new ProjectStorageOfflineException(projectId, "The share is not mounted.") : Task.CompletedTask;
+        }
     }
 }

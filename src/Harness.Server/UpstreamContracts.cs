@@ -27,13 +27,13 @@ internal interface IUpstreamProjectDirectory
 }
 
 /// <param name="LocalDefaultBranch">The project's local main (a read-only mirror of the upstream default branch).</param>
-/// <param name="UnavailableReason">Set while the project's storage is offline; every upstream action is refused with it.</param>
+/// <remarks>Offline remote storage is not a project property here: every repository access goes through
+/// <see cref="UpstreamGitRunner.OpenRepositoryAsync"/>, the storage gate (<c>storage_offline</c>).</remarks>
 internal sealed record UpstreamProjectRecord(
     Guid ProjectId,
     Guid OwnerUserId,
     string Name,
-    string LocalDefaultBranch,
-    string? UnavailableReason = null);
+    string LocalDefaultBranch);
 
 /// <param name="BranchSlug">The conversation part of the branch name (local <c>harness/&lt;slug&gt;</c>); the pushed branch is the project's prefix plus this slug.</param>
 /// <param name="TipCommit">The branch tip (the latest turn commit); uncommitted worktree changes are not part of a pull request.</param>

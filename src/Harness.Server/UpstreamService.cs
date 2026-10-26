@@ -113,7 +113,7 @@ internal sealed class UpstreamService(
     {
         "remote_branch_diverged", "remote_branch_changed", "credentials_rejected", "permission_missing",
         "repository_not_found", "repository_moved", "push_rejected", "credential_missing", "credential_unreadable",
-        "credential_key_changed", "repository_alternates", "repository_unavailable", "project_offline", "invalid_settings"
+        "credential_key_changed", "repository_alternates", "repository_unavailable", "invalid_settings"
     };
 
     // ---- Settings ----
@@ -216,8 +216,8 @@ internal sealed class UpstreamService(
         IReadOnlyList<UpstreamFetchedRef> refs;
         try
         {
-            refs = await git.FetchDefaultBranchAsync(git.OpenRepository(project.ProjectId), repository, token, defaultBranch,
-                project.LocalDefaultBranch, UpstreamGitRunner.FetchTimeout, cancellationToken, dryRun: true);
+            refs = await git.FetchDefaultBranchAsync(await git.OpenRepositoryAsync(project.ProjectId, cancellationToken), repository,
+                token, defaultBranch, project.LocalDefaultBranch, UpstreamGitRunner.FetchTimeout, cancellationToken, dryRun: true);
         }
         catch (UpstreamException failure) when (failure.Code == "remote_ref_missing" && !repositoryDefault)
         {
@@ -243,7 +243,7 @@ internal sealed class UpstreamService(
 
     internal async Task<bool?> RemoveAsync(Guid ownerUserId, Guid projectId, long? expectedRevision, CancellationToken cancellationToken)
     {
-        _ = await RequireProjectAsync(ownerUserId, projectId, cancellationToken, allowOffline: true);
+        _ = await RequireProjectAsync(ownerUserId, projectId, cancellationToken);
         // Waits for an in-flight push, poll or fetch of this project to finish first.
         using var entered = await EnterAsync(projectId, cancellationToken);
         return await store.DeleteAsync(ownerUserId, projectId, expectedRevision, cancellationToken);
@@ -517,7 +517,7 @@ internal sealed class UpstreamService(
             try
             {
                 var project = await directory.FindProjectAsync(lease.OwnerUserId, lease.ProjectId, cancellationToken);
-                if (project is { UnavailableReason: null }
+                if (project is not null
                     && await store.GetAsync(lease.OwnerUserId, lease.ProjectId, cancellationToken) is { } upstream)
                 {
                     using var entered = await EnterAsync(lease.ProjectId, cancellationToken);
@@ -551,11 +551,6 @@ internal sealed class UpstreamService(
         var project = await directory.FindProjectAsync(lease.OwnerUserId, lease.ProjectId, cancellationToken);
         var upstream = await store.GetAsync(lease.OwnerUserId, lease.ProjectId, cancellationToken);
         if (project is null || upstream is null) return;
-        if (project.UnavailableReason is { } offline)
-        {
-            await store.RecordPollAsync(record.ConversationId, "project_offline", offline, now.Add(FailureBackoff), cancellationToken);
-            return;
-        }
         if (record is { State: "merged", MergeSettledAt: null })
         {
             await SettleMergeAsync(project, upstream, record, cancellationToken);
@@ -734,13 +729,10 @@ internal sealed class UpstreamService(
 
     // ---- Helpers ----
 
-    private async Task<UpstreamProjectRecord> RequireProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken,
-        bool allowOffline = false)
+    private async Task<UpstreamProjectRecord> RequireProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
         var project = await directory.FindProjectAsync(ownerUserId, projectId, cancellationToken)
             ?? throw new UpstreamException("project_not_found", "The project was not found.");
-        if (!allowOffline && project.UnavailableReason is { } reason)
-            throw new UpstreamException("project_offline", $"The project is offline: {reason}");
         if (!UpstreamRefNames.IsBranch(project.LocalDefaultBranch))
             throw new UpstreamException("invalid_project", "The project's default branch name is not valid for upstream sync.");
         return project;

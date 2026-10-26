@@ -75,7 +75,7 @@ The projects module provides `IUpstreamProjectDirectory` (`CodingUpstreamDirecto
 
 | Contract | Direction |
 |---|---|
-| `FindProjectAsync(owner, projectId)` → name, local default branch, offline reason | projects → upstream |
+| `FindProjectAsync(owner, projectId)` → name, local default branch | projects → upstream |
 | `FindConversationBranchAsync(owner, conversationId)` → project, branch slug, tip commit, title, turn summaries | projects → upstream |
 | `MarkBranchMergedAsync(owner, projectId, conversationId, mergeCommit)` (idempotent: mark merged, archive the branch) | upstream → projects |
 | `DefaultBranchUpdatedAsync(owner, projectId, commit)` (local main moved) | upstream → projects |
