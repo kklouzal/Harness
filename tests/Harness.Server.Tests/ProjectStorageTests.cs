@@ -1,0 +1,296 @@
+using System.Runtime.Versioning;
+using Harness.Storage;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+[SupportedOSPlatform("linux")]
+public sealed class ProjectStorageTests : IDisposable
+{
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "harness-project-storage-tests", Guid.NewGuid().ToString("N"));
+    private readonly Guid _project = Guid.NewGuid();
+    private readonly ManualClock _clock = new(new DateTimeOffset(2026, 10, 26, 12, 0, 0, TimeSpan.Zero));
+    private readonly FakeHelper _helper = new();
+    private readonly ProjectStorageCredentialStore _credentials;
+    private readonly ProjectStorage _storage;
+    private static readonly RemoteStorageSettings Nfs = new("nfs", "nas.lan", Export: "/exports/code");
+    private static readonly RemoteStorageSettings Smb = new("smb", "files.lan", Share: "code");
+
+    public ProjectStorageTests()
+    {
+        _credentials = new ProjectStorageCredentialStore(Path.Combine(_root, "credentials"));
+        _storage = new ProjectStorage(_helper, _credentials,
+            new(StorageHelperProtocol.DefaultSocketPath, StorageHelperProtocol.DefaultTokenPath, TimeSpan.FromSeconds(10), TimeSpan.FromSeconds(30)),
+            _clock, NullLogger<ProjectStorage>.Instance);
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_root)) Directory.Delete(_root, recursive: true);
+    }
+
+    [Fact]
+    public async Task EnsureMountedRecordsOnlineAndIsIdempotentWhileFresh()
+    {
+        Assert.Equal(ProjectStorageStatus.Unknown, _storage.GetStatus(_project).State);
+        var status = await _storage.EnsureMountedAsync(_project, Nfs, TestContext.Current.CancellationToken);
+
+        Assert.True(status.IsOnline);
+        Assert.Equal("nas.lan:/exports/code", status.Source);
+        Assert.Equal(status, _storage.GetStatus(_project));
+        Assert.True(await _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken));
+        await _storage.RequireAvailableAsync(_project, TestContext.Current.CancellationToken);
+        await _storage.EnsureMountedAsync(_project, Nfs, TestContext.Current.CancellationToken);
+        Assert.Equal(1, _helper.Mounts);
+        Assert.Equal(0, _helper.Probes); // Fresh cached state answers without contacting the helper.
+
+        _clock.Advance(TimeSpan.FromSeconds(21));
+        Assert.True(await _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken));
+        Assert.Equal(1, _helper.Probes);
+    }
+
+    [Fact]
+    public async Task UnreachableShareOrHelperLeavesTheProjectOfflineWithAReason()
+    {
+        _helper.MountFailure = new StorageHelperException(StorageHelperProtocol.OperationTimeout, "Mounting nas.lan:/exports/code did not finish within 30 s.");
+        var offline = await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
+            _storage.EnsureMountedAsync(_project, Nfs, TestContext.Current.CancellationToken));
+        Assert.Contains("did not finish within 30 s", offline.Reason, StringComparison.Ordinal);
+        Assert.Contains("never falls back to local storage", offline.Message, StringComparison.Ordinal);
+        Assert.Equal(ProjectStorageStatus.Offline, _storage.GetStatus(_project).State);
+        Assert.False(await _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
+            _storage.RequireAvailableAsync(_project, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<ProjectStorageOfflineException>(() =>
+            _storage.CheckGitCompatibilityAsync(_project, TestContext.Current.CancellationToken));
+
+        _helper.StatusFailure = new StorageHelperException(StorageHelperException.Unavailable, "The storage-mount helper is unavailable: connection refused");
+        _clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.False(await _storage.IsAvailableAsync(_project, TestContext.Current.CancellationToken));
+        Assert.Contains("helper is unavailable", _storage.GetStatus(_project).Reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task InvalidSettingsAndMissingSmbCredentialsFailBeforeTheHelper()
+    {
+        var invalid = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            _storage.EnsureMountedAsync(_project, Nfs with { Options = ["soft"] }, TestContext.Current.CancellationToken));
+        Assert.Equal("options", invalid.Field);
+        var missing = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            _storage.EnsureMountedAsync(_project, Smb, TestContext.Current.CancellationToken));
+        Assert.Equal("credential", missing.Field);
+        Assert.Equal(0, _helper.Mounts);
+
+        await _credentials.UpdateAsync(_project, new("replace", "harness", "p,a=ss w0rd"), TestContext.Current.CancellationToken);
+        Assert.True((await _storage.EnsureMountedAsync(_project, Smb, TestContext.Current.CancellationToken)).IsOnline);
+        Assert.Equal(new SmbCredential("harness", "p,a=ss w0rd"), _helper.LastCredential);
+    }
+
+    [Fact]
+    public async Task MonitorMarksASilentShareOfflineThenForceDetachesItAfterTheStallBound()
+    {
+        var projects = new[] { new RemoteProject(_project, Nfs) };
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        Assert.True(_storage.GetStatus(_project).IsOnline);
+        Assert.Equal(1, _helper.Mounts);
+
+        _helper.Responsive = false;
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        var silent = _storage.GetStatus(_project);
+        Assert.Equal(ProjectStorageStatus.Offline, silent.State);
+        Assert.Contains("has not answered", silent.Reason, StringComparison.Ordinal);
+        Assert.Equal(0, _helper.ForcedUnmounts);
+
+        _clock.Advance(TimeSpan.FromSeconds(29));
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        Assert.Equal(0, _helper.ForcedUnmounts);
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        Assert.Equal(1, _helper.ForcedUnmounts);
+        var detached = _storage.GetStatus(_project);
+        Assert.Equal(ProjectStorageStatus.Offline, detached.State);
+        Assert.Contains("detached it and its in-flight file operations failed", detached.Reason, StringComparison.Ordinal);
+        Assert.False(_helper.Mounted);
+
+        // The next pass remounts once the server answers again.
+        _helper.Responsive = true;
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        Assert.True(_storage.GetStatus(_project).IsOnline);
+        Assert.Equal(2, _helper.Mounts);
+    }
+
+    [Fact]
+    public async Task MonitorRemountsMissingSharesWithBackoffAndForgetsUnlistedProjects()
+    {
+        var projects = new[] { new RemoteProject(_project, Nfs) };
+        _helper.MountFailure = new StorageHelperException(StorageHelperProtocol.MountFailed, "Mounting failed: access denied by server");
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        Assert.Equal(1, _helper.MountAttempts);
+        Assert.Contains("access denied", _storage.GetStatus(_project).Reason, StringComparison.Ordinal);
+
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        Assert.Equal(2, _helper.MountAttempts);
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        Assert.Equal(2, _helper.MountAttempts); // Second failure doubled the backoff to 20 s.
+
+        _helper.MountFailure = null;
+        _clock.Advance(TimeSpan.FromSeconds(10));
+        await _storage.MonitorAsync(projects, TestContext.Current.CancellationToken);
+        Assert.True(_storage.GetStatus(_project).IsOnline);
+
+        await _storage.MonitorAsync([], TestContext.Current.CancellationToken);
+        Assert.Equal(ProjectStorageStatus.Unknown, _storage.GetStatus(_project).State);
+    }
+
+    [Fact]
+    public async Task UnmountForgetsTheProjectWhenItsMountPointIsRemoved()
+    {
+        await _storage.EnsureMountedAsync(_project, Nfs, TestContext.Current.CancellationToken);
+        var kept = await _storage.UnmountAsync(_project, removeMountPoint: false, TestContext.Current.CancellationToken);
+        Assert.True(kept.WasMounted);
+        Assert.Equal(ProjectStorageStatus.Offline, _storage.GetStatus(_project).State);
+
+        await _storage.EnsureMountedAsync(_project, Nfs, TestContext.Current.CancellationToken);
+        await _storage.UnmountAsync(_project, removeMountPoint: true, TestContext.Current.CancellationToken);
+        Assert.Equal(ProjectStorageStatus.Unknown, _storage.GetStatus(_project).State);
+        Assert.Equal(0, _helper.ForcedUnmounts);
+    }
+
+    [Fact]
+    public async Task CredentialStoreIsWriteOnlyPrivateAndAtomic()
+    {
+        var view = await _credentials.GetViewAsync(_project, TestContext.Current.CancellationToken);
+        Assert.False(view.Configured);
+        var stored = await _credentials.UpdateAsync(_project, new("replace", "harness", "s3cret,=x", "WORKGROUP"),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(new SmbCredentialView(true, "harness", "WORKGROUP"), stored);
+        var file = Assert.Single(Directory.GetFiles(Path.Combine(_root, "credentials")));
+        Assert.Equal(_project.ToString("N") + ".json", Path.GetFileName(file));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+            File.GetUnixFileMode(Path.Combine(_root, "credentials")));
+        Assert.DoesNotContain("s3cret", stored.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("s3cret", new SmbCredentialUpdate("replace", "harness", "s3cret").ToString(), StringComparison.Ordinal);
+
+        Assert.Equal(stored, await _credentials.UpdateAsync(_project, new(), TestContext.Current.CancellationToken));
+        Assert.Equal(new SmbCredential("harness", "s3cret,=x", "WORKGROUP"), await _credentials.ReadAsync(_project, TestContext.Current.CancellationToken));
+        await _credentials.UpdateAsync(_project, new("replace", "other", "next"), TestContext.Current.CancellationToken);
+        Assert.Equal(new SmbCredential("other", "next"), await _credentials.ReadAsync(_project, TestContext.Current.CancellationToken));
+        Assert.Single(Directory.GetFiles(Path.Combine(_root, "credentials")));
+
+        Assert.Equal("credential.action", (await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            _credentials.UpdateAsync(_project, new("keep", Password: "x"), TestContext.Current.CancellationToken))).Field);
+        Assert.Equal("credential.action", (await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            _credentials.UpdateAsync(_project, new("set", "u", "p"), TestContext.Current.CancellationToken))).Field);
+        Assert.Equal("credential.password", (await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            _credentials.UpdateAsync(_project, new("replace", "u", "two\nlines"), TestContext.Current.CancellationToken))).Field);
+        Assert.Equal(new SmbCredential("other", "next"), await _credentials.ReadAsync(_project, TestContext.Current.CancellationToken));
+
+        Assert.Equal(new SmbCredentialView(false, null, null),
+            await _credentials.UpdateAsync(_project, new("remove"), TestContext.Current.CancellationToken));
+        Assert.Empty(Directory.GetFiles(Path.Combine(_root, "credentials")));
+        Assert.Null(await _credentials.ReadAsync(_project, TestContext.Current.CancellationToken));
+        await _credentials.RemoveAsync(_project, TestContext.Current.CancellationToken);
+    }
+
+    [Fact]
+    public async Task CredentialStoreRefusesCorruptFilesAndExposedLocations()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "credentials"));
+        File.WriteAllText(Path.Combine(_root, "credentials", _project.ToString("N") + ".json"), "{\"version\":2,\"username\":\"u\",\"password\":\"p\"}");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _credentials.ReadAsync(_project, TestContext.Current.CancellationToken));
+        File.WriteAllText(Path.Combine(_root, "credentials", _project.ToString("N") + ".json"), "not json");
+        await Assert.ThrowsAsync<InvalidOperationException>(() => _credentials.ReadAsync(_project, TestContext.Current.CancellationToken));
+
+        IConfiguration Configuration(string path) => new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        {
+            ["ProjectStorage:CredentialPath"] = path,
+            ["Workspaces:RootPath"] = "/var/lib/harness/workspaces"
+        }).Build();
+        Assert.Throws<InvalidOperationException>(() => new ProjectStorageCredentialStore(Configuration("/var/lib/harness/workspaces/credentials")));
+        Assert.Throws<InvalidOperationException>(() => new ProjectStorageCredentialStore(Configuration("/run/harness-storage/credentials")));
+        Assert.Throws<InvalidOperationException>(() => new ProjectStorageCredentialStore(Configuration("/run/harness-exec")));
+        Assert.Throws<InvalidOperationException>(() => new ProjectStorageCredentialStore(Configuration("relative")));
+        _ = new ProjectStorageCredentialStore(Configuration(ProjectStorageCredentialStore.DefaultPath));
+    }
+
+    [Fact]
+    public void SettingsComeFromConfigurationWithBoundedIntervals()
+    {
+        static IConfiguration Configuration(params (string Key, string Value)[] values) =>
+            new ConfigurationBuilder().AddInMemoryCollection(values.Select(value => KeyValuePair.Create(value.Key, (string?)value.Value))).Build();
+
+        var defaults = ProjectStorageSettings.FromConfiguration(Configuration());
+        Assert.Equal(StorageHelperProtocol.DefaultSocketPath, defaults.HelperSocketPath);
+        Assert.Equal(StorageHelperProtocol.DefaultTokenPath, defaults.HelperTokenPath);
+        Assert.Equal(TimeSpan.FromSeconds(10), defaults.ProbeInterval);
+        Assert.Equal(TimeSpan.FromSeconds(30), defaults.StallAbortAfter);
+        Assert.Equal(TimeSpan.FromSeconds(60), ProjectStorageSettings.FromConfiguration(
+            Configuration(("ProjectStorage:StallAbortSeconds", "60"))).StallAbortAfter);
+        Assert.Throws<InvalidOperationException>(() => ProjectStorageSettings.FromConfiguration(Configuration(("ProjectStorage:StallAbortSeconds", "5"))));
+        Assert.Throws<InvalidOperationException>(() => ProjectStorageSettings.FromConfiguration(Configuration(("ProjectStorage:ProbeIntervalSeconds", "ten"))));
+        Assert.Throws<InvalidOperationException>(() => ProjectStorageSettings.FromConfiguration(Configuration(("ProjectStorage:HelperSocketPath", "helper.sock"))));
+    }
+
+    private sealed class ManualClock(DateTimeOffset now) : TimeProvider
+    {
+        private DateTimeOffset _now = now;
+        public override DateTimeOffset GetUtcNow() => _now;
+        internal void Advance(TimeSpan by) => _now += by;
+    }
+
+    private sealed class FakeHelper : IStorageHelper
+    {
+        internal bool Mounted;
+        internal bool Responsive = true;
+        internal int Mounts;
+        internal int MountAttempts;
+        internal int Probes;
+        internal int ForcedUnmounts;
+        internal StorageHelperException? MountFailure;
+        internal StorageHelperException? StatusFailure;
+        internal SmbCredential? LastCredential;
+        private string? _source;
+
+        public Task<StorageMountStatus> MountAsync(Guid projectId, RemoteStorageSettings settings, SmbCredential? credential, CancellationToken cancellationToken)
+        {
+            MountAttempts++;
+            if (MountFailure is not null) throw MountFailure;
+            Mounts++;
+            Mounted = true;
+            LastCredential = credential;
+            _source = RemoteStorageValidation.Validate(settings, credential).Source;
+            return Task.FromResult(Status(projectId, probed: true));
+        }
+
+        public Task<StorageMountStatus> GetStatusAsync(Guid projectId, bool probe, CancellationToken cancellationToken)
+        {
+            if (StatusFailure is not null) throw StatusFailure;
+            if (probe) Probes++;
+            return Task.FromResult(Status(projectId, probe));
+        }
+
+        public Task<StorageMountList> ListAsync(CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<StorageUnmountResult> UnmountAsync(Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
+        {
+            var was = Mounted;
+            Mounted = false;
+            if (force) ForcedUnmounts++;
+            return Task.FromResult(new StorageUnmountResult(projectId, was, force, removeMountPoint, null));
+        }
+
+        public Task<GitCompatibilityReport> CheckGitCompatibilityAsync(Guid projectId, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        private StorageMountStatus Status(Guid projectId, bool probed) => Mounted
+            ? new(projectId, true, "nfs4", _source, probed ? Responsive : null, 3,
+                Responsive ? null : "The share did not answer a filesystem query within 5 s.")
+            : new(projectId, false, null, null, null, null, null);
+    }
+}

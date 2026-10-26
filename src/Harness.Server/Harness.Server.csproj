@@ -16,6 +16,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../Harness.StorageContracts/Harness.StorageContracts.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <Content Include="../Harness.CloakAdapter/bridge.mjs"
              Link="CloakAdapter/bridge.mjs"
              CopyToOutputDirectory="PreserveNewest"

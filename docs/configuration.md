@@ -40,6 +40,11 @@
 | `WebPush:PublicKey` | `HARNESS_WEB_PUSH_PUBLIC_KEY` | optional URL-safe base64 VAPID P-256 public key; configure all three Web Push values together |
 | `WebPush:PrivateKey` | `HARNESS_WEB_PUSH_PRIVATE_KEY` | matching URL-safe base64 32-byte VAPID private scalar; server-only secret |
 | `WebPush:Subject` | `HARNESS_WEB_PUSH_SUBJECT` | absolute `https:` or `mailto:` VAPID contact URI |
+| `ProjectStorage:HelperSocketPath` | Kubernetes manifest only | absolute path of the [storage-mount helper](remote-storage.md) socket; default `/run/harness-storage/helper.sock`. Without a helper every remote project is offline; local projects are unaffected |
+| `ProjectStorage:HelperTokenPath` | Kubernetes manifest only | absolute path of the helper's control token, re-read after a 401; default `/run/harness-storage/token` |
+| `ProjectStorage:CredentialPath` | Kubernetes manifest only | server-only directory for SMB credentials (one 0600 file per project); default `/var/lib/harness/storage-credentials`; refused inside workspaces or shared control directories |
+| `ProjectStorage:ProbeIntervalSeconds` | direct backend key only | remote-share probe interval, integer 2–300 (default 10); cached availability older than twice this is re-probed on demand |
+| `ProjectStorage:StallAbortSeconds` | direct backend key only | silence after which a remote share is force-detached so blocked operations fail, integer 10–600 (default 30) |
 | `HttpsAutomation:Enabled` | Kubernetes manifest only | opt-in cert-manager/ingress reconciliation; disabled outside a prepared Kubernetes deployment |
 | `HttpsAutomation:ApiBaseUrl` | Kubernetes manifest only | Kubernetes API HTTPS origin; defaults to the in-cluster service |
 | `HttpsAutomation:Namespace` | Kubernetes manifest only | namespace containing Harness and its fixed-name TLS resources; defaults to `harness` |

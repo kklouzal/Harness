@@ -55,6 +55,8 @@ spec:
               chmod 0700 /var/lib/harness/channels
               chown 1654:1654 /var/lib/harness/web-search
               chmod 0700 /var/lib/harness/web-search
+              chown 1654:1654 /var/lib/harness/storage-credentials
+              chmod 0700 /var/lib/harness/storage-credentials
               chown 0:1654 /run/harness-exec
               chmod 0770 /run/harness-exec
               umask 0027
@@ -97,6 +99,8 @@ spec:
               mountPath: /var/lib/harness/channels
             - name: web-search-state
               mountPath: /var/lib/harness/web-search
+            - name: storage-credentials
+              mountPath: /var/lib/harness/storage-credentials
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
@@ -227,6 +231,12 @@ spec:
               value: /run/harness-exec/runtime.sock
             - name: ExecutionRuntime__TokenPath
               value: /run/harness-exec/token
+            - name: ProjectStorage__HelperSocketPath
+              value: /run/harness-storage/helper.sock
+            - name: ProjectStorage__HelperTokenPath
+              value: /run/harness-storage/token
+            - name: ProjectStorage__CredentialPath
+              value: /var/lib/harness/storage-credentials
             - name: CODEX_HOME
               value: /var/lib/harness/codex
             - name: Codex__ExecutablePath
@@ -286,8 +296,11 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:
+            # HostToContainer: project shares the storage-mount helper mounts later beneath
+            # projects/<id> appear here without a Pod restart (docs/remote-storage.md).
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
+              mountPropagation: HostToContainer
             - name: codex-home
               mountPath: /var/lib/harness/codex
             - name: claude-home
@@ -296,10 +309,15 @@ spec:
               mountPath: /var/lib/harness/channels
             - name: web-search-state
               mountPath: /var/lib/harness/web-search
+            - name: storage-credentials
+              mountPath: /var/lib/harness/storage-credentials
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
               mountPath: /run/harness-exec
+            - name: storage-helper-control
+              mountPath: /run/harness-storage
+              readOnly: true
             - name: kubernetes-api-credentials
               mountPath: /var/run/secrets/harness-kubernetes
               readOnly: true
@@ -373,6 +391,7 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /workspaces
+              mountPropagation: HostToContainer
             - name: exec-control
               mountPath: /run/harness-exec
             - name: execution-temporary-files
@@ -399,6 +418,15 @@ spec:
         - name: web-search-state
           persistentVolumeClaim:
             claimName: harness-web-search-state
+        - name: storage-credentials
+          persistentVolumeClaim:
+            claimName: harness-storage-credentials
+        # Socket and token of the storage-mount helper DaemonSet on this node
+        # (storage-helper.yaml). Read-only here: connecting needs no write access.
+        - name: storage-helper-control
+          hostPath:
+            path: /run/harness-storage
+            type: DirectoryOrCreate
         - name: temporary-files
           emptyDir:
             medium: Memory

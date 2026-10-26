@@ -23,5 +23,6 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/Harness.Server/Harness.Server.csproj" />
+    <ProjectReference Include="../../src/Harness.StorageHelper/Harness.StorageHelper.csproj" />
   </ItemGroup>
 </Project>

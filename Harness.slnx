@@ -1,5 +1,7 @@
 <Solution>
   <Project Path="scripts/Harness.PostgresSecretValidator/Harness.PostgresSecretValidator.csproj" />
   <Project Path="src/Harness.Server/Harness.Server.csproj" />
+  <Project Path="src/Harness.StorageContracts/Harness.StorageContracts.csproj" />
+  <Project Path="src/Harness.StorageHelper/Harness.StorageHelper.csproj" />
   <Project Path="tests/Harness.Server.Tests/Harness.Server.Tests.csproj" />
 </Solution>

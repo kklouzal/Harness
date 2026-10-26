@@ -9,6 +9,7 @@
 | `src/Harness.BashParser/` | Native tree-sitter-bash shim for shell deny rules (built by `scripts/build-bash-parser`). |
 | `src/Harness.CloakAdapter/` | SDK messaging and voice bridge with pinned dependencies. |
 | `src/Harness.BrowserRuntime/` | Pinned Playwright distribution. |
+| `src/Harness.StorageHelper/`, `src/Harness.StorageContracts/` | Privileged storage-mount helper for remote project shares and its shared validation/wire contract. |
 | `web/` | React/Vite client and frontend tests. |
 | `tests/` | Deterministic, HTTP, provider, database and execution regression fixtures. |
 | `scripts/` | Checked-in native/UI/test-database helpers. |
@@ -126,6 +127,12 @@ worktree build/plan policies (commands, background logs, a terminal), the
 sandboxed git runner (project setup, worktree commit, plan-mode read-only history,
 subcommand/root admission), and deliberately killed supervisor quarantine. Destroying that exact test container
 is required cleanup; it never treats killing a supervisor as child settlement.
+
+The remote-storage integration check (`scripts/test-storage-helper`) mounts real NFS and SMB
+shares from disposable local server containers through a locally built helper image and checks
+git, Landlock and the stalled-share failure contract; see
+[Remote project storage](remote-storage.md#verification) for its prerequisites (root, Docker, the
+host `nfsd` module) and command.
 
 ### Isolated PostgreSQL
 

@@ -32,6 +32,14 @@ builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRe
 // conversation executes in its agent workspace.
 builder.Services.AddSingleton<ICodingRootSource>(NoCodingRootSource.Instance);
 builder.Services.AddSingleton<ExecutionRootResolver>();
+// Remote (NFS/SMB) project storage through the privileged storage-mount helper. The
+// projects store replaces the source; until then no project is remote and the monitor is idle.
+builder.Services.AddSingleton(sp => ProjectStorageSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<IStorageHelper>(sp => new StorageHelperClient(sp.GetRequiredService<ProjectStorageSettings>()));
+builder.Services.AddSingleton<ProjectStorageCredentialStore>();
+builder.Services.AddSingleton<IRemoteProjectSource>(NoRemoteProjectSource.Instance);
+builder.Services.AddSingleton<ProjectStorage>();
+builder.Services.AddHostedService<ProjectStorageMonitor>();
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => GoalLedgerSettings.FromConfiguration(
