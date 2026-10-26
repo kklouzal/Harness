@@ -114,12 +114,12 @@ public sealed partial class ChannelTransportPostgreSqlTests
             [
                 ("new", "builtin", "control"), ("stop", "builtin", "control"), ("model", "builtin", "control"),
                 ("think", "builtin", "control"), ("status", "builtin", "control"), ("help", "builtin", "control"),
-                ("compact", "builtin", "control"), ("init", "builtin", "turn"),
+                ("compact", "builtin", "control"), ("init", "builtin", "turn"), ("btw", "builtin", "control"),
                 ("claude-only", "claude", "turn"), ("deploy", "workspace", "turn"), ("review", "global", "turn"),
             ], commands);
             var stop = listing.GetProperty("commands")[1];
             Assert.Equal("cancel", Assert.Single(stop.GetProperty("aliases").EnumerateArray()).GetString());
-            Assert.Equal(".harness/commands/deploy.md", listing.GetProperty("commands")[9].GetProperty("path").GetString());
+            Assert.Equal(".harness/commands/deploy.md", listing.GetProperty("commands")[10].GetProperty("path").GetString());
             var diagnostics = listing.GetProperty("diagnostics").EnumerateArray()
                 .Select(item => (item.GetProperty("severity").GetString()!, item.GetProperty("path").GetString()!,
                     item.GetProperty("message").GetString()!)).ToArray();

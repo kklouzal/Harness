@@ -261,7 +261,7 @@ canonical Harness Service. A different owner is a hard stop:
 )
 ```
 
-Create the host directories on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, `install -d -m 0700 /srv/harness/claude`, `install -d -m 0700 /srv/harness/channels`, `install -d -m 0700 /srv/harness/web-search`, and `install -d -m 0755 /srv/harness/tools`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Keep the Codex, Claude, channel-state and web-search directories private and back them up as credential-bearing state. Existing deployments that already have the Claude volume apply only the two updated Deployments and preserve all five PV/PVC specs, identities and bindings. Add the Claude PV/PVC only when that claim is absent. For an existing five-volume deployment, prepare and review the two Deployment objects before applying:
+Create the host directories on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, `install -d -m 0700 /srv/harness/claude`, `install -d -m 0700 /srv/harness/channels`, `install -d -m 0700 /srv/harness/web-search`, `install -d -m 0700 /srv/harness/storage-credentials`, and `install -d -m 0755 /srv/harness/tools`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Keep the Codex, Claude, channel-state and web-search directories private and back them up as credential-bearing state. Existing deployments that already have the Claude volume apply only the two updated Deployments and preserve all five PV/PVC specs, identities and bindings. Add the Claude PV/PVC only when that claim is absent. For an existing five-volume deployment, prepare and review the two Deployment objects before applying:
 
 ```bash
 # Use the reviewed release file containing exactly the server and web Deployments.
@@ -284,6 +284,47 @@ Open <http://172.16.8.18/> from a LAN workstation. The server uses `Recreate`, s
 ## Brave Web Search state
 
 The updated storage manifest includes the server-only `harness-web-search-state` PV/PVC under `/srv/harness/web-search` using this deployment’s existing node-affinity pattern. Apply the storage definition before the updated server deployment; adapt the path/node for another site. The permission initializer and server mount it, not `exec-runtime`. Build and select the new image rather than assuming the recorded image digest contains this feature. Keys are entered through **Settings → Web Search**, never committed to this manifest. Review the [feature and storage guide](../../docs/web-search.md) before activation.
+
+## Remote project storage
+
+Optional per-project NFS/SMB shares ([contract and measurements](../../docs/remote-storage.md)) add
+three things: the privileged storage-mount helper DaemonSet (`storage-helper.yaml`, namespace
+`harness-storage`, pinned to `k8s-cp-01`, host network, Unix socket in `/run/harness-storage`), the
+server-only SMB credential volume (`storage-credentials.yaml`, `/srv/harness/storage-credentials`),
+and `mountPropagation: HostToContainer` on the workspace mounts of the server and exec containers
+in `server.yaml`, so shares mounted later appear in both without a restart. Local projects need
+none of it; without the helper every remote project is offline.
+
+Rollout, from one verified checkout (the propagation change needs one server restart; the server
+uses `Recreate`, so schedule it: it interrupts live voice sessions):
+
+1. Build `harness-storage-helper:<tag>` with
+   `docker build -f src/Harness.StorageHelper/Dockerfile -t harness-storage-helper:<tag> .` beside
+   the server, exec-runtime and web images, import it on `k8s-cp-01`, and use the same `<tag>` in
+   `storage-helper.yaml` and `server.yaml`.
+2. On `k8s-cp-01`, confirm the prerequisites: `findmnt -o TARGET,PROPAGATION /` and
+   `findmnt -T /srv/harness/workspaces -o TARGET,PROPAGATION` report `shared`;
+   `modinfo -F filename nfs nfsv4 cifs` succeeds; then `install -d -m 0700 /srv/harness/storage-credentials`.
+3. Confirm the cluster's Pod Security admission allows the `harness-storage` namespace label
+   `pod-security.kubernetes.io/enforce: privileged` (Bidirectional propagation requires a
+   privileged container). Nothing else in `harness` becomes privileged.
+4. Apply only the new resources: `kubectl apply -f deploy/kubernetes/storage-credentials.yaml`, then
+   `kubectl apply -f deploy/kubernetes/storage-helper.yaml` and
+   `kubectl -n harness-storage rollout status daemonset/harness-storage-helper --timeout=2m`.
+   On the node, `ls -l /run/harness-storage` must show `helper.sock` (`0660 root:1654`) and `token`
+   (`0640 root:1654`).
+5. Apply the reviewed server Deployment (this is the one restart), then
+   `kubectl -n harness rollout status deployment/harness-server --timeout=5m` and the health checks
+   from [Build, distribute, and deploy](#build-distribute-and-deploy).
+6. Verify propagation: `grep ' /var/lib/harness/workspaces ' /proc/self/mountinfo` in the `server`
+   container and `grep ' /workspaces ' /proc/self/mountinfo` in `exec-runtime` (via `kubectl exec`)
+   both show a `master:` field.
+
+Shares are mounted on the node, not in a Pod: restarting or updating the helper keeps them, and
+the server's monitor remounts every remote project after a node reboot. Before deleting the helper
+DaemonSet, unmount remote projects (or detach them on the node with `umount -f -l
+/srv/harness/workspaces/projects/<project-id>`); their mount points stay as root-owned `0000`
+directories so nothing writes a local copy.
 
 ## GitHub upstream credential key
 

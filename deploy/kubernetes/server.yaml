@@ -57,6 +57,8 @@ spec:
               chmod 0700 /var/lib/harness/web-search
               chown 1654:1654 /var/lib/harness/tools
               chmod 0755 /var/lib/harness/tools
+              chown 1654:1654 /var/lib/harness/storage-credentials
+              chmod 0700 /var/lib/harness/storage-credentials
               chown 0:1654 /run/harness-exec
               chmod 0770 /run/harness-exec
               umask 0027
@@ -101,6 +103,8 @@ spec:
               mountPath: /var/lib/harness/web-search
             - name: tools
               mountPath: /var/lib/harness/tools
+            - name: storage-credentials
+              mountPath: /var/lib/harness/storage-credentials
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
@@ -235,6 +239,12 @@ spec:
               value: /run/harness-exec/runtime.sock
             - name: ExecutionRuntime__TokenPath
               value: /run/harness-exec/token
+            - name: ProjectStorage__HelperSocketPath
+              value: /run/harness-storage/helper.sock
+            - name: ProjectStorage__HelperTokenPath
+              value: /run/harness-storage/token
+            - name: ProjectStorage__CredentialPath
+              value: /var/lib/harness/storage-credentials
             - name: CODEX_HOME
               value: /var/lib/harness/codex
             - name: Codex__ExecutablePath
@@ -294,8 +304,11 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:
+            # HostToContainer: project shares the storage-mount helper mounts later beneath
+            # projects/<id> appear here without a Pod restart (docs/remote-storage.md).
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
+              mountPropagation: HostToContainer
             - name: codex-home
               mountPath: /var/lib/harness/codex
             - name: claude-home
@@ -306,10 +319,15 @@ spec:
               mountPath: /var/lib/harness/web-search
             - name: tools
               mountPath: /var/lib/harness/tools
+            - name: storage-credentials
+              mountPath: /var/lib/harness/storage-credentials
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
               mountPath: /run/harness-exec
+            - name: storage-helper-control
+              mountPath: /run/harness-storage
+              readOnly: true
             - name: kubernetes-api-credentials
               mountPath: /var/run/secrets/harness-kubernetes
               readOnly: true
@@ -386,6 +404,7 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /workspaces
+              mountPropagation: HostToContainer
             # Language packs; /opt is read/execute inside the command sandbox.
             - name: tools
               mountPath: /opt/harness-tools
@@ -419,6 +438,15 @@ spec:
         - name: tools
           persistentVolumeClaim:
             claimName: harness-tools
+        - name: storage-credentials
+          persistentVolumeClaim:
+            claimName: harness-storage-credentials
+        # Socket and token of the storage-mount helper DaemonSet on this node
+        # (storage-helper.yaml). Read-only here: connecting needs no write access.
+        - name: storage-helper-control
+          hostPath:
+            path: /run/harness-storage
+            type: DirectoryOrCreate
         # Server-only key that encrypts GitHub upstream tokens in PostgreSQL
         # (docs/upstream.md). Optional: without it only public fetches work.
         - name: upstream-credential-key

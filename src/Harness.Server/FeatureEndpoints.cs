@@ -2019,17 +2019,7 @@ internal static class FeatureEndpoints
         var content = string.IsNullOrWhiteSpace(request.Content) && attachmentIds.Length > 0
             ? "Attached file(s) for review."
             : request.Content;
-        if (string.IsNullOrWhiteSpace(content) || !TextBounds.IsPersistable(content) || content.Length > MaxMessageLength)
-        {
-            return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
-        }
-        if (request.RequestId is not null &&
-            (string.IsNullOrWhiteSpace(request.RequestId) ||
-             !TextBounds.IsPersistable(request.RequestId) || request.RequestId.Length > MaxTurnRequestIdLength ||
-             request.RequestId != request.RequestId.Trim()))
-        {
-            return Invalid($"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.");
-        }
+        if (TurnRequestError(content, request.RequestId) is { } invalid) return Invalid(invalid);
 
         var outcome = await turnAdmission.AdmitAsync(
             currentIdentity.User.Id, conversationId, content!, request.RequestId,
@@ -2041,7 +2031,20 @@ internal static class FeatureEndpoints
             statusCode: StatusCodes.Status202Accepted);
     }
 
-    // The HTTP form of a refused turn admission, shared by turns and command turns.
+    // Turn content and request-ID bounds, shared by turns and edited turns.
+    internal static string? TurnRequestError(string? content, string? requestId)
+    {
+        if (string.IsNullOrWhiteSpace(content) || !TextBounds.IsPersistable(content) || content.Length > MaxMessageLength)
+            return $"Content must contain 1 to {MaxMessageLength} characters.";
+        if (requestId is not null &&
+            (string.IsNullOrWhiteSpace(requestId) ||
+             !TextBounds.IsPersistable(requestId) || requestId.Length > MaxTurnRequestIdLength ||
+             requestId != requestId.Trim()))
+            return $"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.";
+        return null;
+    }
+
+    // The HTTP form of a refused turn admission, shared by turns, command turns and edited turns.
     internal static IResult? AdmissionFailure(ConversationTurnAdmissionStatus status) => status switch
     {
         ConversationTurnAdmissionStatus.SubagentReadOnly => Results.Conflict(new { error = "This is a delegated task transcript. Continue work through its parent conversation.", code = "subagent_read_only" }),

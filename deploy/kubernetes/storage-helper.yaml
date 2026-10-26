@@ -1,0 +1,127 @@
+# Storage-mount helper (docs/remote-storage.md): the only privileged Harness component.
+# It mounts per-project NFS/SMB shares beneath /srv/harness/workspaces/projects/<project-id>
+# on k8s-cp-01 for the Harness server Pod on the same node, which sees them through
+# HostToContainer propagation. It has no network listener, no Kubernetes API access and no
+# Service; the server reaches it over the Unix socket in /run/harness-storage on the node.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: harness-storage
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: storage-helper
+    app.kubernetes.io/part-of: harness
+    # Bidirectional mount propagation requires a privileged container; keep that exception
+    # out of the harness namespace, which then never needs to admit privileged Pods.
+    pod-security.kubernetes.io/enforce: privileged
+    pod-security.kubernetes.io/audit: privileged
+    pod-security.kubernetes.io/warn: privileged
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: harness-storage-helper
+  namespace: harness-storage
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: storage-helper
+    app.kubernetes.io/part-of: harness
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: harness-storage-helper
+  namespace: harness-storage
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: storage-helper
+    app.kubernetes.io/part-of: harness
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: harness
+      app.kubernetes.io/component: storage-helper
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 1
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: harness
+        app.kubernetes.io/component: storage-helper
+        app.kubernetes.io/part-of: harness
+    spec:
+      # The node holding the workspace hostPath (workspace-storage.yaml) and the server Pod.
+      nodeSelector:
+        kubernetes.io/hostname: k8s-cp-01
+      serviceAccountName: harness-storage-helper
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # NFS and CIFS bind their transport to the mounting process's network namespace; a mount
+      # made from a Pod network namespace hangs or fails with ENETUNREACH once that Pod is
+      # replaced (measured). Host networking keeps mounts valid across helper restarts.
+      hostNetwork: true
+      dnsPolicy: Default
+      terminationGracePeriodSeconds: 30
+      containers:
+        - name: storage-helper
+          image: harness-storage-helper:637ff27da665
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: HARNESS_STORAGE_WORKSPACE_ROOT
+              value: /srv/harness/workspaces
+            - name: HARNESS_STORAGE_SOCKET
+              value: /run/harness-storage/helper.sock
+            - name: HARNESS_STORAGE_TOKEN
+              value: /run/harness-storage/token
+            - name: HARNESS_STORAGE_CREDENTIAL_DIRECTORY
+              value: /run/harness-storage-helper/credentials
+            - name: DOTNET_EnableDiagnostics
+              value: "0"
+          resources:
+            requests:
+              cpu: 10m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            # Kubernetes admits Bidirectional propagation only for privileged containers
+            # (CAP_SYS_ADMIN alone is also refused by the default AppArmor profile, measured).
+            privileged: true
+            runAsUser: 0
+            runAsGroup: 0
+            readOnlyRootFilesystem: true
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: workspaces
+              mountPath: /srv/harness/workspaces
+              mountPropagation: Bidirectional
+            - name: control
+              mountPath: /run/harness-storage
+            - name: credentials
+              mountPath: /run/harness-storage-helper/credentials
+            - name: temporary-files
+              mountPath: /tmp
+      volumes:
+        - name: workspaces
+          hostPath:
+            path: /srv/harness/workspaces
+            type: Directory
+        - name: control
+          hostPath:
+            path: /run/harness-storage
+            type: DirectoryOrCreate
+        # SMB credential files live here for one mount attempt each (mode 0600); memory-backed
+        # so a password never reaches a disk.
+        - name: credentials
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        - name: temporary-files
+          emptyDir:
+            medium: Memory
+            sizeLimit: 16Mi

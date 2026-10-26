@@ -13,9 +13,13 @@ internal static class ApiErrors
     {
         app.UseExceptionHandler(new ExceptionHandlerOptions
         {
-            StatusCodeSelector = exception => exception is BadHttpRequestException badRequest
-                ? badRequest.StatusCode
-                : StatusCodes.Status500InternalServerError
+            StatusCodeSelector = exception => exception switch
+            {
+                BadHttpRequestException badRequest => badRequest.StatusCode,
+                // A remote project's share is offline: an actionable, retryable refusal.
+                ProjectStorageOfflineException => StatusCodes.Status503ServiceUnavailable,
+                _ => StatusCodes.Status500InternalServerError
+            }
         });
         app.UseStatusCodePages();
         return app;
@@ -40,6 +44,13 @@ internal static class ApiErrors
         context.ProblemDetails.Detail = null;
         context.ProblemDetails.Instance = null;
         context.ProblemDetails.Extensions.Clear();
+        if (context.Exception is ProjectStorageOfflineException offline)
+        {
+            context.ProblemDetails.Extensions["error"] = offline.Message;
+            context.ProblemDetails.Extensions["code"] = ProjectStorageOfflineException.Code;
+            context.ProblemDetails.Extensions["projectId"] = offline.ProjectId;
+            return;
+        }
         context.ProblemDetails.Extensions["error"] = MessageFor(statusCode);
     }
 

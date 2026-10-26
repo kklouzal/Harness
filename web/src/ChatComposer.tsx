@@ -9,6 +9,7 @@ import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
 import { useSlashCommandMenu } from './SlashCommandMenu.tsx'
 import type { CommandCatalog } from './slashCommands.ts'
+import { turnEditNotice, type TurnEdit } from './turnEdit.ts'
 
 type ChatComposerProps = {
   selectedConversationId: string | null
@@ -20,6 +21,10 @@ type ChatComposerProps = {
   executionScopesReady: boolean
   resumeRuns: Record<string, string>
   editedQueuedTurn: QueuedTurn | null
+  /** A sent user message being edited (edit and resend), or null. */
+  editedTurn: TurnEdit | null
+  sendingTurnEdit: boolean
+  cancelTurnEdit: () => void
   queuedTurns: QueuedTurn[]
   failedQueuedTurn: QueuedTurn | null
   steeringQueuedTurnId: string | null
@@ -55,7 +60,7 @@ type ChatComposerProps = {
  * streaming output re-renders only the live transcript tail, not this form. */
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
-  queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
+  editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
   attachmentError, attachmentInputRef, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
@@ -66,7 +71,7 @@ export const ChatComposer = memo(function ChatComposer({
     catalog: commandCatalog,
     conversationId: selectedConversationId,
     draft: messageContent,
-    enabled: !editedQueuedTurn,
+    enabled: !editedQueuedTurn && !editedTurn,
     complete: (draft) => {
       const conversationId = selectedConversationId
       if (conversationId) setComposerDrafts((current) => setComposerDraft(current, conversationId, draft))
@@ -92,6 +97,12 @@ export const ChatComposer = memo(function ChatComposer({
           Editing queued message {queuedTurns.findIndex((turn) =>
             turn.id === editedQueuedTurn.id) + 1}; saving keeps its queue position.
           <button onClick={cancelQueuedTurnEdit} type="button">Cancel edit</button>
+        </div>
+      )}
+      {editedTurn && (
+        <div className="turn-edit-banner" role="status">
+          <span>Editing your message from {new Date(editedTurn.createdAt).toLocaleString()}. {turnEditNotice(editedTurn)}</span>
+          <button disabled={sendingTurnEdit} onClick={cancelTurnEdit} type="button">Cancel edit</button>
         </div>
       )}
       <textarea
@@ -128,7 +139,7 @@ export const ChatComposer = memo(function ChatComposer({
       {slashMenu.menu}
       <div className="attachment-controls">
         <input
-          disabled={Boolean(editedQueuedTurn)}
+          disabled={Boolean(editedQueuedTurn) || Boolean(editedTurn)}
           hidden
           multiple
           onChange={(event) => void uploadAttachments(event.target.files)}
@@ -136,7 +147,7 @@ export const ChatComposer = memo(function ChatComposer({
           type="file"
         />
         <button
-          disabled={Boolean(editedQueuedTurn) || uploadingAttachments || stagedAttachments.length >= 6}
+          disabled={Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6}
           onClick={() => attachmentInputRef.current?.click()}
           type="button"
         >
@@ -272,8 +283,10 @@ export const ChatComposer = memo(function ChatComposer({
           title="Summarize older conversation history using the current provider settings."
           type="button"
         >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
-        <button className="message-submit" disabled={!executionScopesReady && !editedQueuedTurn || clearingContext || manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
-          {editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
+        <button className="message-submit" disabled={editedTurn
+          ? sendingTurnEdit || Boolean(activeRun) || Boolean(pendingCompaction) || !messageContent.trim()
+          : !executionScopesReady && !editedQueuedTurn || clearingContext || manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+          {editedTurn ? (sendingTurnEdit ? 'Sending…' : 'Rewind & send') : editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
         </button>
       </div>
     </form>

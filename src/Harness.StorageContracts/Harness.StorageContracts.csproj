@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!--
+    The remote-storage wire and validation contract, shared by the Harness server (early,
+    field-level errors for project settings) and the privileged storage-mount helper
+    (authoritative enforcement). One grammar, two enforcement points, no copies.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Harness.Storage</RootNamespace>
+  </PropertyGroup>
+</Project>

@@ -353,6 +353,98 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         finally { await f.DisposeAsync(); }
     }
 
+    [PostgreSqlFact]
+    public async Task EditingATurnHidesItWithLaterRowsAndAdmitsTheEditedTextAtomically()
+    {
+        var f = await RewindHistory.CreateAsync("edit-turn");
+        var workspace = Path.Combine(Path.GetTempPath(), "harness-edit-turn-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(f.ConnectionString, new(f.Owner, "Edit owner"), workspace);
+            using var client = factory.CreateClient();
+            async Task<(HttpStatusCode Status, JsonElement Body)> EditAsync(object body)
+            {
+                using var response = await client.PostAsJsonAsync($"/api/conversations/{f.Conversation}/edit-turn", body, f.Token);
+                var text = await response.Content.ReadAsStringAsync(f.Token);
+                using var document = JsonDocument.Parse(text.Length == 0 ? "{}" : text);
+                return (response.StatusCode, document.RootElement.Clone());
+            }
+            const string hiddenCount = """
+                SELECT (SELECT count(*) FROM runs WHERE conversation_id=@conversation AND transcript_hidden_by IS NOT NULL)
+                     + (SELECT count(*) FROM messages WHERE conversation_id=@conversation AND transcript_hidden_by IS NOT NULL)
+                     + (SELECT count(*) FROM conversation_rewinds WHERE conversation_id=@conversation);
+                """;
+            var before = await f.EpochsAsync();
+
+            Assert.Equal(HttpStatusCode.BadRequest, (await EditAsync(new { content = "No run" })).Status);
+            Assert.Equal(HttpStatusCode.BadRequest, (await EditAsync(new { runId = f.R2, content = " " })).Status);
+            Assert.Equal(HttpStatusCode.NotFound, (await EditAsync(new { runId = Guid.NewGuid(), content = "Unknown" })).Status);
+
+            // A refused admission leaves no rewind behind.
+            await f.ExecuteAsync("UPDATE providers SET enabled=false WHERE id=(SELECT provider_id FROM conversations WHERE id=@conversation)");
+            Assert.Equal(HttpStatusCode.Conflict, (await EditAsync(new { runId = f.R2, content = "EDITED R2", requestId = "edit-r2" })).Status);
+            Assert.Equal(0L, await f.ScalarAsync(hiddenCount));
+            Assert.Equal(before, await f.EpochsAsync());
+            await f.ExecuteAsync("UPDATE providers SET enabled=true WHERE id=(SELECT provider_id FROM conversations WHERE id=@conversation)");
+
+            var (status, body) = await EditAsync(new { runId = f.R2, content = "EDITED R2", requestId = "edit-r2" });
+            Assert.Equal(HttpStatusCode.Accepted, status);
+            var edited = body.GetProperty("run").GetProperty("id").GetGuid();
+            Assert.Equal("EDITED R2", body.GetProperty("message").GetProperty("content").GetString());
+            Assert.Equal(JsonValueKind.Null, body.GetProperty("restoredFiles").ValueKind);
+            var rewindId = (Guid)(await f.ScalarAsync($"""
+                SELECT id FROM conversation_rewinds
+                WHERE conversation_id=@conversation AND target_run_id=@r2 AND applied_run_id='{edited:D}'
+                """))!;
+            Assert.Equal(rewindId, await f.ScalarAsync("SELECT transcript_hidden_by FROM runs WHERE id=@r2"));
+            Assert.Equal(DBNull.Value, await f.ScalarAsync("SELECT transcript_hidden_by FROM runs WHERE id=@r1"));
+            Assert.Equal(DBNull.Value, await f.ScalarAsync("SELECT visible_through_sequence FROM runs WHERE id=@r1"));
+            // Run-less rows before the edited turn's message stay; the turn and everything after it are hidden.
+            Assert.Collection(await f.VisibleMessageContentsAsync(),
+                content => Assert.StartsWith("RUNLESS VISIBLE", content, StringComparison.Ordinal),
+                content => Assert.StartsWith("R1 USER", content, StringComparison.Ordinal),
+                content => Assert.Equal("R1 FIRST ANSWER", content),
+                content => Assert.Equal("R1 HIDDEN MID", content),
+                content => Assert.Equal("R1 HIDDEN TAIL", content),
+                content => Assert.Equal("RUNLESS HIDDEN request", content),
+                content => Assert.Equal("EDITED R2", content));
+            var after = await f.EpochsAsync();
+            Assert.Equal((before.Evidence + 1, before.Autonomous + 1), after);
+            Assert.Equal(DBNull.Value, await f.ScalarAsync("SELECT provider_continuation_id FROM execution_scopes WHERE id=@scope"));
+
+            // A retried request returns the admitted turn without a second rewind.
+            var (replayed, replay) = await EditAsync(new { runId = f.R2, content = "EDITED R2", requestId = "edit-r2" });
+            Assert.Equal(HttpStatusCode.Accepted, replayed);
+            Assert.Equal(edited, replay.GetProperty("run").GetProperty("id").GetGuid());
+            Assert.Equal(1L, await f.ScalarAsync("SELECT count(*) FROM conversation_rewinds WHERE conversation_id=@conversation"));
+
+            // Refused while the edited turn is queued, and for a hidden turn.
+            var (busy, busyBody) = await EditAsync(new { runId = f.R1, content = "EDITED R1" });
+            Assert.Equal(HttpStatusCode.Conflict, busy);
+            Assert.Equal("conversation_busy", busyBody.GetProperty("code").GetString());
+            await f.ExecuteAsync($"UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id='{edited:D}'; " +
+                $"UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id='{edited:D}';");
+            var (hidden, hiddenBody) = await EditAsync(new { runId = f.R2, content = "EDITED AGAIN" });
+            Assert.Equal(HttpStatusCode.Conflict, hidden);
+            Assert.Equal("turn_not_editable", hiddenBody.GetProperty("code").GetString());
+
+            // Editing the first turn hides it whole and rolls back a compaction cut at it.
+            var compaction = Guid.NewGuid();
+            await f.InsertCompactionAsync(compaction, null, ConversationCompactionProjection.RunKind, f.R1);
+            Assert.Equal(HttpStatusCode.Accepted, (await EditAsync(new { runId = f.R1, content = "EDITED R1" })).Status);
+            Assert.Equal(DBNull.Value, await f.ScalarAsync("SELECT active_compaction_id FROM execution_scopes WHERE id=@scope"));
+            Assert.Collection(await f.VisibleMessageContentsAsync(),
+                content => Assert.StartsWith("RUNLESS VISIBLE", content, StringComparison.Ordinal),
+                content => Assert.Equal("EDITED R1", content));
+            Assert.Equal(2L, await f.ScalarAsync("SELECT count(*) FROM conversation_rewinds WHERE conversation_id=@conversation"));
+        }
+        finally
+        {
+            await f.DisposeAsync();
+            if (Directory.Exists(workspace)) Directory.Delete(workspace, recursive: true);
+        }
+    }
+
     private sealed class FakeRewinds(PendingConversationRewind? pending) : IPendingConversationRewindSource
     {
         internal PendingConversationRewind? Pending { get; set; } = pending;

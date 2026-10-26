@@ -376,6 +376,102 @@ public sealed class CodingProjectsPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task EditingATurnRestoresItsStartingFilesHidesItAndAdmitsTheEditAtomically()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-edit");
+        var agent = await CreateAgentAsync(harness.Client, "Ada");
+        var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        var file = Path.Combine(worktree.ServerPath, "notes.txt");
+        var extra = Path.Combine(worktree.ServerPath, "extra.txt");
+
+        var first = await AdmitTurnAsync(harness, conversation, "Write the notes");
+        await File.WriteAllTextAsync(file, "one\n", Token);
+        var turn1 = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, first, Token))!;
+        await FinishRunAsync(harness, first);
+        // A turn without changes records no checkpoint; it must not hide the turn before it.
+        var quiet = await AdmitTurnAsync(harness, conversation, "Only explain the notes");
+        await FinishRunAsync(harness, quiet);
+        var second = await AdmitTurnAsync(harness, conversation, "Extend the notes");
+        await File.WriteAllTextAsync(file, "one\ntwo\n", Token);
+        await File.WriteAllTextAsync(extra, "extra\n", Token);
+        var turn2 = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, second, Token))!;
+        await FinishRunAsync(harness, second);
+
+        async Task<(HttpStatusCode Status, JsonElement Body)> EditAsync(Guid run, string content, string? requestId = null)
+        {
+            using var response = await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/edit-turn",
+                new { runId = run, content, requestId }, Token);
+            return (response.StatusCode, await Json(response));
+        }
+        async Task<object?> ScalarAsync(string sql)
+        {
+            await using var connection = new NpgsqlConnection(harness.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            return await command.ExecuteScalarAsync(Token);
+        }
+        async Task SetProviderEnabledAsync(bool enabled)
+        {
+            await using var connection = new NpgsqlConnection(harness.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var command = new NpgsqlCommand(
+                "UPDATE providers SET enabled=@enabled WHERE id=(SELECT provider_id FROM conversations WHERE id=@conversation)", connection);
+            command.Parameters.AddWithValue("enabled", enabled);
+            command.Parameters.AddWithValue("conversation", conversation);
+            await command.ExecuteNonQueryAsync(Token);
+        }
+
+        // A refused admission puts files and branch back and leaves no rewind (or safety ref).
+        await SetProviderEnabledAsync(false);
+        Assert.Equal(HttpStatusCode.Conflict, (await EditAsync(second, "Extend the notes differently", "edit-second")).Status);
+        Assert.Equal("one\ntwo\n", await File.ReadAllTextAsync(file, Token));
+        Assert.Equal("extra\n", await File.ReadAllTextAsync(extra, Token));
+        Assert.Equal(turn2.CommitSha, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
+        Assert.Equal(0L, await ScalarAsync("SELECT count(*) FROM coding_rewinds WHERE conversation_id=@conversation"));
+        Assert.Equal("", await GitAsync(harness, worktree.Root, "for-each-ref", "refs/harness/safety/"));
+        await SetProviderEnabledAsync(true);
+
+        var (status, body) = await EditAsync(second, "Extend the notes differently", "edit-second");
+        Assert.Equal(HttpStatusCode.Accepted, status);
+        var edited = body.GetProperty("run").GetProperty("id").GetGuid();
+        Assert.Equal(2, body.GetProperty("restoredFiles").GetInt32());
+        Assert.Equal(turn1.Sequence, body.GetProperty("checkpointSequence").GetInt32());
+        Assert.Equal("one\n", await File.ReadAllTextAsync(file, Token));
+        Assert.False(File.Exists(extra));
+        Assert.Equal(turn1.CommitSha, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
+        Assert.Equal($"applied|true|{second:D}|{edited:D}", await ScalarAsync("""
+            SELECT state || '|' || hides_target::text || '|' || target_run_id || '|' || applied_run_id
+            FROM coding_rewinds WHERE conversation_id=@conversation;
+            """));
+        Assert.Equal(1L, await ScalarAsync($"""
+            SELECT count(*) FROM runs WHERE conversation_id=@conversation AND transcript_hidden_by IS NOT NULL
+              AND id='{second:D}'
+            """));
+        Assert.Equal(0L, await ScalarAsync($"""
+            SELECT count(*) FROM runs WHERE conversation_id=@conversation AND transcript_hidden_by IS NOT NULL
+              AND id IN ('{first:D}', '{quiet:D}', '{edited:D}')
+            """));
+
+        // A retry returns the same turn without rewinding again; editing is refused while it is queued.
+        var (replayed, replay) = await EditAsync(second, "Extend the notes differently", "edit-second");
+        Assert.Equal(HttpStatusCode.Accepted, replayed);
+        Assert.Equal(edited, replay.GetProperty("run").GetProperty("id").GetGuid());
+        Assert.Equal(1L, await ScalarAsync("SELECT count(*) FROM coding_rewinds WHERE conversation_id=@conversation"));
+        Assert.Equal(HttpStatusCode.Conflict, (await EditAsync(first, "Busy")).Status);
+        await FinishRunAsync(harness, edited);
+
+        // Editing the first turn returns the files to the branch creation.
+        Assert.Equal(HttpStatusCode.Accepted, (await EditAsync(first, "Write different notes")).Status);
+        Assert.False(File.Exists(file));
+        Assert.Equal(branch.BaseCommit, await harness.Service.Engine.HeadAsync(worktree.Root, Token));
+        Assert.Equal(4L, await ScalarAsync("SELECT count(*) FROM runs WHERE conversation_id=@conversation AND transcript_hidden_by IS NOT NULL"));
+    }
+
+    [PostgreSqlFact]
     public async Task ModeChangesAreRevisionedValidatedAndVisibleToTheRootSourceAndStateStream()
     {
         SkipWithoutGit();

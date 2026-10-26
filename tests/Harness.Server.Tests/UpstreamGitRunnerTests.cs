@@ -63,6 +63,13 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
         FixtureGit.Run(_layout.Repository, "update-ref", "refs/heads/main", local);
         var third = FixtureGit.Commit(_upstream, second, "three", "three");
         FixtureGit.Run(_upstream, "update-ref", "refs/heads/main", third);
+        // A dry run (the upstream save check) reports the same refusal and moves no ref.
+        var dry = await _runner.FetchDefaultBranchAsync(repository, Remote, Token, "main", "main", UpstreamGitRunner.FetchTimeout, token,
+            dryRun: true);
+        Assert.True(Assert.Single(dry, item => item.LocalRef == "refs/heads/main").Rejected);
+        Assert.Equal(third, Assert.Single(dry, item => item.LocalRef == "refs/remotes/upstream/main").NewCommit);
+        Assert.Equal(local, FixtureGit.Ref(_layout.Repository, "refs/heads/main"));
+        Assert.Equal(second, FixtureGit.Ref(_layout.Repository, "refs/remotes/upstream/main"));
         var diverged = await _runner.FetchDefaultBranchAsync(repository, Remote, Token, "main", "main", UpstreamGitRunner.FetchTimeout, token);
         var main = Assert.Single(diverged, item => item.LocalRef == "refs/heads/main");
         Assert.True(main.Rejected, string.Join("; ", diverged));

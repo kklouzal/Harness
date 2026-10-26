@@ -6,8 +6,10 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 COPY src/Harness.Server/Harness.Server.csproj src/Harness.Server/
+COPY src/Harness.StorageContracts/Harness.StorageContracts.csproj src/Harness.StorageContracts/
 RUN dotnet restore src/Harness.Server/Harness.Server.csproj
 COPY src/Harness.Server/ src/Harness.Server/
+COPY src/Harness.StorageContracts/ src/Harness.StorageContracts/
 COPY src/Harness.CloakAdapter/bridge.mjs src/Harness.CloakAdapter/bridge.mjs
 COPY src/Harness.CloakAdapter/voice-engine.mjs src/Harness.CloakAdapter/voice-engine.mjs
 COPY src/Harness.CloakAdapter/voice-context.mjs src/Harness.CloakAdapter/voice-context.mjs

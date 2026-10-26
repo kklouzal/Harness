@@ -17,6 +17,7 @@
 
   <ItemGroup>
     <EmbeddedResource Include="LanguagePacks/*.json" LogicalName="LanguagePacks.%(Filename)%(Extension)" />
+    <ProjectReference Include="../Harness.StorageContracts/Harness.StorageContracts.csproj" />
   </ItemGroup>
 
   <ItemGroup>
