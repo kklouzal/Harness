@@ -32,3 +32,5 @@ Keep future incident logs and work ledgers out of this active guide tree. Update
 ## Public-web retrieval
 
 [Brave Web Search](web-search.md) covers owner-wide credentials, the agent tool, bounded evidence, caching, failure handling and private deployment state.
+
+[Web Fetch](web-fetch.md) covers reading one public page as markdown or text: the private-network guard, redirect and size bounds, conversion, pagination and caching.

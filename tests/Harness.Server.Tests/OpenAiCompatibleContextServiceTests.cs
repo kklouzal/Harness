@@ -343,6 +343,7 @@ public sealed class OpenAiCompatibleContextServiceTests
             ExecTool.Name,
             PlaywrightPageTool.Name,
             WebSearchTool.Name,
+            WebFetchTool.Name,
             ExecInteractiveTool.Name,
             ExecStatusTool.Name,
             ExecHistoryTool.Name,

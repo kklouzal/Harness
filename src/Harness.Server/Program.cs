@@ -65,6 +65,7 @@ builder.Services.AddHostedService<SkillLearningWorker>();
 builder.Services.AddSingleton<WebSearchSettingsStore>();
 builder.Services.AddSingleton(_ => new BraveSearchClient());
 builder.Services.AddSingleton<WebSearchService>();
+builder.Services.AddSingleton<WebFetchService>();
 builder.Services.AddSingleton<GoalLedgerStore>();
 builder.Services.AddSingleton<GoalProgressSummarizer>();
 builder.Services.AddSingleton<GoalLedgerObserver>();

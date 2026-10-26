@@ -8,6 +8,7 @@
 | Independent long-running command | `exec` with `background: true`; a durable job and later result, not a detached foreground descendant. |
 | Program requiring stdin/terminal state | `exec_interactive`; a PTY owned by the current run. |
 | Browser work across turns | `playwright_page`; conversation-scoped managed browser, subject to idle expiry. |
+| Read one public web page as text | `web_fetch`; Core-executed, private-network guarded, no browser or JavaScript ([Web Fetch](web-fetch.md)). |
 | Files | `file_list`, `file_search`, `file_read`, `file_create`, `file_edit`; confined to the agent workspace. |
 | Scheduled independent work | `cron_list` / `cron_edit` or the Cron UI. |
 | Resume this work after a delay | `yield_until`; persist a wake and end the current turn. |

@@ -119,7 +119,7 @@ public sealed class ModelFacingContractTests
     [Fact]
     public void PrivateFunctionsAreNotIntroducedIntoTheForegroundOrChildCatalog()
     {
-        Assert.Equal(31, HarnessToolCatalog.All.Count);
+        Assert.Equal(32, HarnessToolCatalog.All.Count);
         Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name == GoalProgressSummary.Name || tool.Name.StartsWith("submit_", StringComparison.Ordinal));
         Assert.Equal(HarnessToolCatalog.All.Count - SubagentTools.ToolDefinitions.Count - 1, HarnessToolCatalog.ChildTools.Count);
         Assert.DoesNotContain(HarnessToolCatalog.ChildTools, tool => tool.Name == YieldUntilTool.Name);
