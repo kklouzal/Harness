@@ -727,7 +727,7 @@ public sealed class FileToolsTests : IDisposable
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
 
         var result = await FileTools.EditAsync(
-            new FileTools.EditFileArguments("edit.txt", "beta", "BÉTA", Sha(original)), _workspace);
+            new FileTools.EditFileArguments("edit.txt", [new("beta", "BÉTA")], Sha(original)), _workspace);
 
         var actual = await File.ReadAllBytesAsync(path);
         Assert.Equal(("success", "edited", "exact_revision", true),
@@ -774,7 +774,7 @@ public sealed class FileToolsTests : IDisposable
         var before = await File.ReadAllBytesAsync(Path("strict.txt"));
         var result = await FileTools.EditAsync(
             new FileTools.EditFileArguments(
-                "strict.txt", "target", "changed",
+                "strict.txt", [new("target", "changed")],
                 Sha(Encoding.UTF8.GetBytes("stale")), RequireSha256Match: true),
             _workspace);
 
@@ -882,7 +882,7 @@ public sealed class FileToolsTests : IDisposable
         var expectedHash = staleExpectedHash ? Sha(Encoding.UTF8.GetBytes("stale")) : Sha(before);
 
         var result = await FileTools.EditAsync(
-            new FileTools.EditFileArguments(relativePath, "target", "replacement", expectedHash),
+            new FileTools.EditFileArguments(relativePath, [new("target", "replacement")], expectedHash),
             _workspace,
             beforeRevalidation: () => File.WriteAllTextAsync(path, "external change", new UTF8Encoding(false)));
 
@@ -907,7 +907,7 @@ public sealed class FileToolsTests : IDisposable
         {
             var result = await FileTools.EditAsync(
                 new FileTools.EditFileArguments(
-                    "edit-link-race.txt", "target", "replacement", Sha(before)),
+                    "edit-link-race.txt", [new("target", "replacement")], Sha(before)),
                 _workspace,
                 beforeRevalidation: () =>
                 {
@@ -1141,7 +1141,7 @@ public sealed class FileToolsTests : IDisposable
 
         using var cancellation = new CancellationTokenSource();
         var editTask = FileTools.EditAsync(
-            new FileTools.EditFileArguments("cancelled-waiter.txt", "target", "changed", Sha(before)),
+            new FileTools.EditFileArguments("cancelled-waiter.txt", [new("target", "changed")], Sha(before)),
             _workspace,
             cancellation.Token);
         cancellation.Cancel();
@@ -1188,7 +1188,7 @@ public sealed class FileToolsTests : IDisposable
 
     private async Task<FileTools.EditFileResult> Edit(
         string path, string oldText, string newText, string expectedHash) => await FileTools.EditAsync(
-        new FileTools.EditFileArguments(path, oldText, newText, expectedHash), _workspace);
+        new FileTools.EditFileArguments(path, [new(oldText, newText)], expectedHash), _workspace);
 
     private async Task<FileTools.CreateFileResult> Create(
         string path, string content, string? expectedHash = null) => await FileTools.CreateAsync(

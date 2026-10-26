@@ -1,4 +1,4 @@
-import { Fragment, memo, type FormEvent, type ReactNode, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { Fragment, memo, type FormEvent, type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -13,7 +13,8 @@ import type { Attachment, ConversationCompaction, ToolExecution } from './appTyp
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
-import { ToolCallDetails } from './ToolCallDetails.tsx'
+import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
+import { fileToolDiff } from './fileToolDiff.ts'
 import { Icon } from './icons.tsx'
 
 const noSubscription = () => () => {}
@@ -526,6 +527,10 @@ function ToolBubble({ tool, groupOpen, outputLoader }: {
   }, [outputLoader, wanted])
   const output = tool.stdout !== undefined ? { stdout: tool.stdout, stderr: tool.stderr }
     : loaded?.status === 'loaded' ? loaded.value : null
+  const diff = useMemo(() => output?.stdout ? fileToolDiff(tool.providerToolName, output.stdout) : null,
+    [output?.stdout, tool.providerToolName])
+  const stdoutPre = (stdout: string) => <KeyboardScrollable as="pre" contentKey={stdout.length} label={stdoutLabel}>
+    <strong>{stdoutLabel}</strong>{'\n'}{stdout}</KeyboardScrollable>
 
   return (
     <article className="tool-bubble" aria-label={presentation.ariaLabel} aria-busy={wanted !== null && output === null
@@ -534,7 +539,10 @@ function ToolBubble({ tool, groupOpen, outputLoader }: {
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
         {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} />}
-        {output?.stdout && <KeyboardScrollable as="pre" contentKey={output.stdout.length} label={stdoutLabel}><strong>{stdoutLabel}</strong>{'\n'}{output.stdout}</KeyboardScrollable>}
+        {diff && <FileDiffView diff={diff} />}
+        {output?.stdout && (diff
+          ? <details className="tool-raw-result"><summary>Raw result</summary>{stdoutPre(output.stdout)}</details>
+          : stdoutPre(output.stdout))}
         {output?.stderr && <KeyboardScrollable as="pre" contentKey={output.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{output.stderr}</KeyboardScrollable>}
         {wanted !== null && output === null && (
           <LoadedContentStatus noun="output" retry={() => outputLoader?.retry(tool.id)} state={loaded} />

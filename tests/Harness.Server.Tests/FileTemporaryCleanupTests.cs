@@ -101,7 +101,7 @@ public sealed class FileTemporaryCleanupTests
             async Task Act()
             {
                 if (edit)
-                    _ = await FileTools.EditAsync(new("result.txt", "original", "changed",
+                    _ = await FileTools.EditAsync(new("result.txt", [new("original", "changed")],
                         Convert.ToHexString(SHA256.HashData(original)).ToLowerInvariant(), true),
                         workspace, cancellation.Token, ReplaceStagedArtifact);
                 else

@@ -2,6 +2,24 @@ import { useEffect, useState } from 'react'
 import { api } from './appApi.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 import { decodeToolCallDetail, type ToolCallDetail } from './toolCallDetails.ts'
+import type { FileDiff } from './fileToolDiff.ts'
+
+/** A file_edit/file_create result diff: one row per line with old/new numbers; +/- stay in the text. */
+export function FileDiffView({ diff }: { diff: FileDiff }) {
+  return <div className="file-diff">
+    <p className="file-diff-stat">
+      <span className="file-diff-added">+{diff.added}</span> <span className="file-diff-removed">−{diff.removed}</span>
+      {' '}lines{diff.truncated ? ' (diff truncated)' : ''}
+    </p>
+    <KeyboardScrollable as="div" className="file-diff-rows" contentKey={diff.lines.length} label="File diff">
+      {diff.lines.map((line, index) => <div key={index} className={`file-diff-row file-diff-${line.kind}`}>
+        <span className="file-diff-number" aria-hidden="true">{line.oldLine ?? ''}</span>
+        <span className="file-diff-number" aria-hidden="true">{line.newLine ?? ''}</span>
+        <code>{line.text}</code>
+      </div>)}
+    </KeyboardScrollable>
+  </div>
+}
 
 /** Mounted only inside an expanded tool row; arguments load after explicit expansion. */
 export function ToolCallDetails({ id }: { id: string }) {
