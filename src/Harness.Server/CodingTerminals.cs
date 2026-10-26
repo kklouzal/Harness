@@ -441,20 +441,19 @@ internal sealed class CodingTerminalService(
         lock (_gate) return _entries.Values.Where(predicate).ToArray();
     }
 
-    // A view is "open" exactly when it carries the runtime's session.
+    // A view is "open" exactly when it carries the runtime's session: a session read while the
+    // entry stopped being open (a close or failed cleanup meanwhile) is not attached.
     private CodingTerminalView View(Entry entry, InteractiveSessionSummary? session)
     {
         lock (_gate)
+        {
+            var open = entry.State == TerminalState.Open && session is not null;
             return new(entry.Id, CodingModes.Name(entry.Mode), entry.Mode == CodingMode.Plan,
-                entry.State switch
-                {
-                    TerminalState.Open when session is not null => "open",
-                    TerminalState.Starting or TerminalState.Open => "starting",
-                    _ => "unsettled"
-                },
-                entry.CreatedAt, entry.CleanupError, session is null ? null : new(session.SessionId, session.Status,
+                open ? "open" : entry.State is TerminalState.Starting or TerminalState.Open ? "starting" : "unsettled",
+                entry.CreatedAt, entry.CleanupError, open ? new(session!.SessionId, session.Status,
                     session.ExitCode, session.OutputBytes, session.Rows, session.Columns, session.StartedAt, session.CompletedAt,
-                    session.Error));
+                    session.Error) : null);
+        }
     }
 
     private void Notify(Entry entry) => broadcaster?.NotifyDurableStateChanged(entry.OwnerUserId, entry.ConversationId);

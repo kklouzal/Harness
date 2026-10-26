@@ -108,12 +108,28 @@ internal sealed class ManagedTerminalRuntime(WorkspaceSettings workspaces) : IEx
     public Task<InteractiveResult> ReadInteractiveAsync(Guid agentId, Guid runId, Guid sessionId, long offset, int waitSeconds,
         CancellationToken cancellationToken) => Sessions.ReadAsync(agentId, runId, sessionId, offset, waitSeconds, cancellationToken);
 
-    public Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId,
-        CancellationToken cancellationToken) => Task.FromResult(Sessions.List(agentId, runId));
+    /// <summary>When set, the next session listing is read and then held until this completes (ListHeld signals it).</summary>
+    internal TaskCompletionSource? HoldNextList;
+    internal TaskCompletionSource ListHeld { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    /// <summary>When set, scope closes fail with it (an unconfirmed cleanup).</summary>
+    internal Exception? CloseFailure;
+
+    public async Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(Guid agentId, Guid runId,
+        CancellationToken cancellationToken)
+    {
+        var sessions = Sessions.List(agentId, runId);
+        if (Interlocked.Exchange(ref HoldNextList, null) is { } hold)
+        {
+            ListHeld.TrySetResult();
+            await hold.Task.WaitAsync(cancellationToken);
+        }
+        return sessions;
+    }
 
     public async Task CloseInteractiveSessionsAsync(Guid agentId, Guid runId, CancellationToken cancellationToken)
     {
         Interlocked.Increment(ref ScopeCloses);
+        if (CloseFailure is { } failure) throw failure;
         var response = await ExecRuntimeHost.JoinScopeCleanupAsync(
             _scopes.CloseForegroundScopeAsync(agentId, runId, cancellationToken), Sessions.CloseRunAsync(agentId, runId));
         Assert.True(response.ForegroundSettlementConfirmed);
@@ -345,6 +361,35 @@ public sealed class CodingTerminalsPostgreSqlTests
         _ = project;
     }
 
+    // A listing that read the runtime's session while the terminal stopped being open (here its
+    // close became unsettled meanwhile) does not attach that session: it is present exactly while
+    // the state is open (docs/api.md).
+    [PostgreSqlFact]
+    public async Task ATerminalThatStoppedBeingOpenDuringItsListingCarriesNoSession()
+    {
+        await using var harness = await StartAsync("terminal-view");
+        var (_, _, conversation) = await ConversationAsync(harness);
+        var terminal = (await OpenAsync(harness, conversation)).GetProperty("id").GetGuid();
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        harness.Runtime.HoldNextList = release;
+        var listing = harness.Client.GetAsync($"/api/conversations/{conversation}/terminals", Token);
+        await harness.Runtime.ListHeld.Task.WaitAsync(TimeSpan.FromSeconds(30), Token);
+
+        harness.Runtime.CloseFailure = new IOException("cleanup not confirmed");
+        using (var close = await harness.Client.DeleteAsync($"/api/conversations/{conversation}/terminals/{terminal}", Token))
+            Assert.Equal(HttpStatusCode.ServiceUnavailable, close.StatusCode);
+        release.SetResult();
+        using var listed = await listing;
+        Assert.Equal(HttpStatusCode.OK, listed.StatusCode);
+        var view = Assert.Single((await Json(listed)).EnumerateArray());
+        Assert.Equal("unsettled", view.GetProperty("state").GetString());
+        Assert.Equal(JsonValueKind.Null, view.GetProperty("session").ValueKind);
+
+        harness.Runtime.CloseFailure = null;
+        using (var close = await harness.Client.DeleteAsync($"/api/conversations/{conversation}/terminals/{terminal}", Token))
+            Assert.Equal(HttpStatusCode.NoContent, close.StatusCode);
+    }
+
     [PostgreSqlFact]
     public async Task PlanSwitchClosesBuildTerminalsRewindsRefuseAndTerminalsFollowTheMode()
     {
@@ -359,6 +404,8 @@ public sealed class CodingTerminalsPostgreSqlTests
             Assert.Empty(body.GetProperty("runningJobs").EnumerateArray());
             Assert.Equal(build, Assert.Single(body.GetProperty("openTerminals").EnumerateArray()).GetGuid());
             Assert.Contains("Terminals of this conversation", body.GetProperty("error").GetString(), StringComparison.Ordinal);
+            // The message names the request field as the API spells it.
+            Assert.Contains("Retry with cancelRunning: true to close them", body.GetProperty("error").GetString(), StringComparison.Ordinal);
         }
         using (var checkpoints = await harness.Client.GetAsync($"/api/conversations/{conversation}/checkpoints", Token))
         {
