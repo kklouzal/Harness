@@ -29,8 +29,8 @@ export const MAX_DIFF_BYTES = 128 * 1024
 /** ProjectImport.MaximumSourcePathLength is enforced by the server; the UI bounds the field. */
 export const MAX_IMPORT_PATH_LENGTH = 1024
 /** CodingEndpoints quota bounds (1 MiB to 1 PiB). */
-export const MIN_SOFT_QUOTA_BYTES = 1024 * 1024
-export const MAX_SOFT_QUOTA_BYTES = 2 ** 50
+const MIN_SOFT_QUOTA_BYTES = 1024 * 1024
+const MAX_SOFT_QUOTA_BYTES = 2 ** 50
 
 const isId = (value: unknown): value is string => typeof value === 'string' && uuidPattern.test(value)
 const optionalId = (value: unknown): value is string | null => value === null || isId(value)
@@ -1046,7 +1046,7 @@ const terminalStates = ['starting', 'open', 'unsettled'] as const
 
 export type CodingTerminalEntry = { id: string; mode: CodingMode; createdAt: string; cleanupError: string | null }
 
-export function decodeTerminalEntry(value: unknown): CodingTerminalEntry {
+function decodeTerminalEntry(value: unknown): CodingTerminalEntry {
   if (!isRecord(value) || !isId(value.id) || !isOneOf(modes, value.mode) || !isTimestamp(value.createdAt)
     || !optionalText(value.cleanupError, 1000)) invalid('The terminal')
   return { id: value.id, mode: value.mode, createdAt: value.createdAt, cleanupError: value.cleanupError }

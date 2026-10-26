@@ -163,7 +163,7 @@ export const commandExecutionRequest = (invocation: SlashCommandInvocation, requ
 export type CommandNotice = { conversationId: string; tone: CommandTone; text: string; pending: boolean; sideQuestion?: string }
 
 /** The disposition of an answered side question (server SideQuestionCommands). */
-export const SIDE_ANSWER_DISPOSITION = 'side_answer'
+const SIDE_ANSWER_DISPOSITION = 'side_answer'
 
 /** The notice shown for a result's message; `turn` and `conversation` outcomes usually have none. */
 export function commandResultNotice(conversationId: string, result: CommandResult,
