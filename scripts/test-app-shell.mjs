@@ -2026,9 +2026,24 @@ try {
       await selectBinding('Edited room')
     })
     await check('native directory and member discovery supplement manual fields and create the selected binding', async () => {
+      // Opening the form focuses its first field in the next frame. Hold that frame until the user has
+      // moved on: the late focus must not pull typing back into Display name (an intermittent failure).
+      await page.evaluate(() => {
+        const held = []
+        window.__heldFrames = held
+        window.__nativeFrame = window.requestAnimationFrame
+        window.requestAnimationFrame = (callback) => { held.push(callback); return held.length }
+      })
       await page.getByRole('button', { name: 'Add binding', exact: true }).click()
       await page.getByLabel('Display name', { exact: true }).fill('New room')
+      await page.getByLabel('Server ID', { exact: true }).focus()
+      await page.evaluate(() => {
+        window.requestAnimationFrame = window.__nativeFrame
+        for (const callback of window.__heldFrames.splice(0)) callback(performance.now())
+      })
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Server ID', 'focus stays where the user moved it')
       await page.getByLabel('Server ID', { exact: true }).fill('server')
+      assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'New room')
       const directory = page.locator('.channel-directory-picker')
       try { await directory.getByRole('button', { name: 'Load channels', exact: true }).click() }
       catch (error) {
@@ -2111,7 +2126,9 @@ try {
       const savedModel = page.waitForResponse(response => response.request().method() === 'PUT'
         && new URL(response.url()).pathname === `/api/conversations/${alpha}/provider-selection`)
       await model.selectOption('secondary-model'); await savedModel
-      assert.equal(await model.inputValue(), 'secondary-model')
+      // The select is controlled by the saved selection, which applies once the page has read the PUT
+      // response (after waitForResponse resolves): wait for it rather than reading the pre-save value.
+      await page.waitForFunction(() => document.querySelector('#conversation-model')?.value === 'secondary-model')
       assert.equal(channels.bindings.find(binding => binding.id === uuid(802)).revision, before.revision)
       await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
       await selectBinding('Voice room')

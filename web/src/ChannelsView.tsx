@@ -168,6 +168,19 @@ const configurationPayload = (
   return Object.fromEntries(entries)
 }
 
+/**
+ * Focuses `target()` in the next frame (after the form it names has rendered) unless focus moved
+ * since this was asked: a person (or assistive technology) already typing elsewhere keeps their
+ * place instead of having keystrokes land in the field this deferred call picks.
+ */
+function focusNextFrame(target: () => HTMLElement | null | undefined) {
+  const from = document.activeElement
+  window.requestAnimationFrame(() => {
+    const current = document.activeElement
+    if (current === from || current === null || current === document.body) target()?.focus()
+  })
+}
+
 const credentialPayload = (
   fields: ChannelConfigurationField[],
   values: Record<string, string | boolean>,
@@ -644,10 +657,8 @@ export function ChannelSettings({
       if (consumeSubmittedDraft()) {
         if (accountsActiveRef.current) setSelectedAccountId(created.id)
         const focusGeneration = accountDraftGenerationRef.current
-        window.requestAnimationFrame(() => {
-          if (accountsActiveRef.current && accountDraftGenerationRef.current === focusGeneration)
-            document.getElementById('channel-account-toggle')?.focus()
-        })
+        focusNextFrame(() => accountsActiveRef.current && accountDraftGenerationRef.current === focusGeneration
+          ? document.getElementById('channel-account-toggle') : null)
       } else retainedNewerDraft = true
     }, draftPlugin.capabilityNames.includes('authentication')
       ? 'Channel account created. Configure authentication before enabling it.'
@@ -736,7 +747,7 @@ export function ChannelSettings({
       channelMode: startsAsVoice ? 'voice' : 'text',
     })
     setShowBindingForm(true)
-    window.requestAnimationFrame(() => document.getElementById('channel-binding-name')?.focus())
+    focusNextFrame(() => document.getElementById('channel-binding-name'))
   }
 
   function openEditBinding(binding: ChannelBinding) {
@@ -768,7 +779,7 @@ export function ChannelSettings({
       enabled: binding.enabled,
     })
     setShowBindingForm(true)
-    window.requestAnimationFrame(() => document.getElementById('channel-binding-name')?.focus())
+    focusNextFrame(() => document.getElementById('channel-binding-name'))
   }
 
   function closeBindingForm() {
@@ -779,9 +790,7 @@ export function ChannelSettings({
     setShowBindingForm(false)
     setBindingEditRevision(null)
     setSelectedBindingId((current) => current ?? bindings[0]?.id ?? null)
-    window.requestAnimationFrame(() => {
-      if (returnFocus?.isConnected) returnFocus.focus()
-    })
+    focusNextFrame(() => returnFocus?.isConnected ? returnFocus : null)
   }
 
   function setBindingConversationKind(conversationKind: 'direct' | 'group') {
@@ -992,9 +1001,7 @@ export function ChannelSettings({
   const toggleAccountForm = () => {
     const opening = !showAccountForm
     setShowAccountForm(opening)
-    window.requestAnimationFrame(() => document.getElementById(opening
-      ? 'channel-account-name'
-      : 'channel-account-toggle')?.focus())
+    focusNextFrame(() => document.getElementById(opening ? 'channel-account-name' : 'channel-account-toggle'))
   }
 
   const accountRail = <>
