@@ -105,7 +105,8 @@ internal sealed class CodingService(
     CodingConversationGates gates,
     ILogger<CodingService> logger,
     ExecJobStore? execJobs = null,
-    AssistantDeltaBroadcaster? broadcaster = null)
+    AssistantDeltaBroadcaster? broadcaster = null,
+    UpstreamService? upstream = null)
 {
     internal CodingStore Store => store;
     internal GitEngine Engine => engine;
@@ -124,10 +125,20 @@ internal sealed class CodingService(
 
     // Projects -------------------------------------------------------------------------------------
 
+    /// <summary>
+    /// Creates an empty project, one imported by copy (<paramref name="importAgentId"/>), or one
+    /// cloned from GitHub (<paramref name="cloneUrl"/>): the bare repository is initialized in the
+    /// sidecar, the upstream service fetches the default branch and saves the upstream, then HEAD
+    /// and the project's default branch and main commit follow the repository's default branch.
+    /// </summary>
     internal async Task<CodingProjectCreated> CreateProjectAsync(Guid ownerUserId, string name, string defaultBranch,
         Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, Guid? importAgentId, string? importPath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null)
     {
+        if (cloneUrl is not null && importAgentId is not null)
+            throw new ArgumentException("A project is either imported from a workspace or cloned from GitHub, not both.");
+        if (cloneUrl is not null && upstream is null)
+            throw new InvalidOperationException("Cloning from GitHub is unavailable in this server.");
         var setupAgent = importAgentId ?? defaultAgentId ?? await AnyAgentAsync(ownerUserId, cancellationToken)
             ?? throw new CodingConflictException("Create an agent before creating a coding project.");
         var project = await Store.InsertProjectAsync(ownerUserId, name, defaultBranch, defaultAgentId, defaultProviderId,
@@ -140,7 +151,18 @@ internal sealed class CodingService(
             string main;
             ProjectImport.Result? imported = null;
             IReadOnlyList<string> omitted = [];
-            if (importAgentId is { } agent)
+            if (cloneUrl is not null)
+            {
+                var cloned = await upstream!.CloneProjectAsync(ownerUserId, project.Id, cloneUrl, cloneToken, cancellationToken);
+                if (!CodingSchema.IsValidDefaultBranch(cloned.DefaultBranch))
+                    throw new ArgumentException(
+                        $"The repository's default branch '{TextBounds.BoundDiagnostic(cloned.DefaultBranch, 100)}' is not a simple branch name Harness supports as a project's default branch.");
+                var head = await engine.RunAsync(root, ["symbolic-ref", "HEAD", $"refs/heads/{cloned.DefaultBranch}"], token: cancellationToken);
+                if (head.Status != "succeeded") throw new GitOperationException("The cloned repository's HEAD could not be set.");
+                await Store.SetDefaultBranchAsync(project.Id, cloned.DefaultBranch, cancellationToken);
+                main = cloned.HeadCommit;
+            }
+            else if (importAgentId is { } agent)
             {
                 var importId = Guid.NewGuid();
                 await engine.AddOrphanWorktreeAsync(root, importId, defaultBranch, cancellationToken);
@@ -644,6 +666,20 @@ internal sealed class CodingService(
             allowRunningJobs: true, cancellationToken);
         Notify(ownerUserId, conversationId);
         return (changed, changedRevision);
+    }
+
+    /// <summary>
+    /// The branch tip when it moved since it was last handed to the upstream push queue, and
+    /// whether the move rewrote history (the old tip is no longer an ancestor).
+    /// </summary>
+    internal async Task<(string Tip, bool Rewritten)?> UnnotifiedTipAsync(CodingBranch branch, CancellationToken cancellationToken)
+    {
+        var tip = await engine.ResolveAsync(branch.BuildRoot, $"refs/heads/{branch.BranchName}", cancellationToken);
+        var notified = await Store.NotifiedTipAsync(branch.ConversationId, cancellationToken);
+        if (tip is null || tip == notified) return null;
+        var rewritten = notified is not null && (await engine.ResolveAsync(branch.BuildRoot, notified + "^{commit}", cancellationToken) is null
+                                                 || !await engine.IsAncestorAsync(branch.BuildRoot, notified, tip, cancellationToken));
+        return (tip, rewritten);
     }
 
     // Inspection and sync ---------------------------------------------------------------------------

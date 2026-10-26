@@ -6,7 +6,7 @@ using System.Text.Json.Nodes;
 /// guard and the git tools, and the turn commit at <c>CloseRunResourcesAsync</c>. Coding work
 /// never fails a run on git errors; only a missing worktree stops it (nothing may run elsewhere).
 /// </summary>
-internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHooks> logger)
+internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHooks> logger, UpstreamService? upstream = null)
 {
     internal CodingService Service { get; } = service;
 
@@ -34,6 +34,14 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
             var branch = await Service.Store.GetBranchAsync(claim.ConversationId, cancellationToken);
             if (branch is not { ConversationExists: true, WorktreeState: "present" }) return;
             await Service.CommitTurnAsync(Service.Worktree(branch), claim.OwnerUserId, claim.Id, cancellationToken);
+            // A new tip (turn commit, milestone, sync or rewind) updates an open pull request; the
+            // upstream service only queues the push.
+            if (upstream is not null && await Service.UnnotifiedTipAsync(branch, cancellationToken) is { } moved)
+            {
+                await upstream.UpdateAfterTurnCommitAsync(claim.OwnerUserId, branch.ProjectId, branch.ConversationId, moved.Tip,
+                    moved.Rewritten, cancellationToken);
+                await Service.Store.SetNotifiedTipAsync(branch.ConversationId, moved.Tip, cancellationToken);
+            }
         }
         catch (Exception failure)
         {

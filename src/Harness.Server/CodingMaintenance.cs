@@ -157,7 +157,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         var removed = 0;
         foreach (var branch in await Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
         {
-            if (branch.Status != "abandoned" || branch.WorktreeState == "removed") continue;
+            if (branch.Status is not ("abandoned" or "merged") || branch.WorktreeState == "removed") continue;
             if (await HasUnsettledJobsAsync(branch.ConversationId, cancellationToken)) continue;
             var tip = await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}", cancellationToken);
             await Engine.RemoveWorktreeAsync(project, branch.ConversationId, cancellationToken);
@@ -192,7 +192,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         var retired = 0;
         foreach (var branch in await Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
         {
-            if (branch.Status != "abandoned" || branch.WorktreeState != "removed") continue;
+            if (branch.Status is not ("abandoned" or "merged") || branch.WorktreeState != "removed") continue;
             if (await StatusChangedAtAsync(branch.ConversationId, cancellationToken) > now - RetentionAfterAbandon) continue;
             var refs = new List<string>();
             foreach (var prefix in new[] { "snapshots", "checkpoints", "safety" })

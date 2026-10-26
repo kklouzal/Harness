@@ -57,7 +57,7 @@ internal static partial class CodingSchema
             branch_name text NOT NULL CHECK (branch_name ~ '^harness/[a-z0-9][a-z0-9-]{0,62}$'),
             base_commit text NOT NULL CHECK (base_commit ~ '{{ShaPattern}}'),
             forked_from_checkpoint_id uuid,
-            status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'abandoned')),
+            status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'abandoned', 'merged')),
             worktree_state text NOT NULL CHECK (worktree_state IN ('pending', 'present', 'removed')),
             worktree_error text CHECK (worktree_error IS NULL OR char_length(worktree_error) <= {{MaximumDiagnosticMessageLength}}),
             status_changed_at timestamptz NOT NULL DEFAULT clock_timestamp(),
@@ -70,6 +70,21 @@ internal static partial class CodingSchema
             UNIQUE (conversation_id, owner_user_id)
         );
         CREATE INDEX IF NOT EXISTS project_branches_project_idx ON project_branches(project_id, created_at);
+        -- Upstream integration: a merged pull request settles the branch (merge_commit), and
+        -- notified_tip is the last branch tip handed to the upstream push queue.
+        ALTER TABLE project_branches ADD COLUMN IF NOT EXISTS merge_commit text
+            CHECK (merge_commit IS NULL OR merge_commit ~ '{{ShaPattern}}');
+        ALTER TABLE project_branches ADD COLUMN IF NOT EXISTS notified_tip text
+            CHECK (notified_tip IS NULL OR notified_tip ~ '{{ShaPattern}}');
+        DO $project_branch_status$ BEGIN
+            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'project_branches'::regclass
+                AND conname = 'project_branches_status_check'
+                AND pg_get_constraintdef(oid) NOT LIKE '%merged%') THEN
+                ALTER TABLE project_branches DROP CONSTRAINT project_branches_status_check;
+                ALTER TABLE project_branches ADD CONSTRAINT project_branches_status_check
+                    CHECK (status IN ('active', 'abandoned', 'merged'));
+            END IF;
+        END $project_branch_status$;
 
         CREATE TABLE IF NOT EXISTS coding_conversations (
             conversation_id uuid PRIMARY KEY,
@@ -192,6 +207,30 @@ internal static partial class CodingSchema
                     FOREIGN KEY (project_id) REFERENCES projects(id) ON DELETE CASCADE;
             END IF;
         END $deny_rules_project$;
+        """;
+
+    /// <summary>
+    /// Foreign keys from the upstream tables (UpstreamStore) to this module's rows; runs after both
+    /// schemas exist. Orphaned upstream rows (none in a consistent database) are removed first.
+    /// </summary>
+    internal const string UpstreamForeignKeysSql = """
+        DO $upstream_keys$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'project_upstreams'::regclass
+                AND conname = 'project_upstreams_project_fk') THEN
+                DELETE FROM project_upstreams u WHERE NOT EXISTS(SELECT 1 FROM projects p
+                    WHERE p.id = u.project_id AND p.owner_user_id = u.owner_user_id);
+                ALTER TABLE project_upstreams ADD CONSTRAINT project_upstreams_project_fk
+                    FOREIGN KEY (project_id, owner_user_id) REFERENCES projects(id, owner_user_id) ON DELETE CASCADE;
+            END IF;
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'project_pull_requests'::regclass
+                AND conname = 'project_pull_requests_branch_fk') THEN
+                DELETE FROM project_pull_requests r WHERE NOT EXISTS(SELECT 1 FROM project_branches b
+                    WHERE b.conversation_id = r.conversation_id AND b.owner_user_id = r.owner_user_id);
+                ALTER TABLE project_pull_requests ADD CONSTRAINT project_pull_requests_branch_fk
+                    FOREIGN KEY (conversation_id, owner_user_id) REFERENCES project_branches(conversation_id, owner_user_id)
+                    ON DELETE CASCADE;
+            END IF;
+        END $upstream_keys$;
         """;
 
     internal static bool IsValidDefaultBranch(string? name) =>
@@ -664,6 +703,35 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken)) branches.Add(ReadBranch(reader, 0));
         return branches;
+    }
+
+    internal async Task<string?> NotifiedTipAsync(Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT notified_tip FROM project_branches WHERE conversation_id = @id;", connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
+    internal async Task SetNotifiedTipAsync(Guid conversationId, string tip, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE project_branches SET notified_tip = @tip WHERE conversation_id = @id;", connection);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("tip", tip);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task SetDefaultBranchAsync(Guid projectId, string defaultBranch, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE projects SET default_branch = @branch WHERE id = @id AND state = 'creating';", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("branch", defaultBranch);
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     internal async Task SetWorktreeStateAsync(Guid conversationId, string state, string? error, CancellationToken cancellationToken)

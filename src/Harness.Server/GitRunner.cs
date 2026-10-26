@@ -199,7 +199,6 @@ internal static class GitRunner
         // The sidecar endpoint validated the request (GitRunRequest.Validate).
         if (root.Policy is null)
             throw new InvalidOperationException("Git execution requires a sandbox policy root.");
-        var stopwatch = Stopwatch.StartNew();
         using var localOwner = processOwner is null ? new FileProcessOwner() : null;
         var owner = processOwner ?? localOwner!;
         // The process owner keeps this Process for settlement retries after
@@ -209,8 +208,27 @@ internal static class GitRunner
         process.StartInfo = ExecSandbox.BuildGitStartInfo(root.WorkingDirectory, BuildArguments(request.Arguments),
             root.Policy, useTrustedLauncher, proofPath);
         ApplyEnvironment(process.StartInfo, root, request.Environment);
+        return await RunPreparedAsync(process, owner, request.Stdin, request.TimeoutSeconds, useTrustedLauncher,
+            cancellationToken);
+    }
+
+    /// <summary>
+    /// Bounded, cancellable execution of a git process whose start information (sandbox, argv and
+    /// environment) the caller built and whose owner it prepared. Shared by the sidecar runner and
+    /// the server's credentialed network runner (<see cref="UpstreamGitRunner"/>): one capture,
+    /// timeout, termination and settlement policy for every Harness-run git process.
+    /// </summary>
+    internal static async Task<GitRunResult> RunPreparedAsync(
+        Process process,
+        FileProcessOwner owner,
+        byte[]? stdinBytes,
+        int timeoutSeconds,
+        bool useTrustedLauncher,
+        CancellationToken cancellationToken)
+    {
+        var stopwatch = Stopwatch.StartNew();
         using var readerShutdown = new CancellationTokenSource();
-        using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(request.TimeoutSeconds));
+        using var timeoutSource = new CancellationTokenSource(TimeSpan.FromSeconds(timeoutSeconds));
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
         cancellationToken.ThrowIfCancellationRequested();
         owner.Starting();
@@ -229,7 +247,7 @@ internal static class GitRunner
         {
             stdoutTask = stdout.DrainAsync(process.StandardOutput.BaseStream, readerShutdown.Token);
             stderrTask = stderr.DrainAsync(process.StandardError.BaseStream, readerShutdown.Token);
-            stdinTask = WriteInputAsync(process.StandardInput.BaseStream, request.Stdin, linked.Token);
+            stdinTask = WriteInputAsync(process.StandardInput.BaseStream, stdinBytes, linked.Token);
             await process.WaitForExitAsync(linked.Token);
             if (useTrustedLauncher && !owner.ConfirmSettlement())
             {
@@ -249,7 +267,7 @@ internal static class GitRunner
         {
             await ExecTool.TerminateExecutionAsync(process, processGroupId, useTrustedLauncher);
             await ExecTool.FinishReadersBestEffortAsync(process, readerShutdown, stdoutTask, stderrTask);
-            return Result("timed_out", null, $"Git exceeded its {request.TimeoutSeconds}-second timeout and was stopped.");
+            return Result("timed_out", null, $"Git exceeded its {timeoutSeconds}-second timeout and was stopped.");
         }
         catch (OperationCanceledException)
         {

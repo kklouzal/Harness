@@ -1,6 +1,6 @@
 # Coding projects
 
-A **project** is a git repository that Harness owns for the user on the workspace volume. Each **coding conversation** in a project works on its own branch in its own git worktree; the agent's workspace root is that worktree. Harness records checkpoints while the agent works, commits each turn to the branch, and lets the user (or the agent) restore files to any checkpoint. Merging into the default branch happens only through pull requests (a later phase); nothing in Harness merges into or commits to it. Source: [`CodingStore.cs`](../src/Harness.Server/CodingStore.cs), [`CodingService.cs`](../src/Harness.Server/CodingService.cs), [`GitEngine.cs`](../src/Harness.Server/GitEngine.cs), [`CodingRunHooks.cs`](../src/Harness.Server/CodingRunHooks.cs), [`GitTools.cs`](../src/Harness.Server/GitTools.cs), [`CodingOverlay.cs`](../src/Harness.Server/CodingOverlay.cs), [`CodingMaintenance.cs`](../src/Harness.Server/CodingMaintenance.cs).
+A **project** is a git repository that Harness owns for the user on the workspace volume. Each **coding conversation** in a project works on its own branch in its own git worktree; the agent's workspace root is that worktree. Harness records checkpoints while the agent works, commits each turn to the branch, and lets the user (or the agent) restore files to any checkpoint. Merging into the default branch happens only through GitHub pull requests; nothing in Harness merges into or commits to it. Source: [`CodingStore.cs`](../src/Harness.Server/CodingStore.cs), [`CodingService.cs`](../src/Harness.Server/CodingService.cs), [`GitEngine.cs`](../src/Harness.Server/GitEngine.cs), [`CodingRunHooks.cs`](../src/Harness.Server/CodingRunHooks.cs), [`GitTools.cs`](../src/Harness.Server/GitTools.cs), [`CodingOverlay.cs`](../src/Harness.Server/CodingOverlay.cs), [`CodingMaintenance.cs`](../src/Harness.Server/CodingMaintenance.cs).
 
 ## Layout and git execution
 
@@ -69,16 +69,20 @@ A mode change is refused while the conversation has a queued or running turn (th
 
 | Task | Interval | Effect |
 |---|---|---|
-| `reconcile` | hourly | A branch whose conversation no longer exists (deleted, or its agent deleted) becomes `abandoned`: after its background jobs settle, its worktree is removed and the branch moved to `refs/harness/archive/<conversation>`. Worktree directories that no branch owns are removed. |
-| `retention` | daily | 30 days after abandonment, the branch's snapshot, checkpoint, safety and archive refs are deleted and its checkpoints marked unavailable. |
+| `reconcile` | hourly | A branch whose conversation no longer exists (deleted, or its agent deleted) becomes `abandoned`; for abandoned and merged branches, after their background jobs settle, the worktree is removed and the branch moved to `refs/harness/archive/<conversation>`. Worktree directories that no branch owns are removed. |
+| `retention` | daily | 30 days after abandonment or merge, the branch's snapshot, checkpoint, safety and archive refs are deleted and its checkpoints marked unavailable. |
 | `pack` | daily, or after 200 snapshots | `git gc --prune=2.weeks.ago`. |
 | `reclaim` | daily | In worktrees idle for 14 days, ignored content of `node_modules`, `.venv`, `bin`, `obj`, `build`, `target`, `dist` and `__pycache__` directories is deleted (`git clean -ffdX`): only files the project's ignore rules declare, never tracked files; branch and history stay. |
 | `measure` | every 6 hours | History, worktree, dependency-directory and cache bytes (allocated blocks, links not followed); a `storage_warning` when the project exceeds its soft quota (default 10 GiB) or the workspace disk has less than 10% free. |
 
 Projects whose creation never finished (a restart during setup) are removed after an hour. Phase 2 storage is the workspace disk only (`storageKind: local`).
 
+## Upstream and pull requests
+
+A project can have a GitHub upstream ([GitHub upstream](upstream.md)); the projects module is its directory (`CodingUpstreamDirectory`). `POST /api/projects` with `clone: { url, token? }` creates a project from a GitHub repository: the bare repository is initialized in the sidecar, the upstream service fetches the default branch into local main and saves the upstream, then `HEAD`, the project's default branch and its recorded main commit follow the repository (a default branch name outside the project name rules is refused). When a run settles and its branch tip moved since it was last handed over (a turn commit, milestone, sync or rewind), Harness calls `UpdateAfterTurnCommitAsync` with `rewritten` true when the previously handed-over tip is no longer an ancestor; the upstream service only queues the push for an open pull request. A merged pull request marks the branch `merged` and schedules reconciliation, which removes its worktree and archives the branch like an abandoned one (retention then applies); a fast-forwarded local main updates the recorded main commit the invariant guard checks.
+
 ## Not in this phase
 
-Upstream remotes, pushing and pull requests, NFS/SMB storage, Cloak coding bindings and the Coding UI are separate slices. Until pull requests exist, a local project's branches are browsable, diffable and restorable, but have no route into the default branch inside Harness.
+NFS/SMB storage, Cloak coding bindings and the Coding UI are separate slices. A local-only project's branches are browsable, diffable and restorable, but have no route into the default branch inside Harness.
 
 [Documentation index](README.md)

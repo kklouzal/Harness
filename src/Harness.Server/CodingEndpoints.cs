@@ -36,8 +36,11 @@ internal static class CodingEndpoints
 
     internal sealed record ImportRequest(Guid? AgentId, string? Path);
 
+    internal sealed record CloneRequest(string? Url, string? Token);
+
     internal sealed record CreateProjectRequest(string? Name, string? DefaultBranch, Guid? DefaultAgentId, Guid? DefaultProviderId,
-        string? DefaultModel, ImportRequest? Import);
+        string? DefaultModel, ImportRequest? Import,
+        [property: System.Text.Json.Serialization.JsonPropertyName("clone")] CloneRequest? CloneSource = null);
 
     internal sealed record UpdateProjectRequest(long? Revision, string? Name, Guid? DefaultAgentId, Guid? DefaultProviderId,
         string? DefaultModel, long? SoftQuotaBytes);
@@ -59,6 +62,10 @@ internal static class CodingEndpoints
         catch (ProjectImport.ImportException exception) { return Invalid(exception.Message); }
         catch (ArgumentException exception) { return Invalid(exception.Message); }
         catch (GitOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+        catch (UpstreamException exception)
+        {
+            return Results.Json(new { error = exception.Message, code = exception.Code }, statusCode: UpstreamApi.Status(exception.Code));
+        }
     }
 
     // Projects -------------------------------------------------------------------------------------
@@ -119,8 +126,11 @@ internal static class CodingEndpoints
             path = ProjectImport.NormalizeSourcePath(import.Path);
             if (path is null) return Invalid("import.path must be a relative directory inside the agent workspace (no '..').");
         }
+        if (request.CloneSource is { } clone && (request.Import is not null || string.IsNullOrWhiteSpace(clone.Url)))
+            return Invalid("clone needs url (https://github.com/OWNER/REPOSITORY) and excludes import.");
         var created = await service.CreateProjectAsync(identity.User.Id, name, branch, request.DefaultAgentId,
-            request.DefaultProviderId, model, request.Import?.AgentId, path, cancellationToken);
+            request.DefaultProviderId, model, request.Import?.AgentId, path, cancellationToken,
+            request.CloneSource?.Url, request.CloneSource?.Token);
         return Results.Created($"/api/projects/{created.Project.Id}", new
         {
             project = ToResponse(created.Project),
