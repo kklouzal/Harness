@@ -33,6 +33,18 @@ the share at the project path:
   The helper refuses to mount over a project directory that already has local content.
 - Renames between the share and local storage fail with `EXDEV`; temporary files must be created
   in the directory they are published into (the existing stores already do so).
+- **Workspace layout.** `mount.nfs`, `mount.cifs` and `umount` resolve the target by path, as
+  root, in a separate process, so no directory on that path may be one the workspace user could
+  rename or replace by a symbolic link between the helper's checks and the mount (that would mount
+  a share over a directory of the helper's root filesystem). The workspace root and `projects` are
+  therefore `root:1654` mode `1770`: uid 1654 still creates and removes its own entries (agent
+  workspaces, local projects), but the sticky bit stops it from renaming or removing anything root
+  owns. The helper sets both on its open descriptors at start (the server's init container sets the
+  same on the workspace root), and every mount or unmount re-checks them and refuses with
+  `workspace_unsafe` (503) otherwise. Mount points are root-owned directories the helper created:
+  an empty project directory it did not prepare (for example one uid 1654 created) is removed and
+  created again instead of adopted, and ownership and mode are set on an open descriptor, never
+  through a path.
 
 ## Components
 
@@ -187,6 +199,12 @@ opening files of a project.
 
 The monitor (`ProjectStorageMonitor`) lists ready remote projects from the projects store every
 probe interval, remounts them after restarts and node reboots, and force-detaches a silent share.
+A failure of one project (an unreadable credential, settings that no longer validate, a helper
+refusal) makes that project offline with its reason and backoff, never the whole pass. A project
+whose mount point is being removed (deletion, failed setup) is not remounted by a pass that listed
+it earlier; if it still exists two minutes later (its deletion was refused), monitoring resumes.
+Concurrent availability checks of one project share a single helper probe, and a probe the helper
+reports as still running leaves the last known state in place.
 
 ## Failure contract
 

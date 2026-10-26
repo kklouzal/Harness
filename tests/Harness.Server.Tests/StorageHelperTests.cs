@@ -29,8 +29,9 @@ public sealed class StorageHelperTests : IDisposable
 
     public StorageHelperTests()
     {
-        Directory.CreateDirectory(Path.Combine(_root, "workspaces", "projects"));
+        Directory.CreateDirectory(Path.Combine(_root, "workspaces"));
         Directory.CreateDirectory(Path.Combine(_root, "credentials"));
+        WorkspaceLayout.Secure(Options); // As the helper does at start; creates projects.
         _credentials = new CredentialFiles(Path.Combine(_root, "credentials"), requireRootOwnedTmpfs: false);
         _mounts = new FakeMounts(Options);
     }
@@ -46,9 +47,13 @@ public sealed class StorageHelperTests : IDisposable
         "/fake/mount.nfs", "/fake/mount.cifs", "/fake/umount", "/fake/stat", "/fake/setpriv")
     {
         GuardUserId = (int)Native.EffectiveUserId,
-        GuardGroupId = (int)Native.EffectiveUserId,
+        GuardGroupId = (int)Native.EffectiveGroupId,
+        WorkspaceGroupId = (int)Native.EffectiveGroupId,
         GuardMode = UnixFileMode.UserRead | UnixFileMode.UserExecute
     };
+
+    private const UnixFileMode SharedMode = UnixFileMode.StickyBit | UnixFileMode.UserRead | UnixFileMode.UserWrite
+        | UnixFileMode.UserExecute | UnixFileMode.GroupRead | UnixFileMode.GroupWrite | UnixFileMode.GroupExecute;
 
     private string Target => Options.Target(_project);
 
@@ -94,7 +99,6 @@ public sealed class StorageHelperTests : IDisposable
         CredentialFiles.Remove(path);
         Assert.False(File.Exists(path));
 
-        Assert.Throws<RemoteStorageValidationException>(() => reopened.Write(new SmbCredential("harness", "two\nlines")));
         Assert.Empty(Directory.EnumerateFileSystemEntries(_credentials.Directory));
 
         var link = Path.Combine(_root, "credential-link");
@@ -174,6 +178,10 @@ public sealed class StorageHelperTests : IDisposable
         };
         await Assert.ThrowsAsync<OperationCanceledException>(() =>
             manager.MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken));
+        // A credential that could add lines to the file is refused before any file is written.
+        var injected = await Assert.ThrowsAsync<RemoteStorageValidationException>(() => manager.MountAsync(_project,
+            SmbRequest() with { Credential = new("harness", "two\nlines") }, TestContext.Current.CancellationToken));
+        Assert.Equal("credential.password", injected.Field);
 
         Assert.Equal(4, seen.Distinct().Count());
         Assert.All(seen, file => Assert.False(File.Exists(file)));
@@ -195,9 +203,121 @@ public sealed class StorageHelperTests : IDisposable
         var file = await Assert.ThrowsAsync<StorageOperationException>(() =>
             manager.MountAsync(other, NfsRequest(), TestContext.Current.CancellationToken));
         Assert.Equal(StorageHelperProtocol.MountConflict, file.Code);
+        var linked = Guid.NewGuid();
+        var elsewhere = Directory.CreateDirectory(Path.Combine(_root, "elsewhere")).FullName;
+        var elsewhereMode = File.GetUnixFileMode(elsewhere);
+        Directory.CreateSymbolicLink(Options.Target(linked), elsewhere);
+        var link = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(linked, NfsRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.MountConflict, link.Code);
+        Assert.Equal(elsewhereMode, File.GetUnixFileMode(elsewhere)); // Nothing is changed through a link.
         Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
         await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
             manager.MountAsync(_project, new(new("nfs", "nas.lan,soft", Export: "/x"), null), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task StartSecuresTheLayoutAndMountsAndUnmountsRefuseOneThatLostIt()
+    {
+        Assert.Equal(SharedMode, File.GetUnixFileMode(Options.WorkspaceRoot));
+        Assert.Equal(SharedMode, File.GetUnixFileMode(Options.ProjectsDirectory));
+        var manager = Manager();
+
+        // For example a server init step from an older manifest handing projects back to uid 1654.
+        File.SetUnixFileMode(Options.ProjectsDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var mount = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, mount.Code);
+        Assert.Equal(503, mount.Status);
+        var unmount = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.UnmountAsync(_project, force: true, removeMountPoint: true, TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, unmount.Code);
+        Assert.Empty(_mounts.Calls);
+        Assert.False(Directory.Exists(Target));
+
+        WorkspaceLayout.Secure(Options);
+        Assert.True((await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken)).Mounted);
+    }
+
+    [Fact]
+    public void StartRefusesALinkedProjectsDirectory()
+    {
+        var root = Directory.CreateDirectory(Path.Combine(_root, "linked-workspaces")).FullName;
+        Directory.CreateSymbolicLink(Path.Combine(root, "projects"), Directory.CreateDirectory(Path.Combine(_root, "target")).FullName);
+        var refused = Assert.Throws<StorageOperationException>(() => WorkspaceLayout.Secure(Options with { WorkspaceRoot = root }));
+        Assert.Equal(StorageHelperProtocol.WorkspaceUnsafe, refused.Code);
+        Assert.Throws<InvalidOperationException>(() =>
+            WorkspaceLayout.Secure(Options with { WorkspaceRoot = Path.Combine(_root, "linked-root") })); // Missing root.
+    }
+
+    [Fact]
+    public async Task AnEmptyMountPointTheHelperDidNotPrepareIsReplacedNotAdopted()
+    {
+        // Created by the workspace user (here: another mode), which could otherwise rename it away
+        // between the helper's check and the mount and leave a symbolic link in its place.
+        Directory.CreateDirectory(Target);
+        File.SetUnixFileMode(Target, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        // An open descriptor keeps the planted directory's inode (and number) alive after removal.
+        using var planted = Native.OpenDirectory(null, Target);
+        var manager = Manager();
+        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        var prepared = Native.TryGetMetadata(Target)!.Value;
+        Assert.Equal(0u, Native.GetMetadata(planted).LinkCount);
+        Assert.False(Native.GetMetadata(planted).SameObject(prepared));
+        Assert.Equal((uint)Options.GuardMode, prepared.Permissions);
+
+        // The helper's own unmounted mount point is reused.
+        await manager.UnmountAsync(_project, force: false, removeMountPoint: false, TestContext.Current.CancellationToken);
+        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        Assert.True(prepared.SameObject(Native.TryGetMetadata(Target)!.Value));
+    }
+
+    [Fact]
+    public async Task AFailedCredentialRemovalAfterAMountDetachesTheShareAndFails()
+    {
+        var directoryMode = File.GetUnixFileMode(_credentials.Directory);
+        _mounts.OnCifs = (_, _) =>
+        {
+            File.SetUnixFileMode(_credentials.Directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            return FakeMounts.Ok();
+        };
+        try
+        {
+            var failed = await Assert.ThrowsAsync<StorageOperationException>(() =>
+                Manager().MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken));
+            Assert.Equal(StorageHelperProtocol.MountFailed, failed.Code);
+            Assert.Contains("credential file could not be removed", failed.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("w0rd", failed.Message, StringComparison.Ordinal);
+            Assert.Empty(_mounts.Read());
+            Assert.Equal(["/fake/umount", "-i", "-c", "-f", "-l", Target], _mounts.Calls[^1]);
+        }
+        finally
+        {
+            File.SetUnixFileMode(_credentials.Directory, directoryMode);
+            foreach (var file in Directory.EnumerateFiles(_credentials.Directory)) File.Delete(file);
+        }
+    }
+
+    [Fact]
+    public async Task EveryLingeringChildKeepsTheProjectFencedUntilAllExit()
+    {
+        var manager = Manager();
+        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        var probe = new TaskCompletionSource();
+        var detach = new TaskCompletionSource();
+        _mounts.OnStat = () => new(null, true, false, "", "", 5_000, probe.Task);
+        await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken);
+        // Unmounts are allowed while fenced (they are what releases a stalled share).
+        _mounts.OnUmount = () => new(null, true, false, "", "", 10_000, detach.Task);
+        await manager.UnmountAsync(_project, force: true, removeMountPoint: false, TestContext.Current.CancellationToken);
+        _mounts.OnStat = null;
+        _mounts.OnUmount = null;
+
+        detach.SetResult();
+        Assert.Equal(StorageHelperProtocol.OperationBlocked, (await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken))).Code);
+        probe.SetResult();
+        Assert.True((await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken)).Mounted);
     }
 
     [Fact]
@@ -531,6 +651,7 @@ public sealed class StorageHelperTests : IDisposable
         internal Func<string[], ChildProcessResult>? OnNfs;
         internal Func<string[], string, ChildProcessResult>? OnCifs;
         internal Func<ChildProcessResult>? OnStat;
+        internal Func<ChildProcessResult>? OnUmount;
         internal bool Busy;
         internal string? CompatibilityOutput;
 
@@ -560,7 +681,7 @@ public sealed class StorageHelperTests : IDisposable
                 case "umount":
                     var mountPoint = call[^1];
                     if (Busy && !call.Contains("-l")) result = new(32, false, true, "", "umount: target is busy.", 2);
-                    else { _table.TryRemove(mountPoint, out _); result = Ok(); }
+                    else { _table.TryRemove(mountPoint, out _); result = OnUmount?.Invoke() ?? Ok(); }
                     break;
                 case "stat":
                     result = OnStat?.Invoke() ?? Ok("6969");

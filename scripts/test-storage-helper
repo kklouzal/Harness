@@ -132,6 +132,29 @@ check 'invalid server is refused with its field' test "$(status_of "$response") 
 response=$(api POST "/v1/mounts/$(uuid)" "$(nfs_request / '["soft"]')")
 check 'soft NFS is refused' test "$(status_of "$response") $(field "$response" .field)" = '400 options'
 
+echo "== workspace layout (no rename can redirect a mount)"
+# The fixture starts with the server-created 1654:1654 0750 layout; the helper takes it over.
+check 'the workspace root is 1770 root:1654' test "$(stat -c '%a %u:%g' "$workspaces")" = '1770 0:1654'
+check 'projects is 1770 root:1654' test "$(stat -c '%a %u:%g' "$workspaces/projects")" = '1770 0:1654'
+check 'uid 1654 cannot rename projects' bash -c "! docker exec $run-exec mv /workspaces/projects /workspaces/moved 2>/dev/null"
+check 'uid 1654 still creates and removes its own entries' consumer \
+    "mkdir /workspaces/own /workspaces/projects/own && rmdir /workspaces/projects/own /workspaces/own"
+planted=$(uuid)
+consumer "mkdir /workspaces/projects/$planted"
+response=$(api POST "/v1/mounts/$planted" "$(nfs_request /)")
+check 'a mount point uid 1654 created is replaced, not adopted' test "$(status_of "$response")" = 200
+api DELETE "/v1/mounts/$planted" >/dev/null
+check 'the unmounted mount point is root-owned mode 0000' test "$(stat -c '%a %u' "$workspaces/projects/$planted")" = '0 0'
+check 'uid 1654 cannot rename or remove the mount point' bash -c \
+    "! docker exec $run-exec mv /workspaces/projects/$planted /workspaces/projects/x 2>/dev/null && ! docker exec $run-exec rmdir /workspaces/projects/$planted 2>/dev/null"
+linked=$(uuid)
+consumer "ln -s /usr/sbin /workspaces/projects/$linked"
+response=$(api POST "/v1/mounts/$linked" "$(nfs_request /)")
+check 'a symbolic link at a mount point is refused' test "$(status_of "$response") $(field "$response" .error)" = '409 mount_conflict'
+consumer "rm /workspaces/projects/$linked"
+response=$(api DELETE "/v1/mounts/$planted?removeMountPoint=true")
+check 'the helper removes its mount point' test "$(field "$response" .mountPointRemoved)" = true
+
 echo "== NFS v4.2"
 p1=$(uuid)
 response=$(api POST "/v1/mounts/$p1" "$(nfs_request /)")

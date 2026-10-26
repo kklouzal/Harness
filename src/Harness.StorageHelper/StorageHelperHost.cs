@@ -52,7 +52,8 @@ internal static class StorageHelperHost
         Native.SetUmask(0x7); // 007
 
         var options = new StorageHelperOptions(workspaceRoot, credentialDirectory);
-        PrepareWorkspace(options);
+        // The workspace root is the host's /srv/harness/workspaces (Bidirectional propagation).
+        WorkspaceLayout.Secure(options);
         var token = PublishControlFiles(socketPath, tokenPath, RemoteStorageValidation.WorkspaceGid);
         var credentials = new CredentialFiles(credentialDirectory, requireRootOwnedTmpfs: true);
         await using var app = Build(options, new BoundedChildProcessRunner(TimeSpan.FromSeconds(2)), MountTable.Read,
@@ -139,25 +140,6 @@ internal static class StorageHelperHost
         if (string.IsNullOrEmpty(value) || !Path.IsPathFullyQualified(value) || value == "/")
             throw new InvalidOperationException($"{variable} must be an absolute path.");
         return Path.TrimEndingDirectorySeparator(Path.GetFullPath(value));
-    }
-
-    // The workspace root is the host's /srv/harness/workspaces (Bidirectional propagation); the
-    // projects directory belongs to the workspace user, as the server and sidecar create it.
-    private static void PrepareWorkspace(StorageHelperOptions options)
-    {
-        if (Native.TryGetMetadata(options.WorkspaceRoot) is not { IsDirectory: true })
-            throw new InvalidOperationException($"Workspace root {options.WorkspaceRoot} must be an existing directory, not a link.");
-        switch (Native.TryGetMetadata(options.ProjectsDirectory))
-        {
-            case null:
-                Native.MakeDirectory(options.ProjectsDirectory, 0x1e8); // 0750
-                Native.ChangeOwner(options.ProjectsDirectory, RemoteStorageValidation.WorkspaceUid, RemoteStorageValidation.WorkspaceGid);
-                break;
-            case { IsDirectory: true }:
-                break;
-            default:
-                throw new InvalidOperationException($"{options.ProjectsDirectory} must be a directory, not a link or file.");
-        }
     }
 
     // Control directory 0750 root:<client group>; token 0640 root:<client group>, replaced
