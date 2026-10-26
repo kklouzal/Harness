@@ -57,6 +57,7 @@ services:
       Embeddings__RequestTimeoutSeconds: ${HARNESS_EMBEDDINGS_TIMEOUT_SECONDS:-120}
       WebSearch__StatePath: /var/lib/harness/web-search
       Workspaces__RootPath: /var/lib/harness/workspaces
+      Tools__RootPath: /var/lib/harness/tools
       ExecutionRuntime__SocketPath: /run/harness-exec/runtime.sock
       ExecutionRuntime__TokenPath: /run/harness-exec/token
       CODEX_HOME: /var/lib/harness/codex
@@ -75,6 +76,7 @@ services:
       - claude-data:/var/lib/harness/claude
       - channel-data:/var/lib/harness/channels
       - web-search-data:/var/lib/harness/web-search
+      - tools-data:/var/lib/harness/tools
       - exec-control:/run/harness-exec
     tmpfs:
       - /tmp:size=1073741824,mode=1777
@@ -136,8 +138,12 @@ services:
         chown 0:1654 /run/harness-exec/token
         chmod 0640 /run/harness-exec/token
         install -d -m 0700 -o 1654 -g 1654 /run/harness-exec/tmp
+        # Language packs: written by the server, mounted read-only into the sidecar.
+        chown 1654:1654 /tools
+        chmod 0755 /tools
     volumes:
       - workspace-data:/workspaces
+      - tools-data:/tools
       - exec-control:/run/harness-exec
     read_only: true
     user: "0:0"
@@ -163,6 +169,7 @@ services:
       TMPDIR: /run/harness-exec/tmp
     volumes:
       - workspace-data:/workspaces
+      - tools-data:/opt/harness-tools:ro
       - exec-control:/run/harness-exec
     read_only: true
     shm_size: 1gb
@@ -205,4 +212,5 @@ volumes:
   claude-data:
   channel-data:
   web-search-data:
+  tools-data:
   exec-control:

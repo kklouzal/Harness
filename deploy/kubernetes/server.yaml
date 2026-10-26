@@ -55,6 +55,8 @@ spec:
               chmod 0700 /var/lib/harness/channels
               chown 1654:1654 /var/lib/harness/web-search
               chmod 0700 /var/lib/harness/web-search
+              chown 1654:1654 /var/lib/harness/tools
+              chmod 0755 /var/lib/harness/tools
               chown 0:1654 /run/harness-exec
               chmod 0770 /run/harness-exec
               umask 0027
@@ -97,6 +99,8 @@ spec:
               mountPath: /var/lib/harness/channels
             - name: web-search-state
               mountPath: /var/lib/harness/web-search
+            - name: tools
+              mountPath: /var/lib/harness/tools
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
@@ -223,6 +227,8 @@ spec:
               value: /var/lib/harness/web-search
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
+            - name: Tools__RootPath
+              value: /var/lib/harness/tools
             - name: ExecutionRuntime__SocketPath
               value: /run/harness-exec/runtime.sock
             - name: ExecutionRuntime__TokenPath
@@ -296,6 +302,8 @@ spec:
               mountPath: /var/lib/harness/channels
             - name: web-search-state
               mountPath: /var/lib/harness/web-search
+            - name: tools
+              mountPath: /var/lib/harness/tools
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
@@ -373,6 +381,10 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /workspaces
+            # Language packs; /opt is read/execute inside the command sandbox.
+            - name: tools
+              mountPath: /opt/harness-tools
+              readOnly: true
             - name: exec-control
               mountPath: /run/harness-exec
             - name: execution-temporary-files
@@ -399,6 +411,9 @@ spec:
         - name: web-search-state
           persistentVolumeClaim:
             claimName: harness-web-search-state
+        - name: tools
+          persistentVolumeClaim:
+            claimName: harness-tools
         - name: temporary-files
           emptyDir:
             medium: Memory

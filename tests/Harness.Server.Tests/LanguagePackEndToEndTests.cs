@@ -230,7 +230,7 @@ public sealed class LanguagePackEndToEndTests
     }
 
     [Fact]
-    public async Task CSharpLanguageServerAndDotnetFormatReportAndResolveRealProblems()
+    public async Task CSharpLanguageServerAndCSharpierReportAndResolveRealProblems()
     {
         // CoreCLR needs /proc, which the managed fallback sandbox does not grant (the image's launcher
         // grants it read-only); scripts/test-language-runtime.mjs runs this pack in the execution image.

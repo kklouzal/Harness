@@ -267,3 +267,53 @@ spec:
   storageClassName: ""
   volumeMode: Filesystem
   volumeName: harness-claude-home
+
+---
+# Language packs (docs/language-packs.md): written by the server, mounted
+# read-only into the execution sidecar at /opt/harness-tools.
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: harness-tools
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+spec:
+  capacity:
+    storage: 10Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+  hostPath:
+    path: /srv/harness/tools
+    type: DirectoryOrCreate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - k8s-cp-01
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-tools
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: ""
+  volumeMode: Filesystem
+  volumeName: harness-tools

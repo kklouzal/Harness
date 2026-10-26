@@ -53,7 +53,6 @@ internal sealed class LanguageSession
     internal DateTimeOffset StartedAt { get; private set; }
     internal DateTimeOffset LastUsed { get; private set; }
     internal bool InUse { get { lock (_gate) return _users > 0; } }
-    internal long? ResidentBytes { get { lock (_gate) return _resident; } }
 
     internal void Acquire() { lock (_gate) { _users++; LastUsed = _time.GetUtcNow(); } }
 
@@ -202,6 +201,15 @@ internal sealed class LanguageSession
         }
         lock (_gate) _resident = measured ? total : null;
         return null;
+    }
+
+    /// <summary>Current resident memory of every server process, or null while none runs.</summary>
+    internal long? MeasureResidentBytes()
+    {
+        List<LanguageServerInstance> instances;
+        lock (_gate) instances = _instances;
+        var sizes = instances.Select(instance => instance.ResidentBytes()).Where(size => size is not null).ToArray();
+        return sizes.Length == 0 ? null : sizes.Sum(size => size!.Value);
     }
 
     internal async Task FailAsync(string reason)

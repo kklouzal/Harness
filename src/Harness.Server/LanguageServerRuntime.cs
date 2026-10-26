@@ -307,7 +307,9 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         while (true)
         {
             var sessions = _sessions.Values.ToArray();
-            var resident = sessions.Sum(session => session.ResidentBytes ?? Budget(session.Pack));
+            // Measured now: housekeeping samples are up to an interval old, and an unmeasured
+            // (still starting) session counts at its full limits.
+            var resident = sessions.Sum(session => session.MeasureResidentBytes() ?? Budget(session.Pack));
             if (sessions.Length < _options.MaximumSessions && resident + needed <= _options.MemoryBudgetBytes) return;
             var victim = sessions.Where(session => !session.InUse).OrderBy(session => session.LastUsed).FirstOrDefault();
             if (victim is null)
