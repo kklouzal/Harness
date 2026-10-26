@@ -223,6 +223,16 @@ public sealed class McpClientIntegrationTests
 
 internal static class TestWait
 {
+    internal static async Task UntilAsync(Func<Task<bool>> condition, int timeoutMilliseconds = 10_000)
+    {
+        var deadline = Environment.TickCount64 + timeoutMilliseconds;
+        while (!await condition())
+        {
+            if (Environment.TickCount64 > deadline) throw new TimeoutException("The condition was not reached.");
+            await Task.Delay(50);
+        }
+    }
+
     internal static async Task UntilAsync(Func<bool> condition, int timeoutMilliseconds = 10_000)
     {
         var deadline = Environment.TickCount64 + timeoutMilliseconds;

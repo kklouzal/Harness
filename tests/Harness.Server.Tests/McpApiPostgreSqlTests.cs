@@ -1,0 +1,312 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// The MCP API through the real application against in-process MCP servers: registry, write-only
+// credentials, pinning and review, selection materialization and locking, /mcp, and every response
+// checked against the web's wire contract (McpWireContract).
+public sealed class McpApiPostgreSqlTests
+{
+    private static DatabaseApplicationFactory Factory(string connectionString, CurrentUser owner) =>
+        new(connectionString, owner, configureServices: services =>
+        {
+            services.RemoveAll<CredentialProtector>();
+            services.AddSingleton(new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
+        });
+
+    private static async Task<JsonElement> JsonAsync(HttpResponseMessage response, HttpStatusCode expected)
+    {
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(expected == response.StatusCode, $"{(int)response.StatusCode}: {body}");
+        return body.Length == 0 ? default : JsonDocument.Parse(body).RootElement.Clone();
+    }
+
+    private static async Task<(CurrentUser Owner, string ConnectionString)> OwnerAsync(string name)
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        return (await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(connectionString,
+            $"mcp-{name}-{Guid.NewGuid():N}", "MCP")), connectionString);
+    }
+
+    private static JsonElement ToolNamed(JsonElement[] tools, string name) => tools.Single(tool => tool.GetProperty("name").GetString() == name);
+
+    [PostgreSqlFact]
+    public async Task RegistryCredentialsPinningAndReviewMatchTheWireContract()
+    {
+        var (owner, connectionString) = await OwnerAsync("registry");
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025, instructions: "Search first.");
+        var longName = new string('l', 80);
+        reference.Tools =
+        [
+            McpReferenceServer.Tool("search", readOnly: true),
+            McpReferenceServer.Tool("a.b"),
+            McpReferenceServer.Tool("a_b"),
+            McpReferenceServer.Tool(longName),
+            McpReferenceServer.Tool("broken", """{"type":"object","properties":{"x":{"$ref":"https://example.test/s.json"}}}""")
+        ];
+        const string token = "tok-secret-123456";
+        try
+        {
+            await using var factory = Factory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var body = new
+            {
+                name = "ref", url = reference.Url.AbsoluteUri, transport = "auto", authKind = "bearer", allowPrivateNetwork = true,
+                trustAnnotations = true, defaultEnabled = false, connectTimeoutSeconds = 10, callTimeoutSeconds = 60,
+                resultModelBytes = 32_768, credential = new { action = "replace", token }
+            };
+            using var createdResponse = await client.PostAsJsonAsync("/api/mcp/servers", body);
+            var createdText = await createdResponse.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.Created, createdResponse.StatusCode);
+            Assert.DoesNotContain(token, createdText, StringComparison.Ordinal);
+            var created = JsonDocument.Parse(createdText).RootElement;
+            McpWireContract.Server(created);
+            Assert.Equal((true, 0), (created.GetProperty("credential").GetProperty("configured").GetBoolean(),
+                created.GetProperty("credential").GetProperty("headerNames").GetArrayLength()));
+            Assert.Equal(JsonValueKind.Null, created.GetProperty("status").ValueKind);
+            var id = created.GetProperty("id").GetGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("SELECT ciphertext FROM mcp_credentials WHERE server_id=@id", connection);
+                command.Parameters.AddWithValue("id", id);
+                var ciphertext = (byte[])(await command.ExecuteScalarAsync())!;
+                Assert.Equal(-1, ciphertext.AsSpan().IndexOf(Encoding.ASCII.GetBytes(token)));
+            }
+
+            McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", body), HttpStatusCode.Conflict));
+            foreach (var (invalid, field) in new (object Body, string? Field)[]
+            {
+                (body with { url = reference.Url.AbsoluteUri, allowPrivateNetwork = false, name = "plain" }, "url"),
+                (body with { name = "Bad_Name" }, "name"),
+                (body with { name = "other", credential = new { action = "replace", token = "has space" } }, "credential.token"),
+                (body with { name = "other", callTimeoutSeconds = 901 }, "callTimeoutSeconds"),
+                (new { name = "other", url = "https://mcp.example/", bogus = true }, "bogus"),
+                (new { name = "other", url = "https://mcp.example/", authKind = "headers", credential = new { action = "replace", headers = new Dictionary<string, string> { ["Host"] = "x" } } }, "credential.headers")
+            })
+                McpWireContract.BadRequest(await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", invalid), HttpStatusCode.BadRequest), field);
+            McpWireContract.BadRequest(await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}",
+                new { expectedRevision = 1, url = reference.Url.AbsoluteUri }), HttpStatusCode.BadRequest), "credential");
+            McpWireContract.Conflict(await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}",
+                new { expectedRevision = 7, credential = new { action = "keep" } }), HttpStatusCode.Conflict));
+            McpWireContract.BadRequest(await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}",
+                new { expectedRevision = 1, name = "renamed", credential = new { action = "keep" } }), HttpStatusCode.BadRequest), "name");
+
+            // Test connects now: status, era, server info, instructions and the pinned tools.
+            McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/test",
+                new { expectedRevision = 9 }), HttpStatusCode.Conflict));
+            var tested = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/test", new { expectedRevision = 1 }), HttpStatusCode.OK);
+            McpWireContract.ConnectionResult(tested, id);
+            var server = tested.GetProperty("server");
+            Assert.Equal(("connected", "2025-11-25", "reference-November2025", "Search first."),
+                (server.GetProperty("status").GetString(), server.GetProperty("protocolEra").GetString(),
+                 server.GetProperty("serverInfo").GetProperty("name").GetString(), server.GetProperty("instructions").GetString()));
+            Assert.Contains(reference.RequestHeaders, headers => headers.Authorization.ToString() == "Bearer " + token);
+            var tools = tested.GetProperty("tools").EnumerateArray().ToArray();
+            Assert.True(ToolNamed(tools, "search").GetProperty("readOnly").GetBoolean()); // trusted readOnlyHint
+            var collision = new[] { ToolNamed(tools, "a.b"), ToolNamed(tools, "a_b") };
+            Assert.Single(collision, tool => tool.GetProperty("schemaError").ValueKind == JsonValueKind.Null);
+            Assert.Contains("Name collision", collision.Single(tool => tool.GetProperty("schemaError").ValueKind != JsonValueKind.Null)
+                .GetProperty("schemaError").GetString(), StringComparison.Ordinal);
+            var bounded = ToolNamed(tools, longName).GetProperty("harnessName").GetString()!;
+            Assert.Equal(50, bounded.Length);
+            var broken = ToolNamed(tools, "broken");
+            Assert.Contains("remote reference", broken.GetProperty("schemaError").GetString(), StringComparison.Ordinal);
+            Assert.Equal("https://example.test/s.json",
+                broken.GetProperty("inputSchema").GetProperty("properties").GetProperty("x").GetProperty("$ref").GetString());
+            Assert.All(tools, tool => Assert.False(tool.GetProperty("defaultEnabled").GetBoolean()));
+
+            // A changed definition is held for review; the pinned one stays.
+            reference.Tools = [McpReferenceServer.Tool("search", description: "Version two.", readOnly: true), .. reference.Tools.Skip(1)];
+            var refreshed = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/refresh",
+                new { expectedRevision = 1 }), HttpStatusCode.OK);
+            McpWireContract.ConnectionResult(refreshed, id);
+            var search = ToolNamed(refreshed.GetProperty("tools").EnumerateArray().ToArray(), "search");
+            Assert.Equal("Tool search.", search.GetProperty("description").GetString());
+            Assert.Equal("Version two.", search.GetProperty("pendingDefinition").GetProperty("description").GetString());
+            var reviewed = search.GetProperty("pendingSha256").GetString()!;
+            reference.Tools = [McpReferenceServer.Tool("search", description: "Version three.", readOnly: true), .. reference.Tools.Skip(1)];
+            await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/refresh", new { expectedRevision = 1 }), HttpStatusCode.OK);
+            // The pending definition changed after it was reviewed: the old review cannot approve it.
+            McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/tools/search/approve",
+                new { pendingSha256 = reviewed }), HttpStatusCode.Conflict));
+            var current = ToolNamed(McpWireContract.ToolList(await JsonAsync(await client.GetAsync($"/api/mcp/servers/{id}/tools"),
+                HttpStatusCode.OK)), "search").GetProperty("pendingSha256").GetString();
+            var approved = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/tools/search/approve",
+                new { pendingSha256 = current }), HttpStatusCode.OK);
+            McpWireContract.Tool(approved);
+            Assert.Equal(("Version three.", JsonValueKind.Null), (approved.GetProperty("description").GetString(),
+                approved.GetProperty("pendingDefinition").ValueKind));
+            McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/tools/search/approve",
+                new { pendingSha256 = current }), HttpStatusCode.Conflict));
+
+            // Removed tools stay listed with removedAt; toggles return the tool.
+            reference.Tools = reference.Tools.Where(tool => tool.Name != "a_b").ToArray();
+            var removed = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/refresh", new { expectedRevision = 1 }), HttpStatusCode.OK);
+            Assert.NotEqual(JsonValueKind.Null, ToolNamed(removed.GetProperty("tools").EnumerateArray().ToArray(), "a_b")
+                .GetProperty("removedAt").ValueKind);
+            var toggled = await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}/tools/{Uri.EscapeDataString("a.b")}",
+                new { defaultEnabled = true }), HttpStatusCode.OK);
+            McpWireContract.Tool(toggled);
+            Assert.True(toggled.GetProperty("defaultEnabled").GetBoolean());
+
+            // A legacy session's list-change notification queues the review without a manual refresh.
+            reference.Tools = [.. reference.Tools, McpReferenceServer.Tool("added_later")];
+            await reference.NotifyToolsChangedAsync();
+            await TestWait.UntilAsync(async () => (await client.GetStringAsync($"/api/mcp/servers/{id}/tools")).Contains("added_later"));
+
+            // Credentials change only by action; switching to none removes them.
+            var none = await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}", new
+            {
+                expectedRevision = 1, url = reference.Url.AbsoluteUri, authKind = "none", credential = new { action = "remove" }
+            }), HttpStatusCode.OK);
+            McpWireContract.Server(none);
+            Assert.False(none.GetProperty("credential").GetProperty("configured").GetBoolean());
+            var headers = await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}", new
+            {
+                expectedRevision = 2, authKind = "headers",
+                credential = new { action = "replace", headers = new Dictionary<string, string> { ["X-Api-Key"] = "header-secret-1" } }
+            }), HttpStatusCode.OK);
+            McpWireContract.Server(headers);
+            Assert.Equal("X-Api-Key", Assert.Single(headers.GetProperty("credential").GetProperty("headerNames").EnumerateArray()).GetString());
+            Assert.DoesNotContain("header-secret-1", headers.GetRawText(), StringComparison.Ordinal);
+            McpWireContract.ServerList(await JsonAsync(await client.GetAsync("/api/mcp/servers"), HttpStatusCode.OK));
+
+            // An unreachable server reports a failure through the same shape.
+            var downBody = new { name = "down", url = "http://127.0.0.1:9/mcp", allowPrivateNetwork = true, connectTimeoutSeconds = 2 };
+            var down = await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", downBody), HttpStatusCode.Created);
+            var failed = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{down.GetProperty("id").GetGuid()}/test",
+                new { expectedRevision = 1 }), HttpStatusCode.OK);
+            McpWireContract.ConnectionResult(failed, down.GetProperty("id").GetGuid());
+            Assert.Equal("failed", failed.GetProperty("server").GetProperty("status").GetString());
+            Assert.False(string.IsNullOrEmpty(failed.GetProperty("server").GetProperty("lastError").GetString()));
+
+            McpWireContract.Conflict(await JsonAsync(await client.DeleteAsync($"/api/mcp/servers/{id}?expectedRevision=1"), HttpStatusCode.Conflict));
+            await JsonAsync(await client.DeleteAsync($"/api/mcp/servers/{id}?expectedRevision=3"), HttpStatusCode.NoContent);
+            await JsonAsync(await client.GetAsync($"/api/mcp/servers/{id}"), HttpStatusCode.NotFound);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task SelectionsMaterializeFromDefaultsAtCreationAndLockDuringWork()
+    {
+        var (owner, connectionString) = await OwnerAsync("selection");
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.July2026);
+        reference.Tools = [McpReferenceServer.Tool("echo"), McpReferenceServer.Tool("other")];
+        try
+        {
+            await using var factory = Factory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var existing = await PostgresTestSupport.CreateConversation(client);
+            var server = await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", new
+            {
+                name = "ref", url = reference.Url.AbsoluteUri, allowPrivateNetwork = true, defaultEnabled = true
+            }), HttpStatusCode.Created);
+            var id = server.GetProperty("id").GetGuid();
+            await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/test", new { expectedRevision = 1 }), HttpStatusCode.OK);
+            await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}/tools/echo", new { defaultEnabled = true }), HttpStatusCode.OK);
+
+            async Task<JsonElement> SelectionAsync(Guid conversation)
+            {
+                var view = await JsonAsync(await client.GetAsync($"/api/conversations/{conversation}/mcp"), HttpStatusCode.OK);
+                McpWireContract.Selection(view);
+                return view;
+            }
+            (bool Server, bool Echo, bool Other) Enabled(JsonElement view)
+            {
+                var entry = Assert.Single(view.GetProperty("servers").EnumerateArray());
+                var tools = entry.GetProperty("tools").EnumerateArray().ToDictionary(tool => tool.GetProperty("name").GetString()!,
+                    tool => tool.GetProperty("enabled").GetBoolean());
+                return (entry.GetProperty("enabled").GetBoolean(), tools["echo"], tools["other"]);
+            }
+
+            // Web creation path: materialized from the defaults.
+            var created = await PostgresTestSupport.CreateConversation(client);
+            var createdView = await SelectionAsync(created.Id);
+            Assert.Equal((true, true, false), Enabled(createdView));
+            Assert.Equal(1, createdView.GetProperty("totals").GetProperty("enabledTools").GetInt32());
+            Assert.False(createdView.GetProperty("readOnly").GetBoolean());
+            // A conversation that existed before the server: nothing is on.
+            Assert.Equal((false, false, false), Enabled(await SelectionAsync(existing.Id)));
+            // Any other creation path (channel routing, cron, projects) inserts the row the same way.
+            var raw = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var insert = new NpgsqlCommand(
+                    "INSERT INTO conversations(id, owner_user_id, agent_id, title) VALUES(@id, @owner, @agent, 'Raw')", connection);
+                insert.Parameters.AddWithValue("id", raw);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                insert.Parameters.AddWithValue("agent", created.AgentId);
+                await insert.ExecuteNonQueryAsync();
+            }
+            Assert.Equal((true, true, false), Enabled(await SelectionAsync(raw)));
+            // The /new command path.
+            var fresh = await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{created.Id}/commands",
+                new { name = "new", arguments = (string?)null, requestId = Guid.NewGuid().ToString() }), HttpStatusCode.Created);
+            Assert.Equal((true, true, false), Enabled(await SelectionAsync(fresh.GetProperty("conversation").GetProperty("id").GetGuid())));
+            // Later default changes never touch existing conversations.
+            await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}", new
+            {
+                expectedRevision = 1, defaultEnabled = false, credential = new { action = "keep" }
+            }), HttpStatusCode.OK);
+            Assert.Equal((true, true, false), Enabled(await SelectionAsync(created.Id)));
+            Assert.Equal((false, false, false), Enabled(await SelectionAsync((await PostgresTestSupport.CreateConversation(client)).Id)));
+
+            // Partial updates; unknown tools name the field.
+            var updated = await JsonAsync(await client.PutAsJsonAsync($"/api/conversations/{existing.Id}/mcp", new
+            {
+                servers = new[] { new { serverId = id, enabled = true, tools = new[] { new { name = "echo", enabled = true } } } }
+            }), HttpStatusCode.OK);
+            McpWireContract.Selection(updated);
+            Assert.Equal((true, true, false), Enabled(updated));
+            McpWireContract.BadRequest(await JsonAsync(await client.PutAsJsonAsync($"/api/conversations/{existing.Id}/mcp", new
+            {
+                servers = new[] { new { serverId = id, enabled = true, tools = new[] { new { name = "missing", enabled = true } } } }
+            }), HttpStatusCode.BadRequest), "servers");
+            McpWireContract.BadRequest(await JsonAsync(await client.PutAsJsonAsync($"/api/conversations/{existing.Id}/mcp", new
+            {
+                servers = new[] { new { serverId = "x" } }
+            }), HttpStatusCode.BadRequest), "servers[0].serverId");
+
+            // /mcp: list, switch, reply shape.
+            var listed = await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{existing.Id}/commands",
+                new { name = "mcp", arguments = (string?)null, requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK);
+            Assert.Equal("mcp", listed.GetProperty("command").GetString());
+            Assert.Contains("ref — on", listed.GetProperty("message").GetString(), StringComparison.Ordinal);
+            var switched = await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{existing.Id}/commands",
+                new { name = "mcp", arguments = "tool ref other on", requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK);
+            Assert.Equal("mcp", switched.GetProperty("command").GetString());
+            Assert.Equal((true, true, true), Enabled(await SelectionAsync(existing.Id)));
+
+            // Queued work locks the selection for the API and /mcp alike.
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var queue = new NpgsqlCommand(
+                    "INSERT INTO runs(id, owner_user_id, conversation_id, status) VALUES(gen_random_uuid(), @owner, @conversation, 'queued')", connection);
+                queue.Parameters.AddWithValue("owner", owner.Id);
+                queue.Parameters.AddWithValue("conversation", existing.Id);
+                await queue.ExecuteNonQueryAsync();
+            }
+            McpWireContract.Conflict(await JsonAsync(await client.PutAsJsonAsync($"/api/conversations/{existing.Id}/mcp", new
+            {
+                servers = new[] { new { serverId = id, enabled = false } }
+            }), HttpStatusCode.Conflict));
+            var refused = await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{existing.Id}/commands",
+                new { name = "mcp", arguments = "off ref", requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK);
+            Assert.Equal("mcp_conversation_busy", refused.GetProperty("disposition").GetString());
+            Assert.Equal((true, true, true), Enabled(await SelectionAsync(existing.Id)));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+}

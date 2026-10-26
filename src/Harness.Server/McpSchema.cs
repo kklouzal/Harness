@@ -61,6 +61,9 @@ internal static class McpSchema
             output_schema jsonb,
             annotations jsonb CHECK (annotations IS NULL OR jsonb_typeof(annotations)='object'),
             definition_sha256 text NOT NULL CHECK (definition_sha256 ~ '^[0-9a-f]{64}$'),
+            -- The pinned definition as the server advertised it (what the owner reviews); the columns
+            -- above are what Harness derives from it and advertises.
+            pinned_definition jsonb NOT NULL CHECK (jsonb_typeof(pinned_definition)='object'),
             pending_definition jsonb CHECK (pending_definition IS NULL OR jsonb_typeof(pending_definition)='object'),
             pending_sha256 text CHECK (pending_sha256 IS NULL OR pending_sha256 ~ '^[0-9a-f]{64}$'),
             default_enabled boolean NOT NULL DEFAULT false,

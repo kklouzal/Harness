@@ -40,48 +40,29 @@ internal static class McpEndpoints
         app.MapDelete("/api/mcp/servers/{id:guid}", async (Guid id, long? expectedRevision, HttpContext context,
             CurrentIdentity identity, McpStore store, McpConnectionManager connections, CancellationToken token) => await HandleAsync(context, async () =>
             {
-                if (expectedRevision is <= 0) throw Invalid("expectedRevision must be positive when supplied.");
+                if (expectedRevision is <= 0) throw Invalid("expectedRevision", "expectedRevision must be positive when supplied.");
                 var deleted = await store.DeleteServerAsync(identity.User.Id, id, expectedRevision, token);
                 if (deleted is null) return ServerNotFound();
                 if (deleted == false) throw new McpException("revision_conflict", "The MCP server changed. Reload it before deleting.");
                 await connections.InvalidateAsync(identity.User.Id, id);
                 return Results.NoContent();
             }));
+        // Test and refresh answer with the server's resulting status, also when the connection fails.
         app.MapPost("/api/mcp/servers/{id:guid}/test", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             McpConnectionManager connections, CancellationToken token) => await HandleAsync(context, async () =>
             {
-                var config = await store.GetConfigAsync(identity.User.Id, id, token) ?? throw NotFound();
-                try
-                {
-                    var (session, tools) = await connections.TestAsync(config, token);
-                    return Results.Ok(new
-                    {
-                        status = McpStatus.Connected,
-                        error = (string?)null,
-                        protocolEra = session.ProtocolVersion,
-                        serverInfo = session.ServerInfo,
-                        instructions = McpStore.BoundInstructions(session.Instructions),
-                        tools = (await store.ListToolsAsync(identity.User.Id, id, token) ?? []).Where(tool => tool.RemovedAt is null).Select(ToolJson),
-                        advertisedCount = tools.Count
-                    });
-                }
-                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict"))
-                {
-                    var (status, error) = connections.Status(config, McpStatus.Error, failure.Message);
-                    return Results.Ok(new { status, error, protocolEra = (string?)null, serverInfo = (object?)null,
-                        instructions = (string?)null, tools = Array.Empty<object>(), advertisedCount = 0 });
-                }
+                var config = await RevisionAsync(context, store, identity.User.Id, id, token);
+                try { await connections.TestAsync(config, token); }
+                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { }
+                return await ConnectionResultAsync(store, connections, identity.User.Id, id, token);
             }));
         app.MapPost("/api/mcp/servers/{id:guid}/refresh", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             McpConnectionManager connections, CancellationToken token) => await HandleAsync(context, async () =>
             {
-                var config = await store.GetConfigAsync(identity.User.Id, id, token) ?? throw NotFound();
-                var outcome = await connections.RefreshAsync(config, token);
-                return Results.Ok(new
-                {
-                    added = outcome.Added, changed = outcome.Changed, removed = outcome.Removed, diagnostics = outcome.Diagnostics,
-                    tools = (await store.ListToolsAsync(identity.User.Id, id, token) ?? []).Select(ToolJson)
-                });
+                var config = await RevisionAsync(context, store, identity.User.Id, id, token);
+                try { await connections.RefreshAsync(config, token); }
+                catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { }
+                return await ConnectionResultAsync(store, connections, identity.User.Id, id, token);
             }));
         app.MapGet("/api/mcp/servers/{id:guid}/tools", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
             CancellationToken token) => await HandleAsync(context, async () =>
@@ -98,7 +79,14 @@ internal static class McpEndpoints
             }));
         app.MapPost("/api/mcp/servers/{id:guid}/tools/{toolName}/approve", async (Guid id, string toolName, HttpContext context,
             CurrentIdentity identity, McpStore store, CancellationToken token) => await HandleAsync(context, async () =>
-                await store.ApproveToolAsync(identity.User.Id, id, toolName, token) is { } tool ? Results.Ok(ToolJson(tool)) : ToolNotFound()));
+            {
+                using var body = await ReadBodyAsync(context, token);
+                Fields(body.RootElement, ["pendingSha256"]);
+                var expected = NullableString(body.RootElement, "pendingSha256") is { Length: 64 } sha && sha.All(char.IsAsciiHexDigit)
+                    ? sha : throw McpException.InvalidField("pendingSha256", "pendingSha256 must be the reviewed pending definition's SHA-256.");
+                return await store.ApproveToolAsync(identity.User.Id, id, toolName, expected, token) is { } tool
+                    ? Results.Ok(ToolJson(tool)) : ToolNotFound();
+            }));
         app.MapGet("/api/conversations/{id:guid}/mcp", async (Guid id, HttpContext context, CurrentIdentity identity,
             McpSelectionStore selections, McpConnectionManager connections, McpStore store, CancellationToken token) =>
             await HandleAsync(context, async () =>
@@ -116,6 +104,30 @@ internal static class McpEndpoints
                 broadcaster.NotifyDurableStateChanged(identity.User.Id, id);
                 return Results.Ok(SelectionJson(view));
             }));
+    }
+
+    private static async Task<McpServerConfig> RevisionAsync(HttpContext context, McpStore store, Guid owner, Guid id,
+        CancellationToken token)
+    {
+        using var body = await ReadBodyAsync(context, token);
+        Fields(body.RootElement, ["expectedRevision"]);
+        if (!body.RootElement.TryGetProperty("expectedRevision", out var revision) || revision.ValueKind != JsonValueKind.Number
+            || !revision.TryGetInt64(out var expected) || expected <= 0)
+            throw McpException.InvalidField("expectedRevision", "expectedRevision is required.");
+        var config = await store.GetConfigAsync(owner, id, token) ?? throw NotFound();
+        return config.Revision == expected ? config
+            : throw new McpException("revision_conflict", "The MCP server changed. Reload it before testing or refreshing.");
+    }
+
+    private static async Task<IResult> ConnectionResultAsync(McpStore store, McpConnectionManager connections, Guid owner, Guid id,
+        CancellationToken token)
+    {
+        var server = await store.GetServerAsync(owner, id, token) ?? throw NotFound();
+        return Results.Ok(new
+        {
+            server = ServerJson(server, connections),
+            tools = (await store.ListToolsAsync(owner, id, token) ?? []).Select(ToolJson)
+        });
     }
 
     internal static async Task<Func<McpServerConfig, (string Status, string? Error)>> StatusLookupAsync(McpStore store,
@@ -136,79 +148,95 @@ internal static class McpEndpoints
             url = server.Config.Url.AbsoluteUri,
             transport = server.Config.Transport,
             authKind = server.Config.AuthKind,
+            // Write-only: whether one is stored and, for static headers, their names (never values).
+            credential = new
+            {
+                configured = server.Credential.Configured,
+                headerNames = server.Credential.Configured && server.Config.AuthKind == McpAuthKinds.Headers
+                    ? server.Credential.HeaderNames : []
+            },
             allowPrivateNetwork = server.Config.AllowPrivateNetwork,
             trustAnnotations = server.Config.TrustAnnotations,
             defaultEnabled = server.Config.DefaultEnabled,
             connectTimeoutSeconds = server.Config.ConnectTimeoutSeconds,
             callTimeoutSeconds = server.Config.CallTimeoutSeconds,
             resultModelBytes = server.Config.ResultModelBytes,
-            credential = new { configured = server.Credential.Configured, headerNames = server.Credential.HeaderNames, hasToken = server.Credential.HasToken },
-            status,
+            status = McpStatus.Wire(status),
             lastError = error,
             lastCheckedAt = server.LastCheckedAt,
             protocolEra = server.Config.ProtocolEra,
-            serverInfo = server.ServerInfo,
+            serverInfo = ServerInfoJson(server.ServerInfo),
             instructions = server.Instructions,
-            toolCount = server.ToolCount,
-            pendingCount = server.PendingCount,
-            defaultEnabledToolCount = server.DefaultEnabledToolCount,
             revision = server.Config.Revision,
             createdAt = server.CreatedAt,
             updatedAt = server.UpdatedAt
         };
     }
 
-    internal static object ToolJson(McpStore.ToolRow tool) => new
+    // MCP Implementation: name and version required, title optional; bounded for display.
+    private static object? ServerInfoJson(JsonElement? info)
     {
-        name = tool.Name,
-        harnessName = tool.HarnessName,
-        title = tool.Title,
-        description = tool.Description,
-        inputSchema = tool.InputSchema,
-        outputSchema = tool.OutputSchema,
-        annotations = tool.Annotations,
-        definitionSha256 = tool.DefinitionSha256,
-        defaultEnabled = tool.DefaultEnabled,
-        readOnly = tool.ReadOnly,
-        schemaError = tool.SchemaError,
-        tokenEstimate = tool.TokenEstimate,
-        pending = tool.PendingDefinition is { } pending ? PendingJson(pending, tool.PendingSha256!) : null,
-        firstSeenAt = tool.FirstSeenAt,
-        lastSeenAt = tool.LastSeenAt,
-        removedAt = tool.RemovedAt
-    };
+        if (info is not { ValueKind: JsonValueKind.Object } value) return null;
+        string? Text(string name) => value.TryGetProperty(name, out var field) && field.ValueKind == JsonValueKind.String
+            && field.GetString() is { Length: > 0 } text ? TextBounds.Ellipsize(text, 256) : null;
+        return Text("name") is { } serverName && Text("version") is { } version
+            ? new { name = serverName, version, title = Text("title") } : null;
+    }
 
-    // The raw changed definition awaiting approval, and whether it could be advertised.
-    private static object PendingJson(JsonElement pending, string sha)
+    /// <summary>
+    /// A tool's pinned definition as the server advertised it (what the owner reviews and what a
+    /// pending change is compared with), with what Harness derived for advertising: the model-facing
+    /// name, the schema diagnostic and the token estimate.
+    /// </summary>
+    internal static object ToolJson(McpStore.ToolRow tool)
     {
-        var tool = McpAdvertisedTool.FromDefinition(pending);
+        var pinned = McpAdvertisedTool.FromDefinition(tool.Pinned);
         return new
         {
-            sha256 = sha,
-            title = tool.Title,
-            description = tool.Description,
-            inputSchema = tool.InputSchema,
-            outputSchema = tool.OutputSchema,
-            annotations = tool.Annotations,
-            schemaError = McpSchemaNormalizer.Normalize(tool.InputSchema).Error
+            name = tool.Name,
+            harnessName = tool.HarnessName,
+            title = McpApiText.Title(pinned.Title),
+            description = McpApiText.Description(pinned.Description),
+            inputSchema = SchemaObject(pinned.InputSchema),
+            outputSchema = pinned.OutputSchema is { ValueKind: JsonValueKind.Object } output ? output : (JsonElement?)null,
+            annotations = pinned.Annotations,
+            definitionSha256 = tool.DefinitionSha256,
+            pendingDefinition = tool.PendingDefinition is { } pending ? DefinitionJson(McpAdvertisedTool.FromDefinition(pending)) : null,
+            pendingSha256 = tool.PendingSha256,
+            defaultEnabled = tool.DefaultEnabled,
+            readOnly = tool.ReadOnly,
+            schemaError = tool.SchemaError,
+            tokenEstimate = tool.TokenEstimate ?? 0,
+            firstSeenAt = tool.FirstSeenAt,
+            lastSeenAt = tool.LastSeenAt,
+            removedAt = tool.RemovedAt
         };
     }
 
+    private static object DefinitionJson(McpAdvertisedTool tool) => new
+    {
+        title = McpApiText.Title(tool.Title),
+        description = McpApiText.Description(tool.Description),
+        inputSchema = SchemaObject(tool.InputSchema),
+        outputSchema = tool.OutputSchema is { ValueKind: JsonValueKind.Object } output ? output : (JsonElement?)null,
+        annotations = tool.Annotations
+    };
+
+    // A server that advertised a non-object schema (never advertisable) is shown as an empty object.
+    private static JsonElement SchemaObject(JsonElement schema) =>
+        schema.ValueKind == JsonValueKind.Object ? schema : JsonSerializer.SerializeToElement(new { });
+
+    // totals count a tool when its server is on, it is checked and nothing makes it unavailable.
     internal static object SelectionJson(McpSelectionStore.View view) => new
     {
-        conversationId = view.ConversationId,
-        inheritedFrom = view.InheritedFrom,
         readOnly = view.ReadOnly,
-        locked = view.Locked,
         servers = view.Servers.Select(server => new
         {
             serverId = server.ServerId,
             name = server.Name,
-            status = server.Status,
+            status = McpStatus.Wire(server.Status),
             lastError = server.LastError,
             enabled = server.Enabled,
-            enabledToolCount = server.EnabledToolCount,
-            tokenEstimate = server.TokenEstimate,
             tools = server.Tools.Select(tool => new
             {
                 name = tool.Name,
@@ -235,24 +263,27 @@ internal static class McpEndpoints
             if (update)
             {
                 if (!fields.Contains("expectedRevision") || value.GetProperty("expectedRevision").ValueKind != JsonValueKind.Number)
-                    throw Invalid("expectedRevision is required.");
+                    throw Invalid("expectedRevision", "expectedRevision is required.");
                 revision = value.GetProperty("expectedRevision").GetInt64();
             }
-            else if (fields.Contains("expectedRevision")) throw Invalid("expectedRevision applies only to updates.");
+            else if (fields.Contains("expectedRevision")) throw Invalid("expectedRevision", "expectedRevision applies only to updates.");
+            if (update && !fields.Contains("credential"))
+                throw Invalid("credential", "credential is required: {action: keep|replace|remove, token?, headers?}.");
             McpCredentialInput? credential = null;
             if (value.TryGetProperty("credential", out var credentialValue) && credentialValue.ValueKind != JsonValueKind.Null)
             {
-                Fields(credentialValue, ["action", "headers", "token"]);
+                Fields(credentialValue, ["action", "headers", "token"], "credential");
                 Dictionary<string, string>? headers = null;
                 if (credentialValue.TryGetProperty("headers", out var headerValue) && headerValue.ValueKind != JsonValueKind.Null)
                 {
-                    if (headerValue.ValueKind != JsonValueKind.Object) throw Invalid("credential.headers must be an object of strings.");
+                    if (headerValue.ValueKind != JsonValueKind.Object) throw Invalid("credential.headers", "credential.headers must be an object of strings.");
                     headers = new Dictionary<string, string>(StringComparer.Ordinal);
                     foreach (var header in headerValue.EnumerateObject())
                         headers[header.Name] = header.Value.ValueKind == JsonValueKind.String ? header.Value.GetString()!
-                            : throw Invalid("credential.headers must be an object of strings.");
+                            : throw Invalid("credential.headers", "credential.headers must be an object of strings.");
                 }
-                credential = new(NullableString(credentialValue, "action") ?? "keep", headers, NullableString(credentialValue, "token"));
+                credential = new(NullableString(credentialValue, "action", "credential.action") ?? "keep", headers,
+                    NullableString(credentialValue, "token", "credential.token"));
             }
             return (revision, new(NullableString(value, "name"), NullableString(value, "url"), NullableString(value, "transport"),
                 NullableString(value, "authKind"), NullableBool(value, "allowPrivateNetwork"), NullableBool(value, "trustAnnotations"),
@@ -261,7 +292,7 @@ internal static class McpEndpoints
         }
         catch (Exception failure) when (failure is InvalidOperationException or FormatException)
         {
-            throw Invalid("The request must be one bounded JSON object with the documented fields and types. No credential is returned.");
+            throw Invalid(null, "The request must be one bounded JSON object with the documented fields and types. No credential is returned.");
         }
     }
 
@@ -269,32 +300,36 @@ internal static class McpEndpoints
     {
         Fields(value, ["servers"]);
         if (!value.TryGetProperty("servers", out var servers) || servers.ValueKind != JsonValueKind.Array)
-            throw new McpException("invalid_selection", "servers must be an array.");
+            throw Invalid("servers", "servers must be an array.");
         var changes = new List<McpSelectionStore.ServerChange>();
         var seen = new HashSet<Guid>();
+        var serverIndex = 0;
         foreach (var server in servers.EnumerateArray())
         {
-            Fields(server, ["serverId", "enabled", "tools"]);
+            var path = $"servers[{serverIndex++}]";
+            Fields(server, ["serverId", "enabled", "tools"], path);
             if (!server.TryGetProperty("serverId", out var idValue) || idValue.ValueKind != JsonValueKind.String
                 || !Guid.TryParse(idValue.GetString(), out var serverId) || !seen.Add(serverId))
-                throw new McpException("invalid_selection", "Each server needs a distinct serverId.");
+                throw Invalid(path + ".serverId", "Each server needs a distinct serverId.");
             List<McpSelectionStore.ToolChange>? tools = null;
             if (server.TryGetProperty("tools", out var toolsValue) && toolsValue.ValueKind != JsonValueKind.Null)
             {
-                if (toolsValue.ValueKind != JsonValueKind.Array) throw new McpException("invalid_selection", "tools must be an array.");
+                if (toolsValue.ValueKind != JsonValueKind.Array) throw Invalid(path + ".tools", "tools must be an array.");
                 tools = [];
                 var names = new HashSet<string>(StringComparer.Ordinal);
+                var toolIndex = 0;
                 foreach (var tool in toolsValue.EnumerateArray())
                 {
-                    Fields(tool, ["name", "enabled"]);
+                    var toolPath = $"{path}.tools[{toolIndex++}]";
+                    Fields(tool, ["name", "enabled"], toolPath);
                     if (!tool.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String
                         || !McpToolNaming.ValidToolName(name.GetString()) || !names.Add(name.GetString()!)
                         || !tool.TryGetProperty("enabled", out var enabled) || enabled.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
-                        throw new McpException("invalid_selection", "Each tool needs a distinct name and a boolean enabled.");
+                        throw Invalid(toolPath, "Each tool needs a distinct name and a boolean enabled.");
                     tools.Add(new(name.GetString()!, enabled.GetBoolean()));
                 }
             }
-            changes.Add(new(serverId, NullableBool(server, "enabled"), tools));
+            changes.Add(new(serverId, NullableBool(server, "enabled", path + ".enabled"), tools));
         }
         return changes;
     }
@@ -305,45 +340,49 @@ internal static class McpEndpoints
         try { return await operation(); }
         catch (McpException failure)
         {
-            return Results.Json(new { error = failure.Message, code = failure.Code }, statusCode: failure.HttpStatus);
+            // 400 names the field at fault (a dotted path, or null for the request as a whole).
+            return failure.HttpStatus == StatusCodes.Status400BadRequest
+                ? Results.Json(new { error = failure.Message, field = failure.Field }, statusCode: StatusCodes.Status400BadRequest)
+                : Results.Json(new { error = failure.Message }, statusCode: failure.HttpStatus);
         }
     }
 
     private static async Task<JsonDocument> ReadBodyAsync(HttpContext context, CancellationToken token)
     {
-        if (!context.Request.HasJsonContentType()) throw Invalid("Send a JSON object with Content-Type application/json.");
+        if (!context.Request.HasJsonContentType()) throw Invalid(null, "Send a JSON object with Content-Type application/json.");
         if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit) limit.MaxRequestBodySize = MaximumBodyBytes;
         await using var bounded = new BoundedReadStream(context.Request.Body, MaximumBodyBytes,
-            () => Invalid("The request body exceeds 64 KiB."), leaveOpen: true);
+            () => Invalid(null, "The request body exceeds 64 KiB."), leaveOpen: true);
         try { return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 8 }, token); }
-        catch (JsonException) { throw Invalid("The request body must be one JSON object."); }
+        catch (JsonException) { throw Invalid(null, "The request body must be one JSON object."); }
     }
 
-    private static HashSet<string> Fields(JsonElement value, string[] allowed)
+    private static HashSet<string> Fields(JsonElement value, string[] allowed, string? path = null)
     {
-        if (value.ValueKind != JsonValueKind.Object) throw Invalid("Expected a JSON object.");
+        if (value.ValueKind != JsonValueKind.Object) throw Invalid(path, "Expected a JSON object.");
         var fields = new HashSet<string>(StringComparer.Ordinal);
         foreach (var field in value.EnumerateObject())
             if (!allowed.Contains(field.Name, StringComparer.Ordinal) || !fields.Add(field.Name))
-                throw Invalid($"Unknown or repeated field '{TextBounds.BoundDiagnostic(field.Name, 60)}'. Accepted fields: {string.Join(", ", allowed)}.");
+                throw Invalid(path is null ? field.Name : $"{path}.{field.Name}", $"Unknown or repeated field '{TextBounds.BoundDiagnostic(field.Name, 60)}'. Accepted fields: {string.Join(", ", allowed)}.");
         return fields;
     }
 
-    private static string? NullableString(JsonElement value, string name) =>
+    private static string? NullableString(JsonElement value, string name, string? path = null) =>
         !value.TryGetProperty(name, out var field) || field.ValueKind == JsonValueKind.Null ? null
-        : field.ValueKind == JsonValueKind.String ? field.GetString() : throw Invalid($"{name} must be a string or null.");
+        : field.ValueKind == JsonValueKind.String ? field.GetString() : throw Invalid(path ?? name, $"{path ?? name} must be a string or null.");
 
-    private static bool? NullableBool(JsonElement value, string name) =>
+    private static bool? NullableBool(JsonElement value, string name, string? path = null) =>
         !value.TryGetProperty(name, out var field) || field.ValueKind == JsonValueKind.Null ? null
-        : field.ValueKind is JsonValueKind.True or JsonValueKind.False ? field.GetBoolean() : throw Invalid($"{name} must be a boolean or null.");
+        : field.ValueKind is JsonValueKind.True or JsonValueKind.False ? field.GetBoolean()
+        : throw Invalid(path ?? name, $"{path ?? name} must be a boolean or null.");
 
     private static int? NullableInt(JsonElement value, string name) =>
         !value.TryGetProperty(name, out var field) || field.ValueKind == JsonValueKind.Null ? null
-        : field.ValueKind == JsonValueKind.Number && field.TryGetInt32(out var number) ? number : throw Invalid($"{name} must be an integer or null.");
+        : field.ValueKind == JsonValueKind.Number && field.TryGetInt32(out var number) ? number : throw Invalid(name, $"{name} must be an integer or null.");
 
-    private static McpException Invalid(string message) => new("invalid_request", message);
+    private static McpException Invalid(string? field, string message) => new("invalid_request", message, field: field);
     private static McpException NotFound() => new("server_not_found", "The MCP server was not found.");
-    private static IResult ServerNotFound() => Results.NotFound(new { error = "The MCP server was not found.", code = "server_not_found" });
-    private static IResult ToolNotFound() => Results.NotFound(new { error = "The MCP tool was not found.", code = "tool_not_found" });
-    private static IResult ConversationNotFound() => Results.NotFound(new { error = "The conversation was not found.", code = "conversation_not_found" });
+    private static IResult ServerNotFound() => Results.NotFound(new { error = "The MCP server was not found." });
+    private static IResult ToolNotFound() => Results.NotFound(new { error = "The MCP tool was not found." });
+    private static IResult ConversationNotFound() => Results.NotFound(new { error = "The conversation was not found." });
 }

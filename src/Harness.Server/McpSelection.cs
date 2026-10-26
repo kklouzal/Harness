@@ -117,8 +117,8 @@ internal sealed record McpRunCatalog(IReadOnlyList<HarnessToolDefinition> Tools,
 /// <summary>Per-conversation MCP selection (docs/mcp.md#selection): API reads and the run-safe update.</summary>
 internal sealed class McpSelectionStore(McpStore store)
 {
-    internal sealed record ToolView(string Name, string HarnessName, string? Title, string Description, bool Enabled,
-        bool ReadOnly, int? TokenEstimate, bool Pending, string? UnavailableReason);
+    internal sealed record ToolView(string Name, string HarnessName, string? Title, string? Description, bool Enabled,
+        bool ReadOnly, int TokenEstimate, bool Pending, string? UnavailableReason);
 
     internal sealed record ServerView(Guid ServerId, string Name, string Status, string? LastError, bool Enabled,
         IReadOnlyList<ToolView> Tools, int EnabledToolCount, int TokenEstimate);
@@ -206,13 +206,15 @@ internal sealed class McpSelectionStore(McpStore store)
                 if (tool.RemovedAt is not null && !enabled) continue;
                 var unavailable = tool.RemovedAt is not null ? "The server no longer advertises this tool."
                     : tool.SchemaError;
-                toolViews.Add(new(tool.Name, tool.HarnessName, tool.Title, tool.Description, enabled, tool.ReadOnly,
-                    tool.TokenEstimate, tool.PendingSha256 is not null, unavailable));
+                // The server's own title and description, as the owner reviewed them.
+                var pinned = McpAdvertisedTool.FromDefinition(tool.Pinned);
+                toolViews.Add(new(tool.Name, tool.HarnessName, McpApiText.Title(pinned.Title), McpApiText.Description(pinned.Description),
+                    enabled, tool.ReadOnly, tool.TokenEstimate ?? 0, tool.PendingSha256 is not null, unavailable));
             }
             var advertised = serverEnabled ? toolViews.Where(tool => tool.Enabled && tool.UnavailableReason is null).ToArray() : [];
             var (liveStatus, liveError) = status(server.Config);
             views.Add(new(server.Config.Id, server.Config.Name, liveStatus, liveError, serverEnabled, toolViews,
-                advertised.Length, advertised.Sum(tool => tool.TokenEstimate ?? 0)));
+                advertised.Length, advertised.Sum(tool => tool.TokenEstimate)));
         }
         return new(conversationId, target.Effective == conversationId ? null : target.Effective,
             target.Effective != conversationId, target.Busy, views, views.Sum(view => view.EnabledToolCount),
@@ -269,7 +271,7 @@ internal sealed class McpSelectionStore(McpStore store)
                 server.Parameters.AddWithValue("server", change.ServerId);
                 server.Parameters.AddWithValue("owner", owner);
                 if (await server.ExecuteScalarAsync(token) is null)
-                    throw new McpException("invalid_selection", $"MCP server {change.ServerId} was not found.");
+                    throw McpException.InvalidField("servers", $"MCP server {change.ServerId} was not found.", "invalid_selection");
             }
             await using (var upsert = new NpgsqlCommand("""
                 INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled)
@@ -301,13 +303,13 @@ internal sealed class McpSelectionStore(McpStore store)
             toolUpsert.Parameters.AddWithValue("names", tools.Select(tool => tool.Name).ToArray());
             toolUpsert.Parameters.AddWithValue("enabled", tools.Select(tool => tool.Enabled).ToArray());
             if (await toolUpsert.ExecuteScalarAsync(token) is string unknown)
-                throw new McpException("invalid_selection",
+                throw McpException.InvalidField("servers",
                     $"The MCP server has no tool named '{TextBounds.BoundDiagnostic(unknown, 128)}'.");
         }
         // Switching tools off always works, even when defaults put a conversation over the limit.
         var after = await CountEnabledAsync(connection, transaction, conversationId, token);
         if (after > MaxEnabledTools && after > before)
-            throw new McpException("invalid_selection",
+            throw McpException.InvalidField("servers",
                 $"At most {MaxEnabledTools} MCP tools can be on in one conversation; switch some off first.");
         var view = (await ReadAsync(connection, transaction, owner, conversationId, status, token))!;
         await transaction.CommitAsync(token);

@@ -102,7 +102,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
 
     internal async Task<McpServerRow> CreateServerAsync(Guid owner, McpServerInput input, CancellationToken token)
     {
-        if (input.Name is null || input.Url is null) throw Invalid("name and url are required.");
+        if (input.Name is null || input.Url is null) throw Invalid(input.Name is null ? "name" : "url", "name and url are required.");
         var settings = Validate(input, null);
         var id = Guid.NewGuid();
         await using var connection = await OpenAsync(token);
@@ -112,7 +112,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         {
             count.Parameters.AddWithValue("owner", owner);
             if ((long)(await count.ExecuteScalarAsync(token))! >= MaxServersPerOwner)
-                throw new McpException("invalid_server", $"At most {MaxServersPerOwner} MCP servers can be configured.");
+                throw McpException.InvalidField("name", $"At most {MaxServersPerOwner} MCP servers can be configured.");
         }
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO mcp_servers(id, owner_user_id, name, url, transport, auth_kind, allow_private_network, trust_annotations,
@@ -150,7 +150,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         }
         var current = (await GetServerAsync(connection, transaction, owner, id, token))!;
         if (input.Name is not null && input.Name != current.Config.Name)
-            throw new McpException("invalid_server",
+            throw McpException.InvalidField("name",
                 "A server's name is its tool prefix and cannot change. Add a new server with the new name and delete this one.");
         var settings = Validate(input, current.Config);
         await using (var update = new NpgsqlCommand("""
@@ -198,20 +198,20 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     {
         var name = input.Name ?? current!.Name;
         if (!McpToolNaming.ValidServerName(name))
-            throw Invalid("name must be 1-32 characters of lowercase letters, digits and '-', starting with a letter or digit.");
+            throw Invalid("name", "name must be 1-32 characters of lowercase letters, digits and '-', starting with a letter or digit.");
         var allowPrivate = input.AllowPrivateNetwork ?? current?.AllowPrivateNetwork ?? false;
         var url = input.Url is null ? current!.Url : ParseUrl(input.Url, allowPrivate);
         if (input.Url is null) ParseUrl(url.AbsoluteUri, allowPrivate);
         var transport = input.Transport ?? current?.Transport ?? McpTransports.Auto;
-        if (!McpTransports.All.Contains(transport)) throw Invalid("transport must be auto, streamable_http or sse.");
+        if (!McpTransports.All.Contains(transport)) throw Invalid("transport", "transport must be auto, streamable_http or sse.");
         var auth = input.AuthKind ?? current?.AuthKind ?? McpAuthKinds.None;
-        if (!McpAuthKinds.All.Contains(auth)) throw Invalid("authKind must be none, headers, bearer or oauth.");
+        if (!McpAuthKinds.All.Contains(auth)) throw Invalid("authKind", "authKind must be none, headers, bearer or oauth.");
         var connect = input.ConnectTimeoutSeconds ?? current?.ConnectTimeoutSeconds ?? 30;
         var call = input.CallTimeoutSeconds ?? current?.CallTimeoutSeconds ?? 120;
         var result = input.ResultModelBytes ?? current?.ResultModelBytes ?? 32_768;
-        if (connect is < 1 or > 300) throw Invalid("connectTimeoutSeconds must be 1-300.");
-        if (call is < 1 or > 900) throw Invalid("callTimeoutSeconds must be 1-900.");
-        if (result is < 1024 or > 262_144) throw Invalid("resultModelBytes must be 1024-262144.");
+        if (connect is < 1 or > 300) throw Invalid("connectTimeoutSeconds", "connectTimeoutSeconds must be 1-300.");
+        if (call is < 1 or > 900) throw Invalid("callTimeoutSeconds", "callTimeoutSeconds must be 1-900.");
+        if (result is < 1024 or > 262_144) throw Invalid("resultModelBytes", "resultModelBytes must be 1024-262144.");
         return new(name, url, transport, auth, allowPrivate, input.TrustAnnotations ?? current?.TrustAnnotations ?? false,
             input.DefaultEnabled ?? current?.DefaultEnabled ?? false, connect, call, result);
     }
@@ -222,9 +222,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         if (text.Length > 2048 || !Uri.TryCreate(text, UriKind.Absolute, out var url)
             || url.Scheme is not ("https" or "http") || !string.IsNullOrEmpty(url.UserInfo) || url.Fragment.Length > 0
             || string.IsNullOrEmpty(url.Host))
-            throw Invalid("url must be an absolute https:// URL without credentials or a fragment (http:// only with allowPrivateNetwork).");
+            throw Invalid("url", "url must be an absolute https:// URL without credentials or a fragment (http:// only with allowPrivateNetwork).");
         if (url.Scheme == "http" && !allowPrivateNetwork)
-            throw Invalid("Plain http:// is allowed only for loopback or LAN servers with allowPrivateNetwork; use https://.");
+            throw Invalid("url", "Plain http:// is allowed only for loopback or LAN servers with allowPrivateNetwork; use https://.");
         return url;
     }
 
@@ -250,7 +250,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         if (await command.ExecuteScalarAsync(token) is null) throw new McpException("server_not_found", "The owner was not found.");
     }
 
-    private static McpException Invalid(string message) => new("invalid_server", message);
+    private static McpException Invalid(string field, string message) => McpException.InvalidField(field, message, "invalid_server");
 
     // --- Credentials ---------------------------------------------------------------------
 
@@ -261,14 +261,14 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     {
         var action = input?.Action ?? "keep";
         if (action is not ("keep" or "replace" or "remove"))
-            throw new McpException("invalid_credential", "credential.action must be keep, replace or remove.");
+            throw McpException.InvalidField("credential.action", "credential.action must be keep, replace or remove.");
         if (action != "replace" && (input?.Headers is not null || input?.Token is not null))
-            throw new McpException("invalid_credential", "Headers and a token are accepted only with credential action replace.");
+            throw McpException.InvalidField("credential.action", "Headers and a token are accepted only with credential action replace.");
         // Static credentials belong to the headers and bearer kinds; switching to none or oauth drops them.
         if (authKind is McpAuthKinds.None or McpAuthKinds.OAuth)
         {
             if (action == "replace")
-                throw new McpException("invalid_credential", $"authKind {authKind} takes no static headers or token.");
+                throw McpException.InvalidField("credential.action", $"authKind {authKind} takes no static headers or token.");
             await DeleteCredentialAsync(connection, transaction, serverId, token);
             return;
         }
@@ -279,19 +279,19 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         }
         if (action == "keep") return;
         var headers = input!.Headers ?? new Dictionary<string, string>();
-        if (McpStaticCredential.ValidateHeaders(headers) is { } error) throw new McpException("invalid_credential", error);
+        if (McpStaticCredential.ValidateHeaders(headers) is { } error) throw McpException.InvalidField("credential.headers", error);
         if (authKind == McpAuthKinds.Bearer)
         {
             if (!McpStaticCredential.ValidToken(input.Token))
-                throw new McpException("invalid_credential",
+                throw McpException.InvalidField("credential.token",
                     $"A bearer server needs a token of 1-{McpStaticCredential.MaxTokenLength} printable ASCII characters without spaces.");
             if (headers.Keys.Any(name => name.Equals("authorization", StringComparison.OrdinalIgnoreCase)))
-                throw new McpException("invalid_credential", "A bearer server sends its token as the Authorization header; do not add another.");
+                throw McpException.InvalidField("credential.headers", "A bearer server sends its token as the Authorization header; do not add another.");
         }
         else
         {
-            if (input.Token is not null) throw new McpException("invalid_credential", "Use authKind bearer for a token.");
-            if (headers.Count == 0) throw new McpException("invalid_credential", "authKind headers needs at least one header.");
+            if (input.Token is not null) throw McpException.InvalidField("credential.token", "Use authKind bearer for a token.");
+            if (headers.Count == 0) throw McpException.InvalidField("credential.headers", "authKind headers needs at least one header.");
         }
         if (!protector.Configured)
             throw new McpException("credential_storage_unavailable",
@@ -302,7 +302,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         try
         {
             if (plaintext.Length > McpStaticCredential.MaxPlaintextBytes)
-                throw new McpException("invalid_credential", "The credential is too large.");
+                throw McpException.InvalidField("credential", "The credential is too large.");
             ciphertext = protector.Protect(plaintext, CredentialData(serverId, "static"));
         }
         catch (CredentialProtectionException failure) { throw StorageUnavailable(failure); }
@@ -501,13 +501,13 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         var sql = insert
             ? """
               INSERT INTO mcp_server_tools(server_id, owner_user_id, tool_name, harness_name, title, description, input_schema,
-                  output_schema, annotations, definition_sha256, read_only, schema_error, token_estimate)
-              VALUES(@server, @owner, @tool, @harness, @title, @description, @input, @output, @annotations, @sha, @read_only,
-                  @error, @estimate)
+                  output_schema, annotations, definition_sha256, pinned_definition, read_only, schema_error, token_estimate)
+              VALUES(@server, @owner, @tool, @harness, @title, @description, @input, @output, @annotations, @sha, @pinned,
+                  @read_only, @error, @estimate)
               """
             : """
               UPDATE mcp_server_tools SET title=@title, description=@description, input_schema=@input, output_schema=@output,
-                  annotations=@annotations, definition_sha256=@sha, pending_definition=NULL, pending_sha256=NULL,
+                  annotations=@annotations, definition_sha256=@sha, pinned_definition=@pinned, pending_definition=NULL, pending_sha256=NULL,
                   schema_error=@error, token_estimate=@estimate
               WHERE server_id=@server AND tool_name=@tool
               """;
@@ -524,6 +524,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             command.Parameters.Add("annotations", NpgsqlDbType.Jsonb).Value =
                 definition["annotations"] is JsonObject annotations ? annotations.ToJsonString() : DBNull.Value;
             command.Parameters.AddWithValue("sha", sha);
+            command.Parameters.Add("pinned", NpgsqlDbType.Jsonb).Value = definition.ToJsonString();
             command.Parameters.AddWithValue("read_only", readOnly);
             // An advertisable pin first claims its name provisionally; ResolveCollisionsAsync decides.
             command.Parameters.AddWithValue("error", advertised.SchemaError ?? CollisionPending);
@@ -572,15 +573,16 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         await command.ExecuteNonQueryAsync(token);
     }
 
+    /// <param name="Pinned">The pinned definition as advertised; the other definition fields are what Harness derived.</param>
     internal sealed record ToolRow(string Name, string HarnessName, string? Title, string Description, JsonElement? InputSchema,
         JsonElement? OutputSchema, JsonElement? Annotations, string DefinitionSha256, JsonElement? PendingDefinition,
         string? PendingSha256, bool DefaultEnabled, bool ReadOnly, string? SchemaError, int? TokenEstimate,
-        DateTime FirstSeenAt, DateTime LastSeenAt, DateTime? RemovedAt);
+        DateTime FirstSeenAt, DateTime LastSeenAt, DateTime? RemovedAt, JsonElement Pinned);
 
     internal const string ToolColumns = """
         tool_name, harness_name, title, description, input_schema::text, output_schema::text, annotations::text, definition_sha256,
         pending_definition::text, pending_sha256, default_enabled, read_only, schema_error, token_estimate, first_seen_at,
-        last_seen_at, removed_at
+        last_seen_at, removed_at, pinned_definition::text
         """;
 
     internal static ToolRow ReadTool(NpgsqlDataReader reader, int offset = 0)
@@ -590,7 +592,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         return new(reader.GetString(offset), reader.GetString(offset + 1), Text(2), reader.GetString(offset + 3), Json(4), Json(5),
             Json(6), reader.GetString(offset + 7), Json(8), Text(9), reader.GetBoolean(offset + 10), reader.GetBoolean(offset + 11),
             Text(12), reader.IsDBNull(offset + 13) ? null : reader.GetInt32(offset + 13), reader.GetDateTime(offset + 14),
-            reader.GetDateTime(offset + 15), reader.IsDBNull(offset + 16) ? null : reader.GetDateTime(offset + 16));
+            reader.GetDateTime(offset + 15), reader.IsDBNull(offset + 16) ? null : reader.GetDateTime(offset + 16), Json(17)!.Value);
     }
 
     /// <returns>The server's tools (present first, then removed), or null when the server does not exist.</returns>
@@ -632,7 +634,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     }
 
     /// <summary>Accepts a tool's pending definition: it becomes the pinned, advertised one for later runs.</summary>
-    internal async Task<ToolRow?> ApproveToolAsync(Guid owner, Guid serverId, string toolName, CancellationToken token)
+    internal async Task<ToolRow?> ApproveToolAsync(Guid owner, Guid serverId, string toolName, string expectedPendingSha256,
+        CancellationToken token)
     {
         await using var connection = await OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
@@ -654,6 +657,10 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         }
         if (pending is null || pendingSha is null)
             throw new McpException("no_pending_change", "This tool has no pending definition change to approve.");
+        // The owner approves what they reviewed; a definition that changed again needs a new review.
+        if (!string.Equals(pendingSha, expectedPendingSha256, StringComparison.OrdinalIgnoreCase))
+            throw new McpException("pending_changed",
+                "The server changed this tool's pending definition after it was reviewed. Review the new definition before approving it.");
         using var document = JsonDocument.Parse(pending);
         var tool = McpAdvertisedTool.FromDefinition(document.RootElement);
         await PinAsync(connection, transaction, owner, serverId, serverName, tool, tool.Definition(), pendingSha, insert: false,

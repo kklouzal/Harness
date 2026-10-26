@@ -6,6 +6,16 @@ using System.Text.Json.Nodes;
 /// <summary>Connection states reported for an MCP server (docs/mcp.md#connections).</summary>
 internal static class McpStatus
 {
+    /// <summary>The API's status (docs/api.md): failures, retrying or paused, are <c>failed</c>; null until first contact.</summary>
+    internal static string? Wire(string status) => status switch
+    {
+        Connected => "connected",
+        Connecting => "connecting",
+        Error or Failed => "failed",
+        NeedsAuth => "sign_in_required",
+        _ => null
+    };
+
     internal const string Unknown = "unknown";
     internal const string Connecting = "connecting";
     internal const string Connected = "connected";
@@ -196,15 +206,23 @@ internal static class McpCanonicalJson
 }
 
 /// <summary>An actionable MCP failure for the API and /mcp; <see cref="Code"/> is stable.</summary>
-internal sealed class McpException(string code, string message, Exception? cause = null) : Exception(message, cause)
+internal sealed class McpException(string code, string message, Exception? cause = null, string? field = null)
+    : Exception(message, cause)
 {
     internal string Code { get; } = code;
+
+    /// <summary>The request field at fault (a dotted path such as <c>credential.token</c>) for a 400 answer.</summary>
+    internal string? Field { get; } = field;
+
+    internal static McpException InvalidField(string field, string message, string code = "invalid_request") =>
+        new(code, message, field: field);
 
     internal int HttpStatus => Code switch
     {
         "server_not_found" or "tool_not_found" or "conversation_not_found" => 404,
         "invalid_request" or "invalid_server" or "invalid_credential" or "invalid_selection" => 400,
-        "revision_conflict" or "name_conflict" or "no_pending_change" or "conversation_busy" or "inherited_selection" => 409,
+        "revision_conflict" or "name_conflict" or "no_pending_change" or "pending_changed" or "conversation_busy"
+            or "inherited_selection" => 409,
         "credential_storage_unavailable" => 503,
         "connect_failed" or "server_failed" or "needs_auth" or "protocol_error" or "list_failed" => 502,
         _ => 422
@@ -213,4 +231,12 @@ internal sealed class McpException(string code, string message, Exception? cause
     // Foreign text may follow the message; never interpolate causes into logs.
     public override string ToString() => GetType().FullName + ": [" + Code + "] " + Message
         + (StackTrace is { Length: > 0 } stack ? Environment.NewLine + stack : string.Empty);
+}
+
+/// <summary>Bounds of third-party definition text in API views (the pinned copy keeps the full text).</summary>
+internal static class McpApiText
+{
+    internal static string? Title(string? title) => string.IsNullOrEmpty(title) ? null : TextBounds.Ellipsize(TextBounds.Repair(title), 1000);
+    internal static string? Description(string? description) =>
+        description is null ? null : TextBounds.Ellipsize(TextBounds.Repair(description), McpAdvertisedDefinition.MaxDescriptionCharacters);
 }
