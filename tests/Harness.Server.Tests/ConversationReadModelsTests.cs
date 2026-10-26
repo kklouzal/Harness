@@ -81,7 +81,7 @@ public sealed class ConversationReadModelsTests
     public void MessageAndReasoningDecodersKeepCompletionUsageAndEmptyAttachmentList()
     {
         var id = Guid.NewGuid(); var conversation = Guid.NewGuid(); var run = Guid.NewGuid();
-        WithRow([id, conversation, null, null, "user", "text 😀", Created, null], reader =>
+        WithRow([id, conversation, null, null, "user", "text 😀", Created, null, false], reader =>
         {
             var result = global::MessageResponse.Read(reader);
             Assert.Equal(id, result.Id);
@@ -92,19 +92,29 @@ public sealed class ConversationReadModelsTests
             Assert.Empty(result.Attachments);
             Fields(result, "id", "conversationId", "runId", "runSequence", "role", "content", "createdAt", "attachments", "completionTokens");
         });
-        WithRow([id, conversation, run, 4, "assistant", "answer", Created, 17L], reader =>
+        WithRow([id, conversation, run, 4, "assistant", "answer", Created, 17L, true], reader =>
         {
             var result = global::MessageResponse.Read(reader);
             Assert.Equal(run, result.RunId);
             Assert.Equal(4, result.RunSequence);
             Assert.Equal(17, result.CompletionTokens);
+            // Only rows a rewind hid carry the flag, after the row's own fields.
+            Assert.True(result.Rewound);
+            Fields(result, "id", "conversationId", "runId", "runSequence", "role", "content", "createdAt", "attachments",
+                "completionTokens", "rewound");
         });
-        WithRow([id, conversation, run, 2, "reasoning", Created], reader =>
+        WithRow([id, conversation, run, 2, "reasoning", Created, false], reader =>
         {
             var result = global::ReasoningMessageResponse.Read(reader);
             Assert.Equal(run, result.RunId);
             Assert.Equal(2, result.RunSequence);
             Fields(result, "id", "conversationId", "runId", "runSequence", "content", "createdAt");
+        });
+        WithRow([id, conversation, run, 2, 9, Created, true], reader =>
+        {
+            var result = global::ReasoningMessageMetadataResponse.Read(reader);
+            Assert.True(result.Rewound);
+            Fields(result, "id", "conversationId", "runId", "runSequence", "contentBytes", "createdAt", "rewound");
         });
     }
 
@@ -117,7 +127,7 @@ public sealed class ConversationReadModelsTests
         var id = Guid.NewGuid();
         WithRow([id, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 2, 5, "call-id", null,
             AskUserTool.Name, "{\"prompt\":\"Choose?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}]}",
-            null, status, "stdout", "stderr", null, null, Created, null, null], reader =>
+            null, status, "stdout", "stderr", null, null, Created, null, null, false], reader =>
         {
             var result = global::ToolExecutionResponse.Read(reader);
             Assert.Equal(id, result.Id);

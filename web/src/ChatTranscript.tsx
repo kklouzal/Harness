@@ -121,8 +121,14 @@ export const ChatTranscript = memo(function ChatTranscript({
       <ConversationCompactionBubble compaction={compaction} boundary />
     ),
     elements,
+    isRewoundRow,
   )
 })
+
+// Rows a files-and-conversation rewind hid stay in the transcript, collapsed.
+const isRewoundRow = (row: ChatTranscriptRow) => row.kind === 'message' ? row.message.rewound === true
+  : row.kind === 'tool-group' ? row.tools.every((tool) => tool.rewound === true)
+    : row.kind === 'reasoning' && row.reasoning.rewound === true
 
 /**
  * One durable message. SSE snapshots replace message objects with equal

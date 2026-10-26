@@ -237,6 +237,8 @@ export type Message = {
   createdAt: string
   attachments?: Attachment[]
   completionTokens?: number | null
+  /** Hidden by an applied files-and-conversation rewind; shown collapsed. */
+  rewound?: boolean
 }
 
 /** One durable reasoning row. Live snapshots (and servers without content-less listing)
@@ -249,6 +251,7 @@ export type ReasoningMessage = {
   runId: string
   runSequence: number
   createdAt: string
+  rewound?: boolean
 } & ({ content: string; contentBytes?: undefined } | { content?: undefined; contentBytes: number })
 
 export type Run = {
@@ -319,6 +322,7 @@ export type ToolExecution = {
   startedAt: string | null
   completedAt: string | null
   question: UserQuestion | null
+  rewound?: boolean
 } & (
   /** Output inline: live snapshots, every non-succeeded row, and recent completions. */
   | { stdout: string; stderr: string; stdoutBytes?: undefined; stderrBytes?: undefined }

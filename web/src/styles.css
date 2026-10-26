@@ -1021,6 +1021,13 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .messages article.run-failure { border-color: var(--color-failure-border); background: var(--color-failure-bg); font-size: var(--text-sm); }
 .messages article.run-failure .message-header strong, .messages article.run-failure > strong { color: var(--color-error-text); font-size: var(--text-xs); font-weight: 600; letter-spacing: 0.02em; }
 .messages article.run-failure .plain-message-body { color: var(--color-danger); }
+.messages .rewound-history { margin-block: var(--space-2); border: 1px dashed var(--color-border-strong); border-radius: var(--radius-control); }
+.messages .rewound-history > summary { display: flex; align-items: center; gap: var(--space-2); padding: 0.4375rem var(--space-3); color: var(--color-muted-strong); font-size: var(--text-xs); font-weight: 550; list-style: none; cursor: pointer; }
+.messages .rewound-history > summary::-webkit-details-marker { display: none; }
+.messages .rewound-history > summary::before { content: '›' / ''; font-size: 1rem; line-height: 1; transition: transform var(--duration) var(--ease); }
+.messages .rewound-history[open] > summary::before { transform: rotate(90deg); }
+.messages .rewound-history > summary span { margin-left: auto; color: var(--color-muted); font-weight: 450; }
+.messages .rewound-history[open] > :not(summary) { padding-inline: var(--space-3); opacity: 0.7; }
 .messages article.reasoning-bubble { width: fit-content; min-width: min(20rem, 100%); max-width: 100%; margin-block: var(--space-2); padding: 0; border-color: var(--color-reasoning-border); background: rgba(124, 108, 196, 0.06); font-size: var(--text-sm); }
 .messages article.reasoning-bubble summary { display: flex; align-items: center; gap: var(--space-2); padding: 0.4375rem var(--space-3); color: var(--color-reasoning); font-size: var(--text-xs); font-weight: 550; list-style: none; }
 .messages article.reasoning-bubble summary::-webkit-details-marker { display: none; }
