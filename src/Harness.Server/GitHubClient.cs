@@ -376,7 +376,9 @@ internal sealed class GitHubClient : IDisposable
             var text = UpstreamException.Excerpt(string.Join("; ", parts), MaximumMessageLength);
             return text.Length == 0 ? "no details" : text;
         }
-        catch (Exception failure) when (failure is JsonException or UpstreamException or HttpRequestException or IOException)
+        // JsonElement.GetString throws InvalidOperationException for an unpaired surrogate escape.
+        catch (Exception failure) when (failure is JsonException or UpstreamException or HttpRequestException or IOException
+                                            or InvalidOperationException)
         {
             return "no details";
         }
