@@ -216,6 +216,8 @@ public sealed class CodingContractTests
         Assert.Equal("harness/creme-brulee-11111111", CodingSchema.BranchName("Crème brûlée", Conversation));
         Assert.Equal("harness/conversation-11111111", CodingSchema.BranchName("!!!", Conversation));
         Assert.Matches("^harness/[a-z0-9][a-z0-9-]{0,62}$", CodingSchema.BranchName(new string('x', 300), Conversation));
+        // A separator at the 40-character cut leaves no hyphen before the conversation suffix.
+        Assert.Equal($"harness/{new string('x', 39)}-11111111", CodingSchema.BranchName(new string('x', 39) + " yz", Conversation));
         Assert.True(CodingSchema.IsValidDefaultBranch("main"));
         Assert.True(CodingSchema.IsValidDefaultBranch("release-1.2"));
         foreach (var invalid in new[] { "", "-main", "a..b", "x.lock", "HEAD", "feature/x", "a b" })

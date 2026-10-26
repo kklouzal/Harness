@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Npgsql;
@@ -312,23 +311,7 @@ internal static partial class CodingSchema
     /// </summary>
     internal static string BranchName(string title, Guid conversationId)
     {
-        var slug = new StringBuilder(40);
-        var hyphen = false;
-        foreach (var character in title.Normalize(NormalizationForm.FormKD).ToLowerInvariant())
-        {
-            if (slug.Length == 40) break;
-            if (character is >= 'a' and <= 'z' or >= '0' and <= '9')
-            {
-                if (hyphen && slug.Length > 0) slug.Append('-');
-                slug.Append(character);
-                hyphen = false;
-            }
-            else if (!char.IsAsciiLetterOrDigit(character) && char.GetUnicodeCategory(character)
-                         != System.Globalization.UnicodeCategory.NonSpacingMark)
-                hyphen = true;
-        }
-        var stem = slug.ToString().Trim('-');
-        if (stem.Length > 40) stem = stem[..40].TrimEnd('-');
+        var stem = UpstreamRefNames.Slug(title, 40);
         if (stem.Length == 0) stem = "conversation";
         return $"harness/{stem}-{conversationId.ToString("N")[..8]}";
     }
