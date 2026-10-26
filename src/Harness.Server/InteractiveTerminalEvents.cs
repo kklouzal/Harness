@@ -6,6 +6,8 @@ using Npgsql;
 internal static class InteractiveTerminalEvents
 {
     internal const int ReadWaitSeconds = 15;
+    // Window-retained offsets are absolute; browsers read them as exact JSON numbers.
+    internal const long MaxWindowOffset = (1L << 53) - 1;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
     private static readonly HashSet<string> Statuses =
     [
@@ -24,7 +26,7 @@ internal static class InteractiveTerminalEvents
         IExecRuntime execRuntime,
         ILoggerFactory loggerFactory)
     {
-        if (!TryReadOffset(context.Request, out var offset))
+        if (!TryReadOffset(context.Request, ExecInteractiveTool.MaxSessionOutputBytes, out var offset))
         {
             await ApiErrors.WriteAsync(
                 context.Response,
@@ -44,12 +46,32 @@ internal static class InteractiveTerminalEvents
             await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
             return;
         }
+        await StreamSessionAsync(context, applicationLifetime, execRuntime, loggerFactory, agentId.Value, runId, sessionId,
+            offset, window: false);
+    }
 
+    /// <summary>
+    /// Server-sent terminal frames of one session of the (agent, scope) pair: the run-scoped
+    /// observer above and the user's coding terminals (<see cref="CodingTerminalEndpoints"/>).
+    /// A window-retained session may skip ahead: a frame's start offset then exceeds the
+    /// cursor because older output was dropped.
+    /// </summary>
+    internal static async Task StreamSessionAsync(
+        HttpContext context,
+        IHostApplicationLifetime applicationLifetime,
+        IExecRuntime execRuntime,
+        ILoggerFactory loggerFactory,
+        Guid agentId,
+        Guid runId,
+        Guid sessionId,
+        long offset,
+        bool window)
+    {
         InteractiveSessionSummary? session;
         try
         {
             session = (await execRuntime.ListInteractiveSessionsAsync(
-                    agentId.Value, runId, context.RequestAborted))
+                    agentId, runId, context.RequestAborted))
                 .SingleOrDefault(candidate => candidate.SessionId == sessionId);
         }
         catch (OperationCanceledException) when (context.RequestAborted.IsCancellationRequested)
@@ -103,13 +125,13 @@ internal static class InteractiveTerminalEvents
             while (!cancellationToken.IsCancellationRequested)
             {
                 var result = await execRuntime.ReadInteractiveAsync(
-                    agentId.Value,
+                    agentId,
                     runId,
                     sessionId,
                     offset,
                     hasMore ? 0 : ReadWaitSeconds,
                     cancellationToken);
-                Validate(result, sessionId, offset);
+                Validate(result, sessionId, offset, window);
 
                 if (result.Output.Length > 0)
                 {
@@ -160,7 +182,7 @@ internal static class InteractiveTerminalEvents
         }
     }
 
-    private static bool TryReadOffset(HttpRequest request, out long offset)
+    internal static bool TryReadOffset(HttpRequest request, long maximum, out long offset)
     {
         offset = 0;
         var header = request.Headers["Last-Event-ID"];
@@ -173,7 +195,7 @@ internal static class InteractiveTerminalEvents
                 ? query[0]
                 : "0";
         return long.TryParse(value, NumberStyles.None, CultureInfo.InvariantCulture, out offset)
-               && offset is >= 0 and <= ExecInteractiveTool.MaxSessionOutputBytes;
+               && offset >= 0 && offset <= maximum;
     }
 
     private static async Task<Guid?> ReadOwnedAgentIdAsync(
@@ -203,15 +225,15 @@ internal static class InteractiveTerminalEvents
             : null;
     }
 
-    private static void Validate(InteractiveResult result, Guid sessionId, long offset)
+    internal static void Validate(InteractiveResult result, Guid sessionId, long offset, bool window)
     {
         if (result.SessionId != sessionId
             || !Statuses.Contains(result.Status)
-            || result.StartOffset != offset
+            || (window ? result.StartOffset < offset : result.StartOffset != offset)
             || result.NextOffset < result.StartOffset
             || (result.Output.Length == 0) != (result.NextOffset == result.StartOffset)
             || result.OutputBytes < result.NextOffset
-            || result.OutputBytes > ExecInteractiveTool.MaxSessionOutputBytes
+            || result.OutputBytes > (window ? MaxWindowOffset : ExecInteractiveTool.MaxSessionOutputBytes)
             || result.HasMore != (result.NextOffset < result.OutputBytes)
             || Encoding.UTF8.GetByteCount(result.Output) > ExecInteractiveTool.MaxResultOutputBytes)
         {

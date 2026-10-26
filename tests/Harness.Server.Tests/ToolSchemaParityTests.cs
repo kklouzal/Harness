@@ -51,6 +51,10 @@ public sealed class ToolSchemaParityTests
         [
             """{"query":"ASP.NET Core","count":3,"freshness":"week","country":"US","language":"en","page":1,"spellcheck":false,"refresh":true}"""
         ],
+        ["web_fetch"] =
+        [
+            """{"url":"https://example.org/docs/page","start":32768,"refresh":true}"""
+        ],
         ["exec_interactive"] =
         [
             """{"action":"start","command":"python3 -i","rows":40,"columns":120,"wait_seconds":5}""",
@@ -64,13 +68,17 @@ public sealed class ToolSchemaParityTests
         ["context_status"] = ["{}"],
         ["context_compact"] = ["""{"hint":"Keep current restrictions."}"""],
         ["file_list"] = ["""{"path":".","glob":"*.cs","recursive":true,"include_hidden":true,"limit":50}"""],
-        ["file_search"] = ["""{"query":"Handle","path":"src","glob":"*.cs","regex":true,"case_sensitive":false,"include_hidden":true,"limit":10}"""],
+        ["file_search"] = ["""{"query":"Handle","path":"src","glob":"*.cs","regex":true,"case_sensitive":false,"include_hidden":true,"include_ignored":true,"limit":10}"""],
         ["file_read"] =
         [
-            """{"path":"a.txt","encoding":"utf8","start_line":1,"end_line":5}""",
+            """{"path":"a.txt","encoding":"utf8","start_line":1,"end_line":5,"line_numbers":true}""",
             """{"path":"a.bin","encoding":"hex","start_byte":0}"""
         ],
-        ["file_edit"] = [$$"""{"path":"a.txt","old_text":"a","new_text":"b","expected_sha256":"{{Hash}}","require_sha256_match":true}"""],
+        ["file_edit"] =
+        [
+            $$"""{"path":"a.txt","old_text":"a","new_text":"b","replace_all":true,"expected_sha256":"{{Hash}}","require_sha256_match":true}""",
+            """{"path":"a.txt","edits":[{"old_text":"a","new_text":"b"},{"old_text":"c","new_text":"","replace_all":true}]}"""
+        ],
         ["file_create"] = [$$"""{"path":"a.txt","content":"x","expected_sha256":"{{Hash}}"}"""],
         ["attach_file"] = ["""{"path":"a.txt","media_type":"text/plain"}"""],
         ["tts"] = ["""{"text":"Verified."}"""],
@@ -97,7 +105,11 @@ public sealed class ToolSchemaParityTests
             """{"delay_seconds":60,"reason":"Check the remote result."}""",
             """{"wake_at_utc":"2099-01-01T00:00:00Z","reason":"Check the remote result."}"""
         ],
-        ["ask_user"] = ["""{"prompt":"Which scope?","choices":[{"label":"Test","description":"Only tests"},{"label":"None"}],"allow_multiple":true,"allow_custom_response":true}"""],
+        ["ask_user"] =
+        [
+            """{"prompt":"Which scope?","choices":[{"label":"Test","description":"Only tests"},{"label":"None"}],"allow_multiple":true,"allow_custom_response":true}""",
+            """{"prompt":"The plan is ready. Switch to Build mode?","choices":[{"label":"Switch to Build"},{"label":"Keep planning"}],"intent":"request_build_mode"}"""
+        ],
         ["subagent_create"] = ["""{"title":"Review parser","prompt":"Report edge cases."}"""],
         ["subagent_status"] = ["{}", $$"""{"subagent_id":"{{Id}}"}"""],
         ["subagent_cancel"] = [$$"""{"subagent_id":"{{Id}}"}"""],

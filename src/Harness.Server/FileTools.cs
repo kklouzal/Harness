@@ -24,20 +24,32 @@ internal static class FileTools
     internal const int MaxSearchFileBytes = 4 * 1_024 * 1_024;
     internal const int MaxSearchAggregateBytes = 32 * 1_024 * 1_024;
     internal const int MaxSearchLineCharacters = 1_000;
-    internal const int MaxEditTextLength = 30_000;
-    internal const int MaxCreateContentLength = 30_000;
+    // Text that can reach a tool at all: the 64 KiB per-call argument transport limit minus
+    // 4 KiB for the path, revision hash, property names and JSON escaping. file_create's
+    // content and the sum of file_edit's old_text/new_text (all edits) are UTF-8 byte caps,
+    // so the advertised limit is one a call can actually satisfy; heavily escaped text can
+    // still exceed the transport limit, which reports its own failure.
+    internal const int MaxCallTextBytes = HarnessProviderLimits.MaxToolArgumentsBytes - 4_096;
+    // Each edit rescans the in-memory file, so the array is bounded; 50 covers a file-wide
+    // set of local changes while keeping a call on a 16 MiB file to a bounded number of scans.
+    internal const int MaxEdits = 50;
+    internal const int MaxSuggestions = 3;
+    // Total .gitignore bytes one scan reads; files beyond it are reported as not applied.
+    internal const int MaxIgnoreBytes = 4 * 1_024 * 1_024;
     internal const int MaxReadContentBytes = 131_072;
     internal const int MaxMutationFileBytes = 16 * 1_024 * 1_024;
 
     // Ordered parser allow-lists; unsupported-property errors list them so a model can fix the
     // field name in one retry.
-    private static readonly string[] ReadProperties = ["path", "start_line", "end_line", "start_byte", "encoding"];
+    private static readonly string[] ReadProperties =
+        ["path", "start_line", "end_line", "start_byte", "encoding", "line_numbers"];
     private static readonly string[] EditProperties =
-        ["path", "old_text", "new_text", "expected_sha256", "require_sha256_match"];
+        ["path", "old_text", "new_text", "replace_all", "edits", "expected_sha256", "require_sha256_match"];
+    private static readonly string[] EditItemProperties = ["old_text", "new_text", "replace_all"];
     private static readonly string[] CreateProperties = ["path", "content", "expected_sha256"];
     private static readonly string[] ListProperties = ["path", "glob", "recursive", "include_hidden", "limit"];
     private static readonly string[] SearchProperties =
-        ["query", "path", "glob", "regex", "case_sensitive", "include_hidden", "limit"];
+        ["query", "path", "glob", "regex", "case_sensitive", "include_hidden", "include_ignored", "limit"];
 
     // Argument-name aliases (alias -> canonical top-level property) for the central argument
     // normalizer, which applies and reports them; these parsers stay strict. Each alias has one
@@ -119,7 +131,8 @@ internal static class FileTools
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
         "Find workspace text/code lines: literal/case-sensitive default, .NET nonbacktracking regex (not rg), * or " +
-        "? glob. Hidden needs include_hidden unless explicit; no symlinks. Bounded, not proof of absence.",
+        "? glob. Skips .gitignore'd paths unless include_ignored; hidden needs include_hidden unless explicit; no " +
+        "symlinks. Bounded, not proof of absence.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -158,6 +171,12 @@ internal static class FileTools
                 {
                     type = "boolean",
                     @default = false
+                },
+                include_ignored = new
+                {
+                    type = "boolean",
+                    @default = false,
+                    description = "Also search paths excluded by .gitignore files and .git directories."
                 },
                 limit = new
                 {
@@ -209,6 +228,12 @@ internal static class FileTools
                     type = "integer",
                     minimum = 0,
                     description = "Continue a truncated read at next_byte. Excludes start_line/end_line."
+                },
+                line_numbers = new
+                {
+                    type = "boolean",
+                    @default = false,
+                    description = "Prefix each utf8 line with its number and a tab; not file text, omit it from old_text."
                 }
             },
             required = new[] { "path" },
@@ -217,9 +242,10 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Change UTF-8 via unique exact old_text copied from file_read, whitespace included. " +
-        "expected_sha256 optional; require_sha256_match=true rejects a changed file. " +
-        $"Max {MaxMutationFileBytes} bytes.",
+        "Change UTF-8 via unique exact old_text copied from file_read, whitespace included; only if absent, a " +
+        "unique CRLF/LF, typographic or trailing-whitespace variant (result match says which). edits applies " +
+        "several in order, all or none. Returns a diff. expected_sha256 optional; require_sha256_match=true " +
+        $"rejects a changed file. Text {MaxCallTextBytes} UTF-8 bytes per call; file {MaxMutationFileBytes}.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -236,15 +262,41 @@ internal static class FileTools
                 {
                     type = "string",
                     minLength = 1,
-                    maxLength = MaxEditTextLength,
-                    description = "Current text exactly, incl. indentation/line endings; must match once (add " +
-                                  "neighboring lines if repeated)."
+                    maxLength = MaxCallTextBytes,
+                    description = "Current text exactly, incl. indentation; must match once (add neighboring " +
+                                  "lines if repeated)."
                 },
                 new_text = new
                 {
                     type = "string",
-                    maxLength = MaxEditTextLength,
+                    maxLength = MaxCallTextBytes,
                     description = "Replacement; empty deletes old_text."
+                },
+                replace_all = new
+                {
+                    type = "boolean",
+                    @default = false,
+                    description = "Replace every exact occurrence (no variant matching); fails if none."
+                },
+                edits = new
+                {
+                    type = "array",
+                    minItems = 1,
+                    maxItems = MaxEdits,
+                    description = "Instead of old_text/new_text/replace_all: edits applied in order to the result " +
+                                  "of the previous ones.",
+                    items = new
+                    {
+                        type = "object",
+                        properties = new
+                        {
+                            old_text = new { type = "string", minLength = 1, maxLength = MaxCallTextBytes },
+                            new_text = new { type = "string", maxLength = MaxCallTextBytes },
+                            replace_all = new { type = "boolean", @default = false }
+                        },
+                        required = new[] { "old_text", "new_text" },
+                        additionalProperties = false
+                    }
                 },
                 expected_sha256 = new
                 {
@@ -261,14 +313,14 @@ internal static class FileTools
                     description = "Fail when expected_sha256 is stale."
                 }
             },
-            required = new[] { "path", "old_text", "new_text" },
+            required = new[] { "path" },
             additionalProperties = false
         }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition CreateToolDefinition = new(
         CreateName,
-        "Atomically create/replace a whole UTF-8 file (30,000 chars). An existing file is replaced only when " +
-        "expected_sha256 is its current sha256; file_edit for local changes.",
+        $"Atomically create/replace a whole UTF-8 file ({MaxCallTextBytes} UTF-8 bytes). An existing file is " +
+        "replaced only when expected_sha256 is its current sha256 (returns a diff); file_edit for local changes.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -284,7 +336,7 @@ internal static class FileTools
                 content = new
                 {
                     type = "string",
-                    maxLength = MaxCreateContentLength
+                    maxLength = MaxCallTextBytes
                 },
                 expected_sha256 = new
                 {
@@ -369,7 +421,16 @@ internal static class FileTools
                 return false;
             }
 
-            arguments = new ReadFileArguments(path!, startLine, endLine, startByte, encoding);
+            if (!TryOptionalBool(document.RootElement, ReadName, "line_numbers", false, out var lineNumbers, out error))
+                return false;
+            if (lineNumbers && (encoding != "utf8" || startByte is not null))
+            {
+                error = "file_read argument 'line_numbers' applies to utf8 line reads only; remove it to use " +
+                        "start_byte or a binary encoding.";
+                return false;
+            }
+
+            arguments = new ReadFileArguments(path!, startLine, endLine, startByte, encoding, lineNumbers);
             return true;
         }
     }
@@ -383,18 +444,40 @@ internal static class FileTools
         if (!TryParseObject(json, EditName, out var document, out error)) return false;
         using (document)
         {
-            if (!ValidateProperties(document.RootElement, EditName, EditProperties, out error)) return false;
-            if (!TryRequiredString(document.RootElement, EditName, "path", MaxPathLength, allowEmpty: false,
+            var root = document.RootElement;
+            if (!ValidateProperties(root, EditName, EditProperties, out error)) return false;
+            if (!TryRequiredString(root, EditName, "path", MaxPathLength, allowEmpty: false,
                     out var path, out error)
-                || !TryRequiredString(document.RootElement, EditName, "old_text", MaxEditTextLength,
-                    allowEmpty: false, out var oldText, out error)
-                || !TryRequiredString(document.RootElement, EditName, "new_text", MaxEditTextLength,
-                    allowEmpty: true, out var newText, out error)
-                || !TryOptionalSha256(document.RootElement, EditName, out var expectedHash, out error)
+                || !TryOptionalSha256(root, EditName, out var expectedHash, out error)
                 || !TryOptionalBool(
-                    document.RootElement, EditName, "require_sha256_match", false,
+                    root, EditName, "require_sha256_match", false,
                     out var requireSha256Match, out error))
                 return false;
+            var single = root.TryGetProperty("old_text", out _) || root.TryGetProperty("new_text", out _)
+                || root.TryGetProperty("replace_all", out _);
+            List<EditOperation> edits;
+            var editsArray = root.TryGetProperty("edits", out var editsElement);
+            if (editsArray && single)
+            {
+                error = "file_edit takes either old_text/new_text (with optional replace_all) or edits, not both. " +
+                        "Move the single edit into edits, or remove edits.";
+                return false;
+            }
+            if (editsArray)
+            {
+                if (!TryParseEdits(editsElement, out edits, out error)) return false;
+            }
+            else
+            {
+                if (!root.TryGetProperty("old_text", out _) && !root.TryGetProperty("new_text", out _))
+                {
+                    error = "file_edit requires old_text and new_text, or an edits array of {old_text, new_text}.";
+                    return false;
+                }
+                if (!TryParseEdit(root, "", out var edit, out error)) return false;
+                edits = [edit!];
+            }
+            if (!TryEditTextWithinLimit(edits, out error)) return false;
             if (requireSha256Match && expectedHash is null)
             {
                 error = "file_edit argument 'require_sha256_match' requires 'expected_sha256': the sha256 of the " +
@@ -402,10 +485,81 @@ internal static class FileTools
                 return false;
             }
 
-            arguments = new EditFileArguments(
-                path!, oldText!, newText!, expectedHash, requireSha256Match);
+            arguments = new EditFileArguments(path!, edits, expectedHash, requireSha256Match, editsArray);
             return true;
         }
+    }
+
+    private static bool TryParseEdits(JsonElement element, out List<EditOperation> edits, out string? error)
+    {
+        edits = [];
+        if (element.ValueKind != JsonValueKind.Array
+            || element.GetArrayLength() is 0 or > MaxEdits)
+        {
+            error = $"file_edit argument 'edits' must be an array of 1 to {MaxEdits} {{old_text, new_text}} objects.";
+            return false;
+        }
+        var index = 0;
+        foreach (var item in element.EnumerateArray())
+        {
+            var label = $"edits[{index}].";
+            if (item.ValueKind != JsonValueKind.Object)
+            {
+                error = $"file_edit {label[..^1]} must be an object with old_text and new_text.";
+                return false;
+            }
+            if (!ValidateProperties(item, $"file_edit {label[..^1]}", EditItemProperties, out error)
+                || !TryParseEdit(item, label, out var edit, out error))
+                return false;
+            edits.Add(edit!);
+            index++;
+        }
+        error = null;
+        return true;
+    }
+
+    private static bool TryParseEdit(JsonElement element, string label, out EditOperation? edit, out string? error)
+    {
+        edit = null;
+        try
+        {
+            if (!TryRequiredString(element, EditName, label + "old_text", "old_text", MaxCallTextBytes,
+                    allowEmpty: false, out var oldText, out error)
+                || !TryRequiredString(element, EditName, label + "new_text", "new_text", MaxCallTextBytes,
+                    allowEmpty: true, out var newText, out error)
+                || !TryOptionalBool(element, EditName, "replace_all", false, out var replaceAll, out error, label))
+                return false;
+            edit = new EditOperation(oldText!, newText!, replaceAll);
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            error = "file_edit arguments must contain valid Unicode.";
+            return false;
+        }
+    }
+
+    private static bool TryEditTextWithinLimit(IReadOnlyList<EditOperation> edits, out string? error)
+    {
+        long bytes = 0;
+        try
+        {
+            foreach (var edit in edits)
+                bytes += StrictUtf8.GetByteCount(edit.OldText) + StrictUtf8.GetByteCount(edit.NewText);
+        }
+        catch (EncoderFallbackException)
+        {
+            error = "file_edit arguments must contain valid Unicode.";
+            return false;
+        }
+        if (bytes > MaxCallTextBytes)
+        {
+            error = $"file_edit old_text and new_text total {bytes} UTF-8 bytes, above the {MaxCallTextBytes}-byte " +
+                    "limit for one call; split the edits across several file_edit calls.";
+            return false;
+        }
+        error = null;
+        return true;
     }
 
     internal static bool TryParseCreateArguments(
@@ -420,7 +574,7 @@ internal static class FileTools
             if (!ValidateProperties(document.RootElement, CreateName, CreateProperties, out error)) return false;
             if (!TryRequiredString(document.RootElement, CreateName, "path", MaxPathLength,
                     allowEmpty: false, out var path, out error)
-                || !TryRequiredString(document.RootElement, CreateName, "content", MaxCreateContentLength,
+                || !TryRequiredUtf8String(document.RootElement, CreateName, "content", MaxCallTextBytes,
                     allowEmpty: true, out var content, out error)
                 || !TryOptionalSha256(document.RootElement, CreateName, out var expectedHash, out error))
                 return false;
@@ -483,6 +637,9 @@ internal static class FileTools
                 || !TryOptionalBool(
                     document.RootElement, SearchName, "include_hidden", false,
                     out var includeHidden, out error)
+                || !TryOptionalBool(
+                    document.RootElement, SearchName, "include_ignored", false,
+                    out var includeIgnored, out error)
                 || !TryOptionalBoundedInt(
                     document.RootElement, SearchName, "limit", 1, MaxSearchLimit,
                     DefaultSearchLimit, out var limit, out error))
@@ -494,7 +651,7 @@ internal static class FileTools
             }
 
             arguments = new SearchFileArguments(
-                query, path!, glob, regex, caseSensitive, includeHidden, limit);
+                query, path!, glob, regex, caseSensitive, includeHidden, limit, includeIgnored);
             return true;
         }
     }
@@ -587,7 +744,8 @@ internal static class FileTools
                          fullPath!, workspace, recursive,
                          arguments.IncludeHidden, state, cancellationToken,
                          includeRootFile: true,
-                         breadthFirst: true))
+                         breadthFirst: true,
+                         respectIgnores: !arguments.IncludeIgnored))
             {
                 if (entry.Type != "file" || !MatchesGlob(arguments.Glob, entry.MatchRelativePath))
                     continue;
@@ -692,16 +850,24 @@ internal static class FileTools
             }
             truncated |= state.LimitReached;
             skippedFiles += state.SkippedEntries;
-            var warning = truncated
-                ? "Search was incomplete because a scan or result bound was reached. " +
-                  "Narrow path, glob, or query and retry before treating omitted matches as absent."
-                : null;
+            var warnings = new List<string>(2);
+            if (truncated)
+                warnings.Add("Search was incomplete because a scan or result bound was reached. " +
+                             "Narrow path, glob, or query and retry before treating omitted matches as absent.");
+            if (state.UnappliedIgnoreFiles > 0)
+                warnings.Add($"{state.UnappliedIgnoreFiles} .gitignore file(s) could not be read or exceeded the " +
+                             "size bound and were not applied, so ignored paths may appear.");
+            if (matches.Count == 0 && state.IgnoredEntries > 0)
+                warnings.Add($"{state.IgnoredEntries} path(s) excluded by .gitignore or .git were not searched; " +
+                             "set include_ignored to search them.");
             return new SearchFileResult(
                 "success", truncated ? "truncated" : "ok", arguments.Path,
                 arguments.Query, arguments.Glob, arguments.Regex,
                 arguments.CaseSensitive, arguments.IncludeHidden,
                 matches, truncated, arguments.Limit,
-                scannedFiles, scannedBytes, skippedFiles, warning, null);
+                scannedFiles, scannedBytes, skippedFiles,
+                warnings.Count == 0 ? null : string.Join(" ", warnings), null,
+                IncludeIgnored: arguments.IncludeIgnored, IgnoredEntries: state.IgnoredEntries);
         }
         catch (OperationCanceledException) { throw; }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -714,18 +880,26 @@ internal static class FileTools
         ReadFileArguments arguments,
         string workspace,
         CancellationToken cancellationToken = default,
-        Func<Task>? beforeMetadata = null)
+        Func<Task>? beforeMetadata = null,
+        Func<string, bool>? hiddenPath = null)
     {
         var mappedPath = WorkspacePathNormalization.Normalize(arguments.Path, workspace, out var pathNote);
         if (pathNote is not null)
         {
-            var mapped = await ReadAsync(arguments with { Path = mappedPath }, workspace, cancellationToken, beforeMetadata);
+            var mapped = await ReadAsync(arguments with { Path = mappedPath }, workspace, cancellationToken, beforeMetadata,
+                hiddenPath);
             return mapped with { Note = pathNote };
         }
         if (!TryResolveFile(arguments.Path, workspace, out _, out var code, out var message))
-            return ReadError(arguments, code!, code == "not_found"
+        {
+            if (code != "not_found") return ReadError(arguments, code!, message!);
+            var suggestions = SuggestPaths(arguments.Path, workspace, hiddenPath, cancellationToken);
+            return ReadError(arguments, code, suggestions.Count == 0
                 ? "File does not exist; use file_list or file_search to find the right path."
-                : message!);
+                : $"File does not exist. Did you mean {string.Join(", ", suggestions)}? Otherwise use file_list " +
+                  "or file_search to find the right path.") with
+            { Suggestions = suggestions.Count == 0 ? null : suggestions };
+        }
 
         try
         {
@@ -792,7 +966,8 @@ internal static class FileTools
                         : $"Requested start_line {arguments.StartLine} exceeds the file's {metadata.TotalLines} lines.",
                     RequestedStartByte: null,
                     ReturnedStartByte: checked((int)metadata.SizeBytes),
-                    ReturnedEndByte: checked((int)metadata.SizeBytes));
+                    ReturnedEndByte: checked((int)metadata.SizeBytes),
+                    LineNumbers: arguments.LineNumbers);
             }
 
             var lastRequested = arguments.EndLine is int requestedEnd
@@ -801,9 +976,14 @@ internal static class FileTools
             var requestedLineCount = lastRequested - arguments.StartLine + 1;
             var completedLines = 0;
             var contentBytes = 0;
+            // line_numbers prefixes count toward the same returned-content bound.
+            var prefixBytes = 0;
             for (var index = 0; index < bytes.Length && index < MaxReadContentBytes; index++)
             {
                 if (bytes[index] != (byte)'\n') continue;
+                var linePrefix = arguments.LineNumbers ? LineNumberPrefixBytes(arguments.StartLine + completedLines) : 0;
+                if (index + 1 + prefixBytes + linePrefix > MaxReadContentBytes) break;
+                prefixBytes += linePrefix;
                 completedLines++;
                 contentBytes = index + 1;
                 if (completedLines == requestedLineCount) break;
@@ -813,29 +993,35 @@ internal static class FileTools
             var windowReachedEnd = snapshot.ContentStartByte + bytes.Length >= metadata.SizeBytes;
             if (completedLines < requestedLineCount
                 && windowReachedEnd
-                && bytes.Length <= MaxReadContentBytes
-                && contentBytes < bytes.Length)
+                && contentBytes < bytes.Length
+                && bytes.Length + prefixBytes
+                   + (arguments.LineNumbers ? LineNumberPrefixBytes(arguments.StartLine + completedLines) : 0)
+                   <= MaxReadContentBytes)
             {
                 completedLines++;
                 contentBytes = bytes.Length;
             }
             if (completedLines == 0)
             {
-                var prefixBytes = Utf8PrefixLength(bytes, 0, MaxReadContentBytes);
-                var prefixContent = StrictUtf8.GetString(bytes, 0, prefixBytes);
+                var numberBytes = arguments.LineNumbers ? LineNumberPrefixBytes(arguments.StartLine) : 0;
+                var partialBytes = Utf8PrefixLength(bytes, 0, MaxReadContentBytes - numberBytes);
+                var partialContent = StrictUtf8.GetString(bytes, 0, partialBytes);
                 return new ReadFileResult(
-                    "success", "truncated", arguments.Path, prefixContent,
+                    "success", "truncated", arguments.Path,
+                    arguments.LineNumbers ? NumberLines(partialContent, arguments.StartLine) : partialContent,
                     arguments.StartLine, arguments.EndLine,
                     arguments.StartLine, arguments.StartLine, true,
                     null,
                     metadata, null, true,
                     $"Content was truncated to the {MaxReadContentBytes}-byte maximum without splitting UTF-8. "
-                    + $"Line {arguments.StartLine} itself exceeds that maximum; continue at byte {startByte + prefixBytes}.",
-                    null, startByte, startByte + prefixBytes, startByte + prefixBytes);
+                    + $"Line {arguments.StartLine} itself exceeds that maximum; continue at byte {startByte + partialBytes}.",
+                    null, startByte, startByte + partialBytes, startByte + partialBytes,
+                    LineNumbers: arguments.LineNumbers);
             }
 
             var returnedEnd = arguments.StartLine + completedLines - 1;
             var content = StrictUtf8.GetString(bytes, 0, contentBytes);
+            if (arguments.LineNumbers) content = NumberLines(content, arguments.StartLine);
             var nextLine = returnedEnd < metadata.TotalLines ? returnedEnd + 1 : (int?)null;
             var contentTruncated = completedLines < requestedLineCount;
             var rangeClamped = arguments.EndLine is int explicitEnd
@@ -852,7 +1038,8 @@ internal static class FileTools
                     : rangeClamped
                         ? $"Requested end_line {arguments.EndLine} exceeds the file's {metadata.TotalLines} lines; returned through line {returnedEnd}."
                         : null,
-                null, startByte, endByte, contentTruncated ? endByte : null);
+                null, startByte, endByte, contentTruncated ? endByte : null,
+                LineNumbers: arguments.LineNumbers);
         }
         catch (FileSizeLimitException exception)
         {
@@ -909,8 +1096,11 @@ internal static class FileTools
             {
                 currentBytes = await ReadAllBytesConfinedAsync(directory, cancellationToken);
                 currentText = StrictUtf8.GetString(currentBytes);
-                _ = StrictUtf8.GetByteCount(arguments.OldText);
-                _ = StrictUtf8.GetByteCount(arguments.NewText);
+                foreach (var edit in arguments.Edits)
+                {
+                    _ = StrictUtf8.GetByteCount(edit.OldText);
+                    _ = StrictUtf8.GetByteCount(edit.NewText);
+                }
             }
             catch (Exception exception) when (exception is DecoderFallbackException or EncoderFallbackException)
             {
@@ -943,50 +1133,25 @@ internal static class FileTools
                     "require_sha256_match=true prevents editing a changed file. Re-read it with file_read, then " +
                     "retry with the new sha256 if the edit still applies.");
             }
-            var occurrences = CountOccurrences(currentText, arguments.OldText);
-            if (occurrences != 1)
-            {
-                var changedNote = staleRevision
-                    ? " The file has changed since expected_sha256 was read (its current sha256 is before_sha256)."
-                    : "";
-                return occurrences == 0
-                    ? new EditFileResult(
-                        "conflict", "missing_match",
-                        arguments.Path, arguments.ExpectedSha256, currentHash, null, strategy,
-                        false, currentBytes.Length, currentBytes.Length,
-                        "old_text was not found exactly." + changedNote + " See hint, then copy old_text " +
-                        "exactly from the current file, including whitespace and line endings.",
-                        MissingMatchHint(currentText, arguments.OldText, arguments.NewText))
-                    : new EditFileResult(
-                        "conflict", "duplicate_match",
-                        arguments.Path, arguments.ExpectedSha256, currentHash, null, strategy,
-                        false, currentBytes.Length, currentBytes.Length,
-                        DuplicateMatchError(currentText, arguments.OldText) + changedNote);
-            }
-
-            if (arguments.OldText == arguments.NewText)
+            var failure = ApplyEdits(
+                arguments, currentText, currentBytes.Length, currentHash, strategy, staleRevision, cancellationToken,
+                out var applied);
+            if (failure is not null) return failure;
+            var outcomes = applied!.Outcomes;
+            if (string.Equals(applied.Content, currentText, StringComparison.Ordinal))
             {
                 return new EditFileResult(
                     "noop", "already_applied", arguments.Path, arguments.ExpectedSha256,
                     currentHash, currentHash, strategy, false,
                     currentBytes.Length, currentBytes.Length,
-                    "old_text and new_text are identical; the file was not rewritten.");
+                    !arguments.EditsArray && arguments.Edits[0].OldText == arguments.Edits[0].NewText
+                        ? "old_text and new_text are identical; the file was not rewritten."
+                        : "The edits leave the file unchanged; it was not rewritten.",
+                    Match: applied.Match, Edits: outcomes);
             }
 
-            var replacementBytes = (long)currentBytes.Length
-                - StrictUtf8.GetByteCount(arguments.OldText) + StrictUtf8.GetByteCount(arguments.NewText);
-            if (replacementBytes > MaxMutationFileBytes)
-                return EditError(arguments, "file_too_large",
-                    $"Replacement would exceed the {MaxMutationFileBytes}-byte mutation limit; no file was written.",
-                    currentHash, strategy);
-
-            var matchAt = currentText.IndexOf(arguments.OldText, StringComparison.Ordinal);
-            var newContent = string.Concat(
-                currentText.AsSpan(0, matchAt),
-                arguments.NewText,
-                currentText.AsSpan(matchAt + arguments.OldText.Length));
             byte[] newBytes;
-            try { newBytes = StrictUtf8.GetBytes(newContent); }
+            try { newBytes = StrictUtf8.GetBytes(applied.Content); }
             catch (EncoderFallbackException)
             {
                 return EditError(arguments, "invalid_utf8", "Replacement text is not valid UTF-8 text.", currentHash);
@@ -1051,7 +1216,9 @@ internal static class FileTools
                 return new EditFileResult(
                     "success", "edited", arguments.Path, arguments.ExpectedSha256,
                     currentHash, Sha256(newBytes), strategy, true,
-                    currentBytes.Length, newBytes.Length, null);
+                    currentBytes.Length, newBytes.Length, null,
+                    Match: applied.Match, Edits: outcomes,
+                    Diff: UnifiedDiff.Create(currentText, applied.Content, applied.Tracker.Changes()));
             }
             catch (OperationCanceledException exception) { operationFailure = exception; throw; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -1069,6 +1236,108 @@ internal static class FileTools
                 WorkspaceFileSystem.CleanupTemporaryFile(directory, temporaryName, operationFailure, published);
             }
         }
+    }
+
+    private sealed record AppliedEdits(
+        string Content, string Match, IReadOnlyList<EditOutcome> Outcomes, UnifiedDiff.Tracker Tracker);
+
+    // Applies the edits in order to the in-memory text. A failing edit returns its conflict or
+    // error result and nothing is written; an edit whose old_text equals its new_text is
+    // matched (so it must still be unique) but not applied.
+    private static EditFileResult? ApplyEdits(
+        EditFileArguments arguments,
+        string currentText,
+        long currentByteCount,
+        string currentHash,
+        string strategy,
+        bool staleRevision,
+        CancellationToken cancellationToken,
+        out AppliedEdits? applied)
+    {
+        applied = null;
+        var working = currentText;
+        var workingBytes = currentByteCount;
+        var loosest = FileEditMatcher.Tier.Exact;
+        var outcomes = new List<EditOutcome>(arguments.Edits.Count);
+        var tracker = new UnifiedDiff.Tracker(currentText.Length);
+        var changedNote = staleRevision
+            ? " The file has changed since expected_sha256 was read (its current sha256 is before_sha256)."
+            : "";
+        for (var index = 0; index < arguments.Edits.Count; index++)
+        {
+            var edit = arguments.Edits[index];
+            var label = arguments.EditsArray ? $"edits[{index}]: " : "";
+            var batchNote = !arguments.EditsArray ? ""
+                : index == 0 ? " No edit of this call was applied."
+                : " Line numbers count the earlier edits of this call; no edit of this call was applied.";
+            int? editIndex = arguments.EditsArray ? index : null;
+            EditFileResult Conflict(string code, string error, string? hint, string? match) =>
+                new("conflict", code, arguments.Path, arguments.ExpectedSha256, currentHash, null, strategy,
+                    false, currentByteCount, currentByteCount, error, hint, Match: match, EditIndex: editIndex);
+            EditFileResult TooLarge() =>
+                EditError(arguments, "file_too_large",
+                    $"{label}Replacement would exceed the {MaxMutationFileBytes}-byte mutation limit; no file was written.",
+                    currentHash, strategy) with
+                { EditIndex = editIndex };
+
+            if (edit.ReplaceAll)
+            {
+                var count = FileEditMatcher.CountExactOccurrences(working, edit.OldText);
+                if (count == 0)
+                    return Conflict("missing_match",
+                        $"{label}old_text was not found exactly; replace_all replaces exact occurrences only." +
+                        changedNote + batchNote + " See hint, then copy old_text exactly from the current file.",
+                        MissingMatchHint(working, edit.OldText, edit.NewText), null);
+                var delta = (long)count * (StrictUtf8.GetByteCount(edit.NewText) - StrictUtf8.GetByteCount(edit.OldText));
+                if (workingBytes + delta > MaxMutationFileBytes) return TooLarge();
+                workingBytes += delta;
+                if (edit.OldText != edit.NewText)
+                {
+                    var replacements = tracker.CanTrack(count) ? new List<(int, int, int)>(count) : null;
+                    var builder = new StringBuilder(checked((int)Math.Max(0,
+                        working.Length + (long)count * (edit.NewText.Length - edit.OldText.Length))));
+                    var offset = 0;
+                    for (var at = working.IndexOf(edit.OldText, StringComparison.Ordinal); at >= 0;
+                         at = working.IndexOf(edit.OldText, offset, StringComparison.Ordinal))
+                    {
+                        builder.Append(working, offset, at - offset).Append(edit.NewText);
+                        replacements?.Add((at, at + edit.OldText.Length, edit.NewText.Length));
+                        offset = at + edit.OldText.Length;
+                    }
+                    builder.Append(working, offset, working.Length - offset);
+                    if (replacements is null) tracker.Abandon();
+                    else tracker.Replace(replacements);
+                    working = builder.ToString();
+                }
+                outcomes.Add(new(FileEditMatcher.Name(FileEditMatcher.Tier.Exact), count));
+                continue;
+            }
+
+            var match = FileEditMatcher.Find(working, edit.OldText, cancellationToken);
+            if (match.Outcome == FileEditMatcher.Outcome.Missing)
+                return Conflict("missing_match",
+                    $"{label}old_text was not found exactly, nor as a unique line-ending, typographic or " +
+                    "trailing-whitespace variant." + changedNote + batchNote + " See hint, then copy old_text " +
+                    "exactly from the current file, including indentation.",
+                    MissingMatchHint(working, edit.OldText, edit.NewText), null);
+            if (match.Outcome == FileEditMatcher.Outcome.Ambiguous)
+                return Conflict("duplicate_match", label + DuplicateMatchError(match) + changedNote + batchNote,
+                    match.Tier == FileEditMatcher.Tier.Exact ? null : MissingMatchHint(working, edit.OldText, edit.NewText),
+                    FileEditMatcher.Name(match.Tier));
+            if (match.Tier > loosest) loosest = match.Tier;
+            outcomes.Add(new(FileEditMatcher.Name(match.Tier), 1));
+            if (edit.OldText == edit.NewText) continue;
+
+            var replacement = FileEditMatcher.Replacement(working, match, edit.OldText, edit.NewText);
+            var replacementDelta = StrictUtf8.GetByteCount(replacement)
+                - (long)StrictUtf8.GetByteCount(working.AsSpan(match.Start, match.End - match.Start));
+            if (workingBytes + replacementDelta > MaxMutationFileBytes) return TooLarge();
+            workingBytes += replacementDelta;
+            working = string.Concat(working.AsSpan(0, match.Start), replacement, working.AsSpan(match.End));
+            tracker.Replace([(match.Start, match.End, replacement.Length)]);
+        }
+        applied = new(working, FileEditMatcher.Name(loosest), outcomes, tracker);
+        return null;
     }
 
     internal static async Task<CreateFileResult> CreateAsync(
@@ -1247,7 +1516,8 @@ internal static class FileTools
                 return new CreateFileResult(
                     "success", "written", arguments.Path, arguments.ExpectedSha256,
                     currentHash, existed ? "replaced" : "created", newBytes.LongLength,
-                    Sha256(newBytes), null, currentBytes?.LongLength ?? 0);
+                    Sha256(newBytes), null, currentBytes?.LongLength ?? 0,
+                    Diff: existed ? UnifiedDiff.Create(StrictUtf8.GetString(currentBytes!), arguments.Content, null) : null);
             }
             catch (OperationCanceledException exception) { operationFailure = exception; throw; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -1368,9 +1638,134 @@ internal static class FileTools
                 final_newline = result.Encoding == "utf8" ? result.Metadata.FinalNewline : (bool?)null,
                 bom = result.Encoding == "utf8" ? result.Metadata.Bom : (bool?)null
             },
+            line_numbers = result.LineNumbers,
+            did_you_mean = result.Suggestions,
             error = result.Error,
             note = result.Note
         });
+    }
+
+    // line_numbers format: the 1-based decimal line number, one TAB, then the line unchanged.
+    private static int LineNumberPrefixBytes(int line) =>
+        line.ToString(System.Globalization.CultureInfo.InvariantCulture).Length + 1;
+
+    private static string NumberLines(string content, int firstLine)
+    {
+        if (content.Length == 0) return content;
+        var builder = new StringBuilder(content.Length + 16);
+        var line = firstLine;
+        var start = 0;
+        while (start < content.Length)
+        {
+            var newline = content.IndexOf('\n', start);
+            var end = newline < 0 ? content.Length : newline + 1;
+            builder.Append(line.ToString(System.Globalization.CultureInfo.InvariantCulture)).Append('\t')
+                .Append(content, start, end - start);
+            line++;
+            start = end;
+        }
+        return builder.ToString();
+    }
+
+    // Up to MaxSuggestions existing files for a missing file_read path: a case-insensitive
+    // equal path first, then the same file name elsewhere, the same name ignoring case, and
+    // close names (edit distance), nearer the requested directory first. The scan starts at
+    // the nearest existing ancestor directory, shares the bounded traversal of file_search
+    // (no symlinks, .gitignore honoured, hidden entries only when the request names one) and
+    // never leaves the workspace. Paths hidden by read deny rules are never suggested.
+    private static IReadOnlyList<string> SuggestPaths(
+        string relativePath, string workspace, Func<string, bool>? hiddenPath, CancellationToken cancellationToken)
+    {
+        var requested = NormalizeRelativePath(relativePath).Trim('/');
+        var segments = requested.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (segments.Length == 0) return [];
+        var name = segments[^1];
+        var directory = string.Join('/', segments[..^1]);
+        string? root = null;
+        while (true)
+        {
+            var candidate = directory.Length == 0 ? "." : directory;
+            if (TryResolveDiscoveryPath(candidate, workspace, requireDirectory: true, out var full, out _, out _))
+            {
+                root = full;
+                break;
+            }
+            if (directory.Length == 0) break;
+            var slash = directory.LastIndexOf('/');
+            directory = slash < 0 ? "" : directory[..slash];
+        }
+        if (root is null) return [];
+
+        var includeHidden = segments.Any(segment => segment.StartsWith('.') && segment is not ("." or ".."));
+        var maximumDistance = Math.Clamp(name.Length / 4, 1, 3);
+        var candidates = new List<(int Rank, int Distance, int Shared, string Path)>();
+        try
+        {
+            foreach (var entry in EnumerateWorkspaceEntries(
+                         root, workspace, recursive: true, includeHidden, new WorkspaceScanState(),
+                         cancellationToken, breadthFirst: true, respectIgnores: true))
+            {
+                if (entry.Type != "file" || hiddenPath?.Invoke(entry.WorkspaceRelativePath) == true) continue;
+                int rank;
+                var distance = 0;
+                if (string.Equals(entry.WorkspaceRelativePath, requested, StringComparison.OrdinalIgnoreCase)) rank = 0;
+                else if (string.Equals(entry.Name, name, StringComparison.Ordinal)) rank = 1;
+                else if (string.Equals(entry.Name, name, StringComparison.OrdinalIgnoreCase)) rank = 2;
+                else if ((distance = BoundedEditDistance(entry.Name, name, maximumDistance)) <= maximumDistance) rank = 3;
+                else continue;
+                candidates.Add((rank, distance, SharedLeadingSegments(entry.WorkspaceRelativePath, segments),
+                    entry.WorkspaceRelativePath));
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Suggestions are optional advice; the not_found result stands without them.
+        }
+        return candidates
+            .OrderBy(candidate => candidate.Rank)
+            .ThenBy(candidate => candidate.Distance)
+            .ThenByDescending(candidate => candidate.Shared)
+            .ThenBy(candidate => candidate.Path.Length)
+            .ThenBy(candidate => candidate.Path, StringComparer.Ordinal)
+            .Take(MaxSuggestions)
+            .Select(candidate => candidate.Path)
+            .ToArray();
+    }
+
+    private static int SharedLeadingSegments(string path, string[] requested)
+    {
+        var shared = 0;
+        foreach (var segment in path.Split('/'))
+        {
+            if (shared >= requested.Length - 1 || !string.Equals(segment, requested[shared], StringComparison.Ordinal))
+                break;
+            shared++;
+        }
+        return shared;
+    }
+
+    // Case-insensitive Levenshtein distance, or maximum + 1 once it must exceed maximum.
+    private static int BoundedEditDistance(string left, string right, int maximum)
+    {
+        if (Math.Abs(left.Length - right.Length) > maximum) return maximum + 1;
+        var previous = new int[right.Length + 1];
+        var current = new int[right.Length + 1];
+        for (var column = 0; column <= right.Length; column++) previous[column] = column;
+        for (var row = 1; row <= left.Length; row++)
+        {
+            current[0] = row;
+            var best = current[0];
+            for (var column = 1; column <= right.Length; column++)
+            {
+                var cost = char.ToLowerInvariant(left[row - 1]) == char.ToLowerInvariant(right[column - 1]) ? 0 : 1;
+                current[column] = Math.Min(Math.Min(current[column - 1] + 1, previous[column] + 1),
+                    previous[column - 1] + cost);
+                best = Math.Min(best, current[column]);
+            }
+            if (best > maximum) return maximum + 1;
+            (previous, current) = (current, previous);
+        }
+        return previous[right.Length];
     }
 
     private static string TruncationSentinel(ReadFileResult result, int nextByte) =>
@@ -1386,13 +1781,26 @@ internal static class FileTools
         before_sha256 = result.CurrentSha256,
         after_sha256 = result.NewSha256,
         strategy = result.Strategy,
+        match = result.Match,
+        edits = result.Edits?.Select(edit => new { match = edit.Match, replacements = edit.Replacements }),
+        edit_index = result.EditIndex,
         changed = result.Changed,
         old_bytes = result.OldBytes,
         new_bytes = result.NewBytes,
+        diff = DiffContent(result.Diff),
         error = result.Error,
         hint = result.Hint,
         note = result.Note
     });
+
+    // Unified hunks only (no file header), at most UnifiedDiff.MaxBytes UTF-8 bytes.
+    private static object? DiffContent(UnifiedDiff.Result? diff) => diff is null ? null : new
+    {
+        unified = diff.Text,
+        added = diff.Added,
+        removed = diff.Removed,
+        truncated = diff.Truncated
+    };
 
     internal static string ProviderContent(CreateFileResult result) => ModelInputJson.Serialize(new
     {
@@ -1405,6 +1813,7 @@ internal static class FileTools
         old_bytes = result.OldBytes,
         bytes_written = result.BytesWritten,
         sha256 = result.Sha256,
+        diff = DiffContent(result.Diff),
         error = result.Error,
         note = result.Note
     });
@@ -1437,6 +1846,7 @@ internal static class FileTools
         regex = result.Regex,
         case_sensitive = result.CaseSensitive,
         include_hidden = result.IncludeHidden,
+        include_ignored = result.IncludeIgnored,
         matches = result.Matches.Select(match => new
         {
             path = match.Path,
@@ -1448,6 +1858,7 @@ internal static class FileTools
         scanned_files = result.ScannedFiles,
         scanned_bytes = result.ScannedBytes,
         skipped_files = result.SkippedFiles,
+        ignored_entries = result.IgnoredEntries,
         warning = result.Warning,
         error = result.Error,
         note = result.Note
@@ -1493,7 +1904,7 @@ internal static class FileTools
         string error) =>
         new("error", code, arguments.Path, arguments.Query, arguments.Glob,
             arguments.Regex, arguments.CaseSensitive, arguments.IncludeHidden,
-            [], false, arguments.Limit, 0, 0, 0, null, error);
+            [], false, arguments.Limit, 0, 0, 0, null, error, IncludeIgnored: arguments.IncludeIgnored);
 
     private static bool TryResolveDiscoveryPath(
         string relativePath,
@@ -1547,12 +1958,14 @@ internal static class FileTools
         WorkspaceScanState state,
         CancellationToken cancellationToken,
         bool includeRootFile = false,
-        bool breadthFirst = false)
+        bool breadthFirst = false,
+        bool respectIgnores = false)
     {
         cancellationToken.ThrowIfCancellationRequested();
         var workspaceRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
         if (File.Exists(fullPath))
         {
+            // An explicitly named path is always scanned, even when ignored.
             if (!includeRootFile || !state.TryReserveEntry()) yield break;
             state.VisitedEntries++;
             var relative = NormalizeRelativePath(Path.GetRelativePath(workspaceRoot, fullPath));
@@ -1562,8 +1975,8 @@ internal static class FileTools
         }
 
         var rootRelative = NormalizeRelativePath(Path.GetRelativePath(workspaceRoot, fullPath));
-        var pending = new LinkedList<WorkspaceEntry>();
-        AddChildren(rootRelative, "");
+        var pending = new LinkedList<(WorkspaceEntry Entry, IgnoreScope? Scope)>();
+        AddChildren(rootRelative, "", respectIgnores ? AncestorIgnoreScope(rootRelative) : null);
         while (pending.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
@@ -1573,7 +1986,7 @@ internal static class FileTools
                 yield break;
             }
 
-            var entry = pending.First!.Value;
+            var (entry, scope) = pending.First!.Value;
             pending.RemoveFirst();
             state.VisitedEntries++;
             if (!includeHidden && entry.Name.StartsWith('.'))
@@ -1582,10 +1995,10 @@ internal static class FileTools
             yield return entry;
 
             if (recursive && entry.Type == "directory")
-                AddChildren(entry.WorkspaceRelativePath, entry.MatchRelativePath);
+                AddChildren(entry.WorkspaceRelativePath, entry.MatchRelativePath, scope);
         }
 
-        void AddChildren(string workspaceRelativeDirectory, string matchRelativeDirectory)
+        void AddChildren(string workspaceRelativeDirectory, string matchRelativeDirectory, IgnoreScope? scope)
         {
             var entries = new List<WorkspaceEntry>();
             try
@@ -1634,15 +2047,76 @@ internal static class FileTools
 
             entries.Sort(static (left, right) =>
                 StringComparer.Ordinal.Compare(left.Name, right.Name));
+            if (respectIgnores)
+            {
+                if (entries.Any(entry => entry is { Name: GitIgnoreRules.FileName, Type: "file" }))
+                    scope = LoadIgnoreScope(scope, workspaceRelativeDirectory);
+                // git never treats a .git directory (or gitdir file) as worktree content.
+                var kept = new List<WorkspaceEntry>(entries.Count);
+                foreach (var entry in entries)
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    if (entry.Name != ".git" && scope?.IsIgnored(entry.WorkspaceRelativePath, entry.Type == "directory") != true)
+                        kept.Add(entry);
+                }
+                state.IgnoredEntries += entries.Count - kept.Count;
+                entries = kept;
+            }
             if (breadthFirst)
             {
-                foreach (var entry in entries) pending.AddLast(entry);
+                foreach (var entry in entries) pending.AddLast((entry, scope));
             }
             else
             {
                 for (var index = entries.Count - 1; index >= 0; index--)
-                    pending.AddFirst(entries[index]);
+                    pending.AddFirst((entries[index], scope));
             }
+        }
+
+        // .gitignore files of the workspace root and every directory above the scan root apply
+        // to entries beneath it; the scan root's own file is read with its children.
+        IgnoreScope? AncestorIgnoreScope(string relativeDirectory)
+        {
+            IgnoreScope? scope = null;
+            if (relativeDirectory == ".") return scope;
+            var segments = relativeDirectory.Split('/');
+            for (var depth = 0; depth < segments.Length; depth++)
+            {
+                var directory = depth == 0 ? "." : string.Join('/', segments[..depth]);
+                var path = depth == 0 ? GitIgnoreRules.FileName : $"{directory}/{GitIgnoreRules.FileName}";
+                var full = Path.Combine(workspaceRoot, path);
+                FileAttributes attributes;
+                try { attributes = File.GetAttributes(full); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { continue; }
+                if ((attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0) continue;
+                scope = LoadIgnoreScope(scope, directory);
+            }
+            return scope;
+        }
+
+        IgnoreScope? LoadIgnoreScope(IgnoreScope? parent, string directory)
+        {
+            var rules = GitIgnoreRules.TryLoad(workspace, directory, MaxIgnoreBytes - state.IgnoreBytes, out var read);
+            state.IgnoreBytes += read;
+            // Each entry is checked against every pattern of its directory chain, so the chain's
+            // pattern count (not only its bytes) bounds the work per entry.
+            var patterns = (parent?.Patterns ?? 0) + (rules?.PatternCount ?? 0);
+            if (rules is not null && patterns <= GitIgnoreRules.MaxApplicablePatterns)
+                return new IgnoreScope(parent, rules, patterns);
+            state.UnappliedIgnoreFiles++;
+            return parent;
+        }
+    }
+
+    // Applies the deepest .gitignore that decides first, as git does.
+    // Patterns: the chain's total pattern count (GitIgnoreRules.MaxApplicablePatterns).
+    private sealed record IgnoreScope(IgnoreScope? Parent, GitIgnoreRules Rules, int Patterns)
+    {
+        internal bool IsIgnored(string workspaceRelativePath, bool isDirectory)
+        {
+            for (var scope = this; scope is not null; scope = scope.Parent)
+                if (scope.Rules.Decide(workspaceRelativePath, isDirectory) is { } ignored) return ignored;
+            return false;
         }
     }
 
@@ -2005,27 +2479,10 @@ internal static class FileTools
     private static int BinaryReadLimit(string encoding) => encoding == "hex"
         ? MaxReadContentBytes / 2 : MaxReadContentBytes / 4 * 3;
 
-    private static int CountOccurrences(string content, string value)
-    {
-        var count = 0;
-        var offset = 0;
-        while (offset <= content.Length - value.Length)
-        {
-            var found = content.IndexOf(value, offset, StringComparison.Ordinal);
-            if (found < 0) break;
-            count++;
-            if (count > 1) break;
-            offset = found + 1;
-        }
-        return count;
-    }
-
     private const int MaxEditHintSourceCharacters = 1_048_576;
     private const int MaxEditHintPrefixCharacters = 2_000;
     private const int MaxEditHintRegionCharacters = 800;
     private const int EditHintSnippetCharacters = 60;
-    private const int MaxDuplicateCount = 100;
-    private const int MaxDuplicateLines = 5;
 
     // Read-only diagnostics for a failed exact match. They quote a bounded excerpt of the agent's
     // own workspace file (the same authority as file_read) and are never applied: whitespace can
@@ -2083,30 +2540,15 @@ internal static class FileTools
         return string.Join(" ", hints);
     }
 
-    private static string DuplicateMatchError(string current, string oldText)
+    private static string DuplicateMatchError(FileEditMatcher.Match match)
     {
-        var lines = new List<int>(MaxDuplicateLines);
-        var count = 0;
-        var listed = 0;
-        var offset = 0;
-        var lineOffset = 0;
-        var line = 1;
-        while (count < MaxDuplicateCount)
-        {
-            var found = current.IndexOf(oldText, offset, StringComparison.Ordinal);
-            if (found < 0) break;
-            count++;
-            if (lines.Count < MaxDuplicateLines)
-            {
-                line += current.AsSpan(lineOffset, found - lineOffset).Count('\n');
-                lineOffset = found;
-                if (lines.Count == 0 || lines[^1] != line) lines.Add(line);
-                listed = count;
-            }
-            offset = found + 1;
-        }
-        var total = count == MaxDuplicateCount ? $"{MaxDuplicateCount}+" : count.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        return $"old_text occurs {total} times (lines {string.Join(", ", lines)}{(count > listed ? ", …" : "")}); " +
+        var total = match.Count >= FileEditMatcher.MaxCountedMatches
+            ? $"{FileEditMatcher.MaxCountedMatches}+"
+            : match.Count.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        var occurs = match.Tier == FileEditMatcher.Tier.Exact
+            ? "old_text occurs"
+            : $"old_text does not occur exactly, and {FileEditMatcher.Description(match.Tier)} it occurs";
+        return $"{occurs} {total} times (lines {string.Join(", ", match.Lines)}{(match.Count > match.Listed ? ", …" : "")}); " +
                "add neighboring lines to old_text so it matches exactly once.";
     }
 
@@ -2248,6 +2690,46 @@ internal static class FileTools
         int maxLength,
         bool allowEmpty,
         out string? value,
+        out string? error) =>
+        TryRequiredString(root, toolName, name, name, maxLength, allowEmpty, out value, out error);
+
+    // displayName locates a nested property in messages (for example edits[2].old_text).
+    private static bool TryRequiredString(
+        JsonElement root,
+        string toolName,
+        string displayName,
+        string name,
+        int maxLength,
+        bool allowEmpty,
+        out string? value,
+        out string? error)
+    {
+        value = null;
+        if (!root.TryGetProperty(name, out var element) || element.ValueKind != JsonValueKind.String)
+        {
+            error = $"{toolName} requires string argument '{displayName}'.";
+            return false;
+        }
+        value = element.GetString()!;
+        if ((!allowEmpty && value.Length == 0) || value.Length > maxLength)
+        {
+            error = allowEmpty
+                ? $"{toolName} argument '{displayName}' must contain at most {maxLength} characters."
+                : $"{toolName} argument '{displayName}' must contain 1 to {maxLength} characters.";
+            value = null;
+            return false;
+        }
+        error = null;
+        return true;
+    }
+
+    private static bool TryRequiredUtf8String(
+        JsonElement root,
+        string toolName,
+        string name,
+        int maxBytes,
+        bool allowEmpty,
+        out string? value,
         out string? error)
     {
         value = null;
@@ -2256,15 +2738,22 @@ internal static class FileTools
             error = $"{toolName} requires string argument '{name}'.";
             return false;
         }
-        value = element.GetString()!;
-        if ((!allowEmpty && value.Length == 0) || value.Length > maxLength)
+        var text = element.GetString()!;
+        int bytes;
+        try { bytes = StrictUtf8.GetByteCount(text); }
+        catch (EncoderFallbackException)
         {
-            error = allowEmpty
-                ? $"{toolName} argument '{name}' must contain at most {maxLength} characters."
-                : $"{toolName} argument '{name}' must contain 1 to {maxLength} characters.";
-            value = null;
+            error = $"{toolName} argument '{name}' must contain valid Unicode.";
             return false;
         }
+        if ((!allowEmpty && bytes == 0) || bytes > maxBytes)
+        {
+            error = $"{toolName} argument '{name}' has {bytes} UTF-8 bytes; it must contain " +
+                    $"{(allowEmpty ? "at most" : "1 to")} {maxBytes} UTF-8 bytes. Split larger content: create the " +
+                    "file with the first part, then add the rest with file_edit.";
+            return false;
+        }
+        value = text;
         error = null;
         return true;
     }
@@ -2336,7 +2825,8 @@ internal static class FileTools
         string name,
         bool defaultValue,
         out bool value,
-        out string? error)
+        out string? error,
+        string label = "")
     {
         if (!root.TryGetProperty(name, out var element))
         {
@@ -2347,7 +2837,7 @@ internal static class FileTools
         if (element.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
         {
             value = defaultValue;
-            error = $"{toolName} argument '{name}' must be a boolean.";
+            error = $"{toolName} argument '{label}{name}' must be a boolean.";
             return false;
         }
         value = element.GetBoolean();
@@ -2423,13 +2913,19 @@ internal static class FileTools
         int StartLine,
         int? EndLine,
         int? StartByte = null,
-        string Encoding = "utf8");
+        string Encoding = "utf8",
+        bool LineNumbers = false);
+    // EditsArray records the call form, which names a failing edit (edits[i]) in results.
     internal sealed record EditFileArguments(
         string Path,
-        string OldText,
-        string NewText,
+        IReadOnlyList<EditOperation> Edits,
         string? ExpectedSha256,
-        bool RequireSha256Match = false);
+        bool RequireSha256Match = false,
+        bool EditsArray = false);
+    internal sealed record EditOperation(string OldText, string NewText, bool ReplaceAll = false);
+    // One applied edit: the tier that matched (always exact for replace_all) and how many
+    // occurrences it replaced.
+    internal sealed record EditOutcome(string Match, int Replacements);
     internal sealed record CreateFileArguments(string Path, string Content, string? ExpectedSha256 = null);
     internal sealed record ListFileArguments(
         string Path,
@@ -2444,7 +2940,8 @@ internal static class FileTools
         bool Regex,
         bool CaseSensitive,
         bool IncludeHidden,
-        int Limit);
+        int Limit,
+        bool IncludeIgnored = false);
     internal sealed record FileMetadata(
         long SizeBytes,
         DateTimeOffset ModifiedUtc,
@@ -2472,7 +2969,9 @@ internal static class FileTools
         int? ReturnedEndByte = null,
         int? NextByte = null,
         string Encoding = "utf8",
-        string? Note = null);
+        string? Note = null,
+        bool LineNumbers = false,
+        IReadOnlyList<string>? Suggestions = null);
     internal sealed record EditFileResult(
         string Outcome,
         string Code,
@@ -2486,7 +2985,11 @@ internal static class FileTools
         long? NewBytes,
         string? Error,
         string? Hint = null,
-        string? Note = null);
+        string? Note = null,
+        string? Match = null,
+        IReadOnlyList<EditOutcome>? Edits = null,
+        int? EditIndex = null,
+        UnifiedDiff.Result? Diff = null);
     internal sealed record CreateFileResult(
         string Outcome,
         string Code,
@@ -2498,7 +3001,8 @@ internal static class FileTools
         string? Sha256,
         string? Error,
         long? OldBytes = null,
-        string? Note = null);
+        string? Note = null,
+        UnifiedDiff.Result? Diff = null);
     internal sealed record ListFileEntry(string Path, string Type);
     internal sealed record ListFileResult(
         string Outcome,
@@ -2529,7 +3033,9 @@ internal static class FileTools
         int SkippedFiles,
         string? Warning,
         string? Error,
-        string? Note = null);
+        string? Note = null,
+        bool IncludeIgnored = false,
+        int IgnoredEntries = 0);
     internal sealed record WorkspaceEntry(
         string WorkspaceRelativePath,
         string MatchRelativePath,
@@ -2548,6 +3054,12 @@ internal static class FileTools
         internal int VisitedEntries { get; set; }
         internal int SkippedEntries { get; set; }
         internal bool LimitReached { get; set; }
+        // Entries left out by .gitignore rules (and .git directories) when they are honoured.
+        internal int IgnoredEntries { get; set; }
+        // .gitignore files that could not be applied: unreadable, invalid UTF-8, over
+        // GitIgnoreRules.MaxFileBytes or beyond MaxIgnoreBytes for the scan.
+        internal int UnappliedIgnoreFiles { get; set; }
+        internal long IgnoreBytes { get; set; }
 
         internal bool TryReserveEntry()
         {

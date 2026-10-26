@@ -4,10 +4,14 @@ using System.Text.Json.Serialization;
 // REST and the SSE snapshot expose the same fields. Keep the concrete row
 // decoders here so additions cannot silently diverge between the two routes.
 // Query ownership, scope, transactions and ordering stay with each caller.
+// `rewound` (written only when true) marks a row a files-and-conversation rewind
+// hid (TranscriptVisibility); its column is the one after the row's own fields.
 internal sealed record MessageResponse(
     Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role,
-    string Content, DateTime CreatedAt, IReadOnlyList<AttachmentMetadata> Attachments, long? CompletionTokens = null)
+    string Content, DateTime CreatedAt, IReadOnlyList<AttachmentMetadata> Attachments, long? CompletionTokens = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Rewound = false)
 {
+    /// <summary>Columns 0-7 as selected by the message readers; column 8 is the rewound flag.</summary>
     internal static MessageResponse Read(DbDataReader reader) => new(
         reader.GetGuid(0),
         reader.GetGuid(1),
@@ -15,24 +19,26 @@ internal sealed record MessageResponse(
         reader.IsDBNull(3) ? null : reader.GetInt32(3),
         reader.GetString(4),
         reader.GetString(5),
-        reader.GetDateTime(6), [], reader.IsDBNull(7) ? null : reader.GetInt64(7));
+        reader.GetDateTime(6), [], reader.IsDBNull(7) ? null : reader.GetInt64(7), reader.GetBoolean(8));
 }
 
-internal sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt)
+internal sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Rewound = false)
 {
     internal static ReasoningMessageResponse Read(DbDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
-        reader.GetString(4), reader.GetDateTime(5));
+        reader.GetString(4), reader.GetDateTime(5), reader.GetBoolean(6));
 }
 
 // The reasoning list without its content (REST `includeContent=false`): the same ordered rows,
 // with the content's UTF-8 octet count in place of the text. Content is read on demand by ID.
 internal sealed record ReasoningMessageMetadataResponse(
-    Guid Id, Guid ConversationId, Guid RunId, int RunSequence, int ContentBytes, DateTime CreatedAt)
+    Guid Id, Guid ConversationId, Guid RunId, int RunSequence, int ContentBytes, DateTime CreatedAt,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Rewound = false)
 {
     internal static ReasoningMessageMetadataResponse Read(DbDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
-        reader.GetInt32(4), reader.GetDateTime(5));
+        reader.GetInt32(4), reader.GetDateTime(5), reader.GetBoolean(6));
 }
 
 internal sealed record ReasoningContentResponse(Guid Id, string Content);
@@ -56,7 +62,9 @@ internal sealed record RunResponse(
     string ProviderName,
     string ProviderModel,
     string? ProviderReasoningEffort,
-    string? GoalLedgerError)
+    string? GoalLedgerError,
+    // Why Harness ended the run early, beyond its status: "step_limit" or null.
+    string? StopReason)
 {
     internal static RunResponse Read(DbDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset),
@@ -77,7 +85,8 @@ internal sealed record RunResponse(
         reader.GetGuid(offset + 14), reader.GetString(offset + 15),
         reader.GetString(offset + 16),
         reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17),
-        reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18));
+        reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18),
+        reader.IsDBNull(offset + 19) ? null : reader.GetString(offset + 19));
 }
 
 // A row carries either its output (stdout, stderr) or, when a reader omits it
@@ -104,10 +113,12 @@ internal sealed record ToolExecutionResponse(
     DateTime? CompletedAt,
     UserQuestion? Question,
     [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? StdoutBytes = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? StderrBytes = null)
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? StderrBytes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Rewound = false)
 {
-    /// <summary>Columns 0-19 as selected by the tool readers; with omitted output, columns 13-14
-    /// are NULL (stdout/stderr are NOT NULL in storage) and 20-21 hold their octet lengths.</summary>
+    /// <summary>Columns 0-19 as selected by the tool readers and column 20 the rewound flag; with
+    /// omitted output, columns 13-14 are NULL (stdout/stderr are NOT NULL in storage) and 21-22
+    /// hold their octet lengths.</summary>
     internal static ToolExecutionResponse Read(DbDataReader reader)
     {
         var executionId = reader.GetGuid(0);
@@ -141,8 +152,9 @@ internal sealed record ToolExecutionResponse(
                 providerToolName,
                 status,
                 reader.IsDBNull(10) ? null : reader.GetString(10)),
-            outputOmitted ? reader.GetInt32(20) : null,
-            outputOmitted ? reader.GetInt32(21) : null);
+            outputOmitted ? reader.GetInt32(21) : null,
+            outputOmitted ? reader.GetInt32(22) : null,
+            reader.GetBoolean(20));
     }
 }
 
@@ -174,7 +186,7 @@ internal static class ToolOutputColumns
         ? $"octet_length({alias}.stdout)+octet_length({alias}.stderr)"
         : $"CASE WHEN {Omitted(alias, transactionTime)} THEN 0 ELSE octet_length({alias}.stdout)+octet_length({alias}.stderr) END";
 
-    /// <summary>Columns 20-21 (UTF-8 sizes of stdout, stderr; octet_length reads the stored length).</summary>
+    /// <summary>Columns 21-22 (UTF-8 sizes of stdout, stderr; octet_length reads the stored length).</summary>
     internal static string Sizes(string alias, bool include) =>
         include ? "" : $", octet_length({alias}.stdout), octet_length({alias}.stderr)";
 }

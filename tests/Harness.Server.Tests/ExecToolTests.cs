@@ -819,15 +819,11 @@ public sealed class ExecToolTests : IDisposable
     public async Task Utf8SplitAtPreviewBoundaryDoesNotChangeCompleteSpillBytes()
     {
         var executionId = Guid.NewGuid();
-        var relativePath = $".harness/exec-output/{executionId:N}/stdout.log";
-        var marker =
-            $"\n[HARNESS_SPILL path={relativePath} offset=0 total_bytes={ExecTool.MaxOutputBytes + 2}]";
-        var previewBudget = ExecTool.MaxOutputBytes - Encoding.UTF8.GetByteCount(marker);
         var output = Path.Combine(_workspace, "utf8.bin");
-        var expected = Enumerable.Repeat((byte)'a', previewBudget - 1)
-            .Concat(new byte[] { 0xE2, 0x82, 0xAC })
-            .Concat(Enumerable.Repeat((byte)'b', ExecTool.MaxOutputBytes - previewBudget))
-            .ToArray();
+        // 3-byte scalars on both sides of the omitted middle; at least one of the head
+        // and tail cuts falls inside a scalar for this length.
+        var expected = Enumerable.Range(0, 2 * ExecTool.MaxOutputBytes / 3 + 1)
+            .SelectMany(_ => new byte[] { 0xE2, 0x82, 0xAC }).ToArray();
         await File.WriteAllBytesAsync(output, expected);
 
         var result = await ExecTool.ExecuteAsync(
@@ -837,7 +833,13 @@ public sealed class ExecToolTests : IDisposable
         Assert.True(result.StdoutSpilled);
         Assert.Equal(expected.Length, result.StdoutByteCount);
         Assert.DoesNotContain('\uFFFD', result.Stdout);
-        Assert.Equal(new string('a', previewBudget - 1) + marker, result.Stdout);
+        var marker = $"full output saved at .harness/exec-output/{executionId:N}/stdout.log ...]\n" +
+                     $"[HARNESS_SPILL path=.harness/exec-output/{executionId:N}/stdout.log offset=0 total_bytes={expected.Length}]\n";
+        var markerAt = result.Stdout.IndexOf(marker, StringComparison.Ordinal);
+        Assert.True(markerAt > 0);
+        Assert.All(result.Stdout[..result.Stdout.LastIndexOf("\n[... ", markerAt, StringComparison.Ordinal)],
+            character => Assert.Equal('€', character));
+        Assert.All(result.Stdout[(markerAt + marker.Length)..], character => Assert.Equal('€', character));
         Assert.True(Encoding.UTF8.GetByteCount(result.Stdout) <= ExecTool.MaxOutputBytes);
         Assert.Equal(expected, await File.ReadAllBytesAsync(
             Path.Combine(_workspace, result.StdoutSpillPath!)));

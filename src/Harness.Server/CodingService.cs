@@ -1,0 +1,1325 @@
+using System.Collections.Concurrent;
+using System.Text;
+using Harness.Storage;
+using Npgsql;
+
+/// <summary>A coding conversation's worktree with its build descriptor and server-side paths.</summary>
+internal sealed record CodingWorktree(CodingBranch Branch, string ServerPath, string ServerAdministration)
+{
+    internal ExecRootDescriptor Root => Branch.BuildRoot;
+    internal Guid ConversationId => Branch.ConversationId;
+}
+
+/// <summary>The live worktree against a commit: stats, bounded patch text and the untracked files left out.</summary>
+internal sealed record CodingWorktreeDiff(GitDiffStats Stats, string Text, bool Truncated, IReadOnlyList<string> OmittedFiles);
+
+internal sealed record CodingRestoreOutcome(CodingRewind Rewind, CodingCheckpoint Checkpoint, int RestoredPaths, string? ResetTo);
+
+/// <summary>An edited turn was not admitted and the files it restored could not be put back.</summary>
+internal sealed class CodingEditRestoreKeptException(int checkpointSequence, bool rewindKept, string safetyRef, Exception cause)
+    : Exception($"The edited message was not sent, and the files restored to checkpoint {checkpointSequence} could not be put back. " +
+        (rewindKept
+            ? "The rewind stays pending: redo it to return the files, or send a message to keep it."
+            : $"The previous files and branch tip are kept under {safetyRef}/files and {safetyRef}/tip."), cause);
+
+internal sealed record CodingProjectCreated(CodingProject Project, ProjectImport.Result? Import, IReadOnlyList<string> OmittedFiles);
+
+internal sealed record CodingConversationCreated(CodingBranch Branch, string? WorktreeError);
+
+/// <summary>
+/// One in-process lane per coding conversation: Harness git operations on a worktree are
+/// serialized, and snapshot requests that queue behind an in-flight capture are coalesced into
+/// the next capture (D3: one snapshot in flight per conversation; git runs share the foreground
+/// slots). Entries exist only while used.
+/// </summary>
+internal sealed class CodingConversationGates
+{
+    private readonly Dictionary<Guid, Entry> _entries = [];
+
+    internal sealed class Entry
+    {
+        internal readonly SemaphoreSlim Gate = new(1, 1);
+        internal int Users;
+        internal long Requested;
+        internal long CapturedThrough;
+        internal CodingCheckpoint? Captured;
+    }
+
+    internal sealed class Lease(CodingConversationGates owner, Guid conversationId, Entry entry, long stamp) : IDisposable
+    {
+        private int _disposed;
+
+        /// <summary>A capture that started after this request was made already covers it.</summary>
+        internal bool Covered(out CodingCheckpoint? checkpoint)
+        {
+            checkpoint = entry.Captured;
+            return entry.CapturedThrough >= stamp;
+        }
+
+        /// <summary>Records a capture that covers every request made before it started.</summary>
+        internal void Captured(long through, CodingCheckpoint? checkpoint)
+        {
+            entry.CapturedThrough = through;
+            entry.Captured = checkpoint;
+        }
+
+        internal long CurrentRequest => Interlocked.Read(ref entry.Requested);
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) == 1) return;
+            entry.Gate.Release();
+            owner.Release(conversationId, entry);
+        }
+    }
+
+    internal async Task<Lease> EnterAsync(Guid conversationId, CancellationToken cancellationToken)
+    {
+        Entry entry;
+        lock (_entries)
+        {
+            if (!_entries.TryGetValue(conversationId, out entry!)) _entries[conversationId] = entry = new();
+            entry.Users++;
+        }
+        var stamp = Interlocked.Increment(ref entry.Requested);
+        try
+        {
+            await entry.Gate.WaitAsync(cancellationToken);
+        }
+        catch
+        {
+            Release(conversationId, entry);
+            throw;
+        }
+        return new(this, conversationId, entry, stamp);
+    }
+
+    private void Release(Guid conversationId, Entry entry)
+    {
+        lock (_entries)
+        {
+            if (--entry.Users == 0) _entries.Remove(conversationId);
+        }
+    }
+}
+
+/// <summary>
+/// Coding projects (PHASE2-DESIGN D1–D3) on top of <see cref="CodingStore"/> and
+/// <see cref="GitEngine"/>: project creation and import, per-conversation branches and
+/// worktrees, snapshots, turn commits, restores/rewinds and redo, mode changes and the invariant
+/// guard. Automatic work (snapshots, turn commits) never throws into a run: failures become
+/// <c>coding_diagnostics</c> rows that the API and the conversation state stream show.
+/// </summary>
+internal sealed class CodingService(
+    CodingStore store,
+    GitEngine engine,
+    WorkspaceSettings workspaces,
+    CodingConversationGates gates,
+    ILogger<CodingService> logger,
+    ExecJobStore? execJobs = null,
+    AssistantDeltaBroadcaster? broadcaster = null,
+    UpstreamService? upstream = null,
+    ProjectStorage? projectStorage = null,
+    ProjectStorageCredentialStore? storageCredentials = null,
+    CodingTerminalService? terminals = null,
+    RunExecutionSettlement? settlement = null)
+{
+    internal const int MaximumCountedProjects = 1024;
+
+    // Per project: ahead/behind of each conversation branch against the default branch, keyed by
+    // the exact commits they were counted at, so a rail read walks history only for moved branches.
+    private readonly ConcurrentDictionary<Guid, BranchCounts> _branchCounts = new();
+
+    private sealed record BranchCounts(string Main, IReadOnlyDictionary<string, (string Tip, int Ahead, int Behind)> Branches);
+
+    internal CodingStore Store => store;
+    internal GitEngine Engine => engine;
+
+    /// <summary>The project descriptor for Harness reads of a project's repository (the files API, branch counts).</summary>
+    internal static ExecRootDescriptor ProjectRoot(CodingProject project) =>
+        ExecRootDescriptor.Project(project.DefaultAgentId ?? project.Id, project.Id);
+
+    internal string ProjectPath(Guid projectId) =>
+        Path.Combine(workspaces.RootPath, ExecutionRootLayout.ProjectsDirectory, projectId.ToString("D"));
+
+    internal CodingWorktree Worktree(CodingBranch branch)
+    {
+        var project = ProjectPath(branch.ProjectId);
+        return new(branch,
+            Path.Combine(project, ExecutionRootLayout.WorktreesDirectory, branch.ConversationId.ToString("D")),
+            Path.Combine(project, ExecutionRootLayout.RepositoryDirectory, ExecutionRootLayout.WorktreesDirectory,
+                branch.ConversationId.ToString("D")));
+    }
+
+    // Projects -------------------------------------------------------------------------------------
+
+    // Appends the language packs' default ignores to an imported tree's .gitignore through the
+    // confined, revision-checked file write (the copy may already contain one).
+    private static async Task AppendGitIgnoreAsync(string tree, string addition, CancellationToken cancellationToken)
+    {
+        var existing = LanguagePackText.ReadConfined(tree, ".gitignore", 1 << 20, "imported .gitignore");
+        if (existing.Exists && existing.Text is null)
+            throw new ArgumentException($"The imported .gitignore could not be extended: {existing.Problem}.");
+        var current = existing.Text ?? "";
+        var lines = current.Split('\n').Select(line => line.TrimEnd('\r')).ToHashSet(StringComparer.Ordinal);
+        var missing = addition.Split('\n').Where(line => line.Length > 0 && (line.StartsWith('#') || !lines.Contains(line))).ToArray();
+        if (missing.All(line => line.StartsWith('#'))) return;
+        var text = current + (current.Length > 0 && !current.EndsWith('\n') ? "\n" : "") + string.Join('\n', missing) + "\n";
+        var sha = existing.Text is null ? null
+            : Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(existing.Text))).ToLowerInvariant();
+        var written = await FileTools.CreateAsync(new FileTools.CreateFileArguments(".gitignore", text, sha), tree, cancellationToken);
+        if (written.Outcome != "success")
+            throw new ArgumentException($"The imported .gitignore could not be extended: {written.Error}");
+    }
+
+    /// <summary>
+    /// Creates an empty project, one imported by copy (<paramref name="importAgentId"/>), or one
+    /// cloned from GitHub (<paramref name="cloneUrl"/>): the bare repository is initialized in the
+    /// sidecar, the upstream service fetches the default branch and saves the upstream, then HEAD
+    /// and the project's default branch and main commit follow the repository's default branch.
+    /// </summary>
+    internal async Task<CodingProjectCreated> CreateProjectAsync(Guid ownerUserId, string name, string defaultBranch,
+        Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, Guid? importAgentId, string? importPath,
+        CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null,
+        RemoteStorageSettings? storage = null, SmbCredential? storageCredential = null,
+        ProjectLanguageSettings? language = null, string? gitIgnoreAddition = null)
+    {
+        if (!string.IsNullOrEmpty(gitIgnoreAddition) && cloneUrl is not null)
+            throw new ArgumentException("Default ignores apply to new and imported projects; a cloned history is not rewritten.");
+        if (cloneUrl is not null && importAgentId is not null)
+            throw new ArgumentException("A project is either imported from a workspace or cloned from GitHub, not both.");
+        if (cloneUrl is not null && upstream is null)
+            throw new InvalidOperationException("Cloning from GitHub is unavailable in this server.");
+        if (storage is not null)
+        {
+            if (projectStorage is null || storageCredentials is null)
+                throw new InvalidOperationException("Remote project storage is unavailable in this server.");
+            // Field-level errors before anything is created (the helper re-validates the same grammar).
+            RemoteStorageValidation.Validate(storage, storageCredential, projectStorage.DeniedNetworks);
+        }
+        // The import copies <workspaces>/<agent id>: only an agent of this owner may be the source.
+        if (importAgentId is { } source && !await OwnsAgentAsync(ownerUserId, source, cancellationToken))
+            throw new KeyNotFoundException("The import agent was not found.");
+        var setupAgent = importAgentId ?? defaultAgentId ?? await AnyAgentAsync(ownerUserId, cancellationToken)
+            ?? throw new CodingConflictException("Create an agent before creating a coding project.");
+        var project = await Store.InsertProjectAsync(ownerUserId, name, defaultBranch, defaultAgentId, defaultProviderId,
+            defaultModel, cancellationToken, storage);
+        var root = ExecRootDescriptor.Project(setupAgent, project.Id);
+        var ownsShareContent = false;
+        try
+        {
+            GitCompatibilityReport? compatibility = null;
+            if (storage is not null)
+            {
+                compatibility = await PrepareRemoteStorageAsync(project.Id, storage, storageCredential, cancellationToken);
+                ownsShareContent = true;
+            }
+            if (language is not null) await Store.SetLanguageSettingsAsync(project.Id, language, cancellationToken);
+            await engine.InitializeRepositoryAsync(root, defaultBranch, cancellationToken);
+            if (compatibility is not null) await engine.ApplyStorageConfigAsync(root, compatibility.GitConfig, cancellationToken);
+            WriteRepositoryExclude(project.Id);
+            string main;
+            ProjectImport.Result? imported = null;
+            IReadOnlyList<string> omitted = [];
+            if (cloneUrl is not null)
+            {
+                var cloned = await upstream!.CloneProjectAsync(ownerUserId, project.Id, cloneUrl, cloneToken, cancellationToken);
+                if (!CodingSchema.IsValidDefaultBranch(cloned.DefaultBranch))
+                    throw new ArgumentException(
+                        $"The repository's default branch '{TextBounds.BoundDiagnostic(cloned.DefaultBranch, 100)}' is not a simple branch name Harness supports as a project's default branch.");
+                var head = await engine.RunAsync(root, ["symbolic-ref", "HEAD", $"refs/heads/{cloned.DefaultBranch}"], token: cancellationToken);
+                if (head.Status != "succeeded") throw new GitOperationException("The cloned repository's HEAD could not be set.");
+                await Store.SetDefaultBranchAsync(project.Id, cloned.DefaultBranch, cancellationToken);
+                main = cloned.HeadCommit;
+            }
+            else if (importAgentId is { } agent)
+            {
+                var importId = Guid.NewGuid();
+                await engine.AddOrphanWorktreeAsync(root, importId, defaultBranch, cancellationToken);
+                try
+                {
+                    var importTree = Path.Combine(ProjectPath(project.Id), ExecutionRootLayout.WorktreesDirectory, importId.ToString("D"));
+                    imported = ProjectImport.Copy(workspaces.RootPath, agent, importPath ?? ".", importTree, cancellationToken);
+                    if (!string.IsNullOrEmpty(gitIgnoreAddition))
+                        await AppendGitIgnoreAsync(importTree, gitIgnoreAddition, cancellationToken);
+                    var worktreeRoot = ExecRootDescriptor.Worktree(agent, project.Id, importId, CodingMode.Build);
+                    var (commit, tree) = await engine.CommitImportAsync(worktreeRoot, importTree, defaultBranch,
+                        $"Import {(importPath is null or "." ? "the agent workspace" : importPath)} into {name}", cancellationToken);
+                    main = commit;
+                    omitted = tree.OmittedFiles;
+                }
+                finally
+                {
+                    await engine.RemoveWorktreeAsync(root, importId, CancellationToken.None);
+                }
+            }
+            else
+                main = await engine.CreateInitialCommitAsync(root, defaultBranch, $"Initialize {name}", cancellationToken,
+                    string.IsNullOrEmpty(gitIgnoreAddition) ? null : Encoding.UTF8.GetBytes(gitIgnoreAddition));
+            await Store.CompleteProjectAsync(project.Id, main, cancellationToken);
+            return new((await Store.GetProjectAsync(ownerUserId, project.Id, cancellationToken))!, imported, omitted);
+        }
+        catch (Exception failure)
+        {
+            await DiscardProjectAsync(ownerUserId, project.Id, failure, storage is not null, ownsShareContent);
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Remote project setup (docs/remote-storage.md), before any git: store the SMB credential,
+    /// mount the share, probe git compatibility as the workspace user (a refusal stops the
+    /// creation with its reason), and require an empty share directory, so Harness never adopts or
+    /// overwrites existing files. Returns the report whose git config the repository then uses.
+    /// </summary>
+    private async Task<GitCompatibilityReport> PrepareRemoteStorageAsync(Guid projectId, RemoteStorageSettings storage,
+        SmbCredential? credential, CancellationToken cancellationToken)
+    {
+        if (credential is not null)
+            await storageCredentials!.UpdateAsync(projectId,
+                new("replace", credential.Username, credential.Password, credential.Domain), cancellationToken);
+        await projectStorage!.EnsureMountedAsync(projectId, storage, cancellationToken);
+        var report = await projectStorage.CheckGitCompatibilityAsync(projectId, cancellationToken);
+        if (!report.Supported)
+            throw new CodingConflictException($"The share cannot hold a git project: {report.RefusalReason}");
+        using (var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+                   ExecutionRootLayout.ProjectSegments(projectId)))
+        {
+            var existing = directory.EnumerateEntryNames().Take(3).ToArray();
+            if (existing.Length > 0)
+                throw new CodingConflictException(
+                    $"The share directory is not empty ({string.Join(", ", existing.Select(entry => TextBounds.BoundDiagnostic(entry, 80)))}); " +
+                    "create the project on an empty export, share or subdirectory. Harness never adopts or overwrites existing files.");
+        }
+        await Store.SetStorageCompatibilityAsync(projectId, report, cancellationToken);
+        return report;
+    }
+
+    // A project whose setup failed is removed with its directory; the caller reports the error.
+    // A remote project's share keeps everything that was there before; only content this failed
+    // setup created (the share was verified empty first) is removed, then the share is unmounted.
+    private async Task DiscardProjectAsync(Guid ownerUserId, Guid projectId, Exception failure, bool remote = false,
+        bool ownsShareContent = false)
+    {
+        try
+        {
+            await Store.DeleteProjectRowsAsync(ownerUserId, projectId, CancellationToken.None);
+            if (!remote) DeleteProjectDirectory(projectId);
+            else
+            {
+                if (ownsShareContent && await projectStorage!.IsAvailableAsync(projectId, CancellationToken.None))
+                {
+                    using var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+                        ExecutionRootLayout.ProjectSegments(projectId));
+                    foreach (var entry in directory.EnumerateEntryNames().ToArray()) directory.DeleteTree(entry);
+                }
+                await RemoveRemoteStorageAsync(projectId, CancellationToken.None);
+            }
+        }
+        catch (Exception cleanup)
+        {
+            logger.LogError(new AggregateException(failure, cleanup),
+                "Project {ProjectId} setup failed and its partial state could not be removed", projectId);
+        }
+    }
+
+    // Failed setup only: no binding or conversation can target a project that never became ready.
+    private async Task RemoveRemoteStorageAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await projectStorage!.UnmountAsync(projectId, removeMountPoint: true, cancellationToken);
+        await storageCredentials!.RemoveAsync(projectId, cancellationToken);
+        projectStorage.Forget(projectId);
+    }
+
+    internal void DeleteProjectDirectory(Guid projectId)
+    {
+        using var root = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath, []);
+        using var projects = root.TryOpenExistingDirectory(ExecutionRootLayout.ProjectsDirectory);
+        projects?.DeleteTree(projectId.ToString("D"));
+    }
+
+    // D1.4/D3: runtime directories are repository-excluded, versioned .harness content is not.
+    private void WriteRepositoryExclude(Guid projectId)
+    {
+        using var info = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+            [.. ExecutionRootLayout.ProjectSegments(projectId), ExecutionRootLayout.RepositoryDirectory]);
+        using var directory = info.EnsureDirectory("info", "repository info");
+        var temporary = $".exclude-{Guid.NewGuid():N}";
+        using (var stream = directory.CreateNewFile(temporary))
+        {
+            stream.Write(Encoding.UTF8.GetBytes(
+                "# Harness runtime directories (not project content)\n" + string.Join('\n', GitEngine.ExcludedRuntimePatterns) + "\n"));
+            stream.Flush(flushToDisk: true);
+        }
+        directory.Publish(temporary, "exclude", overwrite: true);
+    }
+
+    private async Task<Guid?> AnyAgentAsync(Guid ownerUserId, CancellationToken cancellationToken)
+    {
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT id FROM agents WHERE owner_user_id = @owner ORDER BY name, id LIMIT 1;", connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) is Guid agent ? agent : null;
+    }
+
+    private async Task<bool> OwnsAgentAsync(Guid ownerUserId, Guid agentId, CancellationToken cancellationToken)
+    {
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner);", connection);
+        command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    /// <summary>
+    /// Deletes a project. A local project's directory is removed. A remote project's share is
+    /// unmounted first (refusing the deletion when that fails) and its content is left untouched:
+    /// the repository on the user's share is the user's data. The SMB credential is deleted.
+    /// </summary>
+    internal async Task<bool> DeleteProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        var project = await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken);
+        if (project is null) return false;
+        if (!project.IsRemote)
+        {
+            if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken)) return false;
+            DeleteProjectDirectory(projectId);
+            return true;
+        }
+        // Never DeleteTree a mount point: it would walk into the share. The unmount runs inside the
+        // locked row deletion after its blockers (bindings, conversations) are checked, so a refused
+        // deletion leaves the project mounted and its credential in place.
+        if (projectStorage is null || storageCredentials is null)
+            throw new InvalidOperationException("Remote project storage is unavailable in this server.");
+        if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken, UnmountAsync)) return false;
+        await storageCredentials.RemoveAsync(projectId, cancellationToken);
+        projectStorage.Forget(projectId);
+        return true;
+
+        async Task UnmountAsync(CancellationToken token)
+        {
+            try { await projectStorage.UnmountAsync(projectId, removeMountPoint: true, token); }
+            catch (StorageHelperException failure)
+            {
+                throw new CodingConflictException(
+                    $"The project's share could not be unmounted, so the project was not deleted: {failure.Message}");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Replaces or removes an SMB project's stored credential (write-only). The live mount keeps
+    /// its session; an offline project is remounted with the new credential at once.
+    /// </summary>
+    internal async Task<SmbCredentialView> UpdateStorageCredentialAsync(CodingProject project, SmbCredentialUpdate update,
+        CancellationToken cancellationToken)
+    {
+        if (project.Storage?.Kind != "smb" || projectStorage is null || storageCredentials is null)
+            throw new ArgumentException("storageCredential applies only to a project on an SMB share.");
+        if (update.Action == "remove")
+            throw new ArgumentException("An SMB project needs its credential; replace it instead of removing it.");
+        var view = await storageCredentials.UpdateAsync(project.Id, update, cancellationToken);
+        if (update.Action == "replace" && !await projectStorage.IsAvailableAsync(project.Id, cancellationToken))
+            try { await projectStorage.EnsureMountedAsync(project.Id, project.Storage, cancellationToken); }
+            catch (ProjectStorageOfflineException) { } // The status reports why; the credential is saved.
+        return view;
+    }
+
+    /// <summary>
+    /// Renames a local-only project's default branch (<c>git branch -m</c> in the bare repository,
+    /// which also moves HEAD, the reflog and any worktree pointing at it). Refused while the project
+    /// has a GitHub upstream (local main is then the upstream's mirror, and its fetch refspec and
+    /// pull-request base name it), while any of its conversations has active work (a turn, background
+    /// command, subagent or open terminal: <see cref="CodingStore.ActiveWorkSql"/>), or while its storage
+    /// is offline. The project row and every conversation row of the project stay locked (the lock
+    /// turn and terminal admission take) from the check through the rename, so nothing starts
+    /// against a half-renamed branch.
+    /// </summary>
+    internal async Task<CodingProject> RenameDefaultBranchAsync(Guid ownerUserId, Guid projectId, long expectedRevision,
+        string newName, CancellationToken cancellationToken)
+    {
+        if (!CodingSchema.IsValidDefaultBranch(newName))
+            throw new ArgumentException("defaultBranch must be a simple branch name (letters, digits, '.', '_' and '-', at most 63 characters).");
+        await engine.RequireProjectTreeAsync(projectId, cancellationToken);
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        string current;
+        await using (var command = new NpgsqlCommand($"""
+            SELECT p.default_branch, p.revision, p.state, EXISTS(SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id)
+            FROM projects p WHERE p.id = @project AND p.owner_user_id = @owner FOR UPDATE;
+            SELECT c.id FROM conversations c JOIN coding_conversations cc ON cc.conversation_id = c.id
+            WHERE cc.project_id = @project ORDER BY c.id FOR UPDATE OF c;
+            SELECT EXISTS(SELECT 1 FROM coding_conversations active WHERE active.project_id = @project
+                AND ({CodingStore.ActiveWorkSql("active.conversation_id")}));
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("project", projectId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) throw new KeyNotFoundException("The project was not found.");
+            current = reader.GetString(0);
+            if (reader.GetInt64(1) != expectedRevision)
+                throw new CodingConflictException("The project changed since it was read; reload it and retry.");
+            if (reader.GetString(2) != "ready") throw new CodingConflictException("The project is still being created.");
+            if (reader.GetBoolean(3))
+                throw new CodingConflictException(
+                    $"This project's {current} mirrors its GitHub upstream's default branch, so it cannot be renamed here. Rename the branch on GitHub, or remove the upstream first.");
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) { }
+            await reader.NextResultAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            if (reader.GetBoolean(0))
+                throw new CodingConflictException(
+                    "Cannot rename the default branch while a conversation of this project has an active or queued turn, a running background command, an open terminal or an unsettled subagent; stop, close or wait for them first.");
+        }
+        if (current == newName) return (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
+        await using (var update = new NpgsqlCommand("""
+            UPDATE projects SET default_branch = @branch, revision = revision + 1, updated_at = clock_timestamp() WHERE id = @project;
+            """, connection, transaction))
+        {
+            update.Parameters.AddWithValue("project", projectId);
+            update.Parameters.AddWithValue("branch", newName);
+            await update.ExecuteNonQueryAsync(cancellationToken);
+        }
+        var project = (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
+        var root = ProjectRoot(project);
+        var renamed = await engine.RunAsync(root, ["branch", "-m", current, newName], token: cancellationToken);
+        if (renamed.Status != "succeeded")
+            throw new GitOperationException($"The default branch could not be renamed: {TextBounds.BoundDiagnostic(Encoding.UTF8.GetString(renamed.Stderr).Trim(), 400)}");
+        try
+        {
+            await transaction.CommitAsync(cancellationToken);
+        }
+        catch (Exception failure)
+        {
+            // The row still names the old branch: put the ref back, or report both failures.
+            var restored = await engine.RunAsync(root, ["branch", "-m", newName, current], token: CancellationToken.None);
+            if (restored.Status != "succeeded")
+                throw new AggregateException(
+                    $"The rename of {current} to {newName} could not be recorded, and the branch could not be renamed back; rename it back with git.",
+                    failure);
+            throw;
+        }
+        foreach (var branch in await Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
+            if (branch.ConversationExists) Notify(ownerUserId, branch.ConversationId);
+        return (await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken))!;
+    }
+
+    // Conversations and worktrees --------------------------------------------------------------------
+
+    internal async Task<CodingConversationCreated> CreateConversationAsync(Guid ownerUserId, CodingProject project, Guid? agentId,
+        string title, Guid? forkFromCheckpointId, CancellationToken cancellationToken)
+    {
+        if (project.State != "ready") throw new CodingConflictException("The project is still being created.");
+        var agent = agentId ?? project.DefaultAgentId
+            ?? throw new ArgumentException("agent_id is required: the project has no default agent.");
+        string start;
+        if (forkFromCheckpointId is { } fork)
+        {
+            var checkpoint = await Store.GetProjectCheckpointAsync(ownerUserId, project.Id, fork, cancellationToken)
+                             ?? throw new KeyNotFoundException("The fork checkpoint was not found in this project.");
+            start = checkpoint.CommitSha;
+        }
+        else
+            start = await engine.ResolveAsync(ExecRootDescriptor.Project(agent, project.Id), $"refs/heads/{project.DefaultBranch}",
+                        cancellationToken)
+                    ?? throw new InvalidOperationException($"The project's {project.DefaultBranch} branch is missing.");
+        var branch = await Store.InsertConversationAsync(ownerUserId, project, agent, title, start, forkFromCheckpointId,
+            cancellationToken);
+        try
+        {
+            branch = await EnsureWorktreeAsync(branch, cancellationToken);
+            return new(branch, null);
+        }
+        catch (Exception failure) when (failure is GitOperationException or InvalidOperationException or IOException)
+        {
+            return new((await Store.GetBranchAsync(ownerUserId, branch.ConversationId, cancellationToken))!, failure.Message);
+        }
+    }
+
+    /// <summary>
+    /// Creates a pending worktree (conversation creation, or lazily before the first run).
+    /// Failures are recorded on the branch and as a diagnostic, then propagate: no command may
+    /// run in a coding conversation without its worktree.
+    /// </summary>
+    internal async Task<CodingBranch> EnsureWorktreeAsync(CodingBranch branch, CancellationToken cancellationToken)
+    {
+        if (branch.WorktreeState == "present") return branch;
+        if (branch.WorktreeState == "removed")
+            throw new InvalidOperationException("This conversation's worktree was removed; it can no longer run commands.");
+        // An offline share is refused as such, not recorded as a worktree creation failure.
+        await engine.RequireProjectTreeAsync(branch.ProjectId, cancellationToken);
+        using var lease = await gates.EnterAsync(branch.ConversationId, cancellationToken);
+        var current = await Store.GetBranchAsync(branch.ConversationId, cancellationToken) ?? branch;
+        if (current.WorktreeState == "present") return current;
+        try
+        {
+            var worktree = Worktree(current);
+            if (!Directory.Exists(worktree.ServerAdministration))
+                await engine.AddWorktreeAsync(current.ProjectRoot, current.ConversationId, current.BranchName, current.BaseCommit,
+                    cancellationToken);
+            var tree = await engine.TreeOfAsync(current.BuildRoot, current.BaseCommit, cancellationToken);
+            if (await Store.LatestCheckpointAsync(current.ConversationId, cancellationToken) is null)
+            {
+                var id = Guid.NewGuid();
+                var reference = GitEngine.CheckpointRef(current.ConversationId, id);
+                await engine.CreateRefAsync(current.BuildRoot, reference, current.BaseCommit, cancellationToken);
+                await Store.InsertCheckpointAsync(new(id, current.ConversationId, CodingCheckpointKind.Base, null, null, reference,
+                    current.BaseCommit, tree, "Branch created", 0, 0, 0, []), cancellationToken);
+            }
+            await Store.SetWorktreeStateAsync(current.ConversationId, "present", null, cancellationToken);
+            await Store.ResolveDiagnosticsAsync(current.ProjectId, current.ConversationId, ["worktree_unavailable"], null,
+                cancellationToken);
+            return (await Store.GetBranchAsync(current.ConversationId, cancellationToken))!;
+        }
+        catch (Exception failure) when (failure is not OperationCanceledException)
+        {
+            await Store.SetWorktreeStateAsync(current.ConversationId, "pending", failure.Message, CancellationToken.None);
+            await DiagnoseAsync(current, null, "worktree_unavailable", "creation_failed",
+                "The conversation's worktree could not be created: " + failure.Message);
+            throw new InvalidOperationException(
+                "This coding conversation's worktree could not be created, so nothing was run: " + failure.Message, failure);
+        }
+    }
+
+    // Snapshots and turn commits -------------------------------------------------------------------
+
+    /// <summary>
+    /// D1.7 snapshot after a completed tool group that could change files. Coalesced per
+    /// conversation; returns the recorded checkpoint, or null when nothing changed or the
+    /// capture failed (recorded as a diagnostic, never thrown).
+    /// </summary>
+    internal async Task<CodingCheckpoint?> SnapshotAsync(CodingWorktree worktree, Guid ownerUserId, Guid runId, int? runSequence,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
+            if (lease.Covered(out var covered)) return covered;
+            var through = lease.CurrentRequest;
+            var checkpoint = await SnapshotLockedAsync(worktree, ownerUserId, runId, runSequence, cancellationToken);
+            lease.Captured(through, checkpoint);
+            return checkpoint;
+        }
+        catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            await DiagnoseAsync(worktree.Branch, runId, "snapshot_failed", "capture_failed",
+                "A tool-group checkpoint could not be recorded: " + failure.Message);
+            return null;
+        }
+    }
+
+    private async Task<CodingCheckpoint?> SnapshotLockedAsync(CodingWorktree worktree, Guid ownerUserId, Guid runId,
+        int? runSequence, CancellationToken cancellationToken)
+    {
+        var tree = await engine.CaptureTreeAsync(worktree.Root, worktree.ServerPath, cancellationToken);
+        await ReportOmittedAsync(worktree.Branch, runId, tree);
+        var latest = await Store.LatestCheckpointAsync(worktree.ConversationId, cancellationToken);
+        if (latest is not null && latest.TreeSha == tree.TreeSha)
+        {
+            await Store.ResolveDiagnosticsAsync(worktree.Branch.ProjectId, worktree.ConversationId, ["snapshot_failed"], null,
+                cancellationToken);
+            return null;
+        }
+        var parent = latest?.CommitSha ?? await engine.HeadAsync(worktree.Root, cancellationToken);
+        var number = await Store.CountCheckpointsAsync(worktree.ConversationId, runId, CodingCheckpointKind.Snapshot,
+            cancellationToken) + 1;
+        var stats = await engine.DiffStatsAsync(worktree.Root, latest?.TreeSha ?? await engine.TreeOfAsync(worktree.Root, parent,
+            cancellationToken), tree.TreeSha, cancellationToken);
+        var commit = await engine.CommitTreeAsync(worktree.Root, tree.TreeSha, [parent],
+            $"Harness snapshot {number} of run {runId:D}\n\nHarness-Conversation: {worktree.ConversationId:D}\nHarness-Run: {runId:D}",
+            engine.HarnessIdentity(), cancellationToken);
+        var reference = GitEngine.SnapshotRef(worktree.ConversationId, runId, number);
+        await engine.CreateRefAsync(worktree.Root, reference, commit, cancellationToken);
+        var checkpoint = await Store.InsertCheckpointAsync(new(Guid.NewGuid(), worktree.ConversationId, CodingCheckpointKind.Snapshot,
+            runId, runSequence, reference, commit, tree.TreeSha, null, stats.FilesChanged, stats.Insertions, stats.Deletions,
+            tree.OmittedFiles.Take(GitEngine.MaximumOmittedReported).ToArray()), cancellationToken);
+        await Store.ResolveDiagnosticsAsync(worktree.Branch.ProjectId, worktree.ConversationId, ["snapshot_failed"], null,
+            cancellationToken);
+        Notify(ownerUserId, worktree.ConversationId);
+        return checkpoint;
+    }
+
+    /// <summary>
+    /// D1.6/D1.8: commits the turn's changes to the conversation branch when the run settles.
+    /// Skipped (with a diagnostic) when the worktree is not on its branch or a sync is in
+    /// progress. Never throws except for cancellation.
+    /// </summary>
+    internal async Task<CodingCheckpoint?> CommitTurnAsync(CodingWorktree worktree, Guid ownerUserId, Guid runId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
+            var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+            if (branch.SyncOperation is not null)
+            {
+                await DiagnoseAsync(branch, runId, "turn_commit_failed", "sync_in_progress",
+                    $"The turn was not committed because a {branch.SyncOperation} by git_sync is still in progress; continue or abort it.");
+                return null;
+            }
+            var head = await engine.CurrentBranchAsync(worktree.Root, cancellationToken);
+            if (head != $"refs/heads/{branch.BranchName}")
+            {
+                await DiagnoseAsync(branch, runId, "turn_commit_failed", "not_on_branch",
+                    $"The turn was not committed because the worktree is not on {branch.BranchName}.");
+                return null;
+            }
+            var tree = await engine.CaptureTreeAsync(worktree.Root, worktree.ServerPath, cancellationToken);
+            await ReportOmittedAsync(branch, runId, tree);
+            var tip = await engine.HeadAsync(worktree.Root, cancellationToken);
+            var tipTree = await engine.TreeOfAsync(worktree.Root, tip, cancellationToken);
+            if (tipTree == tree.TreeSha)
+            {
+                await Store.ResolveDiagnosticsAsync(branch.ProjectId, branch.ConversationId, ["turn_commit_failed"], null, cancellationToken);
+                return null;
+            }
+            var (agentName, request) = await TurnTextAsync(runId, cancellationToken);
+            var stats = await engine.DiffStatsAsync(worktree.Root, tipTree, tree.TreeSha, cancellationToken);
+            var id = Guid.NewGuid();
+            var message = TurnCommitMessage(agentName, request, stats, runId, branch.ConversationId, id, tree.OmittedFiles.Count);
+            var commit = await engine.CommitTreeAsync(worktree.Root, tree.TreeSha, [tip], message,
+                engine.AgentIdentity(agentName, branch.AgentId), cancellationToken);
+            await engine.MoveRefAsync(worktree.Root, $"refs/heads/{branch.BranchName}", commit, tip, cancellationToken);
+            await engine.ResetIndexAsync(worktree.Root, cancellationToken);
+            var reference = GitEngine.CheckpointRef(branch.ConversationId, id);
+            await engine.CreateRefAsync(worktree.Root, reference, commit, cancellationToken);
+            var checkpoint = await Store.InsertCheckpointAsync(new(id, branch.ConversationId, CodingCheckpointKind.Turn, runId, null,
+                reference, commit, tree.TreeSha, TextBounds.BoundDiagnostic(FirstLine(request), CodingSchema.MaximumCheckpointLabelLength),
+                stats.FilesChanged, stats.Insertions, stats.Deletions,
+                tree.OmittedFiles.Take(GitEngine.MaximumOmittedReported).ToArray()), cancellationToken);
+            await Store.ResolveDiagnosticsAsync(branch.ProjectId, branch.ConversationId, ["turn_commit_failed"], null, cancellationToken);
+            Notify(ownerUserId, branch.ConversationId);
+            return checkpoint;
+        }
+        catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            await DiagnoseAsync(worktree.Branch, runId, "turn_commit_failed", "commit_failed",
+                "The turn's changes were not committed: " + failure.Message);
+            return null;
+        }
+    }
+
+    internal static string FirstLine(string text)
+    {
+        var line = text.Replace("\r", "").Split('\n').Select(part => part.Trim()).FirstOrDefault(part => part.Length > 0) ?? "";
+        return line.Length == 0 ? "Turn changes" : line;
+    }
+
+    /// <summary>D1.6 deterministic message: subject, file stats, run/conversation IDs and the checkpoint trailer.</summary>
+    internal static string TurnCommitMessage(string agentName, string request, GitDiffStats stats, Guid runId, Guid conversationId,
+        Guid checkpointId, int omitted)
+    {
+        var line = FirstLine(request);
+        var prefix = GitEngine.IdentityName(agentName) + ": ";
+        var subject = prefix + line;
+        if (subject.Length > 72) subject = subject[..72].TrimEnd();
+        var body = new StringBuilder(subject).Append("\n\n")
+            .Append($"{stats.FilesChanged} file(s) changed, {stats.Insertions} insertion(s), {stats.Deletions} deletion(s).\n");
+        if (omitted > 0) body.Append($"{omitted} untracked file(s) above 5 MiB were left out.\n");
+        body.Append($"\nHarness-Run: {runId:D}\nHarness-Conversation: {conversationId:D}\nHarness-Checkpoint: {checkpointId:D}\n");
+        return body.ToString();
+    }
+
+    private async Task<(string AgentName, string Request)> TurnTextAsync(Guid runId, CancellationToken cancellationToken)
+    {
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT a.name, COALESCE((SELECT m.content FROM messages m WHERE m.run_id = r.id AND m.run_sequence = 0
+                AND m.role = 'user' LIMIT 1), '')
+            FROM runs r JOIN conversations c ON c.id = r.conversation_id JOIN agents a ON a.id = c.agent_id
+            WHERE r.id = @run;
+            """, connection);
+        command.Parameters.AddWithValue("run", runId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken) ? (reader.GetString(0), reader.GetString(1)) : ("Agent", "");
+    }
+
+    /// <summary>A named milestone commit on the branch (git_checkpoint save).</summary>
+    internal async Task<CodingCheckpoint?> SaveMilestoneAsync(CodingWorktree worktree, Guid runId, int? runSequence, string message,
+        string agentName, CancellationToken cancellationToken)
+    {
+        using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
+        var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+        if (branch.SyncOperation is not null)
+            throw new CodingConflictException("A git_sync is in progress; continue or abort it before saving a milestone.");
+        if (await engine.CurrentBranchAsync(worktree.Root, cancellationToken) != $"refs/heads/{branch.BranchName}")
+            throw new CodingConflictException($"The worktree is not on {branch.BranchName}; run `git switch {branch.BranchName}` first.");
+        var tree = await engine.CaptureTreeAsync(worktree.Root, worktree.ServerPath, cancellationToken);
+        var tip = await engine.HeadAsync(worktree.Root, cancellationToken);
+        var tipTree = await engine.TreeOfAsync(worktree.Root, tip, cancellationToken);
+        if (tipTree == tree.TreeSha) return null;
+        var stats = await engine.DiffStatsAsync(worktree.Root, tipTree, tree.TreeSha, cancellationToken);
+        var id = Guid.NewGuid();
+        var commit = await engine.CommitTreeAsync(worktree.Root, tree.TreeSha, [tip],
+            $"{message}\n\nHarness-Run: {runId:D}\nHarness-Conversation: {branch.ConversationId:D}\nHarness-Checkpoint: {id:D}",
+            engine.AgentIdentity(agentName, branch.AgentId), cancellationToken);
+        await engine.MoveRefAsync(worktree.Root, $"refs/heads/{branch.BranchName}", commit, tip, cancellationToken);
+        await engine.ResetIndexAsync(worktree.Root, cancellationToken);
+        var reference = GitEngine.CheckpointRef(branch.ConversationId, id);
+        await engine.CreateRefAsync(worktree.Root, reference, commit, cancellationToken);
+        return await Store.InsertCheckpointAsync(new(id, branch.ConversationId, CodingCheckpointKind.Milestone, runId, runSequence,
+            reference, commit, tree.TreeSha, message, stats.FilesChanged, stats.Insertions, stats.Deletions,
+            tree.OmittedFiles.Take(GitEngine.MaximumOmittedReported).ToArray()), cancellationToken);
+    }
+
+    // Restore, rewind and redo ---------------------------------------------------------------------
+
+    /// <summary>
+    /// GAP-REPORT §4.2: restores files to <paramref name="checkpoint"/>, touching only files that
+    /// differ from it (so files this conversation did not change stay untouched, and untracked
+    /// large or ignored files are never removed). A safety ref of the current state is recorded
+    /// first; a whole-conversation restore that crosses a branch commit resets the branch to the
+    /// newest branch commit at or before the checkpoint, keeping the old tip under the safety ref.
+    /// With <paramref name="paths"/> only those paths are restored and the branch never moves.
+    /// </summary>
+    internal async Task<CodingRestoreOutcome> RestoreAsync(CodingWorktree worktree, CodingCheckpoint? checkpoint,
+        IReadOnlyList<string>? paths, string scope, string origin, CancellationToken cancellationToken,
+        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null, Guid? editedRunId = null)
+    {
+        using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
+        var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+        if (branch.SyncOperation is not null)
+            throw new CodingConflictException("A git_sync is in progress; continue or abort it before restoring files.");
+        var root = worktree.Root;
+        var tip = await engine.HeadAsync(root, cancellationToken);
+        var latest = await Store.LatestCheckpointAsync(branch.ConversationId, cancellationToken);
+        var source = checkpoint ?? latest ?? throw new InvalidOperationException("The conversation has no checkpoint.");
+        if (checkpoint is null && paths is null) throw new ArgumentException("A whole restore needs a checkpoint.");
+        var sourceCommit = checkpoint?.CommitSha ?? tip;
+        if (await engine.ResolveAsync(root, sourceCommit + "^{commit}", cancellationToken) is null)
+            throw new CodingConflictException("That checkpoint's commit is no longer available (retention removed it).");
+        var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
+        var rewindId = Guid.NewGuid();
+        var safetyBase = GitEngine.SafetyRef(branch.ConversationId, rewindId);
+        var safetyCommit = await engine.CommitTreeAsync(root, current.TreeSha, [latest?.CommitSha ?? tip],
+            $"Harness safety point before restoring checkpoint {source.Sequence}\n\nHarness-Conversation: {branch.ConversationId:D}",
+            engine.HarnessIdentity(), cancellationToken);
+        await engine.CreateRefAsync(root, safetyBase + "/files", safetyCommit, cancellationToken);
+        await engine.CreateRefAsync(root, safetyBase + "/tip", tip, cancellationToken);
+        var relative = paths?.Select(path => GitTools.RelativePath(path, worktree.ServerPath)
+                                             ?? throw new ArgumentException($"Path '{TextBounds.BoundDiagnostic(path, 200)}' is outside the worktree."))
+            .Distinct(StringComparer.Ordinal).ToArray();
+        var sourceTree = checkpoint?.TreeSha ?? await engine.TreeOfAsync(root, tip, cancellationToken);
+        var changed = await engine.ChangedPathsAsync(root, sourceTree, current.TreeSha,
+            relative?.Where(path => path != ".").ToArray() is { Length: > 0 } filtered ? filtered : null, cancellationToken);
+        // From the first file write on, the restore is completed and recorded, or undone: a
+        // cancelled request never leaves files half-restored without a rewind row (each git step
+        // is bounded by the runner's timeout).
+        var mutation = CancellationToken.None;
+        string? resetTo = null;
+        try
+        {
+            await engine.RestorePathsAsync(root, sourceCommit, changed, mutation);
+            if (checkpoint is not null && relative is null)
+            {
+                foreach (var candidate in await Store.BranchCheckpointsThroughAsync(branch.ConversationId, checkpoint.Sequence, 50,
+                             mutation))
+                {
+                    if (!await engine.IsAncestorAsync(root, candidate.CommitSha, tip, mutation)) continue;
+                    if (candidate.CommitSha != tip)
+                    {
+                        await engine.MoveRefAsync(root, $"refs/heads/{branch.BranchName}", candidate.CommitSha, tip, mutation);
+                        resetTo = candidate.CommitSha;
+                        await engine.ResetIndexAsync(root, mutation);
+                    }
+                    break;
+                }
+            }
+            var rewind = await Store.InsertRewindAsync(branch.ConversationId, source, scope, origin, safetyBase, safetyCommit, tip,
+                resetTo, changed.Count, mutation, lockedConnection, lockedTransaction, editedRunId);
+            if (lockedTransaction is null) Notify(branch.OwnerUserId, branch.ConversationId);
+            return new(rewind, source, changed.Count, resetTo);
+        }
+        catch (Exception failure)
+        {
+            // Nothing records this restore: put the files and branch back to the safety point.
+            try
+            {
+                await ReturnToSafetyPointAsync(worktree, safetyCommit, tip, resetTo, mutation);
+            }
+            catch (Exception putBack)
+            {
+                if (logger.IsEnabled(LogLevel.Error))
+                    logger.LogError(new AggregateException(failure, putBack),
+                        "A failed restore of conversation {ConversationId} could not be put back", branch.ConversationId);
+                throw new CodingConflictException(
+                    $"The restore failed ({TextBounds.BoundDiagnostic(failure.Message, 300)}) and the files could not be put back " +
+                    $"({TextBounds.BoundDiagnostic(putBack.Message, 300)}). The previous files and branch tip are kept under " +
+                    $"{safetyBase}/files and {safetyBase}/tip.");
+            }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// User rewind (API, /undo). Runs under the conversation row lock that turn admission holds
+    /// while applying pending rewinds, refused while the conversation has active work (D1.9), and
+    /// validated so that the next admission can apply it.
+    /// </summary>
+    internal async Task<CodingRestoreOutcome> RewindAsync(Guid ownerUserId, Guid conversationId, Guid checkpointId, string scope,
+        CancellationToken cancellationToken)
+    {
+        var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
+        var checkpoint = await Store.GetCheckpointAsync(conversationId, checkpointId, cancellationToken)
+                         ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "rewind", cancellationToken);
+        if (scope == "files_and_conversation"
+            && await CodingStore.ConversationRewindRefusalAsync(connection, transaction, conversationId, checkpoint, cancellationToken)
+                is { } refusal)
+            throw new ArgumentException(refusal);
+        RequireSettled(conversationId, "rewind");
+        var outcome = await RestoreAsync(Worktree(branch), checkpoint, null, scope, "user", cancellationToken, connection, transaction);
+        // The files moved: record the rewind whatever the request does.
+        await transaction.CommitAsync(CancellationToken.None);
+        Notify(ownerUserId, conversationId);
+        return outcome;
+    }
+
+    /// <summary>
+    /// Redoes the newest redoable user rewind (files back to its safety point, branch back to its
+    /// old tip) and cancels it, under the same conversation lock as rewind creation.
+    /// </summary>
+    internal async Task<CodingRewind> RedoAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
+        var worktree = Worktree(branch);
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "redo", cancellationToken);
+        RequireSettled(conversationId, "redo");
+        using var lease = await gates.EnterAsync(conversationId, cancellationToken);
+        var rewind = await Store.RedoableRewindAsync(conversationId, cancellationToken, connection, transaction)
+                     ?? throw new CodingConflictException("There is no rewind to redo (a new turn started, or it was already redone).");
+        // Once files move, the redo runs to its recorded end whatever the request does; a failed
+        // redo leaves the rewind redoable, and a retry continues from a branch already moved back.
+        await ReturnToSafetyPointAsync(worktree, rewind, CancellationToken.None);
+        if (!await CodingStore.MarkRedoneAsync(connection, transaction, rewind.Id, CancellationToken.None))
+            throw new CodingConflictException("The rewind changed state while it was being redone.");
+        await transaction.CommitAsync(CancellationToken.None);
+        Notify(ownerUserId, conversationId);
+        return rewind with { State = "redone" };
+    }
+
+    private Task ReturnToSafetyPointAsync(CodingWorktree worktree, CodingRewind rewind, CancellationToken cancellationToken) =>
+        ReturnToSafetyPointAsync(worktree, rewind.SafetyCommit, rewind.PreviousTip, rewind.ResetTip, cancellationToken);
+
+    // Redo's git part (also the undo of a restore that could not be recorded): the branch back to
+    // its old tip (when the restore reset it; a branch already back there stays) and the files back
+    // to the safety point. The caller holds the conversation's git lane.
+    private async Task ReturnToSafetyPointAsync(CodingWorktree worktree, string safetyCommit, string previousTip, string? resetTip,
+        CancellationToken cancellationToken)
+    {
+        var root = worktree.Root;
+        if (resetTip is { } reset)
+        {
+            var tip = await engine.HeadAsync(root, cancellationToken);
+            if (tip != reset && tip != previousTip)
+                throw new CodingConflictException("The branch moved since the rewind, so redo cannot restore it safely.");
+            if (tip == reset)
+            {
+                await engine.MoveRefAsync(root, $"refs/heads/{worktree.Branch.BranchName}", previousTip, reset, cancellationToken);
+                await engine.ResetIndexAsync(root, cancellationToken);
+            }
+        }
+        var current = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
+        var safetyTree = await engine.TreeOfAsync(root, safetyCommit, cancellationToken);
+        var changed = await engine.ChangedPathsAsync(root, safetyTree, current.TreeSha, null, cancellationToken);
+        await engine.RestorePathsAsync(root, safetyCommit, changed, cancellationToken);
+    }
+
+    /// <summary>The run worker still holds the conversation: a run is executing or settling (its turn commit pending).</summary>
+    internal bool IsSettling(Guid conversationId) => settlement?.HoldsConversation(conversationId) == true;
+
+    // The run's settlement (its turn commit included) follows its terminal status. A rewind, redo
+    // or edit in that window would race the turn commit on the conversation's files and branch.
+    private void RequireSettled(Guid conversationId, string operation)
+    {
+        if (IsSettling(conversationId))
+            throw new CodingSettlingException(
+                $"Cannot {operation} while the conversation's last turn is still settling (its changes are being committed); retry in a moment.");
+    }
+
+    /// <summary>
+    /// Edit and resend in a coding conversation (the web's Edit on a user message), inside the
+    /// caller's transaction, which holds the conversation row lock and has refused active work and
+    /// validated <paramref name="runId"/> as a visible settled turn. Files return to how they were
+    /// when that turn started (<see cref="CodingStore.EditRestorePointAsync"/>), a files-and-
+    /// conversation rewind that also hides that turn is recorded pending, and <paramref name="admit"/>
+    /// admits the edited turn, which applies it. When the admission is refused the files and branch
+    /// are put back before the caller rolls back, so no rewind is left. If putting them back fails,
+    /// the transaction is committed with the rewind pending (so redo can return them) and
+    /// <see cref="CodingEditRestoreKeptException"/> says so.
+    /// </summary>
+    internal async Task<(CodingRestoreOutcome Restore, ConversationTurnAdmissionOutcome Admission)> EditTurnAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId, Guid conversationId, Guid runId,
+        Func<Task<ConversationTurnAdmissionOutcome>> admit, CancellationToken cancellationToken)
+    {
+        RequireSettled(conversationId, "edit a message");
+        var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
+        var worktree = Worktree(branch);
+        var pointId = await CodingStore.EditRestorePointAsync(connection, transaction, conversationId, runId, cancellationToken)
+                      ?? throw new CodingConflictException("No checkpoint records this conversation's files before that turn.");
+        var point = await Store.GetCheckpointAsync(conversationId, pointId, cancellationToken)
+                    ?? throw new InvalidOperationException("The edit's restore checkpoint disappeared.");
+        var restore = await RestoreAsync(worktree, point, null, "files_and_conversation", "user", cancellationToken, connection,
+            transaction, runId);
+        // A refused admission may already have applied the rewind (admission applies it before its
+        // wake and attachment checks): a kept rewind must stay pending, never applied without a turn.
+        await transaction.SaveAsync(EditAdmissionSavepoint, cancellationToken);
+        ConversationTurnAdmissionOutcome admission;
+        try
+        {
+            admission = await admit();
+            if (admission.Status == ConversationTurnAdmissionStatus.Admitted) return (restore, admission);
+        }
+        catch (Exception failure)
+        {
+            await PutBackAsync(failure);
+            throw;
+        }
+        await PutBackAsync(null);
+        return (restore, admission);
+
+        // Not cancellable: once files moved, they are put back (or the rewind is kept) whatever the request does.
+        async Task PutBackAsync(Exception? admissionFailure)
+        {
+            using var lease = await gates.EnterAsync(conversationId, CancellationToken.None);
+            try
+            {
+                await ReturnToSafetyPointAsync(worktree, restore.Rewind, CancellationToken.None);
+            }
+            catch (Exception failure) when (failure is GitOperationException or CodingConflictException or InvalidOperationException
+                                                or IOException)
+            {
+                if (logger.IsEnabled(LogLevel.Error))
+                    logger.LogError(failure, "Files of conversation {ConversationId} could not be put back after a refused edit",
+                        conversationId);
+                // A refused (not failed) admission leaves the transaction usable: keep the rewind
+                // pending so redo returns the files. A failed one rolls back; the safety ref remains.
+                var kept = admissionFailure is null;
+                if (kept)
+                {
+                    await transaction.RollbackAsync(EditAdmissionSavepoint, CancellationToken.None);
+                    await transaction.CommitAsync(CancellationToken.None);
+                }
+                throw new CodingEditRestoreKeptException(restore.Checkpoint.Sequence, kept, restore.Rewind.SafetyRef, failure);
+            }
+            // The rewind row rolls back, so its safety refs would be orphans.
+            try
+            {
+                await engine.DeleteRefsAsync(worktree.Branch.ProjectRoot,
+                    [restore.Rewind.SafetyRef + "/files", restore.Rewind.SafetyRef + "/tip"], CancellationToken.None);
+            }
+            catch (GitOperationException failure)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "Safety refs of a refused edit in conversation {ConversationId} could not be deleted",
+                        conversationId);
+            }
+        }
+    }
+
+    private const string EditAdmissionSavepoint = "coding_edit_admission";
+
+    /// <summary>
+    /// /undo: undoes the newest committed turn, rewinding files and conversation to the turn
+    /// commit before it (files only when only the branch creation precedes it).
+    /// </summary>
+    internal async Task<CodingRestoreOutcome> UndoAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
+        var recent = await Store.ListCheckpointsAsync(conversationId, 500, null, cancellationToken);
+        var turns = recent.Where(checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn).ToArray();
+        if (turns.Length == 0) throw new CodingConflictException("Nothing to undo: no turn has committed changes yet.");
+        var target = turns.Length > 1 ? turns[1]
+            : recent.LastOrDefault(checkpoint => checkpoint.Kind == CodingCheckpointKind.Base)
+              ?? throw new CodingConflictException("The branch-creation checkpoint is no longer listed; rewind from the checkpoints list instead.");
+        return await RewindAsync(ownerUserId, conversationId, target.Id,
+            target.Kind == CodingCheckpointKind.Base ? "files" : "files_and_conversation", cancellationToken);
+    }
+
+    // Mode -----------------------------------------------------------------------------------------
+
+    /// <summary>
+    /// D1.5 mode switch. Refused while a turn is active. Switching to plan with running background
+    /// jobs or open Build-mode terminals requires <paramref name="cancelRunning"/>: their sandbox
+    /// cannot be narrowed, so the jobs are cancelled, the terminals closed (confirmed) and the
+    /// switch proceeds. A terminal opened meanwhile refuses the switch again.
+    /// </summary>
+    internal async Task<(CodingMode Mode, long Revision)> SetModeAsync(Guid ownerUserId, Guid conversationId, CodingMode mode,
+        long? expectedRevision, bool cancelRunning, CancellationToken cancellationToken)
+    {
+        var (current, revision, running, openTerminals) = await Store.SetModeAsync(ownerUserId, conversationId, mode,
+            expectedRevision, allowRunningJobs: false, cancellationToken);
+        if (running.Count == 0 && openTerminals.Count == 0)
+        {
+            Notify(ownerUserId, conversationId);
+            return (current, revision);
+        }
+        if (!cancelRunning)
+            throw new CodingRunningJobsException(running, openTerminals);
+        if (running.Count > 0)
+        {
+            var jobs = execJobs ?? throw new InvalidOperationException("Background job cancellation is unavailable.");
+            foreach (var job in running) await jobs.CancelAsync(ownerUserId, conversationId, job, cancellationToken);
+        }
+        if (openTerminals.Count > 0
+            && !await (terminals ?? throw new InvalidOperationException("Terminal cleanup is unavailable."))
+                .CloseConversationAsync(ownerUserId, conversationId, openTerminals))
+            throw new CodingConflictException(
+                "A terminal could not be confirmed closed, so the mode is unchanged; its cleanup is retried. Close it in the Terminal pane, then switch.");
+        var (changed, changedRevision, _, reopened) = await Store.SetModeAsync(ownerUserId, conversationId, mode, revision,
+            allowRunningJobs: true, cancellationToken);
+        if (reopened.Count > 0) throw new CodingRunningJobsException([], reopened);
+        Notify(ownerUserId, conversationId);
+        return (changed, changedRevision);
+    }
+
+    /// <summary>
+    /// The branch tip when it moved since it was last handed to the upstream push queue, and
+    /// whether the move rewrote history (the old tip is no longer an ancestor).
+    /// </summary>
+    internal async Task<(string Tip, bool Rewritten)?> UnnotifiedTipAsync(CodingBranch branch, CancellationToken cancellationToken)
+    {
+        var tip = await engine.ResolveAsync(branch.BuildRoot, $"refs/heads/{branch.BranchName}", cancellationToken);
+        var notified = await Store.NotifiedTipAsync(branch.ConversationId, cancellationToken);
+        if (tip is null || tip == notified) return null;
+        var rewritten = notified is not null && (await engine.ResolveAsync(branch.BuildRoot, notified + "^{commit}", cancellationToken) is null
+                                                 || !await engine.IsAncestorAsync(branch.BuildRoot, notified, tip, cancellationToken));
+        return (tip, rewritten);
+    }
+
+    // Inspection and sync ---------------------------------------------------------------------------
+
+    /// <summary>
+    /// Ahead/behind of every conversation branch (by full ref name) against the default branch tip.
+    /// One ref listing reads the current tips (agents may move their branch with git at any time);
+    /// only branches whose tip or base moved since the last count are walked, in one bounded call.
+    /// </summary>
+    internal async Task<IReadOnlyDictionary<string, (int Ahead, int Behind)>> BranchAheadBehindAsync(CodingProject project,
+        CancellationToken cancellationToken)
+    {
+        var root = ProjectRoot(project);
+        var tips = await engine.BranchTipsAsync(root, project.DefaultBranch, cancellationToken);
+        if (!tips.TryGetValue($"refs/heads/{project.DefaultBranch}", out var main))
+            throw new GitOperationException($"The project's {project.DefaultBranch} branch is missing.");
+        _branchCounts.TryGetValue(project.Id, out var cached);
+        var counts = new Dictionary<string, (string Tip, int Ahead, int Behind)>(StringComparer.Ordinal);
+        var moved = new List<string>();
+        foreach (var (name, tip) in tips)
+        {
+            if (!name.StartsWith("refs/heads/harness/", StringComparison.Ordinal)) continue;
+            if (cached?.Main == main && cached.Branches.TryGetValue(name, out var known) && known.Tip == tip) counts[name] = known;
+            else moved.Add(name);
+        }
+        if (moved.Count > 0)
+            foreach (var (name, value) in await engine.AheadBehindAsync(root, main, moved, cancellationToken)) counts[name] = value;
+        // Bounded: a server with more projects than the bound recounts instead of growing.
+        if (_branchCounts.Count >= MaximumCountedProjects && !_branchCounts.ContainsKey(project.Id)) _branchCounts.Clear();
+        _branchCounts[project.Id] = new(main, counts);
+        return counts.ToDictionary(entry => entry.Key, entry => (entry.Value.Ahead, entry.Value.Behind), StringComparer.Ordinal);
+    }
+
+    /// <summary>The worktree as a tree (private index), serialized with the conversation's other git work.</summary>
+    internal async Task<GitWorktreeTree> CaptureAsync(CodingWorktree worktree, CancellationToken cancellationToken)
+    {
+        using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
+        return await engine.CaptureTreeAsync(worktree.Root, worktree.ServerPath, cancellationToken);
+    }
+
+    /// <summary>
+    /// The live worktree (captured through the private index, serialized with the conversation's
+    /// other git work) against <paramref name="from"/>: change stats and the bounded patch text.
+    /// </summary>
+    internal async Task<CodingWorktreeDiff> WorktreeDiffAsync(CodingWorktree worktree, string from, IReadOnlyList<string>? paths,
+        bool statOnly, int maximumBytes, CancellationToken cancellationToken)
+    {
+        var tree = await CaptureAsync(worktree, cancellationToken);
+        var fromTree = await engine.TreeOfAsync(worktree.Root, from, cancellationToken);
+        var stats = await engine.DiffStatsAsync(worktree.Root, fromTree, tree.TreeSha, cancellationToken);
+        var (text, truncated) = await engine.DiffAsync(worktree.Root, fromTree, tree.TreeSha, paths, statOnly, maximumBytes,
+            cancellationToken);
+        return new(stats, text, truncated, tree.OmittedFiles);
+    }
+
+    internal async Task<string> MergeBaseAsync(CodingWorktree worktree, CancellationToken cancellationToken)
+    {
+        var result = await engine.RunAsync(worktree.Root, ["merge-base", $"refs/heads/{worktree.Branch.DefaultBranch}", "HEAD"],
+            token: cancellationToken);
+        return result.Status == "succeeded" ? Encoding.UTF8.GetString(result.Stdout).Trim()
+            : throw new GitOperationException($"This branch shares no history with {worktree.Branch.DefaultBranch}.");
+    }
+
+    /// <summary>
+    /// git_sync (GAP-REPORT §4.4): brings the default branch into the conversation branch, keeping
+    /// conflict state in <c>coding_conversations.sync_operation</c> until continue/abort settles it.
+    /// A completed sync is recorded as a branch-commit checkpoint.
+    /// </summary>
+    internal async Task<GitSyncOutcome> SyncAsync(CodingWorktree worktree, string action, string? strategy, Guid runId,
+        int? runSequence, string agentName, CancellationToken cancellationToken)
+    {
+        using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
+        var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+        var root = worktree.Root;
+        var identity = engine.AgentIdentity(agentName, branch.AgentId);
+        GitSyncOutcome outcome;
+        bool merge;
+        switch (action)
+        {
+            case "start":
+                if (branch.SyncOperation is not null)
+                    throw new CodingConflictException($"A {branch.SyncOperation} is already in progress; use continue or abort.");
+                if (await engine.CurrentBranchAsync(root, cancellationToken) != $"refs/heads/{branch.BranchName}")
+                    throw new CodingConflictException($"The worktree is not on {branch.BranchName}; run `git switch {branch.BranchName}` first.");
+                var tree = await engine.CaptureTreeAsync(root, worktree.ServerPath, cancellationToken);
+                if (tree.TreeSha != await engine.TreeOfAsync(root, await engine.HeadAsync(root, cancellationToken), cancellationToken))
+                    throw new CodingConflictException(
+                        "There are uncommitted changes. Save them first with git_checkpoint action=save (and a message), then start the sync.");
+                merge = strategy == "merge";
+                outcome = await engine.StartSyncAsync(root, worktree.ServerAdministration, branch.DefaultBranch, merge,
+                    branch.BranchName, identity, cancellationToken);
+                if (outcome.Status == "conflicts")
+                    await Store.SetSyncOperationAsync(branch.ConversationId, merge ? "merge" : "rebase", cancellationToken);
+                break;
+            case "continue":
+                merge = branch.SyncOperation == "merge";
+                if (branch.SyncOperation is null)
+                    throw new CodingConflictException("No git_sync is in progress; use start.");
+                outcome = await engine.ContinueSyncAsync(root, worktree.ServerAdministration, merge, identity, cancellationToken);
+                break;
+            default:
+                merge = branch.SyncOperation == "merge";
+                if (branch.SyncOperation is null) return new("aborted", [], "No git_sync was in progress.");
+                await engine.AbortSyncAsync(root, worktree.ServerAdministration, merge, cancellationToken);
+                await Store.SetSyncOperationAsync(branch.ConversationId, null, cancellationToken);
+                Notify(branch.OwnerUserId, branch.ConversationId);
+                return new("aborted", [], "The sync was aborted; the branch is as it was before start.");
+        }
+        if (outcome.Status == "completed")
+        {
+            await Store.SetSyncOperationAsync(branch.ConversationId, null, cancellationToken);
+            await engine.ResetIndexAsync(root, cancellationToken);
+            var head = await engine.HeadAsync(root, cancellationToken);
+            var id = Guid.NewGuid();
+            var reference = GitEngine.CheckpointRef(branch.ConversationId, id);
+            await engine.CreateRefAsync(root, reference, head, cancellationToken);
+            await Store.InsertCheckpointAsync(new(id, branch.ConversationId, CodingCheckpointKind.Sync, runId, runSequence, reference,
+                head, await engine.TreeOfAsync(root, head, cancellationToken), $"Synced with {branch.DefaultBranch}", 0, 0, 0, []),
+                cancellationToken);
+            outcome = outcome with { Message = $"{branch.BranchName} now contains {branch.DefaultBranch}." };
+        }
+        Notify(branch.OwnerUserId, branch.ConversationId);
+        return outcome;
+    }
+
+    internal async Task<string> AgentNameAsync(Guid agentId, CancellationToken cancellationToken)
+    {
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT name FROM agents WHERE id = @id;", connection);
+        command.Parameters.AddWithValue("id", agentId);
+        return await command.ExecuteScalarAsync(cancellationToken) as string ?? "Agent";
+    }
+
+    // Guard and helpers ------------------------------------------------------------------------------
+
+    internal async Task<IReadOnlyList<GitInvariantViolation>> CheckInvariantsAsync(CodingWorktree worktree,
+        CancellationToken cancellationToken)
+    {
+        var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
+        var project = await MainCommitAsync(branch.ProjectId, cancellationToken);
+        return await engine.CheckInvariantsAsync(worktree.Root, worktree.ServerAdministration, branch.BranchName,
+            branch.DefaultBranch, project, branch.SyncOperation, cancellationToken);
+    }
+
+    /// <summary>Runs the guard and records/resolves its diagnostics; returns the violations (never throws).</summary>
+    internal async Task<IReadOnlyList<GitInvariantViolation>> GuardAsync(CodingWorktree worktree, Guid? runId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var violations = await CheckInvariantsAsync(worktree, cancellationToken);
+            foreach (var violation in violations)
+                await DiagnoseAsync(worktree.Branch, runId, "invariant_violation", violation.Code, violation.Message);
+            await Store.ResolveDiagnosticsAsync(worktree.Branch.ProjectId, worktree.ConversationId, ["invariant_violation"],
+                violations.Select(violation => violation.Code).ToArray(), cancellationToken);
+            return violations;
+        }
+        catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(failure, "Coding invariant check failed for conversation {ConversationId}", worktree.ConversationId);
+            return [];
+        }
+    }
+
+    internal async Task<string?> MainCommitAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT main_commit FROM projects WHERE id = @id;", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
+    internal async Task<CodingBranch> RequireLiveBranchAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        var branch = await Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
+        if (branch is null || !branch.ConversationExists) throw new KeyNotFoundException("Coding conversation was not found.");
+        if (branch.WorktreeState != "present")
+            branch = await EnsureWorktreeAsync(branch, cancellationToken);
+        return branch;
+    }
+
+    private async Task ReportOmittedAsync(CodingBranch branch, Guid runId, GitWorktreeTree tree)
+    {
+        if (tree.OmittedFiles.Count == 0 && !tree.ListingTruncated)
+        {
+            await Store.ResolveDiagnosticsAsync(branch.ProjectId, branch.ConversationId, ["large_files_omitted"], null,
+                CancellationToken.None);
+            return;
+        }
+        if (tree.OmittedFiles.Count > 0)
+            await DiagnoseAsync(branch, runId, "large_files_omitted", "untracked_over_limit",
+                $"{tree.OmittedFiles.Count} untracked file(s) above 5 MiB are left out of checkpoints and commits: " +
+                string.Join(", ", tree.OmittedFiles.Take(10)) + (tree.OmittedFiles.Count > 10 ? ", ..." : "") +
+                ". Add them to .gitignore, or commit them deliberately with git.");
+        if (tree.ListingTruncated)
+            await DiagnoseAsync(branch, runId, "large_files_omitted", "listing_truncated",
+                "The untracked-file listing exceeded its bound, so large-file omission may be incomplete; ignore generated directories in .gitignore.");
+    }
+
+    internal async Task DiagnoseAsync(CodingBranch branch, Guid? runId, string kind, string code, string message)
+    {
+        try
+        {
+            await Store.RecordDiagnosticAsync(branch.OwnerUserId, branch.ProjectId, branch.ConversationId, runId, kind, code, message,
+                CancellationToken.None);
+            Notify(branch.OwnerUserId, branch.ConversationId);
+        }
+        catch (Exception failure)
+        {
+            if (logger.IsEnabled(LogLevel.Error))
+                logger.LogError(failure, "Coding diagnostic {Kind}/{Code} for conversation {ConversationId} could not be recorded: {Message}",
+                    kind, code, branch.ConversationId, message);
+        }
+    }
+
+    private void Notify(Guid ownerUserId, Guid conversationId) =>
+        broadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
+
+}
+
+internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs, IReadOnlyList<Guid> terminals) : Exception(
+    (jobs.Count > 0 && terminals.Count > 0 ? "Background commands and terminals of this conversation are"
+        : jobs.Count > 0 ? "Background commands of this conversation are" : "Terminals of this conversation are") +
+    " still running with write access; switching to Plan mode needs them stopped. " +
+    "Retry with cancelRunning: true to " + (terminals.Count == 0 ? "cancel them" : jobs.Count == 0 ? "close them" : "cancel and close them") +
+    " and switch.")
+{
+    internal IReadOnlyList<Guid> Jobs { get; } = jobs;
+    internal IReadOnlyList<Guid> Terminals { get; } = terminals;
+}

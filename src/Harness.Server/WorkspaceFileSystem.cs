@@ -16,8 +16,15 @@ internal static class WorkspaceFileSystem
     private const uint RenameNoReplace = 0x01;
     private const int AtRemoveDirectory = 0x200;
     private const int AtEmptyPath = 0x1000;
+    private const int AtSymlinkNoFollow = 0x100;
     private const uint StatxType = 0x0001;
+    private const uint StatxSize = 0x0200;
+    private const uint StatxBlocks = 0x0400;
+    private const ushort DirectoryFileType = 0x4000;
+    private const ushort SymbolicLinkFileType = 0xa000;
     private const uint StatxMode = 0x0002;
+    private const uint StatxNlink = 0x0004;
+    private const ushort OwnerExecute = 0x40;
     private const uint StatxUid = 0x0008;
     private const ushort FileTypeMask = 0xf000;
     private const ushort RegularFileType = 0x8000;
@@ -39,6 +46,38 @@ internal static class WorkspaceFileSystem
         Directory.CreateDirectory(root);
         using var parent = new DirectoryHandle(OpenHandle(root, OPath | ODirectory | OCloexec), ".");
         return parent.EnsureDirectory(agentId.ToString("D"), "workspace");
+    }
+
+    // Sandbox policy rules (ExecSandbox managed fallback): an absolute directory
+    // whose every component is a plain directory, never a symbolic/magic link.
+    internal static SafeFileHandle OpenDirectoryWithoutLinks(string absolutePath)
+    {
+        RequireLinux();
+        if (!Path.IsPathFullyQualified(absolutePath) || absolutePath.Length < 2)
+            throw new IOException("Sandbox directory path must be absolute.");
+        using var root = OpenHandle("/", OPath | ODirectory | OCloexec);
+        return OpenAt2Handle(root, absolutePath[1..], OPath | ODirectory | OCloexec, 0,
+            preventMountTraversal: false);
+    }
+
+    // Fixed execution-root layout components beneath the operator-configured
+    // root (ExecutionRootLayout). Each is resolved on an owned fd with symbolic
+    // and magic links refused; a missing component is an IOException.
+    internal static DirectoryHandle OpenExistingDirectoryChain(string root, IReadOnlyList<string> segments)
+    {
+        RequireLinux();
+        var current = new DirectoryHandle(OpenHandle(root, OPath | ODirectory | OCloexec), ".");
+        try
+        {
+            foreach (var segment in segments)
+            {
+                var next = current.OpenExistingDirectory(segment);
+                current.Dispose();
+                current = next;
+            }
+            return current;
+        }
+        catch { current.Dispose(); throw; }
     }
 
     private static SafeFileHandle OpenOrCreateDirectory(SafeFileHandle parent, string name)
@@ -138,6 +177,10 @@ internal static class WorkspaceFileSystem
     // as a directory) as opposed to a confinement, symlink or permission refusal.
     internal static bool IsMissingPath(IOException exception) =>
         exception is WorkspaceIOException { NativeErrorCode: ErrorNotFound or ErrorNotDirectory };
+
+    // A symlink final or intermediate component refused by RESOLVE_NO_SYMLINKS.
+    internal static bool IsSymbolicLinkRefusal(IOException exception) =>
+        exception is WorkspaceIOException { NativeErrorCode: ErrorSymlinkLoop };
 
     internal static DirectoryHandle? OpenParentIfExists(string workspace, string relativePath)
     {
@@ -290,6 +333,31 @@ internal static class WorkspaceFileSystem
         catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { }
     }
 
+    internal enum EntryKind { Missing, Directory, RegularFile, SymbolicLink, Other }
+
+    /// <summary>
+    /// One entry's own metadata (never a symbolic link's target); <c>Executable</c> is the owner's execute bit,
+    /// <c>LinkCount</c> the number of hard links to the inode.
+    /// </summary>
+    internal readonly record struct EntryInfo(EntryKind Kind, long Size, long AllocatedBytes, bool Executable = false,
+        long LinkCount = 1);
+
+    /// <summary>Allocated bytes and entries beneath a tree; Truncated when the entry bound stopped the walk.</summary>
+    internal readonly record struct TreeUsage(long AllocatedBytes, long Entries, bool Truncated);
+
+    // Size of a regular file named by a root-relative path; null for anything else (missing,
+    // a symbolic link at any component, a directory or special file). Never follows links.
+    internal static long? TryGetRegularFileSize(string workspace, string relativePath)
+    {
+        try
+        {
+            using var parent = OpenParent(workspace, relativePath, createParents: false);
+            var info = parent.Inspect(parent.FileName);
+            return info.Kind == EntryKind.RegularFile ? info.Size : null;
+        }
+        catch (IOException) { return null; }
+    }
+
     internal sealed class DirectoryHandle(SafeFileHandle handle, string fileName) : IDisposable
     {
         private readonly SafeFileHandle _handle = handle;
@@ -309,12 +377,131 @@ internal static class WorkspaceFileSystem
             }
         }
 
+        // Existing directories only: never creates, follows or adopts a link.
+        internal DirectoryHandle OpenExistingDirectory(string name)
+        {
+            ValidateEntryName(name);
+            return new(OpenAt2Handle(_handle, name, OPath | ODirectory | ONoFollow | OCloexec, 0,
+                preventMountTraversal: false), ".");
+        }
+
+        internal DirectoryHandle? TryOpenExistingDirectory(string name)
+        {
+            try { return OpenExistingDirectory(name); }
+            catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return null; }
+        }
+
         // The caller keeps this descriptor alive through lazy enumeration. The
         // kernel fd link names the pinned directory even if its public path moves.
         internal IEnumerable<string> EnumerateEntryNames()
         {
             foreach (var entry in Directory.EnumerateFileSystemEntries(DescriptorPath(_handle)))
                 yield return Path.GetFileName(entry);
+        }
+
+        // statx relative to this descriptor with AT_SYMLINK_NOFOLLOW: a link reports itself.
+        internal EntryInfo Inspect(string name)
+        {
+            ValidateEntryName(name);
+            if (Statx(_handle, name, AtSymlinkNoFollow, StatxType | StatxMode | StatxSize | StatxBlocks | StatxNlink,
+                    out var metadata) != 0)
+            {
+                var error = Marshal.GetLastPInvokeError();
+                if (error is ErrorNotFound or ErrorNotDirectory) return new(EntryKind.Missing, 0, 0);
+                throw NativeIOException("Could not inspect workspace entry", error);
+            }
+            if ((metadata.Mask & StatxType) == 0)
+                throw new IOException("Workspace entry type was not reported.");
+            var kind = (metadata.Mode & FileTypeMask) switch
+            {
+                RegularFileType => EntryKind.RegularFile,
+                DirectoryFileType => EntryKind.Directory,
+                SymbolicLinkFileType => EntryKind.SymbolicLink,
+                _ => EntryKind.Other
+            };
+            var size = (metadata.Mask & StatxSize) != 0 ? checked((long)metadata.Size) : 0;
+            var allocated = (metadata.Mask & StatxBlocks) != 0 ? checked((long)metadata.Blocks * 512) : size;
+            var links = (metadata.Mask & StatxNlink) != 0 ? metadata.Nlink : 1;
+            return new(kind, size, allocated, (metadata.Mask & StatxMode) != 0 && (metadata.Mode & OwnerExecute) != 0,
+                links);
+        }
+
+        // Removes an entry and everything beneath it on owned descriptors: directories are
+        // opened without following links, so a link is removed itself, never its target.
+        internal void DeleteTree(string name, int depth = 0)
+        {
+            var info = Inspect(name);
+            if (info.Kind == EntryKind.Missing) return;
+            if (info.Kind != EntryKind.Directory)
+            {
+                TryDeleteFile(name);
+                return;
+            }
+            if (depth > MaximumTreeDepth) throw new IOException("Directory tree exceeds the supported depth.");
+            using (var child = OpenExistingDirectory(name))
+                foreach (var entry in child.EnumerateEntryNames().ToArray())
+                    child.DeleteTree(entry, depth + 1);
+            if (UnlinkAt(_handle, name, AtRemoveDirectory) == 0) return;
+            var error = Marshal.GetLastPInvokeError();
+            if (error != ErrorNotFound) throw NativeIOException("Could not delete workspace directory", error);
+        }
+
+        // Allocated bytes beneath an entry (itself included), without following links.
+        internal TreeUsage Measure(string name, long maximumEntries)
+        {
+            long bytes = 0, entries = 0;
+            var truncated = false;
+            void Walk(DirectoryHandle directory, string entry, int depth)
+            {
+                if (truncated) return;
+                if (++entries > maximumEntries) { truncated = true; return; }
+                var info = directory.Inspect(entry);
+                bytes += info.AllocatedBytes;
+                if (info.Kind != EntryKind.Directory || depth > MaximumTreeDepth) return;
+                using var child = directory.OpenExistingDirectory(entry);
+                foreach (var nested in child.EnumerateEntryNames().ToArray()) Walk(child, nested, depth + 1);
+            }
+            Walk(this, name, 0);
+            return new(bytes, Math.Min(entries, maximumEntries), truncated);
+        }
+
+        // Severs any hard link shared with a file outside this subtree, by copying each
+        // regular file whose link count is above one to a fresh inode and renaming it back.
+        // Plan mode makes a few runtime directories writable inside an otherwise read-only
+        // worktree; a link planted there in Build mode would otherwise let a plan-mode write
+        // reach a tracked worktree or git file (Landlock authorizes by path, not inode). The
+        // switch to plan already cancels the conversation's Build processes, so no writer races
+        // this. Links wholly inside the writable subtree are harmless but are still broken; the
+        // walk is bounded and a file too large to copy safely fails plan preparation closed.
+        internal void BreakSharedHardLinks(string name, long maximumEntries, long maximumFileBytes, int depth = 0)
+        {
+            if (--maximumEntries < 0) throw new IOException("Plan-writable tree exceeds the supported entry count.");
+            var info = Inspect(name);
+            if (info.Kind == EntryKind.Directory)
+            {
+                if (depth > MaximumTreeDepth) throw new IOException("Plan-writable tree exceeds the supported depth.");
+                using var child = OpenExistingDirectory(name);
+                foreach (var nested in child.EnumerateEntryNames().ToArray())
+                    child.BreakSharedHardLinks(nested, maximumEntries, maximumFileBytes, depth + 1);
+                return;
+            }
+            if (info.Kind != EntryKind.RegularFile || info.LinkCount <= 1) return;
+            if (info.Size > maximumFileBytes)
+                throw new IOException(
+                    $"A plan-writable file is a hard link larger than {maximumFileBytes} bytes and cannot be made private; no command was run.");
+            var temporaryName = $".{name}.harness-unlink-{Guid.NewGuid():N}";
+            try
+            {
+                using (var source = OpenFileForRead(name))
+                using (var copy = CreateNewFile(temporaryName))
+                    source.CopyTo(copy);
+                Publish(temporaryName, name, overwrite: true);
+            }
+            catch
+            {
+                TryDeleteFile(temporaryName);
+                throw;
+            }
         }
 
         internal string? ReadSymbolicLink(string name)
@@ -486,6 +673,8 @@ internal static class WorkspaceFileSystem
         public void Dispose() => _handle.Dispose();
     }
 
+    private const int MaximumTreeDepth = 256;
+
     internal sealed class CreatedFile(DirectoryHandle parent) : IDisposable
     {
         private DirectoryHandle? _parent = parent;
@@ -620,8 +809,11 @@ internal static class WorkspaceFileSystem
     private struct FileTypeMetadata
     {
         [FieldOffset(0)] internal uint Mask;
+        [FieldOffset(16)] internal uint Nlink;
         [FieldOffset(20)] internal uint Uid;
         [FieldOffset(28)] internal ushort Mode;
+        [FieldOffset(40)] internal ulong Size;
+        [FieldOffset(48)] internal ulong Blocks;
     }
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]

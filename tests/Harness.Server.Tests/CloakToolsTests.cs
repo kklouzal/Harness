@@ -98,8 +98,8 @@ public sealed class CloakToolsTests
     [InlineData(true)]
     public void ConditionalCatalogPreservesExistingRolesAndRejectsAbsentToolCalls(bool child)
     {
-        var unbound = HarnessToolCatalog.ForConversation(child, false);
-        var bound = HarnessToolCatalog.ForConversation(child, true);
+        var unbound = HarnessToolCatalog.ForConversation(child, false, false);
+        var bound = HarnessToolCatalog.ForConversation(child, true, false);
         Assert.Same(child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All, unbound);
         Assert.Equal(unbound.Count + 3, bound.Count);
         Assert.Equal(unbound, bound.Take(unbound.Count));
@@ -144,7 +144,7 @@ public sealed class CloakToolsTests
     [InlineData(true)]
     public void BoundHttpGenerationAndBothCountersCarryIdenticalDefinitions(bool child)
     {
-        var tools = HarnessToolCatalog.ForConversation(child, true);
+        var tools = HarnessToolCatalog.ForConversation(child, true, false);
         HarnessMessage[] messages = [HarnessMessage.User("Inspect Alice's screen.")];
         using var chat = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, false, 100, tools: tools));
         using var llama = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, tools: tools));
@@ -171,13 +171,13 @@ public sealed class CloakToolsTests
         var bound = new ConversationRuntimeSystemMessage(probe, () => tools);
         var status = new RuntimeContextStatusService();
         Assert.True(await status.IsSupportedAsync(provider, bound, TestContext.Current.CancellationToken));
-        tools = HarnessToolCatalog.ForConversation(false, true);
+        tools = HarnessToolCatalog.ForConversation(false, true, false);
         Assert.True(await status.IsSupportedAsync(provider, bound, TestContext.Current.CancellationToken));
         tools = HarnessToolCatalog.All;
         Assert.True(await status.IsSupportedAsync(provider, bound, TestContext.Current.CancellationToken));
         Assert.Equal(2, probe.Catalogs.Count);
         Assert.Same(HarnessToolCatalog.All, probe.Catalogs[0]);
-        Assert.Same(HarnessToolCatalog.ForConversation(false, true), probe.Catalogs[1]);
+        Assert.Same(HarnessToolCatalog.ForConversation(false, true, false), probe.Catalogs[1]);
     }
 
     [Fact]
@@ -189,7 +189,7 @@ public sealed class CloakToolsTests
         foreach (var child in new[] { false, true })
             foreach (var bound in new[] { false, true })
                 Assert.True(fingerprints.Add(HarnessToolCatalog.ContinuationFingerprint(provider,
-                    "scope", "policy", HarnessToolCatalog.ForConversation(child, bound))));
+                    "scope", "policy", HarnessToolCatalog.ForConversation(child, bound, false))));
     }
 
     private sealed class RecordingRuntimeProbe : IProviderRuntimeSystemMessageCapability

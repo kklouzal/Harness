@@ -226,7 +226,7 @@ internal sealed class AssistantAttachmentService(
             throw new IOException("Attachments may not exceed 25 MiB.");
         var attachmentId = Guid.NewGuid();
         var relativePath = Path.Combine(
-                "outbox", attachmentId.ToString("D"), fileName)
+                ExecutionRootLayout.ManagedAreaDirectory(workspace, "outbox"), attachmentId.ToString("D"), fileName)
             .Replace(Path.DirectorySeparatorChar, '/');
         var (kind, mediaType) = AttachmentMedia.Classify(declaredMediaType, fileName);
         var hash = SHA256.HashData(bytes);

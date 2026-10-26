@@ -8,10 +8,15 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Configuration](configuration.md) | Deployment keys, Compose overrides, one-time imports, runtime settings, and state paths. |
 | [Architecture](architecture.md) | Components, ownership, execution scopes, persistence, provider contracts, and limitations. |
 | [Providers](providers.md) | Plugins, independent defaults, native Codex, compatibility, caching, and removal. |
-| [Execution](execution.md) | Shell/file/terminal tools, jobs, timers, Cron, subagents, and cleanup. |
+| [Execution](execution.md) | Shell/file/terminal tools, deny rules, jobs, timers, Cron, subagents, and cleanup. |
+| [Remote project storage](remote-storage.md) | Per-project NFS/SMB shares: layout, the storage-mount helper, validation, project creation, deletion and the offline gate, and the measured failure contract. |
+| [Coding projects](coding.md) | Projects, per-conversation branches and worktrees, checkpoints, turn commits, rewinds, git tools, plan mode, and maintenance. |
+| [Language packs](language-packs.md) | Pack format, installation onto the tools volume, language servers in the sidecar, diagnostics deltas, navigation and reported formatting. |
 | [Context and compaction](context.md) | Exact versus estimated usage, protected history, summary admission, native checkpoints, and skill exclusion. |
 | [Goals and Skill Library](goals-and-skills.md) | Incremental hierarchical intent, observer controls, procedural mining, delivery, and inactivity retention. |
 | [Memory and attachments](memory.md) | Explicit memory, Wiki, indexing, dreaming, consolidation, and source retention. |
+| [GitHub upstream and pull requests](upstream.md) | Optional per-project GitHub upstream, write-only tokens, confined server-side network git, pull requests, fast-forward-only sync and clone. |
+| [Commands and templates](commands.md) | Slash commands for web and channels, templates, argument expansion, sandboxed shell interpolation, and the registry extension API. |
 | [Channels](channels.md) | Provider-neutral authorization/delivery contracts, Cloak operations, commands, and voice. |
 | [Browser automation](browser.md) | Native Playwright actions, sessions, local pages, lifecycle, and security. |
 | [Media](media.md) | Attachments, speech, image generation, image/video model input, and UI previews. |
@@ -32,3 +37,5 @@ Keep future incident logs and work ledgers out of this active guide tree. Update
 ## Public-web retrieval
 
 [Brave Web Search](web-search.md) covers owner-wide credentials, the agent tool, bounded evidence, caching, failure handling and private deployment state.
+
+[Web Fetch](web-fetch.md) covers reading one public page as markdown or text: the private-network guard, redirect and size bounds, conversion, pagination and caching.

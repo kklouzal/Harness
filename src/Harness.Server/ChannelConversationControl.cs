@@ -13,6 +13,7 @@ internal enum ChannelConversationRotationStatus
     ProviderUnavailable
 }
 
+// BranchName is the new conversation's branch when the binding codes in a project.
 internal sealed record ChannelConversationRotation(
     Guid OwnerUserId,
     Guid AccountId,
@@ -21,7 +22,8 @@ internal sealed record ChannelConversationRotation(
     Guid PreviousConversationId,
     Guid ConversationId,
     long BindingRevision,
-    DateTime CreatedAt);
+    DateTime CreatedAt,
+    string? BranchName = null);
 
 internal sealed record ChannelConversationRotationOutcome(
     ChannelConversationRotationStatus Status,
@@ -157,11 +159,14 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
                 binding.ConversationId, cancellationToken))
             return new(ChannelConversationRotationStatus.Busy);
 
+        // A coding binding starts a fresh branch from the project's current default branch;
+        // the previous conversation keeps its branch (and any pull request) untouched.
         var conversationId = Guid.NewGuid();
-        if (!await TryCloneConversationAsync(
-                connection, transaction, binding.OwnerUserId, binding.AgentId,
+        if (!await TryCloneBindingConversationAsync(
+                connection, transaction, binding.OwnerUserId, binding.AgentId, binding.ProjectId,
                 binding.ConversationId, conversationId,
-                ConversationTitle(binding.DisplayName, conversationId), cancellationToken))
+                ConversationTitle(binding.DisplayName, conversationId), binding.DisplayName,
+                cancellationToken))
             return new(ChannelConversationRotationStatus.ProviderUnavailable);
 
         long revision;
@@ -247,7 +252,8 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         await transaction.CommitAsync(cancellationToken);
         return new(ChannelConversationRotationStatus.Started, new(
             binding.OwnerUserId, binding.AccountId, binding.Id, binding.AgentId,
-            binding.ConversationId, conversationId, revision, createdAt));
+            binding.ConversationId, conversationId, revision, createdAt,
+            binding.ProjectId is null ? null : CodingSchema.BranchName(binding.DisplayName, conversationId)));
     }
 
     private static async Task<LockedBinding?> LockAuthorizedBindingAsync(
@@ -261,7 +267,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         const string sql = """
             SELECT b.id, b.owner_user_id, b.account_id, b.agent_id,
                    COALESCE(sc.conversation_id,b.conversation_id), b.display_name,
-                   b.revision, b.routing_mode, sc.native_subconversation_id
+                   b.revision, b.routing_mode, sc.native_subconversation_id, b.project_id
             FROM channel_accounts a
             INNER JOIN channel_bindings b
                 ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
@@ -309,7 +315,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
     {
         await using var command = new NpgsqlCommand("""
             SELECT id, owner_user_id, account_id, agent_id,
-                   conversation_id, display_name, revision, routing_mode, NULL::text
+                   conversation_id, display_name, revision, routing_mode, NULL::text, project_id
             FROM channel_bindings
             WHERE id = @binding_id AND owner_user_id = @owner_user_id
             FOR UPDATE;
@@ -329,7 +335,8 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
             reader.GetGuid(3), reader.GetGuid(4), reader.GetString(5),
             reader.GetInt64(6), reader.GetString(7),
-            reader.IsDBNull(8) ? null : reader.GetString(8));
+            reader.IsDBNull(8) ? null : reader.GetString(8),
+            reader.IsDBNull(9) ? null : reader.GetGuid(9));
     }
 
     private static async Task<RotationReceipt?> ReadReceiptAsync(
@@ -341,14 +348,16 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT requested_by_native_user_id, expected_binding_revision,
-                   account_id, agent_id, previous_conversation_id,
-                   conversation_id, binding_revision, created_at
-            FROM channel_conversation_rotations
-            WHERE owner_user_id = @owner_user_id
-              AND binding_id = @binding_id
-              AND origin = @origin
-              AND request_key = @request_key;
+            SELECT r.requested_by_native_user_id, r.expected_binding_revision,
+                   r.account_id, r.agent_id, r.previous_conversation_id,
+                   r.conversation_id, r.binding_revision, r.created_at, branch.branch_name
+            FROM channel_conversation_rotations r
+            LEFT JOIN project_branches branch
+              ON branch.conversation_id = r.conversation_id AND branch.owner_user_id = r.owner_user_id
+            WHERE r.owner_user_id = @owner_user_id
+              AND r.binding_id = @binding_id
+              AND r.origin = @origin
+              AND r.request_key = @request_key;
             """, connection, transaction);
         command.Parameters.AddWithValue("owner_user_id", binding.OwnerUserId);
         command.Parameters.AddWithValue("binding_id", binding.Id);
@@ -361,7 +370,7 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         var rotation = new ChannelConversationRotation(
             binding.OwnerUserId, reader.GetGuid(2), binding.Id, reader.GetGuid(3),
             reader.GetGuid(4), reader.GetGuid(5), reader.GetInt64(6),
-            reader.GetDateTime(7));
+            reader.GetDateTime(7), reader.IsDBNull(8) ? null : reader.GetString(8));
         return new(nativeUserId, expectedRevision, rotation);
     }
 
@@ -469,6 +478,51 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         return await command.ExecuteScalarAsync(cancellationToken) is not null;
     }
 
+    /// <summary>
+    /// The conversation a binding creates (forum child, rotation, reassignment): a clone of the
+    /// source conversation's provider, model and thinking selection and, for a coding binding, a
+    /// coding conversation of <paramref name="projectId"/> whose branch is named after the binding.
+    /// Database rows only; the branch ref and worktree are created lazily before the first run.
+    /// False when the source's provider is unavailable.
+    /// </summary>
+    internal static async Task<bool> TryCloneBindingConversationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid agentId,
+        Guid? projectId,
+        Guid sourceConversationId,
+        Guid conversationId,
+        string title,
+        string branchTitle,
+        CancellationToken cancellationToken)
+    {
+        if (!await TryCloneConversationAsync(connection, transaction, ownerUserId, agentId,
+                sourceConversationId, conversationId, title, cancellationToken))
+            return false;
+        await MakeCodingConversationAsync(connection, transaction, ownerUserId, agentId,
+            projectId, conversationId, branchTitle, cancellationToken);
+        return true;
+    }
+
+    // A coding binding's project is owner-consistent by foreign key, only ready projects can be
+    // bound and project deletion is refused while bound, so a refusal here is an invariant failure.
+    internal static async Task MakeCodingConversationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid agentId,
+        Guid? projectId,
+        Guid conversationId,
+        string branchTitle,
+        CancellationToken cancellationToken)
+    {
+        if (projectId is { } project && !await CodingStore.TryInsertCodingRowsAsync(connection, transaction,
+                ownerUserId, project, conversationId, agentId, branchTitle, null, null, cancellationToken))
+            throw new InvalidOperationException(
+                "The channel binding's coding project is missing or not ready; no conversation was created.");
+    }
+
     internal static string ConversationTitle(string displayName, Guid conversationId)
     {
         const int suffixLength = 11;
@@ -503,7 +557,8 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
         string DisplayName,
         long Revision,
         string RoutingMode,
-        string? NativeSubconversationId);
+        string? NativeSubconversationId,
+        Guid? ProjectId);
 
     private sealed record RotationReceipt(
         string? NativeUserId,

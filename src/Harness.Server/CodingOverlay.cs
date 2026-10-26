@@ -1,0 +1,324 @@
+using System.Text;
+using Npgsql;
+
+/// <summary>The project/branch a coding conversation (or a subagent child of one) works in.</summary>
+internal sealed record CodingOverlayContext(string ProjectName, string Branch, string BaseBranch, Guid CodingConversationId,
+    bool Child, IReadOnlyList<LanguagePackNote>? LanguagePacks = null, bool HasUpstream = false);
+
+/// <summary>An installed language pack that applies to the project, with its toolchain notes.</summary>
+internal sealed record LanguagePackNote(string Language, string Notes);
+
+/// <summary>
+/// The coding-mode overlay (GAP-REPORT §3.1): one extra system-prompt block for coding
+/// conversations, applied by <see cref="EffectiveSystemPrompt"/> at every prompt assembly, so the
+/// continuation fingerprint (which hashes the assembled instruction) sees exactly the prompt the
+/// model receives. The block names no mode: the mode reaches the model as a runtime frame at a
+/// turn's input (D1.5), so switching Plan/Build changes neither the prompt nor the catalogue.
+/// </summary>
+internal static class CodingOverlay
+{
+    internal const string BlockOpen = "[Harness coding mode]";
+    private const string BlockClose = "[/Harness coding mode]";
+
+    /// <summary>The single system-prompt derivation: agent prompt, subagent block, coding block.</summary>
+    internal static string EffectiveSystemPrompt(string agentPrompt, bool isSubagent, CodingOverlayContext? coding)
+    {
+        var prompt = isSubagent ? agentPrompt + "\n\n" + SubagentTools.SystemPrompt : agentPrompt;
+        return coding is null ? prompt : prompt + "\n\n" + Block(coding);
+    }
+
+    internal const int MaximumLanguageNotesCharacters = 6_000;
+
+    internal static string Block(CodingOverlayContext coding)
+    {
+        var builder = new StringBuilder(BlockOpen).Append('\n');
+        builder.Append($"Project: {coding.ProjectName}. Your workspace root is this conversation's own git worktree on branch ")
+            .Append(coding.Branch).Append(", based on ").Append(coding.BaseBranch).Append(".\n");
+        if (coding.Child)
+            builder.Append("You share the parent conversation's worktree and branch. Use git_inspect to see status, diffs and history; ")
+                .Append("the parent conversation owns checkpoints and syncing.\n");
+        else
+            builder.Append("Harness records a checkpoint after each tool group that changes files and commits your work to this branch ")
+                .Append("at the end of every turn. git_inspect shows status, diffs and history; git_checkpoint saves a named milestone ")
+                .Append("or restores files; git_sync brings ").Append(coding.BaseBranch).Append(" into this branch.\n");
+        builder.Append("Stay on this branch: do not switch branches, rewrite ").Append(coding.BaseBranch)
+            .Append(coding.Child ? ", or leave a rebase or merge in progress. Changes reach " : ", or leave a rebase or merge in progress outside git_sync. Changes reach ")
+            .Append(coding.BaseBranch)
+            .Append(coding.HasUpstream
+                ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
+                : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
+        builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
+        builder.Append("playwright_page stays rooted at the agent workspace, not this worktree.\n");
+        // Toolchain notes live here, not in a frame: they are standing instructions that change only
+        // when a pack is installed or removed (or the project's pack selection changes), so the
+        // prompt, and the continuation fingerprint, stay stable between those owner actions.
+        if (coding.LanguagePacks is { Count: > 0 } packs)
+        {
+            builder.Append("Language packs here (file_edit/file_create report diagnostics; diagnostics and code_navigate query the language servers):\n");
+            var budget = MaximumLanguageNotesCharacters;
+            foreach (var pack in packs)
+            {
+                var line = pack.Notes.Length == 0 ? $"- {pack.Language}.\n" : $"- {pack.Language}: {pack.Notes}\n";
+                if (line.Length > budget) break;
+                budget -= line.Length;
+                builder.Append(line);
+            }
+        }
+        return builder.Append(BlockClose).ToString();
+    }
+
+    /// <summary>
+    /// The overlay context of a conversation: itself when it codes in a project, or the coding
+    /// parent of a subagent child. Null for ordinary conversations.
+    /// </summary>
+    internal static async Task<CodingOverlayContext?> LoadAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        Guid conversationId, CancellationToken cancellationToken)
+    {
+        CodingOverlayContext? context;
+        Guid project;
+        await using (var command = new NpgsqlCommand("""
+            SELECT p.name, b.branch_name, p.default_branch, b.conversation_id, b.conversation_id <> @conversation, p.id,
+                   EXISTS (SELECT 1 FROM project_upstreams u WHERE u.project_id = p.id)
+            FROM project_branches b
+            JOIN projects p ON p.id = b.project_id
+            JOIN coding_conversations cc ON cc.conversation_id = b.conversation_id
+            WHERE b.conversation_id = @conversation
+               OR b.conversation_id = (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id = @conversation)
+            ORDER BY (b.conversation_id = @conversation) DESC
+            LIMIT 1;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return null;
+            context = new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.GetGuid(3), reader.GetBoolean(4),
+                HasUpstream: reader.GetBoolean(6));
+            project = reader.GetGuid(5);
+        }
+        // Installed packs the project's selection admits (all of them when it has none).
+        await using var packs = new NpgsqlCommand("""
+            SELECT i.active_language, i.active_notes FROM language_pack_installations i JOIN projects p ON p.id = @project
+            WHERE i.active_version IS NOT NULL AND (p.language_packs IS NULL OR i.pack_id = ANY(p.language_packs))
+            ORDER BY i.pack_id;
+            """, connection, transaction);
+        packs.Parameters.AddWithValue("project", project);
+        var notes = new List<LanguagePackNote>();
+        await using (var reader = await packs.ExecuteReaderAsync(cancellationToken))
+            while (await reader.ReadAsync(cancellationToken)) notes.Add(new(reader.GetString(0), reader.GetString(1)));
+        return notes.Count == 0 ? context : context with { LanguagePacks = notes };
+    }
+
+    // Mode frames ----------------------------------------------------------------------------------
+
+    internal const string PlanDirectory = ".harness/plans";
+
+    internal static string PlanPath(Guid codingConversationId) => $"{PlanDirectory}/{codingConversationId:D}.md";
+
+    internal sealed record FileRewindNote(Guid Id, int Sequence, string Kind, DateTime CreatedAt, int RestoredPaths);
+
+    /// <summary>Where a forked conversation's branch started: the source conversation and its checkpoint.</summary>
+    internal sealed record ForkNote(string? SourceTitle, int Sequence, string Kind, string? Label, string CommitSha);
+
+    /// <summary>
+    /// The coding notice due at a turn's input, or null: a mode notice when the mode differs from
+    /// the last notice in this context window (no notice means Build), so Plan mode is announced
+    /// again after every compaction; a note for each files-only user rewind not yet noted; and, once,
+    /// where a forked conversation started (its files come from another conversation's checkpoint
+    /// while its transcript starts empty).
+    /// </summary>
+    internal static string? FrameContent(CodingMode mode, string? lastNoticedMode, Guid codingConversationId,
+        IReadOnlyList<FileRewindNote> rewinds, ForkNote? fork = null)
+    {
+        var current = CodingModes.Name(mode);
+        var modeDue = current != (lastNoticedMode ?? "build");
+        if (!modeDue && rewinds.Count == 0 && fork is null) return null;
+        var builder = new StringBuilder();
+        if (modeDue && mode == CodingMode.Plan)
+            builder.Append("[Harness coding notice: Plan mode]\n")
+                .Append("This conversation is in Plan mode: investigate and plan, but do not change the project. ")
+                .Append("file_edit and file_create work only under ").Append(PlanDirectory).Append("/; write the plan to ")
+                .Append(PlanPath(codingConversationId)).Append(". git_checkpoint and git_sync are refused. exec runs with the worktree ")
+                .Append("read-only (only .harness/plans, .home and .tmp are writable). When the plan is ready, call ask_user with ")
+                .Append("intent request_build_mode to ask the user to switch to Build mode (they get a Switch to Build control; ")
+                .Append("the Plan/Build toggle and /build also switch).\n");
+        else if (modeDue)
+            builder.Append("[Harness coding notice: Build mode]\n")
+                .Append("This conversation is now in Build mode: you may change files, run commands with write access and use ")
+                .Append("git_checkpoint and git_sync. A plan written in Plan mode is at ").Append(PlanPath(codingConversationId))
+                .Append(".\n");
+        if (fork is not null)
+        {
+            if (builder.Length == 0) builder.Append("[Harness coding notice]\n");
+            builder.Append("This conversation was forked from ")
+                .Append(fork.SourceTitle is null ? "a conversation that no longer exists"
+                    : $"the conversation \"{TextBounds.BoundDiagnostic(fork.SourceTitle, MaximumForkTitleLength)}\"")
+                .Append(" at its checkpoint ").Append(fork.Sequence).Append(" (").Append(fork.Kind)
+                .Append(fork.Label is null ? "" : ": " + fork.Label).Append(", commit ").Append(fork.CommitSha[..12])
+                .Append("). This branch and its files start from that checkpoint, but that conversation's messages are not part of ")
+                .Append("this transcript; use git_inspect (history, diff) to see what the branch already contains.\n");
+        }
+        foreach (var rewind in rewinds)
+        {
+            if (builder.Length == 0) builder.Append("[Harness coding notice]\n");
+            builder.Append("The user restored this conversation's files to checkpoint ").Append(rewind.Sequence).Append(" (")
+                .Append(rewind.Kind).Append(", ").Append(rewind.CreatedAt.ToString("u", System.Globalization.CultureInfo.InvariantCulture))
+                .Append("): ").Append(rewind.RestoredPaths).Append(" file(s) changed underneath the earlier messages. Re-read files ")
+                .Append("before relying on what earlier messages say about them.\n");
+        }
+        builder.Append("[/Harness coding notice]");
+        var content = builder.ToString();
+        return Encoding.UTF8.GetByteCount(content) <= CodingSchema.MaximumFrameContentBytes
+            ? content
+            : throw new InvalidOperationException("Coding notice exceeded its persisted frame bound.");
+    }
+
+    private const int MaximumForkTitleLength = 200;
+
+    /// <summary>The fork note of a forked coding conversation that has not been delivered yet, or null.</summary>
+    internal static async Task<ForkNote?> PendingForkNoteAsync(string connectionString, Guid codingConversationId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT source.title, k.sequence, k.kind, k.label, k.commit_sha
+            FROM coding_conversations cc
+            JOIN project_branches b ON b.conversation_id = cc.conversation_id
+            JOIN coding_checkpoints k ON k.id = b.forked_from_checkpoint_id
+            LEFT JOIN conversations source ON source.id = k.conversation_id AND source.owner_user_id = b.owner_user_id
+            WHERE cc.conversation_id = @conversation AND cc.fork_noted_at IS NULL;
+            """, connection);
+        command.Parameters.AddWithValue("conversation", codingConversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new(reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetInt32(1), reader.GetString(2),
+                reader.IsDBNull(3) ? null : reader.GetString(3), reader.GetString(4))
+            : null;
+    }
+
+    internal static async Task<IReadOnlyList<FileRewindNote>> PendingRewindNotesAsync(string connectionString,
+        Guid codingConversationId, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT w.id, k.sequence, k.kind, w.created_at, w.restored_paths
+            FROM coding_rewinds w JOIN coding_checkpoints k ON k.id = w.checkpoint_id
+            WHERE w.conversation_id = @conversation AND w.scope = 'files' AND w.origin = 'user' AND w.noted_at IS NULL
+              AND w.state IN ('restored', 'superseded')
+            ORDER BY w.created_at LIMIT 5;
+            """, connection);
+        command.Parameters.AddWithValue("conversation", codingConversationId);
+        var notes = new List<FileRewindNote>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            notes.Add(new(reader.GetGuid(0), reader.GetInt32(1), reader.GetString(2), reader.GetDateTime(3), reader.GetInt32(4)));
+        return notes;
+    }
+
+    /// <summary>
+    /// Records the notice at the run's durable input and marks its rewind notes (and the fork note,
+    /// when <paramref name="forkNoted"/>) delivered, in one statement under the run's execution
+    /// authority. False when the run lost authority (nothing is then sent).
+    /// </summary>
+    internal static async Task<bool> RecordFrameAsync(string connectionString, RunWorker.RunClaim claim, Guid scopeId,
+        string windowKey, Guid anchorMessageId, CodingMode mode, string content, IReadOnlyList<Guid> notedRewinds,
+        bool forkNoted, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            WITH authority AS MATERIALIZED (
+                SELECT run.id FROM runs run
+                WHERE run.id=@run AND run.owner_user_id=@owner AND run.conversation_id=@conversation
+                  AND run.execution_scope_id=@scope AND {RunWorker.ExecutionAuthoritySql}
+            ), anchor AS MATERIALIZED (
+                SELECT m.id FROM messages m JOIN authority ON authority.id=m.run_id
+                WHERE m.id=@anchor AND m.run_sequence=0 AND m.role='user' AND m.execution_scope_id=@scope
+            ), retired AS (
+                DELETE FROM coding_frames f USING anchor WHERE f.scope_id=@scope AND f.window_key<>@window
+            ), recorded AS (
+                INSERT INTO coding_frames(scope_id,window_key,anchor_message_id,run_id,mode,content)
+                SELECT @scope,@window,anchor.id,@run,@mode,@content FROM anchor
+                ON CONFLICT (scope_id,window_key,anchor_message_id) DO UPDATE
+                    SET mode=EXCLUDED.mode,content=EXCLUDED.content
+                RETURNING 1
+            ), noted AS (
+                UPDATE coding_rewinds SET noted_at=clock_timestamp()
+                WHERE id=ANY(@rewinds) AND noted_at IS NULL AND EXISTS(SELECT 1 FROM recorded)
+            ), fork_noted AS (
+                UPDATE coding_conversations SET fork_noted_at=clock_timestamp()
+                WHERE conversation_id=@conversation AND @fork AND fork_noted_at IS NULL AND EXISTS(SELECT 1 FROM recorded)
+            )
+            SELECT EXISTS(SELECT 1 FROM authority),EXISTS(SELECT 1 FROM recorded);
+            """, connection);
+        command.Parameters.AddWithValue("run", claim.Id);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("scope", scopeId);
+        command.Parameters.AddWithValue("window", windowKey);
+        command.Parameters.AddWithValue("anchor", anchorMessageId);
+        command.Parameters.AddWithValue("mode", CodingModes.Name(mode));
+        command.Parameters.AddWithValue("content", content);
+        command.Parameters.AddWithValue("rewinds", notedRewinds.ToArray());
+        command.Parameters.AddWithValue("fork", forkNoted);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            throw new InvalidOperationException("Coding notice recording returned no result.");
+        if (reader.GetBoolean(0) && !reader.GetBoolean(1))
+            throw new InvalidOperationException("Coding notice anchor was not the run's durable input.");
+        return reader.GetBoolean(1);
+    }
+}
+
+/// <summary>
+/// Plan mode at tool dispatch (D1.5), one policy of the dispatch chain: the catalogue stays
+/// identical and mutating tools return a refused receipt naming the mode and how to proceed.
+/// <c>file_edit</c>/<c>file_create</c> stay usable for the plan directory. <c>exec</c>,
+/// <c>exec_interactive</c> and background jobs are not refused: they run under the plan sandbox
+/// descriptor (read-only worktree). The subject's mode is the run's root mode, which cannot change
+/// while the run is active.
+/// </summary>
+internal sealed class PlanModeToolPolicy : IToolCallPolicy
+{
+    internal const string PolicyName = "plan_mode";
+
+    public string Name => PolicyName;
+
+    public ValueTask<ToolPolicyDecision> EvaluateAsync(ToolPolicySubject subject, ToolPolicyOperation operation,
+        CancellationToken cancellationToken) => ValueTask.FromResult(Evaluate(subject, operation));
+
+    internal static ToolPolicyDecision Evaluate(ToolPolicySubject subject, ToolPolicyOperation operation)
+    {
+        if (subject.Mode != CodingMode.Plan) return ToolPolicyDecision.Allowed;
+        var plan = CodingOverlay.PlanPath(PlanConversation(subject.WorkspaceRoot));
+        string? error = operation.ToolName switch
+        {
+            FileTools.EditName or FileTools.CreateName
+                when operation.Paths.Count > 0 && operation.Paths.All(path => IsPlanPath(path.Path, subject.WorkspaceRoot)) => null,
+            FileTools.EditName or FileTools.CreateName =>
+                $"{operation.ToolName} was not run: this conversation is in Plan mode, where files change only under {CodingOverlay.PlanDirectory}/. " +
+                $"Write the plan to {plan}, then ask the user to switch to Build mode (ask_user with intent request_build_mode) to make this change.",
+            GitTools.CheckpointName or GitTools.SyncName =>
+                $"{operation.ToolName} was not run: this conversation is in Plan mode, which does not change the branch or files. " +
+                "Ask the user to switch to Build mode first (ask_user with intent request_build_mode); git_inspect still works.",
+            _ => null
+        };
+        return error is null
+            ? ToolPolicyDecision.Allowed
+            : new(new(PolicyName, error, ModelInputJson.Serialize(new { status = "refused", error, policy = PolicyName, mode = "plan" })));
+    }
+
+    // The worktree directory is named by its coding conversation (a subagent child shares it).
+    private static Guid PlanConversation(string root) =>
+        Guid.TryParseExact(Path.GetFileName(Path.TrimEndingDirectorySeparator(root)), "D", out var id) ? id : Guid.Empty;
+
+    // Lexical: the file tools apply their own confinement (no links, beneath the root) when writing.
+    internal static bool IsPlanPath(string path, string root)
+    {
+        var relative = GitTools.RelativePath(path, root);
+        if (relative is null) return false;
+        var segments = relative.Split('/');
+        return segments.Length >= 3 && segments[0] == ".harness" && segments[1] == "plans";
+    }
+}

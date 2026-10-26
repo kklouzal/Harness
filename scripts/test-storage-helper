@@ -1,0 +1,353 @@
+#!/usr/bin/env bash
+# Real NFS and SMB verification of the storage-mount helper (docs/remote-storage.md), using only
+# disposable local containers: a kernel NFS server, a Samba server, the helper image (host
+# network, privileged, rshared workspace bind like the DaemonSet) and the execution image as the
+# unprivileged consumer (uid 1654, rslave bind like the sidecar's HostToContainer mount).
+# No Kubernetes, no existing volumes, no production hosts. Requires root (sudo), Docker, curl, jq
+# and the host's nfsd module (`sudo modprobe nfsd`; the NFS fixture serves from its own network
+# namespace).
+#
+#   sudo docker build -f src/Harness.StorageHelper/Dockerfile -t harness-storage-helper:local .
+#   sudo env HARNESS_TEST_STORAGE_HELPER_IMAGE=harness-storage-helper:local \
+#     HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:<tag> scripts/test-storage-helper
+#
+# With HARNESS_TEST_STORAGE_E2E_TESTS set to the built test output directory
+# (tests/Harness.Server.Tests/bin/Debug/net10.0), RemoteStorageEndToEndTests also runs the
+# server's remote-project code path against the same helper and shares.
+#
+# Measured timings (stall detection, forced detach, in-flight failure) are printed as evidence.
+set -euo pipefail
+
+fail() { printf 'error: %s\n' "$*" >&2; exit 2; }
+[[ $(id -u) == 0 ]] || fail 'run as root (sudo): mounts and fixture ownership need it'
+grep -qw nfsd /proc/filesystems || fail 'load the nfsd module first: sudo modprobe nfsd'
+helper_image=${HARNESS_TEST_STORAGE_HELPER_IMAGE:?set HARNESS_TEST_STORAGE_HELPER_IMAGE}
+exec_image=${HARNESS_TEST_EXEC_IMAGE:?set HARNESS_TEST_EXEC_IMAGE (an exec-runtime image with the policy launcher)}
+repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+run="harness-storage-test-$$"
+smb_password='p,a=ss w0rd;$(id)'
+fixture=$(mktemp -d /tmp/harness-storage-test.XXXXXX)
+passed=0
+failed=0
+
+cleanup() {
+    local status=$?
+    docker unpause "$run-smb" >/dev/null 2>&1 || true
+    # Detach every mount the run left under the fixture before removing it.
+    for _ in 1 2 3; do
+        { findmnt -rn -o TARGET | grep -F "$fixture/" || true; } | sort -r | while read -r target; do
+            umount -i -c -f -l "$target" 2>/dev/null || true
+        done
+    done
+    docker exec "$run-nfs" iptables -D INPUT -p tcp --dport 2049 -j DROP >/dev/null 2>&1 || true
+    # The NFS fixture must stop nfsd itself before its namespace goes away (see its start.sh).
+    docker stop -t 30 "$run-nfs" >/dev/null 2>&1 || true
+    docker rm -f "$run-helper" "$run-exec" "$run-nfs" "$run-smb" >/dev/null 2>&1 || true
+    docker network rm "$run" >/dev/null 2>&1 || true
+    if findmnt -rn -o TARGET | grep -qF "$fixture/"; then
+        echo "error: mounts remain under $fixture; it was not removed" >&2
+        status=1
+    else
+        rm -rf -- "$fixture"
+    fi
+    exit "$status"
+}
+trap cleanup EXIT
+
+check() {
+    local name=$1; shift
+    if "$@"; then passed=$((passed + 1)); printf 'ok    %s\n' "$name"
+    else failed=$((failed + 1)); printf 'FAIL  %s\n' "$name"; fi
+}
+now() { date +%s%3N; }
+uuid() { cat /proc/sys/kernel/random/uuid; }
+
+[[ $(findmnt -n -o PROPAGATION --target "$fixture") == shared* ]] \
+    || fail "$fixture must be on a shared mount for rshared/rslave binds"
+workspaces=$fixture/workspaces
+control=$fixture/control
+install -d -o 1654 -g 1654 -m 0750 "$workspaces" "$workspaces/projects"
+install -d -m 0755 "$control"
+
+docker build -q -t harness-storage-test-nfs-server "$repository/tests/storage-fixtures/nfs-server" >/dev/null
+docker build -q -t harness-storage-test-smb-server "$repository/tests/storage-fixtures/smb-server" >/dev/null
+docker network create "$run" >/dev/null
+docker run -d --name "$run-nfs" --network "$run" --privileged harness-storage-test-nfs-server >/dev/null
+docker run -d --name "$run-smb" --network "$run" -e SMB_PASSWORD="$smb_password" harness-storage-test-smb-server >/dev/null
+nfs_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$run-nfs")
+smb_ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$run-smb")
+for _ in $(seq 1 60); do
+    docker logs "$run-nfs" 2>&1 | grep -q 'NFS SERVER INITIALIZED' && (exec 3<>"/dev/tcp/$smb_ip/445") 2>/dev/null && break
+    sleep 0.5
+done
+docker logs "$run-nfs" 2>&1 | grep -q 'NFS SERVER INITIALIZED' || fail 'NFS fixture did not start'
+
+# Fixture names for the helper's resolver (server address policy): the shares by name, a name for
+# loopback and one inside the cluster's service network.
+printf '127.0.0.1 localhost\n::1 localhost\n%s nfs-fixture.test\n%s smb-fixture.test\n127.0.0.1 loop.test\n10.96.0.10 cluster.test\n' \
+    "$nfs_ip" "$smb_ip" > "$fixture/hosts"
+start_helper() {
+    local previous=${1:-}
+    docker run -d --name "$run-helper" --network host --privileged --read-only \
+        -v "$fixture/hosts:/etc/hosts:ro" \
+        -v "$workspaces:/srv/harness/workspaces:rshared" -v "$control:/run/harness-storage" \
+        --mount type=tmpfs,destination=/run/harness-storage-helper/credentials \
+        --mount type=tmpfs,destination=/tmp "$helper_image" >/dev/null
+    # A restarted helper replaces the token, then the socket; wait for a fresh token that answers.
+    for _ in $(seq 1 100); do
+        if [[ -S $control/helper.sock && -f $control/token && $(cat "$control/token") != "$previous" ]] \
+            && curl -sf -o /dev/null --unix-socket "$control/helper.sock" \
+                -H "Authorization: Bearer $(tr -d '\n' < "$control/token")" http://helper/v1/health; then
+            return 0
+        fi
+        sleep 0.1
+    done
+    docker logs "$run-helper" >&2; fail 'helper did not start'
+}
+start_helper
+docker run -d --name "$run-exec" --network none --user 1654:1654 --cap-drop ALL --read-only --tmpfs /tmp \
+    -v "$workspaces:/workspaces:rslave" --entrypoint /bin/sleep "$exec_image" infinity >/dev/null
+consumer() { docker exec "$run-exec" /bin/bash -c "$1"; }
+
+# api METHOD PATH [JSON] -> prints body, then the HTTP status on the last line.
+api() {
+    local arguments=(-sS --max-time 120 --unix-socket "$control/helper.sock" -X "$1" "http://helper$2"
+        -H "Authorization: Bearer $(tr -d '\n' < "$control/token")" -w '\n%{http_code}')
+    [[ $# -ge 3 ]] && arguments+=(-H 'Content-Type: application/json' --data "$3")
+    curl "${arguments[@]}"
+}
+status_of() { tail -n 1 <<<"$1"; }
+body_of() { sed '$d' <<<"$1"; }
+field() { body_of "$1" | jq -r "$2"; }
+nfs_request() { jq -cn --arg s "$nfs_ip" --arg e "$1" --argjson o "${2:-[]}" --arg d "${3:-}" \
+    '{settings:{kind:"nfs",server:$s,export:$e,options:$o,subdirectory:(if $d=="" then null else $d end)},credential:null}'; }
+smb_request() { jq -cn --arg s "$smb_ip" --arg p "$smb_password" --arg d "${1:-}" \
+    '{settings:{kind:"smb",server:$s,share:"code",subdirectory:(if $d=="" then null else $d end)},credential:{username:"harnesssmb",password:$p}}'; }
+
+echo "== control surface"
+check 'control directory is 0750 root:1654' test "$(stat -c '%a %u:%g' "$control")" = '750 0:1654'
+check 'token is 0640 root:1654' test "$(stat -c '%a %u:%g' "$control/token")" = '640 0:1654'
+check 'socket is 0660 root:1654' test "$(stat -c '%a %u:%g' "$control/helper.sock")" = '660 0:1654'
+unauthenticated=$(curl -sS -o /dev/null -w '%{http_code}' --unix-socket "$control/helper.sock" http://helper/v1/health)
+check 'requests without the token are refused' test "$unauthenticated" = 401
+response=$(api GET /v1/health)
+check 'health reports protocol 1' test "$(field "$response" .protocolVersion)" = 1
+response=$(api POST "/v1/mounts/$(uuid)" "$(jq -cn '{settings:{kind:"nfs",server:"nas,soft",export:"/x"},credential:null}')")
+check 'invalid server is refused with its field' test "$(status_of "$response") $(field "$response" .field)" = '400 server'
+response=$(api POST "/v1/mounts/$(uuid)" "$(nfs_request / '["soft"]')")
+check 'soft NFS is refused' test "$(status_of "$response") $(field "$response" .field)" = '400 options'
+
+echo "== server addresses"
+named_request() { jq -cn --arg s "$1" '{settings:{kind:"nfs",server:$s,export:"/"},credential:null}'; }
+response=$(api POST "/v1/mounts/$(uuid)" "$(named_request 127.0.0.1)")
+check 'a loopback literal is refused with its field' test "$(status_of "$response") $(field "$response" .field)" = '400 server'
+response=$(api POST "/v1/mounts/$(uuid)" "$(named_request loop.test)")
+check 'a name resolving to loopback is refused' test "$(status_of "$response") $(field "$response" .field)" = '400 server'
+response=$(api POST "/v1/mounts/$(uuid)" "$(named_request cluster.test)")
+check 'a name inside the cluster service network is refused' bash -c \
+    "[[ \"$(status_of "$response") $(field "$response" .field)\" == '400 server' && \"$(field "$response" .message)\" == *10.96.0.0/12* ]]"
+named=$(uuid)
+response=$(api POST "/v1/mounts/$named" "$(named_request nfs-fixture.test)")
+check 'a share named by host is mounted by its checked address' test \
+    "$(status_of "$response") $(field "$response" .source)" = "200 $nfs_ip:/"
+check 'mountinfo names the address, not the host' bash -c \
+    "grep ' /srv/harness/workspaces/projects/$named ' <(docker exec $run-helper cat /proc/self/mountinfo) | grep -q ' $nfs_ip:/ '"
+api DELETE "/v1/mounts/$named?removeMountPoint=true" >/dev/null
+named=$(uuid)
+response=$(api POST "/v1/mounts/$named" "$(jq -cn --arg p "$smb_password" \
+    '{settings:{kind:"smb",server:"smb-fixture.test",share:"code"},credential:{username:"harnesssmb",password:$p}}')")
+check 'an SMB share named by host is mounted by its checked address' test \
+    "$(status_of "$response") $(field "$response" .source)" = "200 //$smb_ip/code"
+api DELETE "/v1/mounts/$named?removeMountPoint=true" >/dev/null
+
+echo "== workspace layout (no rename can redirect a mount)"
+# The fixture starts with the server-created 1654:1654 0750 layout; the helper takes it over.
+check 'the workspace root is 1770 root:1654' test "$(stat -c '%a %u:%g' "$workspaces")" = '1770 0:1654'
+check 'projects is 1770 root:1654' test "$(stat -c '%a %u:%g' "$workspaces/projects")" = '1770 0:1654'
+check 'uid 1654 cannot rename projects' bash -c "! docker exec $run-exec mv /workspaces/projects /workspaces/moved 2>/dev/null"
+check 'uid 1654 still creates and removes its own entries' consumer \
+    "mkdir /workspaces/own /workspaces/projects/own && rmdir /workspaces/projects/own /workspaces/own"
+planted=$(uuid)
+consumer "mkdir /workspaces/projects/$planted"
+response=$(api POST "/v1/mounts/$planted" "$(nfs_request /)")
+check 'a mount point uid 1654 created is replaced, not adopted' test "$(status_of "$response")" = 200
+api DELETE "/v1/mounts/$planted" >/dev/null
+check 'the unmounted mount point is root-owned mode 0000' test "$(stat -c '%a %u' "$workspaces/projects/$planted")" = '0 0'
+check 'uid 1654 cannot rename or remove the mount point' bash -c \
+    "! docker exec $run-exec mv /workspaces/projects/$planted /workspaces/projects/x 2>/dev/null && ! docker exec $run-exec rmdir /workspaces/projects/$planted 2>/dev/null"
+linked=$(uuid)
+consumer "ln -s /usr/sbin /workspaces/projects/$linked"
+response=$(api POST "/v1/mounts/$linked" "$(nfs_request /)")
+check 'a symbolic link at a mount point is refused' test "$(status_of "$response") $(field "$response" .error)" = '409 mount_conflict'
+consumer "rm /workspaces/projects/$linked"
+response=$(api DELETE "/v1/mounts/$planted?removeMountPoint=true")
+check 'the helper removes its mount point' test "$(field "$response" .mountPointRemoved)" = true
+
+echo "== NFS v4.2"
+p1=$(uuid)
+response=$(api POST "/v1/mounts/$p1" "$(nfs_request /)")
+check 'NFS v4.2 mounts and answers' test "$(status_of "$response") $(field "$response" '.mounted,.responsive,.fileSystemType' | xargs)" = '200 true true nfs4'
+check 'the share appears in the consumer without a restart' test "$(consumer "stat -f -c %T /workspaces/projects/$p1")" = nfs
+check 'mount options are hard tcp nosuid nodev' bash -c "grep ' /srv/harness/workspaces/projects/$p1 ' <(docker exec $run-helper cat /proc/self/mountinfo) | grep -q 'nosuid,nodev.*hard,.*proto=tcp,timeo=100,retrans=3'"
+response=$(api POST "/v1/mounts/$p1" "$(nfs_request /)")
+check 'repeating the mount is idempotent' test "$(status_of "$response")" = 200
+response=$(api POST "/v1/mounts/$p1/compatibility")
+echo "   compatibility: $(body_of "$response" | jq -c .)"
+check 'NFS is git compatible with symlinks and file modes' test \
+    "$(field "$response" '.supported,.gitConfig["core.symlinks"],.gitConfig["core.filemode"],.gitConfig["core.ignorecase"]' | xargs)" = 'true true true false'
+
+git_check() {
+    consumer "set -e; mkdir -p /workspaces/projects/$1; cd /workspaces/projects/$1; git init -q repo; cd repo
+        git -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+        printf x > f; git add f; touch .git/index.lock
+        if git add f 2>/dev/null; then echo 'lock ignored'; exit 1; fi
+        rm .git/index.lock; git -c user.name=t -c user.email=t@t commit -q -m f
+        git fsck --no-progress --strict; ln -s f link; git add link; git -c user.name=t -c user.email=t@t commit -q -m link
+        test \"\$(git cat-file -p HEAD:link)\" = f"
+}
+check 'git commits, honours index.lock and stores symlinks on NFS' git_check "$p1/git-v42"
+landlock_check() {
+    local worktree
+    worktree=/workspaces/projects/$1/worktrees/$(uuid)
+    consumer "mkdir -p $worktree /workspaces/projects/$1/other"
+    # '; exit' keeps bash from exec-ing the launcher, which must not be a session leader.
+    consumer "/app/harness-exec-launcher --policy 1 rw $worktree $worktree 'touch inside && ! touch ../../other/escape 2>/dev/null'; exit \$?" \
+        && consumer "test -e $worktree/inside && test ! -e /workspaces/projects/$1/other/escape"
+}
+check 'Landlock confines a worktree on NFS' landlock_check "$p1"
+consumer "printf durable > /workspaces/projects/$p1/durable"
+
+echo "== NFS v3 and subdirectories"
+p2=$(uuid)
+response=$(api POST "/v1/mounts/$p2" "$(nfs_request /export '["vers=3"]')")
+check 'NFS v3 mounts (locks local)' test "$(status_of "$response") $(field "$response" .fileSystemType)" = '200 nfs'
+response=$(api POST "/v1/mounts/$p2/compatibility")
+check 'NFS v3 is git compatible' test "$(field "$response" .supported)" = true
+check 'git works on NFS v3' git_check "$p2/git-v3"
+consumer "mkdir -p /workspaces/projects/$p1/sub"
+p5=$(uuid)
+response=$(api POST "/v1/mounts/$p5" "$(nfs_request / '[]' sub)")
+check 'NFS subdirectory mounts with the expected source' test "$(status_of "$response") $(field "$response" .source)" = "200 $nfs_ip:/sub"
+response=$(api POST "/v1/mounts/$p5" "$(nfs_request / '[]' sub)")
+check 'NFS subdirectory mount is idempotent' test "$(status_of "$response")" = 200
+
+echo "== SMB 3.1.1"
+p3=$(uuid)
+response=$(api POST "/v1/mounts/$p3" "$(smb_request)")
+check 'SMB mounts with a password containing , = space ; $()' test "$(status_of "$response") $(field "$response" '.mounted,.responsive,.fileSystemType' | xargs)" = '200 true true cifs'
+check 'no credential file remains' test -z "$(docker exec "$run-helper" ls -A /run/harness-storage-helper/credentials)"
+check 'the password is not in the mount table' bash -c "! docker exec $run-helper cat /proc/self/mountinfo | grep -qF 'w0rd'"
+check 'SMB identity is fixed to 1654' bash -c "grep ' /srv/harness/workspaces/projects/$p3 ' <(docker exec $run-helper cat /proc/self/mountinfo) | grep -q 'uid=1654,forceuid,gid=1654,forcegid.*mfsymlinks'"
+response=$(api POST "/v1/mounts/$p3/compatibility")
+echo "   compatibility: $(body_of "$response" | jq -c '{supported,gitConfig,notes}')"
+check 'SMB is git compatible: symlinks yes, modes no, case-insensitive' test \
+    "$(field "$response" '.supported,.gitConfig["core.symlinks"],.gitConfig["core.filemode"],.gitConfig["core.ignorecase"]' | xargs)" = 'true true false true'
+check 'git commits, honours index.lock and stores symlinks on SMB' git_check "$p3/git-smb"
+check 'Landlock confines a worktree on SMB' landlock_check "$p3"
+consumer "mkdir -p /workspaces/projects/$p3/sub"
+p4=$(uuid)
+response=$(api POST "/v1/mounts/$p4" "$(smb_request sub)")
+check 'SMB subdirectory mounts with the expected source' test "$(status_of "$response") $(field "$response" .source)" = "200 //$smb_ip/code/sub"
+response=$(api POST "/v1/mounts/$p4" "$(smb_request sub)")
+check 'SMB subdirectory mount is idempotent' test "$(status_of "$response")" = 200
+
+echo "== helper restart keeps mounts (host network)"
+old_token=$(cat "$control/token")
+docker rm -f "$run-helper" >/dev/null
+start_helper "$old_token"
+check 'a restarted helper rotates its token' test "$(cat "$control/token")" != "$old_token"
+response=$(api GET /v1/mounts)
+check 'mounts survive the helper restart' test "$(field "$response" '.mounts | length')" = 5
+response=$(api GET "/v1/mounts/$p1?probe=true")
+check 'a mount made before the restart still answers' test "$(field "$response" .responsive)" = true
+
+echo "== stalled NFS server (NFS traffic silently dropped at the server)"
+docker exec "$run-nfs" iptables -I INPUT -p tcp --dport 2049 -j DROP
+paused=$(now)
+for operation in "cat /workspaces/projects/$p1/durable" "touch /workspaces/projects/$p1/new" "stat -f /workspaces/projects/$p1"; do
+    ( started=$(now); if consumer "$operation" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+      printf '%s|%s|%s\n' "$operation" "$rc" "$(( $(now) - started ))" >> "$fixture/nfs-inflight" ) &
+done
+sleep 1
+started=$(now)
+response=$(api GET "/v1/mounts/$p1?probe=true")
+probe_ms=$(( $(now) - started ))
+echo "   probe of the silent share: $(field "$response" '.responsive,.detail' | xargs) in ${probe_ms} ms"
+check 'a silent share is reported unresponsive within the probe bound' test "$(field "$response" .responsive)" = false -a "$probe_ms" -lt 9000
+check 'the helper still answers other requests during the stall' test "$(status_of "$(api GET /v1/health)")" = 200
+sleep 2
+started=$(now)
+response=$(api DELETE "/v1/mounts/$p1?force=true")
+detach_ms=$(( $(now) - started ))
+echo "   forced detach: $(body_of "$response" | jq -c '{wasMounted,forced}') in ${detach_ms} ms, $(( $(now) - paused )) ms after the pause"
+check 'the silent share is force-detached' test "$(status_of "$response") $(field "$response" .forced)" = '200 true'
+wait
+while IFS='|' read -r operation rc elapsed; do
+    echo "   in-flight '$operation' -> exit $rc after ${elapsed} ms"
+    check "in-flight '${operation%% *}' failed instead of hanging" test "$rc" != 0 -a "$elapsed" -lt 15000
+done < "$fixture/nfs-inflight"
+check 'the detached project path refuses access (no local fallback)' bash -c "! docker exec $run-exec ls /workspaces/projects/$p1 >/dev/null 2>&1"
+docker exec "$run-nfs" iptables -D INPUT -p tcp --dport 2049 -j DROP
+response=$(api POST "/v1/mounts/$p1" "$(nfs_request /)")
+check 'the share remounts after the server returns' test "$(field "$response" .responsive)" = true
+check 'data written before the stall is intact' test "$(consumer "cat /workspaces/projects/$p1/durable")" = durable
+check 'the git repository is intact after the abort' consumer "cd /workspaces/projects/$p1/git-v42/repo && git fsck --no-progress --strict"
+
+echo "== stalled SMB server (echo_interval=15)"
+docker pause "$run-smb" >/dev/null
+paused=$(now)
+( started=$(now); if consumer "cat /workspaces/projects/$p3/git-smb/repo/f" >/dev/null 2>&1; then rc=0; else rc=$?; fi
+  printf '%s|%s\n' "$rc" "$(( $(now) - started ))" > "$fixture/smb-inflight" ) &
+sleep 1
+response=$(api GET "/v1/mounts/$p3?probe=true")
+check 'a silent SMB share is reported unresponsive' test "$(field "$response" .responsive)" = false
+started=$(now)
+response=$(api DELETE "/v1/mounts/$p3?force=true")
+echo "   forced detach: $(( $(now) - started )) ms"
+check 'the silent SMB share is force-detached' test "$(field "$response" .forced)" = true
+wait
+IFS='|' read -r rc elapsed < "$fixture/smb-inflight"
+echo "   in-flight SMB read -> exit $rc after ${elapsed} ms (server paused $(( $(now) - paused )) ms ago)"
+# cifs declares a silent server dead only after several echo intervals and then fails pending
+# requests on reconnect (measured 61.5-104.3 s at echo_interval=15); 8 intervals bound it.
+check 'the in-flight SMB read failed within eight echo intervals' test "$rc" != 0 -a "$elapsed" -lt 120000
+docker unpause "$run-smb" >/dev/null
+api DELETE "/v1/mounts/$p4?force=true" >/dev/null
+
+if [[ -n ${HARNESS_TEST_STORAGE_E2E_TESTS:-} ]]; then
+    # The server's own code path (ProjectStorage, StorageHelperClient, GitEngine with the managed
+    # git sandbox) as uid 1654 in the execution image, against this helper and these shares.
+    echo "== server code path against the real helper (RemoteStorageEndToEndTests)"
+    if docker run --rm --user 1654:1654 --network none --read-only --tmpfs /tmp \
+        -v "$HARNESS_TEST_STORAGE_E2E_TESTS:/tests:ro" -v "$workspaces:/srv/harness/workspaces:rslave" \
+        -v "$control:/run/harness-storage:ro" -e HOME=/tmp \
+        -e HARNESS_TEST_STORAGE_E2E_WORKSPACES=/srv/harness/workspaces \
+        -e HARNESS_TEST_STORAGE_E2E_SOCKET=/run/harness-storage/helper.sock \
+        -e HARNESS_TEST_STORAGE_E2E_TOKEN=/run/harness-storage/token \
+        -e HARNESS_TEST_STORAGE_E2E_NFS_SERVER="$nfs_ip" -e HARNESS_TEST_STORAGE_E2E_SMB_SERVER="$smb_ip" \
+        -e HARNESS_TEST_STORAGE_E2E_SMB_PASSWORD="$smb_password" \
+        --entrypoint /usr/bin/dotnet "$exec_image" /tests/Harness.Server.Tests.dll \
+        --filter-class '*RemoteStorageEndToEndTests' --results-directory /tmp/results > "$fixture/e2e.log" 2>&1; then
+        e2e=0
+    else
+        e2e=$?
+    fi
+    grep -E '^failed|total:|succeeded:|skipped:' "$fixture/e2e.log" | sed 's/^/   /'
+    check 'the server code path creates NFS and SMB projects on the shares' \
+        test "$e2e" = 0 -a "$(grep -cE 'succeeded: 2$' "$fixture/e2e.log")" = 1
+fi
+
+echo "== unmount and remove mount points"
+for project in "$p1" "$p2" "$p5"; do
+    response=$(api DELETE "/v1/mounts/$project?removeMountPoint=true")
+    check "unmount removes the mount point of $project" test "$(field "$response" '.wasMounted,.mountPointRemoved' | xargs)" = 'true true'
+done
+for project in "$p3" "$p4"; do
+    response=$(api DELETE "/v1/mounts/$project?removeMountPoint=true")
+    check "a detached SMB project's mount point is removed" test "$(field "$response" .mountPointRemoved)" = true
+done
+check 'no project mounts remain' test "$(field "$(api GET /v1/mounts)" '.mounts | length')" = 0
+check 'no project directories remain' test -z "$(ls -A "$workspaces/projects")"
+
+printf '\n%d passed, %d failed\n' "$passed" "$failed"
+[[ $failed -eq 0 ]]

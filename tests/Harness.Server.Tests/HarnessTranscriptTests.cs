@@ -18,7 +18,7 @@ public sealed class HarnessTranscriptTests
         Assert.Equal(names.Length, names.Distinct(StringComparer.Ordinal).Count());
         Assert.Equal(
             [
-                "exec", "playwright_page", "web_search", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                "exec", "playwright_page", "web_search", "web_fetch", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
@@ -75,11 +75,15 @@ public sealed class HarnessTranscriptTests
             .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == WebSearchTool.Name);
         var searchToolBytes = Encoding.UTF8.GetByteCount(searchTool.GetRawText());
         Assert.InRange(searchToolBytes, 1, 2048);
+        var fetchTool = document.RootElement.GetProperty("tools").EnumerateArray()
+            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == WebFetchTool.Name);
+        var fetchToolBytes = Encoding.UTF8.GetByteCount(fetchTool.GetRawText());
+        Assert.InRange(fetchToolBytes, 1, 1536);
         // Keep the pre-existing catalog budget intact; separately cap each added capability.
         Assert.InRange(imageToolBytes, 1, 1024);
         Assert.InRange(viewToolBytes, 1, 1024);
         Assert.InRange(skillToolBytes, 1, 512);
-        Assert.InRange(toolBytes - imageToolBytes - viewToolBytes - skillToolBytes - searchToolBytes - 4, 1, MaxStaticToolDefinitionBytes);
+        Assert.InRange(toolBytes - imageToolBytes - viewToolBytes - skillToolBytes - searchToolBytes - fetchToolBytes - 5, 1, MaxStaticToolDefinitionBytes);
         Assert.InRange(
             Encoding.UTF8.GetByteCount(HarnessTranscript.CompactionAwarenessInstruction),
             1,

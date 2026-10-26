@@ -12,7 +12,7 @@ internal static class ExecJobEvidence
             WHERE r.id=j.originating_run_id AND cursor.history_after_at IS NOT NULL))
         """;
 
-    internal static async Task CaptureAsync(string connectionString, WorkspaceSettings workspaces,
+    internal static async Task CaptureAsync(string connectionString, ExecutionRootResolver roots,
         Guid jobId, bool drained, CancellationToken token, DateTime? recoveredBefore = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
@@ -51,9 +51,10 @@ internal static class ExecJobEvidence
             if (!drained && status == "cancelled" && !reader.IsDBNull(10) && reader.IsDBNull(11)
                 && (recoveredBefore is null || reader.GetDateTime(10) >= recoveredBefore.Value)) return;
             var readableOutput = drained || status is "succeeded" or "failed" or "timed_out" or "execution_failed";
-            // Evidence reads must not initialize or repair an agent workspace. The confined
+            // Evidence reads must not initialize or repair an execution root. The confined
             // reader rejects missing, replaced, or symbolic-link workspace directories.
-            var workspace = readableOutput ? Path.Combine(workspaces.RootPath, reader.GetGuid(0).ToString("D")) : null;
+            var workspace = readableOutput
+                ? (await roots.ResolveAsync(reader.GetGuid(0), conversation, token)).ServerPath : null;
             var stdout = readableOutput ? Read(workspace!, conversation, jobId,
                 reader.IsDBNull(6) ? null : reader.GetString(6), "stdout.log") : null;
             var stderr = readableOutput ? Read(workspace!, conversation, jobId,
@@ -87,7 +88,7 @@ internal static class ExecJobEvidence
         await transaction.CommitAsync(token);
     }
 
-    internal static async Task BackfillAsync(string connectionString, WorkspaceSettings workspaces, CancellationToken token, DateTime? recoveredBefore = null)
+    internal static async Task BackfillAsync(string connectionString, ExecutionRootResolver roots, CancellationToken token, DateTime? recoveredBefore = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(token);
@@ -102,7 +103,7 @@ internal static class ExecJobEvidence
         var ids = new List<Guid>();
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token)) ids.Add(reader.GetGuid(0));
-        foreach (var id in ids) await CaptureAsync(connectionString, workspaces, id, false, token, recoveredBefore);
+        foreach (var id in ids) await CaptureAsync(connectionString, roots, id, false, token, recoveredBefore);
     }
 
     private static object Read(string workspace, Guid conversation, Guid job, string? path, string name)

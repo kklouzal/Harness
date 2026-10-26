@@ -1,4 +1,5 @@
 import {
+  lazy,
   memo,
   useEffect,
   useImperativeHandle,
@@ -27,6 +28,7 @@ import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploa
   uploadedAttachmentId, uploadFileLabel } from './attachmentUploads.ts'
 import {
   appendQueuedTurn,
+  queuedTurnPreview,
   removeDispatchedHead,
   removeLocalQueuedTurn,
   restoreEditingQueuedTurn,
@@ -44,7 +46,22 @@ import { prepareTranscript } from './transcriptView.ts'
 import { hasRunDiagnostic } from './transcript.ts'
 import type { ComposerSessionState } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
-import { dispatchQueuedHead } from './queuedTurnDispatch.ts'
+import { applyAcceptedTurn, dispatchQueuedHead } from './queuedTurnDispatch.ts'
+import { beginTurnEdit, isEditableTurnMessage, turnEditPath, turnEditRequest, type TurnEdit } from './turnEdit.ts'
+import { retryWhileSettling } from './settlingRetry.ts'
+import {
+  commandExecutionPath,
+  commandExecutionRequest,
+  commandResultNotice,
+  composerSubmission,
+  createCommandCatalog,
+  decodeCommandResult,
+  type CommandListing,
+  type CommandNotice,
+  type CommandResult,
+  type SlashCommandInvocation,
+} from './slashCommands.ts'
+import { SlashCommandNotice } from './SlashCommandMenu.tsx'
 import {
   canDeleteConversation,
   describeLocalUnsentWork,
@@ -73,6 +90,7 @@ import type { PendingUserQuestion } from './notifications.ts'
 import { isProviderProgress, providerProgressLabel, type ProviderProgress } from './providerTelemetry.ts'
 import {
   RuntimeInspector,
+  RuntimeInspectorBody,
   decodeExecJobDetail,
   execJobDetailRequestMatches,
   execJobDetailPath,
@@ -98,7 +116,8 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
-import { compactByteCount, WorkspaceContent, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
+import { SegmentedControl, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { compactByteCount } from './byteCount.ts'
 import type {
   Agent,
   Attachment,
@@ -149,13 +168,30 @@ import { TurnTimer } from './TurnTimer.tsx'
 import { ChatComposer } from './ChatComposer.tsx'
 import { ChatLiveTail, GoalLedgerInspector } from './ChatLiveTail.tsx'
 import { ChatTranscript } from './ChatTranscript.tsx'
-import { ConversationRail } from './ConversationRail.tsx'
+import { ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
+import type { ChatMode } from './workspaceNavigation.ts'
+import { codingPaths, decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
+import { rewindSummary, treeWait } from './codingModel.ts'
+import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
+import type { ProjectSettingsTab } from './CodingBar.tsx'
+import type { CodingInspectorTab } from './CodingInspector.tsx'
+import { LazyView } from './ViewLoading.tsx'
+import { Icon } from './icons.tsx'
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 const EMPTY_ATTACHMENTS: Attachment[] = []
+const EMPTY_VIOLATIONS: InvariantViolation[] = []
 const ChatRuntimeInspector = memo(RuntimeInspector)
+// Coding mode's views are one lazily loaded chunk (CodingViews.tsx).
+const codingViews = () => import('./CodingViews.tsx')
+const ProjectRail = lazy(() => codingViews().then(module => ({ default: module.ProjectRail })))
+const CodingBar = lazy(() => codingViews().then(module => ({ default: module.CodingBar })))
+const CodingInspector = lazy(() => codingViews().then(module => ({ default: module.CodingInspector })))
+const ProjectCreateDialog = lazy(() => codingViews().then(module => ({ default: module.ProjectCreateDialog })))
+const CodingConversationDialog = lazy(() => codingViews().then(module => ({ default: module.CodingConversationDialog })))
+const ProjectSettingsDialog = lazy(() => codingViews().then(module => ({ default: module.ProjectSettingsDialog })))
 /** Consecutive invalid conversation snapshots tolerated before live updates stop. */
 const INVALID_SNAPSHOT_RECONNECTS = 3
 /** First reconnect delay after an invalid snapshot; doubles per consecutive one. */
@@ -227,8 +263,16 @@ type ChatWorkspaceProps = {
   initialQueues: Record<string, QueuedTurn[]>
   pendingQuestions: PendingUserQuestion[]
   agentMutations: RequestGuard
+  /** Which rail the Chat page shows (persisted per tab by the shell). */
+  chatMode: ChatMode
+  setChatMode: (mode: ChatMode) => void
   ref?: Ref<ChatWorkspaceHandle>
 }
+
+type CodingDialog =
+  | { kind: 'create-project' }
+  | { kind: 'new-conversation'; project: CodingProject; fork: { checkpoint: CodingCheckpoint; conversationTitle: string } | null }
+  | { kind: 'settings'; projectId: string; tab: ProjectSettingsTab }
 
 /**
  * Owner of the selected conversation: its durable/live state, SSE lifecycle,
@@ -238,14 +282,14 @@ type ChatWorkspaceProps = {
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
   loadingAgents, loadingConversations, providers, providerPlugins, runtimeSettings, contextControlRevision, composerDrafts,
-  queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, ref,
+  queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, chatMode, setChatMode, ref,
 }: ChatWorkspaceProps) {
   const {
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
     pendingUnsentNavigationRef, unsentNavigationGenerationRef, setConversations, setSelectedConversationId,
     setConversationListRevision, setSelectedAgentId, setComposerDrafts, setQueuedTurnsByConversation,
     setComposerConversations, setPendingQuestions, setPendingAttachmentWork, setChannelError, tryAcquireAgentMutation,
-    releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation,
+    releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation, openProjectRules,
   } = controls
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
@@ -323,6 +367,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     return null
   })
+  const [editingTurn, setEditingTurn] = useState<TurnEdit | null>(null)
+  const [sendingTurnEdit, setSendingTurnEdit] = useState(false)
+  /** Stops an edit's settling retries when the conversation changes or the workspace unmounts. */
+  const turnEditRetriesRef = useRef(new AbortController())
+  useEffect(() => {
+    const controller = new AbortController()
+    turnEditRetriesRef.current = controller
+    return () => controller.abort()
+  }, [selectedConversationId])
   const [executionScopes, setExecutionScopes] = useState<ExecutionScopes | null>(null)
   const executionScopeReadGenerationRef = useRef(0)
   const [executionScopeReload, setExecutionScopeReload] = useState(0)
@@ -331,7 +384,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   } | null>(null)
   const [resumeRuns, setResumeRuns] = useState<Record<string, string>>({})
   const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
+  // A steering message Harness accepted for the active run's next tool step.
+  // Shown only while that run is still the active one.
+  const [pendingSteering, setPendingSteering] = useState<{ runId: string; preview: string } | null>(null)
   const dispatchingConversationIdsRef = useRef(new Set<string>())
+  // Slash commands: listings shared by the composer menu and submission, the
+  // conversations with a command submission in flight, and the latest result.
+  const [commandCatalog] = useState(() => createCommandCatalog(api))
+  const commandSubmissionsRef = useRef(new Set<string>())
+  const [commandNotice, setCommandNotice] = useState<CommandNotice | null>(null)
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [execJobsOpen, setExecJobsOpen] = useState(false)
   const [execJobs, setExecJobs] = useState<ExecJob[]>([])
@@ -383,6 +444,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [compactionAttemptPage, setCompactionAttemptPage] = useState<{ beforeId: string | null; hasMore: boolean } | null>(null)
   const [hasEarlierCompactions, setHasEarlierCompactions] = useState(false)
   const compactionSnapshotRef = useRef<{ items: ConversationCompaction[]; complete: boolean } | null>(null)
+  // Coding conversations: the snapshot's coding section, dialogs, rail notices and the inspector.
+  const [codingSnapshot, setCodingSnapshot] = useState<{ conversationId: string; value: CodingSnapshot } | null>(null)
+  const [codingDialog, setCodingDialog] = useState<CodingDialog | null>(null)
+  const [codingNotice, setCodingNotice] = useState<{ tone: 'success' | 'warning'; text: string; details: string[] } | null>(null)
+  const [codingInspector, setCodingInspector] = useState<{ open: boolean; tab: CodingInspectorTab }>(() => ({
+    open: typeof window.matchMedia === 'function' && window.matchMedia('(min-width: 1101px)').matches, tab: 'changes' }))
 
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
@@ -469,6 +536,51 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const currentExecutionScopeRead = executionScopeRead?.conversationId === selectedConversationId ? executionScopeRead : null
   const attachmentScope = JSON.stringify([selectedAgentId, selectedConversationId])
   const visibleStagedAttachments = stagedOwnerRef.current === attachmentScope ? stagedAttachments : EMPTY_ATTACHMENTS
+  const selectedCoding = codingSnapshot !== null && codingSnapshot.conversationId === selectedConversationId ? codingSnapshot.value : null
+  const codingProjects = useCodingProjects(active && (chatMode === 'coding' || selectedCoding !== null))
+  const codingProject = selectedCoding && codingProjects.projects?.status === 'loaded'
+    ? codingProjects.projects.value.find(project => project.id === selectedCoding.projectId) ?? null : null
+  const codingUpstream = selectedCoding ? codingProjects.upstreams[selectedCoding.projectId] : undefined
+  const selectedCodingProjectId = selectedCoding?.projectId ?? null
+  // A remote project's share (docs/remote-storage.md): read once when its conversation is shown, then
+  // kept current by refusals and the hook's bounded polling while it is not online.
+  const codingStorageRemote = codingProject !== null && codingProject.storageKind !== 'local'
+  const codingStorage = selectedCodingProjectId && codingStorageRemote ? codingProjects.storage[selectedCodingProjectId] ?? null : null
+  // Tree reads (diffs, files, the branch state) wait until the project is listed and, on a share, until its state was read.
+  const codingProjectsStatus = codingProjects.projects?.status ?? 'loading'
+  const codingTreeWait = selectedCoding
+    ? treeWait(codingProjectsStatus === 'loaded' ? codingStorageRemote : codingProjectsStatus === 'failed' ? false : null, codingStorage)
+    : null
+  const { checkStorage, reportStorageFailure } = codingProjects
+  const reportCodingStorage = useStableCallback((failure: unknown) =>
+    selectedCodingProjectId !== null && reportStorageFailure(selectedCodingProjectId, failure))
+  const checkCodingStorage = useStableCallback(() => { if (selectedCodingProjectId) void checkStorage(selectedCodingProjectId, true) })
+  // A git view error of a remote project may be its share: read the storage, at most once per poll interval.
+  const codingStorageSuspected = useRef(0)
+  const suspectCodingStorage = useStableCallback(() => {
+    if (!selectedCodingProjectId || !codingStorageRemote || codingStorage?.state === 'offline'
+      || Date.now() - codingStorageSuspected.current < STORAGE_RECOVERY_POLL_MS) return
+    codingStorageSuspected.current = Date.now()
+    void checkStorage(selectedCodingProjectId)
+  })
+  const codingSession = useCodingConversation({
+    conversationId: selectedCoding ? selectedConversationId : null,
+    agentId: selectedConversation?.agentId ?? null,
+    snapshot: selectedCoding,
+    upstream: codingUpstream?.status === 'loaded' ? codingUpstream.value : null,
+    storageRecoveries: codingStorage?.recoveries ?? 0,
+    storage: { report: reportCodingStorage, suspect: suspectCodingStorage },
+    treeReadable: codingTreeWait === null,
+  })
+  const { reloadUpstream: reloadCodingUpstream } = codingProjects
+  const codingUpstreamKnown = codingUpstream !== undefined
+  useEffect(() => {
+    if (selectedCodingProjectId && !codingUpstreamKnown) reloadCodingUpstream(selectedCodingProjectId)
+  }, [codingUpstreamKnown, reloadCodingUpstream, selectedCodingProjectId])
+  const codingStorageKnown = codingStorage !== null
+  useEffect(() => {
+    if (selectedCodingProjectId && codingStorageRemote && !codingStorageKnown) void checkStorage(selectedCodingProjectId)
+  }, [checkStorage, codingStorageKnown, codingStorageRemote, selectedCodingProjectId])
 
   useLayoutEffect(() => {
     attachmentScopeEpochRef.current++
@@ -536,6 +648,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const editedQueuedTurn = editingQueuedTurn?.conversationId === selectedConversationId
     ? queuedTurns.find((turn) => turn.id === editingQueuedTurn.original.id) ?? null
     : null
+  const editedTurn = editingTurn?.conversationId === selectedConversationId ? editingTurn : null
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const contextSource = useMemo(
@@ -810,6 +923,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setPartialReasoning(null)
     setReasoningContent(null)
     setToolOutput(null)
+    setCodingSnapshot(null)
     if (!selectedConversationId || !conversationLoadEnabled) return
 
     const conversationId = selectedConversationId
@@ -899,6 +1013,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setExecJobs((current) => reconcileExecJobs(current, snapshot.execJobs))
       setInteractiveSessions(snapshot.interactiveSessions)
       setExecJobsConversationId(conversationId)
+      setCodingSnapshot(snapshot.coding ? { conversationId, value: decodeCodingSnapshot(snapshot.coding) } : null)
       setSettledConversationId(conversationId)
       if (membershipNeedsRead) requestHistoryReconciliation()
     }
@@ -1394,6 +1509,24 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversationReload((current) => current + 1)
   }
 
+  /** Opens a conversation the server just created unless the user navigated since requesting it. */
+  function openCreatedConversation(request: { agentId: string; explicitNavigationGeneration: number }, created: Conversation) {
+    const navigation = createdConversationNavigation(
+      request,
+      selectedAgentIdRef.current,
+      explicitNavigationGenerationRef.current,
+      created,
+    )
+    if (!navigation) return
+    pendingUnsentNavigationRef.current = {
+      generation: ++unsentNavigationGenerationRef.current,
+      agentId: navigation.agentId,
+      conversationId: navigation.conversationId,
+    }
+    if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
+    else setSelectedAgentId(navigation.agentId)
+  }
+
   async function createConversation(event: FormEvent) {
     event.preventDefault()
     if (!newConversationAgent || creatingConversationRef.current) return
@@ -1418,21 +1551,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         setChannelError('mutation', 'The conversation was created, but the server returned invalid conversation data. Reload Harness to open it; do not create it again.')
         return
       }
-      const navigation = createdConversationNavigation(
-        request,
-        selectedAgentIdRef.current,
-        explicitNavigationGenerationRef.current,
-        created,
-      )
-      if (navigation) {
-        pendingUnsentNavigationRef.current = {
-          generation: ++unsentNavigationGenerationRef.current,
-          agentId: navigation.agentId,
-          conversationId: navigation.conversationId,
-        }
-        if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
-        else setSelectedAgentId(navigation.agentId)
-      }
+      openCreatedConversation(request, created)
     } catch (reason) {
       if (reason instanceof AcknowledgedResponseError) setConversationTitle('')
       setChannelError(
@@ -1473,6 +1592,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         updated,
         selectedAgentIdRef.current,
       ))
+      if (codingSnapshot?.conversationId === conversationId) codingProjects.reloadConversations(codingSnapshot.value.projectId)
       const currentSelection = {
         agentId: selectedAgentIdRef.current,
         conversationId: selectedConversationIdRef.current,
@@ -1520,6 +1640,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!agentId || !conversationId) return
     const selectionVersion = conversationSelectionVersionRef.current
     const adjacentConversationId = adjacentConversationIdAfterDelete(conversations, conversationId)
+    const codingProjectId = codingSnapshot?.conversationId === conversationId ? codingSnapshot.value.projectId : null
     if (!tryAcquireConversationMutation(conversationId)) return
     setConversationDeletionConfirmation(null)
     setDeletingConversationId(conversationId)
@@ -1539,6 +1660,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       ).conversations)
       if (selectedAgentIdRef.current === agentId)
         setConversations((current) => current.filter((item) => item.id !== conversationId))
+      if (codingProjectId) codingProjects.reloadConversations(codingProjectId)
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
         setSelectedConversationId(adjacentConversationId)
         setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([])
@@ -1977,7 +2099,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   function postMessage(event: FormEvent) {
     event.preventDefault()
+    submitComposer(null)
+  }
+
+  /** `loaded` is a command listing read for this very submission (see submitSlashCommand). */
+  function submitComposer(loaded: { conversationId: string; listing: CommandListing } | null) {
     const content = messageContent
+    if (editedTurn) {
+      void sendTurnEdit(editedTurn, content)
+      return
+    }
     if (selectedConversationId && editedQueuedTurn) {
       if (!content.trim() && (editedQueuedTurn.attachmentIds?.length ?? 0) === 0) return
       const conversationId = selectedConversationId
@@ -1998,6 +2129,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         || attachmentUploadRef.current?.batch.conversationId === selectedConversationId
         || (!content.trim() && visibleStagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
+    if (submitSlashCommand(conversationId, content, loaded)) return
     if (!currentExecutionScopes) return
     if (currentExecutionScopes.selectionRequired && !resumeRuns[conversationId]) {
       setChannelError('mutation', 'Choose the conversation or scheduled occurrence to continue.')
@@ -2010,6 +2142,97 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     )
     setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
     chooseStagedAttachments([])
+  }
+
+  /** Publishes a turn admission (`{ message, run }`) of the selected conversation. */
+  function acceptTurn(conversationId: string, value: unknown) {
+    applyAcceptedTurn({
+      forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
+      setToolCallStarts, setProviderProgress, setChannelError,
+    }, conversationId, value)
+  }
+
+  /** Runs a draft that names a listed slash command; false sends the draft as a message. */
+  function submitSlashCommand(conversationId: string, content: string,
+    loaded: { conversationId: string; listing: CommandListing } | null): boolean {
+    const decision = composerSubmission(
+      content,
+      loaded?.conversationId === conversationId ? loaded.listing : commandCatalog.latest(conversationId),
+      visibleStagedAttachments.length,
+    )
+    if (decision.kind === 'message') return false
+    // The draft is kept until acceptance, so a repeated submit must not run it twice.
+    if (commandSubmissionsRef.current.has(conversationId)) return true
+    if (decision.kind === 'attachments-staged') {
+      setChannelError('mutation', `/${decision.name} is a command, and commands do not take attachments. Remove the staged files to run it.`, { conversationId })
+    } else if (decision.kind === 'load-commands') {
+      void loadCommandsAndSubmit(conversationId, content, decision.name)
+    } else {
+      void runSlashCommand(conversationId, content, decision.invocation)
+    }
+    return true
+  }
+
+  async function loadCommandsAndSubmit(conversationId: string, content: string, name: string) {
+    commandSubmissionsRef.current.add(conversationId)
+    let listing: CommandListing
+    try {
+      listing = await commandCatalog.load(conversationId)
+    } catch (reason) {
+      if (selectedConversationIdRef.current === conversationId)
+        setChannelError('mutation', `Slash commands could not be loaded, so /${name} was neither run nor sent. ${
+          reason instanceof Error ? reason.message : 'Retry when the server is reachable.'}`, { conversationId })
+      return
+    } finally {
+      commandSubmissionsRef.current.delete(conversationId)
+    }
+    // Decide for the draft that was submitted, never one edited or replaced meanwhile.
+    if (selectedConversationIdRef.current === conversationId
+        && composerDraft(composerSessionRef.current.drafts, conversationId) === content)
+      stableSubmitComposer({ conversationId, listing })
+  }
+
+  async function runSlashCommand(conversationId: string, content: string, invocation: SlashCommandInvocation) {
+    const explicitNavigationGeneration = explicitNavigationGenerationRef.current
+    const label = `/${invocation.name}`
+    let notice: CommandNotice | null = null
+    // Acceptance consumes the submitted draft, not text typed while the command ran.
+    const consumeDraft = () => setComposerDrafts((current) => composerDraft(current, conversationId) === content
+      ? setComposerDraft(current, conversationId, '')
+      : current)
+    commandSubmissionsRef.current.add(conversationId)
+    setChannelError('mutation', null)
+    setCommandNotice({ conversationId, tone: 'info', text: `Running ${label}…`, pending: true })
+    try {
+      const value = await api<unknown>(
+        commandExecutionPath(conversationId),
+        jsonRequest(commandExecutionRequest(invocation, createRequestId())),
+      )
+      consumeDraft()
+      let result: CommandResult
+      try { result = decodeCommandResult(value) } catch {
+        if (selectedConversationIdRef.current === conversationId)
+          setChannelError('mutation', `${label} was accepted, but the server returned an invalid result. Reload Harness to see its effect; do not run it again.`, { conversationId })
+        return
+      }
+      if (result.conversation?.id === conversationId) applyConversationProviderSelection(conversationId, result.conversation)
+      if (result.outcome === 'conversation' && result.conversation) {
+        // A template may name another agent, so the response chooses the agent to open.
+        openCreatedConversation({ agentId: result.conversation.agentId, explicitNavigationGeneration }, result.conversation)
+      } else if (result.outcome === 'turn' && selectedConversationIdRef.current === conversationId) {
+        acceptTurn(conversationId, result.turn)
+      }
+      notice = commandResultNotice(conversationId, result, invocation)
+    } catch (reason) {
+      if (reason instanceof AcknowledgedResponseError) consumeDraft()
+      if (selectedConversationIdRef.current === conversationId)
+        setChannelError('mutation', reason instanceof AcknowledgedResponseError
+          ? `${label} was accepted, but its response could not be read. Reload Harness to see its effect; do not run it again.`
+          : reason instanceof Error ? reason.message : `${label} could not be run.`, { conversationId })
+    } finally {
+      commandSubmissionsRef.current.delete(conversationId)
+      setCommandNotice((current) => current?.conversationId === conversationId && current.pending ? notice : current)
+    }
   }
 
   function compactConversation() {
@@ -2114,6 +2337,64 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     })
   }
 
+  // Edit and resend (turnEdit.ts): the draft becomes the message text; sending rewinds to just
+  // before that turn and admits the edited text in one request.
+  function beginSentTurnEdit(message: Message) {
+    const conversationId = selectedConversationId
+    if (!conversationId || message.conversationId !== conversationId || !isEditableTurnMessage(message)) return
+    if (activeRun || pendingCompaction || queuedTurns.length > 0 || editingQueuedTurn || sendingTurnEdit) {
+      setChannelError('mutation', 'Wait for the conversation to finish (and its queued messages to be sent) before editing a message.',
+        { conversationId })
+      return
+    }
+    if (stagedAttachments.length > 0) {
+      setChannelError('mutation', 'Send or remove the staged files before editing a message.', { conversationId })
+      return
+    }
+    const previousDraft = editingTurn?.conversationId === conversationId ? editingTurn.previousDraft : messageContent
+    const edit = beginTurnEdit(message, messages, previousDraft, createRequestId())
+    setEditingTurn(edit)
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, message.content))
+    setChannelError('mutation', null)
+    // Coding conversations also restore files; the notice says so once this is known.
+    void api<unknown>(codingPaths.coding(conversationId)).then(
+      () => true,
+      (reason) => reason instanceof ApiError && reason.status === 404 ? false : null,
+    ).then((coding) => setEditingTurn((current) => current?.requestId === edit.requestId ? { ...current, coding } : current))
+  }
+
+  function cancelSentTurnEdit() {
+    if (!editingTurn || sendingTurnEdit) return
+    const { conversationId, previousDraft } = editingTurn
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, previousDraft))
+    setEditingTurn(null)
+  }
+
+  async function sendTurnEdit(edit: TurnEdit, content: string) {
+    const conversationId = edit.conversationId
+    if (sendingTurnEdit || !content.trim()) return
+    setSendingTurnEdit(true)
+    setChannelError('mutation', null)
+    try {
+      // The same requestId on every attempt: a retried edit is admitted at most once.
+      const value = await retryWhileSettling(() => api<unknown>(turnEditPath(conversationId),
+        jsonRequest(turnEditRequest(edit, content))), turnEditRetriesRef.current.signal)
+      setComposerDrafts((current) => composerDraft(current, conversationId) === content
+        ? setComposerDraft(current, conversationId, edit.previousDraft)
+        : current)
+      setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
+      if (selectedConversationIdRef.current === conversationId)
+        acceptTurn(conversationId, value)
+    } catch (reason) {
+      if (reason instanceof AcknowledgedResponseError) setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
+      setChannelError('mutation', reason instanceof AcknowledgedResponseError
+        ? 'The edited message was accepted, but the response could not be read. Reload Harness to see it; do not send it again.'
+        : reason instanceof Error ? reason.message : 'The edited message could not be sent.', { conversationId })
+    } finally {
+      setSendingTurnEdit(false)
+    }
+  }
+
   function beginQueuedTurnEdit(turn: QueuedTurn) {
     const conversationId = selectedConversationId
     if (!conversationId || turn.phase === 'dispatching') return
@@ -2125,10 +2406,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       )
       return
     }
-    if (editingQueuedTurn) {
+    if (editingQueuedTurn || editingTurn) {
       setChannelError(
         'mutation',
-        'Finish or cancel the queued message edit already in progress.',
+        'Finish or cancel the message edit already in progress.',
         { conversationId },
       )
       return
@@ -2198,7 +2479,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         jsonRequest({ content: turn.content, requestId: turn.id }),
       ))
       let metricsRefreshError: string | null = null
-      if (result.disposition === 'steered') {
+      // Every disposition except restart means Harness now owns the message:
+      // delivered, pending for the run's next tool step, or already the next turn.
+      if (result.disposition !== 'restart') {
+        setPendingSteering(result.disposition === 'pending'
+          ? { runId, preview: queuedTurnPreview(turn.content, 80) } : null)
         setQueuedTurnsByConversation((current) => ({
           ...current,
           [conversationId]: removeDispatchedHead(
@@ -2455,6 +2740,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setExecJobNotice(null)
     setPartialAssistant(null)
     setPartialReasoning(null)
+    setCodingSnapshot(null)
   }
   const stableReloadConversation = useStableCallback(reloadConversation)
   const stableResetConversationState = useStableCallback(resetConversationState)
@@ -2485,13 +2771,34 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableConfirmConversationDeletion = useStableCallback(confirmConversationDeletion)
   const stableAnswerQuestion = useStableCallback(answerQuestion)
   const stableDismissQuestion = useStableCallback((executionId: string) => { void dismissQuestion(executionId) })
+  // A Plan-mode question asking to switch to Build (ask_user intent request_build_mode): one
+  // control switches the mode, then answers the question so the agent continues in Build mode.
+  const buildRequestId = selectedCoding?.buildRequested?.questionId ?? null
+  const [switchingToBuild, setSwitchingToBuild] = useState(false)
+  const switchToBuild = useStableCallback(async (questionId: string) => {
+    setSwitchingToBuild(true)
+    try {
+      if (await codingSession.setMode('build'))
+        answerQuestion(questionId, 'Switched to Build mode. Go ahead and make the planned changes.')
+    } finally {
+      setSwitchingToBuild(false)
+    }
+  })
+  const buildQuestionAction = useMemo(() => buildRequestId && codingSession.mode?.mode === 'plan' ? {
+    questionId: buildRequestId, label: 'Switch to Build', busy: switchingToBuild,
+    detail: 'Switches this conversation to Build mode and answers that you approve the plan.',
+    run: () => void switchToBuild(buildRequestId),
+  } : null, [buildRequestId, codingSession.mode?.mode, switchToBuild, switchingToBuild])
   const stablePostMessage = useStableCallback(postMessage)
+  const stableSubmitComposer = useStableCallback(submitComposer)
   const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
   const stableUploadAttachments = useStableCallback((files: Iterable<File> | null) => { void uploadAttachments(files) })
   const stableRemoveStagedAttachment = useStableCallback((attachmentId: string) => { void removeStagedAttachment(attachmentId) })
   const stableRetryFailedQueuedTurn = useStableCallback(retryFailedQueuedTurn)
   const stableSteerQueuedHead = useStableCallback(steerQueuedHead)
   const stableBeginQueuedTurnEdit = useStableCallback(beginQueuedTurnEdit)
+  const stableBeginSentTurnEdit = useStableCallback(beginSentTurnEdit)
+  const stableCancelSentTurnEdit = useStableCallback(cancelSentTurnEdit)
   const stableDiscardQueuedTurn = useStableCallback(discardQueuedTurn)
   const stableClearConversationContext = useStableCallback(clearConversationContext)
   const stableCompactConversation = useStableCallback(compactConversation)
@@ -2510,6 +2817,90 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           ? providerProgressLabel(visibleProviderProgress)
           : 'Waiting for provider output…'
     : null
+
+  // Coding mode -----------------------------------------------------------------------------
+  const openCodingConversation = useStableCallback((conversation: CodingConversation) => {
+    if (conversation.agentId === selectedAgentIdRef.current && conversations.some(item => item.id === conversation.conversationId))
+      selectConversation(conversation.conversationId)
+    else openChannelConversation(conversation.agentId, conversation.conversationId)
+  })
+  const [codingContentRevision, setCodingContentRevision] = useState(0)
+  const codingConversationCreated = useStableCallback((result: CodingConversationCreated) => {
+    codingProjects.reloadConversations(result.conversation.projectId)
+    // On phones the rail stays shown under a dialog it opened; the new conversation is the content.
+    setCodingContentRevision(value => value + 1)
+    setCodingNotice(result.worktreeError ? { tone: 'warning', details: [],
+      text: `The conversation was created, but its worktree is not ready: ${result.worktreeError} Harness retries before the first turn.` } : null)
+    // The new conversation is not in the agent's loaded list yet: route through a list reload.
+    openChannelConversation(result.conversation.agentId, result.conversation.conversationId)
+  })
+  const openCreateProject = useStableCallback(() => setCodingDialog({ kind: 'create-project' }))
+  const openProjectSettings = useStableCallback((project: CodingProject, tab: ProjectSettingsTab = 'general') =>
+    setCodingDialog({ kind: 'settings', projectId: project.id, tab }))
+  const openNewCodingConversation = useStableCallback((project: CodingProject) =>
+    setCodingDialog({ kind: 'new-conversation', project, fork: null }))
+  const forkCodingConversation = useStableCallback((checkpoint: CodingCheckpoint) => {
+    if (codingProject) setCodingDialog({ kind: 'new-conversation', project: codingProject,
+      fork: { checkpoint, conversationTitle: selectedConversation?.title ?? 'this conversation' } })
+  })
+  const openCodingBarSettings = useStableCallback((tab: ProjectSettingsTab) => { if (codingProject) openProjectSettings(codingProject, tab) })
+  const toggleCodingInspector = useStableCallback(() => setCodingInspector(current => ({ ...current, open: !current.open })))
+  const setCodingInspectorTab = useStableCallback((tab: CodingInspectorTab) => setCodingInspector(current => ({ ...current, tab })))
+  const [revealedProjectId, setRevealedProjectId] = useState<string | null>(null)
+  // Where an open inspector replaces the conversation (styles.css, 900px), choosing another
+  // conversation shows that conversation rather than its inspector.
+  useEffect(() => {
+    if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 900px)').matches)
+      setCodingInspector(current => current.open ? { ...current, open: false } : current)
+  }, [selectedConversationId])
+  const chatModeSwitch = useMemo(() => <div className="chat-mode-bar">
+    <SegmentedControl className="chat-mode-switch" label="Chat mode" onChange={setChatMode} options={[
+      { value: 'conversation', label: <><Icon name="chat" />Conversation</>, title: 'Conversations with your agents' },
+      { value: 'coding', label: <><Icon name="code" />Coding</>, title: 'Projects: each conversation works on its own git branch' },
+    ]} value={chatMode} />
+  </div>, [chatMode, setChatMode])
+  const codingRailSelected = useMemo(() => selectedCoding && codingSession.mode ? {
+    snapshot: selectedCoding, mode: codingSession.mode.mode, state: codingSession.state?.value ?? null,
+    pullRequest: codingSession.pullRequest?.value ?? null,
+  } : null, [codingSession.mode, codingSession.pullRequest, codingSession.state, selectedCoding])
+  const codingManageControls = useMemo(() => selectedCoding && selectedConversation ? <ConversationManageControls
+    conversationDeletionAllowed={conversationDeletionAllowed}
+    conversationDeletionAriaLabel={conversationDeletionAriaLabel}
+    conversationDeletionArmed={conversationDeletionArmed}
+    conversationEditStatus={conversationEditStatus}
+    deleting={deletingConversationId === selectedConversation.id}
+    editConversationTitle={editConversationTitle}
+    confirmConversationDeletion={stableConfirmConversationDeletion}
+    saveDisabled={selectedConversationMutating || selectedAgentMutating}
+    saving={savingConversationId === selectedConversation.id}
+    setEditConversationTitle={stableEditConversationTitle}
+    updateConversation={stableUpdateConversation}
+  /> : null, [conversationDeletionAllowed, conversationDeletionAriaLabel, conversationDeletionArmed, conversationEditStatus,
+    deletingConversationId, editConversationTitle, savingConversationId, selectedAgentMutating, selectedCoding, selectedConversation,
+    selectedConversationMutating, stableConfirmConversationDeletion, stableEditConversationTitle, stableUpdateConversation])
+  const codingRailNotice = useMemo(() => codingNotice ? <div className={`coding-notice ${codingNotice.tone} rail-notice`} role="status">
+    <p>{codingNotice.text}</p>
+    {codingNotice.details.length > 0 && <details><summary>{codingNotice.details.length} large {codingNotice.details.length === 1 ? 'file' : 'files'} left out of history</summary>
+      <ul>{codingNotice.details.map(path => <li key={path}><code>{path}</code></li>)}</ul></details>}
+    <div className="coding-notice-actions"><button className="secondary-button" onClick={() => setCodingNotice(null)} type="button">Dismiss</button></div>
+  </div> : null, [codingNotice])
+  const codingRuntime = useMemo(() => <RuntimeInspectorBody
+    cancellingJobId={cancellingExecJobId}
+    conversationId={selectedConversationId}
+    detail={execJobDetail}
+    detailLoading={execJobDetailLoading}
+    error={execJobError}
+    interactiveSessions={interactiveSessions}
+    jobs={visibleExecJobs}
+    notice={execJobNotice?.conversationId === selectedConversationId && execJobNotice.jobId === selectedExecJobId ? execJobNotice.text : null}
+    onCancel={stableCancelExecJob}
+    onSelect={setSelectedExecJobId}
+    onSettle={stableSettleExecJob}
+    selectedJobId={selectedExecJobId}
+  />, [cancellingExecJobId, execJobDetail, execJobDetailLoading, execJobError, execJobNotice, interactiveSessions, selectedConversationId,
+    selectedExecJobId, stableCancelExecJob, stableSettleExecJob, visibleExecJobs])
+  const settingsProject = codingDialog?.kind === 'settings' && codingProjects.projects?.status === 'loaded'
+    ? codingProjects.projects.value.find(project => project.id === codingDialog.projectId) ?? null : null
 
   async function cancelRun() {
     if (!activeRun || cancellingRunId) return
@@ -2547,11 +2938,26 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   })
 
   return (
-    active ? <WorkspaceFrame
-      labelledBy="conversations-title"
-      railLabel="Conversations"
+    active ? <><WorkspaceFrame
+      labelledBy={chatMode === 'coding' ? 'projects-title' : 'conversations-title'}
+      railLabel={chatMode === 'coding' ? 'Projects' : 'Conversations'}
+      contentRevision={codingContentRevision}
       view="chat"
-      rail={<ConversationRail
+      rail={chatMode === 'coding' ? <LazyView label="Projects" wrap={content => <WorkspaceRail className="project-rail" labelledBy="projects-title">
+        <WorkspaceHeader title="Projects" titleId="projects-title" />{chatModeSwitch}{content}</WorkspaceRail>}><ProjectRail
+        agents={agents}
+        coding={codingProjects}
+        createProject={openCreateProject}
+        manageControls={codingManageControls}
+        modeSwitch={chatModeSwitch}
+        newConversation={openNewCodingConversation}
+        notice={codingRailNotice}
+        openConversation={openCodingConversation}
+        openSettings={openProjectSettings}
+        revealProjectId={revealedProjectId}
+        selected={codingRailSelected}
+        selectedConversationId={selectedConversationId}
+      /></LazyView> : <ConversationRail
         agents={agents}
         conversations={conversations}
         pendingQuestions={pendingQuestions}
@@ -2583,11 +2989,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         selectAgent={selectAgent}
         selectView={selectView}
         openChannelConversation={openChannelConversation}
+        modeSwitch={chatModeSwitch}
       />}
     >
       <WorkspaceContent labelledBy="messages-title">
         <WorkspaceHeader
-          eyebrow="Messages"
+          eyebrow={selectedCoding ? `Coding · ${selectedCoding.projectName}` : 'Messages'}
           title={<span className="conversation-title-with-timer">
             <span>{selectedConversation?.title ?? 'No conversation selected'}</span>
             {selectedConversation && timerRun?.conversationId === selectedConversation.id
@@ -2664,6 +3071,27 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             </button>}
           </>) : undefined}
         />
+        {selectedCoding && codingSession.mode && <LazyView label="Coding controls" wrap={content => <div className="coding-bar">{content}</div>}><CodingBar
+          dismissModeSwitch={codingSession.dismissModeSwitch}
+          dismissPullRequestError={codingSession.dismissAction}
+          mode={codingSession.mode}
+          modeSwitch={codingSession.modeSwitch}
+          openPullRequest={codingSession.openPullRequest}
+          openSettings={openCodingBarSettings}
+          project={codingProject}
+          pullRequest={codingSession.pullRequest?.value ?? null}
+          pullRequestAction={codingSession.action?.kind === 'pull-request' ? codingSession.action : null}
+          pullRequestError={codingSession.pullRequest?.error ?? null}
+          runActive={Boolean(activeRun)}
+          setMode={codingSession.setMode}
+          snapshot={selectedCoding}
+          state={codingSession.state?.value ?? null}
+          stateError={codingSession.state?.error ?? null}
+          retryState={codingSession.retryState}
+          storage={codingStorage}
+          checkStorage={checkCodingStorage}
+          upstream={codingUpstream}
+        /></LazyView>}
         {conversationProviderError && <p className="provider-switch-error" id="conversation-provider-error" role="alert">{conversationProviderError}</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
         {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
@@ -2709,8 +3137,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               assistantName={conversationAgentName}
               deferredQuestionIds={deferredQuestionIds}
               dismissQuestion={stableDismissQuestion}
+              editTurn={activeRun || pendingCompaction || queuedTurns.length > 0 || editedQueuedTurn || sendingTurnEdit
+                ? null : stableBeginSentTurnEdit}
               expandReasoningBlocks={expandReasoningBlocks}
               presentedQuestionIds={presentedQuestionIds}
+              questionAction={buildQuestionAction}
               questionByTerminalMessageId={questionByTerminalMessageId}
               queuedQuestionIds={queuedQuestionIds}
               reasoningContent={reasoningContent}
@@ -2737,6 +3168,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           Conversation contexts unavailable. {currentExecutionScopes ? 'Showing the last verified choices. ' : ''}{currentExecutionScopeRead.error}{' '}
           <button type="button" onClick={() => setExecutionScopeReload(revision => revision + 1)}>Retry contexts</button>
         </p>}
+        {selectedConversation && pendingSteering && activeRun?.id === pendingSteering.runId && (
+          <p className="provider-switch-note" role="status">
+            Steering “{pendingSteering.preview}” reaches this run after its current tool step; if the run finishes first, it becomes the next turn.
+          </p>
+        )}
+        {selectedCoding && codingSession.pendingRewind && <div className="coding-notice info rewind-notice" role="status">
+          <Icon name="rewind" />
+          <p>{rewindSummary(codingSession.pendingRewind)}</p>
+          <button className="secondary-button" disabled={codingSession.action?.busy} onClick={() => void codingSession.redo()} type="button">
+            <Icon name="redo" />Redo</button>
+        </div>}
+        {selectedCoding && codingSession.action?.kind === 'redo' && codingSession.action.error && <p className="coding-notice danger rewind-notice" role="alert">
+          {codingSession.action.error}</p>}
+        {selectedConversation && commandNotice?.conversationId === selectedConversation.id && <SlashCommandNotice
+          dismiss={() => setCommandNotice(null)} notice={commandNotice} />}
         {selectedConversation && <ChatComposer
           activeRun={activeRun}
           attachmentError={[attachmentError, attachmentAdmissionError].filter(Boolean).join(' ') || null}
@@ -2745,11 +3191,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           cancelQueuedTurnEdit={stableCancelQueuedTurnEdit}
           clearConversationContext={stableClearConversationContext}
           clearingContext={clearingContext}
+          commandCatalog={commandCatalog}
           compactConversation={stableCompactConversation}
           contextEmpty={conversationContextEmpty}
           contextStatus={contextStatus}
           discardQueuedTurn={stableDiscardQueuedTurn}
           editedQueuedTurn={editedQueuedTurn}
+          editedTurn={editedTurn}
+          sendingTurnEdit={sendingTurnEdit}
+          cancelTurnEdit={stableCancelSentTurnEdit}
           executionScopes={currentExecutionScopes}
           executionScopesReady={currentExecutionScopes !== null}
           expandReasoningBlocks={expandReasoningBlocks}
@@ -2819,7 +3269,36 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           </div>
         </section>}
       </WorkspaceContent>
-      <ChatRuntimeInspector
+      {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
+        <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector
+        activeRunId={activeRun?.id ?? null}
+        base={selectedCoding.base}
+        branch={selectedCoding.branch}
+        checkpointCount={selectedCoding.checkpointCount}
+        conversationId={selectedConversationId}
+        diagnostics={selectedCoding.diagnostics}
+        fork={forkCodingConversation}
+        mode={codingSession.mode?.mode ?? selectedCoding.mode}
+        open={codingInspector.open}
+        pendingRewind={codingSession.pendingRewind}
+        projectId={selectedCoding.projectId}
+        pullRequestOpen={codingSession.pullRequest?.value?.state === 'open'}
+        redo={codingSession.redo}
+        refreshKey={`${selectedCoding.latestCheckpoint?.id ?? ''}|${selectedCoding.pendingRewind?.rewindId ?? ''}|${codingSession.revision}|${codingStorage?.recoveries ?? 0}`}
+        reportStorageFailure={reportCodingStorage}
+        storage={codingStorage}
+        treeWait={codingTreeWait}
+        checkStorage={checkCodingStorage}
+        rewind={codingSession.rewind}
+        rewindAction={codingSession.action?.kind === 'rewind' || codingSession.action?.kind === 'redo' ? codingSession.action : null}
+        runtime={codingRuntime}
+        runtimeCount={visibleExecJobs.length + interactiveSessions.length}
+        setTab={setCodingInspectorTab}
+        tab={codingInspector.tab}
+        terminals={selectedCoding.terminals}
+        toggle={toggleCodingInspector}
+        violations={codingSession.state?.value?.git?.invariantViolations ?? EMPTY_VIOLATIONS}
+      /></LazyView> : <ChatRuntimeInspector
         cancellingJobId={cancellingExecJobId}
         conversationId={selectedConversationId}
         detail={execJobDetail}
@@ -2834,7 +3313,27 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         onToggle={toggleExecJobs}
         open={execJobsOpen}
         selectedJobId={selectedExecJobId}
-      />
-    </WorkspaceFrame> : null
+      />}
+    </WorkspaceFrame>
+    {codingDialog && <LazyView label="Coding dialog">
+    {codingDialog.kind === 'create-project' && <ProjectCreateDialog agents={agents} close={() => setCodingDialog(null)}
+      storageObserved={codingProjects.storageObserved}
+      created={(result, summary) => {
+        codingProjects.upsertProject(result.project)
+        setRevealedProjectId(result.project.id)
+        setCodingNotice({ tone: 'success', text: summary, details: result.omittedFiles })
+      }} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} />}
+    {codingDialog.kind === 'new-conversation' && <CodingConversationDialog agents={agents} close={() => setCodingDialog(null)}
+      created={codingConversationCreated} defaultAgentId={selectedAgentId ?? agents[0]?.id ?? ''} fork={codingDialog.fork}
+      project={codingDialog.project} />}
+    {codingDialog.kind === 'settings' && settingsProject && <ProjectSettingsDialog agents={agents} close={() => setCodingDialog(null)}
+      deleted={projectId => { codingProjects.removeProject(projectId); setCodingNotice({ tone: 'success', text: `Project “${settingsProject.name}” deleted.`, details: [] }) }}
+      initialTab={codingDialog.tab} openRules={project => { setCodingDialog(null); openProjectRules(project) }} project={settingsProject}
+      providers={enabledProviders} reloadUpstream={() => codingProjects.reloadUpstream(settingsProject.id)}
+      saved={codingProjects.upsertProject} upstream={codingProjects.upstreams[settingsProject.id]}
+      storageObserved={codingProjects.storageObserved}
+      upstreamChanged={view => codingProjects.setUpstream(settingsProject.id, view)} />}
+    </LazyView>}
+    </> : null
   )
 })

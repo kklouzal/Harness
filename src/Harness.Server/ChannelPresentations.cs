@@ -174,3 +174,24 @@ internal static class ChannelPresentationContract
     private static ChannelProtocolException Invalid() =>
         new("Channel message presentation was invalid.");
 }
+
+// A file the presentation step generates for one delivery (bounded; sent as an
+// ordinary outbound attachment and stored with the outbox row).
+internal sealed record ChannelGeneratedFile(string FileName, string MediaType, byte[] Content);
+
+// What a run changed, for its final channel reply: a compact plain-text summary
+// and, when requested, a generated file (a coding turn's .diff).
+internal sealed record ChannelTurnChanges(string Summary, ChannelGeneratedFile? File);
+
+// Supplied by the feature that records a run's changes (coding projects). The
+// outbox holds a run's final reply while AwaitingSql is true for it, then asks
+// for the changes once and stores them with the delivery.
+internal interface IChannelTurnChangeSource
+{
+    // A bounded SQL predicate over the runs row alias `run`: true while the run's
+    // final reply must wait for its changes to be recorded.
+    string AwaitingSql(string run);
+
+    Task<ChannelTurnChanges?> ReadAsync(
+        Guid ownerUserId, Guid runId, bool includeFile, CancellationToken cancellationToken);
+}

@@ -175,7 +175,7 @@ try {
     preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
-  const lazyChunk = /\/assets\/(xterm|SettingsPanel|CronJobsView|HelpView|SkillLibraryView|MemoryWikiPanel|SkillModeSettings)-/
+  const lazyChunk = /\/assets\/(xterm|SettingsPanel|CronJobsView|HelpView|SkillLibraryView|MemoryWikiPanel|SkillModeSettings|CodingViews)-/
   const indexHtml = await fs.readFile(path.join(output, 'index.html'), 'utf8')
   const bindingsOnly = process.env.HARNESS_TEST_SHELL_SCOPE === 'bindings'
 
@@ -358,6 +358,7 @@ try {
         canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
       if (channels) {
         if (p === '/api/channel-plugins') return json(channels.plugins)
+        if (p === '/api/projects') return json([])
         if (p === '/api/channel-accounts' && request.method() === 'POST') {
           const created = { ...channels.accounts[0], id: uuid(806), ...request.postDataJSON(), enabled: false,
             authenticationState: 'unconfigured', revision: 1, bindingCount: 0 }
@@ -429,7 +430,7 @@ try {
           return json(saved, request.method() === 'POST' ? 201 : 200)
         }
       }
-      if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(p)) return json([])
+      if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings', '/api/projects'].includes(p)) return json([])
       if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
       if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
       if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
@@ -774,7 +775,9 @@ try {
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/conversations`)).length, betaLists)
       assert.equal(requested(new RegExp(`/api/conversations/${alpha}/messages`)).length, alphaReads)
       const selector = page.locator('.chat-agent-selector')
-      assert.equal(await selector.evaluate((element) => element.previousElementSibling?.querySelector('h2')?.textContent), 'Conversations')
+      // The rail header, then the Conversation/Coding switch, then the agent selector.
+      assert.deepEqual(await selector.evaluate((element) => [element.previousElementSibling?.className,
+        element.previousElementSibling?.previousElementSibling?.querySelector('h2')?.textContent]), ['chat-mode-bar', 'Conversations'])
       await page.getByRole('combobox', { name: 'Agent', exact: true }).selectOption(agentB)
       await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
       await page.locator('[data-transcript-key]').first().waitFor()
@@ -1908,7 +1911,7 @@ try {
     const binding = { id: uuid(801), accountId: account.id, accountName: account.name, channelType: account.type,
       agentId: agentA, agentName: 'Alpha agent', conversationId: alpha, providerId: 'provider-a', providerName: 'Fixture provider',
       selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Text room', conversationKind: 'group', nativeScopeId: 'server',
-      nativeConversationId: 'text-room', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
+      nativeConversationId: 'text-room', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false, projectId: null, projectName: null, attachDiff: false,
       showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null,
       nativeObservedAt: null, revision: 3, createdAt: stamp(0), updatedAt: stamp(0),
       allowedUsers: [{ id: uuid(850), nativeUserId: 'speaker', displayName: 'Speaker', enabled: true, createdAt: stamp(0), updatedAt: stamp(0) },
@@ -2023,9 +2026,24 @@ try {
       await selectBinding('Edited room')
     })
     await check('native directory and member discovery supplement manual fields and create the selected binding', async () => {
+      // Opening the form focuses its first field in the next frame. Hold that frame until the user has
+      // moved on: the late focus must not pull typing back into Display name (an intermittent failure).
+      await page.evaluate(() => {
+        const held = []
+        window.__heldFrames = held
+        window.__nativeFrame = window.requestAnimationFrame
+        window.requestAnimationFrame = (callback) => { held.push(callback); return held.length }
+      })
       await page.getByRole('button', { name: 'Add binding', exact: true }).click()
       await page.getByLabel('Display name', { exact: true }).fill('New room')
+      await page.getByLabel('Server ID', { exact: true }).focus()
+      await page.evaluate(() => {
+        window.requestAnimationFrame = window.__nativeFrame
+        for (const callback of window.__heldFrames.splice(0)) callback(performance.now())
+      })
+      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Server ID', 'focus stays where the user moved it')
       await page.getByLabel('Server ID', { exact: true }).fill('server')
+      assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'New room')
       const directory = page.locator('.channel-directory-picker')
       try { await directory.getByRole('button', { name: 'Load channels', exact: true }).click() }
       catch (error) {
@@ -2108,7 +2126,9 @@ try {
       const savedModel = page.waitForResponse(response => response.request().method() === 'PUT'
         && new URL(response.url()).pathname === `/api/conversations/${alpha}/provider-selection`)
       await model.selectOption('secondary-model'); await savedModel
-      assert.equal(await model.inputValue(), 'secondary-model')
+      // The select is controlled by the saved selection, which applies once the page has read the PUT
+      // response (after waitForResponse resolves): wait for it rather than reading the pre-save value.
+      await page.waitForFunction(() => document.querySelector('#conversation-model')?.value === 'secondary-model')
       assert.equal(channels.bindings.find(binding => binding.id === uuid(802)).revision, before.revision)
       await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
       await selectBinding('Voice room')

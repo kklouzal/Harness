@@ -6,8 +6,10 @@
 |---|---|
 | `src/Harness.Server/` | Core/API, concrete stores and readers, provider/channel adapters, hosted work and execution control. |
 | `src/Harness.ExecLauncher/` | Native command and PTY supervision/confinement. |
+| `src/Harness.BashParser/` | Native tree-sitter-bash shim for shell deny rules (built by `scripts/build-bash-parser`). |
 | `src/Harness.CloakAdapter/` | SDK messaging and voice bridge with pinned dependencies. |
 | `src/Harness.BrowserRuntime/` | Pinned Playwright distribution. |
+| `src/Harness.StorageHelper/`, `src/Harness.StorageContracts/` | Privileged storage-mount helper for remote project shares and its shared validation/wire contract. |
 | `web/` | React/Vite client and frontend tests. |
 | `tests/` | Deterministic, HTTP, provider, database and execution regression fixtures. |
 | `scripts/` | Checked-in native/UI/test-database helpers. |
@@ -25,7 +27,7 @@ Agent workspaces are a different environment from this repository’s host build
 
 ## Model-facing tool discovery
 
-`HarnessToolCatalog` is the single foreground definition source. The base normal role receives 31 tools. A bounded child receives 26: the four `subagent_*` controls and `yield_until` are omitted because a child cannot create its own continuation. A current eligible Cloak binding adds `cloak_user`, `cloak_streams` and `cloak_capture` to that conversation's effective catalog. A child's `ask_user` has the same input schema but describes the actual result: a terminal blocker returned to the parent, not direct new user authorization. Runtime guards remain authoritative even if a model emits a name absent from its current catalog.
+`HarnessToolCatalog` is the single foreground definition source. The base normal role receives 32 tools. A bounded child receives 27: the four `subagent_*` controls and `yield_until` are omitted because a child cannot create its own continuation. A current eligible Cloak binding adds `cloak_user`, `cloak_streams` and `cloak_capture` to that conversation's effective catalog, and an installed [language pack](language-packs.md#diagnostics-and-code_navigate) adds `diagnostics` and `code_navigate` to every conversation's (one stable list per role, binding, coding and pack combination). A coding conversation adds `git_inspect`, `git_checkpoint` and `git_sync` after the base tools (its subagent children add `git_inspect` only), and its system prompt gains one coding block from `CodingOverlay.EffectiveSystemPrompt`, the single prompt derivation used by assembly, counting readers and the continuation fingerprint ([Coding projects](coding.md#agent-git-tools-and-the-coding-overlay)). A child's `ask_user` has the same input schema but describes the actual result: a terminal blocker returned to the parent, not direct new user authorization. Its optional `intent` (one value, `request_build_mode`) is part of that one schema in every conversation, so no catalogue differs by mode; the runtime refuses it with a failed receipt outside a coding conversation's own run in Plan mode ([Plan mode](coding.md#plan-mode)). Runtime guards remain authoritative even if a model emits a name absent from its current catalog.
 
 HTTP generation and exact template/tokenizer requests receive the same effective definitions, descriptions and schemas. Native Codex advertises them as eager `dynamicTools` on thread creation; Claude Code receives them through the Harness-owned MCP server. Continuation fingerprints include tool descriptions and role-specific definitions. Changed descriptions can therefore select a fresh compatible context at normal subsequent admission. This is not an in-flight tool reload or a new restart mechanism.
 
@@ -41,7 +43,7 @@ The five private functions are separate: `submit_goal_delta` and eligible `goal_
 
 Give every tool parameter one top-level JSON `type`, also when `anyOf`/`oneOf` refines its values (for example `exec.timeout_seconds`: `type: integer` plus its `-1`/range branches). Qwen-style XML tool calls carry each argument as text; TensorFold's parser (and similar schema-typed XML parsers) types that text only from the parameter's top-level `type`, so an untyped union arrives as a JSON string (`"60"`).
 
-`HarnessToolDefinition.RequiresStrictArguments` defaults to true. TensorFold alone honors an explicit false for an executable tool whose authoritative parser admits arguments before effects and returns a matching failed receipt for invalid input. The 22 base foreground tools with string-length constraints opt out of decoder enforcement because TensorFold's strict schema subset cannot enforce those keywords; their full schemas and runtime bounds remain unchanged. Playwright's nested uniqueness checks also remain in its parser. The nine remaining base tools keep strict decoding, as do every private submission function and JSON completion. Among conditional Cloak tools, `cloak_user` and `cloak_capture` use the same audited string-bound parser policy, while `cloak_streams` remains strict. This selection travels unchanged to child catalogs, generation, exact counting and runtime-system probes, and changes TensorFold's continuation fingerprint. Other providers retain their existing strict requests. Do not remove schema constraints or retry a refused strict request with weaker settings.
+`HarnessToolDefinition.RequiresStrictArguments` defaults to true. TensorFold alone honors an explicit false for an executable tool whose authoritative parser admits arguments before effects and returns a matching failed receipt for invalid input. The 23 base foreground tools with string-length constraints opt out of decoder enforcement because TensorFold's strict schema subset cannot enforce those keywords; their full schemas and runtime bounds remain unchanged. Playwright's nested uniqueness checks also remain in its parser. The nine remaining base tools keep strict decoding, as do every private submission function and JSON completion. Among conditional Cloak tools, `cloak_user` and `cloak_capture` use the same audited string-bound parser policy, while `cloak_streams` remains strict. The three conditional git tools and the conditional language tools `diagnostics` and `code_navigate` also use it. This selection travels unchanged to child catalogs, generation, exact counting and runtime-system probes, and changes TensorFold's continuation fingerprint. Other providers retain their existing strict requests. Do not remove schema constraints or retry a refused strict request with weaker settings.
 
 The memory curator's operation schema uses `anyOf` for the upsert/delete alternatives. Both branches require different `action` constants, so no input can satisfy both; this preserves the former `oneOf` contract while allowing strict decoders that support `anyOf`. All fields, required sets, runtime receipt validation and mutation guards remain unchanged.
 
@@ -51,7 +53,7 @@ The memory curator's operation schema uses `anyOf` for the upsert/delete alterna
 
 ## Model-facing tool failures
 
-When a received tool call fails, return its failure through the matching tool response with the specific reason and applicable corrective action. Admission failures shared by all tools have one central form: invalid or cut-off JSON (with position, or the received byte count), a non-object document, a repeated property, an undeclared property (with the replacement or accepted names), an unknown tool (with the closest advertised names), and arguments above the 64 KiB per-call transport limit (the call is answered, none of its text is kept, and the tool's per-call text limits are named) instead of failing the run. Preserve the call identity, sibling responses, and original failure status through persistence, replay, compaction and provider translation. A follow-up user message must not substitute for that receipt. Use `PrivateToolFeedback` for private model workflows; its replay metadata preserves the original call when provider templates require normalized IDs or safe argument placeholders.
+When a received tool call fails, return its failure through the matching tool response with the specific reason and applicable corrective action. Admission failures shared by all tools have one central form: invalid or cut-off JSON (with position, or the received byte count), a call the provider was still writing when it reached its output limit (`finish_reason` `length`; never run, even when its JSON looks complete), a non-object document, a repeated property, an undeclared property (with the replacement or accepted names), an unknown tool (with the closest advertised names), and arguments above the 64 KiB per-call transport limit (the call is answered, none of its text is kept, and the tool's per-call text limits are named) instead of failing the run. Preserve the call identity, sibling responses, and original failure status through persistence, replay, compaction and provider translation. A follow-up user message must not substitute for that receipt. Dispatch policies (deny rules, see [Execution](execution.md#deny-rules)) refuse through the same receipt path, before the tool runs, with the rule, construct and suggested rewrite. Use `PrivateToolFeedback` for private model workflows; its replay metadata preserves the original call when provider templates require normalized IDs or safe argument placeholders.
 
 Native Codex applies the same oversized-argument admission: its callback carries a bounded omission placeholder and the received UTF-8 byte count into Core, which persists a failed receipt and leaves the turn available for a smaller call. This metadata stays local to Harness; the pinned app-server response remains `contentItems` plus `success: false`. Missing arguments, unusable call identities and duplicate IDs remain protocol failures.
 
@@ -67,7 +69,7 @@ An OpenAI-compatible server parses tool calls out of the model's text. When its 
 
 A recognized call is never executed. Text can echo tool-call markup from web pages or tool output, so executing it would add a second, unvalidated instruction channel beside structured calls. Instead the deferred-tool run loop keeps the reply (and its reasoning) as a normal nonterminal assistant message and appends one `[Harness runtime correction]` that names the tool and the recognized defect, states that nothing was executed, and asks for one envelope per call through the tool interface or a normal answer. It never echoes arguments. The run continues with the next provider turn and is not marked complete in between. At most two corrections are given per run; a third textual call keeps the reply, fails the run with an actionable error, and logs a warning with the run ID and tool names only. Native Codex and Claude Code receive calls through structured app-server items and MCP requests respectively, so their inline paths parse no text-channel tool envelopes.
 
-The correction is not a fabricated tool receipt or user request. It uses the existing Harness-authored input append (`conversation_input_appends` origin `internal_wake`, receipt `textual_tool_call_correction:<assistant message id>`), committed in the same transaction as the reply. Live, it follows the reply as user-role input; replay, compaction, counting and every OpenAI-compatible translation carry it with the run's input message, and the UI shows it inside that message under its `[Harness runtime correction]` label. Goal and skill evidence treat that span as a Harness notice, not user intent. Its wording does not depend on that position. Fix the provider parser or template for the actual cause; this check only keeps the failure visible and recoverable.
+The correction is not a fabricated tool receipt or user request. The output-limit continuation and step-limit notices of the [run loop](providers.md#run-loop-recovery-and-limits) use the same mechanism with their own receipts. It uses the existing Harness-authored input append (`conversation_input_appends` origin `internal_wake`, receipt `textual_tool_call_correction:<assistant message id>`), committed in the same transaction as the reply. Live, it follows the reply as user-role input; replay, compaction, counting and every OpenAI-compatible translation carry it with the run's input message, and the UI shows it inside that message under its `[Harness runtime correction]` label. Goal and skill evidence treat that span as a Harness notice, not user intent. Its wording does not depend on that position. Fix the provider parser or template for the actual cause; this check only keeps the failure visible and recoverable.
 
 ## Verification
 
@@ -89,7 +91,7 @@ docker compose config --quiet
 git diff --check
 ```
 
-Linux/GCC headers are required for native launcher checks. Run `scripts/test-exec-launcher` from a checkout outside `/tmp` and `/dev/shm`: confined commands may write those trees, so a proof fixture beneath them is forgeable and the script refuses to start. Complete frontend tests require the pinned React packages; missing-module load errors are not passing or skipped assertions. A supplemental TypeScript syntax check does not replace the project’s actual compiler/build.
+Linux/GCC headers are required for native launcher checks. On Linux the server build also compiles the shell deny-rule parser (`scripts/build-bash-parser`, see [Execution](execution.md#deny-rules)) into `artifacts/native/` when its inputs change; the first build needs a C compiler, curl 8.4+ and HTTPS access to the two pinned GitHub archives, which are then cached there. Parser tests use that library and fail, not skip, when it is missing. Run `scripts/test-exec-launcher` from a checkout outside `/tmp` and `/dev/shm`: confined commands may write those trees, so a proof fixture beneath them is forgeable and the script refuses to start. For the same reason its sandbox-policy fixtures (worktree build/plan rules, project scoping, link and `..` refusal, git mode) and the managed-sandbox confinement tests create their layouts inside the checkout; the managed tests skip with that reason in a `/tmp` checkout. Complete frontend tests require the pinned React packages; missing-module load errors are not passing or skipped assertions. A supplemental TypeScript syntax check does not replace the project’s actual compiler/build.
 
 The upload-proxy check requires an existing `nginx` executable (or
 `HARNESS_TEST_NGINX_EXECUTABLE`) and uses ephemeral loopback listeners and an owned
@@ -120,9 +122,23 @@ sudo env HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:local-audit \
 ```
 
 It checks native owner-descriptor isolation, foreground timeout/disconnect/scope
-joins, detached background isolation, duplicate and delayed-request fencing, and
-deliberately killed supervisor quarantine. Destroying that exact test container
+joins, detached background isolation, duplicate and delayed-request fencing,
+worktree build/plan policies (commands, background logs, a terminal, and user
+project terminals with window retention), the
+sandboxed git runner (project setup, worktree commit, plan-mode read-only history,
+subcommand/root admission), and deliberately killed supervisor quarantine. Destroying that exact test container
 is required cleanup; it never treats killing a supervisor as child settlement.
+
+`scripts/test-language-runtime.mjs` uses the same fixture to run the four shipped
+language packs in that image (read-only tools mount, production 2 CPU / 3 GiB limits,
+no network). It needs an installed tools root; the prerequisites and the env-gated
+real-artifact tests are listed in [Language packs](language-packs.md#verification).
+
+The remote-storage integration check (`scripts/test-storage-helper`) mounts real NFS and SMB
+shares from disposable local server containers through a locally built helper image and checks
+git, Landlock and the stalled-share failure contract; see
+[Remote project storage](remote-storage.md#verification) for its prerequisites (root, Docker, the
+host `nfsd` module) and command.
 
 ### Isolated PostgreSQL
 
@@ -165,6 +181,7 @@ npm --prefix web run test:provider-telemetry
 npm --prefix web run test:live-snapshots
 npm --prefix web run test:agent-editor
 npm --prefix web run test:editor-writes
+npm --prefix web run test:coding
 ```
 
 These use the project’s UI smoke harnesses; they do not install browsers automatically or certify a real model’s visual understanding. The native `src/Harness.BrowserRuntime` npm dependencies must also be installed from its own lockfile (`npm --prefix src/Harness.BrowserRuntime ci`); `web` dependency installation alone does not populate that directory. Set `HARNESS_TEST_CHROMIUM_EXECUTABLE` only to an installed compatible executable when needed. Test the relevant live provider’s schema/tokenization/tool/media boundary separately without unbounded exploratory calls or production mutations.

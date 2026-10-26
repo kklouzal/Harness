@@ -626,15 +626,8 @@ internal sealed class ChannelMessageMutationService(
             ? newPrefix + budget.Content[oldPrefix.Length..] : null;
     }
 
-    private static string ProjectContent(string content, SourceMessage source)
-    {
-        if (source.ReplyMessageId is null) return content;
-        var identity = $"Native reply to message {source.ReplyMessageId} " +
-                       $"from user {source.ReplyUserId}";
-        return source.ReplyContent is { } repliedContent
-            ? $"[{identity}]\n{repliedContent}\n\n{content}"
-            : $"[{identity}; quoted content unavailable]\n\n{content}";
-    }
+    private static string ProjectContent(string content, SourceMessage source) =>
+        ChannelInboundContent.Project(content, source.ReplyMessageId, source.ReplyUserId, source.ReplyContent);
 
     private static IReadOnlyList<ChannelAttachmentReference> ProjectAttachments(
         ChannelMessageMutationEnvelope input,

@@ -160,7 +160,8 @@ public sealed class CloakChannelAdapterTests
         var oversizedCommand = JsonSerializer.SerializeToElement(new
         {
             eventKey = "message:m3",
-            kind = "model",
+            kind = "command",
+            commandName = "model",
             conversationKind = "direct",
             scopeId = (string?)null,
             conversationId = "dm",
@@ -545,20 +546,31 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
-    public void CoreIngressContractAcceptsOnlySemanticCommandArguments()
+    public void CoreIngressContractAcceptsOnlyGenericCommandsWithBoundedArguments()
     {
         var command = new ChannelInboundEnvelope(
-            "message:command", "status", "direct", new(null, "dm", null),
-            "user", null, "command", null, null, DateTime.UtcNow);
-        Assert.Equal("status", ChannelInboundContract.Validate(command).Kind);
+            "message:command", "command", "direct", new(null, "dm", null),
+            "user", null, "command", null, null, DateTime.UtcNow, CommandName: "status");
+        Assert.Equal("status", ChannelInboundContract.Validate(command).CommandName);
         Assert.Equal("model-id", ChannelInboundContract.Validate(
-            command with { Kind = "model", Content = "model-id" }).Content);
+            command with { CommandName = "model", Content = "model-id" }).Content);
+        // Whether a command takes an argument is the registry's decision (it answers help).
+        Assert.Equal("unexpected", ChannelInboundContract.Validate(
+            command with { CommandName = "stop", Content = "unexpected" }).Content);
         Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(
-            command with { Kind = "cancel", Content = "unexpected" }));
+            command with { CommandName = "think", Content = " high " }));
         Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(
-            command with { Kind = "think", Content = " high " }));
+            command with { CommandName = "model", Content = new string('x', 501) }));
         Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(
-            command with { Kind = "provider_specific" }));
+            command with { CommandName = null }));
+        foreach (var invalid in new[] { "Status", "-status", "", new string('x', 33), "provider specific" })
+            Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(
+                command with { CommandName = invalid }));
+        foreach (var legacy in new[] { "status", "start_fresh", "cancel", "model", "think", "help", "provider_specific" })
+            Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(
+                command with { Kind = legacy, CommandName = null }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(
+            command with { Kind = "message", Content = "/status" }));
     }
 
     [Fact]
@@ -590,7 +602,7 @@ public sealed class CloakChannelAdapterTests
             "voice");
         Assert.Equal("voice", ChannelInboundContract.Validate(voice).ChannelMode);
         Assert.Throws<ChannelProtocolException>(() =>
-            ChannelInboundContract.Validate(voice with { Kind = "status" }));
+            ChannelInboundContract.Validate(voice with { Kind = "command", CommandName = "status", Content = null }));
         Assert.Throws<ChannelProtocolException>(() =>
             ChannelInboundContract.Validate(voice with
             {

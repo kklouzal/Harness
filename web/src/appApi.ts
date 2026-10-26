@@ -79,6 +79,9 @@ export function createRequestId(crypto: RequestIdCrypto | null | undefined = glo
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
 
+/** A failure's own message (an ApiError carries the server's), or `fallback` for any other rejection. */
+export const failureText = (failure: unknown, fallback: string): string => failure instanceof Error ? failure.message : fallback
+
 export const jsonRequest = (body: unknown, method = 'POST'): RequestInit => ({
   method,
   headers: { 'Content-Type': 'application/json' },

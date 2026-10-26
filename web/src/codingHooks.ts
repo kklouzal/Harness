@@ -1,0 +1,402 @@
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from 'react'
+import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
+import {
+  codingPaths, decodeCodingConversations, decodeCodingState, decodeModeResult, decodeProjects, decodePullRequestOpened,
+  decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageReport, decodeUpstream, runningJobsRefusal,
+  type CodingCheckpoint, type CodingConversationRow, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
+  type PullRequest, type RewindScope, type StorageLocation, type UpstreamView,
+} from './codingApi.ts'
+import { effectiveMode, modeSwitchReducer, observeStorage, type ProjectStorageView, type StorageObservation } from './codingModel.ts'
+import { isStorageOffline } from './remoteStorage.ts'
+import { pollWhileVisible } from './visiblePolling.ts'
+import { retryWhileSettling } from './settlingRetry.ts'
+
+export type Loadable<T> = { status: 'loading' } | { status: 'loaded'; value: T } | { status: 'failed'; error: string }
+
+/**
+ * How often a project whose share is offline (or not yet checked) is read again: the server's
+ * monitor probes every share every ProjectStorage:ProbeIntervalSeconds (10 s) and the storage
+ * read returns that cached status, so polling faster would see nothing new.
+ */
+export const STORAGE_RECOVERY_POLL_MS = 10_000
+
+/**
+ * The owner's projects and the conversations of each expanded project, for the Coding rail and
+ * its dialogs. Reads start only while `enabled` (Coding mode is shown); each project's list read
+ * supersedes (aborts) the previous one for that project.
+ *
+ * `storage` is what is known of each remote project's share (docs/remote-storage.md): a
+ * `503 project_storage_offline` from any coding route (`reportStorageFailure`) or a storage read
+ * marks it; while a share is not online its storage endpoint is read every
+ * {@link STORAGE_RECOVERY_POLL_MS} (only while the page is visible and Coding mode is shown), and
+ * the return to online bumps `recoveries`, which re-reads the conversation list and the views keyed on it.
+ */
+export function useCodingProjects(enabled: boolean) {
+  const [projects, setProjects] = useState<Loadable<CodingProject[]> | null>(null)
+  const [conversations, setConversations] = useState<Record<string, Loadable<CodingConversationRow[]>>>({})
+  const [upstreams, setUpstreams] = useState<Record<string, Loadable<UpstreamView>>>({})
+  const [storage, setStorage] = useState<Record<string, ProjectStorageView>>({})
+  const projectRead = useRef<AbortController | null>(null)
+  const conversationReads = useRef(new Map<string, AbortController>())
+  const upstreamReads = useRef(new Map<string, AbortController>())
+  const storageReads = useRef(new Map<string, { controller: AbortController; refresh: boolean; done: Promise<void> }>())
+  const storagePolls = useRef(new Map<string, AbortController>())
+
+  const reloadProjects = useCallback(() => {
+    projectRead.current?.abort()
+    const controller = new AbortController()
+    projectRead.current = controller
+    setProjects(current => current?.status === 'loaded' ? current : { status: 'loading' })
+    api<unknown>(codingPaths.projects, { signal: controller.signal })
+      .then(value => { if (!controller.signal.aborted) setProjects({ status: 'loaded', value: decodeProjects(value) }) })
+      .catch(failure => {
+        if (!controller.signal.aborted) setProjects({ status: 'failed', error: failureText(failure, 'Projects could not be loaded.') })
+      })
+  }, [])
+
+  const reloadConversations = useCallback((projectId: string) => {
+    conversationReads.current.get(projectId)?.abort()
+    const controller = new AbortController()
+    conversationReads.current.set(projectId, controller)
+    setConversations(current => current[projectId]?.status === 'loaded' ? current : { ...current, [projectId]: { status: 'loading' } })
+    api<unknown>(codingPaths.conversations(projectId), { signal: controller.signal })
+      .then(value => {
+        if (controller.signal.aborted) return
+        setConversations(current => ({ ...current, [projectId]: { status: 'loaded', value: decodeCodingConversations(value, projectId) } }))
+      })
+      .catch(failure => {
+        if (controller.signal.aborted) return
+        setConversations(current => ({ ...current, [projectId]: { status: 'failed', error: failureText(failure, 'Conversations could not be loaded.') } }))
+      })
+      .finally(() => { if (conversationReads.current.get(projectId) === controller) conversationReads.current.delete(projectId) })
+  }, [])
+
+  const reloadUpstream = useCallback((projectId: string) => {
+    upstreamReads.current.get(projectId)?.abort()
+    const controller = new AbortController()
+    upstreamReads.current.set(projectId, controller)
+    api<unknown>(codingPaths.upstream(projectId), { signal: controller.signal })
+      .then(value => { if (!controller.signal.aborted) setUpstreams(current => ({ ...current, [projectId]: { status: 'loaded', value: decodeUpstream(value, projectId) } })) })
+      .catch(failure => {
+        if (!controller.signal.aborted)
+          setUpstreams(current => ({ ...current, [projectId]: { status: 'failed', error: failureText(failure, 'The GitHub upstream could not be read.') } }))
+      })
+      .finally(() => { if (upstreamReads.current.get(projectId) === controller) upstreamReads.current.delete(projectId) })
+  }, [])
+
+  const observe = useCallback((projectId: string, event: StorageObservation) =>
+    setStorage(current => ({ ...current, [projectId]: observeStorage(current[projectId], event) })), [])
+
+  /** A storage read made elsewhere (the settings' Storage tab, a created project) updates the shared state. */
+  const storageObserved = useCallback((projectId: string, location: StorageLocation) => {
+    if (location.kind !== 'local') observe(projectId, { type: 'location', location })
+  }, [observe])
+
+  /**
+   * Reads the share's state; `refresh` (Check now) also asks the server to probe it now (and
+   * schedules a measurement) and is shown as `checking`. A read already in flight is joined, except
+   * that a refresh replaces a plain read.
+   */
+  const checkStorage = useCallback((projectId: string, refresh = false): Promise<void> => {
+    const running = storageReads.current.get(projectId)
+    if (running && (running.refresh || !refresh)) return running.done
+    running?.controller.abort()
+    const controller = new AbortController()
+    if (refresh) observe(projectId, { type: 'checking' })
+    const done = api<unknown>(codingPaths.storage(projectId, refresh), { signal: controller.signal })
+      .then(value => { if (!controller.signal.aborted) storageObserved(projectId, decodeStorageReport(value).location) })
+      .catch(failure => {
+        if (!controller.signal.aborted)
+          observe(projectId, { type: 'read_failed', message: failureText(failure, 'The project storage could not be read.') })
+      })
+      .finally(() => { if (storageReads.current.get(projectId)?.controller === controller) storageReads.current.delete(projectId) })
+    storageReads.current.set(projectId, { controller, refresh, done })
+    return done
+  }, [observe, storageObserved])
+
+  /** True when `failure` is the project's storage refusal (`503 project_storage_offline`), which marks the project offline. */
+  const reportStorageFailure = useCallback((projectId: string, failure: unknown) => {
+    if (!isStorageOffline(failure)) return false
+    observe(projectId, { type: 'refused', message: failure.message })
+    return true
+  }, [observe])
+
+  // Bounded recovery polling: one poller per project whose share is not online, stopped when it
+  // answers, when Coding mode is hidden and on unmount.
+  const waiting = enabled ? Object.entries(storage).filter(([, view]) => view.state !== 'online').map(([id]) => id).sort().join(',') : ''
+  useEffect(() => {
+    const ids = new Set(waiting === '' ? [] : waiting.split(','))
+    for (const [projectId, controller] of storagePolls.current)
+      if (!ids.has(projectId)) { controller.abort(); storagePolls.current.delete(projectId) }
+    for (const projectId of ids) {
+      if (storagePolls.current.has(projectId)) continue
+      const controller = new AbortController()
+      storagePolls.current.set(projectId, controller)
+      pollWhileVisible(() => checkStorage(projectId), () => STORAGE_RECOVERY_POLL_MS, controller.signal)
+    }
+  }, [checkStorage, waiting])
+
+  // A share that answers again: the list's branch counts (unknown while offline) are read again.
+  const recoveries = Object.entries(storage).map(([id, view]) => `${id}:${view.recoveries}`).join(',')
+  const seenRecoveries = useRef(new Map<string, number>())
+  useEffect(() => {
+    for (const [projectId, view] of Object.entries(storage)) {
+      const seen = seenRecoveries.current.get(projectId) ?? 0
+      seenRecoveries.current.set(projectId, view.recoveries)
+      if (view.recoveries > seen && conversations[projectId]) reloadConversations(projectId)
+    }
+    // Only a change of a recovery count re-reads; `storage` and `conversations` change far more often.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [recoveries])
+
+  useEffect(() => {
+    if (enabled && projects === null) reloadProjects()
+  }, [enabled, projects, reloadProjects])
+
+  useEffect(() => () => {
+    projectRead.current?.abort()
+    for (const controller of conversationReads.current.values()) controller.abort()
+    for (const controller of upstreamReads.current.values()) controller.abort()
+    for (const read of storageReads.current.values()) read.controller.abort()
+    for (const controller of storagePolls.current.values()) controller.abort()
+    storageReads.current.clear()
+    storagePolls.current.clear()
+  }, [])
+
+  /** A create or settings save returned the project: show it without a list read. */
+  const upsertProject = useCallback((project: CodingProject) => setProjects(current => {
+    const items = current?.status === 'loaded' ? current.value.filter(item => item.id !== project.id) : []
+    return { status: 'loaded', value: [...items, project].sort((left, right) => left.name.localeCompare(right.name)) }
+  }), [])
+
+  const removeProject = useCallback((projectId: string) => {
+    setProjects(current => current?.status === 'loaded'
+      ? { status: 'loaded', value: current.value.filter(item => item.id !== projectId) } : current)
+    setConversations(({ [projectId]: _removed, ...rest }) => rest)
+    setStorage(({ [projectId]: _removed, ...rest }) => rest)
+  }, [])
+
+  const setUpstream = useCallback((projectId: string, view: UpstreamView) =>
+    setUpstreams(current => ({ ...current, [projectId]: { status: 'loaded', value: view } })), [])
+
+  return useMemo(() => ({ projects, conversations, upstreams, storage, reloadProjects, reloadConversations, reloadUpstream, upsertProject,
+    removeProject, setUpstream, checkStorage, storageObserved, reportStorageFailure }), [checkStorage, conversations, projects,
+    reloadConversations, reloadProjects, reloadUpstream, removeProject, reportStorageFailure, setUpstream, storage, storageObserved,
+    upsertProject, upstreams])
+}
+
+export type CodingProjects = ReturnType<typeof useCodingProjects>
+
+/** How the selected conversation's reads and actions report its project's storage (useCodingProjects). */
+export type CodingStorageReporter = {
+  /** True when `failure` was the storage refusal; the project is then shown offline. */
+  report: (failure: unknown) => boolean
+  /** The git view failed without a status (`gitError`): the storage may be why, so it is read. */
+  suspect: () => void
+}
+
+/**
+ * Live coding state of the selected coding conversation: the SSE snapshot (`snapshot`) plus the
+ * git view (GET .../coding, re-read when the snapshot changes or the project's share answers
+ * again: `storageRecoveries`), its pull request and the user's mode, rewind and pull-request
+ * actions. Every read and action belongs to one conversation: switching aborts reads and ignores
+ * late results.
+ */
+export function useCodingConversation({ conversationId, agentId, snapshot, upstream, storageRecoveries, storage, treeReadable }: {
+  conversationId: string | null
+  agentId: string | null
+  snapshot: CodingSnapshot | null
+  upstream: UpstreamView | null
+  storageRecoveries: number
+  storage: CodingStorageReporter
+  /** False while the project's tree may not be read (codingModel `treeWait`): the branch state is read once it may. */
+  treeReadable: boolean
+}) {
+  const storageRef = useRef(storage)
+  storageRef.current = storage
+  const [state, setState] = useState<{ conversationId: string; value: CodingState | null; error: string | null } | null>(null)
+  const [pullRequest, setPullRequest] = useState<{ conversationId: string; value: PullRequest | null; error: string | null } | null>(null)
+  const [confirmedMode, setConfirmedMode] = useState<{ conversationId: string; mode: CodingMode; revision: number } | null>(null)
+  const [modeSwitch, dispatchModeSwitch] = useReducer(modeSwitchReducer, { status: 'idle' })
+  /** A rewind this tab redid: its banner hides at once, before the snapshot reports it gone. */
+  const [redoneRewindId, setRedoneRewindId] = useState<string | null>(null)
+  const [action, setAction] = useState<{ kind: 'rewind' | 'redo' | 'pull-request'; error: string | null; busy: boolean } | null>(null)
+  /** Bumped after this tab changed the branch (rewind, redo) so panes re-read. */
+  const [revision, setRevision] = useState(0)
+  /** Bumped by Retry after the git view could not be read. */
+  const [stateAttempt, setStateAttempt] = useState(0)
+  const conversationRef = useRef(conversationId)
+  conversationRef.current = conversationId
+  /** Stops a rewind's or redo's settling retries when the conversation changes or the view unmounts. */
+  const settlingRetries = useRef(new AbortController())
+  useEffect(() => {
+    const controller = new AbortController()
+    settlingRetries.current = controller
+    return () => controller.abort()
+  }, [conversationId])
+  const snapshotKey = snapshot
+    ? [snapshot.latestCheckpoint?.id ?? '', snapshot.modeRevision, snapshot.pendingRewind?.rewindId ?? '', snapshot.mainCommit ?? '',
+      snapshot.syncOperation ?? '', snapshot.worktreeState].join('|')
+    : null
+
+  // Conversation switches drop the previous conversation's local state.
+  const [owner, setOwner] = useState(conversationId)
+  if (owner !== conversationId) {
+    setOwner(conversationId)
+    setRedoneRewindId(null)
+    setAction(null)
+    dispatchModeSwitch({ type: 'dismiss' })
+  }
+
+  useEffect(() => {
+    if (!conversationId || snapshotKey === null || !treeReadable) return
+    const controller = new AbortController()
+    // Snapshot frames arrive in bursts while a run works; one read follows the burst.
+    const timer = window.setTimeout(() => {
+      api<unknown>(codingPaths.coding(conversationId), { signal: controller.signal })
+        .then(value => {
+          const decoded = decodeCodingState(value, conversationId)
+          setState({ conversationId, value: decoded, error: null })
+          if (decoded.gitError !== null) storageRef.current.suspect()
+        })
+        .catch(failure => {
+          if (controller.signal.aborted) return
+          storageRef.current.report(failure)
+          setState(current => ({ conversationId, value: current?.conversationId === conversationId ? current.value : null,
+            error: failureText(failure, 'The branch state could not be read.') }))
+        })
+    }, state?.conversationId === conversationId ? 400 : 0)
+    return () => { window.clearTimeout(timer); controller.abort() }
+    // The read follows the snapshot key and the tab's own changes, not every render of `state`.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationId, snapshotKey, revision, storageRecoveries, stateAttempt, treeReadable])
+
+  const upstreamConfigured = upstream?.configured === true
+  const readPullRequest = useCallback(async (id: string, signal: AbortSignal) => {
+    try {
+      const value = decodePullRequestRead(await api<unknown>(codingPaths.pullRequest(id), { signal }), id)
+      if (!signal.aborted) setPullRequest({ conversationId: id, value, error: null })
+    } catch (failure) {
+      if (signal.aborted) return
+      storageRef.current.report(failure)
+      setPullRequest(current => ({ conversationId: id, value: current?.conversationId === id ? current.value : null,
+        error: failureText(failure, 'The pull request could not be read.') }))
+    }
+  }, [])
+
+  // GitHub state changes without a snapshot (review, merge): poll while shown, as the server does.
+  const latestCheckpointId = snapshot?.latestCheckpoint?.id ?? null
+  useEffect(() => {
+    if (!conversationId || !upstreamConfigured) return
+    const controller = new AbortController()
+    pollWhileVisible(() => readPullRequest(conversationId, controller.signal), () => 60_000, controller.signal)
+    return () => controller.abort()
+  }, [conversationId, upstreamConfigured, latestCheckpointId, readPullRequest])
+
+  const snapshotRewind = snapshot?.pendingRewind ?? null
+  const pendingRewind = snapshotRewind && snapshotRewind.rewindId !== redoneRewindId ? snapshotRewind : null
+
+  const confirmed = confirmedMode?.conversationId === conversationId ? confirmedMode : null
+  const shown = snapshot ? effectiveMode(snapshot, confirmed) : null
+  // Identity follows the values, so memoized controls keep their props between snapshot frames.
+  const mode = useMemo(() => shown ? { mode: shown.mode, revision: shown.revision } : null, [shown?.mode, shown?.revision])
+
+  /** True when the server confirmed the switch. */
+  const setMode = useCallback(async (target: CodingMode, cancelRunning = false) => {
+    if (!conversationId || !mode) return false
+    dispatchModeSwitch({ type: 'request', target, cancelRunning })
+    try {
+      const result = decodeModeResult(await api<unknown>(codingPaths.mode(conversationId),
+        jsonRequest({ mode: target, revision: mode.revision, cancelRunning }, 'PUT')))
+      if (conversationRef.current !== conversationId) return false
+      setConfirmedMode({ conversationId, ...result })
+      dispatchModeSwitch({ type: 'succeeded' })
+      return true
+    } catch (failure) {
+      if (conversationRef.current !== conversationId) return false
+      storageRef.current.report(failure)
+      const busy = failure instanceof ApiError && failure.status === 409 ? runningJobsRefusal(failure.details) : null
+      dispatchModeSwitch(busy ? { type: 'running_jobs', ...busy } : { type: 'failed', message: failureText(failure, 'The mode could not be changed.') })
+      return false
+    }
+  }, [conversationId, mode])
+
+  const rewind = useCallback(async (checkpoint: CodingCheckpoint, scope: RewindScope) => {
+    if (!conversationId) return false
+    setAction({ kind: 'rewind', error: null, busy: true })
+    try {
+      // The banner follows the conversation state stream, which the rewind notifies.
+      decodeRewindOutcome(await retryWhileSettling(() => api<unknown>(codingPaths.rewind(conversationId),
+        jsonRequest({ checkpointId: checkpoint.id, scope })), settlingRetries.current.signal), checkpoint.id, scope)
+      if (conversationRef.current !== conversationId) return false
+      setAction(null)
+      setRevision(value => value + 1)
+      return true
+    } catch (failure) {
+      if (conversationRef.current === conversationId) {
+        storageRef.current.report(failure)
+        setAction({ kind: 'rewind', error: failureText(failure, 'The rewind failed.'), busy: false })
+      }
+      return false
+    }
+  }, [conversationId])
+
+  const redo = useCallback(async () => {
+    if (!conversationId) return
+    setAction({ kind: 'redo', error: null, busy: true })
+    try {
+      const redone = decodeRedoOutcome(await retryWhileSettling(() => api<unknown>(codingPaths.redo(conversationId),
+        { method: 'POST' }), settlingRetries.current.signal))
+      if (conversationRef.current !== conversationId) return
+      setRedoneRewindId(redone.rewindId)
+      setAction(null)
+      setRevision(value => value + 1)
+    } catch (failure) {
+      if (conversationRef.current !== conversationId) return
+      storageRef.current.report(failure)
+      setAction({ kind: 'redo', error: failureText(failure, 'Redo failed.'), busy: false })
+    }
+  }, [conversationId])
+
+  const openPullRequest = useCallback(async () => {
+    if (!conversationId || !agentId) return false
+    setAction({ kind: 'pull-request', error: null, busy: true })
+    // The body links back to this conversation through the notification route (App).
+    const conversationUrl = `${window.location.origin}/?agent=${encodeURIComponent(agentId)}&conversation=${encodeURIComponent(conversationId)}#/chat`
+    try {
+      const opened = decodePullRequestOpened(await api<unknown>(codingPaths.pullRequest(conversationId),
+        jsonRequest({ conversationUrl })), conversationId)
+      if (conversationRef.current !== conversationId) return false
+      setPullRequest({ conversationId, value: opened.pullRequest, error: null })
+      setAction(null)
+      return true
+    } catch (failure) {
+      if (conversationRef.current === conversationId) {
+        storageRef.current.report(failure)
+        setAction({ kind: 'pull-request', error: failureText(failure, 'The pull request could not be opened.'), busy: false })
+      }
+      return false
+    }
+  }, [agentId, conversationId])
+
+  const dismissModeSwitch = useCallback(() => dispatchModeSwitch({ type: 'dismiss' }), [])
+  const dismissAction = useCallback(() => setAction(null), [])
+  const retryState = useCallback(() => setStateAttempt(value => value + 1), [])
+  const current = <T extends { conversationId: string }>(value: T | null) => value?.conversationId === conversationId ? value : null
+  return {
+    state: current(state),
+    retryState,
+    pullRequest: current(pullRequest),
+    mode,
+    modeSwitch,
+    dismissModeSwitch,
+    setMode,
+    pendingRewind,
+    action,
+    dismissAction,
+    rewind,
+    redo,
+    openPullRequest,
+    revision,
+  }
+}

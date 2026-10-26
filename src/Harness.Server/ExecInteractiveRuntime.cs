@@ -20,15 +20,18 @@ internal sealed class InteractiveSessionManager(
         int? activeSessionLimit,
         CancellationToken cancellationToken,
         ExecFileFence? fence = null,
-        Func<string>? prepareWorkspace = null)
+        Func<PreparedSandboxRoot>? prepareRoot = null,
+        string retention = InteractiveRetention.Bounded)
     {
         if (arguments.Action == "start")
         {
             if (activeSessionLimit is not int limit
                 || !RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(limit))
                 return Error(null, "Interactive session limit is unavailable.");
+            if (!InteractiveRetention.IsValid(retention))
+                return Error(null, "Interactive output retention is invalid.");
             return await StartAsync(
-                agentId, runId, workspace, arguments, limit, cancellationToken, fence, prepareWorkspace);
+                agentId, runId, workspace, arguments, limit, cancellationToken, fence, prepareRoot, retention);
         }
 
         InteractiveSession? session;
@@ -169,7 +172,8 @@ internal sealed class InteractiveSessionManager(
         int activeSessionLimit,
         CancellationToken cancellationToken,
         ExecFileFence? fence,
-        Func<string>? prepareWorkspace)
+        Func<PreparedSandboxRoot>? prepareRoot,
+        string retention)
     {
         InteractiveSession[] retired;
         string? admissionError = null;
@@ -221,14 +225,15 @@ internal sealed class InteractiveSessionManager(
                 // Preparation belongs to the already registered start. A close
                 // observes its completion before returning, including filesystem
                 // work that has begun but has not created a process yet.
-                workspace = prepareWorkspace?.Invoke() ?? workspace;
+                var prepared = prepareRoot?.Invoke();
+                workspace = prepared?.WorkingDirectory ?? workspace;
                 cancellationToken.ThrowIfCancellationRequested();
                 lock (_gate)
                     if (start!.Closing)
                         return Error(null, "The run closed while its interactive workspace was being prepared; no command was dispatched.");
-                var startInfo = (startInfoFactory ?? ExecSandbox.BuildInteractiveStartInfo)(
-                    workspace, arguments.Command!, rows, columns);
-                ExecTool.ApplyEnvironment(startInfo, workspace);
+                var startInfo = startInfoFactory?.Invoke(workspace, arguments.Command!, rows, columns)
+                    ?? ExecSandbox.BuildInteractiveStartInfo(workspace, arguments.Command!, rows, columns, prepared?.Policy);
+                ExecTool.ApplyEnvironment(startInfo, workspace, prepared?.Policy);
                 startInfo.Environment["TERM"] = "xterm-256color";
                 process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
                 if (!process.Start())
@@ -237,7 +242,8 @@ internal sealed class InteractiveSessionManager(
                     return Error(null, "Interactive command could not be started.");
                 }
                 session = new InteractiveSession(
-                    sessionId, agentId, runId, arguments.Command!, rows, columns, process);
+                    sessionId, agentId, runId, arguments.Command!, rows, columns, process,
+                    retention: retention);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -428,6 +434,10 @@ internal sealed class InteractiveSession : IAsyncDisposable
     private int _rows;
     private int _columns;
     private long _modelOffset;
+    // Window retention (user terminals): offsets stay absolute stream positions; the
+    // buffer holds the newest bytes and _discarded counts the bytes dropped before it.
+    private readonly bool _window;
+    private long _discarded;
 
     internal InteractiveSession(
         Guid sessionId,
@@ -439,8 +449,11 @@ internal sealed class InteractiveSession : IAsyncDisposable
         Process process,
         Stream? controlStream = null,
         TimeSpan? frameWriteTimeout = null,
-        TimeSpan? terminationGracePeriod = null)
+        TimeSpan? terminationGracePeriod = null,
+        string retention = InteractiveRetention.Bounded)
     {
+        if (!InteractiveRetention.IsValid(retention))
+            throw new ArgumentOutOfRangeException(nameof(retention));
         if (frameWriteTimeout is { } writeTimeout && writeTimeout <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(frameWriteTimeout));
         if (terminationGracePeriod is { } gracePeriod && gracePeriod <= TimeSpan.Zero)
@@ -455,6 +468,7 @@ internal sealed class InteractiveSession : IAsyncDisposable
         _controlStream = controlStream ?? process.StandardInput.BaseStream;
         _frameWriteTimeout = frameWriteTimeout ?? DefaultFrameWriteTimeout;
         _terminationGracePeriod = terminationGracePeriod ?? DefaultTerminationGracePeriod;
+        _window = retention == InteractiveRetention.Window;
         StartedAt = DateTime.UtcNow;
     }
 
@@ -463,6 +477,7 @@ internal sealed class InteractiveSession : IAsyncDisposable
     internal Guid RunId { get; }
     internal string Command { get; }
     internal DateTime StartedAt { get; }
+    internal string Retention => _window ? InteractiveRetention.Window : InteractiveRetention.Bounded;
     internal bool IsTerminal
     {
         get { lock (_stateGate) return _status != "running"; }
@@ -525,6 +540,16 @@ internal sealed class InteractiveSession : IAsyncDisposable
                 }
                 await SendFrameAsync(InputOperation, input, cancellationToken);
             }
+            // A window terminal's output is read through explicit offsets (its viewers); its
+            // control replies carry state only, not a copy of output nobody asked for. The reply
+            // is taken at the stream end under the state lock, so output racing the input (an
+            // echo) cannot land in it.
+            if (_window)
+                lock (_stateGate)
+                {
+                    _modelOffset = EndLocked;
+                    return SnapshotLocked(_modelOffset);
+                }
             var result = arguments.Input is null && arguments.InputHex is null
                 ? await ReadAsync(_modelOffset, arguments.WaitSeconds, cancellationToken)
                 : await ReadAfterInputAsync(_modelOffset, arguments.WaitSeconds, cancellationToken);
@@ -633,9 +658,9 @@ internal sealed class InteractiveSession : IAsyncDisposable
             lock (_stateGate)
             {
                 var snapshot = SnapshotLocked(offset);
-                if (_output.Length > observedLength)
+                if (EndLocked > observedLength)
                 {
-                    observedLength = _output.Length;
+                    observedLength = EndLocked;
                     observedOutput = true;
                     lastOutputAt = Stopwatch.GetTimestamp();
                 }
@@ -674,7 +699,7 @@ internal sealed class InteractiveSession : IAsyncDisposable
         {
             return new InteractiveSessionSummary(
                 SessionId, AgentId, RunId, Command, _status, _exitCode,
-                _output.Length, _rows, _columns, StartedAt, _completedAt, _error);
+                EndLocked, _rows, _columns, StartedAt, _completedAt, _error, Retention);
         }
     }
 
@@ -800,6 +825,12 @@ internal sealed class InteractiveSession : IAsyncDisposable
             var exceededNow = false;
             lock (_stateGate)
             {
+                if (_window)
+                {
+                    AppendToWindowLocked(buffer.AsSpan(0, count));
+                    PulseLocked();
+                    continue;
+                }
                 var available = ExecInteractiveTool.MaxSessionOutputBytes - (int)_output.Length;
                 var appended = available > 0;
                 if (appended)
@@ -816,6 +847,27 @@ internal sealed class InteractiveSession : IAsyncDisposable
                     $"Interactive session exceeded the {ExecInteractiveTool.MaxSessionOutputBytes}-byte output limit.");
             }
         }
+    }
+
+    /// <summary>
+    /// Appends to the sliding window. When the buffer would overflow, the oldest bytes are
+    /// dropped down to half the capacity (amortized O(1) copying per byte), and the cut moves
+    /// forward to a UTF-8 lead byte so the retained text starts on a scalar boundary.
+    /// </summary>
+    private void AppendToWindowLocked(ReadOnlySpan<byte> bytes)
+    {
+        var length = (int)_output.Length;
+        if (length + bytes.Length > ExecInteractiveTool.MaxSessionOutputBytes)
+        {
+            var buffer = _output.GetBuffer();
+            var drop = Math.Min(length, length + bytes.Length - ExecInteractiveTool.MaxSessionOutputBytes / 2);
+            while (drop < length && (buffer[drop] & 0xC0) == 0x80) drop++;
+            Buffer.BlockCopy(buffer, drop, buffer, 0, length - drop);
+            _output.SetLength(length - drop);
+            _output.Position = _output.Length;
+            _discarded += drop;
+        }
+        _output.Write(bytes);
     }
 
     private async Task DrainDiagnosticsAsync()
@@ -1075,23 +1127,30 @@ internal sealed class InteractiveSession : IAsyncDisposable
             return SnapshotLocked(offset);
     }
 
+    // The absolute end of the terminal stream (equal to the buffer length without a window).
+    private long EndLocked => _discarded + _output.Length;
+
     private InteractiveResult SnapshotLocked(long offset)
     {
-        if (offset < 0 || offset > _output.Length)
+        var end = EndLocked;
+        if (offset < 0 || offset > end)
             return ErrorResultLocked(offset,
-                $"Output offset {offset} is beyond the current {_output.Length}-byte terminal stream.");
-        var bytes = _output.GetBuffer().AsSpan((int)offset, (int)(_output.Length - offset));
+                $"Output offset {offset} is beyond the current {end}-byte terminal stream.");
+        // A window reader behind the retained bytes resumes at the oldest one; the result's
+        // start offset then exceeds the requested offset, which reports the gap.
+        var start = Math.Max(offset, _discarded);
+        var bytes = _output.GetBuffer().AsSpan((int)(start - _discarded), (int)(end - start));
         var decoded = DecodeBounded(bytes, _status != "running");
-        var nextOffset = offset + decoded.ConsumedBytes;
+        var nextOffset = start + decoded.ConsumedBytes;
         return new InteractiveResult(
             SessionId,
             _status,
             _exitCode,
             decoded.Content,
-            offset,
+            start,
             nextOffset,
-            _output.Length,
-            nextOffset < _output.Length,
+            end,
+            nextOffset < end,
             _rows,
             _columns,
             StartedAt,
@@ -1112,8 +1171,8 @@ internal sealed class InteractiveSession : IAsyncDisposable
         "",
         offset,
         offset,
-        _output.Length,
-        offset < _output.Length,
+        EndLocked,
+        offset < EndLocked,
         _rows,
         _columns,
         StartedAt,
@@ -1123,12 +1182,12 @@ internal sealed class InteractiveSession : IAsyncDisposable
     private bool IsValidOffset(long offset)
     {
         lock (_stateGate)
-            return offset >= 0 && offset <= _output.Length;
+            return offset >= 0 && offset <= EndLocked;
     }
 
     private long OutputLength()
     {
-        lock (_stateGate) return _output.Length;
+        lock (_stateGate) return EndLocked;
     }
 
     private int CurrentRows()
@@ -1222,6 +1281,19 @@ internal sealed class InteractiveSession : IAsyncDisposable
     private sealed record DecodedOutput(string Content, int ConsumedBytes);
 }
 
+/// <summary>
+/// How a PTY retains output. <c>bounded</c> (agent sessions): the first 1 MiB, then the
+/// session ends with <c>output_limit_exceeded</c>, so the model's cursor never loses bytes.
+/// <c>window</c> (user terminals): the newest 512 KiB-1 MiB stay readable at absolute offsets
+/// and older output is dropped; a reader behind the window resumes at its start.
+/// </summary>
+internal static class InteractiveRetention
+{
+    internal const string Bounded = "bounded";
+    internal const string Window = "window";
+    internal static bool IsValid(string? value) => value is Bounded or Window;
+}
+
 internal sealed record InteractiveRuntimeRequest(
     string Action,
     Guid AgentId,
@@ -1236,7 +1308,9 @@ internal sealed record InteractiveRuntimeRequest(
     int? Rows,
     int? Columns,
     int? ActiveSessionLimit,
-    ExecFileFence? FileFence = null);
+    ExecFileFence? FileFence = null,
+    ExecRootDescriptor? Root = null,
+    string? Retention = null);
 
 internal sealed record InteractiveCloseResponse(
     [property: System.Text.Json.Serialization.JsonRequired] int Closed,

@@ -5,20 +5,32 @@ using System.Runtime.InteropServices;
 // publication policy; no descriptor from Synchronize escapes this operation.
 internal static class LinuxDirectoryDurability
 {
-    internal static void Synchronize(string path, string context, bool noFollow = true)
+    // Private metadata directories reject links. A caller can explicitly
+    // follow trusted operator-configured ancestors while confirming them.
+    internal static void Synchronize(string path, string context, bool noFollow = true) =>
+        OnDirectory(path, context, noFollow, Fsync, "sync");
+
+    /// <summary>
+    /// syncfs(2) on the filesystem holding <paramref name="path"/>: makes every file written there
+    /// durable in one call (a staged tree of thousands of files before its publication rename).
+    /// </summary>
+    internal static void SynchronizeFileSystem(string path, string context) =>
+        OnDirectory(path, context, noFollow: true, SyncFileSystem, "filesystem sync");
+
+    // O_DIRECTORY | O_CLOEXEC (| O_NOFOLLOW). A close failure is reported with,
+    // never instead of, the operation's own failure.
+    private static void OnDirectory(string path, string context, bool noFollow, Func<int, int> operation, string name)
     {
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Directory durability requires the supported Linux server.");
-        // Private metadata directories reject links. A caller can explicitly
-        // follow trusted operator-configured ancestors while confirming them.
         var descriptor = OpenDirectory(path, 0x10000 | 0x80000 | (noFollow ? 0x20000 : 0));
         if (descriptor < 0)
             throw new IOException($"{context} could not be opened for durability.", new Win32Exception(Marshal.GetLastPInvokeError()));
         Exception? failure = null;
         try
         {
-            if (Fsync(descriptor) != 0)
-                failure = new IOException($"{context} sync failed.", new Win32Exception(Marshal.GetLastPInvokeError()));
+            if (operation(descriptor) != 0)
+                failure = new IOException($"{context} {name} failed.", new Win32Exception(Marshal.GetLastPInvokeError()));
         }
         finally
         {
@@ -39,6 +51,9 @@ internal static class LinuxDirectoryDurability
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "fsync", SetLastError = true, ExactSpelling = true)]
     private static extern int Fsync(int descriptor);
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "syncfs", SetLastError = true, ExactSpelling = true)]
+    private static extern int SyncFileSystem(int descriptor);
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "close", SetLastError = true, ExactSpelling = true)]
     private static extern int Close(int descriptor);

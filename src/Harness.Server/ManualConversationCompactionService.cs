@@ -132,3 +132,56 @@ internal enum ManualCompactionAdmission { Accepted, Duplicate, Capacity, Stoppin
 
 internal sealed class CompactionFailureSettlementException(Exception primary, Exception settlement)
     : AggregateException("Compaction failed and its required failure settlement could not be confirmed; no write was replayed.", primary, settlement);
+
+internal enum ManualCompactionStartStatus { Accepted, NotFound, ProviderDisabled, Busy, Pending, Duplicate, Capacity, Stopping }
+
+// The owner-checked start of a manual compaction, shared by the HTTP route and /compact.
+internal static class ManualCompactionStart
+{
+    internal static async Task<ManualCompactionStartStatus> StartAsync(
+        string connectionString,
+        ManualConversationCompactionService manualCompaction,
+        Guid ownerUserId,
+        Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.name, p.type, p.base_url, c.selected_model,
+                   p.request_timeout_seconds, p.enabled, p.display_order,
+                   p.embedding_dimensions, p.configuration::text,
+                   EXISTS (SELECT 1 FROM runs WHERE conversation_id=c.id
+                       AND owner_user_id=c.owner_user_id AND status IN ('queued','running')),
+                   EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id=c.id
+                       AND owner_user_id=c.owner_user_id AND trigger_run_id IS NULL AND status='pending')
+            FROM conversations c
+            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            WHERE c.id=@conversation AND c.owner_user_id=@owner;
+            """;
+        ProviderConfig provider;
+        await using (var connection = new Npgsql.NpgsqlConnection(connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new Npgsql.NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("conversation", conversationId);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) return ManualCompactionStartStatus.NotFound;
+            if (!reader.GetBoolean(6)) return ManualCompactionStartStatus.ProviderDisabled;
+            if (reader.GetBoolean(10)) return ManualCompactionStartStatus.Busy;
+            if (reader.GetBoolean(11)) return ManualCompactionStartStatus.Pending;
+            provider = new ProviderConfig(
+                reader.GetGuid(0), ownerUserId, reader.GetString(1), reader.GetString(2),
+                reader.IsDBNull(3) ? null : new Uri(reader.GetString(3)), reader.GetString(4),
+                TimeSpan.FromSeconds(reader.GetInt32(5)), true, reader.GetInt32(7),
+                reader.IsDBNull(8) ? null : reader.GetInt32(8),
+                reader.IsDBNull(9) ? "{}" : reader.GetString(9));
+        }
+        return manualCompaction.TrySchedule(ownerUserId, conversationId, provider) switch
+        {
+            ManualCompactionAdmission.Accepted => ManualCompactionStartStatus.Accepted,
+            ManualCompactionAdmission.Duplicate => ManualCompactionStartStatus.Duplicate,
+            ManualCompactionAdmission.Capacity => ManualCompactionStartStatus.Capacity,
+            _ => ManualCompactionStartStatus.Stopping
+        };
+    }
+}

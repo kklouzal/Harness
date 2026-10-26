@@ -4,7 +4,7 @@
 
 | Measurement | Meaning |
 |---|---|
-| Stored context estimate | Scope-selected durable history plus the eligible goal/retained-skill projection and the runtime-status frames retained in the current window. It excludes the next run's own new status and is not live native-provider occupancy. |
+| Stored context estimate | Scope-selected durable history plus the eligible goal/retained-skill projection and the runtime-status and project-instruction frames retained in the current window. It excludes the next run's own new frames and is not live native-provider occupancy. |
 | Candidate estimate | Current context with the draft included. Its difference includes template-boundary effects, not just draft text tokens. |
 | Provider-reported occupancy | The last current-context measurement actually reported by that provider. It may be unavailable for opaque native history. |
 | Cumulative usage | Work billed/reported across responses; not current occupied context. |
@@ -29,6 +29,28 @@ The block is recorded as a runtime-status frame (never as message content) befor
 Live provider load (TensorFold's server statistics) is never added to the block: the block is persisted and replayed unchanged, so a load reading would be stale at once and gives the model nothing to act on. Operators see it in the System status menu instead.
 
 A compact execution-capacity line in that block reports visible cgroup CPU, memory and PID ceilings from the sidecar. They are shared ceilings, not free resources or a safe concurrency count. The bounded local read is cached for up to 30 seconds and uses a one-second fetch deadline; unsupported/unreadable values remain unknown. It creates no model call.
+
+## Project instructions
+
+Harness delivers the user's project instructions from the agent workspace to every run, including subagent children (they share the workspace) and isolated Cron occurrences. In each directory the instruction file is `AGENTS.md`; `CLAUDE.md` is read only when no `AGENTS.md` entry exists there. An `AGENTS.md` that exists but cannot be delivered (a symlink, a directory, invalid UTF-8, a NUL character, a read failure) does not fall back to `CLAUDE.md`. Reads use the file tools' confinement: beneath the workspace root, no symlinks, regular files only. The root is a parameter of [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs), so a later project worktree can replace the agent workspace.
+
+**Root file.** At run admission Harness reads the workspace root's file and records a typed frame at the run's durable input, before the first request. The frame uses the runtime-status frame window, anchor and retirement rules (above) and always prefixes the user carrier, inside any status. Its header names the source and its authority: the user's project instructions, below the agent's system prompt and Harness rules. The frame is never message content, so it is not copied into history and Harness summarizers never receive it.
+
+- One baseline per context window, replayed unchanged by every later rebuild, tool iteration and run.
+- A later run whose file now reads differently records an *update* frame at its own input carrying the new content in full; earlier frames stay as sent. A removed file records a short update saying the earlier instructions no longer apply. An unchanged file records nothing.
+- The change key is what would be delivered (bounded text, omitted byte count, diagnostic or absence), so edits past the bound are not a change.
+- A changed file is noticed at the next run, or after a context replacement within the run, not between tool iterations of a running request.
+- Adopting a compaction or switching provider/model/effort starts a new window: that run records a fresh baseline at its retained input and the old frames retire. Restarted and resumed work reuses the recorded frame.
+- An unreadable or invalid file produces a short `[Harness project instructions unavailable]` frame naming the reason, never silence.
+- Instructions do not change the system prompt, so continuation fingerprints and the cached prefix are unaffected by edits to the file.
+
+**Nested files.** When `file_read`, `file_edit`, `file_create` or `file_list` succeeds on a path below a subdirectory with its own instruction file (searching from that directory, or the listed directory itself, up to but excluding the root), the result gains a `project_instructions` object: a note on authority and a `files` array of `path`, `applies_to`, `content` (or `error`), `omitted_bytes` when cut and `changed` when it replaces an earlier delivery. The touched file itself is not repeated. Directories that are not the user's project are skipped together with everything below them: any `.git` or `node_modules` directory, any other repository (a directory with its own `.git` file or directory, such as a submodule or nested clone), and any directory the workspace's `.gitignore` files ignore (same supported subset as `file_search`, evaluated from the root down, with the same 256 KiB per file and 4 MiB total bounds), so a vendored package's `AGENTS.md` is never delivered as the user's instructions. An instruction file hidden by a read deny rule is not delivered either. Delivery is recorded per scope and directory against that tool result: the file is due again only when that result no longer renders verbatim (a tool-pair summary replaced it or a compaction covered it) or the file reads differently. Results retained after compaction keep their delivery. A removed nested file is not announced.
+
+**Bounds.** Each file delivers at most 32 KiB of UTF-8 text (32,768 bytes), cut at a code-point boundary, and a stripped byte-order mark is not text. The bound carries a substantial engineering policy whole (about 8–11k tokens at the measured 3–4 bytes per token) while keeping a pathological file from consuming the context. Truncation is explicit: the frame states the omitted byte count and points to `file_read`. Nested text appended to one tool result is also bounded to 32 KiB; files beyond it wait for a later touch.
+
+**Native providers.** Native Codex receives the frame in its user input: in the history of a new thread and in the single input of a resumed one, while the update path keeps the thread. Codex's own working-directory `AGENTS.md` discovery is disabled (`project_doc_max_bytes = 0`) so the content arrives once, with these update semantics. Native Claude Code receives the same user input; its own discovery stays disabled (`--setting-sources=` and an explicit system prompt). Nested results reach both through their Harness tool callbacks. Provider-internal opaque compaction can drop earlier user input that Harness cannot observe; a thread created before this release may also hold Codex's earlier copy of the file once.
+
+**Coding notices.** A coding conversation's mode notice, files-only rewind notes and (on a fork's first turn) where the fork started are a third frame kind (`coding_frames`) at the same anchor and window, recorded after the instruction frame so it wraps it; reload folds the frames in recording order. Plan mode is therefore announced again in every new window (after each compaction). See [Coding projects](coding.md#plan-mode).
 
 ## Automatic maintenance
 
@@ -101,9 +123,37 @@ The byte limit is a transport safety net, not the compaction policy. With exact 
 
 Actual errors remain bounded and content-safe. Snapshot changes, token-count failures and invalid structured responses are separate diagnostics. A successful metadata endpoint is not proof of exact-count support, and a stored deployment log is not an execution of this source’s tests.
 
+## Rewind
+
+A files-and-conversation rewind (a coding conversation's checkpoint rewind; creation, refusal while work runs, file restore and redo belong to the projects module) is pending until the next turn is admitted, so redo stays possible until then. Admission — web, Cloak, channel and command turns all use `ConversationTurnAdmissionService.AdmitInTransactionAsync` — makes it final in the turn's own transaction, under the conversation row lock that rewind creation and redo also take:
+
+- Runs after the target in its execution scope are hidden whole (`runs.transcript_hidden_by`), later run-less messages individually (`messages.transcript_hidden_by`). A target rewound to a tool-group boundary keeps only its prefix (`runs.visible_through_sequence`): its messages, tool rows and reasoning with a greater `run_sequence` are hidden. A point that splits a tool group, lies inside an earlier rewind's hidden part, targets a hidden or active run is a broken invariant and fails the admission.
+- The active compaction rolls back along `parent_compaction_id` to the newest succeeded one whose cutoff is still visible (none if no such one); a rolled-back context reset no longer bounds goal evidence. The native continuation is cleared, so the next native turn starts a fresh thread from the whole visible transcript.
+- As for a context reset, the goal ledger is deleted and `evidence_epoch` advances (a later observation never re-imports a recorded ledger update observed in a hidden or partly hidden turn), which also stales in-flight goal and skill-learning work. `autonomous_epoch` advances as for Stop: pending timers, job-completion and subagent-report wakes and running subagents of the scope lose their authority — including those of still-visible turns. The admitted turn carries the new epoch.
+- Skill deliveries anchored in hidden rows are dropped so the same guidance can be delivered again.
+
+While a rewind is pending, wake turns and scheduled (cron) occurrences of the conversation are held (they would continue the rewound timeline on restored files; a held occurrence runs once the rewind is applied or redone); a due held wake does not make the next user turn wait. A context reset is refused until the rewind is applied or redone. A conversation compaction records its pending row under the conversation lock only if the evidence epoch it loaded is still current, so a rewind applied while it measured refuses it before any summarizer sees the hidden source (and once pending, admission waits for it). Answering a question asked in a hidden turn is refused as stale; applying the rewind also removes such pending questions and their notifications, whichever execution scope's turn applied it.
+
+Hidden rows are never deleted. One predicate (`TranscriptVisibility`) excludes them from every model-facing reader before compaction projection: the run's provider context, context estimates and exact counts, conversation and tool-pair compaction, goal observation, skill learning, memory dreaming (including pages paginated before the rewind: an unfinished dream page with a hidden member fails its currency check before the next chunk is sent (a chunk already in flight is not recorded), and is then invalidated whole like a content change, discarding its uncurated candidates; its visible members are paged again), message recall (`memory_search`, `memory_get`), and the model's `subagent_status` and job lists. The UI and REST/SSE readers return them flagged `rewound` and Chat collapses them. What a rewind does not retract: memory, Wiki pages, curated dream candidates, dream pages that finished all review stages, and skills already derived from hidden turns (explicit, owner-visible state; message index rows stay but are not recalled), messages already delivered to Cloak or other channels, and effects of tools outside the restored files.
+
+### Edit and resend
+
+`POST /api/conversations/{id}/edit-turn` (the web's **Edit** on a user message) returns the conversation to just before one of its turns and sends the edited text as the new turn, in one transaction under the conversation row lock: if the admission is refused, nothing is rewound. The rewind hides the edited turn itself along with everything after it (`PendingConversationRewind.HidesTarget`: the target run is hidden whole, no visible-through point is allowed), so later run-less messages created after that turn's message are hidden too and a compaction cut at or after it rolls back. The admission applies it exactly where it applies a pending rewind, with the same effects listed above. The edited turn must be a settled, visible user turn of the ordinary context. The request is refused while the conversation has an active or queued turn, a running or process-unsettled background command or an unsettled subagent, and while a compaction is pending. The edited text carries no attachments.
+
+- **Coding conversations** restore files first ([Coding projects](coding.md#checkpoints-turn-commits-and-rewinds)), record a files-and-conversation rewind that hides the turn, and let the admission apply it.
+- **Other conversations** have no files to restore and no redo window. Their transcript-only rewind is passed to the admission directly and recorded as applied in `conversation_rewinds` (target, applying run). That row is what `transcript_hidden_by` names.
+
+A retried request (same `requestId`) returns the turn it already admitted without rewinding again.
+
+In Chat, **Edit** appears on each visible turn-opening user message while the conversation is idle (no active or queued turn, no pending compaction, no queued messages). It puts the message text into the composer. A banner then says what sending hides, that a coding conversation's files are restored, and that the original attachments are not sent again. **Rewind & send** submits the edit, and **Cancel edit** restores the previous draft.
+
+### Side questions
+
+`/btw` ([Commands](commands.md#side-questions)) sends the projection the context estimate measures, the next turn's request with the question as its input, and stores nothing in the transcript.
+
 ## Implementation reference
 
-[`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs).
+[`TranscriptVisibility.cs`](../src/Harness.Server/TranscriptVisibility.cs); [`ConversationTurnEdit.cs`](../src/Harness.Server/ConversationTurnEdit.cs); [`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`SideQuestions.cs`](../src/Harness.Server/SideQuestions.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs); [`RuntimeStatusFrames.cs`](../src/Harness.Server/RuntimeStatusFrames.cs); [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)
 

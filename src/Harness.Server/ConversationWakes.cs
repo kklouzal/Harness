@@ -35,7 +35,8 @@ internal sealed record ConversationWakeBoundaryDelivery(
 internal sealed class ConversationWakeStore(
     IConfiguration configuration,
     ConversationWakeSignal wakeSignal,
-    ExecJobSchedulingPolicy? schedulingPolicy = null)
+    ExecJobSchedulingPolicy? schedulingPolicy = null,
+    IPendingConversationRewindSource? pendingRewinds = null)
 {
     internal const int MaximumBatchSize = 16;
     internal const int MaximumContentCharacters = 2_000;
@@ -103,6 +104,8 @@ internal sealed class ConversationWakeStore(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly ExecJobSchedulingPolicy _execScheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
+    private readonly IPendingConversationRewindSource _pendingRewinds =
+        pendingRewinds ?? NoPendingConversationRewindSource.Instance;
 
     internal async Task EnqueueRuntimeEventsAsync(IReadOnlyList<RuntimeLifecycleEvent> items, CancellationToken token)
     {
@@ -552,7 +555,7 @@ internal sealed class ConversationWakeStore(
         await using var command = new NpgsqlCommand("""
             SELECT message.content, octet_length(message.content)::bigint
               + COALESCE((SELECT sum(octet_length(E'\n\n[User steering follow-up]\n' || content))
-                  FROM run_steering_requests WHERE run_id=@run AND disposition='steer'
+                  FROM run_steering_requests WHERE run_id=@run AND disposition IN ('steer','boundary')
                     AND delivery_status='pending'), 0)
               + COALESCE((SELECT sum(octet_length(E'\n\n[Harness event delivered during this turn]\n' || content))
                   FROM conversation_wakes WHERE conversation_id=message.conversation_id
@@ -679,6 +682,11 @@ internal sealed class ConversationWakeStore(
             if (await active.ExecuteScalarAsync(cancellationToken) is true)
                 return null;
         }
+        // A pending files-and-conversation rewind holds autonomous turns: their work
+        // would continue a timeline whose files were restored. The next user turn
+        // applies the rewind and revokes them; a redo releases them.
+        if (await _pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken) is not null)
+            return null;
 
         if (executionScopeId is null)
         {

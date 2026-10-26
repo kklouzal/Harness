@@ -1,3 +1,4 @@
+import type { CodingSnapshot } from './codingApi.ts'
 import type { CurationFailureCount } from './curationRecovery.ts'
 import type { ProviderMetrics } from './providerTelemetry.ts'
 
@@ -107,6 +108,8 @@ export type Agent = {
   ownerUserId: string
   name: string
   systemPrompt: string
+  /** Maximum provider calls per run (deferred-tool providers); null is unlimited. */
+  stepLimit: number | null
 }
 
 export type MemoryWikiPageSummary = {
@@ -235,6 +238,8 @@ export type Message = {
   createdAt: string
   attachments?: Attachment[]
   completionTokens?: number | null
+  /** Hidden by an applied files-and-conversation rewind; shown collapsed. */
+  rewound?: boolean
 }
 
 /** One durable reasoning row. Live snapshots (and servers without content-less listing)
@@ -247,6 +252,7 @@ export type ReasoningMessage = {
   runId: string
   runSequence: number
   createdAt: string
+  rewound?: boolean
 } & ({ content: string; contentBytes?: undefined } | { content?: undefined; contentBytes: number })
 
 export type Run = {
@@ -259,6 +265,8 @@ export type Run = {
   completedAt: string | null
   error: string | null
   goalLedgerError?: string | null
+  /** Why Harness ended the run early beyond its status; absent from older servers. */
+  stopReason?: 'step_limit' | null
   promptTokens: number | null
   completionTokens: number | null
   totalTokens: number | null
@@ -315,6 +323,7 @@ export type ToolExecution = {
   startedAt: string | null
   completedAt: string | null
   question: UserQuestion | null
+  rewound?: boolean
 } & (
   /** Output inline: live snapshots, every non-succeeded row, and recent completions. */
   | { stdout: string; stderr: string; stdoutBytes?: undefined; stderrBytes?: undefined }
@@ -538,4 +547,6 @@ export type ConversationState = {
   compactions: ConversationCompaction[]
   goalLedger: ConversationGoalLedger | null
   coverage?: ConversationLiveCoverage
+  /** Coding conversations only (codingApi.decodeCodingSnapshot). */
+  coding?: CodingSnapshot
 }

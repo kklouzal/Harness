@@ -37,9 +37,17 @@
 | `Embeddings:Dimensions` | `HARNESS_EMBEDDINGS_DIMENSIONS` | exact model output dimensions, integer 1–4096 |
 | `Embeddings:RequestTimeoutSeconds` | `HARNESS_EMBEDDINGS_TIMEOUT_SECONDS` | embedding request timeout, integer 1–900 |
 | `Workspaces:RootPath` | fixed to `/var/lib/harness/workspaces` in Compose | required absolute, non-filesystem-root directory; an operator-configured root symlink is accepted, but UUID-derived agent directories may not be symlinks |
+| `Tools:RootPath` | `/var/lib/harness/tools` (Compose and Kubernetes set it explicitly) | absolute; the server-writable language-pack tools volume, mounted read-only into the execution sidecar at `/opt/harness-tools`. Missing or unwritable, installs are refused and the rest of Harness runs. See [Language packs](language-packs.md). |
 | `WebPush:PublicKey` | `HARNESS_WEB_PUSH_PUBLIC_KEY` | optional URL-safe base64 VAPID P-256 public key; configure all three Web Push values together |
 | `WebPush:PrivateKey` | `HARNESS_WEB_PUSH_PRIVATE_KEY` | matching URL-safe base64 32-byte VAPID private scalar; server-only secret |
 | `WebPush:Subject` | `HARNESS_WEB_PUSH_SUBJECT` | absolute `https:` or `mailto:` VAPID contact URI |
+| `ProjectStorage:HelperSocketPath` | Kubernetes manifest only | absolute path of the [storage-mount helper](remote-storage.md) socket; default `/run/harness-storage/helper.sock`. Without a helper every remote project is offline; local projects are unaffected |
+| `ProjectStorage:HelperTokenPath` | Kubernetes manifest only | absolute path of the helper's control token, re-read after a 401; default `/run/harness-storage/token` |
+| `ProjectStorage:CredentialPath` | Kubernetes manifest only | server-only directory for SMB credentials (one 0600 file per project); default `/var/lib/harness/storage-credentials`; refused inside workspaces or shared control directories |
+| `ProjectStorage:ProbeIntervalSeconds` | direct backend key only | remote-share probe interval, integer 2–300 (default 10); cached availability older than twice this is re-probed on demand |
+| `ProjectStorage:DeniedNetworks` | Kubernetes manifest only | comma-separated CIDRs no project share server may be in, besides the fixed loopback/link-local/unspecified/multicast/broadcast refusals ([Server addresses](remote-storage.md#server-addresses)); default `172.16.64.0/18,10.96.0.0/12` (this cluster's pod and service networks), `none` for no extra networks. Must equal the helper's `HARNESS_STORAGE_DENIED_NETWORKS` |
+| `ProjectStorage:StallAbortSeconds` | direct backend key only | silence after which a remote share is force-detached so blocked operations fail, integer 10–600 (default 30) |
+| `Upstream:CredentialKeyPath` | not in Compose by default | optional absolute path of the server-only key file that encrypts GitHub upstream tokens; see [GitHub upstream](#github-upstream) |
 | `HttpsAutomation:Enabled` | Kubernetes manifest only | opt-in cert-manager/ingress reconciliation; disabled outside a prepared Kubernetes deployment |
 | `HttpsAutomation:ApiBaseUrl` | Kubernetes manifest only | Kubernetes API HTTPS origin; defaults to the in-cluster service |
 | `HttpsAutomation:Namespace` | Kubernetes manifest only | namespace containing Harness and its fixed-name TLS resources; defaults to `harness` |
@@ -158,3 +166,7 @@ the actual subsequent-call activation policy remain unchanged.
 ## Web Search
 
 `WebSearch:StatePath` / `WebSearch__StatePath` selects the server-only credential directory, default `/var/lib/harness/web-search`. The owner saves enablement, key, SafeSearch and locale defaults together through **Settings → Web Search**. This is independent of model-provider and runtime settings and starts disabled. The new persistent volume is not mounted in the execution sidecar. See [Web Search](web-search.md) for storage, deployment, query and quota boundaries.
+
+## GitHub upstream
+
+`Upstream:CredentialKeyPath` / `Upstream__CredentialKeyPath` names a file holding base64 of 32 random bytes (for example `openssl rand -base64 32`). Harness reads it once and uses it to encrypt project upstream tokens (AES-256-GCM) in PostgreSQL; the key never enters the database, the environment of child processes or the execution sidecar. The path must be outside `Workspaces:RootPath` and the execution-control directory, and the file must not be readable by other users; a symbolic link (a Kubernetes Secret mount) is followed. Without it, upstreams still work for public repositories (fetch only), but tokens cannot be saved or used. Replacing the key makes saved tokens unreadable (`credential_key_changed`) until they are entered again; back the key up with the database if tokens should survive a restore. Kubernetes mounts it from the optional `harness-upstream-credential-key` Secret ([runbook](../deploy/kubernetes/README.md#github-upstream-credential-key)); with Compose, bind-mount a private key file read-only into the server service and set the variable. The server needs outbound HTTPS to `github.com` and `api.github.com`. See [GitHub upstream and pull requests](upstream.md).

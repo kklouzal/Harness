@@ -14,6 +14,7 @@ public sealed class ToolAdvertisingTests
             ("exec", "builds", "{\"command\":\"printf ready\"}"),
             ("playwright_page", "web UIs", "{\"action\":\"open\",\"url\":\"https://example.org\"}"),
             ("web_search", "current facts", "{\"query\":\"site:learn.microsoft.com ASP.NET Core\",\"count\":3}"),
+            ("web_fetch", "documentation", "{\"url\":\"https://learn.microsoft.com/dotnet/core/whats-new/dotnet-10/overview\"}"),
             ("exec_interactive", "interactive", "{\"action\":\"start\",\"command\":\"python3 -i\"}"),
             ("exec_status", "output tails", "{\"job_id\":\"" + id + "\",\"wait_seconds\":30}"),
             ("exec_history", "prior failures", "{}"),
@@ -59,13 +60,13 @@ public sealed class ToolAdvertisingTests
     public void EveryCurrentForegroundToolHasExactlyOneSelectionExample()
     {
         Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name), Examples().Select(row => (string)row[0]));
-        Assert.Equal(31, HarnessToolCatalog.All.Count);
+        Assert.Equal(32, HarnessToolCatalog.All.Count);
     }
 
     [Fact]
     public void ChildCatalogOmitsUnsupportedContinuationsAndDescribesItsActualQuestionRecipient()
     {
-        Assert.Equal(26, HarnessToolCatalog.ChildTools.Count);
+        Assert.Equal(27, HarnessToolCatalog.ChildTools.Count);
         var expected = HarnessToolCatalog.All.Where(tool => !SubagentTools.IsKnown(tool.Name) && tool.Name != YieldUntilTool.Name);
         Assert.Equal(expected.Select(tool => tool.Name), HarnessToolCatalog.ChildTools.Select(tool => tool.Name));
         foreach (var child in HarnessToolCatalog.ChildTools)
@@ -146,13 +147,18 @@ public sealed class ToolAdvertisingTests
     }
 
     [Theory]
-    [InlineData(false, false)]
-    [InlineData(true, false)]
-    [InlineData(false, true)]
-    [InlineData(true, true)]
-    public async Task NativeAdapterCarriesEveryDefinitionWithoutSilentDeferredLoading(bool child, bool cloakBound)
+    [InlineData(false, false, false, false)]
+    [InlineData(true, false, false, false)]
+    [InlineData(false, true, false, false)]
+    [InlineData(true, true, false, false)]
+    [InlineData(false, false, true, false)]
+    [InlineData(true, false, true, false)]
+    [InlineData(false, true, true, false)]
+    [InlineData(false, false, false, true)]
+    [InlineData(true, true, true, true)]
+    public async Task NativeAdapterCarriesEveryDefinitionWithoutSilentDeferredLoading(bool child, bool cloakBound, bool coding, bool languageTools)
     {
-        var tools = HarnessToolCatalog.ForConversation(child, cloakBound);
+        var tools = HarnessToolCatalog.ForConversation(child, cloakBound, coding, languageTools);
         var runtime = new CaptureRuntime();
         var adapter = new CodexProviderAdapter(runtime, new("/test/codex", "/test/state", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
@@ -223,6 +229,7 @@ public sealed class ToolAdvertisingTests
     private static bool Parse(string name, string json) => name switch
     {
         "web_search" => WebSearchTool.TryParseArguments(json, out _, out _),
+        "web_fetch" => WebFetchTool.TryParseArguments(json, out _, out _),
         "exec" => ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out _),
         "exec_interactive" => ExecInteractiveTool.TryParseArguments(json, out _, out _),
         "playwright_page" => PlaywrightPageTool.TryParseArguments(json, out _, out _),

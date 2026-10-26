@@ -217,11 +217,13 @@ internal static class PersistentGoalStore
     // A legacy snapshot preserves goals, but proves coverage only while its
     // source hash and evidence epoch still match. Suffix-only snapshots have no
     // cursor and must replay; importing never fabricates accepted evidence.
+    // A rewind deletes the ledger: snapshots observed in turns it hid (wholly or
+    // after a visible-through point) carry hidden evidence and are never imported.
     internal static async Task<(long Revision, GoalLedger? Ledger, GoalLedgerCursor? Cursor)> ReadLegacyAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation,
         Guid scope, long epoch, CancellationToken token)
     {
-        await using var query = new NpgsqlCommand("""
+        await using var query = new NpgsqlCommand($"""
             SELECT gl.revision,gl.ledger::text,gl.observation_cursor::text,
                 (gl.evidence_version=@epoch AND gl.source_content_sha256=sha256(convert_to(m.content,'UTF8'))) IS TRUE
             FROM conversation_goal_ledger_updates gl
@@ -231,6 +233,9 @@ internal static class PersistentGoalStore
             WHERE gl.owner_user_id=@owner AND gl.conversation_id=@conversation
               AND gl.status='succeeded' AND gl.execution_scope_id=@scope
               AND s.context_reset_at IS NULL
+              AND {TranscriptVisibility.MessageSql("m")}
+              AND NOT EXISTS(SELECT 1 FROM runs rewound WHERE rewound.id=gl.run_id
+                  AND (rewound.transcript_hidden_by IS NOT NULL OR rewound.visible_through_sequence IS NOT NULL))
             ORDER BY gl.revision DESC LIMIT 1;
             """, connection, transaction);
         query.Parameters.AddWithValue("owner", owner);

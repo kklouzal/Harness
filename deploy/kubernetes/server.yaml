@@ -7,9 +7,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "637ff27da665"
+    app.kubernetes.io/version: "5846ead4f765"
   annotations:
-    harness.openclaw.dev/source-commit: 637ff27da6651e5bb9f2b1d421eadbcade7e7ff0
+    harness.openclaw.dev/source-commit: 5846ead4f7651e5bb9f2b1d421eadbcade7e7ff0
     harness.openclaw.dev/rebuilt-at: "2026-10-26T00:04:21.070671+00:00"
 spec:
   replicas: 1
@@ -25,16 +25,16 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: server
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "637ff27da665"
+        app.kubernetes.io/version: "5846ead4f765"
       annotations:
-        harness.openclaw.dev/source-commit: 637ff27da6651e5bb9f2b1d421eadbcade7e7ff0
+        harness.openclaw.dev/source-commit: 5846ead4f7651e5bb9f2b1d421eadbcade7e7ff0
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: harness-server
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:637ff27da665
+          image: harness-server:5846ead4f765
           imagePullPolicy: IfNotPresent
           env:
             - name: GoalLedger__Mode
@@ -45,8 +45,11 @@ spec:
             - pipefail
             - -c
             - |
-              chown 1654:1654 /var/lib/harness/workspaces
-              chmod 0750 /var/lib/harness/workspaces
+              # Root-owned, group 1654, sticky (docs/remote-storage.md "Workspace layout"):
+              # the workspace user creates and removes its own entries but cannot rename
+              # the storage helper's root-owned projects directory or mount points.
+              chown 0:1654 /var/lib/harness/workspaces
+              chmod 1770 /var/lib/harness/workspaces
               chown 1654:1654 /var/lib/harness/codex
               chmod 0700 /var/lib/harness/codex
               chown 1654:1654 /var/lib/harness/claude
@@ -55,6 +58,10 @@ spec:
               chmod 0700 /var/lib/harness/channels
               chown 1654:1654 /var/lib/harness/web-search
               chmod 0700 /var/lib/harness/web-search
+              chown 1654:1654 /var/lib/harness/tools
+              chmod 0755 /var/lib/harness/tools
+              chown 1654:1654 /var/lib/harness/storage-credentials
+              chmod 0700 /var/lib/harness/storage-credentials
               chown 0:1654 /run/harness-exec
               chmod 0770 /run/harness-exec
               umask 0027
@@ -97,6 +104,10 @@ spec:
               mountPath: /var/lib/harness/channels
             - name: web-search-state
               mountPath: /var/lib/harness/web-search
+            - name: tools
+              mountPath: /var/lib/harness/tools
+            - name: storage-credentials
+              mountPath: /var/lib/harness/storage-credentials
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
@@ -107,7 +118,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:637ff27da665
+          image: harness-server:5846ead4f765
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
@@ -221,12 +232,26 @@ spec:
               value: "120"
             - name: WebSearch__StatePath
               value: /var/lib/harness/web-search
+            - name: Upstream__CredentialKeyPath
+              value: /var/lib/harness/upstream-key/credential-key
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
+            - name: Tools__RootPath
+              value: /var/lib/harness/tools
             - name: ExecutionRuntime__SocketPath
               value: /run/harness-exec/runtime.sock
             - name: ExecutionRuntime__TokenPath
               value: /run/harness-exec/token
+            - name: ProjectStorage__HelperSocketPath
+              value: /run/harness-storage/helper.sock
+            - name: ProjectStorage__HelperTokenPath
+              value: /run/harness-storage/token
+            - name: ProjectStorage__CredentialPath
+              value: /var/lib/harness/storage-credentials
+            # This cluster's pod (--cluster-cidr) and service (--service-cluster-ip-range) networks;
+            # must equal the storage helper's HARNESS_STORAGE_DENIED_NETWORKS (docs/remote-storage.md).
+            - name: ProjectStorage__DeniedNetworks
+              value: 172.16.64.0/18,10.96.0.0/12
             - name: CODEX_HOME
               value: /var/lib/harness/codex
             - name: Codex__ExecutablePath
@@ -286,8 +311,11 @@ spec:
             seccompProfile:
               type: RuntimeDefault
           volumeMounts:
+            # HostToContainer: project shares the storage-mount helper mounts later beneath
+            # projects/<id> appear here without a Pod restart (docs/remote-storage.md).
             - name: workspaces
               mountPath: /var/lib/harness/workspaces
+              mountPropagation: HostToContainer
             - name: codex-home
               mountPath: /var/lib/harness/codex
             - name: claude-home
@@ -296,18 +324,28 @@ spec:
               mountPath: /var/lib/harness/channels
             - name: web-search-state
               mountPath: /var/lib/harness/web-search
+            - name: tools
+              mountPath: /var/lib/harness/tools
+            - name: storage-credentials
+              mountPath: /var/lib/harness/storage-credentials
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
               mountPath: /run/harness-exec
+            - name: storage-helper-control
+              mountPath: /run/harness-storage
+              readOnly: true
             - name: kubernetes-api-credentials
               mountPath: /var/run/secrets/harness-kubernetes
+              readOnly: true
+            - name: upstream-credential-key
+              mountPath: /var/lib/harness/upstream-key
               readOnly: true
             - name: harness-public-ca
               mountPath: /var/run/harness-ca
               readOnly: true
         - name: exec-runtime
-          image: harness-exec-runtime:637ff27da665
+          image: harness-exec-runtime:5846ead4f765
           imagePullPolicy: IfNotPresent
           env:
             - name: GoalLedger__Mode
@@ -373,6 +411,11 @@ spec:
           volumeMounts:
             - name: workspaces
               mountPath: /workspaces
+              mountPropagation: HostToContainer
+            # Language packs; /opt is read/execute inside the command sandbox.
+            - name: tools
+              mountPath: /opt/harness-tools
+              readOnly: true
             - name: exec-control
               mountPath: /run/harness-exec
             - name: execution-temporary-files
@@ -399,6 +442,25 @@ spec:
         - name: web-search-state
           persistentVolumeClaim:
             claimName: harness-web-search-state
+        - name: tools
+          persistentVolumeClaim:
+            claimName: harness-tools
+        - name: storage-credentials
+          persistentVolumeClaim:
+            claimName: harness-storage-credentials
+        # Socket and token of the storage-mount helper DaemonSet on this node
+        # (storage-helper.yaml). Read-only here: connecting needs no write access.
+        - name: storage-helper-control
+          hostPath:
+            path: /run/harness-storage
+            type: DirectoryOrCreate
+        # Server-only key that encrypts GitHub upstream tokens in PostgreSQL
+        # (docs/upstream.md). Optional: without it only public fetches work.
+        - name: upstream-credential-key
+          secret:
+            secretName: harness-upstream-credential-key
+            optional: true
+            defaultMode: 288
         - name: temporary-files
           emptyDir:
             medium: Memory

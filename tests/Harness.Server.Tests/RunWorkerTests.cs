@@ -1029,7 +1029,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal(
                     new[]
                     {
-                        "exec", "playwright_page", "web_search", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                        "exec", "playwright_page", "web_search", "web_fetch", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                         "context_status", "context_compact",
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
                         "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
@@ -1371,17 +1371,23 @@ public sealed partial class RunWorkerPostgreSqlTests
             { Timeout = Timeout.InfiniteTimeSpan };
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
+            // No stream byte arrives, so the timeout is retried once (without a real
+            // backoff wait here) before the run fails as a timeout.
+            var retryDelays = new RetryDelayTimeProvider();
             var started = DateTime.UtcNow;
-            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            var timeout = await Assert.ThrowsAsync<RunWorker.ProviderCallTimeoutException>(() =>
                 ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
                     new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromMilliseconds(100)),
                     Workspace(fixture),
                     client,
                     claim,
-                    providerContextService: CreateProviderContextService()));
+                    providerContextService: CreateProviderContextService(),
+                    timeProvider: retryDelays));
 
             Assert.True(DateTime.UtcNow - started < TimeSpan.FromSeconds(5));
+            Assert.Equal(2, timeout.Attempts);
+            Assert.Single(retryDelays.Delays);
             Assert.Equal(Timeout.InfiniteTimeSpan, client.Timeout);
         }
         finally
@@ -1570,6 +1576,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             }));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
 
+            // Every reply stops at the output limit: the text is continued at most
+            // twice (OutputLimitContinuation), then the third cut fails the run.
+            const int calls = 1 + OutputLimitContinuation.MaxRecoveriesPerRun;
             var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
                 ExecuteClaimedRunAsync(
                     fixture.ConnectionString,
@@ -1606,23 +1615,30 @@ public sealed partial class RunWorkerPostgreSqlTests
             while (await reader.ReadAsync())
                 transcript.Add((reader.GetString(0), reader.GetInt32(1), reader.GetString(2)));
 
+            // Each stopped reply is saved exactly once, in order; nothing else is invented.
             Assert.Equal(
-                [("reasoning", 1, "unfinished thought"), ("message", 2, "unfinished answer")],
+                Enumerable.Range(0, calls).SelectMany(call => new[]
+                    { ("reasoning", 1 + 2 * call, "unfinished thought"), ("message", 2 + 2 * call, "unfinished answer") }),
                 transcript);
             Assert.True(await reader.NextResultAsync());
-            Assert.True(await reader.ReadAsync());
-            Assert.True(reader.IsDBNull(0));
-            Assert.True(reader.IsDBNull(1));
+            var completionTokens = new List<(long?, long?)>();
+            while (await reader.ReadAsync())
+                completionTokens.Add((reader.IsDBNull(0) ? null : reader.GetInt64(0), reader.IsDBNull(1) ? null : reader.GetInt64(1)));
+            // Continued replies carry their call's usage; the final failed part has none of its own.
+            Assert.Equal(calls, completionTokens.Count);
+            Assert.Equal(1, completionTokens.Count(tokens => tokens == (null, null)));
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
             Assert.Equal(
-                ["First user", "Earlier assistant", "Second user", "unfinished answer"],
+                new[] { "First user", "Earlier assistant",
+                    "Second user\n\n" + OutputLimitContinuation.Notice + "\n\n" + OutputLimitContinuation.Notice }
+                    .Concat(Enumerable.Repeat("unfinished answer", calls)),
                 state.Messages);
-            Assert.Equal(2, state.AssistantCount);
+            Assert.Equal(1 + calls, state.AssistantCount);
             Assert.Equal(fixture.RunId, state.PersistedAssistantRunId);
-            Assert.Equal((12L, 4096L, 4108L),
+            Assert.Equal((12L * calls, 4096L * calls, 4108L * calls),
                 (state.PromptTokens, state.CompletionTokens, state.TotalTokens));
-            Assert.Equal(3L, state.CachedPromptTokens);
+            Assert.Equal(3L * calls, state.CachedPromptTokens);
             Assert.Equal(
                 "llama.cpp exhausted its completion-token budget (finish_reason 'length'); partial output was saved.",
                 await ReadRunError(fixture.ConnectionString, fixture.RunId));
@@ -1799,7 +1815,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var tools = body.RootElement.GetProperty("tools").EnumerateArray().ToArray();
             Assert.Equal(new[]
             {
-                "exec", "playwright_page", "web_search", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                "exec", "playwright_page", "web_search", "web_fetch", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
@@ -2066,12 +2082,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                     runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64)));
             await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, RunWorker.FailureText(failure));
 
+            // The cut text is continued twice before the third cut fails the run; usage is
+            // the sum of the reported calls, never invented when a call reported none.
+            const int calls = 1 + OutputLimitContinuation.MaxRecoveriesPerRun;
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
             Assert.Contains("partial", state.Messages);
-            Assert.Equal(reportedUsage ? 100L : null, state.PromptTokens);
-            Assert.Equal(reportedUsage ? 10L : null, state.CompletionTokens);
-            Assert.Equal(reportedUsage ? 40L : null, state.CachedPromptTokens);
+            Assert.Equal(reportedUsage ? 100L * calls : null, state.PromptTokens);
+            Assert.Equal(reportedUsage ? 10L * calls : null, state.CompletionTokens);
+            Assert.Equal(reportedUsage ? 40L * calls : null, state.CachedPromptTokens);
             var metrics = (await ReadWorkerProviderMetricsAsync(fixture))!;
             Assert.Equal(failure.ProviderMetrics, metrics);
             Assert.Equal(50, metrics.InputProcessingMilliseconds);
@@ -2512,7 +2531,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var wake = new ExecJobWakeSignal();
             var store = new ExecJobStore(
                 PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-                Workspace(fixture), wake, broadcaster, cancellations);
+                Workspace(fixture).AgentRoots(), wake, broadcaster, cancellations);
             using var client = new HttpClient(new StubHandler(async request =>
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
@@ -5248,7 +5267,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var wake = new ExecJobWakeSignal();
             var store = new ExecJobStore(
                 PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-                workspaceSettings, wake, broadcaster, cancellations);
+                workspaceSettings.AgentRoots(), wake, broadcaster, cancellations);
             using var client = new HttpClient(new StubHandler(async request =>
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
@@ -6556,7 +6575,10 @@ public sealed partial class RunWorkerPostgreSqlTests
         ConversationWakeStore? conversationWakeStore = null,
         AssistantAttachmentService? assistantAttachments = null,
         ICloakToolService? cloakTools = null,
-        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null)
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null,
+        ToolCallPolicyChain? toolPolicy = null,
+        ExecutionRootResolver? executionRoots = null,
+        CodingRunHooks? coding = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -6599,7 +6621,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider,
             conversationWakeStore: conversationWakeStore,
             assistantAttachments: assistantAttachments, cloakTools: cloakTools,
-            voiceOutboxWakeSignal: voiceOutboxWakeSignal);
+            voiceOutboxWakeSignal: voiceOutboxWakeSignal, toolPolicy: toolPolicy, executionRoots: executionRoots,
+            coding: coding);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
@@ -6612,7 +6635,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         public List<(Guid AgentId, Guid ConversationId, PlaywrightPageTool.Arguments Arguments)> PlaywrightCalls { get; } = [];
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
-            Guid agentId,
+            ExecRootDescriptor root,
             Guid runId,
             string command,
             TimeSpan timeout,
@@ -6620,22 +6643,22 @@ public sealed partial class RunWorkerPostgreSqlTests
             CancellationToken cancellationToken)
         {
             CallCount++;
-            AgentId = agentId;
+            AgentId = root.AgentId;
             if (ExecutionOverride is not null) return ExecutionOverride(cancellationToken);
             return ExecTool.ExecuteAsync(
                 command,
-                workspaces.EnsureAgentWorkspace(agentId),
+                workspaces.EnsureAgentWorkspace(root.AgentId),
                 timeout,
                 cancellationToken,
                 executionId);
         }
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
-            Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
             int? activeSessionLimit,
             CancellationToken cancellationToken)
         {
-            InteractiveCalls.Add((agentId, runId, arguments, activeSessionLimit));
+            InteractiveCalls.Add((root.AgentId, runId, arguments, activeSessionLimit));
             return Task.FromResult(arguments.Action == "start"
                 ? new InteractiveResult(
                     InteractiveSessionId, "running", null, "prompt> ", 0, 8, 8, false,
@@ -6676,11 +6699,11 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal List<(ExecInteractiveTool.Arguments Arguments, int? ActiveSessionLimit)> Calls { get; } = [];
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
-            Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId,
+            ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
-            Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
             int? activeSessionLimit,
             CancellationToken cancellationToken)
         {

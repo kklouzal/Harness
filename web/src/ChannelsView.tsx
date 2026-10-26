@@ -9,16 +9,19 @@ import {
   decodeChannelBindings,
   decodeChannelConversationRotation,
   decodeChannelPlugins,
+  decodeChannelProjects,
   decodeChannelRuntime,
   decodeChannelVoiceSession,
   formatAllowedUsers,
   parseAllowedUsers,
   pluginSupportsInboundKind,
+  projectBindingDefaults,
   type ChannelAccount,
   type ChannelBinding,
   type ChannelBindingFieldPresentation,
   type ChannelConfigurationField,
   type ChannelPluginDescriptor,
+  type ChannelProjectOption,
   type ChannelRuntime,
   type ChannelVoiceSession,
 } from './channelManagement.ts'
@@ -72,6 +75,8 @@ type BindingDraft = {
   reasoningEffort: string | null
   showThinking: boolean
   showTokenUsage: boolean
+  projectId: string
+  attachDiff: boolean
   allowedUsers: string
   enabled: boolean
 }
@@ -109,6 +114,8 @@ const emptyBinding = (
     reasoningEffort: null,
     showThinking: true,
     showTokenUsage: true,
+    projectId: '',
+    attachDiff: false,
     allowedUsers: '',
     enabled: true,
   }
@@ -159,6 +166,19 @@ const configurationPayload = (
       entries.push([field.key, field.kind === 'integer' ? Number(value) : value])
   }
   return Object.fromEntries(entries)
+}
+
+/**
+ * Focuses `target()` in the next frame (after the form it names has rendered) unless focus moved
+ * since this was asked: a person (or assistive technology) already typing elsewhere keeps their
+ * place instead of having keystrokes land in the field this deferred call picks.
+ */
+function focusNextFrame(target: () => HTMLElement | null | undefined) {
+  const from = document.activeElement
+  window.requestAnimationFrame(() => {
+    const current = document.activeElement
+    if (current === from || current === null || current === document.body) target()?.focus()
+  })
 }
 
 const credentialPayload = (
@@ -239,6 +259,8 @@ export function ChannelSettings({
   const [plugins, setPlugins] = useState<ChannelPluginDescriptor[]>([])
   const [accounts, setAccounts] = useState<ChannelAccount[]>([])
   const [bindings, setBindings] = useState<ChannelBinding[]>([])
+  const [projects, setProjects] = useState<ChannelProjectOption[]>([])
+  const [projectsError, setProjectsError] = useState<string | null>(null)
   const [selectedBindingId, setSelectedBindingId] = useState<string | null>(null)
   const [bindingQuery, setBindingQuery] = useState('')
   const [pendingNewBinding, setPendingNewBinding] = useState(false)
@@ -306,15 +328,23 @@ export function ChannelSettings({
     setError(null)
     try {
       const init = signal ? { signal } : undefined
-      const [pluginValue, accountValue, bindingValue] = await Promise.all([
+      // Coding projects only feed the binding Project picker: their failure must not take
+      // down channel management, so they load beside the channel records and fail alone.
+      const projectLoad = request<unknown>('/api/projects', init).then(
+        (value) => ({ projects: decodeChannelProjects(value), error: null }),
+        (failure: unknown) => ({ projects: null, error: failure instanceof Error ? failure.message : 'Projects could not be loaded.' }))
+      const [pluginValue, accountValue, bindingValue, projectResult] = await Promise.all([
         request<unknown>('/api/channel-plugins', init),
         request<unknown>('/api/channel-accounts', init),
         request<unknown>('/api/channel-bindings', init),
+        projectLoad,
       ])
       if (!isCurrent()) return
       const nextPlugins = decodeChannelPlugins(pluginValue)
       const nextAccounts = decodeChannelAccounts(accountValue)
       const nextBindings = decodeChannelBindings(bindingValue)
+      if (projectResult.projects) setProjects(projectResult.projects)
+      setProjectsError(projectResult.error)
       setPlugins(nextPlugins)
       setAccounts((current) => {
         const byId = new Map(current.map((account) => [account.id, account]))
@@ -627,10 +657,8 @@ export function ChannelSettings({
       if (consumeSubmittedDraft()) {
         if (accountsActiveRef.current) setSelectedAccountId(created.id)
         const focusGeneration = accountDraftGenerationRef.current
-        window.requestAnimationFrame(() => {
-          if (accountsActiveRef.current && accountDraftGenerationRef.current === focusGeneration)
-            document.getElementById('channel-account-toggle')?.focus()
-        })
+        focusNextFrame(() => accountsActiveRef.current && accountDraftGenerationRef.current === focusGeneration
+          ? document.getElementById('channel-account-toggle') : null)
       } else retainedNewerDraft = true
     }, draftPlugin.capabilityNames.includes('authentication')
       ? 'Channel account created. Configure authentication before enabling it.'
@@ -719,7 +747,7 @@ export function ChannelSettings({
       channelMode: startsAsVoice ? 'voice' : 'text',
     })
     setShowBindingForm(true)
-    window.requestAnimationFrame(() => document.getElementById('channel-binding-name')?.focus())
+    focusNextFrame(() => document.getElementById('channel-binding-name'))
   }
 
   function openEditBinding(binding: ChannelBinding) {
@@ -745,11 +773,13 @@ export function ChannelSettings({
       reasoningEffort: binding.reasoningEffort,
       showThinking: binding.showThinking,
       showTokenUsage: binding.showTokenUsage,
+      projectId: binding.projectId ?? '',
+      attachDiff: binding.attachDiff,
       allowedUsers: formatAllowedUsers(binding.allowedUsers),
       enabled: binding.enabled,
     })
     setShowBindingForm(true)
-    window.requestAnimationFrame(() => document.getElementById('channel-binding-name')?.focus())
+    focusNextFrame(() => document.getElementById('channel-binding-name'))
   }
 
   function closeBindingForm() {
@@ -760,9 +790,7 @@ export function ChannelSettings({
     setShowBindingForm(false)
     setBindingEditRevision(null)
     setSelectedBindingId((current) => current ?? bindings[0]?.id ?? null)
-    window.requestAnimationFrame(() => {
-      if (returnFocus?.isConnected) returnFocus.focus()
-    })
+    focusNextFrame(() => returnFocus?.isConnected ? returnFocus : null)
   }
 
   function setBindingConversationKind(conversationKind: 'direct' | 'group') {
@@ -803,6 +831,16 @@ export function ChannelSettings({
       providerId: provider.id,
       model: provider.model,
       reasoningEffort: null,
+    })
+  }
+
+  function setBindingProject(projectId: string) {
+    const project = projects.find((item) => item.id === projectId)
+    setBindingDraft({
+      ...bindingDraft,
+      projectId,
+      attachDiff: project !== undefined && bindingDraft.attachDiff,
+      ...(project ? projectBindingDefaults(project, agents.map((agent) => agent.id), eligibleProviders) : {}),
     })
   }
 
@@ -854,6 +892,9 @@ export function ChannelSettings({
         showThinking: bindingDraft.showThinking,
         showTokenUsage: bindingDraft.showTokenUsage,
         requireAgentName: bindingDraft.channelMode === 'voice' && bindingDraft.requireAgentName,
+        // Coding bindings are text channels or forums; a voice binding never targets a project.
+        projectId: bindingDraft.channelMode === 'text' && bindingDraft.projectId || null,
+        attachDiff: bindingDraft.channelMode === 'text' && Boolean(bindingDraft.projectId) && bindingDraft.attachDiff,
         expectedRevision: editing?.revision ?? null,
       }
       const validateSavedBinding = (value: unknown) => {
@@ -960,9 +1001,7 @@ export function ChannelSettings({
   const toggleAccountForm = () => {
     const opening = !showAccountForm
     setShowAccountForm(opening)
-    window.requestAnimationFrame(() => document.getElementById(opening
-      ? 'channel-account-name'
-      : 'channel-account-toggle')?.focus())
+    focusNextFrame(() => document.getElementById(opening ? 'channel-account-name' : 'channel-account-toggle'))
   }
 
   const accountRail = <>
@@ -1041,19 +1080,19 @@ export function ChannelSettings({
   const query = bindingQuery.trim().toLocaleLowerCase()
   const filteredBindings = bindings.filter((binding) => {
     return !query || [binding.displayName, binding.accountName, binding.agentName, binding.nativeConversationId,
-      binding.nativeScopeId ?? '', binding.channelType, binding.channelMode].some((value) => value.toLocaleLowerCase().includes(query))
+      binding.nativeScopeId ?? '', binding.channelType, binding.channelMode, binding.projectName ?? ''].some((value) => value.toLocaleLowerCase().includes(query))
   })
   const bindingRail = <>
     <button aria-label="Add binding" className="rail-action" disabled={mutation || accounts.length === 0 || agents.length === 0}
       onClick={openNewBinding} type="button"><span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add binding</strong><small>Connect a channel to an agent</small></span></button>
     <div className="binding-directory-search"><label htmlFor="binding-search">Find a binding</label>
-      <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, account, agent or channel" /></div>
+      <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, account, agent, project or channel" /></div>
     <div className={workspaceClasses.list} aria-label="Channel bindings" aria-busy={loading}>
       {loading && bindings.length === 0 && <p className="muted" role="status">Loading bindings…</p>}
       {filteredBindings.map((binding) => <button key={binding.id} type="button" className={workspaceClasses.row}
         disabled={mutation} aria-current={binding.id === selectedBindingId ? 'true' : undefined} onClick={() => selectBinding(binding)}>
-        <span><strong>{binding.displayName}</strong><small>{plugins.find((plugin) => plugin.type === binding.channelType)?.displayName ?? binding.channelType} · {binding.channelMode === 'voice' ? 'Voice' : binding.routingMode === 'subconversation' ? 'Forum' : 'Text'} · {binding.agentName}</small><small>{binding.accountName}</small></span>
+        <span><strong>{binding.displayName}</strong><small>{plugins.find((plugin) => plugin.type === binding.channelType)?.displayName ?? binding.channelType} · {binding.channelMode === 'voice' ? 'Voice' : binding.routingMode === 'subconversation' ? 'Forum' : 'Text'} · {binding.agentName}{binding.projectName ? ` · ${binding.projectName}` : ''}</small><small>{binding.accountName}</small></span>
         <span className={`status-chip ${binding.enabled && binding.nativeAvailable ? 'reachable' : 'unavailable'}`}>{binding.enabled ? binding.nativeAvailable ? 'Enabled' : 'Unavailable' : 'Disabled'}</span>
       </button>)}
       {!loading && filteredBindings.length === 0 && <p className="muted">{bindingQuery ? 'No matching bindings.' : 'No bindings yet. Add one to get started.'}</p>}
@@ -1135,6 +1174,7 @@ export function ChannelSettings({
                 setSelectedAccountId(event.target.value)
               }}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
               <label><span>{bindingFieldLabel(bindingPresentation.displayName)}</span><input aria-describedby="channel-binding-name-help" aria-label={bindingFieldLabel(bindingPresentation.displayName)} id="channel-binding-name" maxLength={200} placeholder={bindingPresentation.displayName.placeholder ?? undefined} required={bindingPresentation.displayName.required} value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value })} /><small id="channel-binding-name-help">{bindingPresentation.displayName.helpText}</small></label>
+              {bindingDraft.channelMode === 'text' && <label><span>Project</span><select aria-describedby="channel-binding-project-help" aria-label="Project" value={bindingDraft.projectId} onChange={(event) => setBindingProject(event.target.value)}><option value="">No project (conversation binding)</option>{bindingDraft.projectId && !projects.some((project) => project.id === bindingDraft.projectId) && <option value={bindingDraft.projectId}>{bindings.find((binding) => binding.id === editingBindingId)?.projectName ?? 'Saved project'} (unavailable)</option>}{projects.map((project) => <option disabled={!project.ready} key={project.id} value={project.id}>{project.name}{project.ready ? '' : ' (being created)'}</option>)}</select><small id="channel-binding-project-help">{projectsError ? `Projects could not be loaded (${projectsError}); the list may be incomplete. ` : ''}{bindingDraft.projectId ? bindingDraft.routingMode === 'subconversation' ? 'Coding binding: each forum post is a coding conversation of this project with its own branch and worktree. Allowed users can use /plan, /build, /undo and /pr.' : 'Coding binding: the channel is one coding conversation of this project on its own branch; /new starts a fresh branch from the default branch. Allowed users can use /plan, /build, /undo and /pr.' : 'Choose a project to make this a coding binding. Changing the project later starts fresh conversations; earlier branches are kept.'}</small></label>}
               <label><span>Agent</span><select aria-describedby="channel-binding-agent-help" aria-label="Agent" required value={bindingDraft.agentId} onChange={(event) => setBindingDraft({ ...bindingDraft, agentId: event.target.value })}>{agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}</select><small id="channel-binding-agent-help">Changing this later starts a fresh canonical conversation for the new agent.</small></label>
               <label><span>Provider</span><select aria-describedby={providerCatalogError ? 'channel-binding-provider-help channel-binding-provider-error' : 'channel-binding-provider-help'} aria-invalid={Boolean(providerCatalogError)} aria-label="Provider" required value={bindingDraft.providerId} onChange={(event) => setBindingProvider(event.target.value)}>{!eligibleProviders.some((provider) => provider.id === bindingDraft.providerId) && bindingDraft.providerId && <option value={bindingDraft.providerId}>{providers.find((provider) => provider.id === bindingDraft.providerId)?.name ?? 'Saved provider'} (unavailable)</option>}{eligibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select><small id="channel-binding-provider-help">{bindingDraft.routingMode === 'subconversation' ? 'Default provider for newly observed sub-conversations. Existing child conversations keep their own selection.' : 'The canonical Harness conversation owns this selection.'}</small></label>
               <label><span>Model</span><select aria-describedby={providerCatalogError ? 'channel-binding-model-help channel-binding-provider-error' : 'channel-binding-model-help'} aria-invalid={Boolean(providerCatalogError)} aria-label="Model" disabled={providerCatalogLoading || providerCatalog?.availability !== 'available'} required value={bindingDraft.model} onChange={(event) => setBindingModel(event.target.value)}>{bindingDraft.model && !selectedProviderModel && <option value={bindingDraft.model}>{bindingDraft.model}{providerCatalogLoading ? ' (loading…)' : ' (unavailable)'}</option>}{providerCatalog?.availability === 'available' && providerCatalog.models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}</select><small id="channel-binding-model-help">Model availability is verified with the selected provider.</small></label>
@@ -1158,6 +1198,7 @@ export function ChannelSettings({
                 <label className="checkbox-label"><input aria-describedby="channel-binding-thinking-embed-help" aria-label="Thinking embed" checked={bindingDraft.showThinking} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showThinking: event.target.checked })} /><span>Thinking embed<small id="channel-binding-thinking-embed-help">Include the agent’s thinking excerpt in rich responses. Canonical reasoning remains stored when this is off.</small></span></label>
                 <label className="checkbox-label"><input aria-describedby="channel-binding-usage-embed-help" aria-label="Token usage embed" checked={bindingDraft.showTokenUsage} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, showTokenUsage: event.target.checked })} /><span>Token usage embed<small id="channel-binding-usage-embed-help">Include context and token utilization at the bottom of rich responses.</small></span></label>
               </>}
+              {bindingDraft.channelMode === 'text' && bindingDraft.projectId && <label className="checkbox-label"><input aria-describedby="channel-binding-diff-help" aria-label="Attach diff" checked={bindingDraft.attachDiff} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, attachDiff: event.target.checked })} /><span>Attach diff<small id="channel-binding-diff-help">Replies after a turn that changed files always end with a short change summary. With this on they also carry the turn’s patch as a .diff file (cut at 256 KiB).</small></span></label>}
               <label className="checkbox-label"><input checked={bindingDraft.enabled} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, enabled: event.target.checked })} /><span>Binding enabled</span></label>
               <div className={workspaceClasses.toolbar}><button disabled={!canBind || mutation || bindingWriteUnconfirmed || supportedKinds.length === 0 || providerCatalogLoading || !providerSelectionReady} type="submit">{editingBindingId ? 'Save binding' : 'Create binding'}</button><button onClick={closeBindingForm} type="button">Cancel</button></div>
             </form>}
@@ -1172,7 +1213,7 @@ export function ChannelSettings({
                 ].filter(Boolean).join(' · ')
                 return <article className="channel-binding" key={binding.id}>
                   <div><strong>{binding.displayName}</strong><small>{binding.channelMode === 'voice' ? 'Voice channel' : binding.routingMode === 'subconversation' ? kind?.subconversations?.label ?? 'One conversation per sub-conversation' : binding.conversationKind === 'group' ? 'Text channel — one conversation' : kind?.label ?? binding.conversationKind} · {binding.agentName} · {binding.enabled ? binding.nativeAvailable ? 'enabled' : `native route unavailable${binding.nativeAvailabilityReason ? ` (${binding.nativeAvailabilityReason.replaceAll('_', ' ')})` : ''}` : 'disabled'}</small></div>
-                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Rich response details</dt><dd>{binding.showThinking ? 'thinking on' : 'thinking off'} · {binding.showTokenUsage ? 'token usage on' : 'token usage off'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : binding.channelMode === 'voice' ? 'Voice transcript' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : voiceSession.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId && voiceSession.conversationId === binding.nativeConversationId ? `joined · ${voiceSession.participants.length} participant${voiceSession.participants.length === 1 ? '' : 's'} · ${voiceSession.canListen && voiceSession.canSpeak ? 'duplex media ready' : voiceSession.canSpeak ? 'speech output only; voice_listen not granted' : 'media unavailable'}` : voiceSession.status === 'connected' ? 'another voice channel is joined' : 'not joined'}</dd></div>}</dl>
+                  <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div>{binding.projectName && <div><dt>Coding project</dt><dd>{binding.projectName} · {binding.routingMode === 'subconversation' ? 'a branch per post' : 'one branch; /new starts another'} · {binding.attachDiff ? 'diff attached' : 'summary only'}</dd></div>}{binding.channelMode === 'voice' && <div><dt>Voice trigger</dt><dd>{binding.requireAgentName ? `Only when ${binding.agentName} is spoken` : 'All authorized speech'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Rich response details</dt><dd>{binding.showThinking ? 'thinking on' : 'thinking off'} · {binding.showTokenUsage ? 'token usage on' : 'token usage off'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : binding.channelMode === 'voice' ? 'Voice transcript' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : voiceSession.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId && voiceSession.conversationId === binding.nativeConversationId ? `joined · ${voiceSession.participants.length} participant${voiceSession.participants.length === 1 ? '' : 's'} · ${voiceSession.canListen && voiceSession.canSpeak ? 'duplex media ready' : voiceSession.canSpeak ? 'speech output only; voice_listen not granted' : 'media unavailable'}` : voiceSession.status === 'connected' ? 'another voice channel is joined' : 'not joined'}</dd></div>}</dl>
                   <div className={workspaceClasses.toolbar}>
                     <button aria-label={`${binding.routingMode === 'subconversation' ? 'Open defaults for' : binding.channelMode === 'voice' ? 'Open voice transcript for' : 'Open chat for'} ${binding.displayName}`} disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">{binding.routingMode === 'subconversation' ? 'Open defaults' : binding.channelMode === 'voice' ? 'Open voice transcript' : 'Open chat'}</button>
                     {binding.channelMode === 'text' && binding.routingMode === 'single' && <ConfirmButton confirmLabel="Confirm fresh start" disabled={mutation} label={`Start fresh conversation for ${binding.displayName}`}

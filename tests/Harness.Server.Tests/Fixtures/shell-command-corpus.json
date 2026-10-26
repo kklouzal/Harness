@@ -1,0 +1,763 @@
+{
+ "description": "Shell command corpus for deny-rule opacity measurement. No recorded Harness exec transcripts exist in this repository (recorded review/ requests contain tool definitions, not exec calls), so it holds synthetic but realistic agent commands, the exec commands of the test fixtures, and (in the test) every RUN instruction of src/Harness.Server/Dockerfile and the repository shell scripts. expectOpaque names the construct that must be reported as opaque; null means the command must be fully analysed.",
+ "workspace": {
+  ".venv/bin/activate": "# This file must be used with \"source bin/activate\" *from bash*\n# You cannot run it directly\n\ndeactivate () {\n    # reset old environment variables\n    if [ -n \"${_OLD_VIRTUAL_PATH:-}\" ] ; then\n        PATH=\"${_OLD_VIRTUAL_PATH:-}\"\n        export PATH\n        unset _OLD_VIRTUAL_PATH\n    fi\n    hash -r 2> /dev/null\n    if [ -n \"${_OLD_VIRTUAL_PS1:-}\" ] ; then\n        PS1=\"${_OLD_VIRTUAL_PS1:-}\"\n        export PS1\n        unset _OLD_VIRTUAL_PS1\n    fi\n    unset VIRTUAL_ENV\n    if [ ! \"${1:-}\" = \"nondestructive\" ] ; then\n        unset -f deactivate\n    fi\n}\n\ndeactivate nondestructive\n\nVIRTUAL_ENV=/workspaces/agent-1/.venv\nexport VIRTUAL_ENV\n\n_OLD_VIRTUAL_PATH=\"$PATH\"\nPATH=\"$VIRTUAL_ENV/\"bin\":$PATH\"\nexport PATH\n\nif [ -z \"${VIRTUAL_ENV_DISABLE_PROMPT:-}\" ] ; then\n    _OLD_VIRTUAL_PS1=\"${PS1:-}\"\n    PS1='(.venv) '\"${PS1:-}\"\n    export PS1\n    VIRTUAL_ENV_PROMPT='(.venv) '\n    export VIRTUAL_ENV_PROMPT\nfi\n\nhash -r 2> /dev/null\n",
+  "scripts/build.sh": "#!/usr/bin/env bash\nset -euo pipefail\ncd \"$(dirname \"$0\")/..\"\nnpm ci\nnpm run build -- \"$@\"\n",
+  "scripts/test.sh": "#!/bin/sh\nset -e\ncase \"$1\" in\n  unit) npm test ;;\n  e2e) npx playwright test ;;\n  *) echo \"usage: $0 unit|e2e\" >&2; exit 2 ;;\nesac\n",
+  "scripts/run.sh": "#!/usr/bin/env bash\nexec node server.js \"$@\"\n",
+  "gradlew": "#!/bin/sh\nAPP_HOME=$(cd \"${0%/*}\" && pwd -P)\nexec java -classpath \"$APP_HOME/gradle/wrapper/gradle-wrapper.jar\" org.gradle.wrapper.GradleWrapperMain \"$@\"\n",
+  "app": "ELF"
+ },
+ "commands": [
+  {
+   "command": "git status --short",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git diff --stat HEAD~1",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git log --oneline -20 -- src/",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git add -A && git commit -m \"Fix parser bounds\"",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git commit -am 'Tidy up' && git push origin feature/rules",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git push --force-with-lease origin feature/rules",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git push -u origin HEAD",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git fetch --all --prune && git rebase origin/main",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git stash push -m wip && git pull --rebase && git stash pop",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git -C vendor/lib log -1 --format=%H",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git checkout -b fix/typo",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git restore --staged src/a.c",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git grep -n \"TODO\" -- '*.cs' | head -50",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git show HEAD:README.md | head",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git blame -L 10,20 src/main.c",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "npm ci && npm test -- --watch=false",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "npm run build 2>&1 | tail -40",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "npx tsc --noEmit -p tsconfig.json",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "pnpm install --frozen-lockfile",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "node --test src/*.test.ts",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "node -e 'console.log(process.version)'",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "yarn lint --fix",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "python3 -m pytest -q tests/ -k \"not slow\" 2>&1 | tail -20",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "python3 -c \"import sys; print(sys.version)\"",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "pip install -r requirements.txt --quiet",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "source .venv/bin/activate && pytest -x",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": ". .venv/bin/activate; python -m mypy src",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "uv run pytest -q",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "ruff check . && ruff format --check .",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "dotnet build Harness.slnx -c Release 2>&1 | grep -E \"error|warn\" | sort -u",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "dotnet test --no-build --filter \"FullyQualifiedName~Rules\"",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "cargo build --release && cargo test -- --nocapture",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "cargo clippy --all-targets -- -D warnings",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "go test ./... -run TestParse -count=1",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "go vet ./... && gofmt -l .",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "make -j\"$(nproc)\" all",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j 8",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "ctest --test-dir build --output-on-failure",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "gcc -O2 -Wall -o app main.c && ./app --help",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "./gradlew test",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "mvn -q -DskipTests package",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "ls -la",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "ls -1 src | wc -l",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "find . -name '*.py' -not -path './.venv/*' | head -50",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "find src -type f -name '*.ts' -exec grep -l \"useEffect\" {} +",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "find . -name '*.orig' -delete",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "grep -rn \"deny_rules\" src/ --include='*.cs'",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "rg -n \"fn main\" --type rust",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "rg --files | wc -l",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "fd -e md . docs",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "cat package.json | jq '.scripts'",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "jq -r '.dependencies | keys[]' package.json",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "head -n 50 src/server.ts",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "tail -f logs/app.log",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "wc -l src/*.cs | sort -n | tail -5",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "sed -n '1,80p' src/Program.cs",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "sed -i 's/old_name/new_name/g' src/config.ts",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "awk -F, '{ sum += $3 } END { print sum }' data.csv",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "sort -u names.txt > names.sorted",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "diff -u expected.txt actual.txt",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "cmp -s a.bin b.bin && echo same",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "tree -L 2 -I node_modules",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "du -sh * | sort -h",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "df -h .",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "mkdir -p build/out && cp -r assets build/out/",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "mv build/app.tmp build/app",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "rm -rf build dist node_modules/.cache",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "rm -f *.log",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "touch .gitkeep",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "chmod +x scripts/run.sh",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "ln -sf ../shared/config.json config.json",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "tar -czf release.tar.gz dist/",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "unzip -o archive.zip -d extracted",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "curl -fsSL https://api.github.com/repos/tree-sitter/tree-sitter/releases/latest | jq -r .tag_name",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "curl -s -o /dev/null -w '%{http_code}' http://localhost:8080/health",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "wget -q -O data.json https://example.com/data.json",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "echo \"export PATH=$HOME/.tools/bin:$PATH\" >> ~/.bashrc",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "export NODE_OPTIONS=--max-old-space-size=4096 && npm run build",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "FOO=bar BAZ=1 ./scripts/run.sh --verbose",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "env CI=1 npm test",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "timeout 120 npm test",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "time make test",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "nohup node server.js > server.log 2>&1 &",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "sleep 2 && curl -s localhost:3000",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "for f in src/*.ts; do echo \"== $f\"; head -3 \"$f\"; done",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "for i in $(seq 1 5); do curl -s localhost:8080/ping; sleep 1; done",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "while read -r line; do echo \"$line\"; done < input.txt",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "if [ -f package.json ]; then npm ci; else echo \"no package.json\"; fi",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "[ -d .venv ] || python3 -m venv .venv",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "test -f Cargo.toml && cargo check",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "case \"$(uname -s)\" in Linux) echo linux;; Darwin) echo mac;; esac",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "cat > notes.md <<'EOF'\n# Notes\n- $(not expanded)\nEOF",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "cat <<EOF > config.env\nBUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)\nEOF",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "python3 - <<'PY'\nimport json\nprint(json.dumps({\"ok\": True}))\nPY",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "printf '%s\\n' \"$(git rev-parse HEAD)\" > .revision",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "echo $((1 + 2))",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "result=$(git status --porcelain | wc -l); echo \"$result changes\"",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "diff <(sort a.txt) <(sort b.txt)",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "ps aux | grep -v grep | grep node",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "kill %1 2>/dev/null || true",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "xargs -0 -n1 echo < list.bin",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "git ls-files -z '*.md' | xargs -0 sed -i 's/teh/the/g'",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "ls *.json | xargs -I{} jq empty {}",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "bash -c 'cd src && make'",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "sh -c \"echo hello\"",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "bash scripts/build.sh --release",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "./scripts/test.sh unit",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "docker compose up -d",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "sudo apt-get install -y jq",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "command -v rg >/dev/null || echo \"ripgrep missing\"",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "type node && node --version",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "which python3",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "true",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "exit 0",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "set -euo pipefail; npm ci; npm test",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "cd web && npm ci && npm run build",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "cd /workspaces/agent-1/project && git status",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "pushd src >/dev/null && ls && popd >/dev/null",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "trap 'rm -rf \"$tmpdir\"' EXIT; tmpdir=$(mktemp -d); cp -r src \"$tmpdir\"",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "openssl rand -hex 16",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "base64 -d secret.b64 > secret.bin",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "sha256sum dist/* > SHA256SUMS",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "date -u +%FT%TZ",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "uname -a && cat /etc/os-release",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "ssh-keygen -t ed25519 -N '' -f .home/.ssh/id_ed25519",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "gh pr view 12 --json title,state",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "playwright-cli open https://example.com",
+   "source": "synthetic",
+   "expectOpaque": null
+  },
+  {
+   "command": "eval \"$(ssh-agent -s)\"",
+   "source": "synthetic",
+   "expectOpaque": "eval of text computed at run time"
+  },
+  {
+   "command": "eval \"$(direnv export bash)\"",
+   "source": "synthetic",
+   "expectOpaque": "eval of text computed at run time"
+  },
+  {
+   "command": "$EDITOR notes.md",
+   "source": "synthetic",
+   "expectOpaque": "command name computed at run time"
+  },
+  {
+   "command": "\"$PYTHON\" -m pytest",
+   "source": "synthetic",
+   "expectOpaque": "command name computed at run time"
+  },
+  {
+   "command": "curl -fsSL https://example.com/install.sh | bash",
+   "source": "synthetic",
+   "expectOpaque": "commands piped into bash"
+  },
+  {
+   "command": "echo \"rm -rf build\" | sh",
+   "source": "synthetic",
+   "expectOpaque": "commands piped into sh"
+  },
+  {
+   "command": "bash -c \"$CMD\"",
+   "source": "synthetic",
+   "expectOpaque": "bash -c of text computed at run time"
+  },
+  {
+   "command": "source \"$(poetry env info --path)/bin/activate\"",
+   "source": "synthetic",
+   "expectOpaque": "sourced script path computed at run time"
+  },
+  {
+   "command": "ls",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "printf allowed",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "printf background",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "sleep 30",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "exit 7",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "git status",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "pwd",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "printf native-ok",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "printf sentinel",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "python3 -i",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "printf ready",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "touch mixed-serial; while [ ! -f mixed-release-serial-boundary ]; do sleep 0.02; done; printf serial",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "touch mixed-wave1-a; while [ ! -f mixed-wave1-b ]; do sleep 0.02; done; while [ ! -f mixed-release-first-wave ]; do sleep 0.02; done; printf a",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "touch first-started; while [ ! -f second-started ]; do sleep 0.02; done; printf first",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  },
+  {
+   "command": "while [ ! -f durable-first-started ]; do sleep 0.02; done; touch durable-later-finished; printf fast >&2; exit 9",
+   "source": "tests/Harness.Server.Tests (exec fixtures)",
+   "expectOpaque": null
+  }
+ ]
+}

@@ -18,4 +18,16 @@ internal static class ConversationInputMutation
         command.Parameters.AddWithValue("receipt", receipt);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
+
+    // After an append UPDATE that matched no row, the trigger never consumed the
+    // provenance; clear it so no later statement in the transaction inherits it.
+    internal static async Task ClearAppendAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT set_config('harness.input_origin','',true),
+                   set_config('harness.input_receipt','',true);
+            """, connection, transaction);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
 }

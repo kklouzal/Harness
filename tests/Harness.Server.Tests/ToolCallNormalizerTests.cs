@@ -492,7 +492,7 @@ public sealed class ToolCallNormalizerTests
         Assert.Equal((FileTools.CreateName, placeholder), (admission.ExecutedName, admission.ExecutedArgumentsJson));
         Assert.Null(admission.Correction);
         Assert.Equal("vLLM sent 70000 bytes of arguments for 'file_create', above the 65536-byte limit for one tool call, " +
-            "so no tool ran and the arguments were not kept. Split the work into smaller calls (per call: content at most 30000 characters; path at most 4096 characters).",
+            "so no tool ran and the arguments were not kept. Split the work into smaller calls (per call: content at most 61440 characters; path at most 4096 characters).",
             admission.Error);
         var unknown = RunWorker.AdmitToolCall(
             new HarnessToolCall("big", "write_everything", placeholder) { OversizedArgumentBytes = 70_000 },

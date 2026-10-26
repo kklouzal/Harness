@@ -5,6 +5,7 @@ internal static class ExecSandbox
 {
     internal const string InvocationArgument = "--harness-exec-sandbox";
     internal const string TrustedLauncherPath = "/app/harness-exec-launcher";
+    internal const string GitExecutable = "/usr/bin/git";
 
     private const string SetsidPath = "/usr/bin/setsid";
     private const int OPath = 0x200000;
@@ -57,39 +58,27 @@ internal static class ExecSandbox
             throw new InvalidOperationException("Execution runtime owner protection could not be confirmed.");
     }
 
+    /// <summary>
+    /// Command start for a root. A null <paramref name="policy"/> is an agent root (the workspace
+    /// is the one writable root); otherwise the policy's rules replace that implicit rule.
+    /// </summary>
     internal static ProcessStartInfo BuildStartInfo(
         string workingDirectory,
         string command,
         bool useTrustedLauncher = false,
-        string? settlementProofPath = null)
+        string? settlementProofPath = null,
+        ExecSandboxPolicy? policy = null)
     {
         if (useTrustedLauncher)
         {
-            var launcher = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
-            if (!string.Equals(launcher, TrustedLauncherPath, StringComparison.Ordinal)
-                || !File.Exists(TrustedLauncherPath))
-                throw new InvalidOperationException(
-                    "Isolated runtime execution requires the trusted static launcher.");
-            var runtimeStartInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
-            if (settlementProofPath is not null)
-            {
-                runtimeStartInfo.ArgumentList.Add("--settlement-proof");
-                runtimeStartInfo.ArgumentList.Add(settlementProofPath);
-            }
+            var runtimeStartInfo = TrustedStartInfo(workingDirectory, settlementProofPath, policy,
+                "Isolated runtime execution requires the trusted static launcher.");
             runtimeStartInfo.ArgumentList.Add(workingDirectory);
             runtimeStartInfo.ArgumentList.Add(command);
             return runtimeStartInfo;
         }
 
-        var assemblyPath = typeof(ExecSandbox).Assembly.Location;
-        if (string.IsNullOrWhiteSpace(assemblyPath) || !Path.IsPathFullyQualified(assemblyPath))
-            throw new InvalidOperationException("Harness server assembly path is unavailable for sandboxed execution.");
-
-        var startInfo = BaseStartInfo(workingDirectory, ResolveDotnetHost());
-        startInfo.ArgumentList.Add(assemblyPath);
-        startInfo.ArgumentList.Add(InvocationArgument);
-        startInfo.ArgumentList.Add(workingDirectory);
-        startInfo.ArgumentList.Add(SetsidPath);
+        var startInfo = ManagedStartInfo(workingDirectory, policy);
         startInfo.ArgumentList.Add("/bin/bash");
         startInfo.ArgumentList.Add("--noprofile");
         startInfo.ArgumentList.Add("--norc");
@@ -98,19 +87,79 @@ internal static class ExecSandbox
         return startInfo;
     }
 
-    internal static ProcessStartInfo BuildInteractiveStartInfo(
+    /// <summary>
+    /// Runs <see cref="GitExecutable"/> with exact argv (no shell) under a root policy. Git roots
+    /// are always policy roots (worktree or project setup), never agent workspaces.
+    /// </summary>
+    internal static ProcessStartInfo BuildGitStartInfo(
         string workingDirectory,
-        string command,
-        int rows,
-        int columns)
+        IReadOnlyList<string> gitArguments,
+        ExecSandboxPolicy policy,
+        bool useTrustedLauncher,
+        string? settlementProofPath = null)
+    {
+        ArgumentNullException.ThrowIfNull(policy);
+        if (gitArguments.Count == 0)
+            throw new ArgumentException("Git arguments are required.", nameof(gitArguments));
+        ProcessStartInfo startInfo;
+        if (useTrustedLauncher)
+        {
+            startInfo = TrustedStartInfo(workingDirectory, settlementProofPath, policy,
+                "Isolated git execution requires the trusted static launcher.");
+            startInfo.ArgumentList.Add("--git");
+            startInfo.ArgumentList.Add(workingDirectory);
+        }
+        else
+        {
+            startInfo = ManagedStartInfo(workingDirectory, policy);
+            startInfo.ArgumentList.Add(GitExecutable);
+        }
+        foreach (var argument in gitArguments) startInfo.ArgumentList.Add(argument);
+        return startInfo;
+    }
+
+    private static ProcessStartInfo TrustedStartInfo(string workingDirectory, string? settlementProofPath,
+        ExecSandboxPolicy? policy, string unavailable)
     {
         var launcher = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
         if (!string.Equals(launcher, TrustedLauncherPath, StringComparison.Ordinal)
             || !File.Exists(TrustedLauncherPath))
-            throw new InvalidOperationException(
-                "Interactive execution requires the trusted static launcher.");
-
+            throw new InvalidOperationException(unavailable);
         var startInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
+        if (settlementProofPath is not null)
+        {
+            startInfo.ArgumentList.Add("--settlement-proof");
+            startInfo.ArgumentList.Add(settlementProofPath);
+        }
+        policy?.AppendArguments(startInfo.ArgumentList);
+        return startInfo;
+    }
+
+    // Managed fallback: --harness-exec-sandbox [--policy ...] WORKSPACE setsid TARGET ARG...
+    private static ProcessStartInfo ManagedStartInfo(string workingDirectory, ExecSandboxPolicy? policy)
+    {
+        var assemblyPath = typeof(ExecSandbox).Assembly.Location;
+        if (string.IsNullOrWhiteSpace(assemblyPath) || !Path.IsPathFullyQualified(assemblyPath))
+            throw new InvalidOperationException("Harness server assembly path is unavailable for sandboxed execution.");
+
+        var startInfo = BaseStartInfo(workingDirectory, ResolveDotnetHost());
+        startInfo.ArgumentList.Add(assemblyPath);
+        startInfo.ArgumentList.Add(InvocationArgument);
+        policy?.AppendArguments(startInfo.ArgumentList);
+        startInfo.ArgumentList.Add(workingDirectory);
+        startInfo.ArgumentList.Add(SetsidPath);
+        return startInfo;
+    }
+
+    internal static ProcessStartInfo BuildInteractiveStartInfo(
+        string workingDirectory,
+        string command,
+        int rows,
+        int columns,
+        ExecSandboxPolicy? policy = null)
+    {
+        var startInfo = TrustedStartInfo(workingDirectory, null, policy,
+            "Interactive execution requires the trusted static launcher.");
         startInfo.ArgumentList.Add("--interactive");
         startInfo.ArgumentList.Add(workingDirectory);
         startInfo.ArgumentList.Add(rows.ToString(System.Globalization.CultureInfo.InvariantCulture));
@@ -160,18 +209,28 @@ internal static class ExecSandbox
         if (!OperatingSystem.IsLinux())
             return Fail("Harness exec requires Linux Landlock filesystem confinement.");
 
-        var workspace = arguments[1];
+        var index = 1;
+        IReadOnlyList<ExecSandboxRule>? rules = null;
+        if (arguments[1] == ExecSandboxPolicy.Argument
+            && !ExecSandboxPolicy.TryParseArguments(arguments, 1, out rules, out index))
+            return Fail("Harness exec sandbox policy is invalid.");
+        if (arguments.Length < index + 2)
+            return Fail("Invalid Harness exec sandbox invocation.");
+
+        var workspace = arguments[index];
         if (!Path.IsPathFullyQualified(workspace) || !Directory.Exists(workspace))
             return Fail("Harness exec sandbox workspace is unavailable.");
+        if (rules is not null && ExecSandboxPolicy.ValidateScope(workspace, rules) is null)
+            return Fail("Harness exec sandbox policy is outside its project scope.");
 
-        var executable = arguments[2];
+        var executable = arguments[index + 1];
         if (!Path.IsPathFullyQualified(executable) || !File.Exists(executable))
             return Fail("Harness exec sandbox target is unavailable.");
 
         try
         {
-            ApplyLandlock(workspace);
-            return Exec(executable, arguments[2..]);
+            ApplyLandlock(workspace, rules);
+            return Exec(executable, arguments[(index + 1)..]);
         }
         catch (Exception exception)
         {
@@ -189,7 +248,10 @@ internal static class ExecSandbox
         UseShellExecute = false
     };
 
-    private static void ApplyLandlock(string workspace)
+    // Mirrors the launcher's policy semantics for the managed fallback (tests and
+    // runtime-less development): the same rule classes, scope check and link
+    // refusal; only its fixed system list is the smaller managed set.
+    private static void ApplyLandlock(string workspace, IReadOnlyList<ExecSandboxRule>? rules)
     {
         var abi = checked((int)SyscallCreateRuleset(IntPtr.Zero, 0, LandlockCreateRulesetVersion));
         if (abi < 1)
@@ -218,7 +280,24 @@ internal static class ExecSandbox
 
         try
         {
-            AddPathRule(ruleset, workspace, handled);
+            var temporaryAccess = handled
+                                  & ~(Execute | MakeCharacterDevice | MakeBlockDevice | IoctlDevice);
+            if (rules is null)
+                AddPathRule(ruleset, workspace, handled);
+            else
+                foreach (var rule in rules)
+                {
+                    if (!string.Equals(RealPath(rule.Path), rule.Path, StringComparison.Ordinal))
+                        throw new InvalidOperationException($"Sandbox policy path '{rule.Path}' is not canonical or traverses a link.");
+                    using var directory = WorkspaceFileSystem.OpenDirectoryWithoutLinks(rule.Path);
+                    AddRule(ruleset, directory.DangerousGetHandle().ToInt32(), rule.Path, rule.Access switch
+                    {
+                        ExecSandboxAccess.ReadWrite => handled,
+                        ExecSandboxAccess.ReadOnly => ReadOnly & handled,
+                        ExecSandboxAccess.ReadExecute => ReadExecute & handled,
+                        _ => temporaryAccess
+                    });
+                }
             AddPathRule(ruleset, "/usr", ReadExecute & handled);
             AddPathRule(ruleset, "/etc", ReadOnly & handled);
 
@@ -232,8 +311,6 @@ internal static class ExecSandbox
                     AddPathRule(ruleset, device, (ReadFile | WriteFile | IoctlDevice) & handled);
             }
 
-            var temporaryAccess = handled
-                                  & ~(Execute | MakeCharacterDevice | MakeBlockDevice | IoctlDevice);
             foreach (var path in new[] { "/tmp", "/dev/shm" })
             {
                 if (Directory.Exists(path))
@@ -258,18 +335,31 @@ internal static class ExecSandbox
             ThrowLastError($"Landlock could not open allowed path '{path}'");
         try
         {
-            var attribute = new PathBeneathAttribute
-            {
-                AllowedAccess = access,
-                ParentFileDescriptor = parent
-            };
-            if (SyscallAddRule(ruleset, LandlockRulePathBeneath, ref attribute, 0) != 0)
-                ThrowLastError($"Landlock could not allow path '{path}'");
+            AddRule(ruleset, parent, path, access);
         }
         finally
         {
             _ = Close(parent);
         }
+    }
+
+    private static void AddRule(int ruleset, int parent, string path, ulong access)
+    {
+        var attribute = new PathBeneathAttribute
+        {
+            AllowedAccess = access,
+            ParentFileDescriptor = parent
+        };
+        if (SyscallAddRule(ruleset, LandlockRulePathBeneath, ref attribute, 0) != 0)
+            ThrowLastError($"Landlock could not allow path '{path}'");
+    }
+
+    private static string? RealPath(string path)
+    {
+        var resolved = RealPathNative(path, IntPtr.Zero);
+        if (resolved == IntPtr.Zero) return null;
+        try { return Marshal.PtrToStringUTF8(resolved); }
+        finally { Free(resolved); }
     }
 
     private static int Exec(string executable, string[] arguments)
@@ -397,6 +487,15 @@ internal static class ExecSandbox
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "close", SetLastError = true)]
     private static extern int Close(int fileDescriptor);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "realpath", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern IntPtr RealPathNative(string path, IntPtr resolved);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "free")]
+    private static extern void Free(IntPtr pointer);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "execv", SetLastError = true, CharSet = CharSet.Ansi,

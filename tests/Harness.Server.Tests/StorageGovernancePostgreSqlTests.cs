@@ -295,7 +295,7 @@ public sealed class StorageGovernancePostgreSqlTests
             }
 
             var store = new StorageGovernanceStore(
-                connectionString, new WorkspaceSettings(workspaceRoot), TimeProvider.System);
+                connectionString, new WorkspaceSettings(workspaceRoot).AgentRoots(), TimeProvider.System);
             Assert.Equal(1, await store.RemoveAbandonedStagedFilesAsync());
             Assert.Equal(1, await store.PruneDuplicateChannelPayloadsAsync());
             Assert.Equal(1, await store.RemoveAppliedChannelTopologyEventsAsync());
@@ -471,7 +471,7 @@ public sealed class StorageGovernancePostgreSqlTests
             try
             {
                 var store = new StorageGovernanceStore(
-                    connectionString, new WorkspaceSettings(workspace), TimeProvider.System);
+                    connectionString, new WorkspaceSettings(workspace).AgentRoots(), TimeProvider.System);
                 await using (var skippedPass = new NpgsqlConnection(connectionString))
                 {
                     await skippedPass.OpenAsync();

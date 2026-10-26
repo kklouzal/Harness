@@ -6,7 +6,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class RunWorkerContextToolsTests
+public sealed partial class RunWorkerContextToolsTests
 {
     [PostgreSqlFact]
     public Task ReviewedSkillsAreInjectedAndLookedUpByDeferredProvider() => VerifySkillDeliveryAsync(false);

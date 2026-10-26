@@ -358,9 +358,9 @@ public sealed class ManagedBrowserDeletionPostgreSqlTests
             }
             return result;
         }
-        public Task<ExecTool.ExecResult> ExecuteAsync(Guid agentId, Guid runId, string command, TimeSpan timeout,
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout,
             Guid executionId, CancellationToken token) => throw new NotSupportedException();
-        public Task<InteractiveResult> ExecuteInteractiveAsync(Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+        public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
             int? activeSessionLimit, CancellationToken token) => throw new NotSupportedException();
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agentId, Guid runId, Guid conversationId,
             PlaywrightPageTool.Arguments arguments, CancellationToken token) => throw new NotSupportedException();

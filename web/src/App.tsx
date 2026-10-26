@@ -36,6 +36,7 @@ import {
   writeWorkspaceNavigation,
   type SettingsRegistryId,
   type SettingsSectionId,
+  type ChatMode,
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
 import { api } from './appApi.ts'
@@ -145,6 +146,7 @@ export function App() {
     initialWorkspaceNavigationRef.current?.settingsSection ?? 'connections')
   const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>(() =>
     initialWorkspaceNavigationRef.current?.settingsRegistry ?? 'providers')
+  const [chatMode, setChatMode] = useState<ChatMode>(() => initialWorkspaceNavigationRef.current?.chatMode ?? 'conversation')
   const [selectedSettingsProviderId, setSelectedSettingsProviderId] = useState<string | null>(null)
   const selectedSettingsProviderIdRef = useRef(selectedSettingsProviderId)
   const chatRef = useRef<ChatWorkspaceHandle>(null)
@@ -252,12 +254,14 @@ export function App() {
         settingsSection,
         settingsRegistry,
         wikiPageId: selectedWikiPageId,
+        chatMode,
       })
     } catch {
       // Navigation recovery is optional; a blocked storage area must not affect the workspace.
     }
   }, [
     activeView,
+    chatMode,
     selectedAgentId,
     selectedConversationId,
     selectedWikiPageId,
@@ -620,6 +624,12 @@ export function App() {
     else setSelectedAgentId(agentId)
   }
 
+  /** Settings → Rules, showing only the rules that apply to one project. */
+  function openProjectRules(project: { id: string; name: string }) {
+    selectView('settings')
+    settingsRef.current?.openProjectRules(project)
+  }
+
   function removeOrphanedUnsentWork(conversationId: string) {
     chatRef.current?.discardPendingAttachments(conversationId)
     setComposerDrafts((current) => removeConversationsFromComposerSession(
@@ -647,6 +657,7 @@ export function App() {
   const stableSelectConversation = useStableCallback(selectConversation)
   const stableOpenChannelConversation = useStableCallback(openChannelConversation)
   const stableOpenUnsentWork = useStableCallback(openUnsentWork)
+  const stableOpenProjectRules = useStableCallback(openProjectRules)
   const stableRemoveOrphanedUnsentWork = useStableCallback(removeOrphanedUnsentWork)
   const reloadConversation = useCallback(() => chatRef.current?.reloadConversation(), [])
   const openAgents = useCallback(() => stableSelectView('agents'), [stableSelectView])
@@ -665,7 +676,8 @@ export function App() {
     selectConversation: stableSelectConversation, openChannelConversation: stableOpenChannelConversation,
     resetConversationState: () => chatRef.current?.resetConversationState(),
     setContextEstimate: (value: null) => chatRef.current?.setContextEstimate(value),
-  }), [acknowledgeContextControlChange, releaseAgentMutation, setChannelError, stableOpenChannelConversation,
+    openProjectRules: stableOpenProjectRules,
+  }), [acknowledgeContextControlChange, releaseAgentMutation, setChannelError, stableOpenChannelConversation, stableOpenProjectRules,
     stableSelectAgent, stableSelectConversation, stableSelectView, tryAcquireAgentMutation])
 
   return (
@@ -731,6 +743,7 @@ export function App() {
         active={activeView === 'chat'}
         agentMutations={agentMutations}
         agents={agents}
+        chatMode={chatMode}
         composerDrafts={composerDrafts}
         composerSession={composerSession}
         contextControlRevision={contextControlRevision}
@@ -748,6 +761,7 @@ export function App() {
         selectedAgent={selectedAgent}
         selectedAgentId={selectedAgentId}
         selectedConversationId={selectedConversationId}
+        setChatMode={setChatMode}
       />
       <AgentsWorkspace
         active={activeView === 'agents'}

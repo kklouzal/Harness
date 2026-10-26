@@ -1,0 +1,475 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Text.Json;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed partial class ChannelTransportPostgreSqlTests
+{
+    private sealed class FixturePolicy : ICommandInterpolationPolicy
+    {
+        public ValueTask<CommandInterpolationDecision> EvaluateAsync(
+            CommandInterpolationRequest request, CancellationToken cancellationToken) =>
+            ValueTask.FromResult(request.Command.Contains("forbidden", StringComparison.Ordinal)
+                ? new CommandInterpolationDecision(false, "the fixture rule forbids it")
+                : CommandInterpolationDecision.Allow);
+    }
+
+    // Managed exec (no sidecar) in an owned workspace root, the fixture policy and a
+    // model catalog of test-model and alternate-model.
+    private static DatabaseApplicationFactory CommandFactory(string connectionString, CurrentUser owner, string root) =>
+        new(connectionString, owner, root, services =>
+        {
+            services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
+                .ConfigurePrimaryHttpMessageHandler(() => new ModelCatalogHandler());
+            services.RemoveAll<ICommandInterpolationPolicy>();
+            services.AddSingleton<ICommandInterpolationPolicy, FixturePolicy>();
+            services.RemoveAll<CommandInterpolationRunner>();
+            services.AddSingleton(sp => new CommandInterpolationRunner(null,
+                sp.GetRequiredService<ICommandInterpolationPolicy>(), NullLogger<CommandInterpolationRunner>.Instance));
+        });
+
+    private static void WriteTemplate(string root, Guid agentId, string directory, string name, string content)
+    {
+        var path = Path.Combine(root, agentId.ToString("D"), directory);
+        Directory.CreateDirectory(path);
+        File.WriteAllText(Path.Combine(path, name), content);
+    }
+
+    private static async Task<JsonElement> JsonAsync(HttpResponseMessage response, HttpStatusCode expected)
+    {
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(expected == response.StatusCode, $"{(int)response.StatusCode}: {body}");
+        return JsonDocument.Parse(body).RootElement.Clone();
+    }
+
+    private static Task<HttpResponseMessage> CommandAsync(HttpClient client, Guid conversationId, string name,
+        string? arguments = null, string? requestId = null) =>
+        client.PostAsJsonAsync($"/api/conversations/{conversationId}/commands", new { name, arguments, requestId });
+
+    [PostgreSqlFact]
+    public async Task CommandTemplatesAreRevisionedAndResolveWithOwnerPrecedenceAndDiagnostics()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"command-templates-{Guid.NewGuid():N}", "Command Templates"));
+        var root = Directory.CreateTempSubdirectory("harness-command-templates-").FullName;
+        try
+        {
+            await using var factory = CommandFactory(connectionString, owner, root);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+
+            var created = await JsonAsync(await client.PostAsJsonAsync("/api/command-templates", new
+            {
+                name = "review",
+                content = "---\ndescription: Global review\nargument-hint: <pr>\n---\nGlobal review of $1"
+            }), HttpStatusCode.Created);
+            var templateId = created.GetProperty("id").GetGuid();
+            Assert.Equal((1, "Global review", "<pr>", false),
+                (created.GetProperty("revision").GetInt32(), created.GetProperty("description").GetString(),
+                 created.GetProperty("argumentHint").GetString(), created.GetProperty("subagent").GetBoolean()));
+            Assert.Equal("command_name_reserved", (await JsonAsync(await client.PostAsJsonAsync("/api/command-templates",
+                new { name = "cancel", content = "x" }), HttpStatusCode.Conflict)).GetProperty("code").GetString());
+            Assert.Equal("command_name_conflict", (await JsonAsync(await client.PostAsJsonAsync("/api/command-templates",
+                new { name = "review", content = "x" }), HttpStatusCode.Conflict)).GetProperty("code").GetString());
+            Assert.Contains("not supported", (await JsonAsync(await client.PostAsJsonAsync("/api/command-templates",
+                    new { name = "other", content = "---\nallowed-tools: Bash\n---\nx" }), HttpStatusCode.BadRequest))
+                .GetProperty("error").GetString(), StringComparison.Ordinal);
+            await JsonAsync(await client.PostAsJsonAsync("/api/command-templates", new { name = "Bad", content = "x" }),
+                HttpStatusCode.BadRequest);
+            Assert.Equal("stale_revision", (await JsonAsync(await client.PutAsJsonAsync($"/api/command-templates/{templateId}",
+                    new { name = "review", content = "Changed $1", expectedRevision = 7 }), HttpStatusCode.Conflict))
+                .GetProperty("code").GetString());
+            await JsonAsync(await client.PutAsJsonAsync($"/api/command-templates/{templateId}",
+                new { name = "review", content = "x" }), HttpStatusCode.BadRequest);
+            var updated = await JsonAsync(await client.PutAsJsonAsync($"/api/command-templates/{templateId}",
+                new { name = "review", content = "---\ndescription: Global review\n---\nGlobal review of $1", expectedRevision = 1 }),
+                HttpStatusCode.OK);
+            Assert.Equal(2, updated.GetProperty("revision").GetInt32());
+            Assert.Equal("review", Assert.Single((await JsonAsync(await client.GetAsync("/api/command-templates"),
+                HttpStatusCode.OK)).EnumerateArray()).GetProperty("name").GetString());
+
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "review.md", "Workspace review");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "deploy.md",
+                "---\ndescription: Deploy\n---\nDeploy $1");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "status.md", "Shadowed status");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "Bad.md", "Bad name");
+            WriteTemplate(root, conversation.AgentId, ".opencode/command", "deploy.md", "OpenCode deploy");
+            WriteTemplate(root, conversation.AgentId, ".claude/commands", "claude-only.md",
+                "---\nallowed-tools: Bash(git:*)\n---\nFrom Claude");
+
+            Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync("/api/commands")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync($"/api/commands?conversation_id={Guid.NewGuid()}")).StatusCode);
+            var listing = await JsonAsync(await client.GetAsync($"/api/commands?conversation_id={conversation.Id}"), HttpStatusCode.OK);
+            var commands = listing.GetProperty("commands").EnumerateArray()
+                .Select(command => (command.GetProperty("name").GetString()!, command.GetProperty("source").GetString()!,
+                    command.GetProperty("kind").GetString()!)).ToArray();
+            Assert.Equal(
+            [
+                ("new", "builtin", "control"), ("stop", "builtin", "control"), ("model", "builtin", "control"),
+                ("think", "builtin", "control"), ("status", "builtin", "control"), ("help", "builtin", "control"),
+                ("compact", "builtin", "control"), ("init", "builtin", "turn"), ("btw", "builtin", "control"),
+                ("claude-only", "claude", "turn"), ("deploy", "workspace", "turn"), ("review", "global", "turn"),
+            ], commands);
+            var stop = listing.GetProperty("commands")[1];
+            Assert.Equal("cancel", Assert.Single(stop.GetProperty("aliases").EnumerateArray()).GetString());
+            Assert.Equal(".harness/commands/deploy.md", listing.GetProperty("commands")[10].GetProperty("path").GetString());
+            var diagnostics = listing.GetProperty("diagnostics").EnumerateArray()
+                .Select(item => (item.GetProperty("severity").GetString()!, item.GetProperty("path").GetString()!,
+                    item.GetProperty("message").GetString()!)).ToArray();
+            Assert.Contains(diagnostics, item => item is ("error", ".harness/commands/Bad.md", _));
+            Assert.Contains(diagnostics, item => item.Item2 == ".harness/commands/review.md"
+                && item.Item3.Contains("the global templates", StringComparison.Ordinal));
+            Assert.Contains(diagnostics, item => item.Item2 == ".harness/commands/status.md"
+                && item.Item3.Contains("built-in /status", StringComparison.Ordinal));
+            Assert.Contains(diagnostics, item => item.Item2 == ".opencode/command/deploy.md"
+                && item.Item3.Contains(".harness/commands/deploy.md", StringComparison.Ordinal));
+            Assert.Contains(diagnostics, item => item is ("warning", ".claude/commands/claude-only.md", _));
+
+            Assert.Equal("stale_revision", (await JsonAsync(await client.DeleteAsync(
+                $"/api/command-templates/{templateId}?expectedRevision=1"), HttpStatusCode.Conflict)).GetProperty("code").GetString());
+            Assert.Equal(HttpStatusCode.NoContent, (await client.DeleteAsync(
+                $"/api/command-templates/{templateId}?expectedRevision=2")).StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, (await client.DeleteAsync(
+                $"/api/command-templates/{templateId}?expectedRevision=2")).StatusCode);
+            listing = await JsonAsync(await client.GetAsync($"/api/commands?conversation_id={conversation.Id}"), HttpStatusCode.OK);
+            Assert.Equal("workspace", listing.GetProperty("commands").EnumerateArray()
+                .Single(command => command.GetProperty("name").GetString() == "review").GetProperty("source").GetString());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task WebCommandsRunBuiltInsAndAdmitExpandedTemplateTurns()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"web-commands-{Guid.NewGuid():N}", "Web Commands"));
+        var root = Directory.CreateTempSubdirectory("harness-web-commands-").FullName;
+        try
+        {
+            await using var factory = CommandFactory(connectionString, owner, root);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var workspace = Path.Combine(root, conversation.AgentId.ToString("D"));
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "deploy.md",
+                "---\ndescription: Deploy\n---\nDeploy $1 using $2.\nState: !`echo run >> runs.txt; wc -l < runs.txt; printf '%s|' \"$@\"`");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "denied.md", "Never !`forbidden thing`");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "switch.md", "---\nmodel: test-model\n---\nUse $ARGUMENTS");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "unknown-model.md", "---\nmodel: invented\n---\nx");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore $ARGUMENTS");
+
+            var status = await JsonAsync(await CommandAsync(client, conversation.Id, "status"), HttpStatusCode.OK);
+            Assert.Equal(("status", "reply", "command_status", "info"),
+                (status.GetProperty("command").GetString(), status.GetProperty("outcome").GetString(),
+                 status.GetProperty("disposition").GetString(), status.GetProperty("tone").GetString()));
+            Assert.Contains("Conversation: Run conversation\n", status.GetProperty("message").GetString(), StringComparison.Ordinal);
+            Assert.Contains("Run: idle", status.GetProperty("message").GetString(), StringComparison.Ordinal);
+            Assert.Equal("command_arguments_rejected", (await JsonAsync(await CommandAsync(client, conversation.Id, "status", "x"),
+                HttpStatusCode.BadRequest)).GetProperty("code").GetString());
+            Assert.Equal("unknown_command", (await JsonAsync(await CommandAsync(client, conversation.Id, "nonexistent"),
+                HttpStatusCode.NotFound)).GetProperty("code").GetString());
+            await JsonAsync(await CommandAsync(client, conversation.Id, "/status"), HttpStatusCode.BadRequest);
+            Assert.Equal(HttpStatusCode.NotFound, (await CommandAsync(client, Guid.NewGuid(), "status")).StatusCode);
+            var help = (await JsonAsync(await CommandAsync(client, conversation.Id, "help"), HttpStatusCode.OK))
+                .GetProperty("message").GetString()!;
+            Assert.StartsWith("Harness commands\n/new — start a fresh conversation\n/stop or /cancel — stop the active response\n",
+                help, StringComparison.Ordinal);
+            Assert.Contains("\n/deploy — Deploy", help, StringComparison.Ordinal);
+
+            var model = await JsonAsync(await CommandAsync(client, conversation.Id, "model", "alternate-model"), HttpStatusCode.OK);
+            Assert.Equal("command_model_selected", model.GetProperty("disposition").GetString());
+            Assert.Equal("alternate-model", model.GetProperty("conversation").GetProperty("selectedModel").GetString());
+            Assert.Equal("command_thinking_listed", (await JsonAsync(await CommandAsync(client, conversation.Id, "think"),
+                HttpStatusCode.OK)).GetProperty("disposition").GetString());
+
+            var fresh = await JsonAsync(await CommandAsync(client, conversation.Id, "new", requestId: "new-1"), HttpStatusCode.Created);
+            var again = await JsonAsync(await CommandAsync(client, conversation.Id, "new", requestId: "new-1"), HttpStatusCode.Created);
+            var freshConversation = fresh.GetProperty("conversation");
+            Assert.Equal(("conversation", "New conversation", "alternate-model"),
+                (fresh.GetProperty("outcome").GetString(), freshConversation.GetProperty("title").GetString(),
+                 freshConversation.GetProperty("selectedModel").GetString()));
+            Assert.Equal(freshConversation.GetProperty("id").GetGuid(), again.GetProperty("conversation").GetProperty("id").GetGuid());
+            Assert.Equal(2L, await ScalarAsync<long>(connectionString,
+                "SELECT count(*) FROM conversations WHERE agent_id=@id", conversation.AgentId));
+
+            var init = await JsonAsync(await CommandAsync(client, conversation.Id, "init", "tests first"), HttpStatusCode.Accepted);
+            Assert.Equal("turn", init.GetProperty("outcome").GetString());
+            var initContent = init.GetProperty("turn").GetProperty("message").GetProperty("content").GetString()!;
+            Assert.StartsWith("[Harness command /init · built-in]\nCreate or improve the AGENTS.md file", initContent, StringComparison.Ordinal);
+            Assert.Contains("User focus or constraints (honor these): tests first", initContent, StringComparison.Ordinal);
+            var initRun = init.GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid();
+
+            // Interpolation never runs for a turn admission would refuse.
+            Assert.Equal("conversation_busy", (await JsonAsync(await CommandAsync(client, conversation.Id, "deploy", "prod"),
+                HttpStatusCode.Conflict)).GetProperty("code").GetString());
+            Assert.False(File.Exists(Path.Combine(workspace, "runs.txt")));
+            await CompleteRunAsync(connectionString, initRun, owner.Id, conversation.Id, "Wrote AGENTS.md");
+
+            var deploy = await JsonAsync(await CommandAsync(client, conversation.Id, "deploy", "prod 'blue green' extra", "deploy-1"),
+                HttpStatusCode.Accepted);
+            var deployContent = deploy.GetProperty("turn").GetProperty("message").GetProperty("content").GetString()!;
+            Assert.Equal("""
+                [Harness command /deploy · .harness/commands/deploy.md]
+                Deploy prod using blue green extra.
+                State:
+                [Harness command output: `echo run >> runs.txt; wc -l < runs.txt; printf '%s|' "$@"` · exit 0]
+                1
+                prod|blue green|extra|
+                [/Harness command output]
+                """.ReplaceLineEndings("\n"), deployContent);
+            var replay = await JsonAsync(await CommandAsync(client, conversation.Id, "deploy", "prod 'blue green' extra", "deploy-1"),
+                HttpStatusCode.Accepted);
+            Assert.Equal(deploy.GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid(),
+                replay.GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid());
+            Assert.Equal("run\n", await File.ReadAllTextAsync(Path.Combine(workspace, "runs.txt")));
+            await CompleteRunAsync(connectionString, deploy.GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid(),
+                owner.Id, conversation.Id, "Deployed");
+
+            var denied = await JsonAsync(await CommandAsync(client, conversation.Id, "denied"), HttpStatusCode.UnprocessableEntity);
+            Assert.Equal("command_interpolation_denied", denied.GetProperty("code").GetString());
+            Assert.Contains("the fixture rule forbids it", denied.GetProperty("error").GetString(), StringComparison.Ordinal);
+            Assert.Equal("command_model_unavailable", (await JsonAsync(await CommandAsync(client, conversation.Id, "unknown-model"),
+                HttpStatusCode.UnprocessableEntity)).GetProperty("code").GetString());
+
+            var switched = await JsonAsync(await CommandAsync(client, conversation.Id, "switch", "the small model"), HttpStatusCode.Accepted);
+            Assert.Equal("test-model", switched.GetProperty("conversation").GetProperty("selectedModel").GetString());
+            Assert.Equal("[Harness command /switch · .harness/commands/switch.md]\nUse the small model",
+                switched.GetProperty("turn").GetProperty("message").GetProperty("content").GetString());
+            await CompleteRunAsync(connectionString, switched.GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid(),
+                owner.Id, conversation.Id, "Done");
+
+            var aside = await JsonAsync(await CommandAsync(client, conversation.Id, "aside", "the logs", "aside-1"), HttpStatusCode.Accepted);
+            var asideConversation = aside.GetProperty("conversation");
+            Assert.Equal(("conversation", "/aside the logs", conversation.AgentId),
+                (aside.GetProperty("outcome").GetString(), asideConversation.GetProperty("title").GetString(),
+                 asideConversation.GetProperty("agentId").GetGuid()));
+            Assert.Equal(asideConversation.GetProperty("id").GetGuid(),
+                aside.GetProperty("turn").GetProperty("message").GetProperty("conversationId").GetGuid());
+            var asideReplay = await JsonAsync(await CommandAsync(client, conversation.Id, "aside", "the logs", "aside-1"), HttpStatusCode.Accepted);
+            Assert.Equal(asideConversation.GetProperty("id").GetGuid(), asideReplay.GetProperty("conversation").GetProperty("id").GetGuid());
+            Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                "SELECT count(*) FROM runs WHERE conversation_id=@id AND status IN ('queued','running')", conversation.Id));
+
+            var stop = await JsonAsync(await CommandAsync(client, asideConversation.GetProperty("id").GetGuid(), "cancel"), HttpStatusCode.OK);
+            Assert.Equal(("command_run_cancelled", "success"),
+                (stop.GetProperty("disposition").GetString(), stop.GetProperty("tone").GetString()));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ChannelGenericCommandsKeepBuiltInsAndAdmitTemplateMessagesInOrder()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-registry-{Guid.NewGuid():N}", "Channel Registry"));
+        var root = Directory.CreateTempSubdirectory("harness-channel-commands-").FullName;
+        try
+        {
+            await using var factory = CommandFactory(connectionString, owner, root);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id);
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "deploy.md", "Deploy $1: !`echo ok`");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore");
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+            var worker = CreateInboxWorker(factory, inbox);
+            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+
+            async Task<ChannelInboundReceipt> ProcessAsync(ChannelInboundEnvelope envelope)
+            {
+                await inbox.ReceiveAsync(account, envelope, CancellationToken.None);
+                var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+                await worker.ProcessAsync(receipt, CancellationToken.None);
+                return receipt;
+            }
+            Task<string> Disposition(Guid id) => ScalarAsync<string>(connectionString,
+                "SELECT disposition FROM channel_inbound_events WHERE id=@id", id);
+            Task<string> Response(Guid id) => ScalarAsync<string>(connectionString,
+                "SELECT content FROM channel_outbox WHERE source_event_id=@id", id);
+            ChannelInboundEnvelope Command(string id, string name, string? argument = null) =>
+                Envelope(id, "allowed", argument) with { Kind = "command", CommandName = name };
+
+            var stop = await ProcessAsync(Command("stop", "stop"));
+            Assert.Equal("command_no_active_run", await Disposition(stop.Id));
+            var help = await ProcessAsync(Command("help", "help"));
+            var helpText = await Response(help.Id);
+            Assert.StartsWith("""
+                Harness commands
+                /new — start a fresh conversation
+                /stop or /cancel — stop the active response
+                /model [exact-model-id] — show or select the model
+                /think [level|default] — show or select the thinking level
+                /status — show the current binding state
+                /help — show this message
+                """.ReplaceLineEndings("\n"), helpText, StringComparison.Ordinal);
+            Assert.Contains("\n/deploy — Template from .harness/commands/deploy.md", helpText, StringComparison.Ordinal);
+            // Arguments for a command without one, unknown names and turn commands sent as
+            // controls are answered with help, as native argument errors are.
+            foreach (var (id, name, argument) in new[] { ("status-args", "status", "extra"), ("unknown", "nonexistent", null),
+                         ("turn-control", "init", null) })
+            {
+                var receipt = await ProcessAsync(Command(id, name, argument));
+                Assert.Equal("command_help", await Disposition(receipt.Id));
+                Assert.Equal(helpText, await Response(receipt.Id));
+            }
+            var compact = await ProcessAsync(Command("compact", "compact"));
+            Assert.Equal("command_compaction_unavailable", await Disposition(compact.Id));
+            var denied = await ProcessAsync(Envelope("denied-stop", "stranger", null) with { Kind = "command", CommandName = "stop" });
+            Assert.Equal("ignored", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", denied.Id));
+
+            var aside = await ProcessAsync(Envelope("aside", "allowed", "/aside now"));
+            Assert.Equal(("failed", "command_separate_conversation_unavailable"),
+                (await ScalarAsync<string>(connectionString, "SELECT status FROM channel_inbound_events WHERE id=@id", aside.Id),
+                 await Disposition(aside.Id)));
+
+            var deploy = await ProcessAsync(Envelope("deploy", "allowed", "/deploy prod"));
+            var deployRun = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", deploy.Id);
+            Assert.Equal("""
+                [Harness command /deploy · .harness/commands/deploy.md]
+                Deploy prod:
+                [Harness command output: `echo ok` · exit 0]
+                ok
+                [/Harness command output]
+                """.ReplaceLineEndings("\n"), await ScalarAsync<string>(connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'", deployRun));
+
+            // A later template message on the same route waits for the active run without
+            // running its interpolation; ordinary slash text stays a message.
+            var queued = await ProcessAsync(Envelope("deploy-again", "allowed", "/deploy staging"));
+            Assert.Equal(("received", "waiting_for_active_run"),
+                (await ScalarAsync<string>(connectionString, "SELECT status FROM channel_inbound_events WHERE id=@id", queued.Id),
+                 await Disposition(queued.Id)));
+            await CompleteRunAsync(connectionString, deployRun, owner.Id, conversation.Id, "Deployed");
+            await ExecuteAsync(connectionString,
+                "UPDATE channel_inbound_events SET available_at=clock_timestamp() WHERE id=@id", queued.Id);
+            var queuedReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal(queued.Id, queuedReceipt.Id);
+            await worker.ProcessAsync(queuedReceipt, CancellationToken.None);
+            var stagingRun = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", queued.Id);
+            Assert.Contains("Deploy staging:", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'", stagingRun), StringComparison.Ordinal);
+            await CompleteRunAsync(connectionString, stagingRun, owner.Id, conversation.Id, "Deployed");
+
+            var plain = await ProcessAsync(Envelope("plain", "allowed", "/usr/local is full"));
+            var plainRun = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", plain.Id);
+            Assert.Equal("/usr/local is full", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'", plainRun));
+            await CompleteRunAsync(connectionString, plainRun, owner.Id, conversation.Id, "Noted");
+
+            var init = await ProcessAsync(Envelope("init", "allowed", "/init keep it short"));
+            var initRun = await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", init.Id);
+            Assert.StartsWith("[Harness command /init · built-in]\n", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM messages WHERE run_id=@id AND role='user'", initRun), StringComparison.Ordinal);
+
+            // The expanded turn keeps the message's provenance: its answer replies there.
+            await outbox.ProjectResponsesAsync(CancellationToken.None);
+            Assert.Equal("Deployed", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM channel_outbox WHERE source_event_id=@id", deploy.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task LegacySemanticCommandKindsMigrateToGenericCommands()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"command-kind-migration-{Guid.NewGuid():N}", "Command Kind Migration");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var accountId = Guid.NewGuid();
+        var ids = new Dictionary<string, Guid>();
+        try
+        {
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var transaction = await connection.BeginTransactionAsync();
+                await using (var setup = new NpgsqlCommand("""
+                    ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_kind_check;
+                    ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_content_by_kind_check;
+                    INSERT INTO channel_accounts (id, owner_user_id, name, type, configuration, authentication_state, enabled)
+                    VALUES (@account, @owner, 'Migration', 'cloak', '{}'::jsonb, 'authenticated', TRUE);
+                    """, connection, transaction))
+                {
+                    setup.Parameters.AddWithValue("account", accountId);
+                    setup.Parameters.AddWithValue("owner", owner.Id);
+                    await setup.ExecuteNonQueryAsync();
+                }
+                foreach (var (kind, content) in new[] { ("start_fresh", (string?)null), ("cancel", null), ("status", null),
+                             ("model", "alternate-model"), ("think", "high"), ("help", null) })
+                {
+                    ids[kind] = Guid.NewGuid();
+                    await using var insert = new NpgsqlCommand("""
+                        INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind,
+                            native_scope_id, native_conversation_id, native_user_id, native_message_id, content)
+                        VALUES (@id, @owner, @account, @key, @kind, 'group', 'server', 'channel', 'allowed', @key, @content);
+                        """, connection, transaction);
+                    insert.Parameters.AddWithValue("id", ids[kind]);
+                    insert.Parameters.AddWithValue("owner", owner.Id);
+                    insert.Parameters.AddWithValue("account", accountId);
+                    insert.Parameters.AddWithValue("key", $"legacy:{kind}");
+                    insert.Parameters.AddWithValue("kind", kind);
+                    insert.Parameters.Add("content", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)content ?? DBNull.Value;
+                    await insert.ExecuteNonQueryAsync();
+                }
+                await transaction.CommitAsync();
+            }
+            await DatabaseInitializer.InitializeAsync(configuration);
+            foreach (var (kind, name, content) in new[] { ("start_fresh", "new", (string?)null), ("cancel", "cancel", null),
+                         ("status", "status", null), ("model", "model", "alternate-model"), ("think", "think", "high"), ("help", "help", null) })
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var read = new NpgsqlCommand(
+                    "SELECT kind, command_name, content, status FROM channel_inbound_events WHERE id=@id", connection);
+                read.Parameters.AddWithValue("id", ids[kind]);
+                await using var reader = await read.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(("command", name, content, "received"),
+                    (reader.GetString(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetString(3)));
+            }
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var legacy = new NpgsqlCommand("""
+                    INSERT INTO channel_inbound_events (id, owner_user_id, account_id, event_key, kind, conversation_kind,
+                        native_scope_id, native_conversation_id, native_user_id, native_message_id)
+                    VALUES (gen_random_uuid(), @owner, @account, 'legacy:after', 'status', 'group', 'server', 'channel', 'allowed', 'after');
+                    """, connection);
+                legacy.Parameters.AddWithValue("owner", owner.Id);
+                legacy.Parameters.AddWithValue("account", accountId);
+                var violation = await Assert.ThrowsAsync<PostgresException>(() => legacy.ExecuteNonQueryAsync());
+                Assert.Equal(PostgresErrorCodes.CheckViolation, violation.SqlState);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+}

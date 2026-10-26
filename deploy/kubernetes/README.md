@@ -12,7 +12,7 @@ The manifests define one Harness server Pod with its execution sidecar and one w
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
 - Compaction uses its own `Compaction__*` settings even when their current values match `LlamaCpp__*`. `Compaction__BaseUrl` must point to a generation-capable llama.cpp endpoint (currently port `18080`), never the embeddings endpoint on port `18081`.
 - This site selects `active` goal-ledger mode unless a saved runtime override takes precedence. Settings → Runtime can switch between Disabled, Shadow and Active without a restart. Its explicit `GoalLedger__*` provider points to the generation-capable Gemma endpoint on port `18080`; observations are persisted and inspectable, and active mode supplies goal guidance at the awaited observation boundaries. Goal failures produce visible run warnings instead of stopping main work. Rollout and canary semantics are documented in [Goal ledger](../../docs/goals-and-skills.md#observer-lifecycle-and-modes) and should be assessed using live results.
-- Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces`, 1 GiB each beneath `/srv/harness/codex`, `/srv/harness/claude`, `/srv/harness/channels`, and `/srv/harness/web-search`. The static hostPath PVs pin the server there and retain data after PVC deletion.
+- Node `k8s-cp-01` has at least 10 GiB available beneath `/srv/harness/workspaces`, 1 GiB each beneath `/srv/harness/codex`, `/srv/harness/claude`, `/srv/harness/channels`, and `/srv/harness/web-search`, and 10 GiB beneath `/srv/harness/tools` for language packs (all four packs use about 1 GiB installed; an upgrade needs room for two versions of a pack while it is published). The static hostPath PVs pin the server there and retain data after PVC deletion.
 - Codex CLI is pinned in the server image to `0.162.1`. `CODEX_HOME=/var/lib/harness/codex` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; Codex writes file-backed credentials there (including `auth.json` mode `0600`). Agent commands run only in the separate execution sidecar, which does not mount the Codex PVC or receive server secrets. Each command additionally enters a fail-closed Landlock domain for its one agent workspace. Workspace file reads also reject symlinks atomically. The node kernel must expose Landlock (Linux 5.13 or newer; the deployed node is expected to be newer). Do not place Codex tokens in Kubernetes Secrets, environment variables, ConfigMaps, database rows, images, or logs. Codex app-server startup verifies the exact executable version, home path, and that its sibling `codex-code-mode-host` launches successfully; it does not require an authenticated account. The CLI, code-mode host and paired `codex-resources/bwrap` resource and their release archives are SHA-256 pinned in the image. The paired bubblewrap resource follows the native resource search and does not enable native shell tools. The helper executes native dynamic tools and must come from the same Codex release. After building the server image, run `python3 scripts/test-codex-code-mode-host.py docker run --rm -i --network none --entrypoint /usr/local/bin/codex-code-mode-host IMAGE` to verify actual JavaScript execution, dynamic-tool callback/result delivery, and shutdown without a model call. This smoke supplements provider integration tests; it does not prove model-side tool selection.
 - Cloak's official Bot SDK is pinned in the server image and runs under the bundled Node runtime. `/var/lib/harness/channels` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; it contains write-only bot tokens and SDK E2EE identity/conversation keys. The execution sidecar does not mount it. Treat `/srv/harness/channels` as credential-bearing backup material, allow server egress to the hosted or configured self-hosted Cloak WebSocket endpoint, and keep the server Deployment at one replica until cross-instance account leases are implemented.
 - `172.16.8.18` is either free in the Cilium LB pool or already assigned only to the canonical `harness/harness-web-lan` Service immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
@@ -221,7 +221,7 @@ browser push-registration rejection is not mistaken for a Harness server failure
 
 ## Build, distribute, and deploy
 
-The checked-in manifests reference `harness-server:637ff27da665`, `harness-exec-runtime:637ff27da665`, and `harness-web:ffb3d4e5475b`. The web image was released alone, with owner authorization, so the single server Pod was not restarted; the server and exec-runtime images' build inputs are unchanged between `637ff27` and `ffb3d4e` (receipts in `review/ui-polish-20261026/release/`). These are recorded image selections, **not** proof that the current source is built or deployed. For an update, select one verified source revision and a corresponding immutable image tag, build all three images from that same checkout, and update every manifest reference consistently before applying it. Do not label new source with an old release tag merely to reuse these examples.
+The checked-in manifests reference `harness-server:5846ead4f765`, `harness-exec-runtime:5846ead4f765`, `harness-web:5846ead4f765` and `harness-storage-helper:5846ead4f765`, built from one git archive of source `5846ead4f765` (coding mode; build and gate receipts in `review/coding-mode-20261026/`). These are recorded image selections, **not** proof that the current source is built or deployed. For an update, select one verified source revision and a corresponding immutable image tag, build all four images from that same checkout, and update every manifest reference consistently before applying it. Do not label new source with an old release tag merely to reuse these examples.
 
 Use the server Dockerfile’s default `final` stage for the server, its `exec-runtime` target for the sidecar, and `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this site uses local image distribution rather than a registry. Verify imports on every eligible node. Exact transfer commands depend on operator access and are intentionally not automated here.
 
@@ -261,7 +261,7 @@ canonical Harness Service. A different owner is a hard stop:
 )
 ```
 
-Create the host directories on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, `install -d -m 0700 /srv/harness/claude`, `install -d -m 0700 /srv/harness/channels`, and `install -d -m 0700 /srv/harness/web-search`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Keep the Codex, Claude, channel-state and web-search directories private and back them up as credential-bearing state. Existing deployments that already have the Claude volume apply only the two updated Deployments and preserve all five PV/PVC specs, identities and bindings. Add the Claude PV/PVC only when that claim is absent. For an existing five-volume deployment, prepare and review the two Deployment objects before applying:
+Create the host directories on `k8s-cp-01` as root (`install -d -m 1770 -g 1654 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, `install -d -m 0700 /srv/harness/claude`, `install -d -m 0700 /srv/harness/channels`, `install -d -m 0700 /srv/harness/web-search`, `install -d -m 0700 /srv/harness/storage-credentials`, and `install -d -m 0755 /srv/harness/tools`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image, except that the workspace root stays `root:1654` mode `1770` (see [Remote storage](../../docs/remote-storage.md), "Workspace layout"). Keep the Codex, Claude, channel-state and web-search directories private and back them up as credential-bearing state. Existing deployments that already have the Claude volume apply only the two updated Deployments and preserve all five PV/PVC specs, identities and bindings. Add the Claude PV/PVC only when that claim is absent. For an existing five-volume deployment, prepare and review the two Deployment objects before applying:
 
 ```bash
 # Use the reviewed release file containing exactly the server and web Deployments.
@@ -284,3 +284,63 @@ Open <http://172.16.8.18/> from a LAN workstation. The server uses `Recreate`, s
 ## Brave Web Search state
 
 The updated storage manifest includes the server-only `harness-web-search-state` PV/PVC under `/srv/harness/web-search` using this deployment’s existing node-affinity pattern. Apply the storage definition before the updated server deployment; adapt the path/node for another site. The permission initializer and server mount it, not `exec-runtime`. Build and select the new image rather than assuming the recorded image digest contains this feature. Keys are entered through **Settings → Web Search**, never committed to this manifest. Review the [feature and storage guide](../../docs/web-search.md) before activation.
+
+## Remote project storage
+
+Optional per-project NFS/SMB shares ([contract and measurements](../../docs/remote-storage.md)) add
+three things: the privileged storage-mount helper DaemonSet (`storage-helper.yaml`, namespace
+`harness-storage`, pinned to `k8s-cp-01`, host network, Unix socket in `/run/harness-storage`), the
+server-only SMB credential volume (`storage-credentials.yaml`, `/srv/harness/storage-credentials`),
+and `mountPropagation: HostToContainer` on the workspace mounts of the server and exec containers
+in `server.yaml`, so shares mounted later appear in both without a restart. Local projects need
+none of it; without the helper every remote project is offline.
+
+Rollout, from one verified checkout (the propagation change needs one server restart; the server
+uses `Recreate`, so schedule it: it interrupts live voice sessions):
+
+1. Build `harness-storage-helper:<tag>` with
+   `docker build -f src/Harness.StorageHelper/Dockerfile -t harness-storage-helper:<tag> .` beside
+   the server, exec-runtime and web images, import it on `k8s-cp-01`, and use the same `<tag>` in
+   `storage-helper.yaml` and `server.yaml`.
+2. On `k8s-cp-01`, confirm the prerequisites: `findmnt -o TARGET,PROPAGATION /` and
+   `findmnt -T /srv/harness/workspaces -o TARGET,PROPAGATION` report `shared`;
+   `modinfo -F filename nfs nfsv4 cifs` succeeds; then `install -d -m 0700 /srv/harness/storage-credentials`.
+3. Confirm the cluster's Pod Security admission allows the `harness-storage` namespace label
+   `pod-security.kubernetes.io/enforce: privileged` (Bidirectional propagation requires a
+   privileged container). Nothing else in `harness` becomes privileged.
+4. Apply only the new resources: `kubectl apply -f deploy/kubernetes/storage-credentials.yaml`, then
+   `kubectl apply -f deploy/kubernetes/storage-helper.yaml` and
+   `kubectl -n harness-storage rollout status daemonset/harness-storage-helper --timeout=2m`.
+   On the node, `ls -l /run/harness-storage` must show `helper.sock` (`0660 root:1654`) and `token`
+   (`0640 root:1654`). The helper takes ownership of `/srv/harness/workspaces` and its `projects`
+   directory at start: both become `root:1654` mode `1770` (`stat -c '%a %U:%G'` shows
+   `1770 root:1654`; the server's init container sets the same on the workspace root), which
+   [Remote storage](../../docs/remote-storage.md) explains. Existing agent workspaces and local
+   projects keep their `1654` ownership.
+5. Apply the reviewed server Deployment (this is the one restart), then
+   `kubectl -n harness rollout status deployment/harness-server --timeout=5m` and the health checks
+   from [Build, distribute, and deploy](#build-distribute-and-deploy).
+6. Verify propagation: `grep ' /var/lib/harness/workspaces ' /proc/self/mountinfo` in the `server`
+   container and `grep ' /workspaces ' /proc/self/mountinfo` in `exec-runtime` (via `kubectl exec`)
+   both show a `master:` field.
+
+Shares are mounted on the node, not in a Pod: restarting or updating the helper keeps them, and
+the server's monitor remounts every remote project after a node reboot. Before deleting the helper
+DaemonSet, unmount remote projects (or detach them on the node with `umount -f -l
+/srv/harness/workspaces/projects/<project-id>`); their mount points stay as root-owned `0000`
+directories so nothing writes a local copy.
+
+## GitHub upstream credential key
+
+Project upstream tokens are stored encrypted in PostgreSQL under a key that only the server container mounts, from the optional Secret `harness-upstream-credential-key` (file `credential-key`, mode `0440`, group `1654`). Create it once before entering tokens; never commit it to this manifest:
+
+```bash
+kubectl -n harness create secret generic harness-upstream-credential-key \
+  --from-literal=credential-key="$(openssl rand -base64 32)"
+```
+
+Without the Secret the server starts normally and upstreams work for public repositories (fetch only). Back the key up with the database: replacing it makes saved tokens unreadable until they are re-entered. The server needs outbound HTTPS to `github.com` and `api.github.com`. See the [feature guide](../../docs/upstream.md).
+
+## Language-pack tools volume
+
+The storage manifest includes the `harness-tools` PV/PVC under `/srv/harness/tools` on `k8s-cp-01`, using the same node-affinity pattern. The permission initializer makes it `1654:1654` mode `0755`; the server mounts it read/write at `/var/lib/harness/tools` (`Tools__RootPath`), and `exec-runtime` mounts it **read-only** at `/opt/harness-tools`, where the command sandbox already grants read and execute (`/opt` is in the launcher's fixed read/execute list), so language servers, formatters and pack toolchains such as `dotnet` run without any write access to the packs. Packs are installed from **Settings → Language packs**; the server downloads each pinned artifact, verifies its size and sha256, extracts it into `.staging/` on the same volume and publishes it by rename, so the sidecar never sees a partial pack. The volume holds only verified upstream release files and no credentials. For an existing deployment, add the `harness-tools` PV/PVC alone (do not re-apply the other storage objects), create the host directory, then apply the reviewed server Deployment with the new mounts and a server/exec image pair built from the same commit: the execution runtime's language endpoints and the server's language tools ship together. See [Language packs](../../docs/language-packs.md).

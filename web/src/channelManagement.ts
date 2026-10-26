@@ -131,6 +131,10 @@ export type ChannelBinding = {
   requireAgentName: boolean
   showThinking: boolean
   showTokenUsage: boolean
+  // A coding binding: every conversation it creates codes in this project.
+  projectId: string | null
+  projectName: string | null
+  attachDiff: boolean
   enabled: boolean
   nativeAvailable: boolean
   nativeAvailabilityReason: string | null
@@ -409,6 +413,9 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || typeof item.requireAgentName !== 'boolean'
         || typeof item.showThinking !== 'boolean'
         || typeof item.showTokenUsage !== 'boolean'
+        || !nullableString(item.projectId, 100) || !nullableString(item.projectName, 100)
+        || (item.projectId === null) !== (item.projectName === null)
+        || typeof item.attachDiff !== 'boolean' || item.attachDiff && item.projectId === null
         || typeof item.enabled !== 'boolean'
         || typeof item.nativeAvailable !== 'boolean'
         || !nullableString(item.nativeAvailabilityReason, 100)
@@ -458,6 +465,9 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       requireAgentName: item.requireAgentName,
       showThinking: item.showThinking,
       showTokenUsage: item.showTokenUsage,
+      projectId: item.projectId,
+      projectName: item.projectName,
+      attachDiff: item.attachDiff,
       enabled: item.enabled,
       nativeAvailable: item.nativeAvailable,
       nativeAvailabilityReason: item.nativeAvailabilityReason,
@@ -468,6 +478,57 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       allowedUsers,
     }
   })
+}
+
+// The coding projects a binding can target (GET /api/projects), reduced to what
+// the bindings workspace shows and pre-fills.
+export type ChannelProjectOption = {
+  id: string
+  name: string
+  ready: boolean
+  defaultAgentId: string | null
+  defaultProviderId: string | null
+  defaultModel: string | null
+}
+
+export function decodeChannelProjects(value: unknown): ChannelProjectOption[] {
+  if (!Array.isArray(value)) throw new Error('Projects response is invalid.')
+  return value.map((candidate) => {
+    const item = object(candidate)
+    if (!item || !string(item.id, 100) || !string(item.name, 100)
+        || !['creating', 'ready'].includes(String(item.state))
+        || !nullableString(item.defaultAgentId, 100) || !nullableString(item.defaultProviderId, 100)
+        || !nullableString(item.defaultModel, 500)) {
+      throw new Error('Projects response is invalid.')
+    }
+    return {
+      id: item.id,
+      name: item.name,
+      ready: item.state === 'ready',
+      defaultAgentId: item.defaultAgentId,
+      defaultProviderId: item.defaultProviderId,
+      defaultModel: item.defaultModel,
+    }
+  })
+}
+
+// Choosing a project pre-fills the project's pinned agent and provider/model
+// (the binding keeps its own explicit selection, which the user can still change).
+export function projectBindingDefaults(
+  project: ChannelProjectOption,
+  agentIds: readonly string[],
+  providers: readonly { id: string; model: string }[],
+): { agentId?: string; providerId?: string; model?: string; reasoningEffort?: null } {
+  const defaults: { agentId?: string; providerId?: string; model?: string; reasoningEffort?: null } = {}
+  if (project.defaultAgentId !== null && agentIds.includes(project.defaultAgentId))
+    defaults.agentId = project.defaultAgentId
+  const provider = providers.find((item) => item.id === project.defaultProviderId)
+  if (provider) {
+    defaults.providerId = provider.id
+    defaults.model = project.defaultModel ?? provider.model
+    defaults.reasoningEffort = null
+  }
+  return defaults
 }
 
 export function decodeChannelVoiceSession(value: unknown): ChannelVoiceSession {

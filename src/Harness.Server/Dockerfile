@@ -6,8 +6,10 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 COPY src/Harness.Server/Harness.Server.csproj src/Harness.Server/
+COPY src/Harness.StorageContracts/Harness.StorageContracts.csproj src/Harness.StorageContracts/
 RUN dotnet restore src/Harness.Server/Harness.Server.csproj
 COPY src/Harness.Server/ src/Harness.Server/
+COPY src/Harness.StorageContracts/ src/Harness.StorageContracts/
 COPY src/Harness.CloakAdapter/bridge.mjs src/Harness.CloakAdapter/bridge.mjs
 COPY src/Harness.CloakAdapter/voice-engine.mjs src/Harness.CloakAdapter/voice-engine.mjs
 COPY src/Harness.CloakAdapter/voice-context.mjs src/Harness.CloakAdapter/voice-context.mjs
@@ -16,7 +18,25 @@ COPY src/Harness.CloakAdapter/directory-discovery.mjs src/Harness.CloakAdapter/d
 COPY src/Harness.CloakAdapter/thread-recovery.mjs src/Harness.CloakAdapter/thread-recovery.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs src/Harness.CloakAdapter/media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs src/Harness.CloakAdapter/keystore.mjs
-RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore
+# libharness_bash.so comes from the glibc-matched bash-parser stage below.
+RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore \
+    -p:HarnessBuildBashParser=false
+
+# tree-sitter-bash for shell deny rules, compiled on the final image's base so the
+# shared object links against the same glibc. Sources are pinned archives verified
+# by size and SHA256 in scripts/build-bash-parser.
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS bash-parser
+COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
+COPY --chmod=0755 scripts/fetch-pinned-archive /src/scripts/fetch-pinned-archive
+COPY --chmod=0755 scripts/build-bash-parser /src/scripts/build-bash-parser
+COPY src/Harness.BashParser/harness_bash.c /src/src/Harness.BashParser/harness_bash.c
+RUN --mount=type=cache,id=harness-bash-parser-archives,target=/var/cache/harness-bash-parser,sharing=locked \
+    apt-get -o APT::Update::Error-Mode=any update \
+    && apt-get upgrade -y --with-new-pkgs \
+    && apt-get install -y --no-install-recommends ca-certificates curl gcc libc6-dev \
+    && /src/scripts/build-bash-parser /opt/harness-bash-parser /var/cache/harness-bash-parser \
+    && harness-record-container-packages apt \
+    && rm -rf /var/lib/apt/lists/*
 
 FROM node:24.21.0-bookworm-slim AS cloak-adapter
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
@@ -295,7 +315,9 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app .
+COPY --from=bash-parser /opt/harness-bash-parser/libharness_bash.so /app/libharness_bash.so
 COPY --from=build /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/sdk
+COPY --from=bash-parser /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/bash-parser
 COPY --from=cloak-adapter /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/cloak-adapter
 COPY --from=cloak-supervisor /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/cloak-supervisor
 COPY --from=codex /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/codex

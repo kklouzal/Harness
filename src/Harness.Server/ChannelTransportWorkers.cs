@@ -31,7 +31,24 @@ internal sealed record ChannelInboundReceipt(
     int TurnRevision,
     Guid? QuestionId = null,
     long SourceMutationRevision = 0,
-    bool AttachmentCleanupPending = false);
+    bool AttachmentCleanupPending = false,
+    string? CommandName = null);
+
+// The canonical user text of an inbound channel message: a native reply carries
+// its quoted target first. Turn admission, edits and boundary steering share it.
+internal static class ChannelInboundContent
+{
+    internal static string Project(string content, string? replyMessageId, string? replyUserId, string? replyContent)
+    {
+        if (replyMessageId is null) return content;
+        var identity = $"Native reply to message {replyMessageId} from user {replyUserId}";
+        return replyContent is { } repliedContent
+            ? $"[{identity}]\n{repliedContent}\n\n{content}"
+            : $"[{identity}; quoted content unavailable]\n\n{content}";
+    }
+}
+
+internal sealed record ChannelSteeringTarget(Guid RunId, Guid BindingId);
 
 internal sealed class ChannelInboxStore(
     IConfiguration configuration,
@@ -56,13 +73,14 @@ internal sealed class ChannelInboxStore(
                 native_group_id, content, occurred_at, channel_mode,
                 native_reply_message_id, native_reply_user_id,
                 native_reply_occurred_at, native_reply_content,
-                native_mentions, native_attachments, question_id)
+                native_mentions, native_attachments, question_id, command_name)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
                 @user_id, @user_display_name, @message_id, @group_id, @content,
                 @occurred_at, @channel_mode, @reply_message_id, @reply_user_id,
-                @reply_occurred_at, @reply_content, @mentions, @attachments, @question_id)
+                @reply_occurred_at, @reply_content, @mentions, @attachments, @question_id,
+                @command_name)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -73,6 +91,7 @@ internal sealed class ChannelInboxStore(
         command.Parameters.AddWithValue("account_id", account.Id);
         command.Parameters.AddWithValue("event_key", input.EventKey);
         command.Parameters.AddWithValue("kind", input.Kind);
+        AddNullableText(command, "command_name", input.CommandName);
         command.Parameters.Add("question_id", NpgsqlDbType.Uuid).Value = (object?)input.QuestionId ?? DBNull.Value;
         command.Parameters.AddWithValue("conversation_kind", input.ConversationKind);
         AddNullableText(command, "scope_id", input.Address.ScopeId);
@@ -140,7 +159,8 @@ internal sealed class ChannelInboxStore(
                       e.native_reply_message_id, e.native_reply_user_id,
                       e.native_reply_occurred_at, e.native_reply_content,
                       e.native_mentions::text, e.native_attachments::text,
-                      e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending;
+                      e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
+                      e.command_name;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -163,7 +183,7 @@ internal sealed class ChannelInboxStore(
             DeserializeList<ChannelMentionTarget>(reader.GetString(20)),
             DeserializeList<ChannelAttachmentReference>(reader.GetString(21)),
             reader.GetInt32(22), reader.GetInt32(23), reader.IsDBNull(24) ? null : reader.GetGuid(24),
-            reader.GetInt64(25), reader.GetBoolean(26));
+            reader.GetInt64(25), reader.GetBoolean(26), reader.IsDBNull(27) ? null : reader.GetString(27));
     }
 
     internal async Task<bool> FinishAsync(
@@ -250,11 +270,14 @@ internal sealed class ChannelInboxStore(
         return applied is true;
     }
 
+    // steering: the active run that may take this waiting message at a tool-group
+    // boundary (RunSteeringStore); recomputed, or cleared, at every attempt.
     internal async Task RequeueAsync(
         ChannelInboundReceipt receipt,
         TimeSpan delay,
         string disposition,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ChannelSteeringTarget? steering = null)
     {
         const string sql = """
             UPDATE channel_inbound_events
@@ -262,6 +285,8 @@ internal sealed class ChannelInboxStore(
                 disposition = CASE WHEN disposition='attachment_cleanup_pending' THEN disposition
                     WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @disposition ELSE 'source_changed' END,
                 available_at = clock_timestamp() + CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @delay ELSE interval '0' END,
+                steering_run_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_run END,
+                steering_binding_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_binding END,
                 lease_until = NULL, updated_at = clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner AND status='processing'
               AND attempt_count=@attempt;
@@ -272,6 +297,8 @@ internal sealed class ChannelInboxStore(
         AddReceiptParameters(command, receipt);
         command.Parameters.AddWithValue("disposition", disposition);
         command.Parameters.AddWithValue("delay", delay);
+        command.Parameters.Add("steering_run", NpgsqlDbType.Uuid).Value = (object?)steering?.RunId ?? DBNull.Value;
+        command.Parameters.Add("steering_binding", NpgsqlDbType.Uuid).Value = (object?)steering?.BindingId ?? DBNull.Value;
         if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
     }
 
@@ -345,7 +372,6 @@ internal sealed class ChannelInboxAttachmentCleanupException(Exception failure)
 internal sealed class ChannelInboxWorker(
     ChannelInboxStore store,
     ChannelSubconversationRouter subconversationRouter,
-    IChannelConversationControl conversationControl,
     ChannelCommandService commandService,
     ChannelAttachmentIngressService attachmentIngress,
     ConversationTurnAdmissionService turnAdmission,
@@ -355,7 +381,8 @@ internal sealed class ChannelInboxWorker(
     ChannelTypingWakeSignal typingWakeSignal,
     ChannelActivityWakeSignal activityWakeSignal,
     DatabaseInitializationReadiness readiness,
-    ILogger<ChannelInboxWorker> logger) : BackgroundService
+    ILogger<ChannelInboxWorker> logger,
+    ProviderPluginDescriptorCatalog? providerPlugins = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -379,51 +406,120 @@ internal sealed class ChannelInboxWorker(
                     await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken);
                     continue;
                 }
-                try { await ProcessAsync(receipt, stoppingToken); }
-                catch (ChannelInboxAttachmentCleanupException exception) when (!stoppingToken.IsCancellationRequested)
+                // A message naming a command may run template shell interpolation for up
+                // to its time budget, and a long-running control command (/btw) calls its
+                // provider. Both run beside this loop (bounded), so controls such as /stop
+                // and other routes are not held behind them; a route stays ordered because
+                // the processing claim blocks later messages there.
+                if (receipt.Kind == "message" && receipt.ChannelMode == "text"
+                    && CommandNames.TryParseInvocation(receipt.Content, out _, out _)
+                    || receipt.Kind == "command" && receipt.CommandName is { } commandName
+                    && commandService.IsLongRunning(commandName))
                 {
-                    await RecordCleanupFailureAsync(receipt, exception, stoppingToken);
+                    if (_commandMessages.Wait(0))
+                    {
+                        var claimed = receipt;
+                        Track(Task.Run(async () =>
+                        {
+                            try { await ProcessClaimedAsync(claimed, stoppingToken); }
+                            catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+                            {
+                                if (logger.IsEnabled(LogLevel.Error))
+                                    logger.LogError(exception,
+                                        "Channel inbound event {EventId} failed outside its receipt; its lease will recover it",
+                                        claimed.Id);
+                            }
+                            finally { _commandMessages.Release(); }
+                        }, CancellationToken.None));
+                    }
+                    else await RequeueClaimedAsync(receipt, "waiting_for_command_capacity", stoppingToken);
+                    continue;
                 }
-                catch (Exception exception) when (
-                    exception is NpgsqlException or TimeoutException)
-                {
-                    if (logger.IsEnabled(LogLevel.Warning))
-                        logger.LogWarning(exception,
-                            "Channel inbound event {EventId} hit a transient storage failure",
-                            receipt.Id);
-                    try
-                    {
-                        await store.RequeueAsync(receipt, TimeSpan.FromSeconds(2),
-                            "storage_retry", stoppingToken);
-                    }
-                    catch (Exception requeueException) when (
-                        requeueException is NpgsqlException or TimeoutException)
-                    {
-                        // The lease is the final recovery boundary if the database is down.
-                        if (logger.IsEnabled(LogLevel.Warning))
-                            logger.LogWarning(requeueException,
-                                "Channel inbound event {EventId} could not be requeued; its lease will recover it",
-                                receipt.Id);
-                    }
-                }
-                catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
-                {
-                    if (logger.IsEnabled(LogLevel.Warning))
-                        logger.LogWarning(exception,
-                            "Channel inbound event {EventId} failed", receipt.Id);
-                    try
-                    {
-                        await DiscardAttachmentsAsync(receipt, stoppingToken, exception);
-                        await store.FinishAsync(receipt, "failed", "processing_error", exception.Message, stoppingToken);
-                    }
-                    catch (ChannelInboxAttachmentCleanupException cleanup)
-                    {
-                        await RecordCleanupFailureAsync(receipt, cleanup, stoppingToken);
-                    }
-                }
+                await ProcessClaimedAsync(receipt, stoppingToken);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally
+        {
+            Task[] pending;
+            lock (_commandTasks) pending = [.. _commandTasks];
+            foreach (var task in pending)
+            {
+                try { await task; }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+            }
+        }
+    }
+
+    internal const int MaximumConcurrentCommandMessages = 2;
+    private readonly SemaphoreSlim _commandMessages = new(MaximumConcurrentCommandMessages, MaximumConcurrentCommandMessages);
+    private readonly List<Task> _commandTasks = [];
+
+    private void Track(Task task)
+    {
+        lock (_commandTasks) _commandTasks.Add(task);
+        _ = task.ContinueWith(completed =>
+        {
+            lock (_commandTasks) _commandTasks.Remove(completed);
+        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+    }
+
+    private async Task RequeueClaimedAsync(ChannelInboundReceipt receipt, string reason, CancellationToken stoppingToken)
+    {
+        try { await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1), reason, stoppingToken); }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            // The processing lease recovers the event if the database is down.
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Channel inbound event {EventId} could not be requeued; its lease will recover it", receipt.Id);
+        }
+    }
+
+    private async Task ProcessClaimedAsync(ChannelInboundReceipt receipt, CancellationToken stoppingToken)
+    {
+        try { await ProcessAsync(receipt, stoppingToken); }
+        catch (ChannelInboxAttachmentCleanupException exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            await RecordCleanupFailureAsync(receipt, exception, stoppingToken);
+        }
+        catch (Exception exception) when (
+            exception is NpgsqlException or TimeoutException)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Channel inbound event {EventId} hit a transient storage failure",
+                    receipt.Id);
+            try
+            {
+                await store.RequeueAsync(receipt, TimeSpan.FromSeconds(2),
+                    "storage_retry", stoppingToken);
+            }
+            catch (Exception requeueException) when (
+                requeueException is NpgsqlException or TimeoutException)
+            {
+                // The lease is the final recovery boundary if the database is down.
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(requeueException,
+                        "Channel inbound event {EventId} could not be requeued; its lease will recover it",
+                        receipt.Id);
+            }
+        }
+        catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Channel inbound event {EventId} failed", receipt.Id);
+            try
+            {
+                await DiscardAttachmentsAsync(receipt, stoppingToken, exception);
+                await store.FinishAsync(receipt, "failed", "processing_error", exception.Message, stoppingToken);
+            }
+            catch (ChannelInboxAttachmentCleanupException cleanup)
+            {
+                await RecordCleanupFailureAsync(receipt, cleanup, stoppingToken);
+            }
+        }
     }
 
     internal async Task ProcessAsync(
@@ -462,49 +558,7 @@ internal sealed class ChannelInboxWorker(
             return;
         }
 
-        if (receipt.Kind == "start_fresh")
-        {
-            await DiscardAttachmentsAsync(receipt, cancellationToken);
-            var outcome = await conversationControl.StartFreshFromChannelAsync(new(
-                receipt.AccountId, receipt.Address, receipt.NativeUserId,
-                receipt.EventKey), cancellationToken);
-            switch (outcome.Status)
-            {
-                case ChannelConversationRotationStatus.Started:
-                case ChannelConversationRotationStatus.Replayed:
-                    await store.FinishWithResponseAsync(receipt, "admitted",
-                        "conversation_rotated", "Started a fresh Harness conversation.",
-                        cancellationToken);
-                    return;
-                case ChannelConversationRotationStatus.Busy:
-                    await store.FinishWithResponseAsync(receipt, "failed",
-                        "conversation_busy",
-                        "The current Harness conversation is still running. Try /new again when it finishes.",
-                        cancellationToken);
-                    return;
-                case ChannelConversationRotationStatus.ProviderUnavailable:
-                    await store.FinishWithResponseAsync(receipt, "failed",
-                        "provider_unavailable",
-                        "A fresh Harness conversation could not be started because its agent has no available chat provider.",
-                        cancellationToken);
-                    return;
-                case ChannelConversationRotationStatus.SubconversationRequired:
-                    await store.FinishWithResponseAsync(receipt, "failed",
-                        "invalid_subconversation",
-                        "Start a fresh conversation from inside an individual sub-conversation.",
-                        cancellationToken);
-                    return;
-                case ChannelConversationRotationStatus.DeniedOrNotFound:
-                    await store.FinishAsync(receipt, "ignored", "not_authorized",
-                        null, cancellationToken);
-                    return;
-                default:
-                    throw new InvalidOperationException(
-                        $"Unexpected channel conversation rotation outcome '{outcome.Status}'.");
-            }
-        }
-
-        if (receipt.Kind != "message")
+        if (receipt.Kind == "command")
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
             var outcome = await commandService.ExecuteAsync(receipt, cancellationToken);
@@ -514,7 +568,7 @@ internal sealed class ChannelInboxWorker(
                     null, cancellationToken);
                 return;
             }
-            await store.FinishWithResponseAsync(receipt, "admitted",
+            await store.FinishWithResponseAsync(receipt, outcome.Status,
                 outcome.Disposition, outcome.Response!, cancellationToken);
             return;
         }
@@ -574,7 +628,27 @@ internal sealed class ChannelInboxWorker(
                 cancellationToken, exception);
             return;
         }
-        var admission = await AdmitTurnAsync(receipt, attachmentIds, cancellationToken);
+        // "/name args" text naming a turn command (a template, /init) is admitted as
+        // that command's expanded turn, keeping this message's provenance and order.
+        var messageCommand = await commandService.ResolveMessageAsync(receipt, cancellationToken);
+        if (messageCommand?.Failure is { } commandFailure)
+        {
+            if (!commandFailure.Authorized)
+            {
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
+                await store.FinishAsync(receipt, "ignored", "not_authorized", null, cancellationToken);
+            }
+            else
+            {
+                await FailWithResponseAsync(receipt, commandFailure.Disposition,
+                    commandFailure.Response!, cancellationToken);
+            }
+            return;
+        }
+        // A command turn is never delivered as steering: it is its own turn.
+        var (admission, steeringTarget) = messageCommand?.Contention is { } contention
+            ? (new ConversationTurnAdmissionOutcome(contention), null)
+            : await AdmitTurnAsync(receipt, attachmentIds, messageCommand?.Turn, cancellationToken);
         switch (admission.Status)
         {
             case ConversationTurnAdmissionStatus.Admitted:
@@ -586,8 +660,11 @@ internal sealed class ChannelInboxWorker(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
                 break;
             case ConversationTurnAdmissionStatus.Busy:
+                // A steerable message stays first in its inbox: the active run takes it
+                // at its next tool-group boundary, or it becomes the next turn as before.
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
-                    "waiting_for_active_run", cancellationToken);
+                    steeringTarget is null ? "waiting_for_active_run" : "waiting_for_steering_boundary",
+                    cancellationToken, steeringTarget);
                 break;
             case ConversationTurnAdmissionStatus.CompactionPending:
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(5),
@@ -639,15 +716,34 @@ internal sealed class ChannelInboxWorker(
                 await DiscardAttachmentsAsync(receipt, cancellationToken);
                 wakeSignal.Signal();
                 break;
+            case ConversationTurnAdmissionStatus.SelectionChanged:
+                await FailWithResponseAsync(receipt, "selection_changed",
+                    "The conversation's model selection changed while the command was prepared. Send it again.",
+                    cancellationToken);
+                break;
             default:
                 throw new InvalidOperationException(
                     $"Unexpected channel turn admission outcome '{admission.Status}'.");
         }
     }
 
+    private async Task<(ConversationTurnAdmissionOutcome Outcome, ChannelSteeringTarget? Steering)> AdmitTurnAsync(
+        ChannelInboundReceipt receipt,
+        IReadOnlyList<Guid> attachmentIds,
+        CommandTurn? commandTurn,
+        CancellationToken cancellationToken)
+    {
+        var steering = (ChannelSteeringTarget?)null;
+        var outcome = await AdmitTurnAsync(receipt, attachmentIds, commandTurn,
+            target => steering = target, cancellationToken);
+        return (outcome, steering);
+    }
+
     private async Task<ConversationTurnAdmissionOutcome> AdmitTurnAsync(
         ChannelInboundReceipt receipt,
         IReadOnlyList<Guid> attachmentIds,
+        CommandTurn? commandTurn,
+        Action<ChannelSteeringTarget> steerable,
         CancellationToken cancellationToken)
     {
         const string routeSql = """
@@ -786,8 +882,15 @@ internal sealed class ChannelInboxWorker(
         }
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId,
-            ProjectContent(receipt), $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
-            cancellationToken, receipt.QuestionId);
+            ProjectContent(commandTurn is null ? receipt : receipt with { Content = commandTurn.Content }),
+            $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
+            cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model);
+        if (outcome.Status == ConversationTurnAdmissionStatus.Busy && commandTurn is null
+            && receipt.ChannelMode == "text"
+            && attachmentIds.Count == 0 && receipt.Attachments.Count == 0 && receipt.QuestionId is null
+            && await SteerableRunAsync(connection, transaction, receipt, bindingId, conversationId,
+                cancellationToken) is { } runId)
+            steerable(new(runId, bindingId));
         if (outcome.Status is not (
                 ConversationTurnAdmissionStatus.Admitted or
                 ConversationTurnAdmissionStatus.Replayed))
@@ -803,6 +906,53 @@ internal sealed class ChannelInboxWorker(
         }
         await transaction.CommitAsync(cancellationToken);
         return outcome;
+    }
+
+    // Text input may steer the conversation's active run when that run's tool loop
+    // is Harness-owned (deferred tools, no native steering) and it was started from
+    // this same channel address, so its reply returns where the message was sent.
+    // Voice input, files and question answers stay ordinary queued turns.
+    private async Task<Guid?> SteerableRunAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        ChannelInboundReceipt receipt,
+        Guid bindingId,
+        Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        if (providerPlugins is null) return null;
+        await using var command = new NpgsqlCommand("""
+            SELECT r.id, COALESCE(r.provider_type, p.type)
+            FROM runs r
+            INNER JOIN conversations c ON c.id=r.conversation_id AND c.owner_user_id=r.owner_user_id
+            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            INNER JOIN channel_inbound_events origin ON origin.id=r.channel_origin_event_id
+                AND origin.owner_user_id=r.owner_user_id
+            WHERE r.owner_user_id=@owner AND r.conversation_id=@conversation
+              AND r.status IN ('queued','running')
+              AND origin.binding_id=@binding AND origin.account_id=@account
+              AND origin.native_scope_id IS NOT DISTINCT FROM @scope_id
+              AND origin.native_conversation_id=@native_conversation
+              AND origin.native_thread_id IS NOT DISTINCT FROM @thread_id
+              AND NOT EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id)
+              AND NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
+              AND EXISTS (SELECT 1 FROM execution_scopes scope
+                  WHERE scope.id=r.execution_scope_id AND scope.kind='ordinary');
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("account", receipt.AccountId);
+        ChannelInboxStore.AddNullableText(command, "scope_id", receipt.Address.ScopeId);
+        command.Parameters.AddWithValue("native_conversation", receipt.Address.ConversationId);
+        ChannelInboxStore.AddNullableText(command, "thread_id", receipt.Address.ThreadId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var runId = reader.GetGuid(0);
+        return providerPlugins.TryGet(reader.GetString(1), out var descriptor)
+               && descriptor.Supports(ProviderCapabilities.DeferredToolExecution)
+               && !descriptor.Supports(ProviderCapabilities.RunSteering)
+            ? runId : null;
     }
 
     private async Task FailWithResponseAsync(
@@ -854,15 +1004,9 @@ internal sealed class ChannelInboxWorker(
         }
     }
 
-    private static string ProjectContent(ChannelInboundReceipt receipt)
-    {
-        if (receipt.RepliedTo is not { } reply) return receipt.Content!;
-        var identity = $"Native reply to message {reply.NativeMessageId} " +
-                       $"from user {reply.NativeUserId}";
-        return reply.Content is { } repliedContent
-            ? $"[{identity}]\n{repliedContent}\n\n{receipt.Content}"
-            : $"[{identity}; quoted content unavailable]\n\n{receipt.Content}";
-    }
+    private static string ProjectContent(ChannelInboundReceipt receipt) =>
+        ChannelInboundContent.Project(receipt.Content!, receipt.RepliedTo?.NativeMessageId,
+            receipt.RepliedTo?.NativeUserId, receipt.RepliedTo?.Content);
 }
 
 internal sealed record ChannelTypingTarget(
@@ -1036,7 +1180,8 @@ internal sealed class ChannelOutboxStore(
     ChannelTypingWakeSignal typingWakeSignal,
     ChannelActivityWakeSignal activityWakeSignal,
     ConversationContextService contextService,
-    ILogger<ChannelOutboxStore> logger)
+    ILogger<ChannelOutboxStore> logger,
+    IChannelTurnChangeSource? turnChanges = null)
 {
     private static readonly JsonSerializerOptions PresentationJsonOptions = new(
         JsonSerializerDefaults.Web)
@@ -1046,6 +1191,12 @@ internal sealed class ChannelOutboxStore(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    // Cloak's per-message upload total; a generated file never pushes a reply past it.
+    internal const long MaxGeneratedDeliveryBytes = 25 * 1024 * 1024;
+
+    private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
+    private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
 
     internal async Task EnqueueResponseAsync(
         Guid eventId,
@@ -1083,7 +1234,146 @@ internal sealed class ChannelOutboxStore(
     // projected assistant rows.
     internal async Task ProjectResponsesAsync(CancellationToken cancellationToken)
     {
-        const string sql = """
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(_projectResponsesSql, connection);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (await reader.ReadAsync(cancellationToken)
+            && (reader.GetBoolean(0) || reader.GetBoolean(1)))
+        {
+            wakeSignal.Signal();
+            typingWakeSignal.Signal();
+            activityWakeSignal.Signal();
+        }
+    }
+
+    // Presentation enrichment is deliberately complete before ClaimAsync changes
+    // a row to "sending". Provider metadata lookup can fail or Harness can stop
+    // here without creating an indeterminate-delivery record for a frame that was
+    // never attempted.
+    internal async Task<bool> PrepareNextPresentationAsync(
+        CancellationToken cancellationToken)
+    {
+        ChannelPresentationSource? source = null;
+        await using (var connection = new NpgsqlConnection(_connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand(_presentationSelectSql, connection);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+                source = new(
+                    reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5),
+                    reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.IsDBNull(7) ? null : reader.GetInt32(7),
+                    reader.GetBoolean(8), reader.GetBoolean(9), reader.GetBoolean(10),
+                    reader.IsDBNull(11) ? null : reader.GetString(11),
+                    reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetGuid(13));
+        }
+        if (source is null) return false;
+
+        var projection = await BuildPresentationAsync(source, cancellationToken);
+        var changes = IsFinalReply(source) && turnChanges is not null
+            ? await ReadTurnChangesAsync(turnChanges, source, cancellationToken)
+            : null;
+        // A summary that does not fit the reply is left out, and so is its diff: the diff is never
+        // sent without the summary that introduces it.
+        if (changes is not null && WithChanges(projection, changes.Summary) is { } withChanges) projection = withChanges;
+        else changes = null;
+        const string updateSql = """
+            UPDATE channel_outbox
+            SET content=@content, presentation=@presentation,
+                generated_file_name=@file_name, generated_file_media_type=@file_media_type,
+                generated_file=@file,
+                presentation_pending=false, updated_at=clock_timestamp()
+            WHERE id=@id AND status='queued' AND presentation_pending;
+            """;
+        await using var updateConnection = new NpgsqlConnection(_connectionString);
+        await updateConnection.OpenAsync(cancellationToken);
+        await using var update = new NpgsqlCommand(updateSql, updateConnection);
+        update.Parameters.AddWithValue("id", source.Id);
+        update.Parameters.AddWithValue("content", projection.Content);
+        update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value =
+            projection.Presentation is null
+                ? DBNull.Value
+                : JsonSerializer.Serialize(
+                    ChannelPresentationContract.Validate(projection.Presentation),
+                    PresentationJsonOptions);
+        update.Parameters.Add("file_name", NpgsqlDbType.Text).Value =
+            (object?)changes?.File?.FileName ?? DBNull.Value;
+        update.Parameters.Add("file_media_type", NpgsqlDbType.Text).Value =
+            (object?)changes?.File?.MediaType ?? DBNull.Value;
+        update.Parameters.Add("file", NpgsqlDbType.Bytea).Value =
+            (object?)changes?.File?.Content ?? DBNull.Value;
+        return await update.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    // The final reply of a run: its last assistant message after success, or the failure notice.
+    private static bool IsFinalReply(ChannelPresentationSource source) =>
+        source.EventKind == "message" && source.RunId is not null
+        && (source.SourceRunSequence is null || source.IsTerminalAssistant);
+
+    // The diff rides with the reply's own files; it is left out (and the summary says so) when it
+    // would exceed the per-delivery file count or the channel's per-message upload total.
+    private async Task<ChannelTurnChanges?> ReadTurnChangesAsync(
+        IChannelTurnChangeSource source,
+        ChannelPresentationSource reply,
+        CancellationToken cancellationToken)
+    {
+        var changes = await source.ReadAsync(
+            reply.OwnerUserId, reply.RunId!.Value, reply.AttachDiff, cancellationToken);
+        if (changes?.File is not { } file) return changes;
+        long count = 0, bytes = 0;
+        if (reply.SourceMessageId is { } messageId)
+        {
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand("""
+                SELECT count(*), COALESCE(sum(byte_length), 0)::bigint
+                FROM message_attachments
+                WHERE owner_user_id=@owner AND message_id=@message;
+                """, connection);
+            command.Parameters.AddWithValue("owner", reply.OwnerUserId);
+            command.Parameters.AddWithValue("message", messageId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            count = reader.GetInt64(0);
+            bytes = reader.GetInt64(1);
+        }
+        return count < AttachmentLimits.MaxFilesPerTurn
+               && bytes + file.Content.Length <= MaxGeneratedDeliveryBytes
+            ? changes
+            : changes with
+            {
+                Summary = changes.Summary + "\n(The diff was not attached: this reply already carries the most files a message can hold.)",
+                File = null
+            };
+    }
+
+    // The outbox content bound (channel_outbox.content); a reply already at it keeps its text
+    // unchanged rather than failing every presentation attempt.
+    internal const int MaxOutboxContentCharacters = 1_048_576;
+
+    /// <summary>The reply with the change summary appended, or null when it would exceed the outbox content bound.</summary>
+    internal static ChannelPresentationProjection? WithChanges(
+        ChannelPresentationProjection projection,
+        string summary)
+    {
+        var content = projection.Content.TrimEnd() + "\n\n" + summary;
+        if (content.Length > MaxOutboxContentCharacters) return null;
+        if (projection.Presentation is not { } presentation
+            || presentation.Sections.Count >= ChannelPresentationContract.MaxSections
+            || summary.Length > ChannelPresentationContract.MaxSectionContentCharacters)
+            return new(content, null);
+        return new(content, presentation with
+        {
+            Sections = [.. presentation.Sections,
+                new(ChannelPresentationSectionKind.Detail, "Changes", summary)]
+        });
+    }
+
+    private static string BuildProjectResponsesSql(IChannelTurnChangeSource? turnChanges) => $$"""
             WITH checkpoint AS (
                 SELECT started_at
                 FROM channel_projection_checkpoints
@@ -1127,33 +1417,34 @@ internal sealed class ChannelOutboxStore(
                 FROM channel_outbox o
                 INNER JOIN channel_accounts a
                   ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
+                INNER JOIN channel_inbound_events e ON e.id=o.source_event_id
+                LEFT JOIN runs r
+                  ON r.id=o.source_run_id AND r.owner_user_id=e.owner_user_id
                 WHERE o.status='queued' AND o.presentation_pending
                   AND o.available_at <= clock_timestamp()
                   AND a.enabled
                   AND a.authentication_state IN ('not_required','authenticated')
+                  -- A held final reply wakes nothing until it is released (no busy loop).
+                  AND NOT {{HeldFinalReplySql(turnChanges)}}
             );
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (await reader.ReadAsync(cancellationToken)
-            && (reader.GetBoolean(0) || reader.GetBoolean(1)))
-        {
-            wakeSignal.Signal();
-            typingWakeSignal.Signal();
-            activityWakeSignal.Signal();
-        }
-    }
 
-    // Presentation enrichment is deliberately complete before ClaimAsync changes
-    // a row to "sending". Provider metadata lookup can fail or Harness can stop
-    // here without creating an indeterminate-delivery record for a frame that was
-    // never attempted.
-    internal async Task<bool> PrepareNextPresentationAsync(
-        CancellationToken cancellationToken)
-    {
-        const string selectSql = """
+    // A queued reply (o, its event e, its run r) that is its run's final reply while the turn-change
+    // source still awaits the run's settlement (bounded by that source).
+    private static string HeldFinalReplySql(IChannelTurnChangeSource? turnChanges) => $$"""
+        (o.source_run_id IS NOT NULL AND e.kind='message'
+            AND (o.source_run_sequence IS NULL
+                 OR r.status='succeeded' AND NOT EXISTS (
+                     SELECT 1 FROM messages later
+                     WHERE later.run_id=o.source_run_id
+                       AND later.owner_user_id=o.owner_user_id
+                       AND later.role='assistant'
+                       AND later.run_sequence > o.source_run_sequence))
+            AND {{turnChanges?.AwaitingSql("r") ?? "FALSE"}})
+        """;
+
+    // The turn-change source contributes its bounded wait predicate.
+    private static string BuildPresentationSelectSql(IChannelTurnChangeSource? turnChanges) => $$"""
             SELECT o.id, o.content, e.kind, e.disposition, o.source_run_id,
                    e.owner_user_id, r.status, o.source_run_sequence,
                    o.source_run_sequence IS NOT NULL
@@ -1167,7 +1458,8 @@ internal sealed class ChannelOutboxStore(
                          AND later.run_sequence > o.source_run_sequence
                    ),
                    COALESCE(b.show_thinking, TRUE),
-                   COALESCE(b.show_token_usage, TRUE)
+                   COALESCE(b.show_token_usage, TRUE), e.command_name,
+                   COALESCE(b.attach_diff, FALSE), o.source_message_id
             FROM channel_outbox o
             INNER JOIN channel_accounts a
               ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
@@ -1180,6 +1472,9 @@ internal sealed class ChannelOutboxStore(
               AND o.available_at <= clock_timestamp()
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
+              -- A run's final reply waits (bounded) until the run's changes are recorded,
+              -- holding later replies of its route behind it.
+              AND NOT {{HeldFinalReplySql(turnChanges)}}
               AND NOT EXISTS (
                   SELECT 1
                   FROM channel_outbox earlier
@@ -1208,43 +1503,6 @@ internal sealed class ChannelOutboxStore(
                      o.source_run_sequence NULLS LAST, o.id
             LIMIT 1;
             """;
-        ChannelPresentationSource? source = null;
-        await using (var connection = new NpgsqlConnection(_connectionString))
-        {
-            await connection.OpenAsync(cancellationToken);
-            await using var command = new NpgsqlCommand(selectSql, connection);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
-                source = new(
-                    reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
-                    reader.IsDBNull(3) ? null : reader.GetString(3),
-                    reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5),
-                    reader.IsDBNull(6) ? null : reader.GetString(6),
-                    reader.IsDBNull(7) ? null : reader.GetInt32(7),
-                    reader.GetBoolean(8), reader.GetBoolean(9), reader.GetBoolean(10));
-        }
-        if (source is null) return false;
-
-        var projection = await BuildPresentationAsync(source, cancellationToken);
-        const string updateSql = """
-            UPDATE channel_outbox
-            SET content=@content, presentation=@presentation,
-                presentation_pending=false, updated_at=clock_timestamp()
-            WHERE id=@id AND status='queued' AND presentation_pending;
-            """;
-        await using var updateConnection = new NpgsqlConnection(_connectionString);
-        await updateConnection.OpenAsync(cancellationToken);
-        await using var update = new NpgsqlCommand(updateSql, updateConnection);
-        update.Parameters.AddWithValue("id", source.Id);
-        update.Parameters.AddWithValue("content", projection.Content);
-        update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value =
-            projection.Presentation is null
-                ? DBNull.Value
-                : JsonSerializer.Serialize(
-                    ChannelPresentationContract.Validate(projection.Presentation),
-                    PresentationJsonOptions);
-        return await update.ExecuteNonQueryAsync(cancellationToken) == 1;
-    }
 
     private async Task<ChannelPresentationProjection> BuildPresentationAsync(
         ChannelPresentationSource source,
@@ -1327,27 +1585,22 @@ internal sealed class ChannelOutboxStore(
         var displayContent = source.Content.Trim();
         if (displayContent.Length > ChannelPresentationContract.MaxSectionContentCharacters)
             return new(source.Content, null);
-        var title = source.EventKind switch
+        var title = source.CommandName switch
         {
             "status" => "Harness status",
             "model" => "Harness model",
             "think" => "Harness thinking",
             "help" => "Harness commands",
-            "cancel" => "Harness cancellation",
-            "start_fresh" => "Harness conversation",
-            _ => "Harness"
+            "stop" or "cancel" => "Harness cancellation",
+            "new" => "Harness conversation",
+            { } name => "Harness /" + name,
+            null => "Harness"
         };
-        var tone = source.Disposition switch
+        var tone = CommandTones.For(source.Disposition ?? string.Empty) switch
         {
-            "command_run_cancelled" or "conversation_rotated" =>
-                ChannelPresentationTone.Success,
-            { } value when value.Contains("unavailable", StringComparison.Ordinal)
-                || value.Contains("failed", StringComparison.Ordinal) =>
-                ChannelPresentationTone.Error,
-            { } value when value.Contains("rejected", StringComparison.Ordinal)
-                || value.Contains("busy", StringComparison.Ordinal)
-                || value.Contains("changed", StringComparison.Ordinal) =>
-                ChannelPresentationTone.Warning,
+            CommandTone.Success => ChannelPresentationTone.Success,
+            CommandTone.Error => ChannelPresentationTone.Error,
+            CommandTone.Warning => ChannelPresentationTone.Warning,
             _ => ChannelPresentationTone.Informational
         };
         var detail = displayContent.StartsWith(title, StringComparison.Ordinal)
@@ -1611,7 +1864,9 @@ internal sealed class ChannelOutboxStore(
                    claimed.native_group_id, claimed.content,
                    claimed.presentation::text,
                    e.native_message_id, e.native_user_id, e.occurred_at,
-                   claimed.source_message_id, claimed.owner_user_id
+                   claimed.source_message_id, claimed.owner_user_id,
+                   claimed.generated_file_name, claimed.generated_file_media_type,
+                   claimed.generated_file
             FROM claimed
             INNER JOIN channel_accounts a
               ON a.id=claimed.account_id AND a.owner_user_id=claimed.owner_user_id
@@ -1635,6 +1890,7 @@ internal sealed class ChannelOutboxStore(
         string sourceNativeUserId;
         Guid? sourceMessageId;
         Guid ownerUserId;
+        ChannelAttachmentUpload? generated = null;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             if (!await reader.ReadAsync(cancellationToken))
@@ -1667,11 +1923,18 @@ internal sealed class ChannelOutboxStore(
                     reader.GetDateTime(14));
             sourceMessageId = reader.IsDBNull(15) ? null : reader.GetGuid(15);
             ownerUserId = reader.GetGuid(16);
+            if (!reader.IsDBNull(17))
+            {
+                var bytes = (byte[])reader.GetValue(19);
+                generated = new(reader.GetString(17), "file", reader.GetString(18), bytes.LongLength,
+                    _ => Task.FromResult<Stream>(new MemoryStream(bytes, writable: false)));
+            }
         }
-        var attachments = sourceMessageId is { } messageId
+        IReadOnlyList<ChannelAttachmentUpload> attachments = sourceMessageId is { } messageId
             ? await ReadAttachmentsAsync(
                 connection, transaction, ownerUserId, messageId, cancellationToken)
             : Array.Empty<ChannelAttachmentUpload>();
+        if (generated is not null) attachments = [.. attachments, generated];
         await transaction.CommitAsync(cancellationToken);
         var delivery = new ChannelDelivery(id, conversationKind, address,
             targetUserId, groupId, content, replyTo,
@@ -1790,9 +2053,12 @@ internal sealed class ChannelOutboxStore(
         int? SourceRunSequence,
         bool IsTerminalAssistant,
         bool ShowThinking,
-        bool ShowTokenUsage);
+        bool ShowTokenUsage,
+        string? CommandName,
+        bool AttachDiff,
+        Guid? SourceMessageId);
 
-    private sealed record ChannelPresentationProjection(
+    internal sealed record ChannelPresentationProjection(
         string Content,
         ChannelMessagePresentation? Presentation);
 

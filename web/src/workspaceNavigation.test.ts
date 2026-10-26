@@ -23,6 +23,7 @@ const navigation: WorkspaceNavigation = {
   settingsSection: 'runtime',
   settingsRegistry: 'providers',
   wikiPageId: 'wiki:summary',
+  chatMode: 'conversation',
 }
 
 test('round-trips a validated workspace navigation snapshot', () => {
@@ -36,6 +37,16 @@ test('rejects malformed or unsupported workspace navigation snapshots', () => {
   assert.equal(readWorkspaceNavigation(storageWith(JSON.stringify({ ...navigation, view: 'unknown' }))), null)
   assert.equal(readWorkspaceNavigation(storageWith(JSON.stringify({ ...navigation, settingsSection: 'unknown' }))), null)
   assert.equal(readWorkspaceNavigation(storageWith(JSON.stringify({ ...navigation, settingsRegistry: 'unknown' }))), null)
+  assert.equal(readWorkspaceNavigation(storageWith(JSON.stringify({ ...navigation, chatMode: 'projects' }))), null)
+})
+
+test('the Chat page mode persists, and snapshots from before Coding mode restore Conversation mode', () => {
+  const value: WorkspaceNavigation = { ...navigation, view: 'chat', chatMode: 'coding' }
+  const storage = storageWith(null)
+  writeWorkspaceNavigation(storage, value)
+  assert.deepEqual(readWorkspaceNavigation(storage), value)
+  const { chatMode: _mode, ...older } = navigation
+  assert.deepEqual(readWorkspaceNavigation(storageWith(JSON.stringify(older))), navigation)
 })
 
 test('normalizes empty persisted identifiers to no selection', () => {
@@ -47,6 +58,22 @@ test('normalizes empty persisted identifiers to no selection', () => {
 test('Channel Bindings restores independently of the Settings registry', () => {
   for (const registry of ['providers', 'channels'] as const) {
     const value: WorkspaceNavigation = { ...navigation, view: 'channel-bindings', settingsRegistry: registry }
+    const storage = storageWith(null)
+    writeWorkspaceNavigation(storage, value)
+    assert.deepEqual(readWorkspaceNavigation(storage), value)
+  }
+})
+
+test('the Commands settings section persists and restores', () => {
+  const value: WorkspaceNavigation = { ...navigation, view: 'settings', settingsSection: 'commands' }
+  const storage = storageWith(null)
+  writeWorkspaceNavigation(storage, value)
+  assert.deepEqual(readWorkspaceNavigation(storage), value)
+})
+
+test('every Settings section restores, including owner-wide tool services', () => {
+  for (const section of ['connections', 'channels', 'runtime', 'storage', 'web-search', 'rules', 'commands', 'language-packs'] as const) {
+    const value: WorkspaceNavigation = { ...navigation, view: 'settings', settingsSection: section }
     const storage = storageWith(null)
     writeWorkspaceNavigation(storage, value)
     assert.deepEqual(readWorkspaceNavigation(storage), value)

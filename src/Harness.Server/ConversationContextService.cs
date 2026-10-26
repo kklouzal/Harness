@@ -16,6 +16,53 @@ internal sealed class ConversationContextService(
         CancellationToken cancellationToken,
         Guid? resumeRunId = null)
     {
+        var prepared = await PrepareAsync(conversationId, ownerUserId, cancellationToken, resumeRunId);
+        if (prepared is null)
+        {
+            return null;
+        }
+
+        var currentPromptTokens = await CountAsync(prepared,
+            await ProjectAsync(prepared, null, ownerUserId, conversationId, cancellationToken), cancellationToken);
+        var promptTokens = candidateUserMessage is null
+            ? currentPromptTokens
+            : await CountAsync(prepared,
+                await ProjectAsync(prepared, candidateUserMessage, ownerUserId, conversationId, cancellationToken),
+                cancellationToken);
+        return new(
+            prepared.ContextMaximum,
+            promptTokens,
+            currentPromptTokens,
+            promptTokens - currentPromptTokens,
+            Math.Max(0, prepared.ContextMaximum - promptTokens));
+    }
+
+    /// <summary>
+    /// The provider request the next turn would send if <paramref name="userMessage"/> were its
+    /// input: the same projection the context estimate measures (effective system prompt, visible
+    /// transcript after compaction projection, retained status, instruction and coding frames, goal
+    /// and skill guidance), the conversation's effective tool catalogue, and its exact prompt size.
+    /// Null when the conversation is not the owner's.
+    /// </summary>
+    internal async Task<ConversationNextTurnRequest?> PrepareNextTurnAsync(
+        Guid conversationId,
+        Guid ownerUserId,
+        string userMessage,
+        CancellationToken cancellationToken)
+    {
+        var prepared = await PrepareAsync(conversationId, ownerUserId, cancellationToken, null);
+        if (prepared is null) return null;
+        var messages = await ProjectAsync(prepared, userMessage, ownerUserId, conversationId, cancellationToken);
+        return new(prepared.Loaded.Provider, messages, prepared.Tools, prepared.Loaded.ReasoningEffort,
+            prepared.ContextMaximum, await CountAsync(prepared, messages, cancellationToken));
+    }
+
+    private async Task<PreparedContext?> PrepareAsync(
+        Guid conversationId,
+        Guid ownerUserId,
+        CancellationToken cancellationToken,
+        Guid? resumeRunId)
+    {
         var loaded = await LoadAsync(conversationId, ownerUserId, cancellationToken, resumeRunId);
         if (loaded is null)
         {
@@ -43,51 +90,45 @@ internal sealed class ConversationContextService(
                     : $"{providerLabel} context metadata was unavailable.");
         }
 
-        var retainedSkills = loaded.Skills;
         var useSystem = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
             loaded.Provider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
         var retainedGoals = GoalGuidance.Retained(loaded.GoalState, loaded.Provider,
             loaded.ReasoningEffort, loaded.SystemPrompt, loaded.Compaction?.Id);
-        // Retained status frames are real context; the next run adds its own.
-        var currentMessages = RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
+        return new(loaded, adapter, effectiveTools, contextMaximum, useSystem, retainedGoals);
+    }
+
+    // Retained status frames are real context; the next run adds its own.
+    private async Task<IReadOnlyList<HarnessMessage>> ProjectAsync(PreparedContext prepared, string? candidateUserMessage,
+        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
+    {
+        var loaded = prepared.Loaded;
+        var messages = RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
             loaded.SystemPrompt,
             loaded.Compaction,
             loaded.Messages,
-            loaded.Tools, replayPolicy: loaded.ReplayPolicy), loaded.StatusFrames);
-        currentMessages = GoalGuidance.Current(currentMessages, retainedGoals, loaded.GoalLedger, useSystem);
-        currentMessages = SkillContextSession.Project(currentMessages, retainedSkills);
-        await HarnessReasoningReplay.MaterializeAsync(currentMessages, loaded.ReplayPolicy,
+            loaded.Tools,
+            candidateUserMessage, replayPolicy: loaded.ReplayPolicy), loaded.StatusFrames);
+        messages = GoalGuidance.Current(messages, prepared.RetainedGoals, loaded.GoalLedger, prepared.UseSystem);
+        messages = SkillContextSession.Project(messages, loaded.Skills);
+        await HarnessReasoningReplay.MaterializeAsync(messages, loaded.ReplayPolicy,
             configuration.GetConnectionString("Postgres")!, ownerUserId, conversationId, loaded.ScopeId, cancellationToken);
-        var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
-            await adapter.CountPromptTokensAsync(
-                loaded.Provider, currentMessages, HarnessToolChoice.Auto,
-                effectiveTools, new(loaded.ReasoningEffort), cancellationToken));
-        var promptTokens = currentPromptTokens;
-        if (candidateUserMessage is not null)
-        {
-            var candidateMessages = RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
-                loaded.SystemPrompt,
-                loaded.Compaction,
-                loaded.Messages,
-                loaded.Tools,
-                candidateUserMessage, replayPolicy: loaded.ReplayPolicy), loaded.StatusFrames);
-            candidateMessages = GoalGuidance.Current(candidateMessages, retainedGoals, loaded.GoalLedger, useSystem);
-            candidateMessages = SkillContextSession.Project(candidateMessages, retainedSkills);
-            await HarnessReasoningReplay.MaterializeAsync(candidateMessages, loaded.ReplayPolicy,
-                configuration.GetConnectionString("Postgres")!, ownerUserId, conversationId, loaded.ScopeId, cancellationToken);
-            promptTokens = ProviderResultContract.ValidatePromptTokenCount(
-                await adapter.CountPromptTokensAsync(
-                    loaded.Provider, candidateMessages, HarnessToolChoice.Auto,
-                    effectiveTools, new(loaded.ReasoningEffort), cancellationToken));
-        }
-
-        return new(
-            contextMaximum,
-            promptTokens,
-            currentPromptTokens,
-            promptTokens - currentPromptTokens,
-            Math.Max(0, contextMaximum - promptTokens));
+        return messages;
     }
+
+    private static async Task<int> CountAsync(PreparedContext prepared, IReadOnlyList<HarnessMessage> messages,
+        CancellationToken cancellationToken) =>
+        ProviderResultContract.ValidatePromptTokenCount(
+            await prepared.Metrics.CountPromptTokensAsync(
+                prepared.Loaded.Provider, messages, HarnessToolChoice.Auto,
+                prepared.Tools, new(prepared.Loaded.ReasoningEffort), cancellationToken));
+
+    private sealed record PreparedContext(
+        LoadedConversation Loaded,
+        IProviderPromptMetricsCapability Metrics,
+        IReadOnlyList<HarnessToolDefinition> Tools,
+        int ContextMaximum,
+        bool UseSystem,
+        IReadOnlyList<GoalGuidanceFrame> RetainedGoals);
 
     private async Task<LoadedConversation?> LoadAsync(
         Guid conversationId,
@@ -140,6 +181,7 @@ internal sealed class ConversationContextService(
             WHERE m.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
               AND m.execution_scope_id=@scope_id
+              AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
@@ -153,6 +195,7 @@ internal sealed class ConversationContextService(
               AND c.owner_user_id = @owner_user_id
               AND EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=te.run_id
                   AND source_run.execution_scope_id=@scope_id)
+              AND {TranscriptVisibility.ToolSql("te")}
               AND te.status NOT IN ('pending', 'running')
               AND te.provider_tool_name IS NOT NULL
               AND (te.provider_arguments_json IS NOT NULL OR te.raw_payload_retired_at IS NOT NULL)
@@ -172,6 +215,7 @@ internal sealed class ConversationContextService(
         selectScope.Parameters.AddWithValue("conversation_id", conversationId);
         if (await selectScope.ExecuteScalarAsync(cancellationToken) is not Guid scopeId)
             return null;
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -187,8 +231,7 @@ internal sealed class ConversationContextService(
         }
 
         var isSubagent = reader.GetBoolean(27);
-        var systemPrompt = reader.GetString(0);
-        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
         GoalLedgerProjection? goalLedger = null;
@@ -243,6 +286,14 @@ internal sealed class ConversationContextService(
         GoalGuidanceState? GoalState, IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
         ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames);
 }
+
+internal sealed record ConversationNextTurnRequest(
+    ProviderConfig Provider,
+    IReadOnlyList<HarnessMessage> Messages,
+    IReadOnlyList<HarnessToolDefinition> Tools,
+    string? ReasoningEffort,
+    int ContextMaximum,
+    int PromptTokens);
 
 internal sealed record ConversationContextEstimate(
     int ContextMaximum,

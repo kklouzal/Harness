@@ -211,7 +211,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             var stdout = ExecJobStore.JobOutputPath(fixture.ConversationId, job, "stdout.log");
             var stderr = ExecJobStore.JobOutputPath(fixture.ConversationId, job, "stderr.log");
             await PersistFixtureFence(fixture, job, fence);
-            execution = runtime.ExecuteBackgroundAsync(fixture.AgentId, job, fence,
+            execution = runtime.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(fixture.AgentId), job, fence,
                 "printf native-ready; while :; do sleep 1; done", stdout, stderr, null, TestContext.Current.CancellationToken);
             var output = Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), stdout);
             using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
@@ -618,7 +618,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                 var configuration = PostgresTestSupport.Configuration(
                     fixture.ConnectionString, "unused", "unused");
                 var wakeStore = new ConversationWakeStore(configuration, new ConversationWakeSignal());
-                using var worker = new ExecJobWorker(configuration, workspace,
+                using var worker = new ExecJobWorker(configuration, workspace.AgentRoots(),
                     new ExecJobWakeSignal(), cancellations, ready, broadcaster,
                     new TestExecRuntime(workspace, fileExecution: _ => throwFromRuntime
                         ? Task.FromException<ExecFileResult>(new InvalidOperationException(diagnostic))
@@ -661,7 +661,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             var wakeStore = new ConversationWakeStore(configuration, new ConversationWakeSignal());
             var failure = new InvalidOperationException("Injected lifecycle poll failure.");
             var polls = 0;
-            worker = new ExecJobWorker(configuration, workspace, new ExecJobWakeSignal(),
+            worker = new ExecJobWorker(configuration, workspace.AgentRoots(), new ExecJobWakeSignal(),
                 cancellations, readiness, broadcaster,
                 new TestExecRuntime(workspace, () => ++polls == 1
                     ? Task.FromResult<RuntimeLifecycleSnapshot?>(null)
@@ -1303,7 +1303,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         ExecJobSchedulingPolicy? schedulingPolicy = null,
         IExecRuntime? execRuntime = null) => new(
         PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-        workspace, wake, broadcaster, cancellations,
+        workspace.AgentRoots(), wake, broadcaster, cancellations,
         conversationWakeStore, conversationWakeSignal, schedulingPolicy, execRuntime);
 
     private static ExecJobWorker Worker(Fixture fixture, WorkspaceSettings workspace,
@@ -1318,7 +1318,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         readiness.MarkReady();
         return new ExecJobWorker(
             PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-            workspace, wake, cancellations, readiness, broadcaster,
+            workspace.AgentRoots(), wake, cancellations, readiness, broadcaster,
             runtime ?? new TestExecRuntime(workspace),
             NullLogger<ExecJobWorker>.Instance,
             conversationWakeStore,
@@ -1344,16 +1344,16 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             _files.ResetAsync(FileExecutionFence, token);
         public Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token) =>
             _files.CancelAndJoinAsync(fence, id, token);
-        public Task<ExecFileResult> ExecuteBackgroundAsync(Guid agentId, Guid id, ExecFileFence fence, string command,
+        public Task<ExecFileResult> ExecuteBackgroundAsync(ExecRootDescriptor root, Guid id, ExecFileFence fence, string command,
             string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token) =>
             _files.DispatchAsync(fence, id, (owner, lifetime) => fileExecution?.Invoke(lifetime)
-                ?? ExecFileExecution.ExecuteAsync(command, workspaces.EnsureAgentWorkspace(agentId), stdoutPath, stderrPath,
+                ?? ExecFileExecution.ExecuteAsync(command, workspaces.EnsureAgentWorkspace(root.AgentId), stdoutPath, stderrPath,
                     timeout, lifetime, false, owner), CancellationToken.None).WaitAsync(token);
         public Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
             lifecycle?.Invoke() ?? Task.FromResult<RuntimeLifecycleSnapshot?>(null);
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
-            Guid agentId,
+            ExecRootDescriptor root,
             Guid runId,
             string command,
             TimeSpan timeout,
@@ -1361,13 +1361,13 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             CancellationToken cancellationToken) =>
             ExecTool.ExecuteAsync(
                 command,
-                workspaces.EnsureAgentWorkspace(agentId),
+                workspaces.EnsureAgentWorkspace(root.AgentId),
                 timeout,
                 cancellationToken,
                 executionId);
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
-            Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
             int? activeSessionLimit,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 

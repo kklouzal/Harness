@@ -20,8 +20,10 @@ An enabled, authenticated account, exact enabled available binding, and allowed-
 Use **Settings → Channels** to register and authenticate accounts, configure
 voice following, and inspect account runtime status. **Channel Bindings**, between
 Skill Library and Settings, has a searchable directory of individual bindings.
-Select one to inspect its native address, agent, model, availability, access and
-voice state, or use its edit, remove, fresh-conversation and Chat actions.
+Select one to inspect its native address, agent, model, coding project,
+availability, access and voice state, or use its edit, remove, fresh-conversation
+and Chat actions. A text binding can target a coding project
+([Coding bindings](#coding-bindings)).
 
 To add a Cloak binding, choose an account and enter the server ID. **Load channels**
 retrieves the visible channel names and actual text/voice/forum types. Filter by
@@ -82,6 +84,10 @@ The SDK receives a broad event stream. The adapter filters self-messages, unsupp
 
 Per-address inbox order is FIFO even when the head waits for an active conversation. Allowed native edits/deletes update the corresponding canonical source under their actual state; a generic retry does not erase accepted effects. Provider-acknowledged steering and restart fallback retain their separate receipts. Late/replayed events cannot silently become a different human request.
 
+Text input that arrives while the conversation's run is active can steer that run instead of waiting for it to end, when the run's tool loop is Harness-owned (llama.cpp, vLLM, TensorFold; see [steering an active run](api.md#steering-an-active-run)) and the run was started from this same channel address, so its reply returns where the message was sent. The message stays first in its inbox, marked with the run (`waiting_for_steering_boundary`), and is rechecked on every inbox attempt. At the run's next tool-group boundary Harness takes it only if it is still first in its address's inbox, its sender is still allowed, its binding and account are still enabled and it still routes to that conversation; it is then appended to the run's input message as `[User steering follow-up]` (origin `user_steering`, receipt `channel:<event>:<revision>`, the identity its own turn would have had) and the event is recorded `admitted` / `steered_at_boundary` with no run of its own. Otherwise nothing changes: the message remains queued and becomes the next ordinary turn once the run ends, in FIFO order, as before. Voice input, messages with files and answers to pending questions always stay ordinary turns, as does input for a run started elsewhere (Web, a schedule or another address), a scheduled or isolated run, or a run on a provider with native steering (Codex keeps FIFO for new messages).
+
+An edit or delete while such a message still waits applies to the queued message as usual, and the boundary delivers its current text. After delivery the model has already received it, so a later edit or delete is `too_late`, like one for a message whose turn has finished. A steered message gets no activity reaction or reply of its own; the run's replies go to the message that started the run.
+
 Text bindings use `single` or `subconversation` routing. A discovered thread/forum child maps to its own canonical conversation; parent bindings supply defaults and policy without merging separate child transcripts. Native scope/channel/thread IDs remain opaque. A display label or a child ID passed in the wrong route slot is not interchangeable with the actual parent/child address.
 
 Thread activity metadata can recover a missing or reordered message for a current
@@ -94,7 +100,14 @@ expiry logs that messages may have been missed. Binding changes, disconnect and
 shutdown retire pending recovery and fence late results; ordinary message delivery
 and Core's authorization/deduplication checks remain authoritative.
 
-`/new` rotates the exact authorized route’s conversation atomically, with duplicate-request handling and active-work checks. A child route is rotated in that native child so the target is unambiguous. Other commands use the installed command table and shared Core turn/state paths; registering a command must not also admit its message as ordinary text. No history import or remote administrative privilege is implied.
+Commands come from the shared [command registry](commands.md); anyone on the binding's allowed-user list can use them, and access is otherwise limited on the channel side. Adapters deliver them in two forms:
+
+- **Control commands** (`/new`, `/stop`, `/cancel`, `/model`, `/think`, `/status`, `/help`, `/compact`, and controls of later features) become one generic `command` inbound event carrying the command name and an optional argument of at most 500 characters. Like the former per-command kinds, these events do not wait behind queued messages, so `/stop` acts while a message waits for the active run. Core rechecks the route and resolves the name; an unknown name, an argument for a command without one, or a turn command sent this way is answered with `/help`. Registering a command must not also admit its message as ordinary text.
+- **Turn commands and templates** (`/init`, `.harness/commands`, global templates) are message text `/name args`. When the text names a turn command available in that conversation, Core admits the expanded turn instead of the text, keeping the message's provenance, FIFO position, edits and reply routing; shell interpolation waits until the conversation is free. Text naming nothing (for example `/usr/local is full`) stays an ordinary message. Templates that need a separate conversation (`agent`, `subagent`) are refused with a reply because a binding shows one conversation.
+
+Cloak registers commands natively once per bot client, not per binding, so the bridge registers the built-ins the server lists at startup (name, description, kind and optional single string option, at most 40) and parses the same names in direct-message text. A native turn command callback (for example `/init`) emits the message `/init args`. Templates are never registered natively; they work as message text in every binding. History-recovered command text in server channels reproduces the same control or help reply.
+
+`/new` rotates the exact authorized route’s conversation atomically, with duplicate-request handling and active-work checks. A child route is rotated in that native child so the target is unambiguous. No history import or remote administrative privilege is implied.
 
 `/model` lists models using the conversation's current selection; `/model exact-model-id`
 checks the requested model and resets thinking to **Provider default**. `/think` lists the
@@ -103,6 +116,21 @@ explicitly advertised aliases. `/think default` clears the saved effort so the p
 controls its default; it does not pin the catalog's current default level. These commands
 retain the original provider snapshot for race checks and reject selection changes while
 the authorized conversation has queued/running work.
+
+## Coding bindings
+
+A text binding can target a [coding project](coding.md) of its owner (**Channel Bindings → Project**). Every conversation such a binding creates is a coding conversation of that project: the database rows (`project_branches`, `coding_conversations`) are written in the same transaction as the conversation, and the branch ref and worktree follow lazily before its first run (or before a command or an inbound attachment needs the worktree; an attachment whose worktree cannot be created is answered with `attachment_unavailable`), so routing never runs git.
+
+| Channel | Conversations |
+|---|---|
+| Forum (`subconversation`) | Each post is its own coding conversation, branch `harness/<binding-name>-<id8>` and worktree, started from the project's recorded default-branch commit. The binding's own conversation stays a plain provider/model/thinking template that children are cloned from. |
+| Text channel (`single`) | The canonical conversation is one coding conversation. `/new` (or **Start fresh**) rotates to a new coding conversation on a fresh branch from the current default branch; the previous conversation keeps its branch, its pull request and its transcript, and stays in the project's list. `/new` inside a forum post rotates only that post the same way. |
+
+- **Agent and model.** The agent is chosen explicitly, as for every binding (the web pre-fills the project's pinned agent). The `agent_id` is part of the binding's conversation key and an implicit project default would change routing when the project's default changes. Without an explicit provider selection the API uses the project's pinned provider/model. Later conversations clone the binding's current selection, as for any binding.
+- **Changing the project** starts a fresh canonical conversation and retires child mappings (after the same active-work checks as an agent change). Removing the project keeps all earlier conversations and branches in the project. A project bound by any binding cannot be deleted. The delete is refused with the binding names rather than detaching the bindings silently: detaching would turn the next channel message into a non-coding turn without the owner noticing.
+- **Commands.** `/plan`, `/build`, `/undo`, `/redo`, `/checkpoints`, `/diff` and, with a GitHub upstream, `/pr` are ordinary registry built-ins, available because the route's conversation is a coding conversation. They are registered natively with the other built-ins (within the limit of 40 names and aliases). Anyone on the binding's allowed-user list can use them. Harness adds no role list; restrict access on the Cloak side.
+- **Change summary.** After a turn that produced a turn commit, the run's final reply ends with a compact summary. It lists the files changed and the line counts, the branch and short commit, up to 10 paths (control characters replaced, 160 characters each, then "… and N more"), and the open pull request's link. In rich presentations the summary is a `Changes` detail section. The reply waits in the outbox until the turn commit was attempted (`coding_turn_settlements`, written for channel-originated runs). After 120 seconds without that record (for example a restart between the run's success and its commit) it is sent without a summary. A failed run's failure notice carries the summary the same way. The summary is written into the outbox row once, before the first send attempt, so retries resend exactly the same reply. Only file names, counts and the patch itself leave Harness; tool output and reasoning follow the normal presentation rules.
+- **Diff attachment.** With `attachDiff` the reply also carries the turn commit's patch as `<branch-slug>-<commit12>.diff` (`text/x-diff`). The exact patch bytes are cut at a line boundary at 256 KiB with a trailing marker naming the full commit, and stored with the outbox row. The diff is left out, with a note in the summary, when the reply already carries six files or the total would exceed Cloak's 25 MiB per-message upload; a reply too long to take the summary (1,048,576 characters) is sent without both. A git failure while listing files or reading the patch (each read is bounded to 15 seconds, since the summary is prepared in the outbox's single producer pass) is stated in the summary instead of delaying the reply.
 
 ## Replies, questions and semantic presentation
 

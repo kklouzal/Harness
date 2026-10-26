@@ -26,3 +26,10 @@ test('merging rows read without text never drops known text and keeps known rows
   const reordered = mergeReasoningMessages([row('c', 3)], [row('a', 1)])
   assert.deepEqual(reordered.map((item) => item.id), ['a', 'c'])
 })
+
+test('a rewind flag reaches a row whose text is already known', () => {
+  const known = row('a', 1, 'snapshot text')
+  const [rewound] = mergeReasoningMessages([known], [{ ...row('a', 1), rewound: true }])
+  assert.deepEqual(rewound, { ...known, rewound: true })
+  assert.equal(mergeReasoningMessages([known], [row('a', 1)])[0], known)
+})

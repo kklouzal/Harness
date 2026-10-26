@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -18,9 +17,11 @@ internal interface IExecRuntime
         Task.FromResult(new ExecFileControlResult(new(Guid.Empty, 0), false, Error: "Runtime does not implement confirmed background settlement."));
     Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token) =>
         Task.FromResult(new ExecFileControlResult(fence, false, id, "Runtime does not implement confirmed background cancellation."));
-    Task<ExecFileResult> ExecuteBackgroundAsync(Guid agentId, Guid executionId, ExecFileFence fence,
+    Task<ExecFileResult> ExecuteBackgroundAsync(ExecRootDescriptor root, Guid executionId, ExecFileFence fence,
         string command, string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token) =>
         throw new NotSupportedException("Runtime does not implement fenced background execution; no command was sent.");
+    Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token) =>
+        throw new NotSupportedException("Runtime does not implement sandboxed git execution; no command was sent.");
     // Optional metadata; older/test runtimes must not substitute host resources.
     Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
         Task.FromResult(ExecutionResourceBudget.Unknown);
@@ -32,19 +33,32 @@ internal interface IExecRuntime
         Task.CompletedTask;
 
     Task<ExecTool.ExecResult> ExecuteAsync(
-        Guid agentId,
+        ExecRootDescriptor root,
         Guid runId,
         string command,
         TimeSpan timeout,
         Guid executionId,
         CancellationToken cancellationToken);
 
+    // The root selects where a started command runs; the root's agent is the
+    // session scope for every action (only "start" sends the descriptor).
     Task<InteractiveResult> ExecuteInteractiveAsync(
-        Guid agentId,
+        ExecRootDescriptor root,
         Guid runId,
         ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit,
         CancellationToken cancellationToken);
+
+    // Starts the one PTY of a non-run scope (a user's coding terminal, docs/coding.md) with
+    // window retention. Other actions use the ordinary interactive calls with the scope ID.
+    Task<InteractiveResult> StartWindowedInteractiveAsync(
+        ExecRootDescriptor root,
+        Guid scopeId,
+        string command,
+        int rows,
+        int columns,
+        CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Runtime does not implement window-retained terminals; no command was sent.");
 
     Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
@@ -80,11 +94,15 @@ internal interface IExecRuntime
 
     Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken) =>
         throw new NotSupportedException("Runtime does not implement a current managed browser ownership catalogue.");
+
+    // Language-server control (LanguageServerEndpoints); replies are bounded like every runtime reply.
+    Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Runtime does not implement language-server control; nothing was sent.");
 }
 
 internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
 {
-    internal const int ControlProtocolVersion = 2;
+    internal const int ControlProtocolVersion = 3;
     internal const string DefaultSocketPath = "/run/harness-exec/runtime.sock";
     internal const string DefaultTokenPath = "/run/harness-exec/token";
     private readonly HttpClient _client;
@@ -159,11 +177,11 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         return proof;
     }
 
-    public async Task<ExecFileResult> ExecuteBackgroundAsync(Guid agentId, Guid executionId, ExecFileFence fence,
+    public async Task<ExecFileResult> ExecuteBackgroundAsync(ExecRootDescriptor root, Guid executionId, ExecFileFence fence,
         string command, string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token)
     {
         var seconds = timeout is null ? (int?)null : checked((int)Math.Ceiling(timeout.Value.TotalSeconds));
-        var request = new ExecRuntimeRequest(agentId, command, seconds, executionId, stdoutPath, stderrPath, fence);
+        var request = new ExecRuntimeRequest(root, command, seconds, executionId, stdoutPath, stderrPath, fence);
         // Unlimited services intentionally keep observing until their owner is
         // cancelled. Finite jobs cannot hold a worker on a stalled reply forever.
         var result = seconds is null
@@ -265,24 +283,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             throw new InvalidOperationException("Execution runtime token path must be absolute.");
         _tokenPath = tokenPath;
 
-        var handler = new SocketsHttpHandler
-        {
-            ConnectCallback = async (_, cancellationToken) =>
-            {
-                var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                try
-                {
-                    await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), cancellationToken);
-                    return new NetworkStream(socket, ownsSocket: true);
-                }
-                catch
-                {
-                    socket.Dispose();
-                    throw;
-                }
-            }
-        };
-        _client = new HttpClient(handler)
+        _client = new HttpClient(UnixSocketHttp.Handler(socketPath))
         {
             BaseAddress = new Uri("http://harness-exec-runtime/"),
             Timeout = System.Threading.Timeout.InfiniteTimeSpan,
@@ -346,7 +347,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     }
 
     public async Task<ExecTool.ExecResult> ExecuteAsync(
-        Guid agentId,
+        ExecRootDescriptor root,
         Guid runId,
         string command,
         TimeSpan timeout,
@@ -358,7 +359,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         try
         {
             var result = await PostWithinDeadlineAsync<ExecTool.ExecResult>("v1/execute", new ExecRuntimeRequest(
-                agentId, command, checked((int)Math.Ceiling(timeout.TotalSeconds)),
+                root, command, checked((int)Math.Ceiling(timeout.TotalSeconds)),
                 executionId, null, null, fence, runId),
                 TimeSpan.FromSeconds(Math.Ceiling(timeout.TotalSeconds)) + RuntimeResponseGrace, cancellationToken);
             if (result.Fence != fence || result.ExecutionId != executionId
@@ -386,7 +387,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     }
 
     public Task<InteractiveResult> ExecuteInteractiveAsync(
-        Guid agentId,
+        ExecRootDescriptor root,
         Guid runId,
         ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit,
@@ -398,7 +399,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             : null;
         return PostWithinDeadlineAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
             arguments.Action,
-            agentId,
+            root.AgentId,
             runId,
             arguments.Command,
             arguments.SessionId,
@@ -409,8 +410,40 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             arguments.Action == "close" ? null : arguments.WaitSeconds,
             arguments.Rows,
             arguments.Columns,
-            activeSessionLimit, fence), TimeSpan.FromSeconds(arguments.WaitSeconds) + RuntimeResponseGrace, cancellationToken);
+            activeSessionLimit, fence, arguments.Action == "start" ? root : null),
+            TimeSpan.FromSeconds(arguments.WaitSeconds) + RuntimeResponseGrace, cancellationToken);
     }
+
+    public Task<InteractiveResult> StartWindowedInteractiveAsync(
+        ExecRootDescriptor root,
+        Guid scopeId,
+        string command,
+        int rows,
+        int columns,
+        CancellationToken cancellationToken)
+    {
+        var fence = FileExecutionFence ?? throw new InvalidOperationException(
+            "Interactive execution is unavailable until fenced runtime recovery completes; no command was sent.");
+        return PostWithinDeadlineAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
+            "start", root.AgentId, scopeId, command, null, null, null, null, null, 0, rows, columns, 1, fence, root,
+            InteractiveRetention.Window), RuntimeResponseGrace, cancellationToken);
+    }
+
+    // GitRunnerClient validates requests before transport; the sidecar
+    // validates them again at its own boundary.
+    public async Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token)
+    {
+        var fence = FileExecutionFence ?? throw new InvalidOperationException(
+            "Git execution is unavailable until fenced runtime recovery completes; no command was sent.");
+        var wire = request with { FileFence = fence };
+        var result = await PostWithinDeadlineAsync<GitRunResult>("v1/git", wire,
+            TimeSpan.FromSeconds(request.TimeoutSeconds) + RuntimeResponseGrace, token);
+        GitRunResult.Validate(result, fence, request.ExecutionId);
+        return result;
+    }
+
+    public Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
+        PostWithinDeadlineAsync<T>(path, request, budget, cancellationToken, waitForAvailability: false);
 
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
@@ -735,6 +768,7 @@ internal static class ExecRuntimeHost
         await using var fileExecutions = new TrackedFileExecutionRegistry(RuntimeIdentity.Current.InstanceId);
         var lifecycle = new RuntimeLifecycleJournal();
         await using var interactiveSessions = new InteractiveSessionManager(fileExecutions);
+        await using var languageServers = new LanguageServerManager(logger: app.Logger);
         await using var playwrightSessions = new PlaywrightSessionManager(
             workspaces, logger: app.Logger, sessionClosed: lifecycle.Add,
             admissionFence: fileExecutions.State().Fence, executionScopes: fileExecutions);
@@ -776,14 +810,14 @@ internal static class ExecRuntimeHost
                     var receipt = await fileExecutions.DispatchAsync(request.FileFence!, request.ExecutionId!.Value,
                         async (owner, token) =>
                         {
-                            var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
-                            foreground = await ExecTool.ExecuteAsync(request.Command, workspace,
+                            var root = ExecSandboxRoots.Prepare(workspaces, request.Root);
+                            foreground = await ExecTool.ExecuteAsync(request.Command, root.WorkingDirectory,
                                 TimeSpan.FromSeconds(request.TimeoutSeconds!.Value), token, request.ExecutionId,
-                                useTrustedLauncher: true, processOwner: owner);
+                                useTrustedLauncher: true, processOwner: owner, policy: root.Policy);
                             return new ExecFileResult(foreground.Status, foreground.ExitCode, foreground.Error,
                                 foreground.StdoutByteCount, foreground.StderrByteCount);
                         }, app.Lifetime.ApplicationStopping,
-                        new ForegroundExecutionScope(request.AgentId, request.RunId!.Value), context.RequestAborted);
+                        new ForegroundExecutionScope(request.Root.AgentId, request.RunId!.Value), context.RequestAborted);
                     foreground ??= new(receipt.Status, "", "", receipt.ExitCode, receipt.Error);
                     return Results.Ok(foreground with
                     {
@@ -801,11 +835,11 @@ internal static class ExecRuntimeHost
                 var fileResult = await fileExecutions.DispatchAsync(request.FileFence, request.ExecutionId.Value,
                     (owner, token) =>
                     {
-                        var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
-                        return ExecFileExecution.ExecuteAsync(request.Command, workspace,
+                        var root = ExecSandboxRoots.Prepare(workspaces, request.Root);
+                        return ExecFileExecution.ExecuteAsync(request.Command, root.WorkingDirectory,
                             request.StdoutRelativePath, request.StderrRelativePath!,
                             request.TimeoutSeconds is null ? null : TimeSpan.FromSeconds(request.TimeoutSeconds.Value),
-                            token, useTrustedLauncher: true, processOwner: owner);
+                            token, useTrustedLauncher: true, processOwner: owner, policy: root.Policy);
                     }, app.Lifetime.ApplicationStopping);
                 return Results.Ok(fileResult);
             }
@@ -815,6 +849,38 @@ internal static class ExecRuntimeHost
             }
             catch (InvalidOperationException exception)
             { return Results.Conflict(new { error = exception.Message }); }
+        });
+        app.MapPost("/v1/git", async (GitRunRequest request, HttpContext context) =>
+        {
+            try
+            {
+                GitRunRequest.Validate(request);
+                if (request.FileFence is not { RuntimeInstanceId: var instance, Generation: >= 0 } || instance == Guid.Empty)
+                    return Results.BadRequest(new { error = "Git execution requires a current runtime/generation fence." });
+                GitRunResult? git = null;
+                // Foreground work in its own one-request scope: startup close-all
+                // joins it, and it shares the foreground capacity, never a run's.
+                var receipt = await fileExecutions.DispatchAsync(request.FileFence, request.ExecutionId,
+                    async (owner, token) =>
+                    {
+                        var root = ExecSandboxRoots.Prepare(workspaces, request.Root);
+                        git = await GitRunner.ExecuteAsync(root, request, token, useTrustedLauncher: true, owner);
+                        return new ExecFileResult(git.Status, git.ExitCode, git.Error, git.Stdout.Length, git.Stderr.Length);
+                    }, app.Lifetime.ApplicationStopping,
+                    new ForegroundExecutionScope(request.Root.AgentId, request.ExecutionId), context.RequestAborted);
+                git ??= new(receipt.Status, receipt.ExitCode, [], [], false, false, 0, receipt.Error);
+                return Results.Ok(git with
+                {
+                    Status = receipt.Status,
+                    ExitCode = receipt.ExitCode,
+                    Error = receipt.Error,
+                    ProcessSettlementConfirmed = receipt.ProcessSettlementConfirmed,
+                    Fence = receipt.Fence,
+                    ExecutionId = receipt.ExecutionId
+                });
+            }
+            catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+            catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         });
         app.MapGet("/v1/file-executions/state", () => Results.Ok(fileExecutions.State()));
         app.MapPost("/v1/file-executions/reset", async (ExecFileControlRequest request, HttpContext context) =>
@@ -878,15 +944,17 @@ internal static class ExecRuntimeHost
                         request.WaitSeconds!.Value,
                         context.RequestAborted));
 
-                var workspace = Path.Combine(workspaces.RootPath, request.AgentId.ToString("D"));
+                // A start always prepares its descriptor's root; other actions
+                // address an existing session and never touch the filesystem.
                 return Results.Ok(await interactiveSessions.ExecuteAsync(
                     request.AgentId,
                     request.RunId,
-                    workspace,
+                    string.Empty,
                     arguments!,
                     request.ActiveSessionLimit,
                     context.RequestAborted, request.FileFence,
-                    request.Action == "start" ? () => workspaces.EnsureAgentWorkspace(request.AgentId) : null));
+                    request.Action == "start" ? () => ExecSandboxRoots.Prepare(workspaces, request.Root!) : null,
+                    request.Retention ?? InteractiveRetention.Bounded));
             }
             catch (ArgumentException exception)
             {
@@ -953,6 +1021,7 @@ internal static class ExecRuntimeHost
                 return Results.Conflict(new { error = exception.Message });
             }
         });
+        app.MapLanguageServerEndpoints(workspaces, languageServers);
         app.MapPost("/v2/playwright/owners", (PlaywrightOwnershipRequest request) =>
         {
             try { return Results.Ok(playwrightSessions.GetOwnership(request.FileFence)); }
@@ -978,10 +1047,9 @@ internal static class ExecRuntimeHost
         await app.WaitForShutdownAsync();
     }
 
-    private static void Validate(ExecRuntimeRequest request)
+    internal static void Validate(ExecRuntimeRequest request)
     {
-        if (request.AgentId == Guid.Empty)
-            throw new ArgumentException("Agent ID is required.");
+        ExecRootDescriptor.Validate(request.Root, allowAgent: true, allowWorktree: true, allowProject: false);
         if (!ExecTool.IsValidRuntimeCommand(request.Command))
             throw new ArgumentException("Command is missing or exceeds the supported length.");
         if (request.TimeoutSeconds is <= 0 or > RuntimeSettingsDefaults.MaximumBackgroundExecTimeoutSeconds)
@@ -1005,6 +1073,8 @@ internal static class ExecRuntimeHost
             || request.StdoutRelativePath is null
             || request.StderrRelativePath is null)
             throw new ArgumentException("File execution metadata is incomplete.");
+        // The same root-relative layout for agent and worktree roots; it lies in
+        // .harness/exec-jobs, which the plan policy keeps writable.
         if (request.StdoutRelativePath.Length > 256 || request.StderrRelativePath.Length > 256)
             throw new ArgumentException("Tracked output paths exceed the supported length.");
         var pieces = request.StdoutRelativePath.Split('/');
@@ -1023,12 +1093,25 @@ internal static class ExecRuntimeHost
             return null;
         if (request.AgentId == Guid.Empty || request.RunId == Guid.Empty)
             throw new ArgumentException("Interactive agent and run IDs are required.");
+        if (request.Action == "start")
+        {
+            ExecRootDescriptor.Validate(request.Root, allowAgent: true, allowWorktree: true, allowProject: false);
+            if (request.Root!.AgentId != request.AgentId)
+                throw new ArgumentException("Interactive start root must belong to the session agent.");
+        }
+        else if (request.Root is not null)
+            throw new ArgumentException("An execution root is accepted only when starting a session.");
+        if (request.Retention is not null
+            && (request.Action != "start" || !InteractiveRetention.IsValid(request.Retention)))
+            throw new ArgumentException("Interactive retention is 'bounded' or 'window' and is accepted only when starting a session.");
         if (request.Action is "list" or "close_run")
             return null;
         if (request.Action == "read")
         {
+            // Window-retained sessions have absolute offsets beyond the retained size; the
+            // session itself rejects an offset past its stream end.
             if (request.SessionId is null || request.SessionId == Guid.Empty
-                || request.Offset is < 0 or > ExecInteractiveTool.MaxSessionOutputBytes
+                || request.Offset is < 0
                 || request.WaitSeconds is < 0 or > ExecInteractiveTool.MaximumWaitSeconds
                 || request.Offset is null || request.WaitSeconds is null
                 || request.Command is not null || request.Input is not null
@@ -1107,7 +1190,7 @@ internal static class ExecRuntimeHost
 }
 
 internal sealed record ExecRuntimeRequest(
-    Guid AgentId,
+    ExecRootDescriptor Root,
     string Command,
     int? TimeoutSeconds,
     Guid? ExecutionId,
@@ -1140,7 +1223,8 @@ internal static class ExecFileExecution
         TimeSpan? timeout,
         CancellationToken cancellationToken,
         bool useTrustedLauncher,
-        FileProcessOwner? processOwner = null)
+        FileProcessOwner? processOwner = null,
+        ExecSandboxPolicy? policy = null)
     {
         // Disable FileStream's user-space buffer so status readers can observe each pipe write
         // while the process is still running. The OS page cache still batches physical I/O.
@@ -1159,8 +1243,8 @@ internal static class ExecFileExecution
         using var localOwner = processOwner is null ? new FileProcessOwner() : null;
         var owner = processOwner ?? localOwner!;
         var proofPath = owner.Prepare(process, useTrustedLauncher);
-        process.StartInfo = ExecSandbox.BuildStartInfo(workspace, command, useTrustedLauncher, proofPath);
-        ExecTool.ApplyEnvironment(process.StartInfo, workspace);
+        process.StartInfo = ExecSandbox.BuildStartInfo(workspace, command, useTrustedLauncher, proofPath, policy);
+        ExecTool.ApplyEnvironment(process.StartInfo, workspace, policy);
         using var readerShutdown = new CancellationTokenSource();
         using var timeoutSource = timeout is null ? null : new CancellationTokenSource(timeout.Value);
         using var linked = timeoutSource is null

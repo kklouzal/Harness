@@ -18,7 +18,8 @@ internal enum ConversationTurnAdmissionStatus
     SourceChanged,
     AgentNameNotPresent,
     StaleQuestion,
-    ScopeSelectionRequired
+    ScopeSelectionRequired,
+    SelectionChanged
 }
 
 internal sealed record ConversationTurnAdmissionOutcome(
@@ -32,11 +33,60 @@ internal sealed class ConversationTurnAdmissionService(
     ProviderPluginDescriptorCatalog providerPlugins,
     RunWorkerWakeSignal runWorkerWakeSignal,
     AssistantDeltaBroadcaster deltaBroadcaster,
-    UserNotificationBroadcaster? notificationBroadcaster = null)
+    UserNotificationBroadcaster? notificationBroadcaster = null,
+    IPendingConversationRewindSource? pendingRewinds = null)
 {
+    private readonly IPendingConversationRewindSource _pendingRewinds =
+        pendingRewinds ?? NoPendingConversationRewindSource.Instance;
+    private const string ActiveSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
+    private const string CompactionSql = "SELECT EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND status = 'pending')";
+    private static readonly string DueWakeSql = $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND {ConversationWakeStore.AutonomousWakeSql})";
+
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    // The contention admission would currently report (Busy, CompactionPending or
+    // WakePending), read without locks. Advisory: callers with costly preparation
+    // (command interpolation) defer it; admission itself remains authoritative.
+    internal async Task<ConversationTurnAdmissionStatus?> PreflightContentionAsync(
+        Guid ownerUserId,
+        Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        foreach (var (sql, status) in new[]
+                 {
+                     (ActiveSql, ConversationTurnAdmissionStatus.Busy),
+                     (CompactionSql, ConversationTurnAdmissionStatus.CompactionPending)
+                 })
+        {
+            if (await ExistsAsync(sql)) return status;
+        }
+        if (!await ExistsAsync(DueWakeSql)) return null;
+        // Due wakes are held, not pending, while a rewind is pending: the admission
+        // applies the rewind and revokes them. The source contract needs the lock.
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var conversation = new NpgsqlCommand(
+            "SELECT 1 FROM conversations WHERE id=@conversation_id AND owner_user_id=@owner_user_id FOR UPDATE",
+            connection, transaction))
+        {
+            conversation.Parameters.AddWithValue("conversation_id", conversationId);
+            conversation.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            if (await conversation.ExecuteScalarAsync(cancellationToken) is null) return null;
+        }
+        return await _pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken) is null
+            ? ConversationTurnAdmissionStatus.WakePending : null;
+
+        async Task<bool> ExistsAsync(string sql)
+        {
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+        }
+    }
 
     internal async Task<ConversationTurnAdmissionOutcome> AdmitAsync(
         Guid ownerUserId,
@@ -46,7 +96,8 @@ internal sealed class ConversationTurnAdmissionService(
         IReadOnlyList<Guid>? attachmentIds,
         CancellationToken cancellationToken,
         Guid? expectedQuestionId = null,
-        Guid? resumeRunId = null)
+        Guid? resumeRunId = null,
+        CommandModelSelection? modelSelection = null)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -56,7 +107,8 @@ internal sealed class ConversationTurnAdmissionService(
         {
             outcome = await AdmitInTransactionAsync(
                 connection, transaction, ownerUserId, conversationId,
-                content, requestId, attachmentIds, cancellationToken, expectedQuestionId, resumeRunId);
+                content, requestId, attachmentIds, cancellationToken, expectedQuestionId, resumeRunId,
+                modelSelection);
         }
         catch (PostgresException exception) when (
             exception.SqlState == PostgresErrorCodes.UniqueViolation
@@ -73,11 +125,17 @@ internal sealed class ConversationTurnAdmissionService(
         if (outcome.Status == ConversationTurnAdmissionStatus.Admitted)
         {
             await transaction.CommitAsync(cancellationToken);
-            runWorkerWakeSignal.Signal();
-            deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
-            notificationBroadcaster?.NotifyAttentionChanged(ownerUserId);
+            NotifyAdmitted(ownerUserId, conversationId);
         }
         return outcome;
+    }
+
+    // After a caller commits an AdmitInTransactionAsync admission of its own.
+    internal void NotifyAdmitted(Guid ownerUserId, Guid conversationId)
+    {
+        runWorkerWakeSignal.Signal();
+        deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+        notificationBroadcaster?.NotifyAttentionChanged(ownerUserId);
     }
 
     internal async Task<ConversationTurnAdmissionOutcome> AdmitInTransactionAsync(
@@ -90,10 +148,16 @@ internal sealed class ConversationTurnAdmissionService(
         IReadOnlyList<Guid>? attachmentIds,
         CancellationToken cancellationToken,
         Guid? expectedQuestionId = null,
-        Guid? resumeRunId = null)
+        Guid? resumeRunId = null,
+        CommandModelSelection? modelSelection = null,
+        PendingConversationRewind? editRewind = null)
     {
         if (expectedQuestionId is not null && resumeRunId is not null)
             return new(ConversationTurnAdmissionStatus.RequestConflict);
+        // An edited turn's transcript rewind (ConversationTurnEditService) is applied exactly where
+        // a pending one is; it never answers a question or resumes another context.
+        if (editRewind is not null && (expectedQuestionId is not null || resumeRunId is not null || !editRewind.HidesTarget))
+            throw new ArgumentException("An edited turn's rewind hides its target and admits an ordinary turn.", nameof(editRewind));
         var attachments = attachmentIds?.ToArray() ?? [];
         if (attachments.Length > AttachmentLimits.MaxFilesPerTurn
             || attachments.Any(id => id == Guid.Empty)
@@ -123,9 +187,6 @@ internal sealed class ConversationTurnAdmissionService(
               AND r.conversation_id = @conversation_id
               AND r.request_id = @request_id;
             """;
-        const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
-        const string compactionSql = "SELECT EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND status = 'pending')";
-        var dueWakeSql = $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND {ConversationWakeStore.AutonomousWakeSql})";
         const string runSql = """
             INSERT INTO runs (id, owner_user_id, conversation_id, request_id, request_content_sha256, request_answer_to_question_id, request_resume_run_id, execution_scope_id, status)
             VALUES (@id, @owner_user_id, @conversation_id, @request_id,
@@ -185,6 +246,26 @@ internal sealed class ConversationTurnAdmissionService(
                 || !descriptor.Supports(ProviderPurpose.Chat))
                 return new(ConversationTurnAdmissionStatus.ProviderUnsupported);
         }
+        if (modelSelection is not null)
+        {
+            // A command template's model joins this admission: it changes only the
+            // selection it was checked against, and rolls back with a refused admission.
+            await using var select = new NpgsqlCommand("""
+                UPDATE conversations SET selected_model=@model, reasoning_effort=NULL
+                WHERE id=@conversation_id AND owner_user_id=@owner_user_id
+                  AND provider_id=@provider_id AND selected_model=@expected_model
+                  AND reasoning_effort IS NOT DISTINCT FROM @expected_reasoning;
+                """, connection, transaction);
+            select.Parameters.AddWithValue("model", modelSelection.Model);
+            select.Parameters.AddWithValue("conversation_id", conversationId);
+            select.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            select.Parameters.AddWithValue("provider_id", modelSelection.ProviderId);
+            select.Parameters.AddWithValue("expected_model", modelSelection.ExpectedModel);
+            select.Parameters.Add("expected_reasoning", NpgsqlTypes.NpgsqlDbType.Text).Value =
+                (object?)modelSelection.ExpectedReasoning ?? DBNull.Value;
+            if (await select.ExecuteNonQueryAsync(cancellationToken) != 1)
+                return new(ConversationTurnAdmissionStatus.SelectionChanged);
+        }
         if (expectedQuestionId is { } questionId)
         {
             // The route has been authorized and the conversation is locked. Lock
@@ -230,7 +311,7 @@ internal sealed class ConversationTurnAdmissionService(
                 return new(ConversationTurnAdmissionStatus.ScopeSelectionRequired);
             executionScopeId = reader.GetGuid(0);
         }
-        await using (var active = new NpgsqlCommand(activeSql, connection, transaction))
+        await using (var active = new NpgsqlCommand(ActiveSql, connection, transaction))
         {
             active.Parameters.AddWithValue("conversation_id", conversationId);
             if ((bool)(await active.ExecuteScalarAsync(cancellationToken))!)
@@ -240,17 +321,40 @@ internal sealed class ConversationTurnAdmissionService(
         // admit a new turn against the old projection while it is still pending;
         // otherwise the first provider preflight can fail before the replacement
         // summary becomes active.
-        await using (var compaction = new NpgsqlCommand(compactionSql, connection, transaction))
+        await using (var compaction = new NpgsqlCommand(CompactionSql, connection, transaction))
         {
             compaction.Parameters.AddWithValue("conversation_id", conversationId);
             compaction.Parameters.AddWithValue("owner_user_id", ownerUserId);
             if ((bool)(await compaction.ExecuteScalarAsync(cancellationToken))!)
                 return new(ConversationTurnAdmissionStatus.CompactionPending);
         }
+        // A pending files-and-conversation rewind becomes final with this turn (its
+        // redo window ends here). Applying it first also revokes the autonomous
+        // wakes it held, so they cannot outrank the turn that hides their origin.
+        var rewind = await _pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken);
+        if (rewind is not null && editRewind is not null)
+            throw new InvalidOperationException("An edited turn's rewind cannot be admitted while another rewind is pending.");
+        var pendingRewind = rewind;
+        rewind ??= editRewind;
+        if (rewind is not null)
+            await TranscriptVisibility.ApplyAsync(
+                connection, transaction, ownerUserId, conversationId, rewind, cancellationToken);
+        // A question hidden by this rewind, or by one applied earlier from another execution
+        // scope, is stale even while its pending row still exists.
+        if (expectedQuestionId is { } answered)
+        {
+            await using var hiddenQuestion = new NpgsqlCommand($"""
+                SELECT NOT {TranscriptVisibility.ToolSql("question")}
+                FROM tool_executions question WHERE question.id=@question;
+                """, connection, transaction);
+            hiddenQuestion.Parameters.AddWithValue("question", answered);
+            if (await hiddenQuestion.ExecuteScalarAsync(cancellationToken) is true)
+                return new(ConversationTurnAdmissionStatus.StaleQuestion);
+        }
         // Due internal wakes have priority over user/channel queues, but remain
         // invisible to those queue surfaces. The shared conversation row lock
         // makes this check serialize with wake-run admission.
-        await using (var dueWake = new NpgsqlCommand(dueWakeSql, connection, transaction))
+        await using (var dueWake = new NpgsqlCommand(DueWakeSql, connection, transaction))
         {
             dueWake.Parameters.AddWithValue("conversation_id", conversationId);
             dueWake.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -332,6 +436,8 @@ internal sealed class ConversationTurnAdmissionService(
             if (await attach.ExecuteNonQueryAsync(cancellationToken) != attachments.Length)
                 return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         }
+        if (pendingRewind is not null)
+            await _pendingRewinds.MarkAppliedAsync(connection, transaction, pendingRewind.RewindId, runId, cancellationToken);
         return new(ConversationTurnAdmissionStatus.Admitted, conversationId, messageId, runId);
     }
 

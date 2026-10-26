@@ -945,7 +945,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         const string sql = """
-            SELECT id, owner_user_id, name, system_prompt
+            SELECT id, owner_user_id, name, system_prompt, step_limit
             FROM agents
             WHERE owner_user_id = @owner_user_id
             ORDER BY name, id;
@@ -959,11 +959,7 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            agents.Add(new AgentResponse(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.GetString(2),
-                reader.GetString(3)));
+            agents.Add(ReadAgentResponse(reader));
         }
 
         return Results.Ok(agents);
@@ -985,11 +981,13 @@ internal static class FeatureEndpoints
         {
             return Invalid($"System prompt is required and must not exceed {MaxSystemPromptBytes} UTF-8 bytes ({MaxSystemPromptBytes / 1024} KiB).");
         }
+        if (!RunStepLimit.IsValid(request.StepLimit))
+            return Invalid(StepLimitError);
 
         const string sql = """
-            INSERT INTO agents (id, owner_user_id, name, system_prompt)
-            VALUES (@id, @owner_user_id, @name, @system_prompt)
-            RETURNING id, owner_user_id, name, system_prompt;
+            INSERT INTO agents (id, owner_user_id, name, system_prompt, step_limit)
+            VALUES (@id, @owner_user_id, @name, @system_prompt, @step_limit)
+            RETURNING id, owner_user_id, name, system_prompt, step_limit;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -999,14 +997,12 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         command.Parameters.AddWithValue("name", name);
         command.Parameters.AddWithValue("system_prompt", request.SystemPrompt);
+        command.Parameters.Add("step_limit", NpgsqlTypes.NpgsqlDbType.Integer).Value =
+            (object?)request.StepLimit ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         await reader.ReadAsync(cancellationToken);
 
-        return Results.Json(new AgentResponse(
-            reader.GetGuid(0),
-            reader.GetGuid(1),
-            reader.GetString(2),
-            reader.GetString(3)), statusCode: StatusCodes.Status201Created);
+        return Results.Json(ReadAgentResponse(reader), statusCode: StatusCodes.Status201Created);
     }
 
     private static async Task<IResult> UpdateAgentAsync(
@@ -1027,13 +1023,17 @@ internal static class FeatureEndpoints
         {
             return Invalid($"System prompt is required and must not exceed {MaxSystemPromptBytes} UTF-8 bytes ({MaxSystemPromptBytes / 1024} KiB).");
         }
+        if (!RunStepLimit.IsValid(request.StepLimit))
+            return Invalid(StepLimitError);
 
+        // The step limit is snapshotted onto each run at admission; changing it
+        // affects later runs only and does not alter any provider continuation.
         const string sql = """
             WITH updated AS (
                 UPDATE agents
-                SET name = @name, system_prompt = @system_prompt
+                SET name = @name, system_prompt = @system_prompt, step_limit = @step_limit
                 WHERE id = @id AND owner_user_id = @owner_user_id
-                RETURNING id, owner_user_id, name, system_prompt
+                RETURNING id, owner_user_id, name, system_prompt, step_limit
             ), reset_continuations AS (
                 UPDATE execution_scopes c
                 SET provider_continuation_id = NULL,
@@ -1043,7 +1043,7 @@ internal static class FeatureEndpoints
                   AND EXISTS (SELECT 1 FROM updated)
                   AND c.provider_continuation_id IS NOT NULL
             )
-            SELECT id, owner_user_id, name, system_prompt FROM updated;
+            SELECT id, owner_user_id, name, system_prompt, step_limit FROM updated;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -1053,14 +1053,15 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         command.Parameters.AddWithValue("name", name);
         command.Parameters.AddWithValue("system_prompt", request.SystemPrompt);
+        command.Parameters.Add("step_limit", NpgsqlTypes.NpgsqlDbType.Integer).Value =
+            (object?)request.StepLimit ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
             return Results.NotFound();
         }
 
-        var response = new AgentResponse(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3));
+        var response = ReadAgentResponse(reader);
         await reader.DisposeAsync();
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
         return Results.Ok(response);
@@ -1118,7 +1119,7 @@ internal static class FeatureEndpoints
         Guid agentId, IConfiguration configuration, CurrentIdentity currentIdentity,
         ConversationDeletionSettlement deletion, CronJobStore cronJobStore,
         CronJobWakeSignal cronJobWakeSignal, UserNotificationBroadcaster notificationBroadcaster,
-        CancellationToken cancellationToken)
+        CodingTerminalService terminals, CancellationToken cancellationToken)
     {
         IResult? refusal = null;
         var outcome = await deletion.ExecuteAgentAsync(currentIdentity.User.Id, agentId,
@@ -1126,6 +1127,10 @@ internal static class FeatureEndpoints
             {
                 refusal = await DeleteAgentPhaseAsync(agentId, configuration, currentIdentity, commit,
                     cronJobStore, token);
+                // Project terminals close once the deletion is otherwise admitted; the commit
+                // phase refuses a terminal opened meanwhile.
+                if (refusal is null && !commit && !await terminals.CloseAgentAsync(currentIdentity.User.Id, agentId, token))
+                    refusal = TerminalCleanupUnconfirmed();
                 return refusal is null ? ConversationDeletionStatus.Confirmed : ConversationDeletionStatus.Conflict;
             }, cancellationToken);
         if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome);
@@ -1190,6 +1195,17 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
                 return Results.Conflict(new { error = "Cannot delete an agent while a conversation has an active run or queued, running, or process-unsettled background exec job." });
+        }
+        if (commitDeletion)
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT EXISTS(SELECT 1 FROM coding_terminals t JOIN conversations c ON c.id = t.conversation_id
+                    WHERE t.owner_user_id = @owner_user_id AND (t.agent_id = @agent_id OR c.agent_id = @agent_id));
+                """, connection, transaction);
+            command.Parameters.AddWithValue("agent_id", agentId);
+            command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+            if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
+                return Results.Conflict(new { error = "A project terminal of this agent was opened during deletion. Close it and delete again." });
         }
         if (!commitDeletion)
         {
@@ -1256,13 +1272,14 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at, m.completion_tokens
+            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at, m.completion_tokens,
+                   NOT {TranscriptVisibility.MessageSql("m")}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id AND c.owner_user_id = @owner_user_id
@@ -1340,7 +1357,8 @@ internal static class FeatureEndpoints
             );
 
             SELECT id, conversation_id, run_id, run_sequence,
-                   {(withContent ? "content" : "octet_length(content)")}, created_at
+                   {(withContent ? "content" : "octet_length(content)")}, created_at,
+                   NOT {TranscriptVisibility.ToolSql("reasoning_messages")}
             FROM reasoning_messages
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
@@ -1506,52 +1524,29 @@ internal static class FeatureEndpoints
         ManualConversationCompactionService manualCompaction,
         CancellationToken cancellationToken)
     {
-        const string sql = """
-            SELECT p.id, p.name, p.type, p.base_url, c.selected_model,
-                   p.request_timeout_seconds, p.enabled, p.display_order,
-                   p.embedding_dimensions, p.configuration::text,
-                   EXISTS (SELECT 1 FROM runs WHERE conversation_id=c.id
-                       AND owner_user_id=c.owner_user_id AND status IN ('queued','running')),
-                   EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id=c.id
-                       AND owner_user_id=c.owner_user_id AND trigger_run_id IS NULL AND status='pending')
-            FROM conversations c
-            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
-            WHERE c.id=@conversation AND c.owner_user_id=@owner;
-            """;
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-        if (!reader.GetBoolean(6))
-            return Results.Conflict(new { error = "The conversation provider is disabled." });
-        if (reader.GetBoolean(10))
-            return Results.Conflict(new { error = "Conversation has queued or running work." });
-        if (reader.GetBoolean(11))
-            return Results.Conflict(new { error = "Conversation compaction is already in progress." });
-        var provider = new ProviderConfig(
-            reader.GetGuid(0), currentIdentity.User.Id, reader.GetString(1), reader.GetString(2),
-            reader.IsDBNull(3) ? null : new Uri(reader.GetString(3)), reader.GetString(4),
-            TimeSpan.FromSeconds(reader.GetInt32(5)), true, reader.GetInt32(7),
-            reader.IsDBNull(8) ? null : reader.GetInt32(8),
-            reader.IsDBNull(9) ? "{}" : reader.GetString(9));
-        var admission = manualCompaction.TrySchedule(currentIdentity.User.Id, conversationId, provider);
-        if (admission == ManualCompactionAdmission.Duplicate)
-            return Results.Conflict(new { error = "Conversation compaction is already admitted." });
-        if (admission is ManualCompactionAdmission.Capacity or ManualCompactionAdmission.Stopping)
+        return await ManualCompactionStart.StartAsync(
+                configuration.GetConnectionString("Postgres")!, manualCompaction,
+                currentIdentity.User.Id, conversationId, cancellationToken) switch
         {
-            return Results.Json(new
-            {
-                error = admission == ManualCompactionAdmission.Capacity
-                ? "Manual compaction capacity is occupied; no preparation was started."
-                : "Manual compaction is stopping; no preparation was started."
-            }, statusCode: StatusCodes.Status503ServiceUnavailable);
-        }
-        return Results.Accepted($"/api/conversations/{conversationId:D}/compactions",
-            new ConversationCompactionOutcome("pending",
-                "Conversation compaction is running in the background."));
+            ManualCompactionStartStatus.NotFound => Results.NotFound(),
+            ManualCompactionStartStatus.ProviderDisabled =>
+                Results.Conflict(new { error = "The conversation provider is disabled." }),
+            ManualCompactionStartStatus.Busy =>
+                Results.Conflict(new { error = "Conversation has queued or running work." }),
+            ManualCompactionStartStatus.Pending =>
+                Results.Conflict(new { error = "Conversation compaction is already in progress." }),
+            ManualCompactionStartStatus.Duplicate =>
+                Results.Conflict(new { error = "Conversation compaction is already admitted." }),
+            ManualCompactionStartStatus.Capacity => Results.Json(
+                new { error = "Manual compaction capacity is occupied; no preparation was started." },
+                statusCode: StatusCodes.Status503ServiceUnavailable),
+            ManualCompactionStartStatus.Stopping => Results.Json(
+                new { error = "Manual compaction is stopping; no preparation was started." },
+                statusCode: StatusCodes.Status503ServiceUnavailable),
+            _ => Results.Accepted($"/api/conversations/{conversationId:D}/compactions",
+                new ConversationCompactionOutcome("pending",
+                    "Conversation compaction is running in the background."))
+        };
     }
 
     // A reset retains the auditable transcript but advances the ordinary scope to
@@ -1563,9 +1558,10 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         AssistantDeltaBroadcaster deltaBroadcaster,
+        IPendingConversationRewindSource pendingRewinds,
         CancellationToken cancellationToken)
     {
-        const string load = """
+        var load = $"""
             SELECT scope.id, scope.active_compaction_id,
                    p.id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.configuration::text,
@@ -1577,9 +1573,11 @@ internal static class FeatureEndpoints
                    EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id=c.id
                        AND owner_user_id=c.owner_user_id AND status='pending'),
                    (SELECT m.id FROM messages m WHERE m.conversation_id=c.id
-                       AND m.owner_user_id=c.owner_user_id ORDER BY m.created_at DESC, m.id DESC LIMIT 1),
+                       AND m.owner_user_id=c.owner_user_id AND {TranscriptVisibility.MessageSql("m")}
+                       ORDER BY m.created_at DESC, m.id DESC LIMIT 1),
                    (SELECT m.run_id FROM messages m WHERE m.conversation_id=c.id
-                       AND m.owner_user_id=c.owner_user_id ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+                       AND m.owner_user_id=c.owner_user_id AND {TranscriptVisibility.MessageSql("m")}
+                       ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
             FROM conversations c
             INNER JOIN execution_scopes scope ON scope.conversation_id=c.id
                 AND scope.owner_user_id=c.owner_user_id AND scope.kind='ordinary'
@@ -1611,6 +1609,14 @@ internal static class FeatureEndpoints
         var lastMessageId = reader.GetGuid(11);
         var lastRunId = reader.IsDBNull(12) ? (Guid?)null : reader.GetGuid(12);
         await reader.DisposeAsync();
+        // A pending rewind hides history only at the next turn; a reset cut at its
+        // still-visible tail would be rolled back by that same turn.
+        if (await pendingRewinds.FindPendingAsync(connection, transaction, conversationId, cancellationToken) is not null)
+            return Results.Conflict(new
+            {
+                error = "A rewind is pending. Send the next message or redo the rewind before clearing context.",
+                code = "conversation_rewind_pending"
+            });
 
         var resetId = Guid.NewGuid();
         const string save = """
@@ -1777,7 +1783,8 @@ internal static class FeatureEndpoints
     private static async Task<IResult> DeleteConversationAsync(
         Guid conversationId, IConfiguration configuration, CurrentIdentity currentIdentity,
         ConversationDeletionSettlement deletion, AssistantDeltaBroadcaster deltaBroadcaster,
-        UserNotificationBroadcaster notificationBroadcaster, CancellationToken cancellationToken)
+        UserNotificationBroadcaster notificationBroadcaster, CodingTerminalService terminals,
+        CancellationToken cancellationToken)
     {
         IResult? refusal = null;
         var outcome = await deletion.ExecuteConversationAsync(currentIdentity.User.Id, conversationId,
@@ -1785,6 +1792,10 @@ internal static class FeatureEndpoints
             {
                 refusal = await DeleteConversationPhaseAsync(conversationId, configuration, currentIdentity,
                     deletion, lease.AgentId, commit, token);
+                // Project terminals close once the deletion is otherwise admitted; the commit
+                // phase refuses a terminal opened meanwhile.
+                if (refusal is null && !commit && !await terminals.CloseConversationAsync(currentIdentity.User.Id, conversationId))
+                    refusal = TerminalCleanupUnconfirmed();
                 return refusal is null ? ConversationDeletionStatus.Confirmed : ConversationDeletionStatus.Conflict;
             }, cancellationToken);
         if (outcome != ConversationDeletionStatus.Confirmed) return refusal ?? DeletionFailure(outcome);
@@ -1863,6 +1874,13 @@ internal static class FeatureEndpoints
             await transaction.CommitAsync(cancellationToken);
             return null;
         }
+        await using (var command = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM coding_terminals WHERE conversation_id = @conversation_id);", connection, transaction))
+        {
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
+                return Results.Conflict(new { error = "A terminal was opened in this conversation during deletion. Close it and delete again." });
+        }
         await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -1880,6 +1898,11 @@ internal static class FeatureEndpoints
         ConversationDeletionStatus.Conflict => Results.Conflict(new { error = "The deletion target changed. Refresh before retrying." }),
         _ => BrowserDeletionUnavailable()
     };
+
+    private static IResult TerminalCleanupUnconfirmed() => Results.Json(new
+    {
+        error = "Cannot delete until the project terminals are confirmed closed. Data was retained; their cleanup is retried."
+    }, statusCode: StatusCodes.Status503ServiceUnavailable);
 
     private static IResult BrowserDeletionUnavailable() => Results.Problem(
         "Cannot delete until browser cleanup is confirmed. Data was retained; recover the execution runtime before retrying.",
@@ -1988,7 +2011,7 @@ internal static class FeatureEndpoints
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
@@ -2028,88 +2051,98 @@ internal static class FeatureEndpoints
         var content = string.IsNullOrWhiteSpace(request.Content) && attachmentIds.Length > 0
             ? "Attached file(s) for review."
             : request.Content;
-        if (string.IsNullOrWhiteSpace(content) || !TextBounds.IsPersistable(content) || content.Length > MaxMessageLength)
-        {
-            return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
-        }
-        if (request.RequestId is not null &&
-            (string.IsNullOrWhiteSpace(request.RequestId) ||
-             !TextBounds.IsPersistable(request.RequestId) || request.RequestId.Length > MaxTurnRequestIdLength ||
-             request.RequestId != request.RequestId.Trim()))
-        {
-            return Invalid($"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.");
-        }
+        if (TurnRequestError(content, request.RequestId) is { } invalid) return Invalid(invalid);
 
         var outcome = await turnAdmission.AdmitAsync(
             currentIdentity.User.Id, conversationId, content!, request.RequestId,
             attachmentIds,
             cancellationToken, request.AnswerToQuestionId, request.ResumeRunId);
-        switch (outcome.Status)
-        {
-            case ConversationTurnAdmissionStatus.SubagentReadOnly:
-                return Results.Conflict(new { error = "This is a delegated task transcript. Continue work through its parent conversation.", code = "subagent_read_only" });
-            case ConversationTurnAdmissionStatus.NotFound:
-                return Results.NotFound();
-            case ConversationTurnAdmissionStatus.ContentConflict:
-                return Results.Conflict(new
-                {
-                    error = "This request ID was already used with different turn content."
-                });
-            case ConversationTurnAdmissionStatus.AttachmentConflict:
-                return Results.Conflict(new
-                {
-                    error = "One or more attachments are unavailable, belong to another conversation, exceed the turn limits, or differ from the original request."
-                });
-            case ConversationTurnAdmissionStatus.ProviderDisabled:
-                return Results.Conflict(new { error = "The selected provider is disabled." });
-            case ConversationTurnAdmissionStatus.ProviderUnsupported:
-                return Results.Conflict(new
-                {
-                    error = "The selected provider does not support Harness chat orchestration."
-                });
-            case ConversationTurnAdmissionStatus.Busy:
-                return Results.Conflict(new
-                {
-                    error = "This conversation already has a queued or running run.",
-                    code = "conversation_busy"
-                });
-            case ConversationTurnAdmissionStatus.CompactionPending:
-                return Results.Conflict(new
-                {
-                    error = "Conversation compaction is still in progress. Wait for it to finish before sending a turn.",
-                    code = "conversation_compaction_pending"
-                });
-            case ConversationTurnAdmissionStatus.WakePending:
-                return Results.Conflict(new
-                {
-                    error = "A ready internal conversation event has priority over this queued turn.",
-                    code = "conversation_wake_pending"
-                });
-            case ConversationTurnAdmissionStatus.ScopeSelectionRequired:
-                return Results.Conflict(new
-                {
-                    error = "Choose the ordinary conversation or a known scheduled occurrence to resume. If historical isolation is unknown, start a new occurrence.",
-                    code = "scope_selection_required"
-                });
-            case ConversationTurnAdmissionStatus.StaleQuestion:
-                return Results.Conflict(new
-                {
-                    error = "This question is no longer pending. Review the queued answer before sending a new turn.",
-                    code = "stale_question"
-                });
-            case ConversationTurnAdmissionStatus.RequestConflict:
-                return Results.Conflict(new
-                {
-                    error = "This request ID was already used for this conversation."
-                });
-        }
+        if (AdmissionFailure(outcome.Status) is { } failure) return failure;
+        return Results.Json(
+            await ReadAdmittedTurnAsync(configuration, currentIdentity.User.Id, outcome, cancellationToken),
+            statusCode: StatusCodes.Status202Accepted);
+    }
 
+    // Turn content and request-ID bounds, shared by turns and edited turns.
+    internal static string? TurnRequestError(string? content, string? requestId)
+    {
+        if (string.IsNullOrWhiteSpace(content) || !TextBounds.IsPersistable(content) || content.Length > MaxMessageLength)
+            return $"Content must contain 1 to {MaxMessageLength} characters.";
+        if (requestId is not null &&
+            (string.IsNullOrWhiteSpace(requestId) ||
+             !TextBounds.IsPersistable(requestId) || requestId.Length > MaxTurnRequestIdLength ||
+             requestId != requestId.Trim()))
+            return $"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.";
+        return null;
+    }
+
+    // The HTTP form of a refused turn admission, shared by turns, command turns and edited turns.
+    internal static IResult? AdmissionFailure(ConversationTurnAdmissionStatus status) => status switch
+    {
+        ConversationTurnAdmissionStatus.SubagentReadOnly => Results.Conflict(new { error = "This is a delegated task transcript. Continue work through its parent conversation.", code = "subagent_read_only" }),
+        ConversationTurnAdmissionStatus.NotFound => Results.NotFound(),
+        ConversationTurnAdmissionStatus.ContentConflict => Results.Conflict(new
+        {
+            error = "This request ID was already used with different turn content."
+        }),
+        ConversationTurnAdmissionStatus.AttachmentConflict => Results.Conflict(new
+        {
+            error = "One or more attachments are unavailable, belong to another conversation, exceed the turn limits, or differ from the original request."
+        }),
+        ConversationTurnAdmissionStatus.ProviderDisabled => Results.Conflict(new { error = "The selected provider is disabled." }),
+        ConversationTurnAdmissionStatus.ProviderUnsupported => Results.Conflict(new
+        {
+            error = "The selected provider does not support Harness chat orchestration."
+        }),
+        ConversationTurnAdmissionStatus.Busy => Results.Conflict(new
+        {
+            error = "This conversation already has a queued or running run.",
+            code = "conversation_busy"
+        }),
+        ConversationTurnAdmissionStatus.CompactionPending => Results.Conflict(new
+        {
+            error = "Conversation compaction is still in progress. Wait for it to finish before sending a turn.",
+            code = "conversation_compaction_pending"
+        }),
+        ConversationTurnAdmissionStatus.WakePending => Results.Conflict(new
+        {
+            error = "A ready internal conversation event has priority over this queued turn.",
+            code = "conversation_wake_pending"
+        }),
+        ConversationTurnAdmissionStatus.ScopeSelectionRequired => Results.Conflict(new
+        {
+            error = "Choose the ordinary conversation or a known scheduled occurrence to resume. If historical isolation is unknown, start a new occurrence.",
+            code = "scope_selection_required"
+        }),
+        ConversationTurnAdmissionStatus.StaleQuestion => Results.Conflict(new
+        {
+            error = "This question is no longer pending. Review the queued answer before sending a new turn.",
+            code = "stale_question"
+        }),
+        ConversationTurnAdmissionStatus.RequestConflict => Results.Conflict(new
+        {
+            error = "This request ID was already used for this conversation."
+        }),
+        ConversationTurnAdmissionStatus.SelectionChanged => Results.Conflict(new
+        {
+            error = "The conversation's model selection changed while the command was prepared. Try it again.",
+            code = "selection_changed"
+        }),
+        _ => null
+    };
+
+    internal static async Task<TurnResponse> ReadAdmittedTurnAsync(
+        IConfiguration configuration,
+        Guid ownerUserId,
+        ConversationTurnAdmissionOutcome outcome,
+        CancellationToken cancellationToken)
+    {
         const string sql = """
             SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at,
                    r.id, r.owner_user_id, r.conversation_id, r.status,
                    r.created_at, r.started_at, r.completed_at, r.error,
                    r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cached_prompt_tokens, r.cache_write_prompt_tokens, r.provider_metrics,
-                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort, r.goal_ledger_error
+                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort, r.goal_ledger_error, r.stop_reason
             FROM runs r
             INNER JOIN messages m
                 ON m.run_id = r.id
@@ -2122,7 +2155,7 @@ internal static class FeatureEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("run_id", outcome.RunId!.Value);
         command.Parameters.AddWithValue("message_id", outcome.MessageId!.Value);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -2133,11 +2166,9 @@ internal static class FeatureEndpoints
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
             reader.GetString(4), reader.GetString(5), reader.GetDateTime(6),
             await ReadMessageAttachmentsAsync(
-                configuration, currentIdentity.User.Id, outcome.MessageId.Value,
+                configuration, ownerUserId, outcome.MessageId.Value,
                 cancellationToken));
-        return Results.Json(
-            new TurnResponse(message, RunResponse.Read(reader, 7)),
-            statusCode: StatusCodes.Status202Accepted);
+        return new TurnResponse(message, RunResponse.Read(reader, 7));
     }
 
     private static async Task<IResult> GetRunAsync(
@@ -2149,7 +2180,7 @@ internal static class FeatureEndpoints
         const string sql = """
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -2169,7 +2200,7 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM runs
                 WHERE id = @run_id AND owner_user_id = @owner_user_id
@@ -2179,7 +2210,8 @@ internal static class FeatureEndpoints
                    sequence, run_sequence, provider_call_id, provider_turn_id,
                    provider_tool_name, provider_arguments_json,
                    command, status, stdout, stderr,
-                   error, exit_code, requested_at, started_at, completed_at
+                   error, exit_code, requested_at, started_at, completed_at,
+                   NOT {TranscriptVisibility.ToolSql("tool_executions")}
             FROM tool_executions
             WHERE run_id = @run_id AND owner_user_id = @owner_user_id
             ORDER BY run_sequence, id;
@@ -2233,7 +2265,7 @@ internal static class FeatureEndpoints
                    te.provider_tool_name, te.provider_arguments_json,
                    te.command, te.status,
                    {ToolOutputColumns.Output("te", withOutput)}, te.error, te.exit_code, te.requested_at, te.started_at,
-                   te.completed_at{ToolOutputColumns.Sizes("te", withOutput)}
+                   te.completed_at, NOT {TranscriptVisibility.ToolSql("te")}{ToolOutputColumns.Sizes("te", withOutput)}
             FROM runs recent_runs
             CROSS JOIN LATERAL (
                 SELECT id, owner_user_id, agent_id, conversation_id, run_id,
@@ -2325,7 +2357,7 @@ internal static class FeatureEndpoints
         const string existingSql = """
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error, stop_reason
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -2394,6 +2426,12 @@ internal static class FeatureEndpoints
         {
             RunSteeringRequestStatus.Steered => Results.Accepted(
                 $"/api/runs/{runId}", new { disposition = "steered" }),
+            // Harness owns delivery from here: the next tool-group boundary of this
+            // run, or the conversation's next turn if the run ends first.
+            RunSteeringRequestStatus.Pending => Results.Accepted(
+                $"/api/runs/{runId}", new { disposition = "pending" }),
+            RunSteeringRequestStatus.NextTurn => Results.Accepted(
+                $"/api/runs/{outcome.NextRunId}", new { disposition = "next_turn", runId = outcome.NextRunId }),
             RunSteeringRequestStatus.Restart => Results.Accepted(
                 $"/api/runs/{runId}", new { disposition = "restart" }),
             RunSteeringRequestStatus.NotFound => Results.NotFound(),
@@ -2445,7 +2483,7 @@ internal static class FeatureEndpoints
 
     private static async Task<IResult> GetExecJobAsync(
         Guid conversationId, Guid jobId, IConfiguration configuration, CurrentIdentity identity,
-        WorkspaceSettings workspaceSettings, ExecJobStore execJobStore, CancellationToken cancellationToken)
+        ExecutionRootResolver executionRoots, ExecJobStore execJobStore, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
@@ -2462,7 +2500,7 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
         var response = ReadExecJob(reader, conversationId, capacity);
-        var agentWorkspace = Path.Combine(workspaceSettings.RootPath, reader.GetGuid(12).ToString("D"));
+        var agentWorkspace = (await executionRoots.ResolveAsync(reader.GetGuid(12), conversationId, cancellationToken)).ServerPath;
         var stdoutTail = ExecJobStore.ReadTail(
             agentWorkspace, conversationId, jobId, response.StdoutPath, "stdout.log");
         var stderrTail = ExecJobStore.ReadTail(
@@ -2561,7 +2599,7 @@ internal static class FeatureEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
-    private sealed record CreateAgentRequest(string? Name, string? SystemPrompt);
+    private sealed record CreateAgentRequest(string? Name, string? SystemPrompt, int? StepLimit = null);
     private sealed record CreateConversationRequest(string? Title);
     private sealed record CreateMessageRequest(string? Content);
     private sealed record CreateTurnRequest(
@@ -2662,12 +2700,19 @@ internal static class FeatureEndpoints
                 model.IsDefault,
                 model.ReasoningEffortAliases);
     }
-    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
-    private sealed record ConversationResponse(
+    private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt, int? StepLimit);
+
+    private static readonly string StepLimitError =
+        $"Step limit must be omitted or null for unlimited, or an integer from {RunStepLimit.Minimum} to {RunStepLimit.Maximum}.";
+
+    private static AgentResponse ReadAgentResponse(NpgsqlDataReader reader) => new(
+        reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+        reader.IsDBNull(4) ? null : reader.GetInt32(4));
+    internal sealed record ConversationResponse(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort);
 
-    private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
+    internal sealed record TurnResponse(MessageResponse Message, RunResponse Run);
 
     private sealed record ExecJobResponse(
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,

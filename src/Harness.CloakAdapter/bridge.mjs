@@ -24,6 +24,10 @@ const MAX_LINE_BYTES = 8_388_608
 const MAX_CONTENT_CHARS = 1_048_576
 const MAX_INBOUND_CONTENT_CHARS = 20_000
 const MAX_CONTROL_ARGUMENT_CHARS = 500
+// Server-supplied native registrations (registry built-ins). Cloak caps a bot at 50;
+// names and option names use its command grammar, descriptions 1-100 characters.
+const MAX_NATIVE_COMMANDS = 40
+const COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/
 const MAX_VOICE_PARTICIPANTS = 10_000
 const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024
 const MAX_VOICE_PCM_BYTES = MAX_VOICE_AUDIO_BYTES - 44
@@ -499,7 +503,8 @@ export function parseStartup(value) {
       || Object.hasOwn(value, 'nativeObservedAtFloor') && value.nativeObservedAtFloor !== null
         && (!Number.isSafeInteger(value.nativeObservedAtFloor) || value.nativeObservedAtFloor < MIN_NATIVE_OBSERVED_AT
           || value.nativeObservedAtFloor > MAX_NATIVE_OBSERVED_AT)
-      || !validString(value.mediaRoot, 4_096)) {
+      || !validString(value.mediaRoot, 4_096)
+      || !validNativeCommands(value.commands)) {
     throw new Error('Invalid Cloak bridge startup message.')
   }
   if (value.nativeObservedAtFloor === MAX_NATIVE_OBSERVED_AT)
@@ -525,7 +530,35 @@ export function parseStartup(value) {
     restUrl,
     livekitUrl,
     allowInsecure,
+    commands: nativeCommandTable(value.commands),
   }
+}
+
+function validNativeCommands(commands) {
+  if (!Array.isArray(commands) || commands.length > MAX_NATIVE_COMMANDS) return false
+  const names = new Set()
+  for (const command of commands) {
+    if (!command || typeof command !== 'object'
+        || typeof command.name !== 'string' || !COMMAND_NAME_PATTERN.test(command.name)
+        || names.has(command.name)
+        || !validString(command.description, 100) || command.description !== command.description.trim()
+        || !['control', 'turn'].includes(command.kind)
+        || command.option != null && (typeof command.option !== 'object'
+            || typeof command.option.name !== 'string' || !COMMAND_NAME_PATTERN.test(command.option.name)
+            || !validString(command.option.description, 100)))
+      return false
+    names.add(command.name)
+  }
+  return true
+}
+
+// name -> { name, description, kind, option } for the parsers and native registration.
+export function nativeCommandTable(commands) {
+  return new Map(commands.map((command) => [command.name, Object.freeze({
+    name: command.name, description: command.description, kind: command.kind,
+    option: command.option == null ? null
+      : Object.freeze({ name: command.option.name, description: command.option.description }),
+  })]))
 }
 
 export function validateSendCommand(command) {
@@ -3119,30 +3152,67 @@ export function cloakAttachmentKind(fileName) {
   return 'file'
 }
 
-export function controlEnvelope(msg, groupId, kind, argument = null) {
-  return { ...inboundEnvelope(msg, groupId), kind, content: argument }
+// Control commands become the generic `command` event (name plus optional argument);
+// the server's registry resolves the name. Turn commands and templates stay messages.
+export function controlEnvelope(msg, groupId, name, argument = null) {
+  return { ...inboundEnvelope(msg, groupId), kind: 'command', commandName: name, content: argument }
 }
 
-export function parseDirectControl(content) {
+// A natively registered turn command (for example /init) is delivered as its text, so
+// it is ordered, edited and authorized exactly like the message it replaces.
+export function commandMessageText(name, argument = null) {
+  return argument === null ? `/${name}` : `/${name} ${argument}`
+}
+
+export function commandEnvelope(msg, groupId, command, argument = null) {
+  return command.kind === 'turn'
+    ? inboundEnvelope({ ...msg, content: commandMessageText(command.name, argument) }, groupId)
+    : controlEnvelope(msg, groupId, command.name, argument)
+}
+
+export function commandArgumentLimit(command) {
+  return command.kind === 'turn'
+    ? MAX_INBOUND_CONTENT_CHARS - command.name.length - 2 : MAX_CONTROL_ARGUMENT_CHARS
+}
+
+// Native registration is global per bot client: the server's built-ins are registered;
+// templates are resolved by the server from "/name args" message text instead.
+export function registerNativeCommands(registry, commands, emitCommand) {
+  for (const command of commands.values()) {
+    const option = command.option
+      ? { name: command.option.name, description: command.option.description, type: 'string', required: false }
+      : null
+    registry.register(
+      { name: command.name, description: command.description, ...(option ? { options: [option] } : {}) },
+      (context) => emitCommand(context.message, command, option ? context.getString(option.name) : null))
+  }
+}
+
+function registeredControl(content, commands) {
   if (typeof content !== 'string') return null
-  const match = /^\/(new|stop|cancel|model|think|status|help)(?:\s+(.*))?\s*$/i.exec(content)
+  const match = /^\/([a-z0-9_-]{1,32})(?:\s|$)/i.exec(content)
+  const command = match ? commands.get(match[1].toLowerCase()) : null
+  return command?.kind === 'control' ? command : null
+}
+
+export function parseDirectControl(content, commands) {
+  const command = registeredControl(content, commands)
+  if (!command) return null
+  const match = /^\/[a-z0-9_-]{1,32}(?:\s+(.*))?\s*$/i.exec(content)
   if (!match) return null
-  const name = match[1].toLowerCase()
-  const argument = match[2]?.trim() || null
+  const argument = match[1]?.trim() || null
   if (argument !== null && argument.length > MAX_CONTROL_ARGUMENT_CHARS) return null
-  if (!['model', 'think'].includes(name) && argument !== null) return null
-  return { kind: name === 'new' ? 'start_fresh' : name === 'stop' ? 'cancel' : name,
-    argument }
+  if (!command.option && argument !== null) return null
+  return { name: command.name, argument }
 }
 
-export function isRegisteredControlText(content) {
-  return typeof content === 'string'
-    && /^\/(?:new|stop|cancel|model|think|status|help)(?:\s|$)/i.test(content)
+export function isRegisteredControlText(content, commands) {
+  return registeredControl(content, commands) !== null
 }
 
-export function parseRecoveredServerControl(content) {
-  if (!isRegisteredControlText(content)) return null
-  return parseDirectControl(content) ?? { kind: 'help', argument: null }
+export function parseRecoveredServerControl(content, commands) {
+  if (!isRegisteredControlText(content, commands)) return null
+  return parseDirectControl(content, commands) ?? { name: 'help', argument: null }
 }
 
 export function splitForSend(content, maximumBytes = MAX_SEND_CHUNK_BYTES) {
@@ -4958,17 +5028,17 @@ async function start(raw) {
       && voiceRuntime?.contextTargetAllowed(connection) === true,
     emitEvent: emit,
   })
-  const emitControl = (msg, kind, argument = null) => {
+  const emitCommand = (msg, command, argument = null) => {
     if (msg.authorId === activeClient.user?.id) return
-    if (argument !== null && !validString(argument, MAX_CONTROL_ARGUMENT_CHARS)) {
+    if (argument !== null && !validString(argument, commandArgumentLimit(command))) {
       emit({ type: 'dropped', reason: 'control_argument_too_large',
         eventKey: `message:${msg.messageId}` })
       return
     }
     msg = resolveThreadParent(msg, activeClient)
     try {
-      const envelope = controlEnvelope(
-        msg, activeClient.messageLocation(msg.messageId)?.groupId, kind, argument)
+      const envelope = commandEnvelope(
+        msg, activeClient.messageLocation(msg.messageId)?.groupId, command, argument)
       rememberMessage(msg)
       emit(envelope)
     } catch (reason) {
@@ -4976,24 +5046,11 @@ async function start(raw) {
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
     }
   }
-  const register = (name, description, kind = name, option = null) =>
-    activeClient.commands.register(
-      { name, description, ...(option ? { options: [option] } : {}) },
-      (context) => emitControl(context.message, kind, option ? context.getString(option.name) : null))
-  register('new', 'Start a fresh Harness conversation', 'start_fresh')
-  register('stop', 'Stop the active Harness response', 'cancel')
-  register('cancel', 'Cancel the active Harness response')
-  register('model', 'Show or select the Harness model', 'model',
-    { name: 'model', description: 'Exact provider model ID; omit to show models',
-      type: 'string', required: false })
-  register('think', 'Show or select the thinking level', 'think',
-    { name: 'level', description: 'Exact thinking level; use default to reset',
-      type: 'string', required: false })
-  register('status', 'Show the current Harness conversation status')
-  register('help', 'Show available Harness commands')
+  const emitHelp = (msg) => emitCommand(msg, { name: 'help', kind: 'control', option: null })
+  registerNativeCommands(activeClient.commands, config.commands, emitCommand)
   activeClient.on('commandError', ({ name, error, message, reason }) => {
     if (reason === 'parse' && message) {
-      emitControl(message, 'help')
+      emitHelp(message)
       return
     }
     emit({ type: 'error', error: safeError(
@@ -5332,21 +5389,22 @@ async function start(raw) {
     }
     msg = resolveThreadParent(msg, activeClient)
     const groupId = activeClient.messageLocation(msg.messageId)?.groupId
-    const directControl = msg.isDM ? parseDirectControl(msg.content) : null
+    const directControl = msg.isDM ? parseDirectControl(msg.content, config.commands) : null
     if (directControl) {
-      emitControl(msg, directControl.kind, directControl.argument); return true
+      emitCommand(msg, config.commands.get(directControl.name), directControl.argument); return true
     }
-    if (msg.isDM && isRegisteredControlText(msg.content)) {
-      emitControl(msg, 'help'); return true
+    if (msg.isDM && isRegisteredControlText(msg.content, config.commands)) {
+      emitHelp(msg); return true
     }
     // A registered server command with invalid arguments has no msg.command.
     // Its commandError event follows a live messageCreate and emits help. A
     // history-recovered command has no later callback, so reproduce the same
     // semantic control directly instead of silently discarding it.
-    if (!msg.isDM && isRegisteredControlText(msg.content)) {
+    if (!msg.isDM && isRegisteredControlText(msg.content, config.commands)) {
       if (recovered) {
-        const control = parseRecoveredServerControl(msg.content)
-        emitControl(msg, control.kind, control.argument)
+        const control = parseRecoveredServerControl(msg.content, config.commands)
+        if (control.name === 'help') emitHelp(msg)
+        else emitCommand(msg, config.commands.get(control.name), control.argument)
         return true
       }
       return false

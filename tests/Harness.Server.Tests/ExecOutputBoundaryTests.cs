@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -115,6 +116,199 @@ public sealed class ExecOutputBoundaryTests : IDisposable
         Assert.Equal(3, result.StdoutByteCount);
         Assert.False(result.StdoutTruncated);
         Assert.False(result.StdoutSpilled);
+    }
+
+    // Head + omitted-middle marker + tail. The marker states the exact omitted byte
+    // range, its line breaks and the spill path; the head and tail are exact UTF-8
+    // sub-ranges of the captured bytes, so head + omitted + tail reconstructs them.
+    private static readonly Regex Omission = new(
+        @"\n\[\.\.\. (?<omitted>\d+) bytes \((?<lines>\d+) line breaks\) omitted from byte offset (?<from>\d+) of (?<total>\d+); " +
+        @"(?:full output saved at (?<path>\S+) \.\.\.\]\n\[HARNESS_SPILL path=\k<path> offset=0 total_bytes=\k<total>\]|full output was not preserved \.\.\.\])\n",
+        RegexOptions.CultureInvariant);
+
+    private async Task<ExecTool.StreamResult> CaptureAsync(byte[] raw, string name = "stdout.log", int chunk = 0)
+    {
+        using var capture = new ExecTool.BoundedUtf8Capture(
+            ExecTool.MaxOutputBytes, _workspace, $".harness/exec-output/{Guid.NewGuid():N}", name);
+        using var source = chunk == 0 ? (Stream)new MemoryStream(raw) : new ChunkedStream(raw, chunk);
+        await capture.CopyFromAsync(source);
+        return capture.GetResult();
+    }
+
+    private static (string Head, Match Marker, string Tail) SplitPreview(string preview)
+    {
+        var marker = Omission.Match(preview);
+        Assert.True(marker.Success, "The truncated preview must contain one omission marker.");
+        Assert.Single(Omission.Matches(preview));
+        return (preview[..marker.Index], marker, preview[(marker.Index + marker.Length)..]);
+    }
+
+    private static void AssertExactReconstruction(byte[] raw, ExecTool.StreamResult result)
+    {
+        Assert.True(result.Truncated);
+        Assert.True(Encoding.UTF8.GetByteCount(result.Preview) <= ExecTool.MaxOutputBytes);
+        var (head, marker, tail) = SplitPreview(result.Preview);
+        var from = int.Parse(marker.Groups["from"].Value);
+        var omitted = int.Parse(marker.Groups["omitted"].Value);
+        Assert.Equal(raw.Length, long.Parse(marker.Groups["total"].Value));
+        Assert.Equal(Encoding.UTF8.GetBytes(head), raw[..from]);
+        Assert.Equal(Encoding.UTF8.GetBytes(tail), raw[(from + omitted)..]);
+        Assert.Equal(raw.AsSpan(from, omitted).Count((byte)'\n'), int.Parse(marker.Groups["lines"].Value));
+    }
+
+    [Fact]
+    public async Task OverflowPreviewKeepsHeadAndTailWithExactOmittedMiddleAndSpillReference()
+    {
+        var text = new StringBuilder();
+        for (var line = 0; text.Length <= 3 * ExecTool.MaxOutputBytes; line++)
+            text.Append("line ").Append(line.ToString("D6")).Append('\n');
+        text.Append("error CS1002: ; expected\nBuild FAILED.\n");
+        var raw = Encoding.UTF8.GetBytes(text.ToString());
+
+        var result = await CaptureAsync(raw, chunk: 5_003);
+
+        AssertExactReconstruction(raw, result);
+        Assert.True(result.Spilled);
+        Assert.Null(result.SpillError);
+        var (head, marker, tail) = SplitPreview(result.Preview);
+        Assert.Equal(result.SpillPath, marker.Groups["path"].Value);
+        Assert.Contains($"[HARNESS_SPILL path={result.SpillPath} offset=0 total_bytes={raw.Length}]",
+            result.Preview, StringComparison.Ordinal);
+        Assert.StartsWith("line 000000\n", head, StringComparison.Ordinal);
+        Assert.EndsWith("error CS1002: ; expected\nBuild FAILED.\n", tail, StringComparison.Ordinal);
+        // Three quarters of the text budget go to the tail, where summaries usually are.
+        var headBytes = Encoding.UTF8.GetByteCount(head);
+        var tailBytes = Encoding.UTF8.GetByteCount(tail);
+        Assert.InRange(headBytes, ExecTool.MaxOutputBytes / 4 - 512, ExecTool.MaxOutputBytes / 4);
+        Assert.InRange(tailBytes, 3 * (ExecTool.MaxOutputBytes / 4) - 512, 3 * (ExecTool.MaxOutputBytes / 4));
+        Assert.True(Encoding.UTF8.GetByteCount(result.Preview) > ExecTool.MaxOutputBytes - 16);
+        Assert.Equal(raw, await File.ReadAllBytesAsync(Path.Combine(_workspace, result.SpillPath!)));
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(ExecTool.MaxOutputBytes)]
+    [InlineData(ExecTool.MaxOutputBytes + 7)]
+    public async Task OverflowJustBeyondAndWellBeyondTheBudgetReconstructsExactly(int extra)
+    {
+        var raw = Enumerable.Range(0, ExecTool.MaxOutputBytes + extra)
+            .Select(index => index % 61 == 60 ? (byte)'\n' : (byte)('a' + index % 26)).ToArray();
+        var result = await CaptureAsync(raw, chunk: 8_192);
+        AssertExactReconstruction(raw, result);
+        Assert.True(result.Spilled);
+        Assert.Equal(raw.Length, result.ByteCount);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    public async Task HeadCutNeverSplitsAMultibyteScalar(int asciiPrefix)
+    {
+        // Every alignment of 3-byte scalars against the head budget is exercised.
+        var raw = Enumerable.Repeat((byte)'p', asciiPrefix)
+            .Concat(Enumerable.Range(0, 40_000).SelectMany(_ => "€"u8.ToArray()))
+            .Concat(Enumerable.Repeat((byte)'z', 1_000)).ToArray();
+        var result = await CaptureAsync(raw);
+        AssertExactReconstruction(raw, result);
+        var (head, _, _) = SplitPreview(result.Preview);
+        Assert.DoesNotContain('\uFFFD', result.Preview);
+        Assert.Equal(new string('p', asciiPrefix), head[..asciiPrefix]);
+        Assert.All(head[asciiPrefix..], character => Assert.Equal('€', character));
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(3)]
+    public async Task TailCutNeverSplitsAMultibyteScalar(int asciiSuffix)
+    {
+        // Four-byte scalars against every tail-start alignment.
+        var raw = Enumerable.Repeat((byte)'a', ExecTool.MaxOutputBytes)
+            .Concat(Enumerable.Range(0, 20_000).SelectMany(_ => "😀"u8.ToArray()))
+            .Concat(Enumerable.Repeat((byte)'s', asciiSuffix)).ToArray();
+        var result = await CaptureAsync(raw, chunk: 4_099);
+        AssertExactReconstruction(raw, result);
+        var (_, _, tail) = SplitPreview(result.Preview);
+        Assert.DoesNotContain('\uFFFD', result.Preview);
+        Assert.EndsWith(new string('s', asciiSuffix), tail, StringComparison.Ordinal);
+        Assert.Matches("^(?:😀)+s*$", tail);
+    }
+
+    [Fact]
+    public async Task InvalidBytesAtBothCutsStayWithinBudgetAndCountRawBytes()
+    {
+        var raw = Enumerable.Range(0, 3 * ExecTool.MaxOutputBytes)
+            .Select(index => index % 5 == 0 ? (byte)0xFF : index % 7 == 0 ? (byte)0 : (byte)'q').ToArray();
+        var result = await CaptureAsync(raw);
+        Assert.True(Encoding.UTF8.GetByteCount(result.Preview) <= ExecTool.MaxOutputBytes);
+        Assert.True(TextBounds.IsPersistable(result.Preview));
+        var (head, marker, tail) = SplitPreview(result.Preview);
+        var from = int.Parse(marker.Groups["from"].Value);
+        var omitted = int.Parse(marker.Groups["omitted"].Value);
+        Assert.Contains('\uFFFD', head);
+        Assert.Contains('\uFFFD', tail);
+        // Each displayed scalar represents one raw byte here, so the ranges still add up.
+        Assert.Equal(from, head.Length);
+        Assert.Equal(raw.Length - from - omitted, tail.Length);
+    }
+
+    [Fact]
+    public async Task ReplacementExpansionBelowRawThresholdUsesTheSameHeadAndTailMarker()
+    {
+        var raw = Enumerable.Repeat((byte)0xFF, 30_000).Append((byte)'z').ToArray();
+        var result = await CaptureAsync(raw);
+        Assert.True(result.Spilled);
+        Assert.True(Encoding.UTF8.GetByteCount(result.Preview) <= ExecTool.MaxOutputBytes);
+        var (head, marker, tail) = SplitPreview(result.Preview);
+        Assert.EndsWith("\uFFFDz", tail, StringComparison.Ordinal);
+        Assert.Equal(raw.Length, head.Length + int.Parse(marker.Groups["omitted"].Value) + tail.Length);
+        Assert.Equal(raw, await File.ReadAllBytesAsync(Path.Combine(_workspace, result.SpillPath!)));
+    }
+
+    [Fact]
+    public async Task SeparateStreamsGetTheirOwnTailsAndSpillReferences()
+    {
+        var result = await ExecTool.ExecuteAsync(
+            "head -c 70000 /dev/zero | tr '\\0' x; echo STDOUT-END; " +
+            "head -c 90000 /dev/zero | tr '\\0' y >&2; echo STDERR-END >&2",
+            _workspace);
+        Assert.Equal("succeeded", result.Status);
+        var (stdoutHead, stdoutMarker, stdoutTail) = SplitPreview(result.Stdout);
+        var (stderrHead, stderrMarker, stderrTail) = SplitPreview(result.Stderr);
+        Assert.StartsWith("xxx", stdoutHead, StringComparison.Ordinal);
+        Assert.EndsWith("STDOUT-END\n", stdoutTail, StringComparison.Ordinal);
+        Assert.StartsWith("yyy", stderrHead, StringComparison.Ordinal);
+        Assert.EndsWith("STDERR-END\n", stderrTail, StringComparison.Ordinal);
+        Assert.Equal(result.StdoutSpillPath, stdoutMarker.Groups["path"].Value);
+        Assert.Equal(result.StderrSpillPath, stderrMarker.Groups["path"].Value);
+        Assert.EndsWith("/stdout.log", result.StdoutSpillPath, StringComparison.Ordinal);
+        Assert.EndsWith("/stderr.log", result.StderrSpillPath, StringComparison.Ordinal);
+        Assert.Equal("70011", stdoutMarker.Groups["total"].Value);
+        Assert.Equal("90011", stderrMarker.Groups["total"].Value);
+    }
+
+    [Fact]
+    public async Task UnpreservedOverflowStatesOmissionWithoutClaimingASpillPath()
+    {
+        var id = Guid.NewGuid();
+        Directory.CreateDirectory(Path.Combine(_workspace, ".harness", "exec-output", id.ToString("N"), "stdout.log"));
+        var result = await ExecTool.ExecuteAsync(
+            "head -c 100000 /dev/zero | tr '\\0' x; echo LAST", _workspace, executionId: id);
+        Assert.False(result.StdoutSpilled);
+        Assert.NotNull(result.StdoutSpillError);
+        var (_, marker, tail) = SplitPreview(result.Stdout);
+        Assert.False(marker.Groups["path"].Success);
+        Assert.DoesNotContain("HARNESS_SPILL", result.Stdout, StringComparison.Ordinal);
+        Assert.EndsWith("LAST\n", tail, StringComparison.Ordinal);
+    }
+
+    private sealed class ChunkedStream(byte[] data, int chunk) : MemoryStream(data)
+    {
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
+            base.ReadAsync(buffer[..Math.Min(buffer.Length, chunk)], cancellationToken);
     }
 
     public void Dispose() => Directory.Delete(_workspace, recursive: true);

@@ -27,6 +27,9 @@ import { SkillLibraryView } from '/src/SkillLibraryView.tsx'
 import { SkillModeSettings } from '/src/SkillModeSettings.tsx'
 import { HelpView } from '/src/HelpView.tsx'
 import { WebSearchSettings } from '/src/WebSearchSettings.tsx'
+import { LanguagePackSettings } from '/src/LanguagePackSettings.tsx'
+import { RulesSettings } from '/src/RulesSettings.tsx'
+import { CommandTemplateSettings } from '/src/CommandTemplateSettings.tsx'
 import { ConversationCompactionBubble, ToolGroupBubble, UserQuestionCard } from '/src/AppPrimitives.tsx'
 import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
 const fixture = window.viewFixture
@@ -57,6 +60,9 @@ const views = {
   'skill-mode': () => h(SkillModeSettings),
   help: () => h(HelpView),
   'web-search': () => h(WebSearchSettings),
+  'language-packs': () => h(LanguagePackSettings),
+  rules: () => h(RulesSettings, { agents: fixture.agents }),
+  'command-templates': () => h(CommandTemplateSettings),
   question: () => h('div', { className: 'messages' }, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
     h(MaintenanceFailureNotices, { failures: fixture.failures }),
     fixture.compactions.map((compaction) => h(ConversationCompactionBubble, { key: compaction.id, compaction })),
@@ -204,10 +210,11 @@ try {
     runtimeFails: true, authenticationReads: 0 }
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
-    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, showThinking: true, showTokenUsage: true,
+    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [] }
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
     if (request.path === '/api/channel-accounts' && request.method === 'GET') return { json: channelState.accounts }
     if (request.path === '/api/channel-bindings') return { json: [voiceBinding] }
     const match = /^\/api\/channel-accounts\/([^/]+)(?:\/(runtime|authentication))?$/.exec(request.path)
@@ -324,6 +331,7 @@ try {
   const nameTriggerSaves = []
   await scenario('Voice agent-name trigger', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [nameTriggerPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
     if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
     if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: nameTriggerBindings }
     if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
@@ -458,6 +466,7 @@ try {
   }
   await scenario('Channel selected-model thinking', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
     if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
     if (request.path === '/api/channel-bindings') return { json: [{ ...voiceBinding, channelMode: 'text', displayName: 'Model binding' }] }
     if (request.path === `/api/providers/${providerId}/models`) return { json: modelCatalog(request) }
@@ -746,6 +755,219 @@ try {
     })
   })
 
+  const packComponent = (id, bytes) => ({ id, name: id, version: '1.0.0', licence: 'MIT', licenceUrl: 'https://example.invalid/licence',
+    sourceUrl: `https://example.invalid/${id}.tgz`, bytes, sha256: 'a'.repeat(64) })
+  const pack = (id, language, overrides) => ({ id, language, version: '2026.10.26', summary: `${language} diagnostics and navigation.`,
+    fileTypes: ['*.py'], features: { diagnostics: true, navigation: true, formatter: 'ruff-format', linters: ['ruff'] },
+    requires: [{ name: 'node', path: '/usr/local/bin/node' }], downloadBytes: 14_600_000, components: [packComponent(`${id}-server`, 4_226_827)],
+    defaultIgnores: ['.venv/'], notes: 'Create a virtual environment first.', installed: null, operation: null, lastError: null, ...overrides })
+  await scenario('Language packs settings', 'language-packs', {}, (request) => {
+    if (request.path === '/api/language-packs') return { json: { toolsVolume: { available: true, error: null }, packs: [
+      pack('python', 'Python', { installed: { version: '2026.10.01', installedAt: stamp, current: false } }),
+      pack('typescript', 'TypeScript and JavaScript', { fileTypes: ['*.ts', '*.tsx'], operation: { kind: 'install', version: '2026.10.26',
+        startedAt: stamp, phase: 'downloading', component: 'typescript', bytesDone: 7_300_000, bytesTotal: 14_600_000 } })] } }
+    if (request.path === '/api/language-packs/runtime') return { json: { status: 'available', error: null,
+      limits: { maxSessions: 3, memoryBudgetBytes: 1_610_612_736, idleSeconds: 600 },
+      sessions: [{ packId: 'python', packVersion: '2026.10.01', agentId, state: 'ready', rssBytes: 180_000_000, startedAt: stamp,
+        lastUsedAt: stamp, restarts: 0, openDocuments: 2, error: null }] } }
+    return null
+  }, async ({ page, check }) => {
+    await check('installed, outdated and installing packs show their state and live progress', async () => {
+      await page.getByRole('heading', { name: 'Python', exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Update Python to v2026.10.26' }).waitFor()
+      const progress = page.getByRole('progressbar', { name: 'TypeScript and JavaScript installation progress' })
+      assert.equal(await progress.evaluate((element) => element.value), 0.5)
+      await page.getByText('Language server sessions', { exact: true }).waitFor()
+    })
+    await check('the section fits a phone-width viewport without horizontal scrolling', async () => {
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.waitForTimeout(100)
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true)
+    })
+  })
+
+  const ruleBase = { projectId: null, agentId: null, access: null, enabled: true, defaultKey: null, source: 'settings', revision: 1,
+    createdAt: stamp, updatedAt: stamp, validationError: null }
+  const rulesState = {
+    rules: [
+      { ...ruleBase, id: '30000000-0000-4000-8000-000000000001', scope: 'global', kind: 'shell', effect: 'deny', pattern: 'git * push * {--force*,-f*} *',
+        note: 'Force-pushing rewrites published history.', position: 1, defaultKey: 'force-push' },
+      { ...ruleBase, id: '30000000-0000-4000-8000-000000000002', scope: 'agent', agentId, kind: 'path', effect: 'deny', access: 'read',
+        pattern: 'secrets/**', note: 'Vault copies only.', position: 1 },
+    ],
+    posted: [],
+  }
+  const ruleList = () => ({ rules: rulesState.rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
+  await scenario('Rules settings', 'rules', { agents: [{ id: agentId, name: 'Fixture agent' }] }, (request, raw) => {
+    if (request.path === '/api/rules' && request.method === 'GET') return { json: ruleList() }
+    if (request.path === '/api/rules' && request.method === 'POST') {
+      const body = raw.postDataJSON()
+      rulesState.posted.push(body)
+      if (body.pattern === 'git [push') return { status: 400, json: { error: "Token 'git [push' has an unterminated or empty [...] class." } }
+      const created = { ...ruleBase, id: '30000000-0000-4000-8000-000000000003', ...body, position: 2 }
+      rulesState.rules = [...rulesState.rules, created]
+      return { status: 201, json: created }
+    }
+    if (request.path.startsWith('/api/rules/3') && request.method === 'PUT') {
+      const body = raw.postDataJSON()
+      const id = request.path.split('/').at(-1)
+      rulesState.rules = rulesState.rules.map((rule) => rule.id === id ? { ...rule, ...body, revision: rule.revision + 1 } : rule)
+      return { json: rulesState.rules.find((rule) => rule.id === id) }
+    }
+    if (request.path === '/api/rules/evaluate') return { json: {
+      allowed: false, analysed: true,
+      denials: [{ subjectKind: 'command', subject: 'git push -f', construct: "script run by path 'release.sh'", reason: 'Matches the global shell deny rule.',
+        suggestion: 'Ask the user.', uncertain: false, scope: 'global', rule: rulesState.rules[0] }],
+      matches: [{ subjectKind: 'command', subject: 'git push -f', scope: 'global', match: 'definite', rule: rulesState.rules[0] }],
+      commands: [{ argv: ['./release.sh'], dynamic: [false], origin: 'command' }, { argv: ['git', 'push', '-f'], dynamic: [false, false, false], origin: "script run by path 'release.sh'" }],
+      paths: [], opaque: [], parser: { available: true, error: null } } }
+    return null
+  }, async ({ page, check }) => {
+    await check('rules are grouped by scope with their notes', async () => {
+      await page.getByRole('heading', { name: /^Global/ }).waitFor()
+      await page.getByRole('heading', { name: /^Agent: Fixture agent/ }).waitFor()
+      await page.getByText('Vault copies only.', { exact: true }).waitFor()
+      assert.equal(await page.getByRole('heading', { name: 'Rules', exact: true }).evaluate((element) => element.closest('section')?.classList.contains('workspace-surface')), true)
+    })
+    await check('server validation errors are shown and keep the editor open', async () => {
+      await page.getByRole('button', { name: 'Add rule', exact: true }).first().click()
+      await page.getByLabel('Pattern').fill('git [push')
+      await page.getByLabel('Note').fill('Ask before pushing.')
+      await page.locator('form').filter({ hasText: 'New rule' }).getByRole('button', { name: 'Add rule', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'unterminated' }).waitFor()
+      assert.equal(await page.getByText('New rule', { exact: true }).count(), 1)
+    })
+    await check('a valid rule is created and listed', async () => {
+      await page.getByLabel('Pattern').fill('git push *')
+      await page.locator('form').filter({ hasText: 'New rule' }).getByRole('button', { name: 'Add rule', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: "Rule 'git push *' added." }).waitFor()
+      await page.locator('.deny-rule code', { hasText: 'git push *' }).waitFor()
+      assert.deepEqual(rulesState.posted.at(-1), { scope: 'global', agentId: null, projectId: null, kind: 'shell', effect: 'deny', access: null,
+        pattern: 'git push *', note: 'Ask before pushing.', enabled: true })
+    })
+    await check('disabling sends the current revision and shows the rule as disabled', async () => {
+      const card = page.locator('.deny-rule').filter({ hasText: 'Vault copies only.' })
+      await card.getByRole('button', { name: 'Disable', exact: true }).click()
+      await card.getByText('disabled', { exact: true }).waitFor()
+      assert.equal(rulesState.rules[1].enabled, false)
+      assert.equal(rulesState.rules[1].revision, 2)
+    })
+    await check('testing a command shows the decision, matching rule and parsed commands', async () => {
+      await page.getByLabel('Command', { exact: true }).fill('./release.sh')
+      await page.getByRole('button', { name: 'Test against rules', exact: true }).click()
+      const result = page.locator('.rule-evaluation')
+      await result.getByText('refused', { exact: true }).waitFor()
+      await result.getByText('git push -f', { exact: true }).first().waitFor()
+      assert.match(await result.textContent(), /Commands that would run/)
+      assert.match(await result.textContent(), /release\.sh/)
+    })
+  })
+
+  // Settings → Command templates against the /api/command-templates contract (docs/api.md): create,
+  // a refused parse, an edit with a stale revision, and a revision-checked delete.
+  const templateId = '40000000-0000-4000-8000-000000000001'
+  const templateState = {
+    templates: [{ id: templateId, name: 'review', content: '---\ndescription: Review the changes\nargument-hint: [focus]\n---\nReview $ARGUMENTS',
+      revision: 1, description: 'Review the changes', argumentHint: '[focus]', agent: null, model: null, subagent: false, createdAt: stamp, updatedAt: stamp }],
+    bodies: [], deletes: [],
+  }
+  const parsedTemplate = (id, body, revision) => {
+    const description = /^description: (.*)$/m.exec(body.content)?.[1] ?? null
+    return { id, name: body.name, content: body.content, revision, description, argumentHint: null, agent: null, model: null, subagent: false,
+      createdAt: stamp, updatedAt: stamp }
+  }
+  await scenario('Command template settings', 'command-templates', {}, (request, raw) => {
+    if (request.path === '/api/command-templates' && request.method === 'GET') return { json: templateState.templates }
+    if (request.path === '/api/command-templates' && request.method === 'POST') {
+      const body = raw.postDataJSON()
+      templateState.bodies.push(['POST', body])
+      if (body.content.startsWith('---\nagent: [')) return { status: 400, json: { error: "Frontmatter line 2: 'agent' must be a single value." } }
+      const created = parsedTemplate('40000000-0000-4000-8000-000000000002', body, 1)
+      templateState.templates = [...templateState.templates, created].sort((left, right) => left.name < right.name ? -1 : 1)
+      return { status: 201, json: created }
+    }
+    if (request.path === `/api/command-templates/${templateId}` && request.method === 'PUT') {
+      const body = raw.postDataJSON()
+      templateState.bodies.push(['PUT', body])
+      const current = templateState.templates.find((template) => template.id === templateId)
+      if (body.expectedRevision !== current.revision)
+        return { status: 409, json: { error: 'The template changed since it was read.', code: 'stale_revision' } }
+      const saved = parsedTemplate(templateId, body, current.revision + 1)
+      templateState.templates = templateState.templates.map((template) => template.id === templateId ? saved : template)
+      return { json: saved }
+    }
+    if (request.path.startsWith('/api/command-templates/') && request.method === 'DELETE') {
+      const id = request.path.split('/').at(-1)
+      const current = templateState.templates.find((template) => template.id === id)
+      templateState.deletes.push([id, request.search])
+      if (!current) return { status: 404, json: { error: 'The template was not found.' } }
+      if (request.search !== `?expectedRevision=${current.revision}`) return { status: 409, json: { error: 'Stale.', code: 'stale_revision' } }
+      templateState.templates = templateState.templates.filter((template) => template.id !== id)
+      return { status: 204 }
+    }
+    return null
+  }, async ({ page, check }) => {
+    const editor = page.locator('form.settings-form')
+    await check('templates are listed with their argument hint, description and target', async () => {
+      await page.getByRole('heading', { name: 'Command templates', exact: true }).waitFor()
+      await page.locator('.command-template-list h3', { hasText: '/review' }).waitFor()
+      await page.getByText('[focus]', { exact: true }).waitFor()
+      await page.getByText('Review the changes', { exact: true }).waitFor()
+      await page.getByText(/Agent: the conversation’s · Model: the conversation’s · Revision 1/).waitFor()
+    })
+    await check('a refused parse shows the server diagnostic and keeps the draft open', async () => {
+      await page.getByRole('button', { name: 'New template', exact: true }).click()
+      await page.getByLabel('Name', { exact: true }).fill('explain')
+      await page.getByLabel('Content (Markdown)').fill('---\nagent: [a, b]\n---\nExplain $1')
+      await editor.getByRole('button', { name: 'Create template', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: "'agent' must be a single value" }).waitFor()
+      assert.equal(await page.getByLabel('Name', { exact: true }).inputValue(), 'explain')
+      assert.equal(await editor.getByRole('group', { name: 'New template' }).count(), 1)
+    })
+    await check('an invalid name is refused in the page without a request', async () => {
+      const before = templateState.bodies.length
+      await page.getByLabel('Name', { exact: true }).fill('Bad Name')
+      await editor.getByRole('button', { name: 'Create template', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'Command names are 1 to 32 lowercase letters' }).waitFor()
+      assert.equal(templateState.bodies.length, before)
+    })
+    await check('a valid template is created, listed in name order, and announced', async () => {
+      await page.getByLabel('Name', { exact: true }).fill('explain')
+      await page.getByLabel('Content (Markdown)').fill('---\ndescription: Explain a file\n---\nExplain $1')
+      await editor.getByRole('button', { name: 'Create template', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Template /explain saved.' }).waitFor()
+      assert.equal(await editor.count(), 0)
+      assert.deepEqual(await page.locator('.command-template-list h3 code').allTextContents(), ['/explain', '/review'])
+      assert.deepEqual(templateState.bodies.at(-1), ['POST', { name: 'explain', content: '---\ndescription: Explain a file\n---\nExplain $1' }])
+    })
+    await check('an edit against a stale revision explains how to recover and keeps the edits', async () => {
+      // Another tab saved /review meanwhile (revision 2); this page still holds revision 1.
+      templateState.templates = templateState.templates.map((template) => template.id === templateId ? { ...template, revision: 2 } : template)
+      await page.getByRole('button', { name: 'Edit /review', exact: true }).click()
+      await page.getByLabel('Content (Markdown)').fill('Review $ARGUMENTS carefully')
+      await editor.getByRole('button', { name: 'Save template', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'This template was changed or deleted since it was loaded.' }).waitFor()
+      assert.deepEqual(templateState.bodies.at(-1), ['PUT', { name: 'review', content: 'Review $ARGUMENTS carefully', expectedRevision: 1 }])
+      assert.equal(await page.getByLabel('Content (Markdown)').inputValue(), 'Review $ARGUMENTS carefully')
+      await editor.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await page.getByRole('button', { name: 'Reload templates', exact: true }).click()
+      await page.getByText(/Revision 2/).waitFor()
+      await page.getByRole('button', { name: 'Edit /review', exact: true }).click()
+      await page.getByLabel('Content (Markdown)').fill('Review $ARGUMENTS carefully')
+      await editor.getByRole('button', { name: 'Save template', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Template /review saved.' }).waitFor()
+      assert.deepEqual(templateState.bodies.at(-1), ['PUT', { name: 'review', content: 'Review $ARGUMENTS carefully', expectedRevision: 2 }])
+      await page.getByText(/Revision 3/).waitFor()
+    })
+    await check('delete asks for confirmation and sends the current revision', async () => {
+      await page.getByRole('button', { name: 'Delete /explain', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Template /explain deleted.' }).waitFor()
+      assert.deepEqual(templateState.deletes, [['40000000-0000-4000-8000-000000000002', '?expectedRevision=1']])
+      assert.deepEqual(await page.locator('.command-template-list h3 code').allTextContents(), ['/review'])
+    })
+  })
+
   const activeJob = { id: '99999999-9999-4999-8999-999999999999', ownerUserId: 'fixture-user', agentId, prompt: 'Summarize the fixture inbox.', intervalSeconds: 3600,
     maxRunDurationSeconds: 600, isolated: false, oneShot: false, nextRunAt: stamp, pending: false, revision: 1, createdAt: stamp, updatedAt: stamp, providerId,
     providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null,
@@ -852,6 +1074,7 @@ try {
   const runtimeRead = (request) => /\/runtime$/.test(request.path)
   await scenario('Channel polling', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
     if (request.path === '/api/channel-plugins') return { json: [{ ...channelPlugin, capabilityNames: ['inboundText', 'inboundGroupMessages'] }] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
     if (request.path === '/api/channel-accounts') return { json: [{ ...account(accountA, 'Primary', 'notRequired', true, 1), bindingCount: 0 }] }
     if (request.path === '/api/channel-bindings') return { json: [] }
     if (runtimeRead(request)) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null, connectedAt: null,

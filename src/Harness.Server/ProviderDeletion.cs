@@ -145,6 +145,10 @@ internal static class ProviderDeletion
                 OR EXISTS (SELECT 1 FROM conversation_compactions cc WHERE cc.owner_user_id=@owner
                     AND cc.status='pending' AND (cc.provider_id=p.id OR EXISTS (
                         SELECT 1 FROM conversations c WHERE c.id=cc.conversation_id AND c.provider_id=p.id)))
+                -- A started side question older than SideQuestionService.StaleAfter is no longer in flight.
+                OR EXISTS (SELECT 1 FROM side_question_calls side WHERE side.owner_user_id=@owner
+                    AND side.provider_id=p.id AND side.status='started'
+                    AND side.created_at > clock_timestamp() - interval '5 minutes')
                 OR EXISTS (SELECT 1 FROM skill_learning_calls call
                     INNER JOIN skill_learning_jobs job ON job.id=call.job_id
                     INNER JOIN execution_scopes scope ON scope.id=job.scope_id

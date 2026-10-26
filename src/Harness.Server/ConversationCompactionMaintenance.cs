@@ -148,7 +148,9 @@ internal sealed class ConversationCompactionMaintenance(
                 _connectionString, ownerUserId, conversationId, loaded.ScopeId, "conversation", cancellationToken);
             var configurationSnapshot = await CompactionPublicationGuard.ConfigurationAsync(
                 _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken);
-            var effectiveTools = HarnessToolCatalog.ForConversation(loaded.IsSubagent, configurationSnapshot.CloakBound);
+            var effectiveTools = HarnessToolCatalog.ForConversation(loaded.IsSubagent, configurationSnapshot.CloakBound,
+                await CodingStore.IsCodingConversationAsync(_connectionString, conversationId, cancellationToken),
+                configurationSnapshot.LanguageTools);
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
             var goalFrames = GoalGuidance.Retained(loaded.GoalState, contextProvider,
@@ -376,6 +378,8 @@ internal sealed class ConversationCompactionMaintenance(
                 pendingId.Value,
                 ownerUserId,
                 conversationId,
+                loaded.ScopeId,
+                loaded.EvidenceEpoch,
                 loaded.ActiveCompaction?.Id,
                 triggerRunId,
                 cutoffGroup,
@@ -620,6 +624,7 @@ internal sealed class ConversationCompactionMaintenance(
             FROM messages m
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
               AND m.execution_scope_id={scopeSelection}
+              AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
@@ -630,6 +635,7 @@ internal sealed class ConversationCompactionMaintenance(
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={scopeSelection})
+              AND {TranscriptVisibility.ToolSql("tool_executions")}
               AND conversation_id = @conversation_id AND owner_user_id = @owner_user_id
               AND status NOT IN ('pending', 'running')
               AND provider_tool_name IS NOT NULL
@@ -644,6 +650,7 @@ internal sealed class ConversationCompactionMaintenance(
         await using var ownedTransaction = transaction is null
             ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken) : null;
         var snapshot = transaction ?? ownedTransaction;
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, snapshot, conversationId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, snapshot);
         command.Parameters.Add("run_id", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
@@ -658,8 +665,7 @@ internal sealed class ConversationCompactionMaintenance(
         var effort = reader.IsDBNull(16) ? null : reader.GetString(16);
         var agentId = reader.GetGuid(17);
         var evidenceEpoch = reader.GetInt64(18);
-        var systemPrompt = reader.GetString(0);
-        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
         var active = ActiveConversationCompaction.Read(reader, 1);
         var compactedAt = reader.IsDBNull(13) ? (DateTime?)null : reader.GetDateTime(13);
         GoalLedgerProjection? goalLedger = null;
@@ -790,6 +796,8 @@ internal sealed class ConversationCompactionMaintenance(
         Guid id,
         Guid ownerUserId,
         Guid conversationId,
+        Guid scopeId,
+        long loadedEvidenceEpoch,
         Guid? parentId,
         Guid? triggerRunId,
         ConversationHistoryGroup cutoff,
@@ -833,6 +841,24 @@ internal sealed class ConversationCompactionMaintenance(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // Under the conversation lock turn admission takes: once this row is pending, admission
+        // refuses, so no rewind or edit can hide the loaded source while it is summarized. One
+        // applied since the load (a new evidence epoch) refuses the compaction before any provider
+        // sees the now-hidden content; CompleteAsync's fence alone would only reject the result.
+        await using (var fence = new NpgsqlCommand("""
+            SELECT 1 FROM conversations WHERE id = @conversation AND owner_user_id = @owner FOR UPDATE;
+            SELECT evidence_epoch FROM execution_scopes WHERE id = @scope AND owner_user_id = @owner;
+            """, connection, transaction))
+        {
+            fence.Parameters.AddWithValue("conversation", conversationId);
+            fence.Parameters.AddWithValue("owner", ownerUserId);
+            fence.Parameters.AddWithValue("scope", scopeId);
+            await using var reader = await fence.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) throw new CompactionContextChangedException();
+            await reader.NextResultAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken) || reader.GetInt64(0) != loadedEvidenceEpoch)
+                throw new CompactionContextChangedException();
+        }
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", ownerUserId);

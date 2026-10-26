@@ -1,4 +1,4 @@
-import { Fragment, memo, type FormEvent, type ReactNode, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
+import { Fragment, memo, type FormEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -13,8 +13,10 @@ import type { Attachment, ConversationCompaction, ToolExecution } from './appTyp
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
-import { ToolCallDetails } from './ToolCallDetails.tsx'
+import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
+import { fileToolDiff } from './fileToolDiff.ts'
 import { Icon } from './icons.tsx'
+import { compactByteCount } from './byteCount.ts'
 
 const noSubscription = () => () => {}
 
@@ -50,13 +52,6 @@ const compactTokenFormat = new Intl.NumberFormat(undefined, { notation: 'compact
 
 function compactTokenCount(value: number): string {
   return compactTokenFormat.format(value)
-}
-
-export function compactByteCount(bytes: number): string {
-  if (bytes < 1_024) return `${bytes.toLocaleString()} B`
-  if (bytes < 1_048_576) return `${(bytes / 1_024).toFixed(bytes < 10_240 ? 1 : 0)} KiB`
-  if (bytes < 1_073_741_824) return `${(bytes / 1_048_576).toFixed(1)} MiB`
-  return `${(bytes / 1_073_741_824).toFixed(2)} GiB`
 }
 
 /** The avatar letter (data-initial) shared by streaming and durable assistant turns. */
@@ -209,6 +204,7 @@ export function WorkspaceFrame({
   labelledBy,
   rail,
   railLabel,
+  contentRevision = 0,
   children,
 }: {
   view: WorkspaceViewId
@@ -216,9 +212,16 @@ export function WorkspaceFrame({
   rail: ReactNode
   /** Names the rail on the phone back control, such as "Conversations". */
   railLabel: string
+  /** Changing it shows the content pane, for a rail action that finishes outside the rail (a dialog). */
+  contentRevision?: number
   children: ReactNode
 }) {
   const [pane, setPane] = useState<'rail' | 'content'>('content')
+  const [shownRevision, setShownRevision] = useState(contentRevision)
+  if (shownRevision !== contentRevision) {
+    setShownRevision(contentRevision)
+    setPane('content')
+  }
   const back = useRef<HTMLButtonElement>(null)
   const frame = useRef<HTMLElement>(null)
   const showContent = (target: EventTarget) => {
@@ -266,7 +269,7 @@ export function WorkspaceFrame({
 /** Rail controls that open an item in the content pane (rather than acting within the rail). */
 const railSelectionSelector = [
   `.${workspaceClasses.row}`, '.provider-card-select', '.wiki-topic-page button', '.settings-navigation button',
-  '.rail-action:not([aria-expanded])',
+  '.rail-action:not([aria-expanded], [aria-haspopup])',
 ].join(', ')
 
 function workspaceClassName(base: string, className?: string): string {
@@ -433,6 +436,83 @@ export function ConfirmButton({ children, confirmLabel, message, onConfirm, disa
 
 
 /**
+ * A modal dialog on the native <dialog> top layer: the page behind is inert, focus starts
+ * inside and returns to the opener on close, and Escape or a press on the backdrop closes it
+ * through `onClose` (the owner unmounts it). Phones show it as a full-height sheet.
+ */
+export function Dialog({ title, description, onClose, children, footer, size = 'medium', className, busy = false }: {
+  title: ReactNode
+  description?: ReactNode
+  onClose: () => void
+  children: ReactNode
+  footer?: ReactNode
+  size?: 'small' | 'medium' | 'large'
+  className?: string
+  /** While true, Escape and the backdrop do not close it (a request is settling). */
+  busy?: boolean
+}) {
+  const dialog = useRef<HTMLDialogElement>(null)
+  const titleId = useId()
+  const descriptionId = useId()
+  useLayoutEffect(() => {
+    const element = dialog.current
+    if (!element) return
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    if (!element.open) element.showModal()
+    // React's autoFocus runs before the dialog opens; a marked field takes focus instead of Close.
+    element.querySelector<HTMLElement>('[data-autofocus]')?.focus()
+    return () => {
+      if (element.open) element.close()
+      if (opener?.isConnected) opener.focus()
+    }
+  }, [])
+  return (
+    <dialog
+      aria-describedby={description ? descriptionId : undefined}
+      aria-labelledby={titleId}
+      className={workspaceClassName(`app-dialog app-dialog-${size}`, className)}
+      onCancel={(event) => { event.preventDefault(); if (!busy) onClose() }}
+      onClick={(event) => { if (event.target === dialog.current && !busy) onClose() }}
+      ref={dialog}
+    >
+      <header className="app-dialog-header">
+        <div>
+          <h2 id={titleId}>{title}</h2>
+          {description && <p id={descriptionId}>{description}</p>}
+        </div>
+        <button aria-label="Close dialog" className="icon-button" disabled={busy} onClick={onClose} type="button"><Icon name="close" /></button>
+      </header>
+      <div className="app-dialog-body">{children}</div>
+      {footer && <footer className="app-dialog-footer">{footer}</footer>}
+    </dialog>
+  )
+}
+
+/** Mutually exclusive choices shown as one control; each option is a pressed/unpressed button. */
+export function SegmentedControl<T extends string>({ label, options, value, onChange, disabled = false, className }: {
+  label: string
+  options: readonly { value: T; label: ReactNode; title?: string; disabled?: boolean }[]
+  value: T
+  onChange: (value: T) => void
+  disabled?: boolean
+  className?: string
+}) {
+  return (
+    <div aria-label={label} className={workspaceClassName('segmented-control', className)} role="group">
+      {options.map((option) => <button
+        aria-pressed={option.value === value}
+        data-value={option.value}
+        disabled={disabled || option.disabled}
+        key={option.value}
+        onClick={() => { if (option.value !== value) onChange(option.value) }}
+        title={option.title}
+        type="button"
+      >{option.label}</button>)}
+    </div>
+  )
+}
+
+/**
  * Visible numeric badge whose spoken form is the complete label. A name on a
  * generic span is not read in document content, so the label is real text.
  */
@@ -526,6 +606,10 @@ function ToolBubble({ tool, groupOpen, outputLoader }: {
   }, [outputLoader, wanted])
   const output = tool.stdout !== undefined ? { stdout: tool.stdout, stderr: tool.stderr }
     : loaded?.status === 'loaded' ? loaded.value : null
+  const diff = useMemo(() => output?.stdout ? fileToolDiff(tool.providerToolName, output.stdout) : null,
+    [output?.stdout, tool.providerToolName])
+  const stdoutPre = (stdout: string) => <KeyboardScrollable as="pre" contentKey={stdout.length} label={stdoutLabel}>
+    <strong>{stdoutLabel}</strong>{'\n'}{stdout}</KeyboardScrollable>
 
   return (
     <article className="tool-bubble" aria-label={presentation.ariaLabel} aria-busy={wanted !== null && output === null
@@ -534,7 +618,10 @@ function ToolBubble({ tool, groupOpen, outputLoader }: {
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
         {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} />}
-        {output?.stdout && <KeyboardScrollable as="pre" contentKey={output.stdout.length} label={stdoutLabel}><strong>{stdoutLabel}</strong>{'\n'}{output.stdout}</KeyboardScrollable>}
+        {diff && <FileDiffView diff={diff} />}
+        {output?.stdout && (diff
+          ? <details className="tool-raw-result"><summary>Raw result</summary>{stdoutPre(output.stdout)}</details>
+          : stdoutPre(output.stdout))}
         {output?.stderr && <KeyboardScrollable as="pre" contentKey={output.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{output.stderr}</KeyboardScrollable>}
         {wanted !== null && output === null && (
           <LoadedContentStatus noun="output" retry={() => outputLoader?.retry(tool.id)} state={loaded} />
@@ -548,6 +635,12 @@ function ToolBubble({ tool, groupOpen, outputLoader }: {
 
 type QuestionInteractionState = 'active' | 'queued' | 'closed'
 
+/**
+ * A one-step answer a surface offers for one question, beside its choices: Coding mode's
+ * "Switch to Build" for a Plan-mode request (`ask_user` intent `request_build_mode`).
+ */
+export type QuestionAction = { questionId: string; label: string; detail: string; busy: boolean; run: () => void }
+
 export function UserQuestionCard({
   tool,
   interaction,
@@ -555,9 +648,12 @@ export function UserQuestionCard({
   onDismiss,
   contextLabel,
   timestamp,
+  action,
 }: {
   tool: ToolExecution & { question: NonNullable<ToolExecution['question']> }
   interaction: QuestionInteractionState
+  /** Shown while the question is active when it is meant for this question. */
+  action?: QuestionAction | null | undefined
   onAnswer?: ((executionId: string, content: string) => boolean) | undefined
   onDismiss?: ((executionId: string) => void) | undefined
   contextLabel?: string | null | undefined
@@ -643,6 +739,14 @@ export function UserQuestionCard({
             </label>
           )}
         </fieldset>
+        {state === 'active' && action?.questionId === tool.id && (
+          <div className="ask-user-actions ask-user-quick-action">
+            <button className="primary-button" disabled={action.busy} onClick={action.run} type="button">
+              {action.busy ? 'Switching…' : action.label}
+            </button>
+            <small>{action.detail}</small>
+          </div>
+        )}
         {state === 'active' && (
           <div className="ask-user-actions">
             <button className="ask-user-submit" disabled={!answer} type="submit">
@@ -666,6 +770,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   deferredQuestionIds = new Set<string>(),
   onQuestionAnswer,
   outputLoader,
+  questionAction = null,
 }: {
   tools: ToolExecution[]
   presentedQuestionIds?: ReadonlySet<string>
@@ -675,6 +780,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   onQuestionAnswer?: (executionId: string, content: string) => boolean
   /** Reads output of rows listed without it; stable for the conversation's lifetime. */
   outputLoader?: ContentLoader<ToolOutput> | null
+  questionAction?: QuestionAction | null
 }) {
   const questions = tools.filter((tool): tool is ToolExecution & {
     question: NonNullable<ToolExecution['question']>
@@ -719,6 +825,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
           interaction={tool.id === activeQuestionId
             ? 'active'
             : queuedQuestionIds.has(tool.id) ? 'queued' : 'closed'}
+          action={questionAction}
           key={tool.id}
           onAnswer={onQuestionAnswer}
           tool={tool}

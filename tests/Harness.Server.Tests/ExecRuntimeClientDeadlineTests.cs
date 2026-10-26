@@ -100,7 +100,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             throw new Xunit.Sdk.XunitException("Cancelled unlimited service observer continued.");
         }, clock);
         using var caller = new CancellationTokenSource();
-        var call = fixture.Client.ExecuteBackgroundAsync(Guid.NewGuid(), Execution, Fence, "fixture-service",
+        var call = fixture.Client.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(Guid.NewGuid()), Execution, Fence, "fixture-service",
             "stdout.log", "stderr.log", null, caller.Token);
         await entered.Task.WaitAsync(Deadline);
         Assert.Null(clock.Last);
@@ -113,14 +113,14 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
     {
         "list" => client.ListInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), token),
         "read" => client.ReadInteractiveAsync(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), 0, 30, token),
-        "interactive" => client.ExecuteInteractiveAsync(Guid.NewGuid(), Guid.NewGuid(),
+        "interactive" => client.ExecuteInteractiveAsync(ExecRootDescriptor.Agent(Guid.NewGuid()), Guid.NewGuid(),
             new ExecInteractiveTool.Arguments("start", "fixture-command", null, null, null, false, 15, 24, 80), null, token),
         "browser" => client.ExecutePlaywrightAsync(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
             new PlaywrightPageTool.Arguments("list", null, null, null, null, null, null), token),
-        "foreground" => client.ExecuteAsync(Guid.NewGuid(), Guid.NewGuid(), "fixture-command", TimeSpan.FromSeconds(1), Execution, token),
+        "foreground" => client.ExecuteAsync(ExecRootDescriptor.Agent(Guid.NewGuid()), Guid.NewGuid(), "fixture-command", TimeSpan.FromSeconds(1), Execution, token),
         "recovery_state" or "recovery_reset" => client.RecoverFileExecutionsAsync(token),
         "cancel" => client.CancelFileExecutionAsync(Fence, Execution, token),
-        "finite_background" => client.ExecuteBackgroundAsync(Guid.NewGuid(), Execution, Fence, "fixture-command",
+        "finite_background" => client.ExecuteBackgroundAsync(ExecRootDescriptor.Agent(Guid.NewGuid()), Execution, Fence, "fixture-command",
             "stdout.log", "stderr.log", TimeSpan.FromMilliseconds(501), token),
         "close_all" => client.CloseAllInteractiveSessionsAsync(token),
         "close_run" => client.CloseInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), token),

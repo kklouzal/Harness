@@ -64,8 +64,9 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
 
         if (!response.IsSuccessStatusCode)
         {
-            throw new ProviderUnavailableException(
-                $"{providerLabel} returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+            throw new ProviderHttpStatusException(
+                $"{providerLabel} returned HTTP {(int)response.StatusCode} ({response.StatusCode}).",
+                (int)response.StatusCode, RetryAfter(response));
         }
 
         var mediaType = response.Content.Headers.ContentType?.MediaType;
@@ -117,6 +118,17 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             usage,
             turn.FinishReason,
             ProviderMetrics: turn.ProviderMetrics);
+    }
+
+    // RFC 9110 Retry-After: delay-seconds or an HTTP-date. A date already past
+    // means "now"; an absent or unparsable header is no hint.
+    private TimeSpan? RetryAfter(HttpResponseMessage response)
+    {
+        if (response.Headers.RetryAfter is not { } retryAfter) return null;
+        if (retryAfter.Delta is { } delta) return delta < TimeSpan.Zero ? TimeSpan.Zero : delta;
+        if (retryAfter.Date is not { } date) return null;
+        var remaining = date - clock.GetUtcNow();
+        return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
     }
 
     internal async Task<HarnessTextCompletion> CompleteNonStreamingAsync(

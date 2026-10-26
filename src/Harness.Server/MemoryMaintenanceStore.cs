@@ -53,7 +53,7 @@ internal sealed partial class MemoryMaintenanceStore
 
     internal async Task EnsureDueRunsAsync(CancellationToken cancellationToken = default)
     {
-        const string sql = """
+        var sql = $"""
             INSERT INTO memory_maintenance_runs (
                 id, owner_user_id, agent_id, conversation_id, kind, cutoff_at,
                 dream_idle_tail_eligible)
@@ -139,6 +139,7 @@ internal sealed partial class MemoryMaintenanceStore
                         WHERE message.owner_user_id=conversation.owner_user_id
                           AND message.conversation_id=conversation.id
                           AND message.role IN ('user','assistant')
+                          AND {TranscriptVisibility.MessageSql("message")}
                           AND (message.run_id IS NULL
                             OR (source_run.completed_at IS NOT NULL AND (
                                 (message.role='user' AND source_run.status IN (
@@ -362,7 +363,7 @@ internal sealed partial class MemoryMaintenanceStore
     {
         if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null)
             return new([], false);
-        const string sql = $"""
+        var sql = $"""
             SELECT message.id, message.conversation_id, message.role,
                    message.content, message.created_at, message.run_id,
                    CASE WHEN @legacy_stage_one THEN (
@@ -383,6 +384,7 @@ internal sealed partial class MemoryMaintenanceStore
               AND conversation.id = @conversation_id
               AND message.created_at <= @cutoff_at
               AND message.role IN ('user','assistant')
+              AND {TranscriptVisibility.MessageSql("message")}
               AND (message.run_id IS NULL
                    OR (run.completed_at <= @cutoff_at AND (
                        (message.role='user' AND run.status IN ('succeeded','failed','cancelled'))
@@ -468,7 +470,27 @@ internal sealed partial class MemoryMaintenanceStore
             reader.IsDBNull(6) ? null : reader.GetDateTime(6),
             reader.GetDateTime(7), []);
         await reader.DisposeAsync();
-        var messages = await LoadPageMessagesAsync(connection, page.Id, cancellationToken);
+        var (messages, anyHidden) = await LoadPageMessagesAsync(connection, page.Id, cancellationToken);
+        if (anyHidden)
+        {
+            // A rewind hid a member after the page was frozen. Hidden content never reaches the
+            // dreaming model, so the unfinished page is invalidated whole, as a projection change
+            // is: its uncurated candidates are discarded (trigger) and its still-visible members
+            // become eligible for a new page. Completed pages and curated results stay.
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            if (await LockLeaseAsync(connection, transaction, run, cancellationToken))
+            {
+                await using var retract = new NpgsqlCommand($"""
+                    DELETE FROM memory_dream_pages current
+                    WHERE current.id=@page_id AND current.stage_three_completed_at IS NULL
+                      AND {HiddenPageMemberSql("current")};
+                    """, connection, transaction);
+                retract.Parameters.AddWithValue("page_id", page.Id);
+                await retract.ExecuteNonQueryAsync(cancellationToken);
+                await transaction.CommitAsync(cancellationToken);
+            }
+            throw new DreamProjectionChangedException();
+        }
         if (messages.Count == 0)
         {
             await using var exists = new NpgsqlCommand(
@@ -604,7 +626,7 @@ internal sealed partial class MemoryMaintenanceStore
             || page.ConversationId != run.ConversationId) return false;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT EXISTS (
                 SELECT 1 FROM memory_dream_pages current
                 WHERE current.id=@page_id
@@ -615,7 +637,8 @@ internal sealed partial class MemoryMaintenanceStore
                   AND current.stage_item_cursor=@item_cursor
                   AND current.stage_character_offset=@character_offset
                   AND (SELECT count(*) FROM memory_dream_page_messages item
-                       WHERE item.page_id=current.id)=@message_count);
+                       WHERE item.page_id=current.id)=@message_count
+                  AND NOT {HiddenPageMemberSql("current")});
             """, connection);
         command.Parameters.AddWithValue("page_id", page.Id);
         command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
@@ -685,13 +708,14 @@ internal sealed partial class MemoryMaintenanceStore
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
-        await using (var lockPage = new NpgsqlCommand("""
+        await using (var lockPage = new NpgsqlCommand($"""
             SELECT id
-            FROM memory_dream_pages
+            FROM memory_dream_pages current
             WHERE id=@page_id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
               AND conversation_id=@conversation_id AND current_stage=@stage
               AND stage_item_cursor=@old_item_cursor
               AND stage_character_offset=@old_character_offset
+              AND NOT {HiddenPageMemberSql("current")}
             FOR UPDATE;
             """, connection, transaction))
         {
@@ -1939,6 +1963,7 @@ internal sealed partial class MemoryMaintenanceStore
               AND message.conversation_id=@conversation_id
               AND message.created_at <= @cutoff_at
               AND message.role IN ('user','assistant')
+              AND {TranscriptVisibility.MessageSql("message")}
               AND (message.run_id IS NULL
                 OR (source_run.completed_at <= @cutoff_at AND (
                     (message.role='user' AND source_run.status IN (
@@ -2009,15 +2034,26 @@ internal sealed partial class MemoryMaintenanceStore
         return true;
     }
 
-    private static async Task<IReadOnlyList<DreamMessage>> LoadPageMessagesAsync(
+    // True when a member of the memory_dream_pages row aliased pageAlias was hidden by a rewind.
+    private static string HiddenPageMemberSql(string pageAlias) => $"""
+        EXISTS (SELECT 1 FROM memory_dream_page_messages hidden_item
+                JOIN messages hidden_message ON hidden_message.id=hidden_item.source_message_id
+                WHERE hidden_item.page_id={pageAlias}.id
+                  AND NOT {TranscriptVisibility.MessageSql("hidden_message")})
+        """;
+
+    // Hidden members are reported, never returned: the caller retracts the page instead.
+    private static async Task<(IReadOnlyList<DreamMessage> Messages, bool AnyHidden)> LoadPageMessagesAsync(
         NpgsqlConnection connection,
         Guid pageId,
         CancellationToken cancellationToken)
     {
         var messages = new List<DreamMessage>();
+        var anyHidden = false;
         await using (var command = new NpgsqlCommand($"""
             SELECT message.id, message.conversation_id, message.role,
-                   message.content, message.created_at, message.run_id, {DreamOriginSql}
+                   message.content, message.created_at, message.run_id, {DreamOriginSql},
+                   {TranscriptVisibility.MessageSql("message")}
             FROM memory_dream_page_messages item
             JOIN messages message ON message.id=item.source_message_id
             WHERE item.page_id=@page
@@ -2027,13 +2063,20 @@ internal sealed partial class MemoryMaintenanceStore
             command.Parameters.AddWithValue("page", pageId);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
+            {
+                if (!reader.GetBoolean(7))
+                {
+                    anyHidden = true;
+                    continue;
+                }
                 messages.Add(new DreamMessage(reader.GetGuid(0), reader.GetGuid(1),
                     reader.GetString(2), reader.GetString(3), reader.GetDateTime(4),
                     reader.IsDBNull(5) ? null : reader.GetGuid(5))
                 { Origin = reader.GetString(6) });
+            }
         }
-        if (messages.Count == 0) return messages;
-        return await ProjectDreamAttachmentsAsync(connection, messages, cancellationToken);
+        if (anyHidden || messages.Count == 0) return ([], anyHidden);
+        return (await ProjectDreamAttachmentsAsync(connection, messages, cancellationToken), false);
     }
 
     // Both stage-one batches and persisted Dream pages use this exact ordered

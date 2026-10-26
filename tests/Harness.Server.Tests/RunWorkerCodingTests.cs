@@ -1,0 +1,218 @@
+using System.Net;
+using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Coding conversations through the real run loop: the overlay prompt and git tools reach the
+// provider, a mutating tool group records a checkpoint, the git tools execute, the run's settlement
+// commits the turn, and plan mode refuses writes outside the plan directory with a notice frame.
+public sealed partial class RunWorkerPostgreSqlTests
+{
+    private sealed record CodingRig(WorkspaceSettings Workspaces, CodingStore Store, CodingService Service, CodingRunHooks Hooks,
+        ExecutionRootResolver Roots, ManagedGitRuntime Runtime, Guid ProjectId, string Worktree) : IDisposable
+    {
+        public void Dispose()
+        {
+            if (!Directory.Exists(Workspaces.RootPath)) return;
+            foreach (var file in Directory.EnumerateFiles(Workspaces.RootPath, "*", SearchOption.AllDirectories))
+                File.SetAttributes(file, FileAttributes.Normal);
+            Directory.Delete(Workspaces.RootPath, recursive: true);
+        }
+    }
+
+    private static async Task<CodingRig> CodingRigAsync(Fixture fixture)
+    {
+        var root = Path.Combine(ProjectLayoutFixture.ConfinementParent() ?? Path.GetTempPath(), "harness-run-coding-" + fixture.RunId.ToString("N"));
+        Directory.CreateDirectory(root);
+        var workspaces = new WorkspaceSettings(root);
+        var runtime = new ManagedGitRuntime(workspaces);
+        var store = new CodingStore(fixture.ConnectionString);
+        var service = new CodingService(store, new GitEngine(new GitRunnerClient(runtime), TimeProvider.System), workspaces,
+            new CodingConversationGates(), NullLogger<CodingService>.Instance);
+        var token = TestContext.Current.CancellationToken;
+        var project = (await service.CreateProjectAsync(fixture.UserId, "Run project " + fixture.RunId.ToString("N")[..6], "main",
+            fixture.AgentId, null, null, null, null, token)).Project;
+        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+        {
+            await connection.OpenAsync(token);
+            await using var bind = new NpgsqlCommand("""
+                INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit, worktree_state)
+                VALUES (@conversation, @project, @owner, @agent, @branch, @base, 'pending');
+                INSERT INTO coding_conversations(conversation_id, owner_user_id, project_id) VALUES (@conversation, @owner, @project);
+                """, connection);
+            bind.Parameters.AddWithValue("conversation", fixture.ConversationId);
+            bind.Parameters.AddWithValue("project", project.Id);
+            bind.Parameters.AddWithValue("owner", fixture.UserId);
+            bind.Parameters.AddWithValue("agent", fixture.AgentId);
+            bind.Parameters.AddWithValue("branch", CodingSchema.BranchName("Conversation", fixture.ConversationId));
+            bind.Parameters.AddWithValue("base", project.MainCommit!);
+            await bind.ExecuteNonQueryAsync(token);
+        }
+        var hooks = new CodingRunHooks(service, NullLogger<CodingRunHooks>.Instance);
+        var worktree = Path.Combine(root, "projects", project.Id.ToString("D"), "worktrees", fixture.ConversationId.ToString("D"));
+        return new(workspaces, store, service, hooks, new ExecutionRootResolver(workspaces, store), runtime, project.Id, worktree);
+    }
+
+    private static async Task<List<JsonElement>> RunCodingTurnAsync(Fixture fixture, CodingRig rig, ToolCallPolicyChain? policy,
+        params object[] calls)
+    {
+        var requests = new List<JsonElement>();
+        using var client = new HttpClient(new StubHandler(async request =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            requests.Add(body.RootElement.Clone());
+            return requests.Count == 1
+                ? Sse(HttpStatusCode.OK, ToolCallsStream(calls))
+                : Sse(HttpStatusCode.OK, TextStream("Done."));
+        }));
+        var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+        await ExecuteClaimedRunAsync(fixture.ConnectionString, null, rig.Workspaces, client, claim,
+            providerContextService: CreateProviderContextService(contextMaximum: 65_536), execRuntime: rig.Runtime, toolPolicy: policy,
+            executionRoots: rig.Roots, coding: rig.Hooks);
+        await rig.Hooks.CommitTurnAsync(claim, TestContext.Current.CancellationToken);
+        return requests;
+    }
+
+    private static async Task<Guid> QueueRunAsync(Fixture fixture, string content)
+    {
+        var run = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+            VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', @content);
+            """, connection);
+        command.Parameters.AddWithValue("run", run);
+        command.Parameters.AddWithValue("owner", fixture.UserId);
+        command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+        command.Parameters.AddWithValue("content", content);
+        await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        return run;
+    }
+
+    [PostgreSqlFact]
+    public async Task ForkedCodingConversationsAreToldWhereTheyStartedOnTheirFirstTurnOnly()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+        var fixture = await CreateFixture();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            using var rig = await CodingRigAsync(fixture);
+            await RunCodingTurnAsync(fixture, rig, null,
+                FunctionCall(0, "create", FileTools.CreateName, new { path = "notes.md", content = "# Notes\n" }));
+            var source = Assert.Single(await rig.Store.ListCheckpointsAsync(fixture.ConversationId, 10, null, token),
+                checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn);
+            var project = (await rig.Store.GetProjectAsync(fixture.UserId, rig.ProjectId, token))!;
+            var fork = (await rig.Service.CreateConversationAsync(fixture.UserId, project, fixture.AgentId, "Forked work", source.Id,
+                token)).Branch.ConversationId;
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(token);
+            async Task QueueForkRunAsync(string content)
+            {
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status) VALUES (@run, @owner, @conversation, 'queued');
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', @content);
+                    """, connection);
+                command.Parameters.AddWithValue("run", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", fixture.UserId);
+                command.Parameters.AddWithValue("conversation", fork);
+                command.Parameters.AddWithValue("content", content);
+                await command.ExecuteNonQueryAsync(token);
+            }
+            string Input(List<JsonElement> requests) => requests[0].GetProperty("messages").EnumerateArray()
+                .Last(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
+
+            await QueueForkRunAsync("Continue from the fork");
+            var first = Input(await RunCodingTurnAsync(fixture, rig, null,
+                FunctionCall(0, "status", GitTools.InspectName, new { action = "status" })));
+            Assert.StartsWith("[Harness coding notice]\nThis conversation was forked from the conversation \"", first);
+            Assert.Contains($"at its checkpoint {source.Sequence} (turn: {source.Label}, commit {source.CommitSha[..12]})", first);
+            Assert.EndsWith("Continue from the fork", first);
+            await using (var noted = new NpgsqlCommand("SELECT fork_noted_at IS NOT NULL FROM coding_conversations WHERE conversation_id=@c",
+                             connection))
+            {
+                noted.Parameters.AddWithValue("c", fork);
+                Assert.Equal(true, await noted.ExecuteScalarAsync(token));
+            }
+
+            await QueueForkRunAsync("Next step");
+            Assert.Equal("Next step", Input(await RunCodingTurnAsync(fixture, rig, null,
+                FunctionCall(0, "status", GitTools.InspectName, new { action = "status" }))));
+            // The source conversation itself never receives a fork note.
+            await using var sourceNoted = new NpgsqlCommand(
+                "SELECT count(*) FROM coding_frames f JOIN runs r ON r.id=f.run_id WHERE r.conversation_id=@c AND f.content LIKE '%forked from%'",
+                connection);
+            sourceNoted.Parameters.AddWithValue("c", fixture.ConversationId);
+            Assert.Equal(0L, await sourceNoted.ExecuteScalarAsync(token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task CodingRunsAdvertiseGitToolsCheckpointMutatingGroupsCommitTheTurnAndRefuseWritesInPlanMode()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+        var fixture = await CreateFixture();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            using var rig = await CodingRigAsync(fixture);
+            var requests = await RunCodingTurnAsync(fixture, rig, null,
+                FunctionCall(0, "create", FileTools.CreateName, new { path = "notes.md", content = "# Notes\n" }),
+                FunctionCall(1, "status", GitTools.InspectName, new { action = "status" }));
+
+            // The overlay: lazily created worktree, git tools and the coding block reach the provider.
+            Assert.Equal("# Notes\n", await File.ReadAllTextAsync(Path.Combine(rig.Worktree, "notes.md"), token));
+            var advertised = requests[0].GetProperty("tools").EnumerateArray()
+                .Select(tool => tool.GetProperty("function").GetProperty("name").GetString()).ToArray();
+            Assert.Equal(HarnessToolCatalog.ForConversation(false, false, coding: true).Select(tool => tool.Name), advertised);
+            var system = requests[0].GetProperty("messages")[0].GetProperty("content").GetString()!;
+            Assert.Contains(CodingOverlay.BlockOpen, system);
+            Assert.Contains("harness/conversation-", system);
+            var status = JsonDocument.Parse(ToolMessageContent(requests[1], "status")).RootElement;
+            Assert.Equal(CodingSchema.BranchName("Conversation", fixture.ConversationId), status.GetProperty("branch").GetString());
+            Assert.Contains(status.GetProperty("changed").EnumerateArray(), entry => entry.GetProperty("path").GetString() == "notes.md");
+
+            var checkpoints = await rig.Store.ListCheckpointsAsync(fixture.ConversationId, 10, null, token);
+            var snapshot = Assert.Single(checkpoints, checkpoint => checkpoint.Kind == CodingCheckpointKind.Snapshot);
+            Assert.Equal(fixture.RunId, snapshot.RunId);
+            Assert.Equal(2, snapshot.RunSequence); // The group's last tool result.
+            var turn = Assert.Single(checkpoints, checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn);
+            Assert.Equal(snapshot.TreeSha, turn.TreeSha);
+            var branch = (await rig.Store.GetBranchAsync(fixture.ConversationId, token))!;
+            var subject = await rig.Service.Engine.RunAsync(branch.BuildRoot, ["log", "-1", "--format=%s"], token: token);
+            Assert.Equal("Worker: Second user", System.Text.Encoding.UTF8.GetString(subject.Stdout).Trim());
+
+            // Plan mode: one notice frame at the input, writes refused except in the plan directory.
+            await rig.Store.SetModeAsync(fixture.UserId, fixture.ConversationId, CodingMode.Plan, null, false, token);
+            var planRun = await QueueRunAsync(fixture, "Plan the parser");
+            var planPath = CodingOverlay.PlanPath(fixture.ConversationId);
+            var planRequests = await RunCodingTurnAsync(fixture, rig, new ToolCallPolicyChain([new PlanModeToolPolicy()]),
+                FunctionCall(0, "edit", FileTools.CreateName, new { path = "src/parser.c", content = "int x;\n" }),
+                FunctionCall(1, "plan", FileTools.CreateName, new { path = planPath, content = "1. Parse\n" }),
+                FunctionCall(2, "save", GitTools.CheckpointName, new { action = "save", message = "Milestone" }));
+            var input = planRequests[0].GetProperty("messages").EnumerateArray()
+                .Last(message => message.GetProperty("role").GetString() == "user").GetProperty("content").GetString()!;
+            Assert.StartsWith("[Harness coding notice: Plan mode]", input);
+            Assert.EndsWith("Plan the parser", input);
+            Assert.Contains("Plan mode", ToolMessageContent(planRequests[1], "edit"));
+            Assert.Contains("\"policy\":\"plan_mode\"", ToolMessageContent(planRequests[1], "save"));
+            Assert.False(File.Exists(Path.Combine(rig.Worktree, "src", "parser.c")));
+            Assert.Equal("1. Parse\n", await File.ReadAllTextAsync(Path.Combine(rig.Worktree, planPath), token));
+            // The notice is recorded once and replayed unchanged; it does not alter the system prompt.
+            Assert.Equal(system, planRequests[0].GetProperty("messages")[0].GetProperty("content").GetString());
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(token);
+            await using var frames = new NpgsqlCommand("SELECT count(*) FROM coding_frames WHERE run_id = @run AND mode = 'plan'", connection);
+            frames.Parameters.AddWithValue("run", planRun);
+            Assert.Equal(1L, await frames.ExecuteScalarAsync(token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+}

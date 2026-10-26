@@ -148,7 +148,10 @@ internal sealed class CodexAppServerRuntime(
             ["features.view_image"] = JsonSerializer.SerializeToElement(false),
             ["tools.experimental_request_user_input.enabled"] = JsonSerializer.SerializeToElement(false),
             ["tools.update_plan.enabled"] = JsonSerializer.SerializeToElement(false),
-            ["web_search"] = JsonSerializer.SerializeToElement("disabled")
+            ["web_search"] = JsonSerializer.SerializeToElement("disabled"),
+            // Harness delivers the workspace's project instructions itself (ProjectInstructions),
+            // with cache-aware updates; Codex's own cwd AGENTS.md discovery would duplicate them.
+            ["project_doc_max_bytes"] = JsonSerializer.SerializeToElement(0)
         };
     private static readonly IReadOnlyList<JsonElement> NoEnvironments = Array.Empty<JsonElement>();
 
