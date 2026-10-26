@@ -494,7 +494,8 @@ internal sealed class CodingService(
     /// With <paramref name="paths"/> only those paths are restored and the branch never moves.
     /// </summary>
     internal async Task<CodingRestoreOutcome> RestoreAsync(CodingWorktree worktree, CodingCheckpoint? checkpoint,
-        IReadOnlyList<string>? paths, string scope, string origin, CancellationToken cancellationToken)
+        IReadOnlyList<string>? paths, string scope, string origin, CancellationToken cancellationToken,
+        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
         var branch = await Store.GetBranchAsync(worktree.ConversationId, cancellationToken) ?? worktree.Branch;
@@ -540,34 +541,48 @@ internal sealed class CodingService(
             }
         }
         var rewind = await Store.InsertRewindAsync(branch.ConversationId, source, scope, origin, safetyBase, safetyCommit, tip,
-            resetTo, changed.Count, cancellationToken);
-        Notify(branch.OwnerUserId, branch.ConversationId);
+            resetTo, changed.Count, cancellationToken, lockedConnection, lockedTransaction);
+        if (lockedTransaction is null) Notify(branch.OwnerUserId, branch.ConversationId);
         return new(rewind, source, changed.Count, resetTo);
     }
 
-    /// <summary>User rewind (API, /undo). Refused while the conversation has active work (D1.9).</summary>
+    /// <summary>
+    /// User rewind (API, /undo). Runs under the conversation row lock that turn admission holds
+    /// while applying pending rewinds, refused while the conversation has active work (D1.9), and
+    /// validated so that the next admission can apply it.
+    /// </summary>
     internal async Task<CodingRestoreOutcome> RewindAsync(Guid ownerUserId, Guid conversationId, Guid checkpointId, string scope,
         CancellationToken cancellationToken)
     {
         var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
-        await RequireIdleAsync(conversationId, "rewind", cancellationToken);
         var checkpoint = await Store.GetCheckpointAsync(conversationId, checkpointId, cancellationToken)
                          ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
-        if (scope == "files_and_conversation" && checkpoint.RunId is null)
-            throw new ArgumentException("The branch-creation checkpoint has no turn to rewind the conversation to; rewind files only, or start a new conversation.");
-        if (scope == "files_and_conversation" && !await IsOwnRunAsync(conversationId, checkpoint.RunId!.Value, cancellationToken))
-            throw new ArgumentException("This checkpoint was recorded during a subagent's work, which is not part of this transcript; rewind files only, or choose a checkpoint of this conversation's own turns.");
-        return await RestoreAsync(Worktree(branch), checkpoint, null, scope, "user", cancellationToken);
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "rewind", cancellationToken);
+        if (scope == "files_and_conversation"
+            && await CodingStore.ConversationRewindRefusalAsync(connection, transaction, conversationId, checkpoint, cancellationToken)
+                is { } refusal)
+            throw new ArgumentException(refusal);
+        var outcome = await RestoreAsync(Worktree(branch), checkpoint, null, scope, "user", cancellationToken, connection, transaction);
+        await transaction.CommitAsync(cancellationToken);
+        Notify(ownerUserId, conversationId);
+        return outcome;
     }
 
-    /// <summary>Redoes the newest redoable user rewind: files back to its safety point, branch back to its old tip.</summary>
+    /// <summary>
+    /// Redoes the newest redoable user rewind (files back to its safety point, branch back to its
+    /// old tip) and cancels it, under the same conversation lock as rewind creation.
+    /// </summary>
     internal async Task<CodingRewind> RedoAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         var branch = await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
-        await RequireIdleAsync(conversationId, "redo", cancellationToken);
         var worktree = Worktree(branch);
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await CodingStore.LockIdleConversationAsync(connection, transaction, ownerUserId, conversationId, "redo", cancellationToken);
         using var lease = await gates.EnterAsync(conversationId, cancellationToken);
-        var rewind = await Store.RedoableRewindAsync(conversationId, cancellationToken)
+        var rewind = await Store.RedoableRewindAsync(conversationId, cancellationToken, connection, transaction)
                      ?? throw new CodingConflictException("There is no rewind to redo (a new turn started, or it was already redone).");
         var root = worktree.Root;
         if (rewind.ResetTip is { } reset)
@@ -582,8 +597,9 @@ internal sealed class CodingService(
         var safetyTree = await engine.TreeOfAsync(root, rewind.SafetyCommit, cancellationToken);
         var changed = await engine.ChangedPathsAsync(root, safetyTree, current.TreeSha, null, cancellationToken);
         await engine.RestorePathsAsync(root, rewind.SafetyCommit, changed, cancellationToken);
-        if (!await Store.MarkRedoneAsync(rewind.Id, cancellationToken))
+        if (!await CodingStore.MarkRedoneAsync(connection, transaction, rewind.Id, cancellationToken))
             throw new CodingConflictException("The rewind changed state while it was being redone.");
+        await transaction.CommitAsync(cancellationToken);
         Notify(ownerUserId, conversationId);
         return rewind with { State = "redone" };
     }
@@ -603,16 +619,6 @@ internal sealed class CodingService(
               ?? throw new CodingConflictException("The branch-creation checkpoint is no longer listed; rewind from the checkpoints list instead.");
         return await RewindAsync(ownerUserId, conversationId, target.Id,
             target.Kind == CodingCheckpointKind.Base ? "files" : "files_and_conversation", cancellationToken);
-    }
-
-    private async Task<bool> IsOwnRunAsync(Guid conversationId, Guid runId, CancellationToken cancellationToken)
-    {
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(
-            "SELECT EXISTS(SELECT 1 FROM runs WHERE id = @run AND conversation_id = @conversation);", connection);
-        command.Parameters.AddWithValue("run", runId);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     // Mode -----------------------------------------------------------------------------------------
@@ -776,16 +782,6 @@ internal sealed class CodingService(
         if (branch.WorktreeState != "present")
             branch = await EnsureWorktreeAsync(branch, cancellationToken);
         return branch;
-    }
-
-    internal async Task RequireIdleAsync(Guid conversationId, string operation, CancellationToken cancellationToken)
-    {
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand($"SELECT {CodingStore.ActiveWorkSql("@conversation")};", connection);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        if (await command.ExecuteScalarAsync(cancellationToken) is true)
-            throw new CodingConflictException(
-                $"Cannot {operation} while the conversation has an active turn, a running background command or unsettled subagent; stop or wait for them first.");
     }
 
     private async Task ReportOmittedAsync(CodingBranch branch, Guid runId, GitWorktreeTree tree)

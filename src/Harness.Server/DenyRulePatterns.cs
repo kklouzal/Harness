@@ -413,9 +413,9 @@ internal sealed class ShellCommandPattern
         foreach (var candidate in candidates)
             foreach (var variant in token.Variants)
                 if (GlobMatcher.Match(variant, candidate)) return PatternMatch.Definite;
-        // A run-time value in the command-prefix part (for example 'git $subcommand')
-        // could select a denied command family.
-        if (tokenIndex < _prefixLength && word.Any(element => element.Kind == WordElementKind.Hole))
+        // A run-time value in the command name or the command-prefix part (for example
+        // '"$dir/git"' or 'git $subcommand') could select a denied command family.
+        if ((tokenIndex == 0 || tokenIndex < _prefixLength) && word.Any(element => element.Kind == WordElementKind.Hole))
             foreach (var candidate in candidates)
                 foreach (var variant in token.Variants)
                     if (GlobMatcher.Match(variant, candidate, holesMayBeAnyText: true)) return PatternMatch.Possible;

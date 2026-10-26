@@ -400,6 +400,7 @@ internal sealed class ToolPairCompactionMaintenance(
             FROM messages m
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
               AND m.execution_scope_id={ExecutionScopes.ContextSelectionSql}
+              AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
@@ -411,6 +412,7 @@ internal sealed class ToolPairCompactionMaintenance(
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={ExecutionScopes.ContextSelectionSql})
+              AND {TranscriptVisibility.ToolSql("tool_executions")}
               AND conversation_id = @conversation_id
               AND owner_user_id = @owner_user_id
               AND provider_tool_name IS NOT NULL

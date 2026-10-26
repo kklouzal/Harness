@@ -63,7 +63,9 @@ const sameTools = (left: unknown, right: readonly unknown[]) => Array.isArray(le
 /** Render only the prepared rows supplied; omitted history never constructs rich content.
  * With `elements`, a row whose data objects are the ones it was last rendered with reuses
  * that element, so React skips the row entirely: moving the history window, or preparing
- * the rows again after unrelated data changed, renders only new or changed rows. */
+ * the rows again after unrelated data changed, renders only new or changed rows.
+ * Consecutive rows `isRewound` reports (hidden by a files-and-conversation rewind) render
+ * inside one collapsed group, which is itself a keyed history row. */
 export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction>(
   rows: TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction>[],
   renderMessage: (message: Message) => ReactNode,
@@ -72,26 +74,42 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
   renderFailure: (run: FailedRun) => ReactNode = () => null,
   renderCompaction: (compaction: Compaction) => ReactNode = () => null,
   elements?: TranscriptElementCache,
+  isRewound: (row: TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction>) => boolean = () => false,
 ): ReactNode {
-  return createElement(
-    'div',
-    { className: 'chat-history', 'data-transcript-history': true, role: 'log' },
-    rows.map((row) => {
-      const item = row.kind === 'message' ? row.message : row.kind === 'tool-group' ? row.tools
-        : row.kind === 'reasoning' ? row.reasoning : row.kind === 'failure' ? row.run : row.compaction
-      const cached = elements?.get(row.key)
-      if (cached && (row.kind === 'tool-group' ? sameTools(cached.item, row.tools) : cached.item === item))
-        return cached.element
-      const element = createElement(
-        'div',
-        { key: row.key, 'data-transcript-key': row.key },
-        row.kind === 'message' ? renderMessage(row.message)
-          : row.kind === 'tool-group' ? renderToolGroup(row.tools)
-            : row.kind === 'reasoning' ? renderReasoning(row.reasoning)
-              : row.kind === 'failure' ? renderFailure(row.run) : renderCompaction(row.compaction),
-      )
-      elements?.set(row.key, { item, element })
-      return element
-    }),
-  )
+  const rendered = rows.map((row) => {
+    const item = row.kind === 'message' ? row.message : row.kind === 'tool-group' ? row.tools
+      : row.kind === 'reasoning' ? row.reasoning : row.kind === 'failure' ? row.run : row.compaction
+    const cached = elements?.get(row.key)
+    if (cached && (row.kind === 'tool-group' ? sameTools(cached.item, row.tools) : cached.item === item))
+      return cached.element
+    const element = createElement(
+      'div',
+      { key: row.key, 'data-transcript-key': row.key },
+      row.kind === 'message' ? renderMessage(row.message)
+        : row.kind === 'tool-group' ? renderToolGroup(row.tools)
+          : row.kind === 'reasoning' ? renderReasoning(row.reasoning)
+            : row.kind === 'failure' ? renderFailure(row.run) : renderCompaction(row.compaction),
+    )
+    elements?.set(row.key, { item, element })
+    return element
+  })
+  const history: ReactElement[] = []
+  for (let index = 0; index < rows.length;) {
+    if (!isRewound(rows[index]!)) {
+      history.push(rendered[index]!)
+      index++
+      continue
+    }
+    const start = index
+    while (index < rows.length && isRewound(rows[index]!)) index++
+    const key = `rewound:${rows[start]!.key}`
+    const count = index - start
+    history.push(createElement(
+      'details',
+      { key, 'data-transcript-key': key, className: 'rewound-history' },
+      createElement('summary', null, 'Rewound', createElement('span', null, `${count} ${count === 1 ? 'item' : 'items'}`)),
+      ...rendered.slice(start, index),
+    ))
+  }
+  return createElement('div', { className: 'chat-history', 'data-transcript-history': true, role: 'log' }, history)
 }

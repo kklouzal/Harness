@@ -351,8 +351,22 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Equal(turn1.Id, undo.Checkpoint.Id);
         Assert.Equal("files_and_conversation", undo.Rewind.Scope);
 
-        // Refused while a turn is active.
+        // Refused while a turn is active; the admission applied the pending rewind.
         await AdmitTurnAsync(harness, conversation, "Busy");
+        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var state = new NpgsqlCommand(
+                "SELECT state FROM coding_rewinds WHERE id = @id; SELECT transcript_hidden_by FROM runs WHERE id = @second;", connection);
+            state.Parameters.AddWithValue("id", undo.Rewind.Id);
+            state.Parameters.AddWithValue("second", second);
+            await using var reader = await state.ExecuteReaderAsync(Token);
+            Assert.True(await reader.ReadAsync(Token));
+            Assert.Equal("applied", reader.GetString(0));
+            await reader.NextResultAsync(Token);
+            Assert.True(await reader.ReadAsync(Token));
+            Assert.Equal(undo.Rewind.Id, reader.GetGuid(0));
+        }
         using (var busy = await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/rewind",
                    new { checkpointId = turn1.Id, scope = "files" }, Token))
             Assert.Equal(HttpStatusCode.Conflict, busy.StatusCode);

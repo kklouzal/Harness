@@ -892,24 +892,82 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return checked((int)(long)(await command.ExecuteScalarAsync(cancellationToken))!);
     }
 
-    /// <summary>The transcript position of a tool call (a mid-run checkpoint's visible-through point).</summary>
+    /// <summary>The transcript position closing a tool call's group (a mid-run checkpoint's visible-through point).</summary>
     internal async Task<int?> ToolRunSequenceAsync(Guid executionId, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT run_sequence FROM tool_executions WHERE id = @id;", connection);
+        // The group's last result: a visible prefix must never split a tool group.
+        await using var command = new NpgsqlCommand("""
+            SELECT max(sibling.run_sequence) FROM tool_executions call
+            JOIN tool_executions sibling ON sibling.run_id = call.run_id AND sibling.provider_turn_id = call.provider_turn_id
+            WHERE call.id = @id;
+            """, connection);
         command.Parameters.AddWithValue("id", executionId);
         return await command.ExecuteScalarAsync(cancellationToken) is int sequence ? sequence : null;
     }
 
     // Rewinds ------------------------------------------------------------------------------------
 
+    /// <summary>
+    /// Locks the conversation row (<c>FOR UPDATE</c>, the lock turn admission holds while it reads
+    /// pending rewinds) and refuses while the conversation has active work. User rewinds and redo
+    /// run their git work and their row change under this lock, so a rewind is either visible to an
+    /// admission or created after it, never applied half-way.
+    /// </summary>
+    internal static async Task LockIdleConversationAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid conversationId, string operation, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT 1 FROM conversations WHERE id = @conversation AND owner_user_id = @owner FOR UPDATE;
+            SELECT {ActiveWorkSql("@conversation")};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) throw new KeyNotFoundException("Coding conversation was not found.");
+        await reader.NextResultAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (reader.GetBoolean(0))
+            throw new CodingConflictException(
+                $"Cannot {operation} while the conversation has an active or queued turn, a running background command or an unsettled subagent; stop or wait for them first.");
+    }
+
+    /// <summary>
+    /// Why a files-and-conversation rewind to <paramref name="checkpoint"/> cannot be applied at the
+    /// next admission, or null: its run must be a settled turn of this conversation that no earlier
+    /// rewind hid, and a partial point must lie in the part an earlier rewind left visible.
+    /// </summary>
+    internal static async Task<string?> ConversationRewindRefusalAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid conversationId, CodingCheckpoint checkpoint, CancellationToken cancellationToken)
+    {
+        if (checkpoint.RunId is not { } run)
+            return "The branch-creation checkpoint has no turn to rewind the conversation to; rewind files only, or start a new conversation.";
+        await using var command = new NpgsqlCommand("""
+            SELECT r.status, r.transcript_hidden_by IS NOT NULL, r.visible_through_sequence
+            FROM runs r WHERE r.id = @run AND r.conversation_id = @conversation;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("run", run);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            return "This checkpoint was recorded during a subagent's work, which is not part of this transcript; rewind files only, or choose a checkpoint of this conversation's own turns.";
+        if (reader.GetBoolean(1))
+            return "This checkpoint belongs to messages an earlier rewind already hid; rewind files only, or choose a visible checkpoint.";
+        var visible = checkpoint.Kind == CodingCheckpointKind.Turn ? null : checkpoint.RunSequence;
+        if (!reader.IsDBNull(2) && (visible is null || visible > reader.GetInt32(2)))
+            return "This checkpoint lies in the part of its turn an earlier rewind hid; rewind files only, or choose a visible checkpoint.";
+        return null;
+    }
+
     /// <summary>Records a completed file restore; older open rewinds of the conversation are superseded.</summary>
     internal async Task<CodingRewind> InsertRewindAsync(Guid conversationId, CodingCheckpoint checkpoint, string scope,
         string origin, string safetyRef, string safetyCommit, string previousTip, string? resetTip, int restoredPaths,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
     {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var owned = lockedConnection is null ? await OpenAsync(cancellationToken) : null;
+        var connection = lockedConnection ?? owned!;
+        await using var ownedTransaction = lockedTransaction is null ? await connection.BeginTransactionAsync(cancellationToken) : null;
+        var transaction = lockedTransaction ?? ownedTransaction!;
         await using (var supersede = new NpgsqlCommand("""
             UPDATE coding_rewinds SET state = 'superseded', settled_at = clock_timestamp()
             WHERE conversation_id = @conversation AND state IN ('pending', 'restored');
@@ -932,7 +990,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("origin", origin);
         command.Parameters.Add(new NpgsqlParameter("run", NpgsqlDbType.Uuid) { Value = (object?)checkpoint.RunId ?? DBNull.Value });
         // A turn checkpoint keeps its whole run visible; a tool-group checkpoint keeps the
-        // transcript through the group it follows.
+        // transcript through the group it follows (always a tool-group boundary).
         command.Parameters.Add(new NpgsqlParameter("visible", NpgsqlDbType.Integer)
         {
             Value = checkpoint.Kind == CodingCheckpointKind.Turn ? DBNull.Value : (object?)checkpoint.RunSequence ?? DBNull.Value
@@ -948,35 +1006,40 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             await reader.ReadAsync(cancellationToken);
             rewind = ReadRewind(reader, 0);
         }
-        await transaction.CommitAsync(cancellationToken);
+        if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
         return rewind;
     }
 
+    private const string RedoableSql = """
+        w.conversation_id = @conversation AND w.origin = 'user' AND w.state IN ('pending', 'restored')
+        AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id = w.conversation_id AND r.created_at > w.created_at)
+        """;
+
     /// <summary>
     /// The newest user rewind that can still be redone: pending, or a files-only restore with no
-    /// turn admitted since.
+    /// turn admitted since. Locked when read inside the caller's transaction.
     /// </summary>
-    internal async Task<CodingRewind?> RedoableRewindAsync(Guid conversationId, CancellationToken cancellationToken)
+    internal async Task<CodingRewind?> RedoableRewindAsync(Guid conversationId, CancellationToken cancellationToken,
+        NpgsqlConnection? lockedConnection = null, NpgsqlTransaction? lockedTransaction = null)
     {
-        await using var connection = await OpenAsync(cancellationToken);
+        await using var owned = lockedConnection is null ? await OpenAsync(cancellationToken) : null;
         await using var command = new NpgsqlCommand($"""
-            SELECT {RewindColumns} FROM coding_rewinds w
-            WHERE w.conversation_id = @conversation AND w.origin = 'user' AND w.state IN ('pending', 'restored')
-              AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id = w.conversation_id AND r.created_at > w.created_at)
-            ORDER BY w.created_at DESC LIMIT 1;
-            """, connection);
+            SELECT {RewindColumns} FROM coding_rewinds w WHERE {RedoableSql}
+            ORDER BY w.created_at DESC LIMIT 1
+            {(lockedTransaction is null ? "" : "FOR UPDATE OF w")};
+            """, lockedConnection ?? owned!, lockedTransaction);
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken) ? ReadRewind(reader, 0) : null;
     }
 
-    internal async Task<bool> MarkRedoneAsync(Guid rewindId, CancellationToken cancellationToken)
+    internal static async Task<bool> MarkRedoneAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid rewindId,
+        CancellationToken cancellationToken)
     {
-        await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
             UPDATE coding_rewinds SET state = 'redone', settled_at = clock_timestamp()
             WHERE id = @id AND state IN ('pending', 'restored');
-            """, connection);
+            """, connection, transaction);
         command.Parameters.AddWithValue("id", rewindId);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }

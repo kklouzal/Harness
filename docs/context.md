@@ -123,9 +123,22 @@ The byte limit is a transport safety net, not the compaction policy. With exact 
 
 Actual errors remain bounded and content-safe. Snapshot changes, token-count failures and invalid structured responses are separate diagnostics. A successful metadata endpoint is not proof of exact-count support, and a stored deployment log is not an execution of this source’s tests.
 
+## Rewind
+
+A files-and-conversation rewind (a coding conversation's checkpoint rewind; creation, refusal while work runs, file restore and redo belong to the projects module) is pending until the next turn is admitted, so redo stays possible until then. Admission — web, Cloak, channel and command turns all use `ConversationTurnAdmissionService.AdmitInTransactionAsync` — makes it final in the turn's own transaction, under the conversation row lock that rewind creation and redo also take:
+
+- Runs after the target in its execution scope are hidden whole (`runs.transcript_hidden_by`), later run-less messages individually (`messages.transcript_hidden_by`). A target rewound to a tool-group boundary keeps only its prefix (`runs.visible_through_sequence`): its messages, tool rows and reasoning with a greater `run_sequence` are hidden. A point that splits a tool group, lies inside an earlier rewind's hidden part, targets a hidden or active run is a broken invariant and fails the admission.
+- The active compaction rolls back along `parent_compaction_id` to the newest succeeded one whose cutoff is still visible (none if no such one); a rolled-back context reset no longer bounds goal evidence. The native continuation is cleared, so the next native turn starts a fresh thread from the whole visible transcript.
+- As for a context reset, the goal ledger is deleted and `evidence_epoch` advances, which also stales in-flight goal and skill-learning work. `autonomous_epoch` advances as for Stop: pending timers, job-completion and subagent-report wakes and running subagents of the scope lose their authority — including those of still-visible turns. The admitted turn carries the new epoch.
+- Skill deliveries anchored in hidden rows are dropped so the same guidance can be delivered again.
+
+While a rewind is pending, wake turns are held (they would continue the rewound timeline on restored files); a due held wake does not make the next user turn wait. A context reset is refused until the rewind is applied or redone. Answering a question asked in a hidden turn is refused as stale.
+
+Hidden rows are never deleted. One predicate (`TranscriptVisibility`) excludes them from every model-facing reader before compaction projection: the run's provider context, context estimates and exact counts, conversation and tool-pair compaction, goal observation, skill learning, memory dreaming, message recall (`memory_search`, `memory_get`), and the model's `subagent_status` and job lists. The UI and REST/SSE readers return them flagged `rewound` and Chat collapses them. What a rewind does not retract: memory, Wiki pages, dream pages and skills already derived from hidden turns (explicit, owner-visible state; message index rows stay but are not recalled), messages already delivered to Cloak or other channels, and effects of tools outside the restored files.
+
 ## Implementation reference
 
-[`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs); [`RuntimeStatusFrames.cs`](../src/Harness.Server/RuntimeStatusFrames.cs); [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs).
+[`TranscriptVisibility.cs`](../src/Harness.Server/TranscriptVisibility.cs); [`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs); [`RuntimeStatusFrames.cs`](../src/Harness.Server/RuntimeStatusFrames.cs); [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)
 

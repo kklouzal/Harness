@@ -81,25 +81,28 @@ public sealed class ShellCommandCorpusTests
         Assert.True(entries.Count >= 150);
     }
 
-    // Real repository scripts. Computed command names ("$compiler", "$dir/tool", "$@" in
-    // wrapper functions) are opaque by design (GAP-REPORT §5.1); tree-sitter-bash 0.25.1
-    // cannot parse POSIX 'for name do' without 'in'.
+    // Real repository scripts. Names computed from the environment ("${CC:-cc}",
+    // "${HARNESS_FETCH_PINNED_ARCHIVE:-…}") stay opaque; tree-sitter-bash 0.25.1 cannot parse
+    // POSIX 'for name do' without 'in'.
     [Theory]
-    [InlineData("scripts/build-bash-parser", 7, "command name computed at run time")]
-    [InlineData("scripts/fetch-pinned-archive", 0, null)]
-    [InlineData("scripts/record-container-packages", 1, "syntax error")]
-    [InlineData("scripts/test-exec-launcher", 7, "command name computed at run time")]
-    [InlineData("scripts/test-with-kubernetes-test-postgres", 1, "command name computed at run time")]
-    [InlineData("scripts/with-kubernetes-test-postgres", 1, "command name computed at run time")]
-    public void RepositoryScriptsAreOpaqueOnlyForComputedCommandNames(string script, int opaque, string? construct)
+    [InlineData("bash scripts/build-bash-parser /out /cache", 7, "command name computed at run time")]
+    [InlineData("bash scripts/fetch-pinned-archive https://example.test/a.tgz 10 0123 /cache/a.tgz", 0, null)]
+    [InlineData("bash scripts/record-container-packages apt", 1, "syntax error")]
+    [InlineData("bash scripts/test-exec-launcher", 0, null)]
+    [InlineData("bash scripts/test-with-kubernetes-test-postgres", 0, null)]
+    [InlineData("bash scripts/with-kubernetes-test-postgres dotnet test --solution Harness.slnx", 0, null)]
+    [InlineData("bash scripts/with-kubernetes-test-postgres \"$@\"", 1, "command name computed at run time")]
+    public void RepositoryScriptsAreOpaqueOnlyForUnknownCommandNames(string command, int opaque, string? construct)
     {
         var root = RepositoryRoot();
         var analyzer = new BashCommandAnalyzer(BashParserTests.Native, null, new WorkspaceShellScriptReader(root),
             new ShellPathRoot("/workspaces/repository", root));
-        var analysis = analyzer.Analyze($"bash {script}");
-        TestContext.Current.TestOutputHelper?.WriteLine($"{script}: {analysis.Commands.Count} commands, {analysis.Opaque.Count} opaque");
+        var analysis = analyzer.Analyze(command);
+        TestContext.Current.TestOutputHelper?.WriteLine($"{command}: {analysis.Commands.Count} commands, {analysis.Opaque.Count} opaque");
         Assert.Equal(opaque, analysis.Opaque.Count);
         Assert.All(analysis.Opaque, item => Assert.Equal(construct, item.Construct));
         if (opaque == 0) Assert.True(analysis.Commands.Count > 10);
+        if (command.Contains("dotnet test", StringComparison.Ordinal))
+            Assert.Contains(analysis.Commands, invocation => invocation.Display == "dotnet test --solution Harness.slnx");
     }
 }

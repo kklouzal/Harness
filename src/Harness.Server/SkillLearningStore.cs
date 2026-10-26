@@ -375,12 +375,13 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         }
         // During active work, wait for a useful volume of fully settled tool groups.
         // Completed receipts have immutable source proofs; pending siblings cannot certify a group.
-        await using (var eligibility = new NpgsqlCommand("""
+        await using (var eligibility = new NpgsqlCommand($"""
             SELECT NOT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@conversation AND status IN ('queued','running'))
               OR 32=(SELECT count(*) FROM (
                 SELECT t.run_id,COALESCE(t.provider_turn_id,t.id) FROM tool_executions t
                 JOIN runs r ON r.id=t.run_id
                 WHERE r.execution_scope_id=@scope AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
+                  AND {TranscriptVisibility.ToolSql("t")}
                   AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent_create','subagent_status','subagent_cancel','subagent_wait')
                   AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>(@at,@kind,@id)
                   AND COALESCE(t.goal_ledger_changed_at,t.completed_at)<@through
@@ -404,10 +405,11 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         }
         // Fetch descriptors first. Hashing and projection happen only after the bounded LIMIT.
         var sources = new List<SkillLearningSource>();
-        await using (var source = new NpgsqlCommand("""
+        await using (var source = new NpgsqlCommand($"""
             WITH descriptors AS MATERIALIZED (
                 (SELECT m.id,COALESCE(m.goal_ledger_changed_at,m.created_at) AS at,0 AS kind
                 FROM messages m WHERE m.execution_scope_id=@scope AND m.role IN ('user','assistant')
+                  AND {TranscriptVisibility.MessageSql("m")}
                   AND COALESCE(m.goal_ledger_changed_at,m.created_at)<@through
                   AND (NOT @historical OR COALESCE(m.goal_ledger_changed_at,m.created_at)<@before)
                   AND (COALESCE(m.goal_ledger_changed_at,m.created_at),0,m.id)>(@at,@kind,@id)
@@ -416,6 +418,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 (SELECT t.id,COALESCE(t.goal_ledger_changed_at,t.completed_at),1
                 FROM tool_executions t JOIN runs r ON r.id=t.run_id
                 WHERE r.execution_scope_id=@scope AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
+                  AND {TranscriptVisibility.ToolSql("t")}
                   AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent_create','subagent_status','subagent_cancel','subagent_wait')
                   AND COALESCE(t.goal_ledger_changed_at,t.completed_at)<@through
                   AND (NOT @historical OR COALESCE(t.goal_ledger_changed_at,t.completed_at)<@before)
@@ -425,6 +428,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 (SELECT j.id,j.learning_evidence_at,2
                 FROM exec_jobs j JOIN runs r ON r.id=j.originating_run_id
                 WHERE r.execution_scope_id=@scope AND j.learning_evidence IS NOT NULL AND j.learning_evidence_at IS NOT NULL
+                  AND {TranscriptVisibility.ExecJobSql("j")}
                   AND j.learning_evidence_at<@through AND (NOT @historical OR j.learning_evidence_at<@before)
                   AND (j.learning_evidence_at,2,j.id)>(@at,@kind,@id)
                 ORDER BY j.learning_evidence_at,j.id LIMIT 32)
@@ -445,9 +449,9 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         // source-linked evidence and follows the normal typed-provenance projection.
         if (descriptors.Count > 0 && descriptors[0].Kind != "job")
         {
-            await using var setup = new NpgsqlCommand("""
+            await using var setup = new NpgsqlCommand($"""
                 SELECT id,COALESCE(goal_ledger_changed_at,created_at) FROM messages
-                WHERE execution_scope_id=@scope AND role='user'
+                WHERE execution_scope_id=@scope AND role='user' AND {TranscriptVisibility.MessageSql("messages")}
                   AND NOT EXISTS(SELECT 1 FROM messages included WHERE included.id=ANY(@included) AND included.role='user')
                   AND COALESCE(goal_ledger_changed_at,created_at)<@first
                 ORDER BY COALESCE(goal_ledger_changed_at,created_at) DESC,id DESC LIMIT 1;
@@ -569,7 +573,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     internal static async Task<(string Content, string Hash, bool Fragment, int Length, string Origin)?> ReadSourceAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid scope, SkillLearningSource source, CancellationToken token, int offset = 0, bool project = true)
     {
-        var sql = source.Kind == "message" ? """
+        var sql = source.Kind == "message" ? $"""
             SELECT substring(m.content FROM @offset+1 FOR 8192),encode(sha256(convert_to(m.content,'UTF8')),'hex'),char_length(m.content)>8192,
               COALESCE((SELECT jsonb_agg(jsonb_build_object('start',a.start_offset,'end',a.end_offset,'origin',a.origin))
                 FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends WHERE message_id=m.id ORDER BY start_offset LIMIT 1025) a),'[]'::jsonb)::text,
@@ -584,19 +588,21 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
               char_length(m.content)
             FROM messages m LEFT JOIN subagent_tasks child ON child.child_conversation_id=m.conversation_id
                 AND child.owner_user_id=m.owner_user_id
-            WHERE m.id=@id AND m.execution_scope_id=@scope
-            """ : source.Kind == "job" ? """
+            WHERE m.id=@id AND m.execution_scope_id=@scope AND {TranscriptVisibility.MessageSql("m")}
+            """ : source.Kind == "job" ? $"""
             SELECT substring(j.learning_evidence::text FROM @offset+1 FOR 8192),
               encode(sha256(convert_to(j.learning_evidence::text,'UTF8')),'hex'),char_length(j.learning_evidence::text)>8192,
               '[]','execution_job',char_length(j.learning_evidence::text)
             FROM exec_jobs j JOIN runs r ON r.id=j.originating_run_id
             WHERE j.id=@id AND r.execution_scope_id=@scope AND j.learning_evidence IS NOT NULL AND j.learning_evidence_at IS NOT NULL
+              AND {TranscriptVisibility.ExecJobSql("j")}
             """ : $$"""
             SELECT substring(({{SkillStore.ToolEvidenceSql}}) FROM @offset+1 FOR 8192),encode(sha256(convert_to(({{SkillStore.ToolEvidenceSql}}),'UTF8')),'hex'),
               char_length(({{SkillStore.ToolEvidenceSql}}))>8192,'[]',
               CASE WHEN t.provider_tool_name IN ('subagent_create','subagent_status','subagent_cancel','subagent_wait')
                 THEN 'delegation_control' ELSE 'tool_result' END,char_length(({{SkillStore.ToolEvidenceSql}}))
             FROM tool_executions t WHERE t.id=@id AND t.run_id IN (SELECT id FROM runs WHERE execution_scope_id=@scope) AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
+              AND {{TranscriptVisibility.ToolSql("t")}}
             """;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("offset", offset);
