@@ -27,9 +27,11 @@ test('decodes templates and keeps every contract field', () => {
 
 test('rejects malformed or duplicate templates', () => {
   for (const change of [{ id: '' }, { name: 'Review' }, { name: 'a'.repeat(33) }, { content: '' }, { revision: 0 }, { revision: 1.5 },
-    { revision: '2' }, { description: 4 }, { description: ' ' }, { argumentHint: [] }, { agent: false }, { model: 1 },
+    { revision: '2' }, { description: 4 }, { description: '' }, { argumentHint: [] }, { agent: false }, { model: 1 },
     { subagent: 'false' }, { createdAt: 'yesterday' }, { updatedAt: null }])
     assert.throws(() => decodeCommandTemplate({ ...template, ...change }), JSON.stringify(change))
+  // The server keeps a quoted all-space frontmatter value (`description: "   "`); one such template must not hide the list.
+  assert.equal(decodeCommandTemplates([{ ...template, description: '   ' }])[0]!.description, '   ')
   assert.throws(() => decodeCommandTemplates({ templates: [] }))
   assert.throws(() => decodeCommandTemplates([template, template]), /duplicate/)
   assert.throws(() => decodeCommandTemplates([template, { ...template, id: 'other' }]), /duplicate/)

@@ -478,7 +478,7 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
   async function save() {
     setNotice(null)
     let body: ReturnType<typeof projectUpdateBody>
-    try { body = projectUpdateBody(draft, project.revision) } catch (failure) {
+    try { body = projectUpdateBody(draft, project) } catch (failure) {
       setNotice({ tone: 'error', text: failureText(failure, 'Check the settings.') }); return
     }
     setSaving(true)
@@ -944,7 +944,7 @@ function ShareCredential({ project, credential, offline, reread, saved }: {
     try { storageCredential = storageCredentialBody(draft) } catch { return }
     setBusy(true)
     try {
-      const body = { ...projectUpdateBody(projectSettingsDraft(project), project.revision), storageCredential }
+      const body = { ...projectUpdateBody(projectSettingsDraft(project), project), storageCredential }
       saved(decodeProject(await api<unknown>(codingPaths.project(project.id), jsonRequest(body, 'PUT'))))
       setDraft(null)
       setNotice(offline ? 'Credential replaced; Harness tried to mount the share with it. The state above shows the result.' : 'Credential replaced.')
