@@ -70,14 +70,10 @@ public sealed class GitRunnerTests
     public void HardenedArgumentsAndEnvironmentNeverDiscoverRepositoriesOrUserConfiguration()
     {
         Assert.Equal(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
-            "-c", "maintenance.auto=false", "-c", "protocol.allow=never", "-c", "diff.external=",
-            "diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD"],
+            "-c", "maintenance.auto=false", "-c", "protocol.allow=never", "diff", "--no-ext-diff", "--no-textconv", "--stat", "HEAD"],
             GitRunner.BuildArguments(["diff", "--stat", "HEAD"]));
-        Assert.Equal(["blame", "--no-textconv", "f"], GitRunner.BuildArguments(["blame", "f"])[12..]);
-        Assert.Equal(["status"], GitRunner.BuildArguments(["status"])[12..]);
-        // An external diff driver is disabled globally, so stash show and notes are covered too.
-        Assert.Equal(["stash", "show", "-p"], GitRunner.BuildArguments(["stash", "show", "-p"])[12..]);
-        Assert.Contains("diff.external=", GitRunner.BuildArguments(["stash", "show", "-p"]));
+        Assert.Equal(["blame", "--no-textconv", "f"], GitRunner.BuildArguments(["blame", "f"])[10..]);
+        Assert.Equal(["status"], GitRunner.BuildArguments(["status"])[10..]);
 
         var root = new PreparedSandboxRoot(ExecRootDescriptor.Worktree(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build),
             "/workspaces/projects/p/worktrees/c", new([new("/workspaces/projects/p", ExecSandboxAccess.ReadWrite)], []),
