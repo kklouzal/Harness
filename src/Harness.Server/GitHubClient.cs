@@ -373,10 +373,12 @@ internal sealed class GitHubClient : IDisposable
                     if (error.ValueKind == JsonValueKind.Object && error.TryGetProperty("message", out var detail)
                         && detail.ValueKind == JsonValueKind.String)
                         parts.Add(detail.GetString()!);
-            var text = new string(string.Join("; ", parts).Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim();
-            return text.Length == 0 ? "no details" : text.Length <= MaximumMessageLength ? text : text[..MaximumMessageLength] + "…";
+            var text = UpstreamException.Excerpt(string.Join("; ", parts), MaximumMessageLength);
+            return text.Length == 0 ? "no details" : text;
         }
-        catch (Exception failure) when (failure is JsonException or UpstreamException or HttpRequestException or IOException)
+        // JsonElement.GetString throws InvalidOperationException for an unpaired surrogate escape.
+        catch (Exception failure) when (failure is JsonException or UpstreamException or HttpRequestException or IOException
+                                            or InvalidOperationException)
         {
             return "no details";
         }
@@ -419,7 +421,7 @@ internal sealed class GitHubClient : IDisposable
                 || mergeCommit is not null && !UpstreamRefNames.IsCommit(mergeCommit))
                 throw Protocol();
             return new(number, state, merged, mergedAt, OptionalTime(value, "closed_at"), mergeCommit, url, headRef!,
-                headCommit!, baseRef!, title.Length <= MaximumTitleLength ? title : title[..MaximumTitleLength],
+                headCommit!, baseRef!, TextBounds.Truncate(title, MaximumTitleLength),
                 body is { Length: <= MaximumBodyLength } ? body : null);
         }
         catch (Exception failure) when (failure is KeyNotFoundException or InvalidOperationException or FormatException)

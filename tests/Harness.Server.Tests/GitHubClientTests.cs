@@ -150,6 +150,16 @@ public sealed class GitHubClientTests
         Assert.Equal("github_protocol", await Code(context => FakeGitHubApi.Json(context, 200, new { name = "widgets" })));
         Assert.Equal("github_validation_failed", await Code(context =>
             FakeGitHubApi.Json(context, 422, new { message = "Validation Failed", errors = new[] { new { message = "bad\nthing" } } })));
+        // An unpaired surrogate escape in GitHub's error body is not quoted; the status still maps.
+        responses.Enqueue(async context =>
+        {
+            context.Response.StatusCode = 422;
+            context.Response.ContentType = "application/json";
+            await context.Response.WriteAsync("{\"message\":\"Validation \\ud83d failed\"}");
+        });
+        var invalid = await Assert.ThrowsAsync<UpstreamException>(() => client.GetRepositoryAsync(Repository, Token, token));
+        Assert.Equal("github_validation_failed", invalid.Code);
+        Assert.Contains("no details", invalid.Message, StringComparison.Ordinal);
         responses.Enqueue(context => FakeGitHubApi.Json(context, 422, new
         {
             message = "Validation Failed",

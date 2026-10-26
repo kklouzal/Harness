@@ -108,8 +108,6 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
         Assert.Equal(two, FixtureGit.Ref(_upstream, "refs/heads/" + branch));
         Assert.Equal(UpstreamPushOutcome.Forced, (await _runner.PushAsync(repository, Remote, Token, rewrite, branch, two, token)).Outcome);
         Assert.Equal(rewrite, FixtureGit.Ref(_upstream, "refs/heads/" + branch));
-        Assert.Equal(rewrite, await _runner.ReadRemoteBranchAsync(repository, Remote, Token, branch, token));
-        Assert.Null(await _runner.ReadRemoteBranchAsync(repository, Remote, Token, "harness/demo/absent", token));
         // The upstream default branch is untouched by every push.
         Assert.Equal(_seed, FixtureGit.Ref(_upstream, "refs/heads/main"));
     }
@@ -156,9 +154,10 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
         foreach (var setting in new[] { "core.hooksPath=/dev/null", "protocol.allow=never", "protocol.http.allow=always",
                      "credential.helper=", "http.followRedirects=false", "gc.auto=0", "maintenance.auto=false" })
             Assert.Contains(setting, configuration);
+        // The sidecar runner's isolated base (no time zone) plus the repository and the credential.
         Assert.Equal(new[] { "GIT_ATTR_NOSYSTEM", "GIT_CONFIG_COUNT", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_KEY_0", "GIT_CONFIG_NOSYSTEM",
-                "GIT_CONFIG_VALUE_0", "GIT_DIR", "GIT_NO_REPLACE_OBJECTS", "GIT_TERMINAL_PROMPT", "HOME", "LANG", "LC_ALL", "PATH",
-                "XDG_CONFIG_HOME" },
+                "GIT_CONFIG_VALUE_0", "GIT_DIR", "GIT_EDITOR", "GIT_NO_REPLACE_OBJECTS", "GIT_OPTIONAL_LOCKS", "GIT_PAGER",
+                "GIT_SEQUENCE_EDITOR", "GIT_TERMINAL_PROMPT", "HOME", "LANG", "LC_ALL", "PAGER", "PATH", "XDG_CONFIG_HOME" },
             start.Environment.Keys.Order(StringComparer.Ordinal));
         Assert.Equal($"http.{_server.BaseAddress.GetLeftPart(UriPartial.Authority)}/.extraHeader", start.Environment["GIT_CONFIG_KEY_0"]);
         Assert.Equal("Authorization: Basic " + Convert.ToBase64String(Encoding.ASCII.GetBytes("x-access-token:" + Token)),

@@ -121,18 +121,29 @@ internal static class UpstreamRefNames
     /// <summary>Default prefix <c>harness/&lt;project-slug&gt;/</c> (GAP-REPORT §4.5).</summary>
     internal static string DefaultPrefix(Guid projectId, string projectName)
     {
-        var builder = new StringBuilder(MaximumProjectSlugLength);
-        foreach (var character in projectName.Normalize(NormalizationForm.FormKD))
+        var slug = Slug(projectName, MaximumProjectSlugLength);
+        if (slug.Length == 0) slug = "project-" + projectId.ToString("N")[..8];
+        return $"harness/{slug}/";
+    }
+
+    /// <summary>
+    /// The ref-name slug of a title (project prefixes, conversation branches): lowercase ASCII
+    /// letters and digits after compatibility decomposition (so accents drop), every other run
+    /// as one inner hyphen, at most <paramref name="maximumLength"/> characters; empty when
+    /// nothing is left.
+    /// </summary>
+    internal static string Slug(string text, int maximumLength)
+    {
+        var builder = new StringBuilder(maximumLength);
+        foreach (var character in text.Normalize(NormalizationForm.FormKD))
         {
-            if (builder.Length == MaximumProjectSlugLength) break;
+            if (builder.Length == maximumLength) break;
             if (char.IsAsciiLetterOrDigit(character)) builder.Append(char.ToLowerInvariant(character));
             else if (builder.Length > 0 && builder[^1] != '-'
                      && CharUnicodeInfo.GetUnicodeCategory(character) != UnicodeCategory.NonSpacingMark)
                 builder.Append('-');
         }
-        var slug = builder.ToString().Trim('-');
-        if (slug.Length == 0) slug = "project-" + projectId.ToString("N")[..8];
-        return $"harness/{slug}/";
+        return builder.ToString().Trim('-');
     }
 
     private static bool ValidComponents(string[] components) => components.All(component =>

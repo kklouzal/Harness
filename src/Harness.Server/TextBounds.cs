@@ -45,4 +45,11 @@ internal static class TextBounds
             && char.IsLowSurrogate(value[maximum])) maximum--;
         return value[..maximum];
     }
+
+    // At most maximum code units including the trailing ellipsis that marks a cut.
+    internal static string Ellipsize(string value, int maximum)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(maximum, 1);
+        return value.Length <= maximum ? value : Truncate(value, maximum - 1) + "…";
+    }
 }
