@@ -21,6 +21,21 @@ export class CompactionSnapshotProtocolError extends Error {
 export const compareCompactions = (left: ConversationCompaction, right: ConversationCompaction) =>
   compareTimestamps(left.createdAt, right.createdAt) || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
 
+/** The live tail's settled compaction receipts: the latest success the active run triggered, and the latest attempt
+ * when it failed for no run or for the active (else the latest) run. `successful` is the shown successes, oldest first. */
+export function liveTailCompactions(
+  compactions: readonly ConversationCompaction[], successful: readonly ConversationCompaction[],
+  activeRunId: string | null, latestRunId: string | null,
+): { completedForActiveRun: ConversationCompaction | null; latestFailed: ConversationCompaction | null } {
+  const latest = compactions.at(-1) ?? null
+  return {
+    completedForActiveRun: activeRunId === null ? null
+      : [...successful].reverse().find((compaction) => compaction.triggerRunId === activeRunId) ?? null,
+    latestFailed: latest?.status === 'failed'
+      && (latest.triggerRunId === null || latest.triggerRunId === (activeRunId ?? latestRunId)) ? latest : null,
+  }
+}
+
 /** Active entries have snapshot priority. Fewer than 50 proves all are present;
  * 50 can omit active summaries belonging to older isolated execution scopes.
  */
