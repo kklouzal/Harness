@@ -770,8 +770,9 @@ internal sealed class UpstreamService(
     /// <summary>
     /// The pull-request body: a Harness-owned region between markers with the conversation link and
     /// turn summaries. With an existing body, only that region is replaced (or the body is returned
-    /// unchanged when the reviewer removed the markers). Mentions and comment markers are neutralized
-    /// so conversation text cannot notify GitHub users or close the region.
+    /// unchanged when the reviewer removed the markers). Mentions, issue references and comment markers
+    /// are neutralized so conversation text cannot notify GitHub users, reference or close issues, or
+    /// close the region.
     /// </summary>
     internal static string Body(UpstreamBranchRecord branch, string? link, string? existing)
     {
@@ -806,6 +807,9 @@ internal sealed class UpstreamService(
     private static string Neutralize(string text) =>
         new string(text.Select(c => char.IsControl(c) ? ' ' : c).ToArray())
             .Replace("@", "@​", StringComparison.Ordinal)
+            // Issue references (#12, owner/repo#12) would cross-reference other issues and, after a
+            // closing keyword ("fixes #12"), close them when the pull request merges.
+            .Replace("#", "#​", StringComparison.Ordinal)
             .Replace("<!--", "<!​--", StringComparison.Ordinal)
             .Replace("-->", "--​>", StringComparison.Ordinal);
 
