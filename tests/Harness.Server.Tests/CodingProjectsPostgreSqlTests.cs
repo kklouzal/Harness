@@ -443,6 +443,59 @@ public sealed class CodingProjectsPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task APendingConversationRewindHoldsCronOccurrencesUntilRedo()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-cron-hold");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        var first = await AdmitTurnAsync(harness, conversation, "Write notes");
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "notes.txt"), "one\n", Token);
+        var turn = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, first, Token))!;
+        await FinishRunAsync(harness, first);
+        using (var rewound = await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/rewind",
+                   new { checkpointId = turn.Id, scope = "files_and_conversation" }, Token))
+            Assert.Equal(HttpStatusCode.OK, rewound.StatusCode);
+
+        // A due occurrence of a job in this conversation (oldest first, so it is the candidate).
+        var job = Guid.NewGuid();
+        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var seed = new NpgsqlCommand("""
+                INSERT INTO cron_jobs(id, owner_user_id, agent_id, conversation_id, prompt, interval_seconds,
+                    max_run_duration_seconds, isolated, one_shot, schedule_offset_seconds, next_run_at)
+                VALUES (@job, @owner, @agent, @conversation, 'Scheduled check', 3600, 600, FALSE, FALSE, 0,
+                    clock_timestamp() - interval '30 years');
+                """, connection);
+            seed.Parameters.AddWithValue("job", job);
+            seed.Parameters.AddWithValue("owner", harness.Owner.Id);
+            seed.Parameters.AddWithValue("agent", agent);
+            seed.Parameters.AddWithValue("conversation", conversation);
+            await seed.ExecuteNonQueryAsync(Token);
+        }
+        var cron = harness.Factory.Services.GetRequiredService<CronJobStore>();
+        await cron.ProcessOneAsync(DateTime.UtcNow, Token);
+        Assert.Equal(0L, await OccurrencesAsync());
+
+        using (var redo = await harness.Client.PostAsync($"/api/conversations/{conversation}/rewind/redo", null, Token))
+            Assert.Equal(HttpStatusCode.OK, redo.StatusCode);
+        await cron.ProcessOneAsync(DateTime.UtcNow, Token);
+        Assert.Equal(1L, await OccurrencesAsync());
+
+        async Task<long> OccurrencesAsync()
+        {
+            await using var connection = new NpgsqlConnection(harness.ConnectionString);
+            await connection.OpenAsync(Token);
+            await using var count = new NpgsqlCommand("SELECT count(*) FROM cron_job_runs WHERE cron_job_id = @job;", connection);
+            count.Parameters.AddWithValue("job", job);
+            return (long)(await count.ExecuteScalarAsync(Token))!;
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task TurnCommitsRewindsAcrossThemAndRedoRestoresFilesAndBranch()
     {
         SkipWithoutGit();

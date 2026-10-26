@@ -1397,6 +1397,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
+    /// <summary>
+    /// True while the conversation has a pending files-and-conversation rewind: autonomous turns
+    /// (wakes, cron occurrences) are held until the next user turn applies it or a redo cancels it.
+    /// </summary>
+    internal static string PendingRewindSql(string conversation) =>
+        $"EXISTS(SELECT 1 FROM coding_rewinds pending_rewind WHERE pending_rewind.conversation_id = {conversation} AND pending_rewind.state = 'pending')";
+
     // IPendingConversationRewindSource
     public async Task<PendingConversationRewind?> FindPendingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid conversationId, CancellationToken cancellationToken)
