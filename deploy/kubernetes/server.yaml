@@ -7,9 +7,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "5846ead4f765"
+    app.kubernetes.io/version: "d822c2a2e437"
   annotations:
-    harness.openclaw.dev/source-commit: 5846ead4f76556bdd89491bbd4a7bf451dfc90e5
+    harness.openclaw.dev/source-commit: d822c2a2e437f8628a5776e3170b974fe54a7303
     harness.openclaw.dev/rebuilt-at: "2026-10-26T00:04:21.070671+00:00"
 spec:
   replicas: 1
@@ -25,16 +25,16 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: server
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "5846ead4f765"
+        app.kubernetes.io/version: "d822c2a2e437"
       annotations:
-        harness.openclaw.dev/source-commit: 5846ead4f76556bdd89491bbd4a7bf451dfc90e5
+        harness.openclaw.dev/source-commit: d822c2a2e437f8628a5776e3170b974fe54a7303
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: harness-server
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:5846ead4f765
+          image: harness-server:d822c2a2e437
           imagePullPolicy: IfNotPresent
           env:
             - name: GoalLedger__Mode
@@ -118,7 +118,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:5846ead4f765
+          image: harness-server:d822c2a2e437
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
@@ -345,7 +345,7 @@ spec:
               mountPath: /var/run/harness-ca
               readOnly: true
         - name: exec-runtime
-          image: harness-exec-runtime:5846ead4f765
+          image: harness-exec-runtime:d822c2a2e437
           imagePullPolicy: IfNotPresent
           env:
             - name: GoalLedger__Mode
