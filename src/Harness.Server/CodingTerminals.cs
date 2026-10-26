@@ -223,7 +223,10 @@ internal sealed class CodingTerminalService(
         lock (_gate) entry.LastActivity = clock.GetUtcNow();
     }
 
-    /// <summary>Closes one terminal; false when its cleanup is unconfirmed (the row stays and is retried).</summary>
+    /// <summary>
+    /// Closes one terminal; an unconfirmed cleanup throws <see cref="CodingTerminalUnavailableException"/>
+    /// (the row stays and is retried).
+    /// </summary>
     internal async Task CloseAsync(Guid ownerUserId, Guid conversationId, Guid terminalId)
     {
         EnsureReady();

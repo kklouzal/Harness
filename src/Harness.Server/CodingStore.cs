@@ -390,9 +390,6 @@ internal sealed record CodingCheckpoint(
         "sync" => CodingCheckpointKind.Sync,
         _ => throw new InvalidOperationException("Stored checkpoint kind is unknown.")
     };
-
-    /// <summary>A commit on the conversation branch (as opposed to a hidden snapshot ref).</summary>
-    internal bool IsBranchCommit => Kind is not CodingCheckpointKind.Snapshot;
 }
 
 internal sealed record CodingRewind(
@@ -630,14 +627,6 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         return await command.ExecuteScalarAsync(cancellationToken) is string settings
             ? new(projectId, JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(settings, StorageJson)!)
             : null;
-    }
-
-    internal async Task<long> CountConversationsAsync(Guid projectId, CancellationToken cancellationToken)
-    {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT count(*) FROM coding_conversations WHERE project_id = @id;", connection);
-        command.Parameters.AddWithValue("id", projectId);
-        return (long)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     internal async Task<IReadOnlyList<CodingProject>> ListProjectsAsync(Guid ownerUserId, CancellationToken cancellationToken)
@@ -946,12 +935,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>
-    /// Changes the conversation's mode. Refused while a run is active; with unsettled background
-    /// jobs of the conversation the caller must have cancelled them first (the returned job IDs are
-    /// those still running when <paramref name="allowRunningJobs"/> is false).
-    /// </summary>
-    /// <summary>
-    /// Switches the mode under the conversation lock. Returns the unchanged mode with the running
+    /// Switches the mode under the conversation lock; refused while a turn is active or queued. Returns the unchanged mode with the running
     /// background jobs (unless <paramref name="allowRunningJobs"/>) and the open Build-mode
     /// terminals that block a switch to Plan; terminals always block, because their sandbox
     /// cannot be narrowed and closing them is the caller's confirmed step.

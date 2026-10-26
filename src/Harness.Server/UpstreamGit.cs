@@ -19,7 +19,7 @@ internal sealed record UpstreamPushResult(UpstreamPushOutcome Outcome, string Su
 }
 
 /// <summary>
-/// The only server-side git (PHASE2-DESIGN D1.1): credentialed fetch, push and ref listing against
+/// The only server-side git (PHASE2-DESIGN D1.1): credentialed fetch and push against
 /// the configured GitHub repository, on a project's bare repository with an explicit
 /// <c>GIT_DIR</c>, never a worktree. Every local git operation stays in the sidecar.
 /// <list type="bullet">
@@ -46,7 +46,6 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     internal static readonly TimeSpan FetchTimeout = TimeSpan.FromMinutes(5);
     internal static readonly TimeSpan CloneTimeout = TimeSpan.FromMinutes(15);
     internal static readonly TimeSpan PushTimeout = TimeSpan.FromMinutes(5);
-    internal static readonly TimeSpan ListTimeout = TimeSpan.FromMinutes(1);
     internal const string UpstreamRefPrefix = "refs/remotes/upstream/";
     private const int MaximumErrorExcerpt = 400;
 
@@ -181,25 +180,6 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
             throw new UpstreamException("push_rejected",
                 $"GitHub rejected the push of {remoteBranch}: {parsed.Summary}. {Excerpt(result.Stderr)}".TrimEnd());
         return parsed;
-    }
-
-    /// <summary>The remote commit of <c>refs/heads/&lt;branch&gt;</c>, or null when the branch does not exist.</summary>
-    internal async Task<string?> ReadRemoteBranchAsync(UpstreamRepository repository, GitHubRepository remote, string? token,
-        string branch, CancellationToken cancellationToken)
-    {
-        if (!UpstreamRefNames.IsBranch(branch)) throw new ArgumentException("Branch name is invalid.", nameof(branch));
-        var target = "refs/heads/" + branch;
-        var result = await RunAsync(repository, token, ListTimeout,
-            ["ls-remote", "--refs", Endpoints.GitUrl(remote), target], cancellationToken);
-        if (result.Status != "succeeded") throw Failure(result, "ls-remote");
-        string? commit = null;
-        foreach (var line in Lines(result.Stdout))
-        {
-            var parts = line.Split('\t');
-            if (parts.Length != 2 || !UpstreamRefNames.IsCommit(parts[0])) throw Protocol("ls-remote");
-            if (parts[1] == target) commit = parts[0];
-        }
-        return commit;
     }
 
     private async Task<GitRunResult> RunAsync(UpstreamRepository repository, string? token, TimeSpan timeout,

@@ -149,12 +149,6 @@ internal sealed class CodingService(
 
     // Projects -------------------------------------------------------------------------------------
 
-    /// <summary>
-    /// Creates an empty project, one imported by copy (<paramref name="importAgentId"/>), or one
-    /// cloned from GitHub (<paramref name="cloneUrl"/>): the bare repository is initialized in the
-    /// sidecar, the upstream service fetches the default branch and saves the upstream, then HEAD
-    /// and the project's default branch and main commit follow the repository's default branch.
-    /// </summary>
     // Appends the language packs' default ignores to an imported tree's .gitignore through the
     // confined, revision-checked file write (the copy may already contain one).
     private static async Task AppendGitIgnoreAsync(string tree, string addition, CancellationToken cancellationToken)
@@ -174,6 +168,12 @@ internal sealed class CodingService(
             throw new ArgumentException($"The imported .gitignore could not be extended: {written.Error}");
     }
 
+    /// <summary>
+    /// Creates an empty project, one imported by copy (<paramref name="importAgentId"/>), or one
+    /// cloned from GitHub (<paramref name="cloneUrl"/>): the bare repository is initialized in the
+    /// sidecar, the upstream service fetches the default branch and saves the upstream, then HEAD
+    /// and the project's default branch and main commit follow the repository's default branch.
+    /// </summary>
     internal async Task<CodingProjectCreated> CreateProjectAsync(Guid ownerUserId, string name, string defaultBranch,
         Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, Guid? importAgentId, string? importPath,
         CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null,

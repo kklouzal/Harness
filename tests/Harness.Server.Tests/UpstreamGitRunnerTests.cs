@@ -108,8 +108,6 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
         Assert.Equal(two, FixtureGit.Ref(_upstream, "refs/heads/" + branch));
         Assert.Equal(UpstreamPushOutcome.Forced, (await _runner.PushAsync(repository, Remote, Token, rewrite, branch, two, token)).Outcome);
         Assert.Equal(rewrite, FixtureGit.Ref(_upstream, "refs/heads/" + branch));
-        Assert.Equal(rewrite, await _runner.ReadRemoteBranchAsync(repository, Remote, Token, branch, token));
-        Assert.Null(await _runner.ReadRemoteBranchAsync(repository, Remote, Token, "harness/demo/absent", token));
         // The upstream default branch is untouched by every push.
         Assert.Equal(_seed, FixtureGit.Ref(_upstream, "refs/heads/main"));
     }
