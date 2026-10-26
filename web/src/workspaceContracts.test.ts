@@ -4,7 +4,7 @@ import { decodeAgent, decodeAgents, decodeConversation, decodeConversations, dec
 
 const agent = { id: 'a1', ownerUserId: 'u1', name: 'Builder', systemPrompt: '', stepLimit: null }
 const conversation = { id: 'c1', ownerUserId: 'u1', agentId: 'a1', title: 'Plan', providerId: 'p1',
-  providerName: 'Local', selectedModel: 'model', reasoningEffort: null, projectId: null }
+  providerName: 'Local', selectedModel: 'model', reasoningEffort: null, projectId: null, parentConversationId: null }
 
 test('agents decode to exactly the response fields and reject malformed or duplicate rows', () => {
   assert.deepEqual(decodeAgent({ ...agent, extra: true }), agent)
@@ -36,6 +36,15 @@ test('a conversation names its coding project, or null for an ordinary conversat
   // Absent is not ordinary: a list without the field cannot be split between Conversation and Coding mode.
   const { projectId: _omitted, ...legacy } = conversation
   for (const invalid of [legacy, { ...conversation, projectId: '' }, { ...conversation, projectId: 4 }])
+    assert.throws(() => decodeConversation(invalid), /Conversation data is invalid/)
+})
+
+test('a subagent child names its parent conversation; the field is required and a child has no project', () => {
+  assert.equal(decodeConversation({ ...conversation, parentConversationId: 'parent-1' }).parentConversationId, 'parent-1')
+  assert.equal(decodeConversation(conversation).parentConversationId, null)
+  const { parentConversationId: _omitted, ...legacy } = conversation
+  for (const invalid of [legacy, { ...conversation, parentConversationId: '' }, { ...conversation, parentConversationId: conversation.id },
+    { ...conversation, parentConversationId: 'parent-1', projectId: 'project-1' }])
     assert.throws(() => decodeConversation(invalid), /Conversation data is invalid/)
 })
 

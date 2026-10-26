@@ -266,6 +266,28 @@ internal sealed class SubagentStore(
         DateTime? StartedAt, DateTime? CompletedAt, double? OutputTokensPerSecond, string? Error);
     internal sealed record SubagentList(IReadOnlyList<ListedSubagent> Items, bool Truncated);
 
+    // One listed child of `t` (subagent_tasks) and `r` (its run): the columns ReadItem reads, in order.
+    private static readonly string ItemColumnsSql = """
+        t.id,t.child_conversation_id,t.title,
+            CASE WHEN t.cleanup_error IS NOT NULL AND t.settled_at IS NULL THEN 'failed'
+                WHEN r.status='succeeded' AND EXISTS(SELECT 1 FROM tool_executions q
+                    WHERE q.run_id=t.id AND q.provider_tool_name='ask_user' AND q.status='succeeded') THEN 'waiting'
+                WHEN r.status='succeeded' THEN 'completed' ELSE r.status END AS status,
+            t.created_at,r.started_at,r.completed_at,r.provider_metrics::text AS metrics,
+            CASE WHEN t.settled_at IS NOT NULL THEN COALESCE(t.cancellation_reason,r.error)
+                ELSE COALESCE(t.cleanup_error,t.cancellation_reason,r.error) END AS error
+        """;
+    // A child whose subagent_create receipt a rewind hid is never shown.
+    private static readonly string VisibleSql = $"""
+        EXISTS(SELECT 1 FROM tool_executions creation WHERE creation.id=t.creation_tool_id AND {TranscriptVisibility.ToolSql("creation")})
+        """;
+
+    private static ListedSubagent ReadItem(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetGuid(1),
+        reader.GetString(2), reader.GetString(3), reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+        reader.IsDBNull(6) ? null : reader.GetDateTime(6),
+        ProviderTelemetryContract.DeserializeMetrics(reader.IsDBNull(7) ? null : reader.GetString(7))?.DerivedOutputTokensPerSecond,
+        reader.IsDBNull(8) ? null : TextBounds.Truncate(reader.GetString(8), MaximumListedErrorCharacters));
+
     /// <summary>
     /// The parent conversation's subagents for its live snapshot (docs/execution.md "Subagents"), or null when none
     /// is listed. Listed: every queued or running child, and the finished children delegated during the current
@@ -289,19 +311,9 @@ internal sealed class SubagentStore(
             )
             SELECT id,child_conversation_id,title,status,created_at,started_at,completed_at,metrics,error,
                 row_number() OVER (ORDER BY active DESC,created_at DESC,id DESC) FROM (
-            SELECT t.id,t.child_conversation_id,t.title,
-                CASE WHEN t.cleanup_error IS NOT NULL AND t.settled_at IS NULL THEN 'failed'
-                    WHEN r.status='succeeded' AND EXISTS(SELECT 1 FROM tool_executions q
-                        WHERE q.run_id=t.id AND q.provider_tool_name='ask_user' AND q.status='succeeded') THEN 'waiting'
-                    WHEN r.status='succeeded' THEN 'completed' ELSE r.status END AS status,
-                t.created_at,r.started_at,r.completed_at,r.provider_metrics::text AS metrics,
-                CASE WHEN t.settled_at IS NOT NULL THEN COALESCE(t.cancellation_reason,r.error)
-                    ELSE COALESCE(t.cleanup_error,t.cancellation_reason,r.error) END AS error,
-                r.status IN ('queued','running') AS active
+            SELECT {ItemColumnsSql},r.status IN ('queued','running') AS active
             FROM subagent_tasks t JOIN runs r ON r.id=t.id JOIN runs origin ON origin.id=t.parent_run_id
-            WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation
-                AND EXISTS(SELECT 1 FROM tool_executions creation WHERE creation.id=t.creation_tool_id
-                    AND {TranscriptVisibility.ToolSql("creation")})
+            WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation AND {VisibleSql}
                 AND (r.status IN ('queued','running') OR NOT EXISTS(SELECT 1 FROM turn)
                     OR (origin.created_at,origin.id) >= (SELECT created_at,id FROM turn))
             ORDER BY r.status IN ('queued','running') DESC,t.created_at DESC,t.id DESC
@@ -315,12 +327,99 @@ internal sealed class SubagentStore(
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token))
                 if (reader.GetInt64(9) > MaximumListed) truncated = true;
-                else items.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
-                    reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5),
-                    reader.IsDBNull(6) ? null : reader.GetDateTime(6),
-                    ProviderTelemetryContract.DeserializeMetrics(reader.IsDBNull(7) ? null : reader.GetString(7))?.DerivedOutputTokensPerSecond,
-                    reader.IsDBNull(8) ? null : TextBounds.Truncate(reader.GetString(8), MaximumListedErrorCharacters)));
+                else items.Add(ReadItem(reader));
         return items.Count == 0 ? null : new(items, truncated);
+    }
+
+    /// <summary>
+    /// The children one parent transcript row refers to, for its "Open subagent" control (any status, also those no
+    /// longer listed), newest first and at most <see cref="MaximumListed"/>: the delegation <paramref name="subagentId"/>
+    /// (a subagent report names it), or those of the succeeded tool row <paramref name="toolExecutionId"/>:
+    /// subagent_create its child, subagent_status the children its receipt returned, subagent_cancel the child its receipt
+    /// names, subagent_wait the children of its execution scope still unfinished when it was recorded. Receipts are the
+    /// Harness-written JSON of StatusAsync and CancelAsync.
+    /// Owner-scoped; null when the parent conversation is not the owner's. Rewound children are never returned.
+    /// </summary>
+    internal async Task<IReadOnlyList<ListedSubagent>?> ReadLinkedAsync(Guid ownerUserId, Guid conversationId,
+        Guid? subagentId, Guid? toolExecutionId, CancellationToken token)
+    {
+        if (subagentId is null == toolExecutionId is null)
+            throw new ArgumentException("Exactly one of the subagent and the tool execution selects the children.");
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, token);
+        await using (var owned = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner)",
+            connection, transaction))
+        {
+            owned.Parameters.AddWithValue("conversation", conversationId);
+            owned.Parameters.AddWithValue("owner", ownerUserId);
+            if (await owned.ExecuteScalarAsync(token) is not true) return null;
+        }
+        var ids = subagentId is { } single ? new[] { single } : [];
+        DateTime? waitedAt = null;
+        Guid? waitScope = null;
+        var creationTool = (Guid?)null;
+        if (toolExecutionId is { } toolId)
+        {
+            await using var tool = new NpgsqlCommand("""
+                SELECT te.provider_tool_name,te.provider_result_content,te.completed_at,r.execution_scope_id
+                FROM tool_executions te JOIN runs r ON r.id=te.run_id
+                WHERE te.id=@tool AND te.owner_user_id=@owner AND te.conversation_id=@conversation AND te.status='succeeded';
+                """, connection, transaction);
+            tool.Parameters.AddWithValue("tool", toolId);
+            tool.Parameters.AddWithValue("owner", ownerUserId);
+            tool.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await tool.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return [];
+            var name = reader.IsDBNull(0) ? null : reader.GetString(0);
+            var result = reader.IsDBNull(1) ? null : reader.GetString(1);
+            // The creation receipt is known by the delegation itself (creation_tool_id), whatever the row names.
+            creationTool = toolId;
+            switch (name)
+            {
+                case SubagentTools.CancelName: ids = CancelledSubagent(result) is { } cancelled ? [cancelled] : []; break;
+                case SubagentTools.StatusName: ids = ReportedSubagents(result); break;
+                case SubagentTools.WaitName: waitedAt = reader.IsDBNull(2) ? null : reader.GetDateTime(2); waitScope = reader.GetGuid(3); break;
+            }
+        }
+        await using var command = new NpgsqlCommand($"""
+            SELECT {ItemColumnsSql}
+            FROM subagent_tasks t JOIN runs r ON r.id=t.id
+            WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation AND {VisibleSql}
+                AND (t.id=ANY(@ids) OR t.creation_tool_id=@creation
+                    OR (t.parent_execution_scope_id=@scope AND t.created_at<=@waited AND (r.completed_at IS NULL OR r.completed_at>@waited)))
+            ORDER BY t.created_at DESC,t.id DESC LIMIT {MaximumListed};
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("ids", ids);
+        command.Parameters.AddWithValue("creation", NpgsqlDbType.Uuid, (object?)creationTool ?? DBNull.Value);
+        command.Parameters.AddWithValue("scope", NpgsqlDbType.Uuid, (object?)waitScope ?? DBNull.Value);
+        command.Parameters.AddWithValue("waited", NpgsqlDbType.TimestampTz, (object?)waitedAt ?? DBNull.Value);
+        var items = new List<ListedSubagent>();
+        await using (var reader = await command.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token)) items.Add(ReadItem(reader));
+        await transaction.CommitAsync(token);
+        return items;
+    }
+
+    // A cancellation receipt (CancelAsync): { subagent_id, status }.
+    private static Guid? CancelledSubagent(string? result)
+    {
+        if (result is null) return null;
+        using var document = JsonDocument.Parse(result);
+        return document.RootElement.TryGetProperty("subagent_id", out var value) && value.TryGetGuid(out var id) ? id : null;
+    }
+
+    // A status listing's receipt (StatusAsync): { subagents: [{ subagent_id, ... }], limit }.
+    private static Guid[] ReportedSubagents(string? result)
+    {
+        if (result is null) return [];
+        using var document = JsonDocument.Parse(result);
+        return document.RootElement.TryGetProperty("subagents", out var items) && items.ValueKind == JsonValueKind.Array
+            ? items.EnumerateArray().Select(item => item.TryGetProperty("subagent_id", out var value) && value.TryGetGuid(out var id) ? id : Guid.Empty)
+                .Where(id => id != Guid.Empty).Take(MaximumListed).ToArray()
+            : [];
     }
 
     internal async Task RecordCleanupFailureAsync(Guid runId, CancellationToken token)

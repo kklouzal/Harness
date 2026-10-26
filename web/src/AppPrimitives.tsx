@@ -17,6 +17,8 @@ import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
 import { fileToolDiff } from './fileToolDiff.ts'
 import { Icon } from './icons.tsx'
 import { compactByteCount } from './byteCount.ts'
+import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
+import { isSubagentTool } from './subagents.ts'
 
 const noSubscription = () => () => {}
 
@@ -771,6 +773,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   onQuestionAnswer,
   outputLoader,
   questionAction = null,
+  subagentLinks = null,
 }: {
   tools: ToolExecution[]
   presentedQuestionIds?: ReadonlySet<string>
@@ -781,6 +784,8 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   /** Reads output of rows listed without it; stable for the conversation's lifetime. */
   outputLoader?: ContentLoader<ToolOutput> | null
   questionAction?: QuestionAction | null
+  /** "Open subagent" for the group's succeeded subagent controls (a parent transcript only). */
+  subagentLinks?: SubagentLinks | null
 }) {
   const questions = tools.filter((tool): tool is ToolExecution & {
     question: NonNullable<ToolExecution['question']>
@@ -818,6 +823,11 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
               {regularTools.map((tool) => <ToolBubble key={tool.id} tool={tool} groupOpen={open} outputLoader={outputLoader} />)}
             </div>
           </details>
+          {/* Outside the collapsible rows, so a collapsed group still offers its children. */}
+          {subagentLinks && regularTools.some(isLinkedSubagentTool) && <div className="subagent-links">
+            {regularTools.filter(isLinkedSubagentTool).map(tool => <SubagentLink key={tool.id} label={subagentLinkLabel(tool.providerToolName)}
+              links={subagentLinks} selector={{ toolExecutionId: tool.id }} />)}
+          </div>}
         </article>
       )}
       {questions.map((tool) => (
@@ -834,6 +844,10 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
     </Fragment>
   )
 })
+
+const isLinkedSubagentTool = (tool: ToolExecution) => tool.status === 'succeeded' && isSubagentTool(tool.providerToolName)
+const subagentLinkLabel = (name: string | null) => name === 'subagent_create' ? 'Open subagent'
+  : name === 'subagent_wait' ? 'Open awaited subagents' : name === 'subagent_cancel' ? 'Open cancelled subagent' : 'Open checked subagents'
 
 export function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolCallStart[] }) {
   const requests = `${toolCalls.length} tool request${toolCalls.length === 1 ? '' : 's'}`

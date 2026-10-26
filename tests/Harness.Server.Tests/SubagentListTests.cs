@@ -233,3 +233,66 @@ public sealed partial class SubagentStoreTests
         }
     }
 }
+
+public sealed partial class SubagentStoreTests
+{
+    [PostgreSqlFact]
+    public async Task TranscriptRowsLinkTheChildrenTheyReferToAtAnyStatus()
+    {
+        await WithStore(async f =>
+        {
+            var running = await f.Create();
+            var creation = (Guid)(await f.Scalar("SELECT creation_tool_id FROM subagent_tasks WHERE id=@child", ("child", running.Id)))!;
+            var finished = await f.Create();
+            await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@child", ("child", running.Id));
+            await f.Finish(finished, "succeeded", "Report.");
+            await f.Store.SettleAsync(finished.Id, f.Token);
+
+            var status = await f.ProviderTool(SubagentTools.StatusName);
+            await f.Store.StatusAsync(f.Parent, status, finished.Id, f.Token);
+            var listing = await f.ProviderTool(SubagentTools.StatusName);
+            await f.Store.StatusAsync(f.Parent, listing, null, f.Token);
+            var wait = await f.ProviderTool(SubagentTools.WaitName);
+            await f.Store.WaitAsync(f.Parent, wait, f.Token);
+
+            async Task<Guid[]> Linked(Guid? subagent = null, Guid? tool = null, Guid? owner = null) =>
+                (await f.Store.ReadLinkedAsync(owner ?? f.Parent.OwnerUserId, f.Parent.ConversationId, subagent, tool, f.Token))!
+                    .Select(item => item.Id).ToArray();
+            Assert.Equal([running.Id], await Linked(tool: creation));
+            Assert.Equal([finished.Id], await Linked(tool: status));
+            Assert.Equal([finished.Id, running.Id], await Linked(tool: listing));
+            Assert.Equal([running.Id], await Linked(tool: wait));
+            var report = (await f.Store.ReadLinkedAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, finished.Id, null, f.Token))!;
+            Assert.Equal("completed", Assert.Single(report).Status);
+            Assert.Equal(finished.Conversation, report[0].ConversationId);
+
+            // A cancellation receipt names its child; rows that are no subagent control link nothing.
+            var cancel = await f.ProviderTool(SubagentTools.CancelName);
+            await f.Store.CancelAsync(f.Parent, cancel, running.Id, f.Token);
+            Assert.Equal([running.Id], await Linked(tool: cancel));
+            Assert.Empty(await Linked(tool: Guid.NewGuid()));
+            Assert.Empty(await Linked(subagent: Guid.NewGuid()));
+
+            // Owner scoping and the rewind mask.
+            Assert.Null(await f.Store.ReadLinkedAsync(Guid.NewGuid(), f.Parent.ConversationId, finished.Id, null, f.Token));
+            await f.Execute("UPDATE runs SET transcript_hidden_by=gen_random_uuid() WHERE id=@run");
+            Assert.Empty(await Linked(subagent: finished.Id));
+            Assert.Empty(await Linked(tool: creation));
+            await Assert.ThrowsAsync<ArgumentException>(() => f.Store.ReadLinkedAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, null, null, f.Token));
+        });
+    }
+
+    private sealed partial class Fixture
+    {
+        /// <summary>A running provider-issued tool row of the parent run, as the run loop records a subagent control.</summary>
+        internal async Task<Guid> ProviderTool(string name)
+        {
+            var id = await Tool(Parent);
+            await Execute("""
+                UPDATE tool_executions SET provider_turn_id=gen_random_uuid(),provider_tool_name=@name,provider_arguments_json='{}',command=@name
+                WHERE id=@tool;
+                """, ("tool", id), ("name", name));
+            return id;
+        }
+    }
+}

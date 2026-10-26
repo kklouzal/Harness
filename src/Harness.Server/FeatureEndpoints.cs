@@ -41,6 +41,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions", ListConversationToolExecutionsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions/output", ListToolOutputAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/subagents", ListLinkedSubagentsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs", ListExecJobsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}", GetExecJobAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}/cancel", CancelExecJobAsync);
@@ -876,7 +877,8 @@ internal static class FeatureEndpoints
               AND p.id=@provider AND p.owner_user_id=@owner
             RETURNING c.id, c.owner_user_id, c.agent_id, c.title,
                       c.provider_id, p.name, c.selected_model, c.reasoning_effort,
-                      (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = c.id)
+                      (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = c.id),
+                      (SELECT t.parent_conversation_id FROM subagent_tasks t WHERE t.child_conversation_id = c.id)
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
@@ -1078,9 +1080,10 @@ internal static class FeatureEndpoints
             );
 
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
-                   c.selected_model, c.reasoning_effort, cc.project_id
+                   c.selected_model, c.reasoning_effort, cc.project_id, t.parent_conversation_id
             FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
             LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
+            LEFT JOIN subagent_tasks t ON t.child_conversation_id = c.id
             WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id
               AND NOT EXISTS (
                   SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
@@ -1236,7 +1239,7 @@ internal static class FeatureEndpoints
             WHERE id = @agent_id AND owner_user_id = @owner_user_id
             RETURNING id, owner_user_id, agent_id, title, provider_id,
                 (SELECT name FROM providers WHERE providers.id=conversations.provider_id),
-                selected_model, reasoning_effort, NULL::uuid;
+                selected_model, reasoning_effort, NULL::uuid, NULL::uuid;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -1745,7 +1748,8 @@ internal static class FeatureEndpoints
             RETURNING id, owner_user_id, agent_id, title, provider_id,
                 (SELECT name FROM providers WHERE providers.id=conversations.provider_id),
                 selected_model, reasoning_effort,
-                (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = conversations.id);
+                (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = conversations.id),
+                (SELECT t.parent_conversation_id FROM subagent_tasks t WHERE t.child_conversation_id = conversations.id);
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -2333,6 +2337,31 @@ internal static class FeatureEndpoints
         return Results.Ok(outputs);
     }
 
+    // The children a parent transcript row refers to (SubagentStore.ReadLinkedAsync); the live list is in the snapshot.
+    private static async Task<IResult> ListLinkedSubagentsAsync(
+        Guid conversationId,
+        HttpContext context,
+        CurrentIdentity currentIdentity,
+        SubagentStore subagents,
+        CancellationToken cancellationToken)
+    {
+        var query = context.Request.Query;
+        static Guid? Selector(Microsoft.Extensions.Primitives.StringValues values, out bool valid)
+        {
+            valid = values.Count <= 1;
+            if (values.Count != 1) return null;
+            valid = Guid.TryParse(values.ToString(), out var id);
+            return valid ? id : null;
+        }
+        var subagentId = Selector(query["subagentId"], out var subagentValid);
+        var toolExecutionId = Selector(query["toolExecutionId"], out var toolValid);
+        if (!subagentValid || !toolValid || subagentId is null == toolExecutionId is null
+            || query.Keys.Any(key => key is not ("subagentId" or "toolExecutionId")))
+            return Invalid("Give exactly one of subagentId or toolExecutionId as a UUID.");
+        var items = await subagents.ReadLinkedAsync(currentIdentity.User.Id, conversationId, subagentId, toolExecutionId, cancellationToken);
+        return items is null ? Results.NotFound() : Results.Ok(new { items });
+    }
+
     private static async Task<IResult> CancelRunAsync(
         Guid runId,
         IConfiguration configuration,
@@ -2698,17 +2727,21 @@ internal static class FeatureEndpoints
     /// <summary>
     /// A conversation as every conversation endpoint returns it. <paramref name="ProjectId"/> names the
     /// coding project of a coding conversation (its <c>coding_conversations</c> row, fixed at creation)
-    /// and is null for an ordinary conversation; the web's Conversation and Coding modes are split by it.
+    /// and is null for an ordinary conversation; the web's Chat and Coding modes are split by it.
+    /// <c>ParentConversationId</c> is the delegating conversation of a subagent child (its <c>subagent_tasks</c>
+    /// row, fixed at creation) and null otherwise; the web shows a child only inside its parent.
     /// </summary>
     internal sealed record ConversationResponse(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
-        Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort, Guid? ProjectId);
+        Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort, Guid? ProjectId,
+        Guid? ParentConversationId);
 
-    /// <summary>Reads the nine conversation columns, in <see cref="ConversationResponse"/> order.</summary>
+    /// <summary>Reads the ten conversation columns, in <see cref="ConversationResponse"/> order.</summary>
     internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
         reader.GetGuid(4), reader.GetString(5), reader.GetString(6),
-        reader.IsDBNull(7) ? null : reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetGuid(8));
+        reader.IsDBNull(7) ? null : reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetGuid(8),
+        reader.IsDBNull(9) ? null : reader.GetGuid(9));
 
     internal sealed record TurnResponse(MessageResponse Message, RunResponse Run);
 

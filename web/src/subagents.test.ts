@@ -3,8 +3,8 @@ import test from 'node:test'
 import { isConversationState } from './appState.ts'
 import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
-  MAX_LISTED_SUBAGENTS, isActiveSubagent, isSubagentList, mainStatus, subagentRateLabel, subagentStatusDescription,
-  subagentStatusLabel, type Subagent,
+  MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isSubagentList, isSubagentTool, mainStatus,
+  subagentConversationTitle, subagentRateLabel, subagentReportIds, subagentStatusDescription, subagentStatusLabel, type Subagent,
 } from './subagents.ts'
 
 const parent = 'conversation-a'
@@ -86,4 +86,29 @@ test('the live tail activity text is shown only when nothing more specific is', 
     /^Processing input · 50 \/ 100 tokens/)
   assert.equal(providerActivityText({ activeRun: running, goalAnalysisActive: false, otherActivityVisible: false,
     providerProgress: { ...progress, runId: 'run-0' } }), 'Waiting for provider output…')
+})
+
+test('transcript links: the lookup decodes any number of children, reports name their delegations', () => {
+  assert.deepEqual(decodeLinkedSubagents({ items: [] }, parent), [])
+  assert.deepEqual(decodeLinkedSubagents({ items: [subagent({ status: 'completed', completedAt: '2026-10-26T09:05:00Z' })] }, parent).map(item => item.id), ['task-1'])
+  for (const invalid of [null, { items: null }, { items: [subagent({ conversationId: parent })] }, { items: [subagent(), subagent()] }])
+    assert.throws(() => decodeLinkedSubagents(invalid, parent), /invalid response/)
+  const first = '1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b', second = '6ec0bd7f-11c0-43da-975e-2a8ad9ebae0b'
+  const report = (id: string) => `[Harness subagent result]\nSubagent: ${id}\nStatus: succeeded\n\nDone.`
+  assert.deepEqual(subagentReportIds(report(first)), [first])
+  assert.deepEqual(subagentReportIds(`${report(first)}\n\n${report(second.toUpperCase())}\n${report(first)}`), [first, second])
+  assert.deepEqual(subagentReportIds('Subagent: ' + first), [], 'only the Harness report header names a delegation')
+  assert.equal(isSubagentTool('subagent_wait'), true)
+  assert.equal(isSubagentTool('exec'), false)
+  assert.equal(isSubagentTool(null), false)
+})
+
+test('a child shown outside the list takes its title from its conversation and its status from its run', () => {
+  assert.equal(subagentConversationTitle('[Subagent] Parser audit'), 'Parser audit')
+  assert.equal(subagentConversationTitle('Renamed'), 'Renamed')
+  assert.equal(childRunStatus(null, false), null)
+  assert.equal(childRunStatus({ id: 'r', status: 'running' }, false), 'running')
+  assert.equal(childRunStatus({ id: 'r', status: 'succeeded' }, false), 'completed')
+  assert.equal(childRunStatus({ id: 'r', status: 'succeeded' }, true), 'waiting')
+  assert.equal(childRunStatus({ id: 'r', status: 'cancelled' }, false), 'cancelled')
 })

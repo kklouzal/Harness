@@ -319,16 +319,16 @@ export function transitionConversationDeletion(
   return { confirmation: selection, shouldDelete: false }
 }
 
-/** The conversation shown after deleting the shown one: its neighbour in the Conversation rail
+/** The conversation shown after deleting the shown one: its neighbour in the Chat rail
  * (ordinary conversations only); none for a coding conversation, so Coding mode shows its empty
  * state rather than a conversation of the other mode. */
 export function adjacentConversationIdAfterDelete(
-  conversations: readonly { id: string; projectId: string | null }[],
+  conversations: readonly { id: string; projectId: string | null; parentConversationId?: string | null }[],
   deletedConversationId: string,
 ): string | null {
   const deleted = conversations.find(({ id }) => id === deletedConversationId)
   if (!deleted || deleted.projectId !== null) return null
-  const listed = conversations.filter(({ projectId }) => projectId === null)
+  const listed = conversations.filter(({ projectId, parentConversationId }) => projectId === null && !parentConversationId)
   const deletedIndex = listed.indexOf(deleted)
   return listed[deletedIndex + 1]?.id ?? listed[deletedIndex - 1]?.id ?? null
 }

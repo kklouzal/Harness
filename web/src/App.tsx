@@ -43,6 +43,7 @@ import { api } from './appApi.ts'
 import {
   acceptsNavigationTarget,
   conversationMode,
+  subagentNavigation,
   defaultModeConversationId,
   modeSwitchStep,
   otherChatMode,
@@ -550,31 +551,38 @@ export function App() {
           conversationListGenerationRef.current,
         )
         if (matchingPendingLoad) pendingUnsentNavigationRef.current = null
-        const routed = route ? items.find((conversation) => conversation.id === route.conversationId) : undefined
-        const target = routed && matchingPendingLoad && acceptsNavigationTarget(routed, pendingRequest.mode) ? routed : null
+        // A subagent child is shown inside its parent (subagentNavigation), in the parent's mode.
+        const shown = (conversation: Conversation | undefined) => conversation ? subagentNavigation(items, conversation) : null
+        const routed = route ? shown(items.find((conversation) => conversation.id === route.conversationId)) : null
+        const target = routed && matchingPendingLoad && acceptsNavigationTarget(routed.conversation, pendingRequest.mode) ? routed : null
         const initialRoute = initialNotificationRouteRef.current
         const initialTarget = initialRoute?.agentId === selectedAgentId
-          ? items.find((conversation) => conversation.id === initialRoute.conversationId)
+          ? shown(items.find((conversation) => conversation.id === initialRoute.conversationId))
           : null
         const restored = initialWorkspaceNavigationRef.current
         const restoredConversationId = restored?.agentId === selectedAgentId ? restored.conversationId : null
         if (restored?.agentId === selectedAgentId) restored.conversationId = null
         // A restored conversation reopens only in the mode it was saved under.
-        const restoredTarget = restoredConversationId
-          ? items.find((conversation) => conversation.id === restoredConversationId
-            && conversationMode(conversation) === chatModeRef.current) ?? null
-          : null
+        const restoredNavigation = restoredConversationId
+          ? shown(items.find((conversation) => conversation.id === restoredConversationId)) : null
+        const restoredTarget = restoredNavigation && conversationMode(restoredNavigation.conversation) === chatModeRef.current
+          ? restoredNavigation : null
+        const showTarget = (navigation: NonNullable<ReturnType<typeof shown>>) => {
+          setSelectedConversationId(navigation.conversation.id)
+          if (navigation.subagentConversationId)
+            chatRef.current?.showSubagent(navigation.conversation.id, navigation.subagentConversationId)
+        }
         // A linked or navigated-to conversation carries the UI into its own mode.
         if (initialTarget) {
           initialNotificationRouteRef.current = null
           window.history.replaceState(null, '', window.location.pathname + window.location.hash)
-          setChatMode(conversationMode(initialTarget))
-          setSelectedConversationId(initialTarget.id)
+          setChatMode(conversationMode(initialTarget.conversation))
+          showTarget(initialTarget)
         } else if (target) {
-          setChatMode(conversationMode(target))
-          setSelectedConversationId(target.id)
+          setChatMode(conversationMode(target.conversation))
+          showTarget(target)
         } else if (restoredTarget) {
-          setSelectedConversationId(restoredTarget.id)
+          showTarget(restoredTarget)
         } else if (!matchingPendingLoad) {
           setSelectedConversationId(defaultModeConversationId(items, chatModeRef.current))
         }
@@ -600,8 +608,11 @@ export function App() {
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
     const conversation = conversationsRef.current.find((item) => item.id === conversationId)
-    if (conversation) setChatMode(conversationMode(conversation))
-    setSelectedConversationId(conversationId)
+    const navigation = conversation ? subagentNavigation(conversationsRef.current, conversation) : null
+    if (conversation && !navigation) return
+    if (navigation) setChatMode(conversationMode(navigation.conversation))
+    setSelectedConversationId(navigation?.conversation.id ?? conversationId)
+    if (navigation?.subagentConversationId) chatRef.current?.showSubagent(navigation.conversation.id, navigation.subagentConversationId)
   }
 
   /** The Chat page mode switch: the left mode keeps its selection (recorded as it settled) and the

@@ -209,6 +209,8 @@ export type Conversation = {
   reasoningEffort: string | null
   /** The coding project of a coding conversation (Coding mode); null for an ordinary conversation (Chat mode). */
   projectId: string | null
+  /** The delegating conversation of a subagent child, which is shown only inside it (SubagentViews.tsx); null otherwise. */
+  parentConversationId: string | null
 }
 
 /** Canonical context choices for one owned conversation, read independently

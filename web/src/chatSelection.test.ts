@@ -6,6 +6,7 @@ import {
   defaultModeConversationId,
   modeSwitchStep,
   otherChatMode,
+  subagentNavigation,
   recordShownSelection,
   restoredModeSelections,
   type ChatModeSelections,
@@ -91,4 +92,16 @@ test('a restored snapshot seeds both modes, and an older one only its own mode',
   assert.deepEqual(restoredModeSelections({ chatMode: 'conversation', agentId: 'a', conversationId: 'plain', otherModeSelection: null }),
     { conversation: { agentId: 'a', conversationId: 'plain' }, coding: null })
   assert.deepEqual(restoredModeSelections({ chatMode: 'conversation', agentId: null, conversationId: null, otherModeSelection: null }), none)
+})
+
+test('a subagent child is never a default and opens inside its parent, in the parent’s mode', () => {
+  const parent = { id: 'parent', projectId: 'project-1', parentConversationId: null }
+  const child = { id: 'child', projectId: null, parentConversationId: 'parent' }
+  const ordinary = { id: 'ordinary', projectId: null, parentConversationId: null }
+  assert.equal(defaultModeConversationId([child, ordinary], 'conversation'), 'ordinary')
+  assert.equal(defaultModeConversationId([child], 'conversation'), null)
+  assert.deepEqual(subagentNavigation([parent, child], child), { conversation: parent, subagentConversationId: 'child' })
+  assert.equal(conversationMode(subagentNavigation([parent, child], child)!.conversation), 'coding')
+  assert.deepEqual(subagentNavigation([parent, ordinary], ordinary), { conversation: ordinary, subagentConversationId: null })
+  assert.equal(subagentNavigation([child], child), null, 'no parent listed: nothing to open')
 })

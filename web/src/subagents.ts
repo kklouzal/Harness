@@ -87,3 +87,35 @@ export function subagentStatusDescription(status: MainStatus, main: boolean): st
 
 /** The entry's rate: the latest provider call's derived output phase average, or an em dash when unknown. */
 export const subagentRateLabel = (rate: number | null | undefined): string => rate == null ? '—' : tokensPerSecondLabel(rate)
+
+/** The children one transcript row refers to (GET /api/conversations/{id}/subagents): any status, newest first. */
+export function decodeLinkedSubagents(value: unknown, parentConversationId: string): Subagent[] {
+  if (!isRecord(value) || !Array.isArray(value.items) || value.items.length > MAX_LISTED_SUBAGENTS
+    || !value.items.every(item => isSubagent(item, parentConversationId))
+    || new Set((value.items as Subagent[]).map(item => item.id)).size !== value.items.length)
+    throw new Error('The subagent lookup returned an invalid response.')
+  return value.items as Subagent[]
+}
+
+/** The subagent controls whose succeeded rows refer to children (SubagentStore.ReadLinkedAsync). */
+export const subagentToolNames = ['subagent_create', 'subagent_status', 'subagent_cancel', 'subagent_wait'] as const
+export const isSubagentTool = (name: string | null): name is typeof subagentToolNames[number] => isOneOf(subagentToolNames, name)
+
+/** The delegations whose reports a parent message carries: Harness writes each as
+ * "[Harness subagent result]\nSubagent: <id>" (SubagentStore.ReconcileAsync); several can share a wake turn. */
+export function subagentReportIds(content: string): string[] {
+  const ids = [...content.matchAll(/\[Harness subagent result\]\r?\nSubagent: ([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi)]
+    .map(match => match[1]!.toLowerCase())
+  return [...new Set(ids)]
+}
+
+/** A child conversation's title without the "[Subagent] " prefix its creation gives it. */
+export const subagentConversationTitle = (title: string): string => title.replace(/^\[Subagent\] /, '')
+
+/** A child's status from its own run when the parent no longer lists it: the run's outcome, waiting when it
+ * ended by asking the parent a question (its last succeeded tool is a projected question). */
+export function childRunStatus(run: Pick<Run, 'id' | 'status'> | null, askedQuestion: boolean): SubagentStatus | null {
+  if (!run) return null
+  if (run.status === 'succeeded') return askedQuestion ? 'waiting' : 'completed'
+  return run.status
+}

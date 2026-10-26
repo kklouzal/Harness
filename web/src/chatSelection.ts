@@ -5,7 +5,7 @@ import type { ChatMode, ChatSelection } from './workspaceNavigation.ts'
 // the shown conversation always belongs to the shown mode, and switching modes restores the
 // other mode's last selection or that mode's empty state.
 
-type ModeConversation = { id: string; projectId: string | null }
+type ModeConversation = { id: string; projectId: string | null; parentConversationId?: string | null }
 
 /** Each mode's last settled selection; null until the mode has shown one. */
 export type ChatModeSelections = Readonly<Record<ChatMode, ChatSelection | null>>
@@ -23,7 +23,17 @@ export function otherChatMode(mode: ChatMode): ChatMode {
  * whose conversations are chosen in their project. */
 export function defaultModeConversationId(conversations: readonly ModeConversation[], mode: ChatMode): string | null {
   if (mode === 'coding') return null
-  return conversations.find((conversation) => conversationMode(conversation) === 'conversation')?.id ?? null
+  return conversations.find((conversation) => conversationMode(conversation) === 'conversation'
+    && !conversation.parentConversationId)?.id ?? null
+}
+
+/** A subagent child is shown only inside its parent: navigating to it (a link, notification or restored selection)
+ * opens the parent, in the parent's mode, with the child shown. Null when the parent is not listed. */
+export function subagentNavigation<T extends ModeConversation>(conversations: readonly T[], target: T):
+  { conversation: T; subagentConversationId: string | null } | null {
+  if (!target.parentConversationId) return { conversation: target, subagentConversationId: null }
+  const parent = conversations.find((conversation) => conversation.id === target.parentConversationId)
+  return parent && !parent.parentConversationId ? { conversation: parent, subagentConversationId: target.id } : null
 }
 
 /** Both modes' selections from a restored navigation snapshot (validated when they are shown). */

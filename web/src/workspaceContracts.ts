@@ -39,12 +39,15 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
       || !text(value.providerName) || !text(value.selectedModel)
       || !(value.reasoningEffort === null || text(value.reasoningEffort))
       // Required: a missing project would file a coding conversation under Chat mode.
-      || !(value.projectId === null || id(value.projectId)))
+      || !(value.projectId === null || id(value.projectId))
+      // Required: a missing parent would list a subagent child in the rail. A child never has a project.
+      || !(value.parentConversationId === null || id(value.parentConversationId) && value.parentConversationId !== value.id
+        && value.projectId === null))
     throw new Error('Conversation data is invalid.')
   return {
     id: value.id, ownerUserId: value.ownerUserId, agentId: value.agentId, title: value.title,
     providerId: value.providerId, providerName: value.providerName, selectedModel: value.selectedModel,
-    reasoningEffort: value.reasoningEffort, projectId: value.projectId,
+    reasoningEffort: value.reasoningEffort, projectId: value.projectId, parentConversationId: value.parentConversationId,
   }
 }
 

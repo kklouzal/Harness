@@ -42,9 +42,10 @@ const branch = (conversationId, projectId, agentId, title, slug, overrides = {})
 const checkpoint = (sequence, kind, runId, label, minutes, files = 1, insertions = 4, deletions = 1) => ({ id: uuid(100 + sequence),
   sequence, kind, runId, runSequence: runId ? sequence : null, label, commit: sha(String(sequence % 10)), filesChanged: files, insertions,
   deletions, omittedFiles: [], available: true, createdAt: stamp(minutes) })
-/** An agent-list conversation (GET /api/agents/{id}/conversations); a coding conversation names its project. */
-const conversation = (id, agentId, title, projectId = null) => ({ id, ownerUserId: 'fixture-user', agentId, title, providerId: 'provider-a',
-  providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId })
+/** An agent-list conversation (GET /api/agents/{id}/conversations); a coding conversation names its project, a
+ * subagent child its parent. */
+const conversation = (id, agentId, title, projectId = null, parentConversationId = null) => ({ id, ownerUserId: 'fixture-user', agentId, title,
+  providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId, parentConversationId })
 const patch = [
   ' README.md       | 3 ++-', ' src/codingApi.ts | 2 ++', ' old.txt         | 1 -', ' 3 files changed, 4 insertions(+), 2 deletions(-)', '',
   'diff --git a/README.md b/README.md', 'index 1111111..2222222 100644', '--- a/README.md', '+++ b/README.md', '@@ -1,3 +1,3 @@',
@@ -97,8 +98,8 @@ function fixture() {
     settlingRefusals: {}, settlingBodies: [],
     // Remote shares (GET .../storage `location`): state, reason and the stored SMB credential view, per project.
     shares: {},
-    /** Conversation -> its snapshot's subagent list (addSubagents). */
-    subagents: {},
+    /** Conversation -> its snapshot's subagent list (addSubagents); every child, and each tool row's linked children. */
+    subagents: {}, allSubagents: {}, subagentLinks: {},
   }
 }
 
@@ -174,12 +175,24 @@ const listed = (key, title, status, minutes, rate) => ({ id: subagentIds[key], c
   createdAt: stamp(minutes), startedAt: status === 'queued' ? null : stamp(minutes), completedAt: ['queued', 'running'].includes(status) ? null : stamp(minutes + 1),
   outputTokensPerSecond: rate, error: null })
 function addSubagents(state, conversationId, agentId) {
-  const parentRun = uuid(631)
+  const parentRun = uuid(631), creationTool = uuid(634)
+  // The parent delegated "Lexer tests" (its subagent_create row) and received its report as a wake turn's input.
   state.transcripts[conversationId] = {
-    messages: [{ id: uuid(632), conversationId, runId: parentRun, runSequence: 0, role: 'user', content: 'Audit the parser in parallel.', createdAt: stamp(20) }],
-    runs: [runOf(parentRun, conversationId, 'running', 20, 55.5)], toolExecutions: [] }
+    messages: [{ id: uuid(632), conversationId, runId: parentRun, runSequence: 0, role: 'user', content: 'Audit the parser in parallel.', createdAt: stamp(20) },
+      { id: uuid(635), conversationId, runId: null, runSequence: null, role: 'user',
+        content: `[Harness subagent result]\nSubagent: ${subagentIds.finished}\nStatus: succeeded\n\nAll lexer tests pass.`, createdAt: stamp(22) }],
+    runs: [runOf(parentRun, conversationId, 'running', 20, 55.5)],
+    toolExecutions: [{ id: creationTool, ownerUserId: 'fixture-user', agentId, conversationId, runId: parentRun, sequence: 1, runSequence: 1,
+      providerCallId: 'call-delegate', providerTurnId: uuid(636), providerToolName: 'subagent_create', command: 'subagent_create', status: 'succeeded',
+      stdout: '', stderr: '', error: null, exitCode: 0, requestedAt: stamp(21), startedAt: stamp(21), completedAt: stamp(21), question: null }] }
   state.subagents[conversationId] = { items: [listed('queued', 'Docs sweep', 'queued', 24, null),
     listed('running', 'Parser audit', 'running', 23, 42.3), listed('finished', 'Lexer tests', 'completed', 21, 61)], truncated: false }
+  // Every child, listed or not, for the transcript links (GET .../subagents); the agent list names each child's parent.
+  state.allSubagents[conversationId] = [...state.subagents[conversationId].items]
+  state.subagentLinks[creationTool] = [listed('finished', 'Lexer tests', 'completed', 21, 61)]
+  state.agentConversations[agentId].push(conversation(childConversations.running, agentId, '[Subagent] Parser audit', null, conversationId),
+    conversation(childConversations.finished, agentId, '[Subagent] Lexer tests', null, conversationId),
+    conversation(childConversations.queued, agentId, '[Subagent] Docs sweep', null, conversationId))
   const child = childConversations.running, childRun = subagentIds.running
   state.transcripts[child] = {
     messages: [{ id: uuid(641), conversationId: child, runId: childRun, runSequence: 0, role: 'user',
@@ -540,6 +553,11 @@ async function route(state, request) {
     }
     if (['compactions', 'exec-jobs', 'attachments'].includes(tail)) return json([])
     if (tail === 'reasoning-messages') return json([])
+    if (tail === 'subagents') {
+      const tool = url.searchParams.get('toolExecutionId'), subagent = url.searchParams.get('subagentId')
+      if ((tool === null) === (subagent === null)) return json({ error: 'Give exactly one selector.' }, 400)
+      return json({ items: tool !== null ? state.subagentLinks[tool] ?? [] : (state.allSubagents[id] ?? []).filter(item => item.id === subagent) })
+    }
     if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
     if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
       candidateMessageTokens: 0, availableTokens: 262044 })
@@ -552,7 +570,7 @@ async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: (error.stack ?? String(error)).split('\n').slice(0, 6).join(' | ') }) }
 }
 
-async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', forcedColors = 'none', setup = null } = {}) {
+async function open({ viewport = { width: 1440, height: 900 }, navigation = null, colorScheme = 'dark', forcedColors = 'none', setup = null, search = '' } = {}) {
   const state = fixture()
   setup?.(state)
   const context = await browser.newContext({ viewport, locale: 'en-US', colorScheme, forcedColors, reducedMotion: 'reduce' })
@@ -576,7 +594,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
     state.errors.push(`unexpected API request: ${request.method()} ${url.pathname}${url.search}`)
     return handle.fulfill({ status: 404, json: { error: 'Outside the fixture' } }).catch(() => {})
   })
-  await page.goto(origin + '/#/chat')
+  await page.goto(origin + '/' + search + '#/chat')
   // The conversation's own stream (/api/conversations/{id}/events), not a terminal's under it.
   const emitState = async (conversationId, agentId) => {
     const match = `/conversations/${conversationId}/events`
@@ -1522,6 +1540,11 @@ try {
     await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
     await emitState(plain, agentA)
     const list = page.locator('.subagent-list')
+    await check('subagents: child conversations are not rows of the Chat rail', async () => {
+      const rail = page.locator('[data-view="chat"] .workspace-rail')
+      await rail.getByRole('button', { name: /Plain chat/ }).waitFor()
+      assert.equal(await rail.getByText(/\[Subagent\]|Parser audit|Lexer tests|Docs sweep/).count(), 0)
+    })
     await check('subagents: listed under the composer, Main first, with status and the latest call’s rate', async () => {
       await list.waitFor()
       assert.equal(await page.evaluate(() => {
@@ -1611,6 +1634,28 @@ try {
       await emitState(plain, agentA)
       await list.waitFor({ state: 'detached' })
     })
+    await check('subagents: Open subagent on its report and on its delegation row opens a finished child no longer listed', async () => {
+      const report = page.locator('.messages article[data-role="user"]', { hasText: '[Harness subagent result]' })
+      await report.getByRole('button', { name: 'Open subagent' }).click()
+      const banner = page.getByRole('region', { name: 'Subagent view' })
+      await banner.waitFor()
+      assert.match(await banner.textContent(), /Viewing subagent:\s*Lexer testsCompleted/)
+      assert.equal(await page.locator('.message-form').count(), 0)
+      await subagentEvents(page, childConversations.finished)
+      // The list returns with Main only; no entry is current for a child it no longer lists.
+      assert.deepEqual(await page.locator('.subagent-entry').evaluateAll(items => items.map(item => [item.textContent.slice(0, 4), item.getAttribute('aria-current')])), [['Main', null]])
+      await banner.getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('.message-form').waitFor()
+      // From the keyboard, on the delegation's tool row (outside its collapsed details).
+      const link = page.locator('.messages .tool-group .subagent-links').getByRole('button', { name: 'Open subagent' })
+      await link.focus()
+      await page.keyboard.press('Enter')
+      await page.getByRole('region', { name: 'Subagent view' }).getByText('Lexer tests').waitFor()
+      assert.ok(state.requests.some(item => item.path === `/api/conversations/${plain}/subagents` && item.search.includes('toolExecutionId=')))
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('.message-form').waitFor()
+      await shot('subagents-desktop-transcript-links')
+    })
     await check('subagents: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
@@ -1634,6 +1679,44 @@ try {
       await page.locator('.message-form').waitFor()
     })
     await check('subagents (coding): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+  {
+    const { context, page, state, emitState } = await open({ search: `?agent=${agentA}&conversation=${childConversations.running}`,
+      setup: s => addSubagents(s, plain, agentA) })
+    await check('subagents: a link to a child opens its parent with the child shown, in the parent’s mode', async () => {
+      await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+      const banner = page.getByRole('region', { name: 'Subagent view' })
+      await banner.getByText('Parser audit').waitFor()
+      assert.equal(await page.locator('.chat-mode-switch').getByRole('button', { name: 'Chat', exact: true }).getAttribute('aria-pressed'), 'true')
+      await subagentEvents(page, childConversations.running)
+      await emitState(childConversations.running, agentA)
+      await banner.getByText('Running').waitFor()
+      assert.equal(await page.locator('.message-form').count(), 0)
+      await emitState(plain, agentA)
+      assert.equal(await entry(page, 'Parser audit').getAttribute('aria-current'), 'true')
+      assert.equal(await page.locator('[data-view="chat"] .workspace-rail').getByText(/\[Subagent\]/).count(), 0)
+      await banner.getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('.message-form').waitFor()
+    })
+    await check('subagents (link): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+  {
+    const { context, page, state, emitState } = await open({ navigation: { ...coding, conversationId: childConversations.finished },
+      setup: s => addSubagents(s, c1, agentA) })
+    await check('subagents (coding): a restored child opens inside its coding parent; neither rail lists children', async () => {
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await page.getByRole('region', { name: 'Subagent view' }).getByText('Lexer tests').waitFor()
+      await emitState(c1, agentA)
+      await page.locator('.coding-bar').getByText('harness/add-the-coding-ui-1000').waitFor()
+      const rail = page.locator('[data-view="chat"] .workspace-rail')
+      assert.equal(await rail.getByText(/\[Subagent\]/).count(), 0, 'Projects rail')
+      await rail.getByRole('group', { name: 'Chat page mode' }).getByRole('button', { name: 'Chat', exact: true }).click()
+      await rail.getByRole('button', { name: /Plain chat/ }).waitFor()
+      assert.equal(await rail.getByText(/\[Subagent\]|Parser audit|Lexer tests|Docs sweep/).count(), 0, 'Chat rail')
+    })
+    await check('subagents (restored): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
   for (const width of [390, 320]) {

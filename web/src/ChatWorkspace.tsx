@@ -178,8 +178,9 @@ import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } fr
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
 import { LazyView } from './ViewLoading.tsx'
-import { SubagentBanner, SubagentList, SubagentReadOnlyNote, SubagentTranscript } from './SubagentViews.tsx'
-import { mainStatus, type Subagent, type SubagentList as ListedSubagents } from './subagents.ts'
+import { SubagentList, SubagentReadOnlyNote, SubagentTranscript } from './SubagentViews.tsx'
+import type { SubagentLinks } from './SubagentLink.tsx'
+import { decodeLinkedSubagents, mainStatus, subagentConversationTitle, type Subagent, type SubagentList as ListedSubagents } from './subagents.ts'
 import { Icon } from './icons.tsx'
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
@@ -204,6 +205,8 @@ const INVALID_SNAPSHOT_BACKOFF_MS = 2_000
 export type ChatWorkspaceHandle = {
   reloadConversation(): void
   resetConversationState(): void
+  /** Shows a subagent child inside its parent, the conversation being (or about to be) selected. */
+  showSubagent(parentConversationId: string, conversationId: string): void
   setContextEstimate(value: null): void
   /** Called only for a successful complete directory receipt, never empty UI state. */
   confirmConversationDirectory(agentId: string, conversations: readonly { id: string }[]): void
@@ -453,7 +456,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [codingSnapshot, setCodingSnapshot] = useState<{ conversationId: string; value: CodingSnapshot } | null>(null)
   // The snapshot's subagent list, and the child whose transcript replaces the conversation's (Main when null).
   const [subagentSnapshot, setSubagentSnapshot] = useState<{ conversationId: string; value: ListedSubagents } | null>(null)
-  const [viewedSubagent, setViewedSubagent] = useState<{ parentConversationId: string; subagent: Subagent } | null>(null)
+  // The listed or looked-up child when known; a navigation to a child knows only its conversation.
+  const [viewedSubagent, setViewedSubagent] = useState<{ parentConversationId: string; conversationId: string; subagent: Subagent | null } | null>(null)
   const [codingDialog, setCodingDialog] = useState<CodingDialog | null>(null)
   const [codingNotice, setCodingNotice] = useState<{ tone: 'success' | 'warning'; text: string; details: string[] } | null>(null)
   const [codingInspector, setCodingInspector] = useState<{ open: boolean; tab: CodingInspectorTab }>(() => ({
@@ -462,8 +466,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
-  // Chat mode lists only ordinary conversations; coding ones are listed under their project.
-  const ordinaryConversations = useMemo(() => conversations.filter((conversation) => conversation.projectId === null), [conversations])
+  // Chat mode lists only ordinary conversations; coding ones are listed under their project, and subagent
+  // children only inside their parent (the subagent list and transcript links).
+  const ordinaryConversations = useMemo(() => conversations.filter((conversation) =>
+    conversation.projectId === null && conversation.parentConversationId === null), [conversations])
   // The transcript's agent is the conversation's own: across an agent switch the old
   // transcript is still rendered once before the conversation state resets.
   const conversationAgentName = selectedConversation
@@ -548,9 +554,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const visibleStagedAttachments = stagedOwnerRef.current === attachmentScope ? stagedAttachments : EMPTY_ATTACHMENTS
   const selectedCoding = codingSnapshot !== null && codingSnapshot.conversationId === selectedConversationId ? codingSnapshot.value : null
   const listedSubagents = subagentSnapshot !== null && subagentSnapshot.conversationId === selectedConversationId ? subagentSnapshot.value : null
-  // A shown child keeps its last listed state after the list drops it (the parent's next turn started).
-  const shownSubagent = viewedSubagent !== null && viewedSubagent.parentConversationId === selectedConversationId
-    ? listedSubagents?.items.find(item => item.id === viewedSubagent.subagent.id) ?? viewedSubagent.subagent : null
+  // A shown child keeps its last listed state after the list drops it (the parent's next turn started); one opened
+  // by a navigation or a transcript link may never have been listed, so its title falls back to its conversation's.
+  const shownSubagent = useMemo(() => {
+    if (viewedSubagent === null || viewedSubagent.parentConversationId !== selectedConversationId) return null
+    const details = listedSubagents?.items.find(item => item.conversationId === viewedSubagent.conversationId) ?? viewedSubagent.subagent
+    const conversation = conversations.find(item => item.id === viewedSubagent.conversationId)
+    return { conversationId: viewedSubagent.conversationId, status: details?.status ?? null, error: details?.error ?? null,
+      title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
+  }, [conversations, listedSubagents, selectedConversationId, viewedSubagent])
   const codingProjects = useCodingProjects(active && (chatMode === 'coding' || selectedCoding !== null))
   const codingProject = selectedCoding && codingProjects.projects?.status === 'loaded'
     ? codingProjects.projects.value.find(project => project.id === selectedCoding.projectId) ?? null : null
@@ -2759,6 +2771,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     confirmConversationDirectory: stableConfirmConversationDirectory,
     discardPendingAttachments: stableDiscardPendingAttachments,
     setContextEstimate: (value: null) => setContextEstimate(value),
+    showSubagent: (parentConversationId: string, conversationId: string) =>
+      setViewedSubagent({ parentConversationId, conversationId, subagent: null }),
   }), [stableReloadConversation, stableResetConversationState, stableConfirmConversationDirectory, stableDiscardPendingAttachments])
 
   // Identity-stable handlers keep the memoized rail, transcript, composer and
@@ -2914,10 +2928,26 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const subagentMain = useMemo(() => ({ status: mainSubagentStatus, rate: mainSubagentRate }), [mainSubagentRate, mainSubagentStatus])
   const selectSubagent = useStableCallback((subagent: Subagent | null) => {
     const conversationId = selectedConversationIdRef.current
-    setViewedSubagent(subagent && conversationId ? { parentConversationId: conversationId, subagent } : null)
+    setViewedSubagent(subagent && conversationId
+      ? { parentConversationId: conversationId, conversationId: subagent.conversationId, subagent } : null)
   })
   const showMain = useStableCallback(() => setViewedSubagent(null))
-  useEffect(() => { setViewedSubagent(null) }, [selectedConversationId])
+  // Another conversation shows its Main, unless the child was opened for that conversation (showSubagent).
+  useEffect(() => { setViewedSubagent(current => current?.parentConversationId === selectedConversationId ? current : null) },
+    [selectedConversationId])
+  // The parent transcript's "Open subagent" links: the children one row refers to, read when chosen.
+  const subagentLinks = useMemo((): SubagentLinks | null => {
+    if (!selectedConversationId) return null
+    const parent = selectedConversationId
+    const read = (query: string) => api<unknown>(`/api/conversations/${encodeURIComponent(parent)}/subagents?${query}`)
+      .then(value => decodeLinkedSubagents(value, parent))
+    return {
+      resolve: async (selector) => 'toolExecutionId' in selector
+        ? read(`toolExecutionId=${encodeURIComponent(selector.toolExecutionId)}`)
+        : (await Promise.all(selector.subagentIds.map(id => read(`subagentId=${encodeURIComponent(id)}`)))).flat(),
+      open: (subagent) => { if (selectedConversationIdRef.current === parent) selectSubagent(subagent) },
+    }
+  }, [selectSubagent, selectedConversationId, selectedConversationIdRef])
   const settingsProject = codingDialog?.kind === 'settings' && codingProjects.projects?.status === 'loaded'
     ? codingProjects.projects.value.find(project => project.id === codingDialog.projectId) ?? null : null
 
@@ -3125,9 +3155,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             {conciseLatestRunStatus}
           </p>
         )}
-        {shownSubagent && <SubagentBanner back={showMain} coding={selectedCoding !== null} subagent={shownSubagent} />}
-        {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName}
-          conversationId={shownSubagent.conversationId} expandReasoningBlocks={expandReasoningBlocks} key={shownSubagent.conversationId} />
+        {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
+          coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
+          expandReasoningBlocks={expandReasoningBlocks} key={shownSubagent.conversationId} />
         : <div
           className="messages"
           onScroll={chatHistory.onScroll}
@@ -3170,6 +3200,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               reasoningContent={reasoningContent}
               rows={chatHistory.rows}
               runs={runs}
+              subagentLinks={subagentLinks}
               toolOutput={toolOutput}
             />
             <ChatLiveTail
@@ -3251,7 +3282,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           uploadingAttachments={uploadingAttachments}
         />}
         {selectedConversation && (listedSubagents || shownSubagent) && <SubagentList main={subagentMain}
-          select={selectSubagent} selectedId={shownSubagent?.id ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
+          select={selectSubagent} selectedConversationId={shownSubagent?.conversationId ?? null} subagents={listedSubagents?.items ?? EMPTY_SUBAGENTS}
           truncated={listedSubagents?.truncated ?? false} />}
         {pendingUploadView && <section className="attachment-controls" aria-label="Pending file uploads" tabIndex={0}
           style={{ minWidth: 0, maxHeight: '45dvh', overflow: 'auto', flexShrink: 0 }}>
