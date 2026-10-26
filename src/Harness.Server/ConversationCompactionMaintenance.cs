@@ -148,7 +148,8 @@ internal sealed class ConversationCompactionMaintenance(
                 _connectionString, ownerUserId, conversationId, loaded.ScopeId, "conversation", cancellationToken);
             var configurationSnapshot = await CompactionPublicationGuard.ConfigurationAsync(
                 _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken);
-            var effectiveTools = HarnessToolCatalog.ForConversation(loaded.IsSubagent, configurationSnapshot.CloakBound);
+            var effectiveTools = HarnessToolCatalog.ForConversation(loaded.IsSubagent, configurationSnapshot.CloakBound,
+                await CodingStore.IsCodingConversationAsync(_connectionString, conversationId, cancellationToken));
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
             var goalFrames = GoalGuidance.Retained(loaded.GoalState, contextProvider,
@@ -644,6 +645,7 @@ internal sealed class ConversationCompactionMaintenance(
         await using var ownedTransaction = transaction is null
             ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken) : null;
         var snapshot = transaction ?? ownedTransaction;
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, snapshot, conversationId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, snapshot);
         command.Parameters.Add("run_id", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
@@ -658,8 +660,7 @@ internal sealed class ConversationCompactionMaintenance(
         var effort = reader.IsDBNull(16) ? null : reader.GetString(16);
         var agentId = reader.GetGuid(17);
         var evidenceEpoch = reader.GetInt64(18);
-        var systemPrompt = reader.GetString(0);
-        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
         var active = ActiveConversationCompaction.Read(reader, 1);
         var compactedAt = reader.IsDBNull(13) ? (DateTime?)null : reader.GetDateTime(13);
         GoalLedgerProjection? goalLedger = null;

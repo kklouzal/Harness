@@ -183,10 +183,13 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
 {
     internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false);
 
+    // Set once the run resolved a coding worktree root (it does not change during a run).
+    internal bool Coding { get; set; }
+
     internal async Task<bool> RefreshAsync(CancellationToken cancellationToken)
     {
         var bound = cloak is not null && await cloak.IsBoundAsync(ownerUserId, conversationId, cancellationToken);
-        var next = HarnessToolCatalog.ForConversation(isSubagent, bound);
+        var next = HarnessToolCatalog.ForConversation(isSubagent, bound, Coding);
         var changed = !ReferenceEquals(Tools, next);
         Tools = next;
         return changed;
@@ -198,7 +201,8 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     internal static async Task<IReadOnlyList<HarnessToolDefinition>> ResolveAsync(bool isSubagent, string connectionString,
         Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         HarnessToolCatalog.ForConversation(isSubagent,
-            (await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken)).Count > 0);
+            (await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken)).Count > 0,
+            await CodingStore.IsCodingConversationAsync(connectionString, conversationId, cancellationToken));
 }
 
 internal sealed class ConversationRuntimeSystemMessage(IProviderRuntimeSystemMessageCapability inner,

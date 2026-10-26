@@ -843,6 +843,7 @@ internal static class ConversationEvents
         await reader.DisposeAsync();
         var maintenanceFailures = await ConversationMaintenanceFailures.ReadAsync(
             connection, transaction, ownerUserId, conversationId, null, cancellationToken);
+        var coding = await CodingStateSnapshot.ReadAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         if (goalLedger is not null && goalScope is { } deliveryScope)
         {
             var delivery = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, deliveryScope, cancellationToken);
@@ -876,6 +877,7 @@ internal static class ConversationEvents
             conversationId, agentId, messages, reasoningMessages, runs, tools,
             execJobs, interactiveSessions, compactions, goalLedger,
             MaintenanceFailures: maintenanceFailures,
+            Coding: coding,
             InteractiveSessionsAvailable: listedInteractiveSessions is not null,
             Coverage: coverage);
     }
@@ -921,6 +923,9 @@ internal static class ConversationEvents
         IReadOnlyList<ConversationCompactionResponse> Compactions,
         GoalLedgerState? GoalLedger,
         IReadOnlyList<ConversationMaintenanceFailureResponse> MaintenanceFailures,
+        // Coding conversations only: branch, mode, checkpoint summary and open diagnostics (bounded).
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        CodingStateSnapshot.State? Coding,
         [property: System.Text.Json.Serialization.JsonIgnore]
         bool InteractiveSessionsAvailable,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]

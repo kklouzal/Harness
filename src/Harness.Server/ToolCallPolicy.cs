@@ -4,12 +4,14 @@ using System.Text.Json.Nodes;
 /// <param name="WorkspaceRoot">The execution root on the server (agent workspace, or a coding worktree).</param>
 /// <param name="ProjectId">The coding project, when the conversation codes in one; selects project-scope rules
 /// and the root's versioned <c>.harness/rules</c> file.</param>
+/// <param name="Mode">The coding mode the call runs in (fixed for a run; always Build for agent roots).</param>
 internal sealed record ToolPolicySubject(
     Guid OwnerUserId,
     Guid AgentId,
     Guid ConversationId,
     string WorkspaceRoot,
-    Guid? ProjectId = null);
+    Guid? ProjectId = null,
+    CodingMode Mode = CodingMode.Build);
 
 /// <summary>A path a tool call reads or writes, as the model supplied it.</summary>
 internal sealed record ToolPathAccess(string Path, PathAccess Access);

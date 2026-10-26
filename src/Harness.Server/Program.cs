@@ -30,7 +30,15 @@ builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 // The coding-projects store replaces this source; until then every
 // conversation executes in its agent workspace.
-builder.Services.AddSingleton<ICodingRootSource>(NoCodingRootSource.Instance);
+builder.Services.AddSingleton<CodingStore>();
+builder.Services.AddSingleton<ICodingRootSource>(sp => sp.GetRequiredService<CodingStore>());
+builder.Services.AddSingleton<IPendingConversationRewindSource>(sp => sp.GetRequiredService<CodingStore>());
+builder.Services.AddSingleton<CodingConversationGates>();
+builder.Services.AddSingleton<GitEngine>();
+builder.Services.AddSingleton<CodingService>();
+builder.Services.AddSingleton<CodingRunHooks>();
+builder.Services.AddSingleton<CodingMaintenance>();
+builder.Services.AddHostedService<CodingMaintenanceWorker>();
 builder.Services.AddSingleton<ExecutionRootResolver>();
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
@@ -148,6 +156,7 @@ builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
 // One command registry for web and channels. Feature modules add commands with
 // AddSingleton<ICommandModule, ...>(); the interpolation policy is the deny-rule seam.
 builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
+builder.Services.AddSingleton<ICommandModule, CodingCommands>();
 builder.Services.AddSingleton<ICommandInterpolationPolicy, ToolPolicyCommandInterpolationPolicy>();
 builder.Services.AddSingleton<CommandInterpolationRunner>();
 builder.Services.AddSingleton(sp => new CommandExecutionRoots(
@@ -208,6 +217,7 @@ builder.Services.AddSingleton<RunSteeringService>();
 builder.Services.AddSingleton<CronJobStore>();
 builder.Services.AddSingleton<DenyRuleStore>();
 builder.Services.AddSingleton(_ => BashParserLibrary.FromApplicationDirectory());
+builder.Services.AddSingleton<IToolCallPolicy, PlanModeToolPolicy>();
 builder.Services.AddSingleton<DenyRuleToolPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy>(sp => sp.GetRequiredService<DenyRuleToolPolicy>());
 builder.Services.AddSingleton<ToolCallPolicyChain>();
@@ -503,6 +513,7 @@ app.MapCronJobs();
 app.MapDenyRules();
 app.MapMemoryWiki();
 app.MapStorageGovernance();
+app.MapCoding();
 app.MapProviderAuthentication();
 app.MapCodexAuthenticationDiagnostics();
 app.MapChannelManagement();

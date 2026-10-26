@@ -1,0 +1,274 @@
+using System.Text.Json.Nodes;
+
+/// <summary>
+/// RunWorker's coding hook points (phase2-research §4): lazy worktree creation before the root
+/// is prepared, a per-run <see cref="CodingRunSession"/> for tool-group snapshots, the invariant
+/// guard and the git tools, and the turn commit at <c>CloseRunResourcesAsync</c>. Coding work
+/// never fails a run on git errors; only a missing worktree stops it (nothing may run elsewhere).
+/// </summary>
+internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHooks> logger)
+{
+    internal CodingService Service { get; } = service;
+
+    internal async Task EnsureWorktreeAsync(ExecutionRoot root, CancellationToken cancellationToken)
+    {
+        if (root.Kind != ExecutionRootKind.Worktree) return;
+        var branch = await Service.Store.GetBranchAsync(root.CodingConversationId!.Value, cancellationToken);
+        if (branch is { WorktreeState: "pending" }) await Service.EnsureWorktreeAsync(branch, cancellationToken);
+    }
+
+    internal async Task<CodingRunSession?> OpenAsync(RunWorker.RunClaim claim, ExecutionRoot root, CancellationToken cancellationToken)
+    {
+        if (root.Kind != ExecutionRootKind.Worktree) return null;
+        var branch = await Service.Store.GetBranchAsync(root.CodingConversationId!.Value, cancellationToken)
+                     ?? throw new InvalidOperationException("The coding conversation's branch record is missing; nothing was run.");
+        return new(Service, Service.Worktree(branch), claim, root, logger);
+    }
+
+    /// <summary>D1.8: the turn commit of a settled run. Never throws (a throw would block the conversation).</summary>
+    internal async Task CommitTurnAsync(RunWorker.RunClaim claim, CancellationToken cancellationToken)
+    {
+        if (claim.IsSubagent) return; // A child's changes are committed with its parent's turn.
+        try
+        {
+            var branch = await Service.Store.GetBranchAsync(claim.ConversationId, cancellationToken);
+            if (branch is not { ConversationExists: true, WorktreeState: "present" }) return;
+            await Service.CommitTurnAsync(Service.Worktree(branch), claim.OwnerUserId, claim.Id, cancellationToken);
+        }
+        catch (Exception failure)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(failure, "Turn commit for run {RunId} could not be attempted", claim.Id);
+        }
+    }
+}
+
+/// <summary>One run's coding context: its worktree, fixed mode and git-tool execution.</summary>
+internal sealed class CodingRunSession(CodingService service, CodingWorktree worktree, RunWorker.RunClaim claim, ExecutionRoot root,
+    ILogger logger)
+{
+    private string? _agentName;
+
+    internal CodingWorktree Worktree { get; } = worktree;
+    internal CodingMode Mode => root.Mode;
+
+    /// <summary>D1.7 snapshot after a completed tool group (or native callback) that could change files.</summary>
+    internal async Task CompleteGroupAsync(int? runSequence, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await service.SnapshotAsync(Worktree, claim.OwnerUserId, claim.Id, runSequence, cancellationToken);
+        }
+        catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(failure, "Snapshot for run {RunId} failed", claim.Id);
+        }
+    }
+
+    /// <summary>
+    /// The invariant guard after a call that can move git state (exec, exec_interactive, git
+    /// tools): violations are added to that call's result and recorded for the UI.
+    /// </summary>
+    internal async Task<string> AppendGuardAsync(string content, CancellationToken cancellationToken)
+    {
+        var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken);
+        if (violations.Count == 0) return content;
+        var report = new JsonArray(violations.Select(violation => (JsonNode)new JsonObject
+        {
+            ["code"] = violation.Code,
+            ["message"] = violation.Message
+        }).ToArray());
+        if (JsonNode.Parse(content) is JsonObject result)
+        {
+            result["coding_invariant_violations"] = report;
+            return result.ToJsonString(ModelInputJson.Options);
+        }
+        return content + "\n[Harness coding invariant violations] " + report.ToJsonString(ModelInputJson.Options);
+    }
+
+    /// <summary>The coding notice due at this run's input (mode change and files-only rewind notes), or null.</summary>
+    internal async Task<(string Content, IReadOnlyList<Guid> Rewinds)?> FrameAsync(string? lastNoticedMode, CancellationToken cancellationToken)
+    {
+        var rewinds = await CodingOverlay.PendingRewindNotesAsync(service.Store.ConnectionString, Worktree.ConversationId,
+            cancellationToken);
+        var content = CodingOverlay.FrameContent(Mode, lastNoticedMode, Worktree.ConversationId, rewinds);
+        return content is null ? null : (content, rewinds.Select(rewind => rewind.Id).ToArray());
+    }
+
+    private async Task<string> AgentNameAsync(CancellationToken cancellationToken) =>
+        _agentName ??= await service.AgentNameAsync(Worktree.Branch.AgentId, cancellationToken);
+
+    /// <summary>Runs one git tool call; returns the model-facing JSON result and success.</summary>
+    internal async Task<(string Content, bool Success)> ExecuteToolAsync(GitTools.Arguments arguments, Guid executionId,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            var runSequence = arguments.Mutating ? await service.Store.ToolRunSequenceAsync(executionId, cancellationToken) : null;
+            var content = arguments.Tool switch
+            {
+                GitTools.InspectName => await InspectAsync(arguments, cancellationToken),
+                GitTools.CheckpointName => await CheckpointAsync(arguments, runSequence, cancellationToken),
+                _ => await SyncAsync(arguments, runSequence, cancellationToken)
+            };
+            if (arguments.Mutating) content = await AppendGuardAsync(content, cancellationToken);
+            return (content, true);
+        }
+        catch (Exception failure) when (failure is GitOperationException or CodingConflictException or ArgumentException
+                                            or KeyNotFoundException)
+        {
+            return (ModelInputJson.Serialize(new { action = arguments.Action, error = failure.Message }), false);
+        }
+    }
+
+    private async Task<string> InspectAsync(GitTools.Arguments arguments, CancellationToken cancellationToken)
+    {
+        var engine = service.Engine;
+        var root = Worktree.Root;
+        var branch = await service.Store.GetBranchAsync(Worktree.ConversationId, cancellationToken) ?? Worktree.Branch;
+        switch (arguments.Action)
+        {
+            case "status":
+            {
+                var head = await engine.CurrentBranchAsync(root, cancellationToken);
+                var (ahead, behind) = await engine.AheadBehindAsync(root, $"refs/heads/{branch.DefaultBranch}", cancellationToken);
+                var (entries, truncated) = await engine.StatusAsync(root, 200, cancellationToken);
+                var conflicts = branch.SyncOperation is null ? [] : await engine.ConflictedPathsAsync(root, cancellationToken);
+                var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken);
+                var latest = await service.Store.LatestCheckpointAsync(branch.ConversationId, cancellationToken);
+                return ModelInputJson.Serialize(new
+                {
+                    action = "status",
+                    branch = branch.BranchName,
+                    head = head is null ? "detached" : head["refs/heads/".Length..],
+                    @base = branch.DefaultBranch,
+                    ahead,
+                    behind,
+                    mode = Mode == CodingMode.Plan ? "plan" : "build",
+                    changed = entries.Select(entry => new { status = entry.Status, path = entry.Path }),
+                    changed_truncated = truncated,
+                    sync = branch.SyncOperation is null ? null : new { operation = branch.SyncOperation, conflicts },
+                    latest_checkpoint = latest is null ? null : Summary(latest),
+                    invariant_violations = violations.Count == 0 ? null : violations.Select(violation => new { violation.Code, violation.Message })
+                });
+            }
+            case "diff":
+            {
+                var from = arguments.Against switch
+                {
+                    "head" => await engine.HeadAsync(root, cancellationToken),
+                    "checkpoint" => (await service.Store.GetCheckpointAsync(branch.ConversationId, arguments.CheckpointId!.Value,
+                                         cancellationToken) ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation."))
+                        .CommitSha,
+                    _ => await service.MergeBaseAsync(Worktree, cancellationToken)
+                };
+                var tree = await service.CaptureAsync(Worktree, cancellationToken);
+                var paths = RelativePaths(arguments.Paths);
+                var fromTree = await engine.TreeOfAsync(root, from, cancellationToken);
+                var stats = await engine.DiffStatsAsync(root, fromTree, tree.TreeSha, cancellationToken);
+                var (text, cut) = await engine.DiffAsync(root, fromTree, tree.TreeSha, paths, arguments.StatOnly, arguments.MaxBytes,
+                    cancellationToken);
+                return ModelInputJson.Serialize(new
+                {
+                    action = "diff",
+                    against = arguments.Against,
+                    from,
+                    files_changed = stats.FilesChanged,
+                    insertions = stats.Insertions,
+                    deletions = stats.Deletions,
+                    diff = text,
+                    truncated = cut,
+                    omitted_untracked_files = tree.OmittedFiles.Count == 0 ? null : tree.OmittedFiles.Take(20)
+                });
+            }
+            case "history":
+            {
+                var page = await service.Store.ListCheckpointsAsync(branch.ConversationId, arguments.Limit + 1, null, cancellationToken);
+                return ModelInputJson.Serialize(new
+                {
+                    action = "history",
+                    checkpoints = page.Take(arguments.Limit).Select(Summary),
+                    more = page.Count > arguments.Limit
+                });
+            }
+            default:
+            {
+                string commit;
+                Guid? checkpointId = null;
+                if (arguments.CheckpointId is { } id)
+                {
+                    var checkpoint = await service.Store.GetCheckpointAsync(branch.ConversationId, id, cancellationToken)
+                                     ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
+                    commit = checkpoint.CommitSha;
+                    checkpointId = id;
+                }
+                else
+                    commit = await engine.ResolveAsync(root, arguments.Commit! + "^{commit}", cancellationToken)
+                             ?? throw new KeyNotFoundException($"Commit {arguments.Commit} was not found (or is ambiguous).");
+                var (text, cut) = await engine.ShowAsync(root, commit, arguments.StatOnly, arguments.MaxBytes, cancellationToken);
+                return ModelInputJson.Serialize(new { action = "show", checkpoint_id = checkpointId, commit, text, truncated = cut });
+            }
+        }
+    }
+
+    private async Task<string> CheckpointAsync(GitTools.Arguments arguments, int? runSequence, CancellationToken cancellationToken)
+    {
+        if (arguments.Action == "save")
+        {
+            var saved = await service.SaveMilestoneAsync(Worktree, claim.Id, runSequence, arguments.Message!,
+                await AgentNameAsync(cancellationToken), cancellationToken);
+            return saved is null
+                ? ModelInputJson.Serialize(new { action = "save", status = "no_changes", note = "Nothing changed since the last commit." })
+                : ModelInputJson.Serialize(new { action = "save", status = "saved", checkpoint = Summary(saved) });
+        }
+        CodingCheckpoint? checkpoint = null;
+        if (arguments.CheckpointId is { } id)
+            checkpoint = await service.Store.GetCheckpointAsync(Worktree.ConversationId, id, cancellationToken)
+                         ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
+        var outcome = await service.RestoreAsync(Worktree, checkpoint, arguments.Paths, "files", "agent", cancellationToken);
+        return ModelInputJson.Serialize(new
+        {
+            action = "restore",
+            status = "restored",
+            from = checkpoint is null ? "head" : (object)Summary(outcome.Checkpoint),
+            restored_files = outcome.RestoredPaths,
+            branch_reset_to = outcome.ResetTo,
+            safety_ref = outcome.Rewind.SafetyRef + "/files",
+            note = "Files that differed were restored; untracked large or ignored files were not touched."
+        });
+    }
+
+    private async Task<string> SyncAsync(GitTools.Arguments arguments, int? runSequence, CancellationToken cancellationToken)
+    {
+        var outcome = await service.SyncAsync(Worktree, arguments.Action, arguments.Strategy, claim.Id, runSequence,
+            await AgentNameAsync(cancellationToken), cancellationToken);
+        return ModelInputJson.Serialize(new
+        {
+            action = arguments.Action,
+            status = outcome.Status,
+            conflicts = outcome.Conflicts.Count == 0 ? null : outcome.Conflicts.Take(200),
+            message = outcome.Message
+        });
+    }
+
+    private IReadOnlyList<string>? RelativePaths(IReadOnlyList<string>? paths) => paths?.Select(path =>
+        GitTools.RelativePath(path, Worktree.ServerPath)
+        ?? throw new ArgumentException($"Path '{TextBounds.BoundDiagnostic(path, 200)}' is outside the worktree.")).ToArray();
+
+    internal static object Summary(CodingCheckpoint checkpoint) => new
+    {
+        id = checkpoint.Id,
+        sequence = checkpoint.Sequence,
+        kind = CodingCheckpoint.KindName(checkpoint.Kind),
+        label = checkpoint.Label,
+        commit = checkpoint.CommitSha,
+        run_id = checkpoint.RunId,
+        created_at = checkpoint.CreatedAt,
+        files_changed = checkpoint.FilesChanged,
+        insertions = checkpoint.Insertions,
+        deletions = checkpoint.Deletions,
+        omitted_files = checkpoint.OmittedFiles.Count == 0 ? null : checkpoint.OmittedFiles,
+        available = !checkpoint.RefDeleted
+    };
+}

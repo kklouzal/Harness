@@ -173,7 +173,7 @@ internal sealed class ToolPolicyCommandInterpolationPolicy(IServiceProvider serv
         var roots = services.GetRequiredService<ExecutionRootResolver>();
         var root = await roots.ResolveAsync(request.AgentId, request.ConversationId, cancellationToken);
         var decision = await policies.EvaluateAsync(
-            new(request.OwnerUserId, request.AgentId, request.ConversationId, root.ServerPath, root.ProjectId),
+            new(request.OwnerUserId, request.AgentId, request.ConversationId, root.ServerPath, root.ProjectId, root.Mode),
             new(ExecTool.Name, request.Command, []), cancellationToken);
         return decision.Refusal is { } refusal
             ? new(false, refusal.Error)
