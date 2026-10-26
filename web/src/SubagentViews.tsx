@@ -3,7 +3,8 @@
 // child conversation's own SSE stream and REST history, so the parent conversation's live state, queued turns and
 // composer stay untouched while a child is shown.
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
-import { applyAssistantDelta, isAssistantDelta, reconcilePartialAssistant, type PartialAssistant } from './assistantDelta.ts'
+import { applyAssistantDelta, isAssistantDelta, visiblePartialText, type PartialAssistant } from './assistantDelta.ts'
+import { liveTailCompactions } from './compactionHistory.ts'
 import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds } from './askUser.ts'
 import { api, mergeOrdered } from './appApi.ts'
 import {
@@ -15,12 +16,12 @@ import type { ConversationCompaction, ConversationState, MaintenanceFailure, Mes
 import { ChatLiveTail } from './ChatLiveTail.tsx'
 import { ChatTranscript } from './ChatTranscript.tsx'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
-import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
+import { isProviderProgress, providerActivityText, tokensPerSecondLabel, type ProviderProgress } from './providerTelemetry.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { reconcileRuns } from './runStatus.ts'
 import {
-  childRunStatus, isActiveSubagent, subagentRateLabel, subagentStatusDescription, subagentStatusLabel, type MainStatus, type Subagent,
+  childRunStatus, isActiveSubagent, subagentStatusDescription, subagentStatusLabel, type MainStatus, type Subagent,
   type SubagentStatus,
 } from './subagents.ts'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
@@ -84,7 +85,7 @@ export const SubagentList = memo(function SubagentList({ main, subagents, trunca
             <span className={`subagent-status ${entry.status}`} title={description}>{subagentStatusLabel(entry.status)}</span>
             <span className="subagent-rate" title="Output rate of the latest provider call (derived output phase average)">
               {entry.rate === null ? <><span aria-hidden="true">—</span><span className="visually-hidden">output rate unknown</span></>
-                : subagentRateLabel(entry.rate)}
+                : tokensPerSecondLabel(entry.rate)}
             </span>
           </button>
         })}
@@ -309,21 +310,15 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
     questionTerminalMessageIds(toolExecutions, presentedQuestionIds, messages)), [messages, presentedQuestionIds, toolExecutions])
   const activeRun = runs.find(run => run.status === 'queued' || run.status === 'running') ?? null
   const reasoningRuns = useMemo(() => reasoningMessages.map(row => ({ role: 'assistant' as const, runId: row.runId })), [reasoningMessages])
-  const assistant = reconcilePartialAssistant(partialAssistant, messages, runs)
-  const thinking = reconcilePartialAssistant(partialReasoning, reasoningRuns, runs)
-  const assistantText = assistant && !assistant.suppressed && assistant.content.trim() ? assistant.content : null
-  const reasoningText = thinking && !thinking.suppressed && thinking.content.trim() ? thinking.content : null
+  const assistantText = visiblePartialText(partialAssistant, messages, runs)
+  const reasoningText = visiblePartialText(partialReasoning, reasoningRuns, runs)
   const visibleToolCallStarts = useMemo(() => reconcileToolCallStarts(toolCallStarts, toolExecutions, runs), [runs, toolCallStarts, toolExecutions])
   const pendingCompaction = compactions.find(row => row.status === 'pending') ?? null
-  const latestCompaction = compactions.at(-1) ?? null
   const latestRun = runs.at(-1) ?? null
-  const latestFailedCompaction = latestCompaction?.status === 'failed'
-    && (latestCompaction.triggerRunId === null || latestCompaction.triggerRunId === (activeRun?.id ?? latestRun?.id)) ? latestCompaction : null
-  const completedCompactionForActiveRun = activeRun
-    ? [...successfulCompactions].reverse().find(row => row.triggerRunId === activeRun.id) ?? null : null
-  const childRun = runs.at(-1) ?? null
-  const status = details.status ?? childRunStatus(childRun, childRun !== null
-    && toolExecutions.some(tool => tool.runId === childRun.id && presentedQuestionIds.has(tool.id)))
+  const { completedForActiveRun: completedCompactionForActiveRun, latestFailed: latestFailedCompaction } =
+    liveTailCompactions(compactions, successfulCompactions, activeRun?.id ?? null, latestRun?.id ?? null)
+  const status = details.status ?? childRunStatus(latestRun, latestRun !== null
+    && toolExecutions.some(tool => tool.runId === latestRun.id && presentedQuestionIds.has(tool.id)))
   const providerActivity = providerActivityText({ activeRun, goalAnalysisActive: false, providerProgress,
     otherActivityVisible: reasoningText !== null || assistantText !== null || visibleToolCallStarts.length > 0 || Boolean(pendingCompaction)
       || Boolean(activeRun && toolExecutions.some(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))) })

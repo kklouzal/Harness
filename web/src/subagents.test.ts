@@ -4,7 +4,7 @@ import { isConversationState } from './appState.ts'
 import { providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
   MAX_LISTED_SUBAGENTS, childRunStatus, decodeLinkedSubagents, isActiveSubagent, isSubagentList, isSubagentTool, mainStatus,
-  subagentConversationTitle, subagentRateLabel, subagentReportIds, subagentStatusDescription, subagentStatusLabel, type Subagent,
+  subagentConversationTitle, subagentReportIds, subagentStatusDescription, subagentStatusLabel, type Subagent,
 } from './subagents.ts'
 
 const parent = 'conversation-a'
@@ -64,15 +64,12 @@ test('Main reports its own run, waits while children work, and is idle before an
   assert.equal(isActiveSubagent('queued'), true)
 })
 
-test('entries label status, explain waiting and show the rate or a dash', () => {
+test('entries label status and explain waiting', () => {
   assert.equal(subagentStatusLabel('completed'), 'Completed')
   assert.equal(subagentStatusLabel('idle'), 'Idle')
   assert.match(subagentStatusDescription('waiting', true)!, /subagent reports/)
   assert.match(subagentStatusDescription('waiting', false)!, /question/)
   assert.equal(subagentStatusDescription('running', false), undefined)
-  assert.equal(subagentRateLabel(null), '—')
-  assert.equal(subagentRateLabel(undefined), '—')
-  assert.equal(subagentRateLabel(42.25), `${(42.25).toLocaleString(undefined, { maximumFractionDigits: 1 })} tok/s`)
 })
 
 test('the live tail activity text is shown only when nothing more specific is', () => {
@@ -94,7 +91,8 @@ test('the live tail activity text is shown only when nothing more specific is', 
 test('transcript links: the lookup decodes any number of children, reports name their delegations', () => {
   assert.deepEqual(decodeLinkedSubagents({ items: [] }, parent), [])
   assert.deepEqual(decodeLinkedSubagents({ items: [subagent({ status: 'completed', completedAt: '2026-10-26T09:05:00Z' })] }, parent).map(item => item.id), ['task-1'])
-  for (const invalid of [null, { items: null }, { items: [subagent({ conversationId: parent })] }, { items: [subagent(), subagent()] }])
+  for (const invalid of [null, { items: null }, { items: [subagent({ conversationId: parent })] }, { items: [subagent(), subagent()] },
+    { items: [subagent(), subagent({ id: 'task-2' })] }])
     assert.throws(() => decodeLinkedSubagents(invalid, parent), /invalid response/)
   const first = '1b4e28ba-2fa1-4d3b-a3f5-ef19b5a7633b', second = '6ec0bd7f-11c0-43da-975e-2a8ad9ebae0b'
   const report = (id: string) => `[Harness subagent result]\nSubagent: ${id}\nStatus: succeeded\n\nDone.`

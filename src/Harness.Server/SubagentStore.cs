@@ -328,7 +328,7 @@ internal sealed class SubagentStore(
             SELECT {ItemColumnsSql},r.status IN ('queued','running') AS active
             FROM listed JOIN subagent_tasks t ON t.id=listed.id JOIN runs r ON r.id=t.id
             WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation AND {VisibleSql}
-            ORDER BY r.status IN ('queued','running') DESC,t.created_at DESC,t.id DESC
+            ORDER BY active DESC,t.created_at DESC,t.id DESC
             LIMIT {MaximumListed + 1}) candidate
             ORDER BY created_at DESC,id DESC;
             """, connection, transaction);
@@ -370,7 +370,6 @@ internal sealed class SubagentStore(
         var ids = subagentId is { } single ? new[] { single } : [];
         DateTime? waitedAt = null;
         Guid? waitScope = null;
-        var creationTool = (Guid?)null;
         if (toolExecutionId is { } toolId)
         {
             await using var tool = new NpgsqlCommand("""
@@ -385,8 +384,6 @@ internal sealed class SubagentStore(
             if (!await reader.ReadAsync(token)) return [];
             var name = reader.IsDBNull(0) ? null : reader.GetString(0);
             var result = reader.IsDBNull(1) ? null : reader.GetString(1);
-            // The creation receipt is known by the delegation itself (creation_tool_id), whatever the row names.
-            creationTool = toolId;
             switch (name)
             {
                 case SubagentTools.CancelName: ids = CancelledSubagent(result) is { } cancelled ? [cancelled] : []; break;
@@ -405,7 +402,8 @@ internal sealed class SubagentStore(
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("ids", ids);
-        command.Parameters.AddWithValue("creation", NpgsqlDbType.Uuid, (object?)creationTool ?? DBNull.Value);
+        // The creation receipt is known by the delegation itself (creation_tool_id), whatever the row names.
+        command.Parameters.AddWithValue("creation", NpgsqlDbType.Uuid, (object?)toolExecutionId ?? DBNull.Value);
         command.Parameters.AddWithValue("scope", NpgsqlDbType.Uuid, (object?)waitScope ?? DBNull.Value);
         command.Parameters.AddWithValue("waited", NpgsqlDbType.TimestampTz, (object?)waitedAt ?? DBNull.Value);
         var items = new List<ListedSubagent>();
@@ -538,7 +536,7 @@ internal sealed class SubagentStore(
         }
         await using var tx = await connection.BeginTransactionAsync(token);
         // A child cancelled before it started (by the user or the parent) has no run worker to notify its parent.
-        var unstartedParents = new List<(Guid Owner, Guid Conversation)>();
+        var unstartedParents = new HashSet<(Guid Owner, Guid Conversation)>();
         await using (var command = new NpgsqlCommand("""
             UPDATE subagent_tasks t SET settled_at=clock_timestamp() FROM runs r
             WHERE r.id=t.id AND r.status NOT IN ('queued','running') AND r.started_at IS NULL AND t.settled_at IS NULL
@@ -586,7 +584,7 @@ internal sealed class SubagentStore(
             await command.ExecuteNonQueryAsync(token);
         }
         await tx.CommitAsync(token);
-        foreach (var (owner, parent) in unstartedParents.Distinct()) broadcaster.NotifyDurableStateChanged(owner, parent);
+        foreach (var (owner, parent) in unstartedParents) broadcaster.NotifyDurableStateChanged(owner, parent);
         if (completed.Count > 0) conversationWake.Signal();
     }
 

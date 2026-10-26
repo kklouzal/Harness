@@ -4,6 +4,7 @@ import {
   applyAssistantDelta,
   isAssistantDelta,
   reconcilePartialAssistant,
+  visiblePartialText,
   retainPartialAssistantForRun,
   type AssistantDelta,
   type PartialAssistant,
@@ -203,4 +204,13 @@ test('an overflow completion reset carries the full snapshot and replaces the pa
     runId: 'run', sequence: 9, content: 'whole answer', suppressed: false,
   })
   assert.equal(isAssistantDelta({ ...event(9, null, false, true) }, 'conversation'), false)
+})
+
+test('the live tail shows only reconciled, unsuppressed, non-blank partial text', () => {
+  const running = [{ id: 'run', status: 'running' as const }]
+  assert.equal(visiblePartialText(completedPartial, [], running), 'complete response')
+  assert.equal(visiblePartialText(null, [], running), null)
+  assert.equal(visiblePartialText({ ...completedPartial, suppressed: true }, [], running), null)
+  assert.equal(visiblePartialText({ ...completedPartial, content: ' \n' }, [], running), null)
+  assert.equal(visiblePartialText(completedPartial, [{ role: 'assistant', runId: 'run' }], [{ id: 'run', status: 'succeeded' }]), null)
 })

@@ -13,14 +13,14 @@ import {
 import {
   applyAssistantDelta,
   isAssistantDelta,
-  reconcilePartialAssistant,
+  visiblePartialText,
   type PartialAssistant,
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
 import { createContentLoader, type ContentLoader } from './contentLoader.ts'
 import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
 import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
-import { CompactionSnapshotProtocolError, compareCompactions, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { CompactionSnapshotProtocolError, compareCompactions, liveTailCompactions, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import { decodeExecJobsScheduling } from './execJobScheduling.ts'
 import { createExecJobActions } from './execJobActions.ts'
 import { stagedAttachmentRetirementConfirmed } from './attachmentRetirement.ts'
@@ -498,19 +498,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     return compactions.filter((item) => item.status === 'succeeded'
       && (!floor || compareCompactions(item, floor) >= 0))
   }, [compactions, hasEarlierCompactions])
-  const completedCompactionForActiveRun = activeRun
-    ? [...successfulCompactions].reverse().find((compaction) =>
-        compaction.triggerRunId === activeRun.id) ?? null
-    : null
-  const latestCompaction = compactions.length > 0 ? compactions[compactions.length - 1] : null
   const latestRun = runs.at(-1) ?? null
   const timerRun = activeRun ?? latestRun
-  const latestFailedCompaction = latestCompaction?.status === 'failed'
-    && (latestCompaction.triggerRunId === null
-      || latestCompaction.triggerRunId === (activeRun?.id ?? latestRun?.id))
-    ? latestCompaction
-    : null
-  const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
+  const { completedForActiveRun: completedCompactionForActiveRun, latestFailed: latestFailedCompaction } =
+    liveTailCompactions(compactions, successfulCompactions, activeRun?.id ?? null, latestRun?.id ?? null)
+  const visiblePartialAssistant = visiblePartialText(partialAssistant, messages, runs)
   const reasoningRunMessages = useMemo(
     () => reasoningMessages.map((message) => ({
       role: 'assistant' as const,
@@ -518,7 +510,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     })),
     [reasoningMessages],
   )
-  const visiblePartialReasoning = reconcilePartialAssistant(
+  const visiblePartialReasoning = visiblePartialText(
     partialReasoning, reasoningRunMessages, runs)
   const visibleToolCallStarts = useMemo(
     () => reconcileToolCallStarts(toolCallStarts, toolExecutions, runs),
@@ -527,19 +519,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const visibleProviderProgress = providerProgress?.runId === activeRun?.id
     ? providerProgress
     : null
-  const hasVisiblePartialReasoning = Boolean(
-    visiblePartialReasoning && !visiblePartialReasoning.suppressed &&
-    visiblePartialReasoning.content.trim().length > 0,
-  )
-  const hasVisiblePartialAssistant = Boolean(
-    visiblePartialAssistant && !visiblePartialAssistant.suppressed &&
-    visiblePartialAssistant.content.trim().length > 0,
-  )
   const activeToolExecution = activeRun && toolExecutions.some((tool) =>
     tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
   const goalAnalysisActive = activeRun?.status === 'running' && goalLedger?.status === 'pending'
   const providerActivity = providerActivityText({ activeRun, goalAnalysisActive, providerProgress: visibleProviderProgress,
-    otherActivityVisible: hasVisiblePartialReasoning || hasVisiblePartialAssistant || visibleToolCallStarts.length > 0
+    otherActivityVisible: visiblePartialReasoning !== null || visiblePartialAssistant !== null || visibleToolCallStarts.length > 0
       || Boolean(activeToolExecution) || Boolean(pendingCompaction) })
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
@@ -3209,8 +3193,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               expandReasoningBlocks={expandReasoningBlocks}
               latestFailedCompaction={latestFailedCompaction}
               maintenanceFailures={maintenanceFailures}
-              partialAssistant={hasVisiblePartialAssistant && visiblePartialAssistant ? visiblePartialAssistant.content : null}
-              partialReasoning={hasVisiblePartialReasoning && visiblePartialReasoning ? visiblePartialReasoning.content : null}
+              partialAssistant={visiblePartialAssistant}
+              partialReasoning={visiblePartialReasoning}
               pendingCompaction={pendingCompaction}
               providerActivity={providerActivity}
               toolCallStarts={visibleToolCallStarts}
