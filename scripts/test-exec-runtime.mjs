@@ -178,8 +178,8 @@ function settled(result, status) {
       assert.equal(sent.value.status, 'running');
       assert.equal(sent.value.output, '', 'window control replies carry no output copy');
     };
-    terminal.until = async (pattern) => {
-      for (let attempt = 0; attempt < 400 && !pattern.test(terminal.text); attempt++) {
+    terminal.until = async (pattern, attempts = 30) => {
+      for (let attempt = 0; attempt < attempts && !pattern.test(terminal.text); attempt++) {
         const read = await request('/v1/interactive', { action: 'read', agentId: agent, runId: scope,
           sessionId: terminal.sessionId, offset: terminal.offset, waitSeconds: 1 });
         assert.equal(read.status, 200, JSON.stringify(read.value));
@@ -187,7 +187,7 @@ function settled(result, status) {
         terminal.text += read.value.output;
         terminal.offset = read.value.nextOffset;
       }
-      assert.match(terminal.text, pattern);
+      assert.match(terminal.text, pattern, `terminal output ends ${JSON.stringify(terminal.text.slice(-300))}`);
     };
     return terminal;
   }
@@ -199,7 +199,7 @@ function settled(result, status) {
   assert.equal(await readFile(path.join(hostWorktree, 'user-made.txt'), 'utf8'), 'user-made');
   // More than the retained window: the shell keeps running and readers skip the dropped prefix.
   await buildShell.type("head -c 3000000 /dev/zero | tr '\\0' x; echo; echo window-done\r");
-  await buildShell.until(/window-done\r\n\.\/\.harness \$ $/);
+  await buildShell.until(/window-done\r\n(?:\x1b\[\?2004h)?\.\/\.harness \$ $/, 200);
   const windowList = await request('/v1/interactive', { action: 'list', agentId: agent, runId: buildShell.scope });
   assert.equal(windowList.value[0].status, 'running');
   assert.ok(windowList.value[0].outputBytes > 3000000, JSON.stringify(windowList.value[0]));
@@ -211,7 +211,7 @@ function settled(result, status) {
   const planShell = await userTerminal('plan');
   await planShell.until(/\. \$ $/);
   await planShell.type('touch plan-user.txt || echo refused-$?; touch .tmp/plan-user && echo tmp-ok\r');
-  await planShell.until(/tmp-ok\r\n\. \$ $/);
+  await planShell.until(/tmp-ok\r\n(?:\x1b\[\?2004h)?\. \$ $/);
   assert.match(planShell.text, /refused-1/);
   await assert.rejects(readFile(path.join(hostWorktree, 'plan-user.txt')), { code: 'ENOENT' });
   assert.equal((await close(agent, planShell.scope)).closed, 1);
@@ -379,6 +379,7 @@ function settled(result, status) {
       'stale-background-no-workspace-effects', 'missing-terminal-no-workspace-effects',
       'pid1-owner-descriptor-protection', 'workspace-child-dumpability', 'normal', 'exit-failure', 'timeout',
       'worktree-build-policy', 'worktree-plan-policy', 'worktree-background-logs', 'worktree-plan-terminal',
+      'user-terminal-build-window-retention', 'user-terminal-plan-read-only', 'user-terminal-closed-scope',
       'git-project-setup', 'git-worktree-commit', 'git-plan-read-only', 'git-subcommand-and-root-admission', 'scoped-close', 'unrelated-foreground', 'detached-background',
       'interactive-start-authority', 'interactive-pty-lifecycle', 'interactive-closed-scope-late-arrival',
       'interactive-startup-recovery-cutover', 'interactive-generation-fence',
