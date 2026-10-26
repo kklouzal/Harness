@@ -135,7 +135,10 @@ internal static class GitRunner
     private static readonly string[] HardenedConfiguration =
     [
         "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "gc.auto=0",
-        "-c", "maintenance.auto=false", "-c", "protocol.allow=never"
+        "-c", "maintenance.auto=false", "-c", "protocol.allow=never",
+        // No external diff driver on any subcommand; the per-subcommand --no-ext-diff
+        // below still covers the common ones, this also covers stash show and notes.
+        "-c", "diff.external="
     ];
 
     private static readonly FrozenSet<string> DiffSubcommands = new[]
