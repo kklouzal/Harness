@@ -15,6 +15,17 @@ Harness has one server-side command registry for the web composer and channel ad
 | `/compact` | control | Starts the same manual compaction as the Compact button (idle conversations only). |
 | `/init [focus]` | turn | Asks the agent to inspect the workspace and create or improve the root `AGENTS.md` (build/test commands, layout, conventions, gotchas), using only facts it verified. The prompt matches how [project instructions](context.md#project-instructions) are delivered. |
 
+In a coding conversation (not its subagent transcripts) the coding module adds these control commands ([Coding projects](coding.md)):
+
+| Command | Effect |
+|---|---|
+| `/plan [cancel]` | Plan mode; refused while a turn is active; with running background commands it needs `cancel`, which cancels them. |
+| `/build` | Build mode. |
+| `/undo` | Undoes the newest committed turn: rewinds files and conversation to the turn commit before it (files only when only the branch creation precedes it). |
+| `/redo` | Redoes the last rewind until the next message. |
+| `/checkpoints` | The ten newest checkpoints. |
+| `/diff` | A stat summary of the branch against its base. |
+
 Built-in names and aliases are reserved: no template can replace them. In a delegated (subagent) transcript only `/stop`, `/status` and `/help` are available.
 
 ## Templates
@@ -115,6 +126,6 @@ builder.Services.AddSingleton<ICommandModule, PlanCommands>();
 - The handler receives a `CommandInvocation`: the authorized `CommandRoute` (owner, conversation, agent, provider and selection, label), the arguments, the surface's `ICommandRouteAuthority` (re-read it with `lockRows: true` inside a mutating transaction and compare it with the planned route), the channel origin and the request key. It returns a `CommandResult`: a reply (`Completed`/`Failed` with a stable disposition and message), `TurnRequested(CommandTurn)` for a turn the surface admits with its own provenance, or `Denied`. Tones derive from the disposition (`*_unavailable`/`*failed*` error; `*rejected*`/`*busy*`/`*changed*` warning).
 - Built-ins are registered natively on Cloak (at most 40 names and aliases in total, within Cloak's 50-command cap).
 
-Commands for later features (`/plan`, `/build`, `/undo`, `/redo`, `/checkpoints`, `/diff`, `/pr`, `/review`) are registered by those features' modules.
+Feature modules register their own commands: `/pr` (open or update this coding conversation's pull request; available when its project has a GitHub upstream, see [GitHub upstream](upstream.md#pull-requests)) is registered by `UpstreamCommands`, and the coding commands above by `CodingCommands`. `/review` is registered by its feature's module.
 
 [Documentation index](README.md)

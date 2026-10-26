@@ -203,3 +203,27 @@ test('a row element is reused while its data objects are unchanged, even after r
   assert.equal(second[1], first[1])
   assert.deepEqual(second.map((element) => element.key), first.map((element) => element.key))
 })
+
+test('collapses consecutive rewound rows into one keyed group and keeps visible rows outside it', () => {
+  const at = (second: number) => `2026-01-01T00:00:0${second}Z`
+  const messages = [
+    { id: 'kept', runId: 'run-a', runSequence: 0, createdAt: at(1), content: 'Visible request.' },
+    { id: 'hidden-answer', runId: 'run-a', runSequence: 2, createdAt: at(3), content: 'Hidden answer.', rewound: true },
+    { id: 'hidden-next', runId: 'run-b', runSequence: 0, createdAt: at(4), content: 'Hidden request.', rewound: true },
+    { id: 'after', runId: 'run-c', runSequence: 0, createdAt: at(5), content: 'After the rewind.' },
+  ]
+  const tools = [{ id: 'hidden-tool', runId: 'run-a', runSequence: 1, requestedAt: at(2), command: 'ls', rewound: true }]
+  const rows = prepareTranscript(messages, tools)
+  const html = renderToStaticMarkup(renderTranscript(rows,
+    (message: any) => createElement('article', { 'data-message-id': message.id }, message.content),
+    ([tool]: any[]) => createElement('article', { 'data-tool-id': tool.id }, tool.command),
+    undefined, undefined, undefined, undefined,
+    (row) => row.kind === 'message' ? (row.message as any).rewound === true
+      : row.kind === 'tool-group' && row.tools.every((tool: any) => tool.rewound === true)))
+  const group = html.indexOf('<details data-transcript-key="rewound:tool-group:run-a:execution:hidden-tool" class="rewound-history">')
+  assert.ok(group > html.indexOf('data-message-id="kept"'))
+  assert.match(html, /<summary>Rewound<span>3 items<\/span><\/summary>/)
+  assert.ok(html.indexOf('data-tool-id="hidden-tool"') > group)
+  assert.ok(html.indexOf('data-message-id="hidden-next"') < html.indexOf('</details>'))
+  assert.ok(html.indexOf('data-message-id="after"') > html.indexOf('</details>'))
+})

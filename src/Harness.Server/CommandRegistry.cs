@@ -159,7 +159,8 @@ internal static class CommandTones
     internal static CommandTone For(string disposition) => disposition switch
     {
         "command_run_cancelled" or "conversation_rotated" or "command_turn_requested"
-            or "command_conversation_created" or "command_compaction_started" => CommandTone.Success,
+            or "command_conversation_created" or "command_compaction_started"
+            or "command_pull_request_opened" or "command_pull_request_updated" => CommandTone.Success,
         { } value when value.Contains("unavailable", StringComparison.Ordinal)
             || value.Contains("failed", StringComparison.Ordinal) => CommandTone.Error,
         { } value when value.Contains("rejected", StringComparison.Ordinal)

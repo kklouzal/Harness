@@ -139,7 +139,7 @@ internal sealed class SubagentStore(
         await LockParentAsync(connection, transaction, parent, token);
         var items = new List<object>();
         var observed = new List<Guid>();
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             SELECT t.id,t.title,CASE WHEN t.cleanup_error IS NOT NULL AND t.settled_at IS NULL THEN 'cleanup_failed' WHEN r.status='succeeded' AND EXISTS(SELECT 1 FROM tool_executions q
                 WHERE q.run_id=t.id AND q.provider_tool_name='ask_user' AND q.status='succeeded') THEN 'blocked' ELSE r.status END,COALESCE(w.content,t.summary),CASE WHEN t.settled_at IS NOT NULL THEN COALESCE(t.cancellation_reason,r.error)
                 ELSE COALESCE(t.cleanup_error,t.cancellation_reason,r.error) END,t.child_conversation_id,t.settled_at,
@@ -149,6 +149,8 @@ internal sealed class SubagentStore(
             JOIN runs parent ON parent.id=@run AND parent.execution_scope_id=t.parent_execution_scope_id
             LEFT JOIN conversation_wakes w ON w.kind='subagent' AND w.source_id=t.id
             WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation AND (@task IS NULL OR t.id=@task)
+              AND EXISTS (SELECT 1 FROM tool_executions creation WHERE creation.id=t.creation_tool_id
+                  AND {TranscriptVisibility.ToolSql("creation")})
             ORDER BY (r.status IN ('queued','running') OR t.settled_at IS NULL) DESC,
                 (w.id IS NOT NULL AND w.delivered_at IS NULL) DESC,t.created_at DESC,t.id DESC LIMIT 8;
             """, connection, transaction))

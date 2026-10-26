@@ -289,6 +289,123 @@ public sealed class BashCommandAnalysisTests
         }, paths);
     }
 
+    [Theory]
+    [InlineData("CC=gcc; $CC -o app main.c", "gcc -o app main.c")]
+    [InlineData("tool=\"git\"; \"$tool\" push --force", "git push --force")]
+    [InlineData("readonly SUDO=sudo; $SUDO rm -rf .", "rm -rf .")]
+    [InlineData("export RUNNER=env; ${RUNNER} A=1 make", "make")]
+    [InlineData("declare -rx GIT=git; $GIT status", "git status")]
+    [InlineData("CC='ccache gcc'; $CC -c x.c", "ccache gcc -c x.c")]
+    [InlineData("x=echo; x=git; $x log", "git log")]
+    [InlineData("x=git; f() { $x status; }; f", "git status")]
+    [InlineData("x=git; y=$x; $y diff", "git diff")]
+    [InlineData("x=git; sudo \"$x\" push -f", "git push -f")]
+    [InlineData("script='git push -f'; bash -c \"$script\"", "git push -f")]
+    public void StraightLineLiteralAssignmentsResolveCommandNames(string command, string resolved)
+    {
+        var analysis = Analyze(command);
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains(resolved, Commands(analysis));
+    }
+
+    [Theory]
+    [InlineData("$x push; x=git")]
+    [InlineData("x=git; read x; $x push")]
+    [InlineData("x=git; if c; then x=rm; fi; $x push")]
+    [InlineData("cd d && x=git; $x push")]
+    [InlineData("x=git; (x=rm); $x push")]
+    [InlineData("x=git; unset x; $x push")]
+    [InlineData("for x in git rm; do :; done; $x push")]
+    [InlineData("x=git; ((x++)); $x push")]
+    [InlineData("x=git; : ${x:=rm}; $x push")]
+    [InlineData("x=git; export -n x; $x push")]
+    [InlineData("declare -l x=GIT; $x push")]
+    [InlineData("x=git; x+=x; $x push")]
+    [InlineData("x=git; printf -v x rm; $x push")]
+    [InlineData("x=git; eval 'x=rm'; $x push")]
+    [InlineData("x=git; f() { $x status; }; x=rm; f")]
+    [InlineData("f() { $x status; }; x=git; f")]
+    [InlineData("x=git; f() { local x=rm; $x status; }; f")]
+    [InlineData("x='git *'; $x push")]
+    [InlineData("IFS=:; x='git push'; $x")]
+    [InlineData("IFS=:; x=git:push; $x")]
+    [InlineData("x=$(which git); $x push")]
+    public void ConstantPropagationStaysConservative(string command)
+    {
+        Assert.Equal("command name computed at run time", Analyze(command).Opaque.Last().Construct);
+    }
+
+    [Theory]
+    [InlineData("\"$dir/proof-lifecycle\" --run")]
+    [InlineData("${PREFIX}/bin/tool --version")]
+    [InlineData("\"$HOME/.tools/bin/tsc\" -p .")]
+    [InlineData("dir=\"$(mktemp -d)\"; gcc -o \"$dir/app\" main.c; \"$dir/app\"")]
+    public void PartiallyKnownProgramNamesAreAnalysedAsCommands(string command)
+    {
+        var analysis = Analyze(command);
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains(analysis.Commands, invocation => !invocation.Argv[0].IsLiteral);
+    }
+
+    [Theory]
+    [InlineData("\"$d/deploy.sh\"", "script path computed at run time")]
+    [InlineData("./\"$x\".sh", "script path computed at run time")]
+    [InlineData("./\"$x\"", "command name computed at run time")]
+    [InlineData("git-\"$sub\" x", "command name computed at run time")]
+    [InlineData("\"${x}sh\" -c 'git push -f'", "command name computed at run time")]
+    [InlineData("\"$x\"udo rm -rf .", "command name computed at run time")]
+    [InlineData("\"$cmd\" status", "command name computed at run time")]
+    public void PartiallyKnownNamesThatCouldRunUncheckedCodeStayOpaque(string command, string construct) =>
+        Assert.Equal(construct, Assert.Single(Analyze(command).Opaque).Construct);
+
+    [Fact]
+    public void ALiteralWrapperBasenameIsUnwrapped()
+    {
+        var analysis = Analyze("\"$dir/bash\" -c 'git push -f' && \"$bin/sudo\" rm -rf .");
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains("git push -f", Commands(analysis));
+        Assert.Contains("rm -rf .", Commands(analysis));
+    }
+
+    [Fact]
+    public void ScriptParametersAreBoundFromLiteralInvocations()
+    {
+        var scripts = new Dictionary<string, string>
+        {
+            ["wrap.sh"] = "#!/bin/sh\nset -eu\nexec \"$@\"\n",
+            ["first.sh"] = "#!/bin/sh\n\"$1\" status \"$2\"\necho \"$# $*\"\n",
+            ["shifted.sh"] = "#!/bin/sh\nshift\nexec \"$@\"\n",
+            ["function-scope.sh"] = "f() { \"$1\" log; }\nf git\n\"$1\" diff\n",
+        };
+        Assert.Contains("git push -f", Commands(Analyze("./wrap.sh git push -f", scripts)));
+        Assert.Contains("git push -f", Commands(Analyze("bash wrap.sh git push -f", scripts)));
+        Assert.Empty(Analyze("./wrap.sh", scripts).Opaque);
+        Assert.Contains("git status -s", Commands(Analyze("sh first.sh git -s", scripts)));
+        Assert.Contains("echo 2 git -s", Commands(Analyze("sh first.sh git -s", scripts)));
+        var scoped = Commands(Analyze("bash function-scope.sh svn", scripts));
+        Assert.Contains("git log", scoped);
+        Assert.Contains("svn diff", scoped);
+        // Unknown invocations, and scripts that shift their parameters, stay opaque.
+        Assert.Equal("command name computed at run time", Assert.Single(Analyze("./wrap.sh \"$@\"", scripts).Opaque).Construct);
+        Assert.Equal("command name computed at run time", Assert.Single(Analyze("./shifted.sh x git status", scripts).Opaque).Construct);
+    }
+
+    [Fact]
+    public void FunctionParametersAreBoundPerCall()
+    {
+        Assert.Contains("git push -f", Commands(Analyze("run() { \"$@\"; }; run git push -f")));
+        Assert.Contains("git push --force", Commands(Analyze("f() { git \"$1\" --force; }; f push")));
+        var nested = Analyze("inner() { \"$@\"; }; outer() { echo start; inner \"$@\"; }; outer rm -rf . && outer ls");
+        Assert.Empty(nested.Opaque);
+        Assert.Contains("rm -rf .", Commands(nested));
+        Assert.Contains("ls", Commands(nested));
+        Assert.Equal("command name computed at run time", Assert.Single(Analyze("run() { \"$@\"; }; run \"$x\" y").Opaque).Construct);
+        Assert.Equal("command name computed at run time", Assert.Single(Analyze("f() { shift; \"$@\"; }; f a git status").Opaque).Construct);
+        // A function that is never called directly may still run (a trap): its parameters are unknown.
+        Assert.Equal("command name computed at run time", Assert.Single(Analyze("run() { \"$@\"; }; trap run EXIT").Opaque).Construct);
+        Assert.Equal("function nesting limit", Analyze("f() { f \"$@\"; }; f x").Opaque.First().Construct);
+    }
+
     [Fact]
     public void ParserUnavailableMakesEveryCommandOpaque()
     {

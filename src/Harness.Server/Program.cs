@@ -30,7 +30,15 @@ builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 // The coding-projects store replaces this source; until then every
 // conversation executes in its agent workspace.
-builder.Services.AddSingleton<ICodingRootSource>(NoCodingRootSource.Instance);
+builder.Services.AddSingleton(sp => new CodingStore(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<ICodingRootSource>(sp => sp.GetRequiredService<CodingStore>());
+builder.Services.AddSingleton<IPendingConversationRewindSource>(sp => sp.GetRequiredService<CodingStore>());
+builder.Services.AddSingleton<CodingConversationGates>();
+builder.Services.AddSingleton<GitEngine>();
+builder.Services.AddSingleton<CodingService>();
+builder.Services.AddSingleton<CodingRunHooks>();
+builder.Services.AddSingleton<CodingMaintenance>();
+builder.Services.AddHostedService<CodingMaintenanceWorker>();
 builder.Services.AddSingleton<ExecutionRootResolver>();
 // Remote (NFS/SMB) project storage through the privileged storage-mount helper. The
 // projects store replaces the source; until then no project is remote and the monitor is idle.
@@ -156,6 +164,7 @@ builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
 // One command registry for web and channels. Feature modules add commands with
 // AddSingleton<ICommandModule, ...>(); the interpolation policy is the deny-rule seam.
 builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
+builder.Services.AddSingleton<ICommandModule, CodingCommands>();
 builder.Services.AddSingleton<ICommandInterpolationPolicy, ToolPolicyCommandInterpolationPolicy>();
 builder.Services.AddSingleton<CommandInterpolationRunner>();
 builder.Services.AddSingleton(sp => new CommandExecutionRoots(
@@ -216,6 +225,7 @@ builder.Services.AddSingleton<RunSteeringService>();
 builder.Services.AddSingleton<CronJobStore>();
 builder.Services.AddSingleton<DenyRuleStore>();
 builder.Services.AddSingleton(_ => BashParserLibrary.FromApplicationDirectory());
+builder.Services.AddSingleton<IToolCallPolicy, PlanModeToolPolicy>();
 builder.Services.AddSingleton<DenyRuleToolPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy>(sp => sp.GetRequiredService<DenyRuleToolPolicy>());
 builder.Services.AddSingleton<ToolCallPolicyChain>();
@@ -235,6 +245,17 @@ builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
 builder.Services.AddSingleton<GitRunnerClient>();
 builder.Services.AddHostedService<ExecJobWorker>();
+// GitHub upstream and pull requests. The projects module replaces the directory default.
+builder.Services.AddSingleton<IUpstreamProjectDirectory, CodingUpstreamDirectory>();
+builder.Services.AddSingleton(UpstreamEndpoints.GitHub);
+builder.Services.AddSingleton<UpstreamCredentialProtector>();
+builder.Services.AddSingleton<UpstreamStore>();
+builder.Services.AddSingleton<UpstreamGitRunner>();
+builder.Services.AddSingleton<GitHubClient>();
+builder.Services.AddSingleton<UpstreamWakeSignal>();
+builder.Services.AddSingleton<UpstreamService>();
+builder.Services.AddSingleton<ICommandModule, UpstreamCommands>();
+builder.Services.AddHostedService<UpstreamWorker>();
 
 var app = builder.Build();
 // Channel descriptors are a startup contract. Force the otherwise-lazy singleton
@@ -509,8 +530,10 @@ app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();
 app.MapDenyRules();
+app.MapUpstream();
 app.MapMemoryWiki();
 app.MapStorageGovernance();
+app.MapCoding();
 app.MapProviderAuthentication();
 app.MapCodexAuthenticationDiagnostics();
 app.MapChannelManagement();

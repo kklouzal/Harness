@@ -401,6 +401,7 @@ internal sealed class ExecJobStore(
                 WHERE child.owner_user_id=job.owner_user_id
                     AND child.parent_conversation_id=@conversation
                     AND child.child_conversation_id=job.conversation_id))
+              AND {{TranscriptVisibility.ExecJobSql("job")}}
               AND (@since IS NULL OR created_at >= @since)
               AND (@status IS NULL OR status = @status)
               AND (@contains IS NULL OR position(@contains in command) > 0)

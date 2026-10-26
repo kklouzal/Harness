@@ -9,10 +9,11 @@ using Npgsql;
 // never message content, so compaction summarizer sources (durable rows) cannot
 // contain them.
 //
-// Project instructions (ProjectInstructions) use the same anchor and window in
-// their own table. They always prefix the user carrier and render inside the
-// status, so reloading reproduces the order in which both were first sent.
-internal enum RuntimeFrameKind { Status, ProjectInstructions }
+// Project instructions (ProjectInstructions) and coding-mode notices (CodingOverlay)
+// use the same anchor and window in their own tables. They always prefix the user
+// carrier, each later frame outside the earlier ones, and render inside the status,
+// so reloading reproduces the order in which they were first sent.
+internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding }
 
 internal sealed record RuntimeStatusFrame(Guid AnchorMessageId, bool SystemRole, string Content,
     RuntimeFrameKind Kind = RuntimeFrameKind.Status, string? SourceSha256 = null);
@@ -43,7 +44,8 @@ internal static class RuntimeStatusFrames
             AND anchor.run_id=f.run_id AND anchor.run_sequence=0 AND anchor.role='user'
         """;
 
-    // Both frame tables as one relation: scope_id, window_key, the five Read columns, created_at.
+    // Every frame table as one relation: scope_id, window_key, the five Read columns, created_at.
+    // source_sha256 is each frame's state key: the instruction file state, or a coding frame's mode.
     internal const string FrameUnionSql = $"""
         SELECT f.scope_id,f.window_key,f.anchor_message_id,f.system_role,f.content,0 AS kind,
             NULL::text AS source_sha256,f.created_at
@@ -51,11 +53,20 @@ internal static class RuntimeStatusFrames
         UNION ALL
         SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,1,f.source_sha256,f.created_at
         FROM project_instruction_frames f {RenderableJoin}
+        UNION ALL
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,2,f.mode,f.created_at
+        FROM coding_frames f {RenderableJoin}
         """;
 
     internal static RuntimeStatusFrame Read(NpgsqlDataReader reader, int offset) =>
         new(reader.GetGuid(offset), reader.GetBoolean(offset + 1), reader.GetString(offset + 2),
-            reader.GetInt32(offset + 3) == 1 ? RuntimeFrameKind.ProjectInstructions : RuntimeFrameKind.Status,
+            reader.GetInt32(offset + 3) switch
+            {
+                0 => RuntimeFrameKind.Status,
+                1 => RuntimeFrameKind.ProjectInstructions,
+                2 => RuntimeFrameKind.Coding,
+                _ => throw new InvalidOperationException("Runtime frame kind is unknown.")
+            },
             reader.IsDBNull(offset + 4) ? null : reader.GetString(offset + 4));
 
     internal static async Task<IReadOnlyList<RuntimeStatusFrame>> LoadAsync(NpgsqlConnection connection,
@@ -107,18 +118,21 @@ internal static class RuntimeStatusFrames
     }
 
     // Native continuation sends only the current run's messages (never the
-    // optional status), so it receives the instruction frame at its input alone.
+    // optional status), so it receives the instruction and coding frames at its
+    // input alone. Frames are in recording order; each later one wraps the earlier.
     internal static List<HarnessMessage> ProjectInstructionsOnly(IReadOnlyList<HarnessMessage> messages,
         IReadOnlyList<RuntimeStatusFrame> frames)
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(frames);
-        var byAnchor = frames.Where(frame => frame.Kind == RuntimeFrameKind.ProjectInstructions)
-            .ToDictionary(frame => frame.AnchorMessageId);
+        var byAnchor = frames.Where(frame => frame.Kind is RuntimeFrameKind.ProjectInstructions or RuntimeFrameKind.Coding)
+            .GroupBy(frame => frame.AnchorMessageId)
+            .ToDictionary(group => group.Key, group => group.ToArray());
         if (byAnchor.Count == 0) return messages.ToList();
         return messages.Select(message => message.Kind == HarnessMessageKind.User
-            && message.SourceMessageId is { } source && byAnchor.TryGetValue(source, out var frame)
-                ? message.WithContent(frame.Content + "\n\n" + message.Content) : message).ToList();
+            && message.SourceMessageId is { } source && byAnchor.TryGetValue(source, out var anchored)
+                ? message.WithContent(anchored.Aggregate(message.Content ?? "", (content, frame) => frame.Content + "\n\n" + content))
+                : message).ToList();
     }
 
     // Projects a new run's status at its durable input (never at a later live
