@@ -168,7 +168,8 @@ public sealed class ManagedAttachmentRetirementGenerationPostgreSqlTests
                         error text,available_at timestamptz NOT NULL DEFAULT clock_timestamp(),lease_until timestamptz,
                         updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),conversation_kind text NOT NULL DEFAULT 'group',
                         native_scope_id text,native_conversation_id text NOT NULL DEFAULT 'room',native_thread_id text,
-                        native_user_id text NOT NULL DEFAULT 'native-user',native_group_id text);
+                        native_user_id text NOT NULL DEFAULT 'native-user',native_group_id text,
+                        steering_run_id uuid,steering_binding_id uuid);
                     CREATE TABLE channel_outbox(id uuid PRIMARY KEY,owner_user_id uuid,account_id uuid,source_event_id uuid,
                         conversation_kind text,native_scope_id text,native_conversation_id text,native_thread_id text,
                         native_target_user_id text,native_group_id text,content text,presentation_pending boolean);
