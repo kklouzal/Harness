@@ -491,8 +491,12 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         var date = Date();
         return new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["GIT_AUTHOR_NAME"] = name, ["GIT_AUTHOR_EMAIL"] = email, ["GIT_AUTHOR_DATE"] = date,
-            ["GIT_COMMITTER_NAME"] = name, ["GIT_COMMITTER_EMAIL"] = email, ["GIT_COMMITTER_DATE"] = date
+            ["GIT_AUTHOR_NAME"] = name,
+            ["GIT_AUTHOR_EMAIL"] = email,
+            ["GIT_AUTHOR_DATE"] = date,
+            ["GIT_COMMITTER_NAME"] = name,
+            ["GIT_COMMITTER_EMAIL"] = email,
+            ["GIT_COMMITTER_DATE"] = date
         };
     }
 

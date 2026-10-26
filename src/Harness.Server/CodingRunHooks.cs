@@ -130,85 +130,85 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
         switch (arguments.Action)
         {
             case "status":
-            {
-                var head = await engine.CurrentBranchAsync(root, cancellationToken);
-                var (ahead, behind) = await engine.AheadBehindAsync(root, $"refs/heads/{branch.DefaultBranch}", cancellationToken);
-                var (entries, truncated) = await engine.StatusAsync(root, 200, cancellationToken);
-                var conflicts = branch.SyncOperation is null ? [] : await engine.ConflictedPathsAsync(root, cancellationToken);
-                var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken);
-                var latest = await service.Store.LatestCheckpointAsync(branch.ConversationId, cancellationToken);
-                return ModelInputJson.Serialize(new
                 {
-                    action = "status",
-                    branch = branch.BranchName,
-                    head = head is null ? "detached" : head["refs/heads/".Length..],
-                    @base = branch.DefaultBranch,
-                    ahead,
-                    behind,
-                    mode = Mode == CodingMode.Plan ? "plan" : "build",
-                    changed = entries.Select(entry => new { status = entry.Status, path = entry.Path }),
-                    changed_truncated = truncated,
-                    sync = branch.SyncOperation is null ? null : new { operation = branch.SyncOperation, conflicts },
-                    latest_checkpoint = latest is null ? null : Summary(latest),
-                    invariant_violations = violations.Count == 0 ? null : violations.Select(violation => new { violation.Code, violation.Message })
-                });
-            }
-            case "diff":
-            {
-                var from = arguments.Against switch
-                {
-                    "head" => await engine.HeadAsync(root, cancellationToken),
-                    "checkpoint" => (await service.Store.GetCheckpointAsync(branch.ConversationId, arguments.CheckpointId!.Value,
-                                         cancellationToken) ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation."))
-                        .CommitSha,
-                    _ => await service.MergeBaseAsync(Worktree, cancellationToken)
-                };
-                var tree = await service.CaptureAsync(Worktree, cancellationToken);
-                var paths = RelativePaths(arguments.Paths);
-                var fromTree = await engine.TreeOfAsync(root, from, cancellationToken);
-                var stats = await engine.DiffStatsAsync(root, fromTree, tree.TreeSha, cancellationToken);
-                var (text, cut) = await engine.DiffAsync(root, fromTree, tree.TreeSha, paths, arguments.StatOnly, arguments.MaxBytes,
-                    cancellationToken);
-                return ModelInputJson.Serialize(new
-                {
-                    action = "diff",
-                    against = arguments.Against,
-                    from,
-                    files_changed = stats.FilesChanged,
-                    insertions = stats.Insertions,
-                    deletions = stats.Deletions,
-                    diff = text,
-                    truncated = cut,
-                    omitted_untracked_files = tree.OmittedFiles.Count == 0 ? null : tree.OmittedFiles.Take(20)
-                });
-            }
-            case "history":
-            {
-                var page = await service.Store.ListCheckpointsAsync(branch.ConversationId, arguments.Limit + 1, null, cancellationToken);
-                return ModelInputJson.Serialize(new
-                {
-                    action = "history",
-                    checkpoints = page.Take(arguments.Limit).Select(Summary),
-                    more = page.Count > arguments.Limit
-                });
-            }
-            default:
-            {
-                string commit;
-                Guid? checkpointId = null;
-                if (arguments.CheckpointId is { } id)
-                {
-                    var checkpoint = await service.Store.GetCheckpointAsync(branch.ConversationId, id, cancellationToken)
-                                     ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
-                    commit = checkpoint.CommitSha;
-                    checkpointId = id;
+                    var head = await engine.CurrentBranchAsync(root, cancellationToken);
+                    var (ahead, behind) = await engine.AheadBehindAsync(root, $"refs/heads/{branch.DefaultBranch}", cancellationToken);
+                    var (entries, truncated) = await engine.StatusAsync(root, 200, cancellationToken);
+                    var conflicts = branch.SyncOperation is null ? [] : await engine.ConflictedPathsAsync(root, cancellationToken);
+                    var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken);
+                    var latest = await service.Store.LatestCheckpointAsync(branch.ConversationId, cancellationToken);
+                    return ModelInputJson.Serialize(new
+                    {
+                        action = "status",
+                        branch = branch.BranchName,
+                        head = head is null ? "detached" : head["refs/heads/".Length..],
+                        @base = branch.DefaultBranch,
+                        ahead,
+                        behind,
+                        mode = Mode == CodingMode.Plan ? "plan" : "build",
+                        changed = entries.Select(entry => new { status = entry.Status, path = entry.Path }),
+                        changed_truncated = truncated,
+                        sync = branch.SyncOperation is null ? null : new { operation = branch.SyncOperation, conflicts },
+                        latest_checkpoint = latest is null ? null : Summary(latest),
+                        invariant_violations = violations.Count == 0 ? null : violations.Select(violation => new { violation.Code, violation.Message })
+                    });
                 }
-                else
-                    commit = await engine.ResolveAsync(root, arguments.Commit! + "^{commit}", cancellationToken)
-                             ?? throw new KeyNotFoundException($"Commit {arguments.Commit} was not found (or is ambiguous).");
-                var (text, cut) = await engine.ShowAsync(root, commit, arguments.StatOnly, arguments.MaxBytes, cancellationToken);
-                return ModelInputJson.Serialize(new { action = "show", checkpoint_id = checkpointId, commit, text, truncated = cut });
-            }
+            case "diff":
+                {
+                    var from = arguments.Against switch
+                    {
+                        "head" => await engine.HeadAsync(root, cancellationToken),
+                        "checkpoint" => (await service.Store.GetCheckpointAsync(branch.ConversationId, arguments.CheckpointId!.Value,
+                                             cancellationToken) ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation."))
+                            .CommitSha,
+                        _ => await service.MergeBaseAsync(Worktree, cancellationToken)
+                    };
+                    var tree = await service.CaptureAsync(Worktree, cancellationToken);
+                    var paths = RelativePaths(arguments.Paths);
+                    var fromTree = await engine.TreeOfAsync(root, from, cancellationToken);
+                    var stats = await engine.DiffStatsAsync(root, fromTree, tree.TreeSha, cancellationToken);
+                    var (text, cut) = await engine.DiffAsync(root, fromTree, tree.TreeSha, paths, arguments.StatOnly, arguments.MaxBytes,
+                        cancellationToken);
+                    return ModelInputJson.Serialize(new
+                    {
+                        action = "diff",
+                        against = arguments.Against,
+                        from,
+                        files_changed = stats.FilesChanged,
+                        insertions = stats.Insertions,
+                        deletions = stats.Deletions,
+                        diff = text,
+                        truncated = cut,
+                        omitted_untracked_files = tree.OmittedFiles.Count == 0 ? null : tree.OmittedFiles.Take(20)
+                    });
+                }
+            case "history":
+                {
+                    var page = await service.Store.ListCheckpointsAsync(branch.ConversationId, arguments.Limit + 1, null, cancellationToken);
+                    return ModelInputJson.Serialize(new
+                    {
+                        action = "history",
+                        checkpoints = page.Take(arguments.Limit).Select(Summary),
+                        more = page.Count > arguments.Limit
+                    });
+                }
+            default:
+                {
+                    string commit;
+                    Guid? checkpointId = null;
+                    if (arguments.CheckpointId is { } id)
+                    {
+                        var checkpoint = await service.Store.GetCheckpointAsync(branch.ConversationId, id, cancellationToken)
+                                         ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
+                        commit = checkpoint.CommitSha;
+                        checkpointId = id;
+                    }
+                    else
+                        commit = await engine.ResolveAsync(root, arguments.Commit! + "^{commit}", cancellationToken)
+                                 ?? throw new KeyNotFoundException($"Commit {arguments.Commit} was not found (or is ambiguous).");
+                    var (text, cut) = await engine.ShowAsync(root, commit, arguments.StatOnly, arguments.MaxBytes, cancellationToken);
+                    return ModelInputJson.Serialize(new { action = "show", checkpoint_id = checkpointId, commit, text, truncated = cut });
+                }
         }
     }
 

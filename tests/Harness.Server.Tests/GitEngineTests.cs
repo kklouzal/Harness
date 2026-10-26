@@ -11,6 +11,13 @@ internal sealed class ManagedGitRuntime(WorkspaceSettings workspaces) : IExecRun
 {
     internal int GitRuns;
 
+    // Like NoopExecRuntime: no browser processes are owned, proven by an explicit empty catalogue,
+    // so conversation deletion can settle.
+    private readonly ExecFileFence _browserFixtureFence = new(Guid.NewGuid(), 0);
+    public ExecFileFence? FileExecutionFence => _browserFixtureFence;
+    public Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken) =>
+        Task.FromResult(new PlaywrightOwnershipCatalog(_browserFixtureFence, []));
+
     public async Task<GitRunResult> RunGitAsync(GitRunRequest request, CancellationToken token)
     {
         Interlocked.Increment(ref GitRuns);

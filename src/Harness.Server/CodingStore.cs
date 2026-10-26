@@ -529,8 +529,9 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>
-    /// Deletes the project's conversations and rows in one transaction, refusing while any of its
-    /// conversations has an active run or unsettled background job. Returns false when absent.
+    /// Deletes the project's rows (its branches, checkpoints and diagnostics cascade). Refused while
+    /// any conversation of the project still exists: conversations are deleted through their own
+    /// settled deletion (processes, browsers), never bypassed here. Returns false when absent.
     /// </summary>
     internal async Task<bool> DeleteProjectRowsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
@@ -543,30 +544,18 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             lockProject.Parameters.AddWithValue("owner", ownerUserId);
             if (await lockProject.ExecuteScalarAsync(cancellationToken) is null) return false;
         }
-        await using (var active = new NpgsqlCommand($"""
-            SELECT 1 FROM conversations c
-            WHERE c.owner_user_id = @owner
-              AND c.id IN (SELECT conversation_id FROM project_branches WHERE project_id = @id)
-            ORDER BY c.id FOR UPDATE;
-            SELECT EXISTS(SELECT 1 FROM project_branches b
-                WHERE b.project_id = @id AND ({ActiveWorkSql("b.conversation_id")}));
+        await using (var live = new NpgsqlCommand("""
+            SELECT count(*) FROM coding_conversations WHERE project_id = @id;
             """, connection, transaction))
         {
-            active.Parameters.AddWithValue("id", projectId);
-            active.Parameters.AddWithValue("owner", ownerUserId);
-            await using var reader = await active.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken)) { }
-            await reader.NextResultAsync(cancellationToken);
-            await reader.ReadAsync(cancellationToken);
-            if (reader.GetBoolean(0))
+            live.Parameters.AddWithValue("id", projectId);
+            var count = (long)(await live.ExecuteScalarAsync(cancellationToken))!;
+            if (count > 0)
                 throw new CodingConflictException(
-                    "A conversation of this project has an active run or a running background command; stop it before deleting the project.");
+                    $"The project still has {count} conversation(s); delete them first (their deletion settles their commands and browsers).");
         }
-        await using (var delete = new NpgsqlCommand("""
-            DELETE FROM conversations c USING project_branches b
-            WHERE b.project_id = @id AND c.id = b.conversation_id AND c.owner_user_id = @owner;
-            DELETE FROM projects WHERE id = @id AND owner_user_id = @owner;
-            """, connection, transaction))
+        await using (var delete = new NpgsqlCommand(
+                         "DELETE FROM projects WHERE id = @id AND owner_user_id = @owner;", connection, transaction))
         {
             delete.Parameters.AddWithValue("id", projectId);
             delete.Parameters.AddWithValue("owner", ownerUserId);

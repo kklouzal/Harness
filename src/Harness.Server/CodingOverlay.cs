@@ -37,7 +37,8 @@ internal static class CodingOverlay
                 .Append("at the end of every turn. git_inspect shows status, diffs and history; git_checkpoint saves a named milestone ")
                 .Append("or restores files; git_sync brings ").Append(coding.BaseBranch).Append(" into this branch.\n");
         builder.Append("Stay on this branch: do not switch branches, rewrite ").Append(coding.BaseBranch)
-            .Append(", or leave a rebase or merge in progress outside git_sync. Changes reach ").Append(coding.BaseBranch)
+            .Append(coding.Child ? ", or leave a rebase or merge in progress. Changes reach " : ", or leave a rebase or merge in progress outside git_sync. Changes reach ")
+            .Append(coding.BaseBranch)
             .Append(" only through pull requests, which this local project does not have yet; never merge into it yourself.\n");
         builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
         builder.Append("playwright_page stays rooted at the agent workspace, not this worktree.\n");

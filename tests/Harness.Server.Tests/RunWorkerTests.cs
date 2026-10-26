@@ -6576,7 +6576,9 @@ public sealed partial class RunWorkerPostgreSqlTests
         AssistantAttachmentService? assistantAttachments = null,
         ICloakToolService? cloakTools = null,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null,
-        ToolCallPolicyChain? toolPolicy = null)
+        ToolCallPolicyChain? toolPolicy = null,
+        ExecutionRootResolver? executionRoots = null,
+        CodingRunHooks? coding = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -6619,7 +6621,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider,
             conversationWakeStore: conversationWakeStore,
             assistantAttachments: assistantAttachments, cloakTools: cloakTools,
-            voiceOutboxWakeSignal: voiceOutboxWakeSignal, toolPolicy: toolPolicy);
+            voiceOutboxWakeSignal: voiceOutboxWakeSignal, toolPolicy: toolPolicy, executionRoots: executionRoots,
+            coding: coding);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime

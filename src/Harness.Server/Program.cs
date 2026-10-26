@@ -30,7 +30,7 @@ builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 // The coding-projects store replaces this source; until then every
 // conversation executes in its agent workspace.
-builder.Services.AddSingleton<CodingStore>();
+builder.Services.AddSingleton(sp => new CodingStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<ICodingRootSource>(sp => sp.GetRequiredService<CodingStore>());
 builder.Services.AddSingleton<IPendingConversationRewindSource>(sp => sp.GetRequiredService<CodingStore>());
 builder.Services.AddSingleton<CodingConversationGates>();

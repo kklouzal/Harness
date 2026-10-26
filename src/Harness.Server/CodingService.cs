@@ -555,6 +555,8 @@ internal sealed class CodingService(
                          ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
         if (scope == "files_and_conversation" && checkpoint.RunId is null)
             throw new ArgumentException("The branch-creation checkpoint has no turn to rewind the conversation to; rewind files only, or start a new conversation.");
+        if (scope == "files_and_conversation" && !await IsOwnRunAsync(conversationId, checkpoint.RunId!.Value, cancellationToken))
+            throw new ArgumentException("This checkpoint was recorded during a subagent's work, which is not part of this transcript; rewind files only, or choose a checkpoint of this conversation's own turns.");
         return await RestoreAsync(Worktree(branch), checkpoint, null, scope, "user", cancellationToken);
     }
 
@@ -586,17 +588,31 @@ internal sealed class CodingService(
         return rewind with { State = "redone" };
     }
 
-    /// <summary>/undo: rewind files and conversation to the end of the previous turn.</summary>
+    /// <summary>
+    /// /undo: undoes the newest committed turn, rewinding files and conversation to the turn
+    /// commit before it (files only when only the branch creation precedes it).
+    /// </summary>
     internal async Task<CodingRestoreOutcome> UndoAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken);
-        var recent = await Store.ListCheckpointsAsync(conversationId, 200, null, cancellationToken);
-        var lastRun = recent.FirstOrDefault(checkpoint => checkpoint.RunId is not null)?.RunId
-                      ?? throw new CodingConflictException("Nothing to undo: no turn has changed files yet.");
-        var target = recent.FirstOrDefault(checkpoint => checkpoint.RunId != lastRun)
-                     ?? throw new CodingConflictException("Nothing to undo.");
+        var recent = await Store.ListCheckpointsAsync(conversationId, 500, null, cancellationToken);
+        var turns = recent.Where(checkpoint => checkpoint.Kind == CodingCheckpointKind.Turn).ToArray();
+        if (turns.Length == 0) throw new CodingConflictException("Nothing to undo: no turn has committed changes yet.");
+        var target = turns.Length > 1 ? turns[1]
+            : recent.LastOrDefault(checkpoint => checkpoint.Kind == CodingCheckpointKind.Base)
+              ?? throw new CodingConflictException("The branch-creation checkpoint is no longer listed; rewind from the checkpoints list instead.");
         return await RewindAsync(ownerUserId, conversationId, target.Id,
-            target.RunId is null ? "files" : "files_and_conversation", cancellationToken);
+            target.Kind == CodingCheckpointKind.Base ? "files" : "files_and_conversation", cancellationToken);
+    }
+
+    private async Task<bool> IsOwnRunAsync(Guid conversationId, Guid runId, CancellationToken cancellationToken)
+    {
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id = @run AND conversation_id = @conversation);", connection);
+        command.Parameters.AddWithValue("run", runId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     // Mode -----------------------------------------------------------------------------------------
