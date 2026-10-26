@@ -22,12 +22,15 @@ internal static class TextBounds
     // Diagnostics can quote invalid provider/tool text. Repair only the bounded
     // diagnostic copy, never user content or executable inputs. This keeps an
     // error-reporting write from failing for the same invalid text it reports.
-    internal static string BoundDiagnostic(string value, int maximum)
+    internal static string BoundDiagnostic(string value, int maximum) => Repair(Truncate(value, maximum));
+
+    // NUL and each unpaired surrogate become U+FFFD; valid text is returned as is.
+    // Also for external data that is model input by contract (fetched web pages).
+    internal static string Repair(string value)
     {
-        var bounded = Truncate(value, maximum);
-        if (IsPersistable(bounded)) return bounded;
-        var result = new StringBuilder(bounded.Length);
-        foreach (var rune in bounded.EnumerateRunes())
+        if (IsPersistable(value)) return value;
+        var result = new StringBuilder(value.Length);
+        foreach (var rune in value.EnumerateRunes())
             result.Append(rune.Value == 0 ? Rune.ReplacementChar : rune);
         return result.ToString();
     }
