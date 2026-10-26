@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "5846ead4f765"
   annotations:
-    harness.openclaw.dev/source-commit: 5846ead4f7651e5bb9f2b1d421eadbcade7e7ff0
+    harness.openclaw.dev/source-commit: 5846ead4f76556bdd89491bbd4a7bf451dfc90e5
     harness.openclaw.dev/rebuilt-at: "2026-10-26T00:04:21.070671+00:00"
 spec:
   replicas: 1
@@ -27,7 +27,7 @@ spec:
         app.kubernetes.io/part-of: harness
         app.kubernetes.io/version: "5846ead4f765"
       annotations:
-        harness.openclaw.dev/source-commit: 5846ead4f7651e5bb9f2b1d421eadbcade7e7ff0
+        harness.openclaw.dev/source-commit: 5846ead4f76556bdd89491bbd4a7bf451dfc90e5
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
