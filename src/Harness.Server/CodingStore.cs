@@ -401,7 +401,11 @@ internal sealed record NewCodingCheckpoint(
     string CommitSha, string TreeSha, string? Label, int FilesChanged, int Insertions, int Deletions,
     IReadOnlyList<string> OmittedFiles);
 
-internal sealed class CodingConflictException(string message) : Exception(message);
+internal class CodingConflictException(string message) : Exception(message);
+
+/// <summary>The conversation's last run is still settling its turn commit; the same request succeeds
+/// once it has (HTTP 409 <c>turn_settling</c>, which clients retry briefly).</summary>
+internal sealed class CodingSettlingException(string message) : CodingConflictException(message);
 
 /// <summary>
 /// The coding store: projects, branches, conversation coding state, checkpoints, rewinds and

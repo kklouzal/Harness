@@ -48,6 +48,7 @@ import type { ComposerSessionState } from './composerSession.ts'
 import { decodeConversation, decodeExecutionScopes } from './workspaceContracts.ts'
 import { applyAcceptedTurn, dispatchQueuedHead } from './queuedTurnDispatch.ts'
 import { beginTurnEdit, isEditableTurnMessage, turnEditPath, turnEditRequest, type TurnEdit } from './turnEdit.ts'
+import { retryWhileSettling } from './settlingRetry.ts'
 import {
   commandExecutionPath,
   commandExecutionRequest,
@@ -368,6 +369,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   })
   const [editingTurn, setEditingTurn] = useState<TurnEdit | null>(null)
   const [sendingTurnEdit, setSendingTurnEdit] = useState(false)
+  /** Stops an edit's settling retries when the conversation changes or the workspace unmounts. */
+  const turnEditRetriesRef = useRef(new AbortController())
+  useEffect(() => {
+    const controller = new AbortController()
+    turnEditRetriesRef.current = controller
+    return () => controller.abort()
+  }, [selectedConversationId])
   const [executionScopes, setExecutionScopes] = useState<ExecutionScopes | null>(null)
   const executionScopeReadGenerationRef = useRef(0)
   const [executionScopeReload, setExecutionScopeReload] = useState(0)
@@ -2362,7 +2370,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setSendingTurnEdit(true)
     setChannelError('mutation', null)
     try {
-      const value = await api<unknown>(turnEditPath(conversationId), jsonRequest(turnEditRequest(edit, content)))
+      // The same requestId on every attempt: a retried edit is admitted at most once.
+      const value = await retryWhileSettling(() => api<unknown>(turnEditPath(conversationId),
+        jsonRequest(turnEditRequest(edit, content))), turnEditRetriesRef.current.signal)
       setComposerDrafts((current) => composerDraft(current, conversationId) === content
         ? setComposerDraft(current, conversationId, edit.previousDraft)
         : current)

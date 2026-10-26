@@ -178,6 +178,10 @@ internal static class ConversationTurnEditEndpoints
         {
             return Results.Conflict(new { error = exception.Message, code = "edit_files_not_restored" });
         }
+        catch (CodingSettlingException exception)
+        {
+            return Results.Conflict(new { error = exception.Message, code = "turn_settling" });
+        }
         catch (Exception exception) when (exception is CodingConflictException or GitOperationException)
         {
             return Results.Conflict(new { error = exception.Message, code = "turn_not_editable" });

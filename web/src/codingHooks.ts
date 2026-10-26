@@ -9,6 +9,7 @@ import {
 import { effectiveMode, modeSwitchReducer, observeStorage, type ProjectStorageView, type StorageObservation } from './codingModel.ts'
 import { isStorageOffline } from './remoteStorage.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { retryWhileSettling } from './settlingRetry.ts'
 
 export type Loadable<T> = { status: 'loading' } | { status: 'loaded'; value: T } | { status: 'failed'; error: string }
 
@@ -224,6 +225,13 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   const [stateAttempt, setStateAttempt] = useState(0)
   const conversationRef = useRef(conversationId)
   conversationRef.current = conversationId
+  /** Stops a rewind's or redo's settling retries when the conversation changes or the view unmounts. */
+  const settlingRetries = useRef(new AbortController())
+  useEffect(() => {
+    const controller = new AbortController()
+    settlingRetries.current = controller
+    return () => controller.abort()
+  }, [conversationId])
   const snapshotKey = snapshot
     ? [snapshot.latestCheckpoint?.id ?? '', snapshot.modeRevision, snapshot.pendingRewind?.rewindId ?? '', snapshot.mainCommit ?? '',
       snapshot.syncOperation ?? '', snapshot.worktreeState].join('|')
@@ -316,8 +324,8 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     setAction({ kind: 'rewind', error: null, busy: true })
     try {
       // The banner follows the conversation state stream, which the rewind notifies.
-      decodeRewindOutcome(await api<unknown>(codingPaths.rewind(conversationId),
-        jsonRequest({ checkpointId: checkpoint.id, scope })), checkpoint.id, scope)
+      decodeRewindOutcome(await retryWhileSettling(() => api<unknown>(codingPaths.rewind(conversationId),
+        jsonRequest({ checkpointId: checkpoint.id, scope })), settlingRetries.current.signal), checkpoint.id, scope)
       if (conversationRef.current !== conversationId) return false
       setAction(null)
       setRevision(value => value + 1)
@@ -335,7 +343,8 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     if (!conversationId) return
     setAction({ kind: 'redo', error: null, busy: true })
     try {
-      const redone = decodeRedoOutcome(await api<unknown>(codingPaths.redo(conversationId), { method: 'POST' }))
+      const redone = decodeRedoOutcome(await retryWhileSettling(() => api<unknown>(codingPaths.redo(conversationId),
+        { method: 'POST' }), settlingRetries.current.signal))
       if (conversationRef.current !== conversationId) return
       setRedoneRewindId(redone.rewindId)
       setAction(null)

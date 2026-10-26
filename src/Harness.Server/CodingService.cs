@@ -940,7 +940,7 @@ internal sealed class CodingService(
     private void RequireSettled(Guid conversationId, string operation)
     {
         if (IsSettling(conversationId))
-            throw new CodingConflictException(
+            throw new CodingSettlingException(
                 $"Cannot {operation} while the conversation's last turn is still settling (its changes are being committed); retry in a moment.");
     }
 

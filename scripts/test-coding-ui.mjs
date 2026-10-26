@@ -92,6 +92,8 @@ function fixture() {
     pendingQuestions: [],
     terminals: {},
     bodies: [],
+    // Per conversation route tail: how many more requests answer 409 turn_settling (the last run's turn commit).
+    settlingRefusals: {}, settlingBodies: [],
     // Remote shares (GET .../storage `location`): state, reason and the stored SMB credential view, per project.
     shares: {},
   }
@@ -375,6 +377,12 @@ async function route(state, request) {
       || (tail === 'pull-request' && method === 'POST') || (tail === 'terminals' && method === 'POST'))) {
       if (method !== 'GET') body()
       return offlineRefusal(state, entry.projectId)
+    }
+    if (method === 'POST' && state.settlingRefusals[tail] > 0) {
+      state.settlingRefusals[tail]--
+      state.settlingBodies.push({ tail, body: request.postDataJSON() })
+      return json({ error: 'Cannot rewind while the conversation\u2019s last turn is still settling (its changes are being committed); retry in a moment.',
+        code: 'turn_settling' }, 409)
     }
     if (tail === 'coding') {
       if (!entry) return json({ error: 'Not a coding conversation.' }, 404)
@@ -690,14 +698,19 @@ try {
       await dialog.getByText(/hidden from the transcript and from the model/).waitFor()
       await dialog.getByText(/force-updated/).count().then(count => assert.equal(count, 0, 'no pull request is open yet'))
       await shot('desktop-rewind-dialog')
+      // Sent right after a run: refused twice as still settling, then retried by the page without an error.
+      state.settlingRefusals = { rewind: 2, 'rewind/redo': 1 }
       await dialog.getByRole('button', { name: 'Rewind files & conversation' }).click()
       await dialog.waitFor({ state: 'detached' })
+      assert.deepEqual(state.settlingBodies.map(item => item.tail), ['rewind', 'rewind'])
       await emitState(c1, agentA)
       await inspector.getByText(/Files and conversation rewound to checkpoint #3 \(2 files restored\)/).waitFor()
       await page.locator('.rewind-notice', { hasText: 'hidden when you send your next message' }).waitFor()
       await shot('desktop-checkpoints-rewound')
       await page.locator('.rewind-notice').getByRole('button', { name: 'Redo' }).click()
       await page.locator('.rewind-notice').waitFor({ state: 'detached' })
+      assert.deepEqual(state.settlingBodies.map(item => item.tail), ['rewind', 'rewind', 'rewind/redo'])
+      assert.equal(await page.getByText(/still settling/).count(), 0, 'a retried refusal is not shown')
       await emitState(c1, agentA)
       await inspector.getByRole('button', { name: /Step 2 #3/ }).waitFor()
       if (await inspector.getByRole('button', { name: 'Rewind files only' }).count() === 0) await inspector.getByRole('button', { name: /Step 2 #3/ }).click()
@@ -918,10 +931,13 @@ try {
       const banner = page.locator('.turn-edit-banner')
       await banner.getByText(/This project's files are restored to how they were before this message\./).waitFor()
       await composer.fill('Add the coding rail with counts.')
+      state.settlingRefusals = { 'edit-turn': 1 }
+      state.settlingBodies = []
       await page.keyboard.press('Enter')
       await banner.waitFor({ state: 'detached' })
       const edits = state.bodies.filter(item => item.path === `/api/conversations/${c1}/edit-turn`).map(item => item.body)
       assert.equal(edits.length, 1)
+      assert.deepEqual(state.settlingBodies, [{ tail: 'edit-turn', body: edits[0] }], 'the retried edit repeats its request id')
       assert.equal(edits[0].runId, runA)
       assert.equal(edits[0].content, 'Add the coding rail with counts.')
       assert.match(edits[0].requestId, /^[0-9a-f-]{36}$/)

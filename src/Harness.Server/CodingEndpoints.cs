@@ -83,6 +83,7 @@ internal static class CodingEndpoints
         {
             return Results.Conflict(new { error = exception.Message, runningJobs = exception.Jobs, openTerminals = exception.Terminals });
         }
+        catch (CodingSettlingException exception) { return Results.Conflict(new { error = exception.Message, code = "turn_settling" }); }
         catch (CodingConflictException exception) { return Results.Conflict(new { error = exception.Message }); }
         catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }
         catch (ProjectImport.ImportException exception) { return Invalid(exception.Message); }

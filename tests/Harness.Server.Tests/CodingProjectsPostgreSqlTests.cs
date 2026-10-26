@@ -341,7 +341,16 @@ public sealed class CodingProjectsPostgreSqlTests
                        new { checkpointId = turn.Id, scope = "files" }, Token))
             {
                 Assert.Equal(HttpStatusCode.Conflict, settling.StatusCode);
-                Assert.Contains("still settling", (await Json(settling)).GetProperty("error").GetString());
+                var body = await Json(settling);
+                Assert.Contains("still settling", body.GetProperty("error").GetString());
+                // The code clients retry on (web: a few short retries before showing the refusal).
+                Assert.Equal("turn_settling", body.GetProperty("code").GetString());
+            }
+            using (var settling = await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/edit-turn",
+                       new { runId = first, content = "Write other notes", requestId = Guid.NewGuid().ToString() }, Token))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, settling.StatusCode);
+                Assert.Equal("turn_settling", (await Json(settling)).GetProperty("code").GetString());
             }
         }
         finally
