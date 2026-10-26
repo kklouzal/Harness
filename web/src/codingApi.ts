@@ -704,8 +704,12 @@ export function decodeRedoOutcome(value: unknown): { rewindId: string; state: 'r
 
 export type FileEntryType = 'directory' | 'file' | 'symlink' | 'submodule'
 export type FileEntry = { name: string; type: FileEntryType; mode: string; size: number | null }
-/** `commit` is null for the live working tree (no commit holds that state). */
-export type FileListing = { commit: string | null; path: string; entries: FileEntry[]; truncated: boolean }
+/**
+ * `commit` is null for the live working tree (no commit holds that state). Names are exactly as
+ * stored (spaces, backslashes and a leading `-` included), so a child's path is the listing's path
+ * joined with its name; `omitted` counts entries whose names are not valid UTF-8 (not listed).
+ */
+export type FileListing = { commit: string | null; path: string; entries: FileEntry[]; truncated: boolean; omitted: number }
 
 /** What the files API reads: a branch or commit, or a conversation's live working tree. */
 export type FileSource = { ref: string } | { worktree: string }
@@ -717,14 +721,15 @@ const sourceCommit = (value: unknown, source: FileSource) => 'worktree' in sourc
 export function decodeFileListing(value: unknown, path: string, source: FileSource): FileListing {
   const label = 'The file listing'
   if (!isRecord(value) || !sourceCommit(value.commit, source) || value.path !== path || typeof value.truncated !== 'boolean'
-    || !Array.isArray(value.entries) || value.entries.length > 1000) invalid(label)
+    || !isCount(value.omitted) || !Array.isArray(value.entries) || value.entries.length > 1000) invalid(label)
   const entries = list(value.entries, entry => {
-    if (!isRecord(entry) || !isText(entry.name, 4096) || entry.name.includes('/') || !isOneOf(entryTypes, entry.type)
+    if (!isRecord(entry) || !isText(entry.name, 4096) || entry.name.includes('/') || entry.name === '.' || entry.name === '..'
+      || !isOneOf(entryTypes, entry.type)
       || typeof entry.mode !== 'string' || !/^[0-7]{6}$/.test(entry.mode) || !(entry.size === null || isCount(entry.size)))
       invalid(label)
     return { name: entry.name, type: entry.type, mode: entry.mode, size: entry.size }
   }, label, entry => entry.name)
-  return { commit: value.commit as string | null, path: value.path, entries, truncated: value.truncated }
+  return { commit: value.commit as string | null, path: value.path, entries, truncated: value.truncated, omitted: value.omitted }
 }
 
 export type FileContent = { commit: string | null; path: string; size: number; binary: boolean; content: string | null; truncated: boolean }

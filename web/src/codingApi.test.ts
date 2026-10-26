@@ -228,19 +228,27 @@ test('diffs, rewinds and redo', () => {
 
 test('file listings and contents', () => {
   const at = { ref: 'main' }, worktree = { worktree: id(10) }
-  const listing = decodeFileListing({ commit: sha('d'), path: 'src', truncated: false, entries: [
+  const listing = decodeFileListing({ commit: sha('d'), path: 'src', truncated: false, omitted: 0, entries: [
     { name: 'app', type: 'directory', mode: '040000', size: null }, { name: 'main.ts', type: 'file', mode: '100644', size: 12 }] }, 'src', at)
   assert.equal(listing.entries.length, 2)
-  assert.throws(() => decodeFileListing({ commit: sha('d'), path: 'lib', truncated: false, entries: [] }, 'src', at))
-  assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false,
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: 'lib', truncated: false, omitted: 0, entries: [] }, 'src', at))
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false, omitted: 0,
     entries: [{ name: 'a/b', type: 'file', mode: '100644', size: 1 }] }, '', at))
+  // Names are exact (no trimming or rewriting); names that are not UTF-8 are only counted.
+  const odd = decodeFileListing({ commit: sha('d'), path: ' sub \\x', truncated: false, omitted: 2, entries: [
+    { name: ' spaced ', type: 'file', mode: '100644', size: 1 }, { name: '-dash', type: 'file', mode: '100644', size: 1 }] }, ' sub \\x', at)
+  assert.deepEqual([odd.path, odd.omitted, odd.entries.map(entry => entry.name)], [' sub \\x', 2, [' spaced ', '-dash']])
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false, entries: [] }, '', at), 'omitted is required')
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false, omitted: -1, entries: [] }, '', at))
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false, omitted: 0,
+    entries: [{ name: '..', type: 'directory', mode: '040000', size: null }] }, '', at))
   assert.equal(decodeFileContent({ commit: sha('d'), path: 'a.png', size: 9, binary: true, content: null, truncated: false }, 'a.png', at).binary, true)
   assert.throws(() => decodeFileContent({ commit: sha('d'), path: 'a', size: 1, binary: true, content: 'x', truncated: false }, 'a', at))
   // The working tree is no commit's state: its reads carry no commit, and a branch read must.
-  assert.equal(decodeFileListing({ commit: null, path: '', truncated: false, entries: [] }, '', worktree).commit, null)
+  assert.equal(decodeFileListing({ commit: null, path: '', truncated: false, omitted: 0, entries: [] }, '', worktree).commit, null)
   assert.equal(decodeFileContent({ commit: null, path: 'a', size: 1, binary: false, content: 'x', truncated: false }, 'a', worktree).content, 'x')
-  assert.throws(() => decodeFileListing({ commit: null, path: '', truncated: false, entries: [] }, '', at))
-  assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false, entries: [] }, '', worktree))
+  assert.throws(() => decodeFileListing({ commit: null, path: '', truncated: false, omitted: 0, entries: [] }, '', at))
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false, omitted: 0, entries: [] }, '', worktree))
 })
 
 const localLocation = { kind: 'local', state: 'online', reason: null, differences: [] }

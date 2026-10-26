@@ -615,6 +615,67 @@ public sealed class CodingProjectsPostgreSqlTests
             (await GetJsonAsync(harness, path, HttpStatusCode.NotFound)).GetProperty("error").GetString());
     }
 
+    // Names come back exactly as stored and can be requested back as listed (backslash, spaces at
+    // either end, a leading '-'); a name that is not UTF-8 cannot be named, so it is counted in
+    // `omitted`, in the working tree and at a commit alike.
+    [PostgreSqlFact]
+    public async Task FileBrowserNamesAreExactAndNonUtf8NamesAreCounted()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-file-names");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        var run = await AdmitTurnAsync(harness, conversation, "Odd names");
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "back\\slash.txt"), "backslash\n", Token);
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "-dash"), "dash\n", Token);
+        Directory.CreateDirectory(Path.Combine(worktree.ServerPath, " sub "));
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, " sub ", " inner.txt "), "inner\n", Token);
+        // .NET cannot spell a name that is not UTF-8 (nor delete it: the fixture's cleanup would fail).
+        await RawNameAsync("open(os.path.join(os.fsencode(sys.argv[1]), b'\\xff.bin'), 'wb').write(b'x')");
+        try
+        {
+            Assert.NotNull(await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token));
+            await FinishRunAsync(harness, run);
+            await AssertListingsAsync();
+        }
+        finally
+        {
+            await RawNameAsync("os.remove(os.path.join(os.fsencode(sys.argv[1]), b'\\xff.bin'))");
+        }
+
+        async Task RawNameAsync(string statement)
+        {
+            using var raw = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("python3")
+            {
+                ArgumentList = { "-c", "import os,sys; " + statement, worktree.ServerPath }
+            })!;
+            await raw.WaitForExitAsync(Token);
+            Assert.Equal(0, raw.ExitCode);
+        }
+
+        async Task AssertListingsAsync()
+        {
+            foreach (var at in new[] { $"ref=worktree&conversationId={conversation}", $"ref={Uri.EscapeDataString(branch.BranchName)}" })
+            {
+                var root = await GetJsonAsync(harness, $"/api/projects/{project}/files?{at}");
+                Assert.Equal(1, root.GetProperty("omitted").GetInt32());
+                var names = root.GetProperty("entries").EnumerateArray().Select(entry => entry.GetProperty("name").GetString()!).ToArray();
+                Assert.Equal([" sub ", "-dash", "back\\slash.txt"], names.Where(name => !name.StartsWith('.')).Order(StringComparer.Ordinal));
+                foreach (var (path, content) in new[] { ("-dash", "dash\n"), ("back\\slash.txt", "backslash\n"), (" sub / inner.txt ", "inner\n") })
+                {
+                    var file = await GetJsonAsync(harness, $"/api/projects/{project}/file?path={Uri.EscapeDataString(path)}&{at}");
+                    Assert.Equal((path, content), (file.GetProperty("path").GetString()!, file.GetProperty("content").GetString()!));
+                }
+                var sub = await GetJsonAsync(harness, $"/api/projects/{project}/files?path={Uri.EscapeDataString(" sub ")}&{at}");
+                Assert.Equal((" sub ", 0), (sub.GetProperty("path").GetString()!, sub.GetProperty("omitted").GetInt32()));
+                Assert.Equal(" inner.txt ", Assert.Single(sub.GetProperty("entries").EnumerateArray()).GetProperty("name").GetString());
+                await GetJsonAsync(harness, $"/api/projects/{project}/files?path={Uri.EscapeDataString("sub/../x")}&{at}", HttpStatusCode.BadRequest);
+            }
+        }
+    }
+
     [PostgreSqlFact]
     public async Task TurnCommitsRewindsAcrossThemAndRedoRestoresFilesAndBranch()
     {

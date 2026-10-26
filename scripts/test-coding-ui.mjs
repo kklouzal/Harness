@@ -338,10 +338,11 @@ async function route(state, request) {
       const path = url.searchParams.get('path') ?? ''
       const entries = path === '' ? [{ name: 'README.md', type: 'file', mode: '100644', size: readme.length },
         { name: 'src', type: 'directory', mode: '040000', size: null }, { name: 'package.json', type: 'file', mode: '100644', size: 512 },
-        ...(worktree ? [{ name: 'notes.txt', type: 'file', mode: '100644', size: 18 }] : [])]
+        ...(worktree ? [{ name: 'notes.txt', type: 'file', mode: '100644', size: 18 }, { name: ' odd\\name.txt ', type: 'file', mode: '100644', size: 4 }] : [])]
         : path === 'src' ? [{ name: 'App.tsx', type: 'file', mode: '100644', size: 8400 }, { name: 'codingApi.ts', type: 'file', mode: '100644', size: 3000 }]
           : null
-      return entries ? json({ commit, path, entries, truncated: false })
+      // The working tree root also holds one name that is not UTF-8: counted, not listed.
+      return entries ? json({ commit, path, entries, truncated: false, omitted: worktree && path === '' ? 1 : 0 })
         : json({ error: 'The path is not a directory at this ref.' }, 404)
     }
     if (tail === 'file') {
@@ -350,6 +351,7 @@ async function route(state, request) {
         content: '# Plan\n\n1. Add the **projects rail**.\n2. Wire the inspector panes.\n3. Verify phone layouts at 320 px.\n' })
       if (path === 'README.md') return json({ commit, path, size: readme.length, binary: false, content: readme, truncated: false })
       if (path === 'notes.txt' && worktree) return json({ commit, path, size: 18, binary: false, content: 'not committed yet\n', truncated: false })
+      if (path === ' odd\\name.txt ' && worktree) return json({ commit, path, size: 4, binary: false, content: 'odd\n', truncated: false })
       return json({ error: 'The path is not a file at this ref.' }, 404)
     }
   }
@@ -734,6 +736,13 @@ try {
       await inspector.getByRole('tab', { name: /Files/ }).click()
       assert.equal(await inspector.getByRole('button', { name: 'Working tree' }).getAttribute('aria-pressed'), 'true')
       await inspector.getByText(/as it is on disk now, including changes not yet committed/).waitFor()
+      // A name is used exactly as listed (spaces at both ends, a backslash); a name that is not UTF-8 is only counted.
+      await inspector.getByText('1 entry is not shown: its name is not valid UTF-8.').waitFor()
+      await inspector.getByRole('button', { name: /odd\\name\.txt/ }).click()
+      await inspector.locator('.file-line', { hasText: 'odd' }).waitFor()
+      assert.ok(state.requests.some(r => r.path === `/api/projects/${p1}/file`
+        && new URLSearchParams(r.search).get('path') === ' odd\\name.txt '), 'the request names the file exactly')
+      await inspector.getByRole('button', { name: 'All files' }).click()
       await inspector.getByRole('button', { name: /notes\.txt/ }).click()
       await inspector.locator('.file-line', { hasText: 'not committed yet' }).waitFor()
       await inspector.getByRole('button', { name: 'All files' }).click()

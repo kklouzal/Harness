@@ -604,6 +604,8 @@ function FileTreeEntries({ listing, directory, projectId, source, open }: {
         </button>}
     </li>)}
     {listing.truncated && <li className="muted file-tree-note">Only the first 1,000 entries are listed.</li>}
+    {listing.omitted > 0 && <li className="muted file-tree-note">{listing.omitted === 1 ? '1 entry is' : `${listing.omitted.toLocaleString()} entries are`} not
+      shown: {listing.omitted === 1 ? 'its name is' : 'their names are'} not valid UTF-8.</li>}
   </ul>
 }
 

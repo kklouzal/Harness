@@ -636,11 +636,20 @@ internal static class CodingEndpoints
         return (project, root, commit);
     }
 
+    internal const int MaxBrowserPathLength = 4096;
+
+    /// <summary>
+    /// A file-browser path exactly as a listing returned its names, joined with <c>/</c>: nothing is
+    /// trimmed or rewritten (a name may hold backslashes, spaces at either end or a leading
+    /// <c>-</c>); no segment is empty, <c>.</c> or <c>..</c>, and there is no NUL or unpaired
+    /// surrogate. Null, empty, <c>.</c> and <c>/</c> name the root. Git reads it only inside
+    /// <c>&lt;commit&gt;:&lt;path&gt;</c>, the worktree only beneath its confined descriptor.
+    /// </summary>
     private static string? BrowserPath(string? path)
     {
-        if (path is null || path.Trim() is "" or "." or "/") return "";
-        var normalized = ProjectImport.NormalizeSourcePath(path);
-        return normalized is null || normalized == "." || normalized.StartsWith('-') ? normalized == "." ? "" : null : normalized;
+        if (path is null or "" or "." or "/") return "";
+        if (path.Length > MaxBrowserPathLength || !TextBounds.IsPersistable(path)) return null;
+        return path.Split('/').Any(segment => segment is "" or "." or "..") ? null : path;
     }
 
     internal const string WorktreeRef = "worktree";
@@ -683,23 +692,39 @@ internal static class CodingEndpoints
         if (result.Status != "succeeded") return Results.NotFound(new { error = "The path is not a directory at this ref." });
         var entries = new List<object>();
         var truncated = result.StdoutTruncated;
-        foreach (var record in Encoding.UTF8.GetString(result.Stdout).Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        var omitted = 0;
+        ReadOnlyMemory<byte> remaining = result.Stdout;
+        while (!remaining.IsEmpty)
         {
-            if (entries.Count == MaxBrowserEntries) { truncated = true; break; }
-            var tab = record.IndexOf('\t');
+            var end = remaining.Span.IndexOf((byte)0);
+            var record = end < 0 ? remaining.Span : remaining.Span[..end];
+            remaining = end < 0 ? ReadOnlyMemory<byte>.Empty : remaining[(end + 1)..];
+            var tab = record.IndexOf((byte)'\t');
             if (tab < 0) continue;
-            var fields = record[..tab].Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var fields = Encoding.ASCII.GetString(record[..tab]).Split(' ', StringSplitOptions.RemoveEmptyEntries);
             if (fields.Length != 4) continue;
+            // Names are returned exactly as stored; one that is not UTF-8 cannot be named in a
+            // request, so it is counted, not shown.
+            if (BrowserName(record[(tab + 1)..]) is not { } name) { omitted++; continue; }
+            if (entries.Count == MaxBrowserEntries) { truncated = true; break; }
             entries.Add(new
             {
-                name = record[(tab + 1)..],
+                name,
                 type = fields[1] switch { "tree" => "directory", "commit" => "submodule", _ => fields[0] == "120000" ? "symlink" : "file" },
                 mode = fields[0],
                 size = long.TryParse(fields[3], NumberStyles.None, CultureInfo.InvariantCulture, out var size) ? size : (long?)null
             });
         }
-        return Results.Ok(new { commit = resolved.Commit, path = relative, entries, truncated });
+        return Results.Ok(new { commit = resolved.Commit, path = relative, entries, truncated, omitted });
     });
+
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    private static string? BrowserName(ReadOnlySpan<byte> raw)
+    {
+        try { return StrictUtf8.GetString(raw); }
+        catch (DecoderFallbackException) { return null; }
+    }
 
     /// <summary>
     /// A directory of the live worktree, with the file tools' confinement: every component is opened
@@ -712,15 +737,24 @@ internal static class CodingEndpoints
         if (IsGitMetadata(relative)) return Results.NotFound(new { error = "The path is not a directory in the working tree." });
         List<(string Name, WorkspaceFileSystem.EntryInfo Info)> found = [];
         var truncated = false;
+        var omitted = 0;
         try
         {
             using var directory = new WorkspaceFileSystem.DirectoryHandle(
                 WorkspaceFileSystem.OpenDirectory(worktree, relative.Length == 0 ? "." : relative), ".");
             foreach (var name in directory.EnumerateEntryNames().Order(StringComparer.Ordinal))
             {
-                if (relative.Length == 0 && name == ".git" || !TextBounds.IsPersistable(name)) continue;
+                if (relative.Length == 0 && name == ".git") continue;
+                // The runtime decodes a name that is not UTF-8 lossily (U+FFFD), so it no longer
+                // names its entry: such names are counted, not shown (as for git listings).
+                if (!TextBounds.IsPersistable(name)) { omitted++; continue; }
                 var info = directory.Inspect(name);
-                if (info.Kind is WorkspaceFileSystem.EntryKind.Missing or WorkspaceFileSystem.EntryKind.Other) continue;
+                if (info.Kind == WorkspaceFileSystem.EntryKind.Missing)
+                {
+                    if (name.Contains('\uFFFD')) omitted++;
+                    continue;
+                }
+                if (info.Kind == WorkspaceFileSystem.EntryKind.Other) continue;
                 if (found.Count == MaxBrowserEntries) { truncated = true; break; }
                 found.Add((name, info));
             }
@@ -746,7 +780,7 @@ internal static class CodingEndpoints
             },
             size = entry.Info.Kind == WorkspaceFileSystem.EntryKind.Directory ? (long?)null : entry.Info.Size
         });
-        return Results.Ok(new { commit = (string?)null, path = relative, entries, truncated });
+        return Results.Ok(new { commit = (string?)null, path = relative, entries, truncated, omitted });
     }
 
     private static Task<IResult> ReadFileAsync(Guid projectId, string? path, string? @ref, Guid? conversationId, CodingService service,
