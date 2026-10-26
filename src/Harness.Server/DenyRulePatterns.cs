@@ -556,11 +556,18 @@ internal sealed class PathRulePattern
     internal PatternMatch Match(IReadOnlyList<WordElement> path)
     {
         var globbed = path.Any(element => element.Kind is WordElementKind.GlobAny or WordElementKind.GlobOne);
-        foreach (var variant in _variants)
-        {
-            if (!globbed && GlobMatcher.Match(variant, path)) return PatternMatch.Definite;
-            if (globbed && GlobMatcher.Match(variant, path, globsMayExpand: true)) return PatternMatch.Possible;
-        }
+        var holed = path.Any(element => element.Kind == WordElementKind.Hole);
+        // A definite match needs no help from holes or globs (holes are only absorbed by the
+        // pattern's own wildcards here); the literal parts alone decide it.
+        if (!globbed)
+            foreach (var variant in _variants)
+                if (GlobMatcher.Match(variant, path)) return PatternMatch.Definite;
+        // Otherwise a run-time value ('cat "$f"') or an unexpanded glob could name a denied path, so
+        // an unknown operand is a possible match of a path deny rule, like an unknown command name.
+        if (globbed || holed)
+            foreach (var variant in _variants)
+                if (GlobMatcher.Match(variant, path, holesMayBeAnyText: holed, globsMayExpand: globbed))
+                    return PatternMatch.Possible;
         return PatternMatch.None;
     }
 }
