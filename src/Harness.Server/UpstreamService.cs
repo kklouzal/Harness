@@ -568,26 +568,43 @@ internal sealed class UpstreamService(
         }
         if (record is { State: "open", PendingCommit: { } pending } && record.NextPushAt <= now.UtcDateTime)
         {
+            GitHubPullRequest? pull = null;
+            var pushed = false;
             try
             {
-                await PushAsync(project, upstream, token, record, pending, record.PendingRewritten, cancellationToken);
-                if (await directory.FindConversationBranchAsync(lease.OwnerUserId, record.ConversationId, cancellationToken) is { } branch
-                    && record.Number is { } number)
+                if (record.Number is { } number)
                 {
-                    var read = await github.GetPullRequestAsync(upstream.Repository, token, number, null, cancellationToken);
-                    if (read.PullRequest is { } pull)
+                    // Read first, as the interactive open does: a pull request merged or closed since
+                    // the last poll receives no further push (that could recreate a deleted head branch).
+                    pull = (await github.GetPullRequestAsync(upstream.Repository, token, number, null, cancellationToken)).PullRequest;
+                    if (pull is not null && pull is not { State: "open", Merged: false })
                     {
-                        if (pull is { State: "open", Merged: false })
-                            pull = await RefreshBodyAsync(upstream, token, pull, branch, record.LinkUrl, cancellationToken);
                         await store.RecordPullRequestAsync(record.ConversationId, pull, null, null, NextPoll(pull), cancellationToken);
+                        if (pull.Merged && await store.GetPullRequestAsync(lease.OwnerUserId, lease.Key, cancellationToken) is { } mergedRecord)
+                            await SettleMergeAsync(project, upstream, mergedRecord, cancellationToken);
+                        return;
                     }
                 }
+                await PushAsync(project, upstream, token, record, pending, record.PendingRewritten, cancellationToken);
+                pushed = true;
             }
             catch (UpstreamException failure)
             {
                 await store.RecordPushFailureAsync(record.ConversationId, failure.Code, failure.Message,
                     PermanentPushFailures.Contains(failure.Code) ? null : failure.RetryAt ?? now.Add(FailureBackoff), cancellationToken);
             }
+            // The push landed: a failed summary refresh is a poll error, not a push error.
+            if (pushed && pull is not null)
+                try
+                {
+                    if (await directory.FindConversationBranchAsync(lease.OwnerUserId, record.ConversationId, cancellationToken) is { } branch)
+                        pull = await RefreshBodyAsync(upstream, token, pull, branch, record.LinkUrl, cancellationToken);
+                    await store.RecordPullRequestAsync(record.ConversationId, pull, null, null, NextPoll(pull), cancellationToken);
+                }
+                catch (UpstreamException failure)
+                {
+                    await RecordWorkFailureAsync(record, failure, clock.GetUtcNow(), cancellationToken);
+                }
             record = await store.GetPullRequestAsync(lease.OwnerUserId, lease.Key, cancellationToken) ?? record;
         }
         if (record is { State: "open", Number: { } prNumber } && record.NextPollAt <= clock.GetUtcNow().UtcDateTime)

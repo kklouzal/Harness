@@ -419,6 +419,34 @@ public sealed class UpstreamPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AQueuedPushIsNotSentToAPullRequestMergedOrClosedSinceTheLastPoll()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        await ConfigureWithToken(harness);
+        foreach (var merge in new[] { true, false })
+        {
+            var slug = merge ? "merged-work" : "closed-work";
+            var remote = "harness/demo-project/" + slug;
+            var (conversation, tip) = await StartBranchAsync(harness, slug);
+            using (var opened = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+                Assert.Equal(HttpStatusCode.OK, opened.StatusCode);
+            var number = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!.Number!.Value;
+            if (merge) harness.Api.SquashMerge(number);
+            else harness.Api.Close(number);
+            // A turn commit queued before the worker noticed: read first, never pushed.
+            var late = FixtureGit.Commit(harness.ProjectRepository, tip, "late", "Agent: late");
+            Assert.Equal(UpstreamQueueStatus.Queued,
+                await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, conversation, late, false, token));
+            await harness.Service.RunDueWorkAsync(16, token);
+            Assert.Equal(tip, FixtureGit.Ref(harness.Upstream, "refs/heads/" + remote));
+            var record = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!;
+            Assert.Equal(merge ? "merged" : "closed", record.State);
+            Assert.Null(record.PushError);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task HeadCommitChecksAreReadConditionallyAtPollTimeAndRefusedSourcesAreReportedNotFailed()
     {
         await using var harness = await StartAsync();
