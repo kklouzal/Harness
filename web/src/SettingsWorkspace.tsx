@@ -115,6 +115,10 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
     title: 'Storage',
     description: 'Durable data usage and housekeeping policy.',
   },
+  rules: {
+    title: 'Rules',
+    description: 'Deny rules for tools, shell commands and paths, by scope.',
+  },
 }
 
 export type SettingsWorkspaceHandle = {
