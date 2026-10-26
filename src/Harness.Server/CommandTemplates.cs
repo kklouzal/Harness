@@ -496,15 +496,24 @@ internal sealed class CommandTemplateCatalog(
         CancellationToken cancellationToken)
     {
         var files = new List<TemplateFile>();
-        List<(string Name, FileAttributes Attributes)> entries;
+        // The first MaximumDirectoryEntries names (ordinal) are kept while enumerating, in a
+        // max-heap of that size: memory stays bounded however large the directory is, and the
+        // choice does not depend on the file system's enumeration order.
+        var kept = new PriorityQueue<(string Name, FileAttributes Attributes), string>(
+            MaximumDirectoryEntries + 1, Comparer<string>.Create((left, right) => string.CompareOrdinal(right, left)));
+        var total = 0;
         try
         {
             using var descriptor = WorkspaceFileSystem.OpenDirectory(root, directory);
-            entries = new DirectoryInfo($"/proc/self/fd/{descriptor.DangerousGetHandle().ToInt32()}")
-                .EnumerateFileSystemInfos()
-                .Select(entry => (entry.Name, entry.Attributes))
-                .OrderBy(entry => entry.Name, StringComparer.Ordinal)
-                .ToList();
+            foreach (var entry in new DirectoryInfo($"/proc/self/fd/{descriptor.DangerousGetHandle().ToInt32()}")
+                         .EnumerateFileSystemInfos())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                total++;
+                if (kept.Count < MaximumDirectoryEntries) kept.Enqueue((entry.Name, entry.Attributes), entry.Name);
+                else if (string.CompareOrdinal(entry.Name, kept.Peek().Name) < 0)
+                    kept.EnqueueDequeue((entry.Name, entry.Attributes), entry.Name);
+            }
         }
         catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception)) { return files; }
         catch (IOException exception) when (WorkspaceFileSystem.IsSymbolicLinkRefusal(exception))
@@ -519,12 +528,11 @@ internal sealed class CommandTemplateCatalog(
                 "The directory could not be read safely (" + TextBounds.BoundDiagnostic(exception.Message, 200) + ")."));
             return files;
         }
-        if (entries.Count > MaximumDirectoryEntries)
-        {
+        if (total > MaximumDirectoryEntries)
             diagnostics.Add(CommandDiagnostic.Warning(source, directory, null,
-                $"Only the first {MaximumDirectoryEntries} of {entries.Count} entries (by name) were read."));
-            entries = entries.Take(MaximumDirectoryEntries).ToList();
-        }
+                $"Only the first {MaximumDirectoryEntries} of {total} entries (by name) were read."));
+        var entries = new (string Name, FileAttributes Attributes)[kept.Count];
+        for (var index = entries.Length - 1; index >= 0; index--) entries[index] = kept.Dequeue();
         foreach (var (entryName, attributes) in entries)
         {
             cancellationToken.ThrowIfCancellationRequested();

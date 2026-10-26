@@ -229,6 +229,28 @@ public sealed class CommandRegistryTests : IDisposable
         Assert.True(openCode.Template!.Subagent);
     }
 
+    // The entry bound keeps the first names by ordinal order (not the file system's enumeration
+    // order) and reports the directory's real size.
+    [Fact]
+    public void ALargeTemplateDirectoryIsReadUpToItsFirstNamesInOrder()
+    {
+        var directory = Path.Combine(_root, ".harness", "commands");
+        Directory.CreateDirectory(directory);
+        var total = CommandTemplateCatalog.MaximumDirectoryEntries + 37;
+        // Created in descending order so creation (and typical enumeration) order differs from name order.
+        foreach (var index in Enumerable.Range(0, total).Reverse())
+            File.WriteAllText(Path.Combine(directory, $"t{index:D3}.md"), "Run $ARGUMENTS");
+        var diagnostics = new List<CommandDiagnostic>();
+
+        var files = CommandTemplateCatalog.ReadDirectory(_root, CommandSources.Workspace, ".harness/commands",
+            diagnostics, TestContext.Current.CancellationToken);
+
+        Assert.Equal(Enumerable.Range(0, CommandTemplateCatalog.MaximumDirectoryEntries).Select(index => $"t{index:D3}"),
+            files.Select(file => file.Name));
+        Assert.Equal($"Only the first {CommandTemplateCatalog.MaximumDirectoryEntries} of {total} entries (by name) were read.",
+            Assert.Single(diagnostics).Message);
+    }
+
     [Fact]
     public void WorkspaceDirectoriesReportEveryUnreadableEntry()
     {
