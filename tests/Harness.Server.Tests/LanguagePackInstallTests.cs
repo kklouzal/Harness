@@ -201,10 +201,10 @@ public sealed class LanguagePackInstallTests : IDisposable
         Assert.Equal("size_mismatch", (await DownloadAsync(artifact with { Bytes = payload.Length + 1 },
             new FakeHandler(_ => Bytes(payload, announceLength: false))))?.Code);
         Assert.Contains("non-https", (await DownloadAsync(artifact, new FakeHandler(_ => new HttpResponseMessage(HttpStatusCode.MovedPermanently)
-            { Headers = { Location = new Uri("http://example.invalid/a") } })))!.Message);
+        { Headers = { Location = new Uri("http://example.invalid/a") } })))!.Message);
         Assert.Contains("HTTP 404", (await DownloadAsync(artifact, new FakeHandler(_ => new HttpResponseMessage(HttpStatusCode.NotFound))))!.Message);
         Assert.Contains("redirects", (await DownloadAsync(artifact, new FakeHandler(request => new HttpResponseMessage(HttpStatusCode.Found)
-            { Headers = { Location = new Uri(request.RequestUri + "x") } })))!.Message);
+        { Headers = { Location = new Uri(request.RequestUri + "x") } })))!.Message);
     }
 
     // A two-component pack served from memory; failing selects a component whose bytes are wrong.
@@ -215,15 +215,34 @@ public sealed class LanguagePackInstallTests : IDisposable
         var manifest = LanguagePackTestKit.Manifest(version: version);
         JsonObject Artifact(string url, byte[] bytes, string prefix) => new()
         {
-            ["url"] = url, ["bytes"] = bytes.Length, ["sha256"] = Sha(bytes), ["archive"] = "tar.gz", ["strip_prefix"] = prefix,
-            ["max_unpacked_bytes"] = 10_000, ["max_entries"] = 10
+            ["url"] = url,
+            ["bytes"] = bytes.Length,
+            ["sha256"] = Sha(bytes),
+            ["archive"] = "tar.gz",
+            ["strip_prefix"] = prefix,
+            ["max_unpacked_bytes"] = 10_000,
+            ["max_entries"] = 10
         };
         manifest["components"] = new JsonArray(
-            new JsonObject { ["id"] = "server", ["name"] = "Server", ["version"] = version, ["licence"] = "MIT",
-                ["licence_url"] = "https://example.invalid/l", ["artifact"] = Artifact("https://example.invalid/server", first, "package/") },
-            new JsonObject { ["id"] = "tool", ["name"] = "Tool", ["version"] = version, ["licence"] = "Apache-2.0 WITH LLVM-exception",
-                ["licence_url"] = "https://example.invalid/l", ["artifact"] = Artifact("https://example.invalid/tool", second, "tool/"),
-                ["executables"] = new JsonArray("run") });
+            new JsonObject
+            {
+                ["id"] = "server",
+                ["name"] = "Server",
+                ["version"] = version,
+                ["licence"] = "MIT",
+                ["licence_url"] = "https://example.invalid/l",
+                ["artifact"] = Artifact("https://example.invalid/server", first, "package/")
+            },
+            new JsonObject
+            {
+                ["id"] = "tool",
+                ["name"] = "Tool",
+                ["version"] = version,
+                ["licence"] = "Apache-2.0 WITH LLVM-exception",
+                ["licence_url"] = "https://example.invalid/l",
+                ["artifact"] = Artifact("https://example.invalid/tool", second, "tool/"),
+                ["executables"] = new JsonArray("run")
+            });
         manifest.Remove("formatter");
         var bytes = JsonSerializer.SerializeToUtf8Bytes(manifest);
         var handler = new FakeHandler(request =>

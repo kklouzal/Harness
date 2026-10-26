@@ -21,8 +21,11 @@ public sealed class LanguagePackManifestTests
         manifest["notes"] = "Run the fake build with exec.";
         manifest["linters"] = new JsonArray(new JsonObject
         {
-            ["id"] = "fake-lint", ["command"] = "${tool:node}", ["args"] = new JsonArray("${component:server}/fake-lsp-server.mjs"),
-            ["memory_limit_mib"] = 128, ["startup_timeout_seconds"] = 5
+            ["id"] = "fake-lint",
+            ["command"] = "${tool:node}",
+            ["args"] = new JsonArray("${component:server}/fake-lsp-server.mjs"),
+            ["memory_limit_mib"] = 128,
+            ["startup_timeout_seconds"] = 5
         });
         return manifest;
     }

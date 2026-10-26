@@ -300,7 +300,8 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
         if (stdin && Encoding.UTF8.GetByteCount(text) > LanguageServerEndpoints.MaximumFormatBytes)
             return (new JsonObject
             {
-                ["status"] = "skipped", ["formatted"] = false,
+                ["status"] = "skipped",
+                ["formatted"] = false,
                 ["error"] = $"files over {LanguageServerEndpoints.MaximumFormatBytes / 1024} KiB are not formatted"
             }, null);
         var reply = await CallAsync<LanguageFormatReply>("v1/language/format",
@@ -310,7 +311,9 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
         if (reply.Failure is not null || reply.Value!.Status != LanguageStatus.Ok)
             return (new JsonObject
             {
-                ["status"] = reply.Value?.Status ?? LanguageStatus.Unavailable, ["formatted"] = false, ["formatter"] = formatter.Id,
+                ["status"] = reply.Value?.Status ?? LanguageStatus.Unavailable,
+                ["formatted"] = false,
+                ["formatter"] = formatter.Id,
                 ["error"] = (reply.Failure ?? reply.Value!.Message) + " The edit itself was kept unformatted."
             }, null);
         string formatted;
@@ -328,7 +331,9 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
             if (write.Outcome != "success")
                 return (new JsonObject
                 {
-                    ["status"] = "conflict", ["formatted"] = false, ["formatter"] = formatter.Id,
+                    ["status"] = "conflict",
+                    ["formatted"] = false,
+                    ["formatter"] = formatter.Id,
                     ["error"] = $"The formatted text was not written ({write.Code}): {write.Error}"
                 }, null);
             return (Formatted(formatter.Id, write.Sha256!, write.Diff ?? UnifiedDiff.Create(text, formatted, null)), formatted);
@@ -351,7 +356,10 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
         ["note"] = "The formatter rewrote the file after the edit; use this sha256 for the next expected_sha256.",
         ["diff"] = new JsonObject
         {
-            ["unified"] = diff.Text, ["added"] = diff.Added, ["removed"] = diff.Removed, ["truncated"] = diff.Truncated
+            ["unified"] = diff.Text,
+            ["added"] = diff.Added,
+            ["removed"] = diff.Removed,
+            ["truncated"] = diff.Truncated
         }
     };
 
@@ -631,7 +639,10 @@ internal static class DiagnosticsDelta
         {
             var entry = new JsonObject
             {
-                ["severity"] = item.Severity, ["line"] = item.Line, ["column"] = item.Column, ["message"] = item.Message
+                ["severity"] = item.Severity,
+                ["line"] = item.Line,
+                ["column"] = item.Column,
+                ["message"] = item.Message
             };
             if (item.Source is not null) entry["source"] = item.Source;
             if (item.Code is not null) entry["code"] = item.Code;

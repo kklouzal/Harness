@@ -10,6 +10,7 @@
 | Browser work across turns | `playwright_page`; conversation-scoped managed browser, subject to idle expiry. |
 | Read one public web page as text | `web_fetch`; Core-executed, private-network guarded, no browser or JavaScript ([Web Fetch](web-fetch.md)). |
 | Files | `file_list`, `file_search`, `file_read`, `file_create`, `file_edit`; confined to the agent workspace. |
+| Compiler/type-checker problems, semantic navigation | `diagnostics`, `code_navigate`; offered while a [language pack](language-packs.md) is installed. |
 | Scheduled independent work | `cron_list` / `cron_edit` or the Cron UI. |
 | Resume this work after a delay | `yield_until`; persist a wake and end the current turn. |
 | Parallel bounded analysis/work | `subagent_create`, `subagent_status`, `subagent_cancel`, `subagent_wait`. |
@@ -23,7 +24,7 @@ The fixed catalogue and each tool’s parser are authoritative for exact fields.
 
 Foreground/background default timeouts are 900/3,600 seconds and are adjustable in Runtime Settings. A foreground shell that leaves owned descendants behind fails and those descendants are terminated. Cancellation/timeouts target the complete owned process group; a successful shell exit alone is not permission to retain untracked daemon work.
 
-The command environment is deliberately bounded: Bash and trusted tool PATH, the workspace’s `.tools/bin`, `.home`, `.tmp`, locale/time zone, and the documented noninteractive/Playwright settings. No server/database/identity/Codex/channel secrets, `BASH_ENV`, profile or arbitrary workspace environment file is inherited. `TMPDIR` is persistent per-agent scratch; global `/tmp` and `/dev/shm` remain bounded shared volatile mounts.
+The command environment is deliberately bounded: Bash and trusted tool PATH, the workspace’s `.tools/bin`, `.home`, `.tmp`, locale/time zone, the documented noninteractive/Playwright settings, and the toolchains of installed [language packs](language-packs.md) (for example `dotnet` with `DOTNET_ROOT`, placed after `.tools/bin` on PATH). No server/database/identity/Codex/channel secrets, `BASH_ENV`, profile or arbitrary workspace environment file is inherited. `TMPDIR` is persistent per-agent scratch; global `/tmp` and `/dev/shm` remain bounded shared volatile mounts.
 
 System packages cannot be installed at runtime. The reviewed exec image provides `esbuild` 0.28.2 on `PATH`. Bake other common dependencies into the reviewed exec image; put occasional user-owned tools in the workspace. New workspace ignores cover `.harness`, `.tools`, `.home`, `.tmp` and Playwright state without replacing an existing user-maintained ignore file. No automatic `STATE.md` is created to compete with the goal ledger.
 
@@ -113,6 +114,8 @@ A successful `file_edit`, and a `file_create` that replaces a file, returns `dif
 `file_create` content is capped at 61,440 UTF-8 bytes (the same per-call bound as `file_edit` text). Without `expected_sha256` it only creates new files. Its `already_exists` conflict reports the current size and sha256 and the exact retry (`expected_sha256` set to that sha256) for a deliberate whole-file replacement; a stale hash or a hash for a missing file writes nothing and says what to do. `file_create` and artifact paths reject escapes/symlinks according to their confined filesystem contracts.
 
 File tools and `attach_file` take workspace-relative paths. An absolute path that lexically names the agent's own workspace, as exec shows it (`/workspaces/<agent-id>/…`) or as the server stores it, is converted to the equivalent relative path and the result carries a `note`; dot segments are resolved first and the converted path passes the same confinement, so this never reaches another workspace, a symlink target or `/tmp`. Other absolute paths are rejected with the workspace root and the `.tmp/` alternative. Unsupported-property errors list the tool's supported properties, and invalid-JSON errors include the parser's position.
+
+When an installed language pack handles the file, a changing `file_edit` or `file_create` also returns a bounded `diagnostics` delta (new and resolved problems relative to the file before the call) and, when the root enables it in `.harness/format.json`, a reported `format` result with the formatter's sha256 and diff; neither can fail the edit or block it beyond its bound. See [Language packs](language-packs.md#after-file_edit-and-file_create).
 
 A successful `file_read`, `file_edit`, `file_create` or `file_list` below a subdirectory with its own `AGENTS.md` (or `CLAUDE.md`) appends that file once per context as a `project_instructions` object; see [project instructions](context.md#project-instructions).
 

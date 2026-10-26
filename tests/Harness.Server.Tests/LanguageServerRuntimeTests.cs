@@ -260,9 +260,11 @@ public sealed class LanguageServerRuntimeTests
         var escape = Path.Combine(AppContext.BaseDirectory, $"escape-{Guid.NewGuid():N}.txt");
         var pack = fixture.Publish(LanguagePackTestKit.Manifest(formatter: new JsonObject
         {
-            ["id"] = "writer", ["command"] = "${tool:node}",
+            ["id"] = "writer",
+            ["command"] = "${tool:node}",
             ["args"] = new JsonArray("-e", $"require('fs').writeFileSync('{escape}','x')"),
-            ["mode"] = "stdin", ["timeout_seconds"] = 5
+            ["mode"] = "stdin",
+            ["timeout_seconds"] = 5
         }));
         var result = await fixture.Manager.FormatAsync(fixture.Root, pack, "a.fake", "x", TestContext.Current.CancellationToken);
         Assert.Equal(LanguageStatus.Failed, result.Status);

@@ -9,6 +9,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Architecture](architecture.md) | Components, ownership, execution scopes, persistence, provider contracts, and limitations. |
 | [Providers](providers.md) | Plugins, independent defaults, native Codex, compatibility, caching, and removal. |
 | [Execution](execution.md) | Shell/file/terminal tools, jobs, timers, Cron, subagents, and cleanup. |
+| [Language packs](language-packs.md) | Pack format, installation onto the tools volume, language servers in the sidecar, diagnostics deltas, navigation and reported formatting. |
 | [Context and compaction](context.md) | Exact versus estimated usage, protected history, summary admission, native checkpoints, and skill exclusion. |
 | [Goals and Skill Library](goals-and-skills.md) | Incremental hierarchical intent, observer controls, procedural mining, delivery, and inactivity retention. |
 | [Memory and attachments](memory.md) | Explicit memory, Wiki, indexing, dreaming, consolidation, and source retention. |

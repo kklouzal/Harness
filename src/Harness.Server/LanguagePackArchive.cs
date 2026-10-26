@@ -95,10 +95,13 @@ internal sealed class LanguagePackDownloader(HttpMessageInvoker transport, TimeP
             long total = 0;
             await using (var source = await response.Content.ReadAsStreamAsync(token))
             await using (var file = new FileStream(destination, new FileStreamOptions
-                         {
-                             Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
-                             BufferSize = 0, Options = FileOptions.Asynchronous
-                         }))
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                BufferSize = 0,
+                Options = FileOptions.Asynchronous
+            }))
             {
                 var buffer = new byte[81_920];
                 while (true)
@@ -284,10 +287,12 @@ internal static class LanguagePackArchive
             EnsureParents(relative);
             var path = Path.Combine(destination, relative);
             using (var output = new FileStream(path, new FileStreamOptions
-                   {
-                       Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
-                       UnixCreateMode = executable ? ExecutableMode : FileMode644
-                   }))
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.Write,
+                Share = FileShare.None,
+                UnixCreateMode = executable ? ExecutableMode : FileMode644
+            }))
             {
                 var buffer = new byte[81_920];
                 while (true)

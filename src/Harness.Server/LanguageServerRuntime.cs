@@ -489,7 +489,8 @@ internal static class LanguageProcess
             await ExecTool.TerminateExecutionAsync(process, process.Id, useTrustedLauncher);
         }
         catch (Exception exception) when (exception is InvalidOperationException or IOException
-                                          or System.ComponentModel.Win32Exception) { }
+                                          or System.ComponentModel.Win32Exception)
+        { }
     }
 
     /// <summary>Resident memory of a process and all of its descendants, from /proc; null when unreadable.</summary>

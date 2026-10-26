@@ -24,35 +24,44 @@ internal static class LanguagePackTestKit
     internal static JsonObject Manifest(string id = "fake", string version = "1", string[]? serverArgs = null,
         JsonObject? formatter = null, JsonArray? linters = null, JsonObject? settings = null, int memoryLimit = 512,
         string[]? patterns = null) => DropNulls(new JsonObject
-    {
-        ["schema"] = "harness.language-pack/1",
-        ["id"] = id,
-        ["version"] = version,
-        ["language"] = "Fake",
-        ["summary"] = "Deterministic fixture language.",
-        ["files"] = new JsonArray((patterns ?? ["*.fake"]).Select(pattern => (JsonNode)new JsonObject
+        {
+            ["schema"] = "harness.language-pack/1",
+            ["id"] = id,
+            ["version"] = version,
+            ["language"] = "Fake",
+            ["summary"] = "Deterministic fixture language.",
+            ["files"] = new JsonArray((patterns ?? ["*.fake"]).Select(pattern => (JsonNode)new JsonObject
             { ["pattern"] = pattern, ["language_id"] = "fake" }).ToArray()),
-        ["requires"] = new JsonArray(new JsonObject { ["name"] = "node", ["path"] = NodePath }),
-        ["components"] = new JsonArray(new JsonObject
-        {
-            ["id"] = "server", ["name"] = "Fake server", ["version"] = "1", ["licence"] = "MIT",
-            ["licence_url"] = "https://example.invalid/licence",
-            ["artifact"] = new JsonObject
+            ["requires"] = new JsonArray(new JsonObject { ["name"] = "node", ["path"] = NodePath }),
+            ["components"] = new JsonArray(new JsonObject
             {
-                ["url"] = "https://example.invalid/fake.tar.gz", ["bytes"] = 1, ["sha256"] = ZeroSha, ["archive"] = "tar.gz",
-                ["max_unpacked_bytes"] = 1_000_000, ["max_entries"] = 10
-            }
-        }),
-        ["language_server"] = new JsonObject
-        {
-            ["id"] = "fake-ls", ["command"] = "${tool:node}",
-            ["args"] = new JsonArray(new[] { "${component:server}/fake-lsp-server.mjs" }.Concat(serverArgs ?? []).Select(value => (JsonNode)value!).ToArray()),
-            ["settings"] = settings,
-            ["memory_limit_mib"] = memoryLimit, ["startup_timeout_seconds"] = 20
-        },
-        ["linters"] = linters ?? new JsonArray(),
-        ["formatter"] = formatter
-    });
+                ["id"] = "server",
+                ["name"] = "Fake server",
+                ["version"] = "1",
+                ["licence"] = "MIT",
+                ["licence_url"] = "https://example.invalid/licence",
+                ["artifact"] = new JsonObject
+                {
+                    ["url"] = "https://example.invalid/fake.tar.gz",
+                    ["bytes"] = 1,
+                    ["sha256"] = ZeroSha,
+                    ["archive"] = "tar.gz",
+                    ["max_unpacked_bytes"] = 1_000_000,
+                    ["max_entries"] = 10
+                }
+            }),
+            ["language_server"] = new JsonObject
+            {
+                ["id"] = "fake-ls",
+                ["command"] = "${tool:node}",
+                ["args"] = new JsonArray(new[] { "${component:server}/fake-lsp-server.mjs" }.Concat(serverArgs ?? []).Select(value => (JsonNode)value!).ToArray()),
+                ["settings"] = settings,
+                ["memory_limit_mib"] = memoryLimit,
+                ["startup_timeout_seconds"] = 20
+            },
+            ["linters"] = linters ?? new JsonArray(),
+            ["formatter"] = formatter
+        });
 
     private static JsonObject DropNulls(JsonObject item)
     {
@@ -63,10 +72,12 @@ internal static class LanguagePackTestKit
 
     internal static JsonObject Formatter(string mode, params string[] extra) => new()
     {
-        ["id"] = "fake-format", ["command"] = "${tool:node}",
+        ["id"] = "fake-format",
+        ["command"] = "${tool:node}",
         ["args"] = new JsonArray(new[] { "${component:server}/fake-formatter.mjs" }.Concat(extra).Concat(mode == "in_place" ? ["${file}"] : [])
             .Select(value => (JsonNode)value!).ToArray()),
-        ["mode"] = mode, ["timeout_seconds"] = 3
+        ["mode"] = mode,
+        ["timeout_seconds"] = 3
     };
 
     /// <summary>Writes a pack directly into its published layout (no download) and commits the index.</summary>

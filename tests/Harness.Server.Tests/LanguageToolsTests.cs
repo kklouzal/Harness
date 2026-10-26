@@ -257,10 +257,24 @@ public sealed class LanguageToolsTests
         Assert.Equal(400, await PostAsync(new { root, pack, path = "../x.fake", content = "x", baselineContent = (string?)null, waitMilliseconds = 10 }));
         Assert.Equal(400, await PostAsync(new { root, pack, path = "/abs.fake", content = "x", baselineContent = (string?)null, waitMilliseconds = 10 }));
         Assert.Equal(400, await PostAsync(new { root, pack, path = "a.fake", content = "x", baselineContent = (string?)null, waitMilliseconds = 60_000 }));
-        Assert.Equal(400, await PostAsync(new { root = new { kind = "worktree", agentId = harness.Fixture.AgentId }, pack, path = "a.fake",
-            content = "x", baselineContent = (string?)null, waitMilliseconds = 10 }));
+        Assert.Equal(400, await PostAsync(new
+        {
+            root = new { kind = "worktree", agentId = harness.Fixture.AgentId },
+            pack,
+            path = "a.fake",
+            content = "x",
+            baselineContent = (string?)null,
+            waitMilliseconds = 10
+        }));
         Assert.Equal(400, await PostAsync(new { root, pack, path = "a.fake", content = "x", baselineContent = (string?)null, waitMilliseconds = 10, extra = 1 }));
-        Assert.Equal(200, await PostAsync(new { root, pack = new { id = "fake", version = "2" }, path = "a.fake", content = "x",
-            baselineContent = (string?)null, waitMilliseconds = 10 }));
+        Assert.Equal(200, await PostAsync(new
+        {
+            root,
+            pack = new { id = "fake", version = "2" },
+            path = "a.fake",
+            content = "x",
+            baselineContent = (string?)null,
+            waitMilliseconds = 10
+        }));
     }
 }

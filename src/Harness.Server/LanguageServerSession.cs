@@ -345,7 +345,10 @@ internal sealed class LanguageSession
 
     internal static int SeverityRank(string severity) => severity switch
     {
-        "error" => 0, "warning" => 1, "information" => 2, _ => 3
+        "error" => 0,
+        "warning" => 1,
+        "information" => 2,
+        _ => 3
     };
 
     internal async Task<JsonObject> NavigateAsync(LanguageNavigation request, string text, DateTimeOffset deadline,
@@ -784,7 +787,8 @@ internal sealed class LanguageServerInstance
             }
         }
         catch (Exception exception) when (exception is IOException or TimeoutException or OperationCanceledException
-                                          or InvalidOperationException or ObjectDisposedException) { }
+                                          or InvalidOperationException or ObjectDisposedException)
+        { }
         await LanguageProcess.StopAsync(_process, _options.UseTrustedLauncher);
         await _connection.DisposeAsync();
         _process.Dispose();

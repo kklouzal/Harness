@@ -323,6 +323,17 @@ The existing conversation-state response can include `goalLedger.delivery` with 
 | `PUT /api/web-search/settings` | `{ expectedRevision, enabled, safeSearch, country, language, keyAction?, apiKey? }` | Atomic saved settings/key replacement; keep, replace and remove are explicit. Stale revisions conflict; no-store responses. | [handler](../src/Harness.Server/WebSearchEndpoints.cs) |
 | `POST /api/web-search/test` | `{ expectedRevision }` | One fixed quota-consuming test of the saved key/defaults, even while agent searches are disabled. No test evidence is cached or published. | [handler](../src/Harness.Server/WebSearchEndpoints.cs) |
 
+### Language packs
+
+Installation-wide packs; see [Language packs](language-packs.md). Pack objects carry `id`, `language`, `version` (offered by this build), `summary`, `fileTypes`, `features {diagnostics, navigation, formatter, linters}`, `requires [{name, path}]`, `downloadBytes`, `components [{id, name, version, licence, licenceUrl, sourceUrl, bytes, sha256}]`, `defaultIgnores`, `notes`, `installed {version, installedAt, current}` or null, `operation {kind, version, startedAt, phase, component, bytesDone, bytesTotal}` or null (phases `queued`, `downloading`, `extracting`, `publishing`, `removing`), and `lastError {message, at}` or null.
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/language-packs` | — | `{ toolsVolume {available, error}, packs [...] }`: every offered pack with its install state and live progress. | [handler](../src/Harness.Server/LanguagePackEndpoints.cs) |
+| `POST /api/language-packs/{id}/install` | `{}` (the version is fixed by the build) | `202` with the pack once the operation is admitted; it then runs in the background. `404 unknown_pack`, `409 already_installed` / `operation_in_progress`, `503 tools_volume_unavailable`; any other body is `400`. | [handler](../src/Harness.Server/LanguagePackEndpoints.cs) |
+| `DELETE /api/language-packs/{id}` | — | `202` with the pack; uninstall runs in the background. `404 not_installed`, `409 operation_in_progress`. | [handler](../src/Harness.Server/LanguagePackEndpoints.cs) |
+| `GET /api/language-packs/runtime` | — | `{ status: "available" \| "unavailable", error, limits {maxSessions, memoryBudgetBytes, idleSeconds}, sessions [{packId, packVersion, agentId, state, rssBytes, startedAt, lastUsedAt, restarts, openDocuments, error}] }` from the execution sidecar (5 s bound); an unreachable sidecar is `unavailable`, not an HTTP error. | [handler](../src/Harness.Server/LanguagePackEndpoints.cs) |
+
 
 Interactive authentication challenges include `flowKind`: `deviceCode` supplies a
 nonempty `userCode`; `browserAuthorizationCode` supplies `userCode: null` and uses the

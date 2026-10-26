@@ -39,7 +39,8 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
             "references" => await LocationsAsync("referencesProvider", "textDocument/references",
                 new JsonObject
                 {
-                    ["textDocument"] = document, ["position"] = position,
+                    ["textDocument"] = document,
+                    ["position"] = position,
                     ["context"] = new JsonObject { ["includeDeclaration"] = true }
                 }, cancellationToken),
             "hover" => await HoverAsync(document, position!, cancellationToken),
@@ -374,7 +375,8 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
                 }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-                                              or System.Text.DecoderFallbackException) { }
+                                              or System.Text.DecoderFallbackException)
+            { }
         }
         _texts[uri] = text;
         return text;

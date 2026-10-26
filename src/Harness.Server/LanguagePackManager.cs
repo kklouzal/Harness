@@ -307,7 +307,7 @@ internal sealed class LanguagePackManager(
     TimeProvider timeProvider) : BackgroundService, ILanguagePackSource
 {
     private readonly Channel<Operation> _queue = Channel.CreateBounded<Operation>(new BoundedChannelOptions(32)
-        { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+    { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
     private readonly ConcurrentDictionary<string, LanguagePackProgress> _progress = new(StringComparer.Ordinal);
     private readonly TaskCompletionSource _recovered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile IReadOnlyList<InstalledLanguagePack> _installed = [];
