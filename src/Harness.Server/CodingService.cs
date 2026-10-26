@@ -962,6 +962,9 @@ internal sealed class CodingService(
                     ?? throw new InvalidOperationException("The edit's restore checkpoint disappeared.");
         var restore = await RestoreAsync(worktree, point, null, "files_and_conversation", "user", cancellationToken, connection,
             transaction, runId);
+        // A refused admission may already have applied the rewind (admission applies it before its
+        // wake and attachment checks): a kept rewind must stay pending, never applied without a turn.
+        await transaction.SaveAsync(EditAdmissionSavepoint, cancellationToken);
         ConversationTurnAdmissionOutcome admission;
         try
         {
@@ -993,7 +996,11 @@ internal sealed class CodingService(
                 // A refused (not failed) admission leaves the transaction usable: keep the rewind
                 // pending so redo returns the files. A failed one rolls back; the safety ref remains.
                 var kept = admissionFailure is null;
-                if (kept) await transaction.CommitAsync(CancellationToken.None);
+                if (kept)
+                {
+                    await transaction.RollbackAsync(EditAdmissionSavepoint, CancellationToken.None);
+                    await transaction.CommitAsync(CancellationToken.None);
+                }
                 throw new CodingEditRestoreKeptException(restore.Checkpoint.Sequence, kept, restore.Rewind.SafetyRef, failure);
             }
             // The rewind row rolls back, so its safety refs would be orphans.
@@ -1010,6 +1017,8 @@ internal sealed class CodingService(
             }
         }
     }
+
+    private const string EditAdmissionSavepoint = "coding_edit_admission";
 
     /// <summary>
     /// /undo: undoes the newest committed turn, rewinding files and conversation to the turn

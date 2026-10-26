@@ -387,6 +387,62 @@ public sealed class CodingProjectsPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AKeptEditRewindStaysPendingEvenWhenTheRefusedAdmissionHadAppliedIt()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-edit-kept");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        var file = Path.Combine(worktree.ServerPath, "notes.txt");
+        var first = await AdmitTurnAsync(harness, conversation, "Write notes");
+        await File.WriteAllTextAsync(file, "one\n", Token);
+        var turn1 = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, first, Token))!;
+        await FinishRunAsync(harness, first);
+        var second = await AdmitTurnAsync(harness, conversation, "Extend notes");
+        await File.WriteAllTextAsync(file, "one\ntwo\n", Token);
+        await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, second, Token);
+        await FinishRunAsync(harness, second);
+
+        // The refused admission had already hidden runs (as admission applies a rewind before its
+        // wake check), and the branch moved meanwhile, so the files cannot be put back.
+        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var transaction = await connection.BeginTransactionAsync(Token);
+            var kept = await Assert.ThrowsAsync<CodingEditRestoreKeptException>(() => harness.Service.EditTurnAsync(connection, transaction,
+                harness.Owner.Id, conversation, second, async () =>
+                {
+                    await using (var hide = new NpgsqlCommand(
+                                     "UPDATE runs SET transcript_hidden_by = gen_random_uuid() WHERE id = @run;", connection, transaction))
+                    {
+                        hide.Parameters.AddWithValue("run", second);
+                        await hide.ExecuteNonQueryAsync(Token);
+                    }
+                    await harness.Service.Engine.MoveRefAsync(worktree.Root, $"refs/heads/{branch.BranchName}", branch.BaseCommit,
+                        turn1.CommitSha, Token);
+                    return new(ConversationTurnAdmissionStatus.WakePending);
+                }, Token));
+            Assert.Contains("stays pending", kept.Message);
+        }
+        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var state = new NpgsqlCommand("""
+                SELECT (SELECT transcript_hidden_by IS NULL FROM runs WHERE id = @run),
+                       (SELECT count(*) FROM coding_rewinds WHERE conversation_id = @conversation AND state = 'pending');
+                """, connection);
+            state.Parameters.AddWithValue("run", second);
+            state.Parameters.AddWithValue("conversation", conversation);
+            await using var reader = await state.ExecuteReaderAsync(Token);
+            Assert.True(await reader.ReadAsync(Token));
+            Assert.True(reader.GetBoolean(0));
+            Assert.Equal(1L, reader.GetInt64(1));
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task TurnCommitsRewindsAcrossThemAndRedoRestoresFilesAndBranch()
     {
         SkipWithoutGit();
