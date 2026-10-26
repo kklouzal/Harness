@@ -1,4 +1,5 @@
 import { compactByteCount } from './byteCount.ts'
+import { LANGUAGE_PACK_ID_PATTERN } from './codingApi.ts'
 import { isRecord } from './jsonValues.ts'
 
 /** Installation-wide language packs on the shared tools volume (GET /api/language-packs). */
@@ -67,8 +68,6 @@ export const LANGUAGE_PACK_POLL_MILLISECONDS = 1_500
 
 const phases: readonly LanguagePackPhase[] = ['queued', 'downloading', 'verifying', 'extracting', 'publishing', 'removing']
 const sessionStates: readonly LanguagePackSessionState[] = ['starting', 'ready', 'restarting', 'failed', 'stopping']
-// Server manifest identifier rule (LanguagePackManifest.IdentifierPattern); ids are also URL path segments.
-const packId = /^[a-z][a-z0-9-]{0,31}$/
 const sha256 = /^[0-9a-f]{64}$/i
 
 // Each failure names the offending field so a contract mismatch is diagnosable;
@@ -150,7 +149,7 @@ function readPack(value: unknown, path: string): LanguagePack {
   const installed = p.installed === null ? null : record(p.installed, `${path}.installed`)
   const lastError = p.lastError === null ? null : record(p.lastError, `${path}.lastError`)
   return {
-    id: typeof p.id === 'string' && packId.test(p.id) ? p.id : fail(`${path}.id`),
+    id: typeof p.id === 'string' && LANGUAGE_PACK_ID_PATTERN.test(p.id) ? p.id : fail(`${path}.id`),
     language: name(p.language, `${path}.language`),
     version: name(p.version, `${path}.version`),
     summary: text(p.summary, `${path}.summary`),
@@ -215,7 +214,7 @@ export function readLanguagePackRuntime(value: unknown): LanguagePackRuntime {
       const path = `runtime.sessions[${index}]`
       const s = record(item, path)
       return {
-        packId: typeof s.packId === 'string' && packId.test(s.packId) ? s.packId : fail(`${path}.packId`),
+        packId: typeof s.packId === 'string' && LANGUAGE_PACK_ID_PATTERN.test(s.packId) ? s.packId : fail(`${path}.packId`),
         packVersion: name(s.packVersion, `${path}.packVersion`),
         agentId: name(s.agentId, `${path}.agentId`),
         state: oneOf(s.state, sessionStates, `${path}.state`),

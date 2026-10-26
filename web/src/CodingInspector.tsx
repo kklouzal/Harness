@@ -1,7 +1,7 @@
 import { createContext, memo, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
 import { api } from './appApi.ts'
 import {
-  codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing,
+  codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing, MAX_DIFF_BYTES,
   type CheckpointDiffBase, type CodingCheckpoint, type CodingDiagnostic, type CodingDiff, type CodingMode, type CodingTerminalEntry,
   type FileContent, type FileEntry, type FileListing, type FileSource, type InvariantViolation, type PendingRewindView, type RewindScope,
 } from './codingApi.ts'
@@ -214,7 +214,7 @@ function PatchFileList({ patch, truncated, conversationId, against }: {
     {patch.files.length > 0 && <ul className="diff-file-list">
       {patch.files.map(file => <li key={file.path}><PatchFileRow file={file} /></li>)}
     </ul>}
-    {truncated && <p className="coding-notice warning compact">The patch is larger than 128 KiB; it was cut
+    {truncated && <p className="coding-notice warning compact">The patch is larger than {MAX_DIFF_BYTES / 1024} KiB; it was cut
       {missing.length > 0 ? `, and ${missing.length} more ${missing.length === 1 ? 'file is' : 'files are'} listed without their diff.` : '.'}</p>}
     {missing.length > 0 && <ul className="diff-file-list">
       {missing.map(entry => <li key={entry.label}>{entry.path !== null && conversationId && against
@@ -472,7 +472,7 @@ function CheckpointDiff({ conversationId, checkpoint }: { conversationId: string
   // A turn commit (or milestone) is compared with the branch tip before it, so its diff is the whole
   // turn and matches its stats; a step is compared with the checkpoint before it.
   return <div className="checkpoint-diff">
-    <p className="checkpoint-diff-caption">{checkpointDiffCaption(data.value.base, checkpoint.kind, null)}</p>
+    <p className="checkpoint-diff-caption">{checkpointDiffCaption(data.value.base, checkpoint.kind)}</p>
     {data.value.patch.files.length === 0 && !data.value.truncated
       ? <p className="muted">No file changes.</p>
       : <PatchFileList patch={data.value.patch} truncated={data.value.truncated} />}

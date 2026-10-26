@@ -387,5 +387,3 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     revision,
   }
 }
-
-export type CodingConversationState = ReturnType<typeof useCodingConversation>

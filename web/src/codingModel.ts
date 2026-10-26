@@ -110,11 +110,11 @@ export function checksPresentation(checks: PullRequestChecks): { label: string; 
 }
 
 /** The caption above a checkpoint's diff, by what it compares against (CheckpointDiffBase). */
-export function checkpointDiffCaption(base: CheckpointDiffBase, kind: CodingCheckpoint['kind'], fromSequence: number | null): string {
+export function checkpointDiffCaption(base: CheckpointDiffBase, kind: CodingCheckpoint['kind']): string {
   switch (base) {
     case 'parent': return kind === 'turn' ? 'Changes in this turn' : 'Changes in this milestone'
     case 'previous': return 'Changes since the previous checkpoint'
-    case 'checkpoint': return fromSequence === null ? 'Changes since the chosen checkpoint' : `Changes since checkpoint #${fromSequence}`
+    case 'checkpoint': return 'Changes since the chosen checkpoint'
     case 'none': return 'Changes in this checkpoint'
   }
 }

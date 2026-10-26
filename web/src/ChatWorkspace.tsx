@@ -170,7 +170,7 @@ import { ChatTranscript } from './ChatTranscript.tsx'
 import { ConversationManageControls, ConversationRail } from './ConversationRail.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
-import { decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
+import { codingPaths, decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
 import { rewindSummary } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
@@ -2338,7 +2338,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setComposerDrafts((current) => setComposerDraft(current, conversationId, message.content))
     setChannelError('mutation', null)
     // Coding conversations also restore files; the notice says so once this is known.
-    void api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/coding`).then(
+    void api<unknown>(codingPaths.coding(conversationId)).then(
       () => true,
       (reason) => reason instanceof ApiError && reason.status === 404 ? false : null,
     ).then((coding) => setEditingTurn((current) => current?.requestId === edit.requestId ? { ...current, coding } : current))

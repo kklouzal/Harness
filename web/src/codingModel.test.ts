@@ -99,11 +99,11 @@ test('the pending-rewind banner names the checkpoint and scope from the server r
 })
 
 test('checkpoint diff captions follow the compared base', () => {
-  assert.equal(checkpointDiffCaption('parent', 'turn', null), 'Changes in this turn')
-  assert.equal(checkpointDiffCaption('parent', 'milestone', null), 'Changes in this milestone')
-  assert.equal(checkpointDiffCaption('previous', 'snapshot', null), 'Changes since the previous checkpoint')
-  assert.equal(checkpointDiffCaption('checkpoint', 'snapshot', 2), 'Changes since checkpoint #2')
-  assert.equal(checkpointDiffCaption('none', 'base', null), 'Changes in this checkpoint')
+  assert.equal(checkpointDiffCaption('parent', 'turn'), 'Changes in this turn')
+  assert.equal(checkpointDiffCaption('parent', 'milestone'), 'Changes in this milestone')
+  assert.equal(checkpointDiffCaption('previous', 'snapshot'), 'Changes since the previous checkpoint')
+  assert.equal(checkpointDiffCaption('checkpoint', 'snapshot'), 'Changes since the chosen checkpoint')
+  assert.equal(checkpointDiffCaption('none', 'base'), 'Changes in this checkpoint')
 })
 
 test('checks chips summarize the head commit', () => {
