@@ -1,7 +1,8 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import type { Agent } from './appTypes.ts'
 import type { CodingConversation, CodingConversationRow, CodingMode, CodingProject, CodingSnapshot, CodingState, PullRequest } from './codingApi.ts'
-import { aheadBehindLabel, branchStatusPresentation, storageKindLabel } from './codingModel.ts'
+import { branchStatusPresentation, storageKindLabel } from './codingModel.ts'
+import { AheadBehind } from './CodingBar.tsx'
 import type { CodingProjects } from './codingHooks.ts'
 import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { Icon } from './icons.tsx'
@@ -177,10 +178,7 @@ function CodingConversationRow({ conversation, agentName, base, selected, live, 
         <span className={`tone-badge tone-${status.tone}`}>{status.label}</span>
         {mode === 'plan' && <span className="tone-badge mode-badge" data-mode="plan">Plan</span>}
         {conversation.worktree.state === 'pending' && <span className="tone-badge tone-warning">Worktree pending</span>}
-        {ahead && <span className="ahead-behind" title={aheadBehindLabel(ahead.ahead, ahead.behind, base)}>
-          <span aria-hidden="true">↑{ahead.ahead} ↓{ahead.behind}</span>
-          <span className="visually-hidden">{aheadBehindLabel(ahead.ahead, ahead.behind, base)}</span>
-        </span>}
+        {ahead && <AheadBehind ahead={ahead.ahead} base={base} behind={ahead.behind} />}
       </span>
     </button>
   )

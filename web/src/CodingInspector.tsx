@@ -2,8 +2,8 @@ import { createContext, memo, useContext, useEffect, useId, useMemo, useRef, use
 import { api, failureText } from './appApi.ts'
 import {
   codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing, MAX_DIFF_BYTES,
-  type CheckpointDiffBase, type CodingCheckpoint, type CodingDiagnostic, type CodingDiff, type CodingMode, type CodingTerminalEntry,
-  type FileContent, type FileEntry, type FileListing, type FileSource, type InvariantViolation, type PendingRewindView, type RewindScope,
+  type CodingCheckpoint, type CodingDiagnostic, type CodingDiff, type CodingMode, type CodingTerminalEntry,
+  type FileEntry, type FileListing, type FileSource, type InvariantViolation, type PendingRewindView, type RewindScope,
 } from './codingApi.ts'
 import {
   changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, diffBlocks, groupCheckpoints, joinPath, orderEntries,
@@ -13,7 +13,7 @@ import type { Loadable } from './codingHooks.ts'
 import { parseGitPatch, splitPath, type ParsedPatch, type PatchFile } from './gitPatch.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
-import { CodingIssues, StorageOfflineNotice } from './CodingBar.tsx'
+import { CodingIssues, PaneError, StorageOfflineNotice } from './CodingBar.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
@@ -70,6 +70,28 @@ const StorageReport = createContext<(failure: unknown) => boolean>(() => false)
 function useReadFailure() {
   const report = useContext(StorageReport)
   return (failure: unknown, fallback: string) => { report(failure); return failureText(failure, fallback) }
+}
+
+/**
+ * One pane read of `path` (null: not yet): it shows loading again whenever the path changes or
+ * `retry` is used, and a superseded or closed read is aborted and never adopted.
+ */
+function usePaneRead<T>(path: string | null, decode: (value: unknown) => T, fallback: string) {
+  const [state, setState] = useState<Loadable<T>>({ status: 'loading' })
+  const [attempt, setAttempt] = useState(0)
+  const readFailure = useReadFailure()
+  useEffect(() => {
+    if (path === null) return
+    const controller = new AbortController()
+    setState({ status: 'loading' })
+    api<unknown>(path, { signal: controller.signal })
+      .then(value => { if (!controller.signal.aborted) setState({ status: 'loaded', value: decode(value) }) })
+      .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: readFailure(failure, fallback) }) })
+    return () => controller.abort()
+    // The path names everything `decode` checks the response against; the callbacks change on every render.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attempt, path])
+  return { state, retry: () => setAttempt(value => value + 1) }
 }
 
 /**
@@ -276,10 +298,6 @@ function LazyPatchFile({ conversationId, against, path }: { conversationId: stri
   </div>
 }
 
-function PaneError({ message, retry }: { message: string; retry: () => void }) {
-  return <div className="pane-error" role="alert"><p>{message}</p><button className="secondary-button" onClick={retry} type="button">Retry</button></div>
-}
-
 // Checkpoints --------------------------------------------------------------------------------
 
 function CheckpointsPane({ conversationId, refreshKey, activeRunId, violations, diagnostics, pendingRewind, rewindAction, rewind, redo,
@@ -452,23 +470,12 @@ function CheckpointItem({ checkpoint, group, conversationId, open, toggle, runAc
 }
 
 function CheckpointDiff({ conversationId, checkpoint }: { conversationId: string; checkpoint: CodingCheckpoint }) {
-  const [data, setData] = useState<Loadable<{ patch: ParsedPatch; truncated: boolean; base: CheckpointDiffBase }>>({ status: 'loading' })
-  const [attempt, setAttempt] = useState(0)
-  const readFailure = useReadFailure()
-  useEffect(() => {
-    const controller = new AbortController()
-    setData({ status: 'loading' })
-    api<unknown>(codingPaths.checkpointDiff(conversationId, checkpoint.id), { signal: controller.signal })
-      .then(value => {
-        const diff = decodeCheckpointDiff(value, checkpoint.id)
-        setData({ status: 'loaded', value: { patch: parseGitPatch(diff.diff, diff.truncated), truncated: diff.truncated, base: diff.base } })
-      })
-      .catch(failure => { if (!controller.signal.aborted) setData({ status: 'failed', error: readFailure(failure, 'The checkpoint diff could not be read.') }) })
-    return () => controller.abort()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [attempt, checkpoint.id, conversationId])
+  const { state: data, retry } = usePaneRead(codingPaths.checkpointDiff(conversationId, checkpoint.id), value => {
+    const diff = decodeCheckpointDiff(value, checkpoint.id)
+    return { patch: parseGitPatch(diff.diff, diff.truncated), truncated: diff.truncated, base: diff.base }
+  }, 'The checkpoint diff could not be read.')
   if (data.status === 'loading') return <p className="muted pane-status" role="status">Loading the diff…</p>
-  if (data.status === 'failed') return <PaneError message={data.error} retry={() => setAttempt(value => value + 1)} />
+  if (data.status === 'failed') return <PaneError message={data.error} retry={retry} />
   // A turn commit (or milestone) is compared with the branch tip before it, so its diff is the whole
   // turn and matches its stats; a step is compared with the checkpoint before it.
   return <div className="checkpoint-diff">
@@ -546,23 +553,9 @@ function FilesPane({ projectId, conversationId, branch, base }: CodingInspectorP
   </div>
 }
 
-function useListing(projectId: string, source: FileSource, path: string, enabled: boolean) {
-  const [state, setState] = useState<Loadable<FileListing>>({ status: 'loading' })
-  const [attempt, setAttempt] = useState(0)
-  const readFailure = useReadFailure()
-  useEffect(() => {
-    if (!enabled) return
-    const controller = new AbortController()
-    setState({ status: 'loading' })
-    api<unknown>(codingPaths.files(projectId, path, source), { signal: controller.signal })
-      .then(value => setState({ status: 'loaded', value: decodeFileListing(value, path, source) }))
-      .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: readFailure(failure, 'The folder could not be read.') }) })
-    return () => controller.abort()
-    // The source is identified by its key; its object is recreated on every render.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [attempt, enabled, path, projectId, sourceKey(source)])
-  return { state, retry: () => setAttempt(value => value + 1) }
-}
+const useListing = (projectId: string, source: FileSource, path: string, enabled: boolean) =>
+  usePaneRead(enabled ? codingPaths.files(projectId, path, source) : null, value => decodeFileListing(value, path, source),
+    'The folder could not be read.')
 
 function FileTree({ projectId, source, branch, open }: { projectId: string; source: FileSource; branch: string; open: (path: string) => void }) {
   const { state, retry } = useListing(projectId, source, '', true)
@@ -608,20 +601,10 @@ function FileTreeDirectory({ entry, path, projectId, source, open }: {
 }
 
 function FileViewer({ projectId, source, path, back }: { projectId: string; source: FileSource; path: string; back: () => void }) {
-  const [state, setState] = useState<Loadable<FileContent>>({ status: 'loading' })
-  const [attempt, setAttempt] = useState(0)
+  const { state, retry } = usePaneRead(codingPaths.file(projectId, path, source), value => decodeFileContent(value, path, source),
+    'The file could not be read.')
   const backButton = useRef<HTMLButtonElement>(null)
-  const readFailure = useReadFailure()
   useEffect(() => { backButton.current?.focus() }, [])
-  useEffect(() => {
-    const controller = new AbortController()
-    setState({ status: 'loading' })
-    api<unknown>(codingPaths.file(projectId, path, source), { signal: controller.signal })
-      .then(value => setState({ status: 'loaded', value: decodeFileContent(value, path, source) }))
-      .catch(failure => { if (!controller.signal.aborted) setState({ status: 'failed', error: readFailure(failure, 'The file could not be read.') }) })
-    return () => controller.abort()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [attempt, path, projectId, sourceKey(source)])
   const lines = useMemo(() => {
     if (state.status !== 'loaded' || state.value.content === null) return null
     const rows = state.value.content.split('\n')
@@ -636,7 +619,7 @@ function FileViewer({ projectId, source, path, back }: { projectId: string; sour
       {state.status === 'loaded' && <small>{compactByteCount(state.value.size)}{lines ? ` · ${lines.length} lines` : ''}</small>}
     </div>
     {state.status === 'loading' && <p className="muted pane-status" role="status">Reading the file…</p>}
-    {state.status === 'failed' && <PaneError message={state.error} retry={() => setAttempt(value => value + 1)} />}
+    {state.status === 'failed' && <PaneError message={state.error} retry={retry} />}
     {state.status === 'loaded' && (lines === null
       ? <p className="muted pane-status">This is a binary file; it is not shown.</p>
       : <>
