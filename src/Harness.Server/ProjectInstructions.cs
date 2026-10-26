@@ -250,6 +250,55 @@ internal static class ProjectInstructions
         return directories;
     }
 
+    // Third-party and generated trees are not the user's project: an AGENTS.md
+    // inside node_modules, .git or any gitignored directory (for example a vendored
+    // package) must not be delivered as the user's instructions. Directories are
+    // nearest first; once a directory is excluded, everything below it is too.
+    internal static readonly string[] ExcludedDirectoryNames = [".git", "node_modules"];
+
+    internal static async Task<IReadOnlyList<string>> ProjectOwnedDirectoriesAsync(string root,
+        IReadOnlyList<string> nearestFirst, CancellationToken cancellationToken)
+    {
+        var owned = new List<string>(nearestFirst.Count);
+        var rules = new List<GitIgnoreRules>();
+        await LoadIgnoreRulesAsync(root, ".", rules, cancellationToken);
+        for (var index = nearestFirst.Count - 1; index >= 0; index--)
+        {
+            var directory = nearestFirst[index].Replace(Path.DirectorySeparatorChar, '/');
+            var name = directory[(directory.LastIndexOf('/') + 1)..];
+            if (ExcludedDirectoryNames.Contains(name, StringComparer.Ordinal) || IsIgnored(rules, directory)) break;
+            owned.Insert(0, nearestFirst[index]);
+            await LoadIgnoreRulesAsync(root, directory, rules, cancellationToken);
+        }
+        return owned;
+    }
+
+    // Deepest .gitignore that decides wins, as in the file tools' search.
+    private static bool IsIgnored(List<GitIgnoreRules> shallowestFirst, string directory)
+    {
+        for (var index = shallowestFirst.Count - 1; index >= 0; index--)
+            if (shallowestFirst[index].Decide(directory, isDirectory: true) is { } ignored) return ignored;
+        return false;
+    }
+
+    // An unreadable or oversized .gitignore adds no rules; the directory walk still
+    // applies the fixed exclusions.
+    private static async Task LoadIgnoreRulesAsync(string root, string directory, List<GitIgnoreRules> rules,
+        CancellationToken cancellationToken)
+    {
+        var path = directory == "." ? GitIgnoreRules.FileName : $"{directory}/{GitIgnoreRules.FileName}";
+        try
+        {
+            await using var stream = WorkspaceFileSystem.OpenFileForRead(path, root);
+            if (stream.Length > GitIgnoreRules.MaxFileBytes) return;
+            var buffer = new byte[stream.Length];
+            await stream.ReadExactlyAsync(buffer, cancellationToken);
+            rules.Add(GitIgnoreRules.Parse(StrictUtf8.GetString(buffer), directory == "." ? "" : directory));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                              or DecoderFallbackException) { }
+    }
+
     // Appends nested instructions that are not in the current context to a
     // successful file-tool JSON result. renderedTools is the run's loaded context
     // (after compaction projection). Files beyond the per-result bound wait for a
@@ -259,6 +308,8 @@ internal static class ProjectInstructions
         string root, string touchedPath, bool touchedIsDirectory, string content, CancellationToken cancellationToken)
     {
         var directories = NestedDirectories(root, touchedPath, touchedIsDirectory);
+        if (directories.Count == 0) return content;
+        directories = await ProjectOwnedDirectoriesAsync(root, directories, cancellationToken);
         if (directories.Count == 0) return content;
         var touched = Path.GetRelativePath(Path.GetFullPath(root), Path.GetFullPath(Path.Combine(root, touchedPath)));
         var candidates = new List<(string Directory, Source Source, string Sha256)>();

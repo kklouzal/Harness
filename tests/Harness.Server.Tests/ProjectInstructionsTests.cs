@@ -149,6 +149,24 @@ public sealed class ProjectInstructionsTests : IDisposable
     public void NestedDirectoriesWalkUpToButExcludingTheRoot(string path, bool directory, string[] expected) =>
         Assert.Equal(expected, ProjectInstructions.NestedDirectories(_root, path, directory));
 
+    [Fact]
+    public async Task ThirdPartyAndIgnoredDirectoriesAreNotTheUsersProject()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "src", "node_modules", "pkg", "lib"));
+        Directory.CreateDirectory(Path.Combine(_root, "vendor", "dep"));
+        Directory.CreateDirectory(Path.Combine(_root, "keep", "inner"));
+        await File.WriteAllTextAsync(Path.Combine(_root, ".gitignore"), "/vendor/\nkeep/inner/\n");
+        await File.WriteAllTextAsync(Path.Combine(_root, "src", ".gitignore"), "!node_modules/\n");
+
+        Assert.Equal(["src"], await Owned("src/node_modules/pkg/lib/x.js"));
+        Assert.Empty(await Owned("vendor/dep/x.c"));
+        Assert.Equal(["keep"], await Owned("keep/inner/x.txt"));
+        Assert.Equal(["keep"], await Owned("keep/x.txt"));
+
+        Task<IReadOnlyList<string>> Owned(string path) => ProjectInstructions.ProjectOwnedDirectoriesAsync(
+            _root, ProjectInstructions.NestedDirectories(_root, path, false), CancellationToken.None);
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
