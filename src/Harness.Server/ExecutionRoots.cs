@@ -56,7 +56,8 @@ internal sealed class NoCodingRootSource : ICodingRootSource
         Task.FromResult<Guid?>(null);
 }
 
-internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodingRootSource codingRoots)
+internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodingRootSource codingRoots,
+    IProjectTreeGate? projectTrees = null)
 {
     // Subagents cannot create subagents today (depth 1); the bound only stops a
     // corrupt parent cycle from looping while resolving a root.
@@ -67,7 +68,9 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
     /// <summary>
     /// Resolves without filesystem effects: a coding conversation, or a subagent child of one, is
     /// its worktree; everything else is the agent workspace. Readers that must not create or
-    /// repair a root use this; executors call <see cref="Prepare"/> on the result.
+    /// repair a root use this; executors call <see cref="Prepare"/> on the result. A worktree of a
+    /// project whose remote share is offline is refused here (<see cref="ProjectStorageOfflineException"/>),
+    /// before anything touches the tree; there is no fallback to the agent workspace.
     /// </summary>
     internal async Task<ExecutionRoot> ResolveAsync(Guid agentId, Guid conversationId, CancellationToken cancellationToken)
     {
@@ -77,7 +80,10 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
         for (var depth = 0; ; depth++)
         {
             if (await codingRoots.FindCodingConversationAsync(current, cancellationToken) is { } binding)
+            {
+                if (projectTrees is not null) await projectTrees.RequireTreeAvailableAsync(binding.ProjectId, cancellationToken);
                 return Worktree(agentId, binding);
+            }
             if (depth == MaximumSubagentDepth)
                 throw new InvalidOperationException(
                     "Subagent parent chain exceeds its supported depth; no execution root was resolved.");

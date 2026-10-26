@@ -42,6 +42,15 @@ builder.Services.AddSingleton<CodingMaintenance>();
 builder.Services.AddSingleton<IChannelTurnChangeSource, CodingChannelReplies>();
 builder.Services.AddHostedService<CodingMaintenanceWorker>();
 builder.Services.AddSingleton<ExecutionRootResolver>();
+// Remote (NFS/SMB) project storage through the privileged storage-mount helper; the projects
+// store lists remote projects, and ProjectStorage gates every server-side access to a tree.
+builder.Services.AddSingleton(sp => ProjectStorageSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<IStorageHelper>(sp => new StorageHelperClient(sp.GetRequiredService<ProjectStorageSettings>()));
+builder.Services.AddSingleton<ProjectStorageCredentialStore>();
+builder.Services.AddSingleton<IRemoteProjectSource>(sp => sp.GetRequiredService<CodingStore>());
+builder.Services.AddSingleton<ProjectStorage>();
+builder.Services.AddSingleton<IProjectTreeGate>(sp => sp.GetRequiredService<ProjectStorage>());
+builder.Services.AddHostedService<ProjectStorageMonitor>();
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => GoalLedgerSettings.FromConfiguration(
@@ -220,6 +229,8 @@ builder.Services.AddSingleton<RunSteeringService>();
 builder.Services.AddSingleton<CronJobStore>();
 builder.Services.AddSingleton<DenyRuleStore>();
 builder.Services.AddSingleton(_ => BashParserLibrary.FromApplicationDirectory());
+// Order matters: an offline project's calls are refused before any other policy reads its tree.
+builder.Services.AddSingleton<IToolCallPolicy, ProjectStorageToolPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy, PlanModeToolPolicy>();
 builder.Services.AddSingleton<DenyRuleToolPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy>(sp => sp.GetRequiredService<DenyRuleToolPolicy>());

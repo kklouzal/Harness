@@ -31,7 +31,7 @@ internal static partial class CodingSchema
             default_provider_id uuid,
             default_model text CHECK (default_model IS NULL OR (default_model = btrim(default_model)
                 AND char_length(default_model) BETWEEN 1 AND 500)),
-            storage_kind text NOT NULL DEFAULT 'local' CHECK (storage_kind = 'local'),
+            storage_kind text NOT NULL DEFAULT 'local' CHECK (storage_kind IN ('local', 'nfs', 'smb')),
             state text NOT NULL CHECK (state IN ('creating', 'ready')),
             main_commit text CHECK (main_commit IS NULL OR main_commit ~ '{{ShaPattern}}'),
             soft_quota_bytes bigint NOT NULL DEFAULT 10737418240 CHECK (soft_quota_bytes > 0),
@@ -48,6 +48,27 @@ internal static partial class CodingSchema
             CHECK ((state = 'ready') = (main_commit IS NOT NULL))
         );
         CREATE UNIQUE INDEX IF NOT EXISTS projects_owner_name_idx ON projects(owner_user_id, lower(name));
+        -- Remote storage (docs/remote-storage.md): non-secret share settings and the git
+        -- compatibility report probed at creation; the SMB password lives in the server-only
+        -- credential store, never here. A project's storage kind never changes after creation.
+        ALTER TABLE projects ADD COLUMN IF NOT EXISTS storage_settings jsonb
+            CHECK (storage_settings IS NULL OR jsonb_typeof(storage_settings) = 'object');
+        ALTER TABLE projects ADD COLUMN IF NOT EXISTS storage_compatibility jsonb
+            CHECK (storage_compatibility IS NULL OR jsonb_typeof(storage_compatibility) = 'object');
+        DO $project_storage_kind$ BEGIN
+            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'projects'::regclass
+                AND conname = 'projects_storage_kind_check'
+                AND pg_get_constraintdef(oid) NOT LIKE '%smb%') THEN
+                ALTER TABLE projects DROP CONSTRAINT projects_storage_kind_check;
+                ALTER TABLE projects ADD CONSTRAINT projects_storage_kind_check
+                    CHECK (storage_kind IN ('local', 'nfs', 'smb'));
+            END IF;
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid = 'projects'::regclass
+                AND conname = 'projects_storage_settings_kind_check') THEN
+                ALTER TABLE projects ADD CONSTRAINT projects_storage_settings_kind_check
+                    CHECK ((storage_kind = 'local') = (storage_settings IS NULL));
+            END IF;
+        END $project_storage_kind$;
 
         CREATE TABLE IF NOT EXISTS project_branches (
             conversation_id uuid PRIMARY KEY,
@@ -294,7 +315,11 @@ internal enum CodingCheckpointKind { Base, Snapshot, Turn, Milestone, Sync }
 internal sealed record CodingProject(
     Guid Id, Guid OwnerUserId, string Name, string DefaultBranch, Guid? DefaultAgentId, Guid? DefaultProviderId,
     string? DefaultModel, string StorageKind, string State, string? MainCommit, long SoftQuotaBytes,
-    long Revision, DateTime CreatedAt, DateTime UpdatedAt);
+    long Revision, DateTime CreatedAt, DateTime UpdatedAt,
+    Harness.Storage.RemoteStorageSettings? Storage = null, Harness.Storage.GitCompatibilityReport? StorageCompatibility = null)
+{
+    internal bool IsRemote => Storage is not null;
+}
 
 /// <summary>One branch/worktree record joined with its live conversation state (when the conversation exists).</summary>
 internal sealed record CodingBranch(
@@ -358,7 +383,7 @@ internal sealed class CodingConflictException(string message) : Exception(messag
 /// worktree exists, also after its conversation was deleted) and the pending-rewind source for
 /// turn admission.
 /// </summary>
-internal sealed class CodingStore(string connectionString) : ICodingRootSource, IPendingConversationRewindSource
+internal sealed class CodingStore(string connectionString) : ICodingRootSource, IPendingConversationRewindSource, IRemoteProjectSource
 {
     internal CodingStore(IConfiguration configuration)
         : this(configuration.GetConnectionString("Postgres")
@@ -370,7 +395,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
 
     private const string ProjectColumns = """
         p.id, p.owner_user_id, p.name, p.default_branch, p.default_agent_id, p.default_provider_id, p.default_model,
-        p.storage_kind, p.state, p.main_commit, p.soft_quota_bytes, p.revision, p.created_at, p.updated_at
+        p.storage_kind, p.state, p.main_commit, p.soft_quota_bytes, p.revision, p.created_at, p.updated_at,
+        p.storage_settings::text, p.storage_compatibility::text
         """;
 
     private const string BranchColumns = """
@@ -469,15 +495,16 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// in one transaction; <see cref="CompleteProjectAsync"/> marks it ready once git is set up.
     /// </summary>
     internal async Task<CodingProject> InsertProjectAsync(Guid ownerUserId, string name, string defaultBranch,
-        Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, CancellationToken cancellationToken)
+        Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, CancellationToken cancellationToken,
+        Harness.Storage.RemoteStorageSettings? storage = null)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         CodingProject project;
         await using (var command = new NpgsqlCommand($"""
             INSERT INTO projects AS p(id, owner_user_id, name, default_branch, default_agent_id, default_provider_id,
-                default_model, state)
-            SELECT @id, @owner, @name, @branch, @agent, @provider, @model, 'creating'
+                default_model, state, storage_kind, storage_settings)
+            SELECT @id, @owner, @name, @branch, @agent, @provider, @model, 'creating', @storage_kind, @storage_settings::jsonb
             WHERE (@agent IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id = @agent AND owner_user_id = @owner))
               AND (@provider IS NULL OR EXISTS(SELECT 1 FROM providers WHERE id = @provider AND owner_user_id = @owner))
             ON CONFLICT DO NOTHING
@@ -491,6 +518,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             command.Parameters.Add(new NpgsqlParameter("agent", NpgsqlDbType.Uuid) { Value = (object?)defaultAgentId ?? DBNull.Value });
             command.Parameters.Add(new NpgsqlParameter("provider", NpgsqlDbType.Uuid) { Value = (object?)defaultProviderId ?? DBNull.Value });
             command.Parameters.Add(new NpgsqlParameter("model", NpgsqlDbType.Text) { Value = (object?)defaultModel ?? DBNull.Value });
+            command.Parameters.AddWithValue("storage_kind", storage?.Kind ?? "local");
+            command.Parameters.Add(new NpgsqlParameter("storage_settings", NpgsqlDbType.Text)
+            {
+                Value = storage is null ? DBNull.Value : JsonSerializer.Serialize(storage, StorageJson)
+            });
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
             {
@@ -525,6 +557,49 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("id", projectId);
         command.Parameters.AddWithValue("main", mainCommit);
         await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    internal async Task SetStorageCompatibilityAsync(Guid projectId, Harness.Storage.GitCompatibilityReport report,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "UPDATE projects SET storage_compatibility = @report::jsonb WHERE id = @id;", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        command.Parameters.AddWithValue("report", JsonSerializer.Serialize(report, StorageJson));
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // IRemoteProjectSource: remote projects for the storage monitor and the tree gate.
+    public async Task<IReadOnlyList<RemoteProject>> ListAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT id, storage_settings::text FROM projects WHERE storage_kind <> 'local' AND state = 'ready' ORDER BY id;", connection);
+        var projects = new List<RemoteProject>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            projects.Add(new(reader.GetGuid(0), JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(reader.GetString(1), StorageJson)!));
+        return projects;
+    }
+
+    public async Task<RemoteProject?> FindAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT storage_settings::text FROM projects WHERE id = @id AND storage_kind <> 'local';", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        return await command.ExecuteScalarAsync(cancellationToken) is string settings
+            ? new(projectId, JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(settings, StorageJson)!)
+            : null;
+    }
+
+    internal async Task<long> CountConversationsAsync(Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("SELECT count(*) FROM coding_conversations WHERE project_id = @id;", connection);
+        command.Parameters.AddWithValue("id", projectId);
+        return (long)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     internal async Task<IReadOnlyList<CodingProject>> ListProjectsAsync(Guid ownerUserId, CancellationToken cancellationToken)
@@ -595,7 +670,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     /// through their own settled deletion (processes, browsers), never bypassed here. Returns false
     /// when absent.
     /// </summary>
-    internal async Task<bool> DeleteProjectRowsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    internal async Task<bool> DeleteProjectRowsAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken,
+        Func<CancellationToken, Task>? beforeDelete = null)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -634,6 +710,10 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
                 throw new CodingConflictException(
                     $"The project still has {count} conversation(s); delete them first (their deletion settles their commands and browsers).");
         }
+        // Runs with the project row locked and every blocker checked, so nothing can start
+        // targeting the project between the external step (a remote unmount) and the delete;
+        // a failure rolls the deletion back.
+        if (beforeDelete is not null) await beforeDelete(cancellationToken);
         await using (var delete = new NpgsqlCommand(
                          "DELETE FROM projects WHERE id = @id AND owner_user_id = @owner;", connection, transaction))
         {
@@ -1287,7 +1367,13 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         reader.GetString(offset + 7), reader.GetString(offset + 8),
         reader.IsDBNull(offset + 9) ? null : reader.GetString(offset + 9),
         reader.GetInt64(offset + 10), reader.GetInt64(offset + 11), reader.GetDateTime(offset + 12),
-        reader.GetDateTime(offset + 13));
+        reader.GetDateTime(offset + 13),
+        reader.IsDBNull(offset + 14) ? null
+            : JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(reader.GetString(offset + 14), StorageJson),
+        reader.IsDBNull(offset + 15) ? null
+            : JsonSerializer.Deserialize<Harness.Storage.GitCompatibilityReport>(reader.GetString(offset + 15), StorageJson));
+
+    internal static readonly JsonSerializerOptions StorageJson = new(JsonSerializerDefaults.Web);
 
     private static CodingBranch ReadBranch(NpgsqlDataReader reader, int offset) => new(
         reader.GetGuid(offset), reader.GetGuid(offset + 1), reader.GetGuid(offset + 2), reader.GetGuid(offset + 3),

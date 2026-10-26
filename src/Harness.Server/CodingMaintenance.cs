@@ -81,6 +81,16 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         string? error = null;
         try
         {
+            // A remote project whose share is offline is not touched; the task waits for it.
+            await Engine.RequireProjectTreeAsync(projectId, cancellationToken);
+        }
+        catch (ProjectStorageOfflineException)
+        {
+            await DeferAsync(projectId, task, lease, now + FailureRetry, cancellationToken);
+            return true;
+        }
+        try
+        {
             result = await RunTaskAsync(projectId, task, now, cancellationToken);
         }
         catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
@@ -91,6 +101,20 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         }
         await CompleteAsync(projectId, task, lease, now, result, error, cancellationToken);
         return true;
+    }
+
+    private async Task DeferAsync(Guid projectId, string task, Guid lease, DateTime due, CancellationToken cancellationToken)
+    {
+        await using var connection = await Store.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE coding_maintenance SET lease_id = NULL, lease_expires_at = NULL, due_at = @due
+            WHERE project_id = @project AND task = @task AND lease_id = @lease;
+            """, connection);
+        command.Parameters.AddWithValue("project", projectId);
+        command.Parameters.AddWithValue("task", task);
+        command.Parameters.AddWithValue("lease", lease);
+        command.Parameters.AddWithValue("due", due);
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private async Task CompleteAsync(Guid projectId, string task, Guid lease, DateTime now, object? result, string? error,

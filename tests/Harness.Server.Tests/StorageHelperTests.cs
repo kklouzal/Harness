@@ -1,0 +1,584 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Net.Sockets;
+using System.Runtime.Versioning;
+using System.Text;
+using System.Text.Json;
+using Harness.Storage;
+using Harness.StorageHelper;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+/// <summary>
+/// The storage-mount helper without root: fake mount/umount executables and an in-memory mount
+/// table exercise the orchestration, real child processes exercise the bounds, and a real Unix
+/// socket carries the client/helper protocol. Real NFS/SMB mounts are scripts/test-storage-helper.
+/// </summary>
+[SupportedOSPlatform("linux")]
+public sealed class StorageHelperTests : IDisposable
+{
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private readonly string _root = Path.Combine(Path.GetTempPath(), "harness-storage-helper-tests", Guid.NewGuid().ToString("N"));
+    private readonly Guid _project = Guid.NewGuid();
+    private readonly FakeMounts _mounts;
+    private readonly CredentialFiles _credentials;
+
+    public StorageHelperTests()
+    {
+        Directory.CreateDirectory(Path.Combine(_root, "workspaces", "projects"));
+        Directory.CreateDirectory(Path.Combine(_root, "credentials"));
+        _credentials = new CredentialFiles(Path.Combine(_root, "credentials"), requireRootOwnedTmpfs: false);
+        _mounts = new FakeMounts(Options);
+    }
+
+    public void Dispose()
+    {
+        foreach (var directory in Directory.EnumerateDirectories(Path.Combine(_root, "workspaces", "projects")))
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        Directory.Delete(_root, recursive: true);
+    }
+
+    private StorageHelperOptions Options => new(Path.Combine(_root, "workspaces"), Path.Combine(_root, "credentials"),
+        "/fake/mount.nfs", "/fake/mount.cifs", "/fake/umount", "/fake/stat", "/fake/setpriv")
+    {
+        GuardUserId = (int)Native.EffectiveUserId,
+        GuardGroupId = (int)Native.EffectiveUserId,
+        GuardMode = UnixFileMode.UserRead | UnixFileMode.UserExecute
+    };
+
+    private string Target => Options.Target(_project);
+
+    private MountManager Manager(StorageHelperOptions? options = null) =>
+        new(options ?? Options, _mounts, _mounts.Read, _credentials, NullLogger.Instance);
+
+    private static StorageMountRequest NfsRequest(string export = "/exports/code") =>
+        new(new("nfs", "nas.lan", Export: export), null);
+
+    private static StorageMountRequest SmbRequest() =>
+        new(new("smb", "files.lan", Share: "code"), new SmbCredential("harness", "p,a=ss w0rd"));
+
+    [Fact]
+    public void MountTableParsesOptionalFieldsEscapesAndRemoteSources()
+    {
+        var table = MountTable.Parse(string.Join('\n',
+            "22 1 0:21 / /proc rw,nosuid shared:13 - proc proc rw",
+            "686 829 0:90 / /srv/harness/workspaces/projects/0f8fad5b-d9cb-469f-a165-70867728950e rw,relatime shared:482 master:3 - nfs4 nas.lan:/exports/code rw,vers=4.2,hard",
+            "700 829 0:91 / /srv/with\\040space\\134x rw - cifs //files.lan/code rw,vers=3.1.1",
+            ""));
+
+        Assert.Equal(3, table.Count);
+        Assert.Equal("nfs4", table[1].FileSystemType);
+        Assert.Equal("nas.lan:/exports/code", table[1].Source);
+        Assert.Equal("/srv/harness/workspaces/projects/0f8fad5b-d9cb-469f-a165-70867728950e", table[1].MountPoint);
+        Assert.Equal("/srv/with space\\x", table[2].MountPoint);
+        Assert.Equal("rw,vers=3.1.1", table[2].SuperOptions);
+        Assert.Throws<FormatException>(() => MountTable.Parse("garbage line without separator"));
+        Assert.NotEmpty(MountTable.Read());
+    }
+
+    [Fact]
+    public void CredentialFilesArePrivateExactAndRemoved()
+    {
+        File.SetUnixFileMode(_credentials.Directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute | UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+        var reopened = new CredentialFiles(_credentials.Directory, requireRootOwnedTmpfs: false);
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(reopened.Directory));
+
+        var path = reopened.Write(new SmbCredential("harness", "p,a=ss w0rd", "WORKGROUP"));
+        Assert.Equal(_credentials.Directory, Path.GetDirectoryName(path));
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
+        Assert.Equal("username=harness\npassword=p,a=ss w0rd\ndomain=WORKGROUP\n", File.ReadAllText(path));
+        CredentialFiles.Remove(path);
+        Assert.False(File.Exists(path));
+
+        Assert.Throws<RemoteStorageValidationException>(() => reopened.Write(new SmbCredential("harness", "two\nlines")));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(_credentials.Directory));
+
+        var link = Path.Combine(_root, "credential-link");
+        Directory.CreateSymbolicLink(link, _credentials.Directory);
+        Assert.Throws<InvalidOperationException>(() => new CredentialFiles(link, requireRootOwnedTmpfs: false));
+        // Production additionally requires a root-owned tmpfs; this unprivileged test user is not root.
+        Assert.Throws<InvalidOperationException>(() => new CredentialFiles(_credentials.Directory, requireRootOwnedTmpfs: true));
+    }
+
+    [Fact]
+    public async Task NfsMountRunsTheMountHelperWithExactArgvGuardsTheMountPointAndIsIdempotent()
+    {
+        var manager = Manager();
+        var status = await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+
+        Assert.True(status.Mounted);
+        Assert.True(status.Responsive);
+        Assert.Equal("nfs4", status.FileSystemType);
+        Assert.Equal("nas.lan:/exports/code", status.Source);
+        var mount = Assert.Single(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
+        Assert.Equal(["/fake/mount.nfs", "nas.lan:/exports/code", Target, "-n", "-o",
+            "vers=4.2,hard,proto=tcp,timeo=100,retrans=3,retry=0,nosuid,nodev"], mount);
+        Assert.Equal(["/fake/stat", "--file-system", "--format=%t", "--", Target], _mounts.Calls[^1]);
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserExecute, File.GetUnixFileMode(Target));
+
+        var again = await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        Assert.True(again.Mounted);
+        Assert.Single(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
+
+        var conflict = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(_project, NfsRequest("/exports/other"), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.MountConflict, conflict.Code);
+        Assert.Equal(409, conflict.Status);
+        Assert.Single(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
+
+        var listed = Assert.Single(manager.List().Mounts);
+        Assert.Equal(_project, listed.ProjectId);
+        Assert.Null(listed.Responsive);
+    }
+
+    [Fact]
+    public async Task SmbCredentialFileExistsOnlyForTheMountAttemptWhateverItsOutcome()
+    {
+        var seen = new List<string>();
+        _mounts.OnCifs = (call, options) =>
+        {
+            var file = options.Split(',').Single(option => option.StartsWith("credentials=", StringComparison.Ordinal))["credentials=".Length..];
+            Assert.Equal(_credentials.Directory, Path.GetDirectoryName(file));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(file));
+            Assert.Equal("username=harness\npassword=p,a=ss w0rd\n", File.ReadAllText(file));
+            Assert.DoesNotContain(call, argument => argument.Contains("w0rd", StringComparison.Ordinal));
+            seen.Add(file);
+            return seen.Count switch
+            {
+                1 => FakeMounts.Ok(),
+                2 => new(32, false, true, "", "mount error(13): Permission denied", 5),
+                _ => new(null, true, true, "", "", 30_000)
+            };
+        };
+        var manager = Manager();
+        Assert.True((await manager.MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken)).Mounted);
+        await manager.UnmountAsync(_project, force: false, removeMountPoint: false, TestContext.Current.CancellationToken);
+
+        var failed = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.MountFailed, failed.Code);
+        Assert.Contains("Permission denied", failed.Message, StringComparison.Ordinal);
+        var timedOut = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.OperationTimeout, timedOut.Code);
+        Assert.Equal(504, timedOut.Status);
+
+        _mounts.OnCifs = (_, options) =>
+        {
+            seen.Add(options.Split(',').Single(option => option.StartsWith("credentials=", StringComparison.Ordinal))["credentials=".Length..]);
+            throw new OperationCanceledException();
+        };
+        await Assert.ThrowsAsync<OperationCanceledException>(() =>
+            manager.MountAsync(_project, SmbRequest(), TestContext.Current.CancellationToken));
+
+        Assert.Equal(4, seen.Distinct().Count());
+        Assert.All(seen, file => Assert.False(File.Exists(file)));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(_credentials.Directory));
+    }
+
+    [Fact]
+    public async Task MountRefusesToHideLocalContentOrReplaceANonDirectory()
+    {
+        Directory.CreateDirectory(Target);
+        File.WriteAllText(Path.Combine(Target, "local.txt"), "local history");
+        var manager = Manager();
+        var hidden = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.MountConflict, hidden.Code);
+
+        var other = Guid.NewGuid();
+        File.WriteAllText(Options.Target(other), "");
+        var file = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.MountAsync(other, NfsRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.MountConflict, file.Code);
+        Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
+        await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            manager.MountAsync(_project, new(new("nfs", "nas.lan,soft", Export: "/x"), null), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task SuccessfulExitWithoutTheExpectedMountIsAFailure()
+    {
+        _mounts.OnNfs = _ => FakeMounts.Ok(); // Exit 0 but nothing appears in the mount table.
+        var failure = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            Manager().MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.MountFailed, failure.Code);
+    }
+
+    [Fact]
+    public async Task UnmountTriesNormallyThenForceDetachesAndCanRemoveTheMountPoint()
+    {
+        var manager = Manager();
+        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        _mounts.Busy = true;
+        var result = await manager.UnmountAsync(_project, force: false, removeMountPoint: true, TestContext.Current.CancellationToken);
+
+        Assert.True(result.WasMounted);
+        Assert.True(result.Forced);
+        Assert.True(result.MountPointRemoved);
+        Assert.False(Directory.Exists(Target));
+        Assert.Equal(["/fake/umount", "-i", "-c", Target], _mounts.Calls[^2]);
+        Assert.Equal(["/fake/umount", "-i", "-c", "-f", "-l", Target], _mounts.Calls[^1]);
+
+        _mounts.Busy = false;
+        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        var normal = await manager.UnmountAsync(_project, force: false, removeMountPoint: false, TestContext.Current.CancellationToken);
+        Assert.False(normal.Forced);
+        Assert.True(Directory.Exists(Target));
+
+        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        var forced = await manager.UnmountAsync(_project, force: true, removeMountPoint: false, TestContext.Current.CancellationToken);
+        Assert.True(forced.Forced);
+        Assert.Equal(["/fake/umount", "-i", "-c", "-f", "-l", Target], _mounts.Calls[^1]);
+
+        var absent = await manager.UnmountAsync(Guid.NewGuid(), force: false, removeMountPoint: true, TestContext.Current.CancellationToken);
+        Assert.False(absent.WasMounted);
+        Assert.False(absent.MountPointRemoved);
+    }
+
+    [Fact]
+    public async Task AChildThatSurvivesSigkillFencesTheProjectUntilItExits()
+    {
+        var manager = Manager();
+        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        var release = new TaskCompletionSource();
+        _mounts.OnStat = () => new(null, true, false, "", "", 5_000, release.Task);
+
+        var stalled = await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken);
+        Assert.False(stalled.Responsive);
+        var blocked = await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken);
+        Assert.False(blocked.Responsive);
+        Assert.Contains("blocked in the kernel", blocked.Detail, StringComparison.Ordinal);
+        var refused = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.CompatibilityAsync(_project, TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.OperationBlocked, refused.Code);
+        Assert.Equal(503, refused.Status);
+        var stats = _mounts.Calls.Count(call => call[0] == "/fake/stat");
+
+        release.SetResult();
+        _mounts.OnStat = null;
+        Assert.True((await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken)).Responsive);
+        Assert.Equal(stats + 1, _mounts.Calls.Count(call => call[0] == "/fake/stat"));
+    }
+
+    [Fact]
+    public async Task CompatibilityRunsTheProbeAsTheWorkspaceUserWithoutPrivileges()
+    {
+        var manager = Manager();
+        var notMounted = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.CompatibilityAsync(_project, TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.NotMounted, notMounted.Code);
+
+        await manager.MountAsync(_project, NfsRequest(), TestContext.Current.CancellationToken);
+        var report = await manager.CompatibilityAsync(_project, TestContext.Current.CancellationToken);
+
+        Assert.True(report.Supported);
+        Assert.Equal("true", report.GitConfig["core.symlinks"]);
+        var call = _mounts.Calls[^1];
+        Assert.Equal(["/fake/setpriv", "--reuid=1654", "--regid=1654", "--groups=1654", "--inh-caps=-all",
+            "--bounding-set=-all", "--no-new-privs", "--"], call.Take(8));
+        Assert.Equal([StorageHelperHost.CompatibilityProbeArgument, Target], call.TakeLast(2));
+        Assert.EndsWith("Harness.StorageHelper.dll", call[9], StringComparison.Ordinal);
+        Assert.Equal("1", _mounts.LastEnvironment!["DOTNET_SYSTEM_IO_DISABLEFILELOCKING"]);
+
+        _mounts.CompatibilityOutput = "not json";
+        var unreadable = await Assert.ThrowsAsync<StorageOperationException>(() =>
+            manager.CompatibilityAsync(_project, TestContext.Current.CancellationToken));
+        Assert.Equal(StorageHelperProtocol.ProbeFailed, unreadable.Code);
+    }
+
+    [Fact]
+    public async Task BoundedRunnerKillsTimedOutChildrenAndBoundsTheirOutput()
+    {
+        var runner = new BoundedChildProcessRunner(TimeSpan.FromSeconds(2), maximumOutputBytes: 1024);
+        var started = Stopwatch.StartNew();
+        var slept = await runner.RunAsync(new(["/bin/sleep", "30"], TimeSpan.FromMilliseconds(200)), TestContext.Current.CancellationToken);
+        Assert.True(slept.TimedOut);
+        Assert.True(slept.Exited);
+        Assert.False(slept.Succeeded);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(5), started.Elapsed.ToString());
+
+        var noisy = await runner.RunAsync(new(["/bin/sh", "-c", "head -c 100000 /dev/zero | tr '\\0' x; echo err >&2"],
+            TimeSpan.FromSeconds(10)), TestContext.Current.CancellationToken);
+        Assert.True(noisy.Succeeded);
+        Assert.Equal(1024, noisy.StandardOutput.Length);
+        Assert.Equal("err\n", noisy.StandardError);
+
+        var environment = await runner.RunAsync(new(["/usr/bin/env"], TimeSpan.FromSeconds(10),
+            new Dictionary<string, string> { ["EXTRA"] = "1" }), TestContext.Current.CancellationToken);
+        Assert.Equal(["EXTRA=1", "LC_ALL=C", "PATH=/usr/sbin:/usr/bin:/sbin:/bin"],
+            environment.StandardOutput.Split('\n', StringSplitOptions.RemoveEmptyEntries).Order(StringComparer.Ordinal));
+        await Assert.ThrowsAsync<ArgumentException>(() => runner.RunAsync(new(["sleep"], TimeSpan.FromSeconds(1)), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task StatusProbeOfAStalledShareReturnsUnresponsiveWithinItsBoundAndKillsTheProbe()
+    {
+        // Test seam for a stalled filesystem: the probe executable never answers, like statfs on
+        // a silent NFS server. The real runner must give up at the probe timeout and kill it.
+        var pidFile = Path.Combine(_root, "probe.pid");
+        var stalledStat = Path.Combine(_root, "stalled-stat");
+        File.WriteAllText(stalledStat, $"#!/bin/sh\necho $$ > '{pidFile}'\nexec sleep 30\n");
+        File.SetUnixFileMode(stalledStat, UnixFileMode.UserRead | UnixFileMode.UserExecute | UnixFileMode.UserWrite);
+        var options = Options with { StatExecutable = stalledStat };
+        options = options with { ProbeTimeout = TimeSpan.FromMilliseconds(500) };
+        var realProbe = new ProbeOnlyRunner(new BoundedChildProcessRunner(TimeSpan.FromSeconds(2)), _mounts, stalledStat);
+        var manager = new MountManager(options, realProbe, _mounts.Read, _credentials, NullLogger.Instance);
+        _mounts.Add(_project, "nfs4", "nas.lan:/exports/code");
+
+        var started = Stopwatch.StartNew();
+        var status = await manager.StatusAsync(_project, probe: true, TestContext.Current.CancellationToken);
+        started.Stop();
+
+        Assert.True(status.Mounted);
+        Assert.False(status.Responsive);
+        Assert.Contains("did not answer", status.Detail, StringComparison.Ordinal);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(3), started.Elapsed.ToString());
+        var pid = int.Parse(File.ReadAllText(pidFile).Trim(), System.Globalization.CultureInfo.InvariantCulture);
+        Assert.False(Directory.Exists($"/proc/{pid}"), "The stalled probe must have been killed and reaped.");
+    }
+
+    [Theory]
+    [InlineData("/dev/shm")]
+    [InlineData(null)]
+    public void CompatibilityProbeOnLocalPosixFilesystemsAllowsEverythingAndCleansUp(string? baseDirectory)
+    {
+        var root = Path.Combine(baseDirectory ?? AppContext.BaseDirectory, "harness-probe-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            var report = GitCompatibilityProbe.Run(root);
+
+            Assert.True(report.Supported, report.RefusalReason);
+            Assert.True(report.ExclusiveCreate);
+            Assert.True(report.AtomicRename);
+            Assert.True(report.Symlinks);
+            Assert.True(report.FileMode);
+            Assert.True(report.CaseSensitive);
+            Assert.True(report.HardLinks);
+            Assert.Equal(new Dictionary<string, string>
+            {
+                ["core.symlinks"] = "true",
+                ["core.filemode"] = "true",
+                ["core.ignorecase"] = "false"
+            }, report.GitConfig);
+            Assert.Empty(report.Notes);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(root));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
+    public void CompatibilityProbeRefusesAnUnwritableShare()
+    {
+        var root = Path.Combine(_root, "read-only-share");
+        Directory.CreateDirectory(root);
+        File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        try
+        {
+            var report = GitCompatibilityProbe.Run(root);
+            Assert.False(report.Supported);
+            Assert.Contains("cannot create a directory", report.RefusalReason, StringComparison.Ordinal);
+            Assert.Empty(report.GitConfig);
+        }
+        finally { File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+    }
+
+    [Fact]
+    public void CompatibilityDecisionMapsObservationsToGitConfigOrRefusal()
+    {
+        var smbLike = GitCompatibilityProbe.Decide(new(null, true, true, true, false, false, true, null));
+        Assert.True(smbLike.Supported);
+        Assert.Equal("true", smbLike.GitConfig["core.symlinks"]);
+        Assert.Equal("false", smbLike.GitConfig["core.filemode"]);
+        Assert.Equal("true", smbLike.GitConfig["core.ignorecase"]);
+        Assert.Equal(2, smbLike.Notes.Count);
+
+        var noLinks = GitCompatibilityProbe.Decide(new(null, true, true, false, true, true, false, "left a directory"));
+        Assert.Equal("false", noLinks.GitConfig["core.symlinks"]);
+        Assert.Contains(noLinks.Notes, note => note.Contains("pnpm", StringComparison.Ordinal));
+        Assert.Contains("left a directory", noLinks.Notes);
+
+        var noExclusive = GitCompatibilityProbe.Decide(new(null, false, true, true, true, true, true, null));
+        Assert.False(noExclusive.Supported);
+        Assert.Contains("O_EXCL", noExclusive.RefusalReason, StringComparison.Ordinal);
+        Assert.Empty(noExclusive.GitConfig);
+
+        var noRename = GitCompatibilityProbe.Decide(new(null, true, false, true, true, true, true, null));
+        Assert.False(noRename.Supported);
+        Assert.Contains("atomically", noRename.RefusalReason, StringComparison.Ordinal);
+
+        var broken = GitCompatibilityProbe.Decide(new("Basic file operations failed", true, true, true, true, true, true, null));
+        Assert.Equal("Basic file operations failed", broken.RefusalReason);
+    }
+
+    [Fact]
+    public async Task ClientAndHelperRoundTripOverTheUnixSocketWithTokenRotationAndTypedErrors()
+    {
+        var socket = Path.Combine(Path.GetTempPath(), $"hsh-{Guid.NewGuid():N}.sock");
+        var tokenPath = Path.Combine(_root, "token");
+        var token = Convert.ToHexString(Guid.NewGuid().ToByteArray()) + Convert.ToHexString(Guid.NewGuid().ToByteArray());
+        File.WriteAllText(tokenPath, "stale-token-value-that-is-long-enough-to-pass\n");
+        await using var app = StorageHelperHost.Build(Options, _mounts, _mounts.Read, _credentials, token,
+            kestrel => kestrel.ListenUnixSocket(socket));
+        await app.StartAsync(TestContext.Current.CancellationToken);
+        try
+        {
+            using var client = new StorageHelperClient(SocketClient(socket), tokenPath);
+            var unauthorized = await Assert.ThrowsAsync<StorageHelperException>(() =>
+                client.ListAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(StorageHelperException.Unavailable, unauthorized.Code);
+
+            // A restarted helper publishes a new token; the client re-reads it after one 401.
+            File.WriteAllText(tokenPath, token + "\n");
+            Assert.Empty((await client.ListAsync(TestContext.Current.CancellationToken)).Mounts);
+
+            var mounted = await client.MountAsync(_project, new("nfs", "nas.lan", Export: "/exports/code"), null,
+                TestContext.Current.CancellationToken);
+            Assert.True(mounted.Mounted);
+            Assert.True(mounted.Responsive);
+            Assert.Equal(_project, Assert.Single((await client.ListAsync(TestContext.Current.CancellationToken)).Mounts).ProjectId);
+            var status = await client.GetStatusAsync(_project, probe: false, TestContext.Current.CancellationToken);
+            Assert.True(status.Mounted);
+            Assert.Null(status.Responsive);
+            Assert.True((await client.CheckGitCompatibilityAsync(_project, TestContext.Current.CancellationToken)).Supported);
+
+            var invalid = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+                client.MountAsync(Guid.NewGuid(), new("nfs", "nas.lan", Export: "/x", Options: ["soft"]), null, TestContext.Current.CancellationToken));
+            Assert.Equal("options", invalid.Field);
+            var conflict = await Assert.ThrowsAsync<StorageHelperException>(() =>
+                client.MountAsync(_project, new("nfs", "nas.lan", Export: "/elsewhere"), null, TestContext.Current.CancellationToken));
+            Assert.Equal(StorageHelperProtocol.MountConflict, conflict.Code);
+
+            var unmounted = await client.UnmountAsync(_project, force: false, removeMountPoint: true, TestContext.Current.CancellationToken);
+            Assert.True(unmounted.WasMounted);
+            Assert.True(unmounted.MountPointRemoved);
+
+            using var raw = SocketClient(socket);
+            raw.DefaultRequestHeaders.Authorization = new("Bearer", token);
+            using var unknownMember = await raw.PostAsync($"v1/mounts/{_project:D}",
+                new StringContent("{\"settings\":{\"kind\":\"nfs\",\"server\":\"nas.lan\",\"export\":\"/x\"},\"credential\":null,\"target\":\"/etc\"}",
+                    Encoding.UTF8, "application/json"), TestContext.Current.CancellationToken);
+            Assert.Equal(400, (int)unknownMember.StatusCode);
+            using var oversized = await raw.PostAsync($"v1/mounts/{_project:D}",
+                new StringContent(new string(' ', StorageHelperProtocol.MaximumRequestBytes + 1), Encoding.UTF8, "application/json"),
+                TestContext.Current.CancellationToken);
+            Assert.Equal(413, (int)oversized.StatusCode);
+            using var nonCanonical = await raw.GetAsync($"v1/mounts/{_project.ToString("D").ToUpperInvariant()}", TestContext.Current.CancellationToken);
+            Assert.Equal(400, (int)nonCanonical.StatusCode);
+            using var traversal = await raw.GetAsync("v1/mounts/..%2F..%2Fetc", TestContext.Current.CancellationToken);
+            Assert.Equal(400, (int)traversal.StatusCode);
+            raw.DefaultRequestHeaders.Authorization = new("Bearer", token + "x");
+            using var wrong = await raw.GetAsync("v1/health", TestContext.Current.CancellationToken);
+            Assert.Equal(401, (int)wrong.StatusCode);
+        }
+        finally
+        {
+            await app.StopAsync(TestContext.Current.CancellationToken);
+            File.Delete(socket);
+        }
+    }
+
+    [Fact]
+    public async Task ClientReportsAMissingHelperAsUnavailable()
+    {
+        var tokenPath = Path.Combine(_root, "token");
+        using var noToken = new StorageHelperClient(SocketClient(Path.Combine(_root, "absent.sock")), tokenPath);
+        Assert.Equal(StorageHelperException.Unavailable, (await Assert.ThrowsAsync<StorageHelperException>(() =>
+            noToken.ListAsync(TestContext.Current.CancellationToken))).Code);
+        File.WriteAllText(tokenPath, new string('t', 40));
+        using var noSocket = new StorageHelperClient(SocketClient(Path.Combine(_root, "absent.sock")), tokenPath);
+        Assert.Equal(StorageHelperException.Unavailable, (await Assert.ThrowsAsync<StorageHelperException>(() =>
+            noSocket.ListAsync(TestContext.Current.CancellationToken))).Code);
+    }
+
+    private static HttpClient SocketClient(string socketPath) => new(new SocketsHttpHandler
+    {
+        ConnectCallback = async (_, cancellationToken) =>
+        {
+            var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
+            try
+            {
+                await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), cancellationToken);
+                return new NetworkStream(socket, ownsSocket: true);
+            }
+            catch
+            {
+                socket.Dispose();
+                throw;
+            }
+        }
+    })
+    { BaseAddress = new Uri("http://harness-storage-helper/") };
+
+    /// <summary>Runs the probe executable for real and everything else through the fakes.</summary>
+    private sealed class ProbeOnlyRunner(IChildProcessRunner real, IChildProcessRunner fake, string probe) : IChildProcessRunner
+    {
+        public Task<ChildProcessResult> RunAsync(ChildProcessSpec spec, CancellationToken cancellationToken) =>
+            spec.Arguments[0] == probe ? real.RunAsync(spec, cancellationToken) : fake.RunAsync(spec, cancellationToken);
+    }
+
+    /// <summary>Fake mount helpers over an in-memory mount table, recording every argv.</summary>
+    private sealed class FakeMounts(StorageHelperOptions options) : IChildProcessRunner
+    {
+        private readonly ConcurrentDictionary<string, MountEntry> _table = new();
+        internal List<string[]> Calls { get; } = [];
+        internal IReadOnlyDictionary<string, string>? LastEnvironment;
+        internal Func<string[], ChildProcessResult>? OnNfs;
+        internal Func<string[], string, ChildProcessResult>? OnCifs;
+        internal Func<ChildProcessResult>? OnStat;
+        internal bool Busy;
+        internal string? CompatibilityOutput;
+
+        internal static ChildProcessResult Ok(string output = "") => new(0, false, true, output, "", 3);
+
+        internal IReadOnlyList<MountEntry> Read() => _table.Values.ToArray();
+
+        internal void Add(Guid project, string type, string source) =>
+            _table[options.Target(project)] = new(_table.Count + 100, 1, options.Target(project), type, source, "rw");
+
+        public Task<ChildProcessResult> RunAsync(ChildProcessSpec spec, CancellationToken cancellationToken)
+        {
+            var call = spec.Arguments.ToArray();
+            lock (Calls) Calls.Add(call);
+            LastEnvironment = spec.Environment;
+            var target = call.Length > 2 ? call[2] : "";
+            ChildProcessResult result;
+            switch (Path.GetFileName(call[0]))
+            {
+                case "mount.nfs":
+                    result = OnNfs?.Invoke(call) ?? Mounted(target, call[5].Contains("vers=3,", StringComparison.Ordinal) ? "nfs" : "nfs4", call[1]);
+                    break;
+                case "mount.cifs":
+                    result = OnCifs is null ? Mounted(target, "cifs", call[1]) : OnCifs(call, call[5]);
+                    if (result.Succeeded && OnCifs is not null) _table[target] = new(7, 1, target, "cifs", call[1], "rw");
+                    break;
+                case "umount":
+                    var mountPoint = call[^1];
+                    if (Busy && !call.Contains("-l")) result = new(32, false, true, "", "umount: target is busy.", 2);
+                    else { _table.TryRemove(mountPoint, out _); result = Ok(); }
+                    break;
+                case "stat":
+                    result = OnStat?.Invoke() ?? Ok("6969");
+                    break;
+                case "setpriv":
+                    result = Ok(CompatibilityOutput ?? JsonSerializer.Serialize(
+                        GitCompatibilityProbe.Decide(new(null, true, true, true, true, true, true, null)), Json));
+                    break;
+                default:
+                    throw new InvalidOperationException($"Unexpected executable {call[0]}");
+            }
+            return Task.FromResult(result);
+        }
+
+        private ChildProcessResult Mounted(string target, string type, string source)
+        {
+            _table[target] = new(_table.Count + 100, 1, target, type, source, "rw");
+            return Ok();
+        }
+    }
+}

@@ -77,7 +77,7 @@ A mode change is refused while the conversation has a queued or running turn (th
 | `reclaim` | daily | In worktrees idle for 14 days, ignored content of `node_modules`, `.venv`, `bin`, `obj`, `build`, `target`, `dist` and `__pycache__` directories is deleted (`git clean -ffdX`): only files the project's ignore rules declare, never tracked files; branch and history stay. |
 | `measure` | every 6 hours | History, worktree, dependency-directory and cache bytes (allocated blocks, links not followed); a `storage_warning` when the project exceeds its soft quota (default 10 GiB) or the workspace disk has less than 10% free. |
 
-Projects whose creation never finished (a restart during setup) are removed after an hour. Phase 2 storage is the workspace disk only (`storageKind: local`).
+Projects whose creation never finished (a restart during setup) are removed after an hour. A project lives on the workspace disk (`storageKind: local`) or, chosen at creation, on a remote NFS or SMB share mounted at its project directory ([Remote project storage](remote-storage.md)); a remote project's maintenance waits while its share is offline. Storage cannot be changed after creation.
 
 ## Upstream and pull requests
 
@@ -96,6 +96,6 @@ The browser check is `npm --prefix web run test:coding` ([`scripts/test-coding-u
 
 ## Not in this phase
 
-NFS/SMB storage and a run-independent project terminal are separate slices. A local-only project's branches are browsable, diffable and restorable, but have no route into the default branch inside Harness.
+A run-independent project terminal is a separate slice. A local-only project's branches are browsable, diffable and restorable, but have no route into the default branch inside Harness.
 
 [Documentation index](README.md)

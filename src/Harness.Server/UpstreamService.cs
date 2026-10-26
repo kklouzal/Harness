@@ -226,7 +226,7 @@ internal sealed class UpstreamService(
             throw new UpstreamException("invalid_settings", $"The default branch '{info.DefaultBranch}' collides with the branch prefix '{prefix}'.");
         var ciphertext = token is null ? null : protector.Protect(projectId, token);
         using var entered = await EnterAsync(projectId, cancellationToken);
-        var repositoryPath = git.OpenRepository(projectId);
+        var repositoryPath = await git.OpenRepositoryAsync(projectId, cancellationToken);
         IReadOnlyList<UpstreamFetchedRef> refs;
         try
         {
@@ -256,7 +256,7 @@ internal sealed class UpstreamService(
         try
         {
             var token = OptionalToken(upstream);
-            var refs = await git.FetchDefaultBranchAsync(git.OpenRepository(project.ProjectId), upstream.Repository, token,
+            var refs = await git.FetchDefaultBranchAsync(await git.OpenRepositoryAsync(project.ProjectId, cancellationToken), upstream.Repository, token,
                 upstream.DefaultBranch, project.LocalDefaultBranch, UpstreamGitRunner.FetchTimeout, cancellationToken);
             var mirror = refs.Single(item => item.LocalRef.StartsWith(UpstreamGitRunner.UpstreamRefPrefix, StringComparison.Ordinal));
             var main = refs.Single(item => item.LocalRef == "refs/heads/" + project.LocalDefaultBranch);
@@ -383,7 +383,7 @@ internal sealed class UpstreamService(
     private async Task<UpstreamPushResult> PushAsync(UpstreamProjectRecord project, UpstreamSettings upstream, string token,
         UpstreamPullRequestRecord record, string tip, bool rewritten, CancellationToken cancellationToken)
     {
-        var repository = git.OpenRepository(project.ProjectId);
+        var repository = await git.OpenRepositoryAsync(project.ProjectId, cancellationToken);
         var recorded = record.PushedCommit;
         var result = await git.PushAsync(repository, upstream.Repository, token, tip, record.RemoteBranch,
             rewritten && recorded is not null ? recorded : null, cancellationToken);
