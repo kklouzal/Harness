@@ -319,7 +319,8 @@ public sealed class ConversationWakePostgreSqlTests
         using var cancellation = new RunCancellationCoordinator();
         using var runSignal = new RunWorkerWakeSignal();
         using var wakeSignal = new ConversationWakeSignal();
-        var children = new SubagentStore(config, cancellation, runSignal, wakeSignal);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var children = new SubagentStore(config, cancellation, runSignal, wakeSignal, broadcaster);
         var result = await children.CreateAsync(await ClaimAsync(connectionString, parentRun), creationTool,
             new SubagentTools.Arguments("Review bounded work", "Inspect the assigned code and report evidence."),
             TestContext.Current.CancellationToken);

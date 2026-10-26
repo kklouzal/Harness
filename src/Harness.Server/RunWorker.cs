@@ -137,6 +137,7 @@ internal sealed class RunWorker(
             wakeSignal.Signal();
             deltaBroadcaster.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
+            NotifySubagentParent(deltaBroadcaster, claim);
 
             var providerDisplayName = "Provider";
             try
@@ -223,6 +224,8 @@ internal sealed class RunWorker(
             }
             finally
             {
+                // Terminal status (success, failure, cancellation) is durable before this point.
+                NotifySubagentParent(deltaBroadcaster, claim);
                 steeringCoordinator.Complete(claim.Id);
                 activityTracker.Complete(claim.Id);
                 // Pending steering may have become the conversation's next queued turn.
@@ -273,6 +276,14 @@ internal sealed class RunWorker(
         if (claim.IsSubagent && subagents is not null)
             await CleanupDiagnostic.TryPersistAsync(token => subagents.RecordCleanupFailureAsync(claim.Id, token),
                 claim.Id, logger, diagnostic.Token);
+    }
+
+    // A child's status, timing and latest provider rate are part of its parent conversation's
+    // snapshot (SubagentStore.ReadListAsync), so their changes notify the parent's stream too.
+    internal static void NotifySubagentParent(AssistantDeltaBroadcaster? broadcaster, RunClaim claim)
+    {
+        if (claim.ParentConversationId is { } parent)
+            broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, parent);
     }
 
     internal static Task<bool> TryRecordCleanupFailureAsync(
@@ -443,7 +454,7 @@ internal sealed class RunWorker(
                       r.provider_type, r.provider_base_url, r.provider_model,
                       r.provider_reasoning_effort, r.provider_request_timeout_seconds,
                       r.provider_configuration::text, candidate.agent_id,
-                      candidate.isolated, EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id),
+                      candidate.isolated, (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id=r.conversation_id),
                       r.step_limit;
             """;
 
@@ -463,7 +474,7 @@ internal sealed class RunWorker(
                 reader.IsDBNull(6) ? null : new Uri(reader.GetString(6)),
                 reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
                 TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11),
-                reader.GetBoolean(12), reader.GetBoolean(13),
+                reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetGuid(13),
                 reader.IsDBNull(14) ? null : reader.GetInt32(14))
             : null;
     }
@@ -994,6 +1005,7 @@ internal sealed class RunWorker(
                 }
                 deltaBroadcaster?.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
+                NotifySubagentParent(deltaBroadcaster, claim);
                 throw;
             }
             catch (OperationCanceledException exception) when (
@@ -1045,6 +1057,7 @@ internal sealed class RunWorker(
             await AccumulateAndPersistUsageAsync(
                 connectionString, claim, usageAccumulator, turn.Usage,
                 turn.ProviderMetrics, providerLabel, cancellationToken);
+            NotifySubagentParent(deltaBroadcaster, claim);
             LogProviderTurn(logger, claim.Id, turn);
             // A model can sample its end token inside its reasoning: finish_reason stop
             // with reasoning only. Retry that turn once with another sampling seed, since a
@@ -2086,6 +2099,7 @@ internal sealed class RunWorker(
             await AccumulateAndPersistUsageAsync(
                 connectionString, claim, usageAccumulator, result.Usage,
                 result.ProviderMetrics, providerDisplayName, cancellationToken);
+            NotifySubagentParent(deltaBroadcaster, claim);
             LogProviderTurn(logger, claim.Id, result);
 
             if (contextTools.Pending is not null)
@@ -6060,7 +6074,11 @@ internal sealed class RunWorker(
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,
         string ProviderModel, string? ProviderReasoningEffort, TimeSpan ProviderRequestTimeout,
         string ProviderConfigurationJson = "{}", Guid AgentId = default,
-        bool Isolated = false, bool IsSubagent = false, int? StepLimit = null);
+        bool Isolated = false, Guid? ParentConversationId = null, int? StepLimit = null)
+    {
+        // A subagent child's run: its parent conversation lists it (SubagentStore.ReadListAsync).
+        internal bool IsSubagent => ParentConversationId is not null;
+    }
     internal sealed class ProviderCallTimeoutException(Exception innerException, int attempts = 1) : OperationCanceledException(
         "The provider call timed out before its stream completed.", innerException)
     {

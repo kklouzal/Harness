@@ -6,7 +6,7 @@ export type SettingsSectionId = 'connections' | 'channels' | 'runtime' | 'storag
 export type SettingsRegistryId = 'providers' | 'channels'
 /** The Chat page's rail: ordinary conversations, or coding projects and their conversations. */
 export type ChatMode = 'conversation' | 'coding'
-/** One Chat mode's selection: the agent shown and, when one is open, its conversation of that mode. */
+/** One Chat page mode's selection: the agent shown and, when one is open, its conversation of that mode. */
 export type ChatSelection = { agentId: string; conversationId: string | null }
 
 export type WorkspaceNavigation = {
@@ -18,7 +18,7 @@ export type WorkspaceNavigation = {
   settingsRegistry: SettingsRegistryId
   wikiPageId: string | null
   chatMode: ChatMode
-  /** The other Chat mode's last selection, restored when the mode is switched back. */
+  /** The other Chat page mode's last selection, restored when the mode is switched back. */
   otherModeSelection: ChatSelection | null
 }
 
@@ -51,7 +51,7 @@ export function readWorkspaceNavigation(storage: StorageReader): WorkspaceNaviga
     if (typeof record.view !== 'string' || !workspaceViewIds.includes(record.view as WorkspaceViewId)) return null
     if (typeof record.settingsSection !== 'string' || !settingsSections.includes(record.settingsSection as SettingsSectionId)) return null
     if (typeof record.settingsRegistry !== 'string' || !settingsRegistries.includes(record.settingsRegistry as SettingsRegistryId)) return null
-    // Snapshots written before the Coding mode existed have no chatMode; they were Conversation mode.
+    // Snapshots written before the Coding mode existed have no chatMode; they were Chat mode.
     if (record.chatMode !== undefined && (typeof record.chatMode !== 'string' || !chatModes.includes(record.chatMode as ChatMode))) return null
     return {
       view: record.view as WorkspaceViewId,

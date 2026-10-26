@@ -117,7 +117,7 @@ request behavior.
 | `POST /api/agents` | `{ name, systemPrompt, stepLimit? }` | created agent; name is trimmed, 1–100 chars; system prompt is required and 0–49,152 UTF-8 bytes (48 KiB; empty is allowed); `stepLimit` is omitted/`null` (unlimited) or 1–10,000 provider calls per run ([step limit](providers.md#run-loop-recovery-and-limits)) | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `PUT /api/agents/{agentId}` | `{ name, systemPrompt, stepLimit? }` | fully replaces the owned agent's editable fields using the same validation as create; an omitted `stepLimit` clears it to unlimited. Runs already admitted keep the limit they were admitted with. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `DELETE /api/agents/{agentId}` | — | Deletes an owned agent and cascaded history after execution and managed-browser retirement. `204`; `409` for active/changed state; `503` for unavailable or unconfirmed cleanup. Refusals retain rows. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
-| `GET /api/agents/{agentId}/conversations` | — | owned conversations `[{ id, ownerUserId, agentId, title, providerId, providerName, selectedModel, reasoningEffort, projectId }]` other than cron-job conversations, ordered by title then ID. `projectId` is the coding project of a coding conversation and `null` for an ordinary one (it never changes); the web lists ordinary conversations in Conversation mode and coding ones only under their project in Coding mode. Every endpoint that returns a conversation (create, rename, provider selection, command results) uses this shape | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
+| `GET /api/agents/{agentId}/conversations` | — | owned conversations `[{ id, ownerUserId, agentId, title, providerId, providerName, selectedModel, reasoningEffort, projectId }]` other than cron-job conversations, ordered by title then ID. `projectId` is the coding project of a coding conversation and `null` for an ordinary one (it never changes); the web lists ordinary conversations in Chat mode and coding ones only under their project in Coding mode. Every endpoint that returns a conversation (create, rename, provider selection, command results) uses this shape | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `POST /api/agents/{agentId}/conversations` | `{ title }` | created ordinary conversation (`projectId: null`) using the current chat default; title is trimmed, 1–200 chars | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `PUT /api/conversations/{conversationId}` | `{ title }` | replaces the owned conversation title using create validation and returns the conversation; identity, agent, project, provider selection, and history are unchanged | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `DELETE /api/conversations/{conversationId}` | — | Deletes an owned conversation and delegated history after exact-scope execution/browser retirement. Bound, active or changed state returns `409`; unavailable/unconfirmed cleanup returns `503`. Refusals retain rows. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
@@ -183,6 +183,22 @@ TensorFold statistics arrive at call completion, not as a live per-token telemet
 TensorFold stats v2 also fills the native `timeToFirstTokenMilliseconds` (from request arrival)
 and `queueTimeMilliseconds`.
 See the [TensorFold metric contract](providers.md#tensorfold) for interval and cache limits.
+
+#### Subagent list
+
+The `conversation-state` snapshot of a conversation that delegated work adds
+`subagents: { items: [{ id, conversationId, title, status, createdAt, startedAt, completedAt, outputTokensPerSecond, error }], truncated }`;
+it is absent when no child is listed (always for a child conversation, which cannot delegate). `id` is the delegation
+(and child run) ID, `conversationId` the child conversation. `status` is `queued`, `running`, `waiting` (the child ended
+by asking its parent a question, `blocked` in `subagent_status`), `completed`, `failed` (also unconfirmed cleanup, whose
+diagnostic is the `error`) or `cancelled`. `outputTokensPerSecond` is the child run's
+`providerMetrics.derivedOutputTokensPerSecond`, the derived output phase average of its latest provider call (null when
+unknown); `error` is the run's or delegation's failure, at most 500 characters. Which children are listed (active ones and
+the finished children of the current turn, never those of rewound turns), the order (newest first) and the bound
+(32, active children kept, `truncated` when more exist) are defined in [Subagents](execution.md#subagents). Each change
+of a child's status, start, completion or latest provider call notifies the parent's stream, so the list updates without
+polling. The child conversation's own routes (`messages`, `runs`, `tool-executions`, `reasoning-messages`, `events`) are
+owner-scoped like any conversation's and read its transcript; new turns are refused (`409 subagent_read_only`).
 
 ### Coding projects
 

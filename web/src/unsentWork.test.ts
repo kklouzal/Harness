@@ -98,7 +98,7 @@ test('navigation consumes only the exact request generation and intended agent l
 })
 
 test('a mode-switch navigation that names no conversation consumes its load without a target', () => {
-  // Restoring a Chat mode whose last selection had no conversation: the load is matched (so no
+  // Restoring a Chat page mode whose last selection had no conversation: the load is matched (so no
   // default conversation is chosen) but nothing is opened.
   const request = { generation: 4, agentId: 'b', conversationId: null, mode: 'coding' as const }
   const load = { generation: 21, agentId: 'b', navigationGeneration: request.generation }

@@ -256,7 +256,7 @@ try {
   await page.getByRole('button', { name: 'Agents', exact: true }).click()
   await page.locator('#edit-agent-prompt').fill('Changed system prompt')
   await page.getByRole('button', { name: 'Save changes', exact: true }).click()
-  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
   await context.filter({ hasText: 'snapshot 500' }).waitFor()
   checks.push('Acknowledged system prompt change invalidates context measurement without message ID changes')
   await page.locator('#message').fill('')

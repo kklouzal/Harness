@@ -8,6 +8,7 @@ import { hasTerminalRunError, isStepLimitedRun } from './transcript.ts'
 import { renderTranscript, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
+import type { QuestionTool } from './askUser.ts'
 import {
   AttachmentInlineMedia,
   ConversationCompactionBubble,
@@ -22,7 +23,6 @@ import {
 import { compactByteCount } from './byteCount.ts'
 
 export type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
-export type QuestionTool = ToolExecution & { question: NonNullable<ToolExecution['question']> }
 
 type ChatTranscriptProps = {
   rows: ChatTranscriptRow[]

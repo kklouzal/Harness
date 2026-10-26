@@ -17,6 +17,7 @@ import { isProviderMetrics } from './providerTelemetry.ts'
 import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
 import { isCodingSnapshot } from './codingApi.ts'
+import { isSubagentList } from './subagents.ts'
 import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 
 // steered: delivered into the active run. pending: Harness owns delivery (the
@@ -730,7 +731,8 @@ export function isConversationState(
       !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger) ||
       ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures)) ||
       ('coverage' in value && !isConversationLiveCoverage(value.coverage)) ||
-      ('coding' in value && !isCodingSnapshot(value.coding))) return false
+      ('coding' in value && !isCodingSnapshot(value.coding)) ||
+      ('subagents' in value && !isSubagentList(value.subagents, conversationId))) return false
 
   const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
   const runsValid = value.runs.every((run) => isRun(run, conversationId))

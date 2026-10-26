@@ -41,7 +41,7 @@ test('rejects malformed or unsupported workspace navigation snapshots', () => {
   assert.equal(readWorkspaceNavigation(storageWith(JSON.stringify({ ...navigation, chatMode: 'projects' }))), null)
 })
 
-test('the Chat page mode persists, and snapshots from before Coding mode restore Conversation mode', () => {
+test('the Chat page mode persists, and snapshots from before Coding mode restore Chat mode', () => {
   const value: WorkspaceNavigation = { ...navigation, view: 'chat', chatMode: 'coding' }
   const storage = storageWith(null)
   writeWorkspaceNavigation(storage, value)
@@ -50,7 +50,7 @@ test('the Chat page mode persists, and snapshots from before Coding mode restore
   assert.deepEqual(readWorkspaceNavigation(storageWith(JSON.stringify(older))), navigation)
 })
 
-test('both Chat modes’ selections persist; a snapshot with one selection holds only its own mode’s', () => {
+test('both Chat page modes’ selections persist; a snapshot with one selection holds only its own mode’s', () => {
   const value: WorkspaceNavigation = { ...navigation, view: 'chat', chatMode: 'coding', conversationId: 'coding-1',
     otherModeSelection: { agentId: 'agent-2', conversationId: 'conversation-1' } }
   const storage = storageWith(null)

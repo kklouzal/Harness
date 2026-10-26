@@ -38,7 +38,7 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
       || (agentId !== undefined && value.agentId !== agentId) || !text(value.title) || !id(value.providerId)
       || !text(value.providerName) || !text(value.selectedModel)
       || !(value.reasoningEffort === null || text(value.reasoningEffort))
-      // Required: a missing project would file a coding conversation under Conversation mode.
+      // Required: a missing project would file a coding conversation under Chat mode.
       || !(value.projectId === null || id(value.projectId)))
     throw new Error('Conversation data is invalid.')
   return {

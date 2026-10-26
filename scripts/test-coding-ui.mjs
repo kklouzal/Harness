@@ -97,6 +97,8 @@ function fixture() {
     settlingRefusals: {}, settlingBodies: [],
     // Remote shares (GET .../storage `location`): state, reason and the stored SMB credential view, per project.
     shares: {},
+    /** Conversation -> its snapshot's subagent list (addSubagents). */
+    subagents: {},
   }
 }
 
@@ -156,6 +158,39 @@ function planQuestion(state, conversationId, agentId) {
     agentName: 'Reviewer', createdAt: stamp(12), reminderDueAt: stamp(27) }]
 }
 
+// Subagents of a conversation (the snapshot's `subagents`, SubagentStore.ReadListAsync): a running child with a
+// transcript and live tail, a queued one and a finished one, and the parent's own running turn with its latest call's rate.
+const subagentIds = { running: uuid(611), queued: uuid(612), finished: uuid(613) }
+const childConversations = { running: uuid(621), queued: uuid(622), finished: uuid(623) }
+const runOf = (id, conversationId, status, minutes, rate = null) => ({ id, ownerUserId: 'fixture-user', conversationId, status,
+  createdAt: stamp(minutes), startedAt: status === 'queued' ? null : stamp(minutes), completedAt: ['queued', 'running'].includes(status) ? null : stamp(minutes + 1),
+  error: null, promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null,
+  // The derived rate is exactly outputTokens / generation time (providerTelemetry.isProviderMetrics).
+  providerMetrics: rate === null ? null : { inputTokens: null, cachedInputTokens: null, outputTokens: Math.round(rate * 10), timeToFirstTokenMilliseconds: null,
+    queueTimeMilliseconds: null, inputProcessingMilliseconds: null, generationMilliseconds: 10_000, meanInterTokenLatencyMilliseconds: null,
+    inputTokensPerSecond: null, outputTokensPerSecond: null, overallOutputTokensPerSecond: null, derivedOutputTokensPerSecond: Math.round(rate * 10) * 1000 / 10_000 },
+  providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null })
+const listed = (key, title, status, minutes, rate) => ({ id: subagentIds[key], conversationId: childConversations[key], title, status,
+  createdAt: stamp(minutes), startedAt: status === 'queued' ? null : stamp(minutes), completedAt: ['queued', 'running'].includes(status) ? null : stamp(minutes + 1),
+  outputTokensPerSecond: rate, error: null })
+function addSubagents(state, conversationId, agentId) {
+  const parentRun = uuid(631)
+  state.transcripts[conversationId] = {
+    messages: [{ id: uuid(632), conversationId, runId: parentRun, runSequence: 0, role: 'user', content: 'Audit the parser in parallel.', createdAt: stamp(20) }],
+    runs: [runOf(parentRun, conversationId, 'running', 20, 55.5)], toolExecutions: [] }
+  state.subagents[conversationId] = { items: [listed('queued', 'Docs sweep', 'queued', 24, null),
+    listed('running', 'Parser audit', 'running', 23, 42.3), listed('finished', 'Lexer tests', 'completed', 21, 61)], truncated: false }
+  const child = childConversations.running, childRun = subagentIds.running
+  state.transcripts[child] = {
+    messages: [{ id: uuid(641), conversationId: child, runId: childRun, runSequence: 0, role: 'user',
+      content: 'Inspect the parser and report evidence.', createdAt: stamp(23) }],
+    runs: [runOf(childRun, child, 'running', 23, 42.3)],
+    toolExecutions: [{ id: uuid(642), ownerUserId: 'fixture-user', agentId, conversationId: child, runId: childRun, sequence: 1, runSequence: 1,
+      providerCallId: 'call-read-parser', providerTurnId: null, providerToolName: 'file_read', command: 'file_read src/parser.ts', status: 'succeeded',
+      stdout: 'export function parse() {}', stderr: '', error: null, exitCode: 0, requestedAt: stamp(23), startedAt: stamp(23), completedAt: stamp(23),
+      question: null }] }
+}
+
 // Project terminals of the fixture: GET/POST .../terminals views (CodingTerminalView).
 const terminalView = (terminal) => ({ id: terminal.id, mode: terminal.mode, readOnly: terminal.mode === 'plan', state: 'open', createdAt: terminal.createdAt,
   cleanupError: null, session: { sessionId: terminal.sessionId, status: 'running', exitCode: null, outputBytes: 0, rows: terminal.rows,
@@ -191,7 +226,8 @@ const snapshot = (state, conversationId, agentId) => {
   return { conversationId, agentId, messages: transcript?.messages ?? [{ id: uuid(800), conversationId, runId: null, runSequence: null, role: 'user',
     content: 'Build the Coding mode UI.', createdAt: stamp(2) }], runs: transcript?.runs ?? [], reasoningMessages: [],
   toolExecutions: transcript?.toolExecutions ?? [], execJobs: [],
-  interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [], ...(coding ? { coding } : {}) }
+  interactiveSessions: [], compactions: [], goalLedger: null, maintenanceFailures: [], ...(coding ? { coding } : {}),
+  ...(state.subagents[conversationId] ? { subagents: state.subagents[conversationId] } : {}) }
 }
 
 function pageSetup() {
@@ -552,7 +588,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
     const wide = [...document.querySelectorAll('body *')].filter(element => {
       const box = element.getBoundingClientRect()
       return box.width > 0 && box.right > innerWidth + 1 && getComputedStyle(element).position !== 'fixed'
-        && !element.closest('.file-diff-rows, .file-viewer-content, .coding-inspector-tabs, .dialog-tabs, .primary-navigation')
+        && !element.closest('.file-diff-rows, .file-viewer-content, .coding-inspector-tabs, .dialog-tabs, .primary-navigation, .subagent-entries')
     }).map(element => `${element.tagName.toLowerCase()}.${[...element.classList].join('.')}`)
     return { scroll: document.scrollingElement.scrollWidth - innerWidth, wide: wide.slice(0, 5) }
   })
@@ -570,9 +606,9 @@ try {
   {
     const { context, page, state, emitState, shot } = await open()
     const rail = page.locator('[data-view="chat"] .workspace-rail')
-    await check('Conversation mode is the default and the switch shows Coding', async () => {
-      await rail.getByRole('group', { name: 'Chat mode' }).waitFor()
-      assert.equal(await rail.getByRole('button', { name: 'Conversation', exact: true }).getAttribute('aria-pressed'), 'true')
+    await check('Chat mode is the default and the switch shows Coding', async () => {
+      await rail.getByRole('group', { name: 'Chat page mode' }).waitFor()
+      assert.equal(await rail.getByRole('button', { name: 'Chat', exact: true }).getAttribute('aria-pressed'), 'true')
       await rail.getByRole('button', { name: 'Plain chat' }).waitFor()
       await shot('desktop-conversation-mode')
       await rail.getByRole('button', { name: 'Coding', exact: true }).click()
@@ -651,18 +687,18 @@ try {
   }
 
   // 1b. The two modes keep separate selections (the owner's report): a Conversation-mode selection never shows in
-  // Coding mode and a coding conversation never shows in, or is listed by, Conversation mode; both survive a reload.
+  // Coding mode and a coding conversation never shows in, or is listed by, Chat mode; both survive a reload.
   {
     const { context, page, state, emitState } = await open()
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     const title = page.locator('#messages-title')
-    const modeButton = (name) => rail.getByRole('group', { name: 'Chat mode' }).getByRole('button', { name, exact: true })
+    const modeButton = (name) => rail.getByRole('group', { name: 'Chat page mode' }).getByRole('button', { name, exact: true })
     const listed = () => rail.locator('.workspace-list .workspace-row strong').allTextContents()
     const codingEmpty = page.locator('.workspace-content').getByRole('heading', { name: 'Select a coding conversation or create a project' })
     const liveStreams = () => page.evaluate(() => window.__sources.filter(source => source.readyState !== 2 && /\/conversations\/[^/]+\/events/.test(source.url))
       .map(source => source.url.split('/')[3]))
     const navigation = () => page.evaluate((key) => JSON.parse(sessionStorage.getItem(key) ?? 'null'), WORKSPACE_NAVIGATION_KEY)
-    await check('Conversation mode lists only ordinary conversations', async () => {
+    await check('Chat mode lists only ordinary conversations', async () => {
       await rail.getByRole('button', { name: 'Plain chat' }).click()
       await title.filter({ hasText: 'Plain chat' }).waitFor()
       assert.deepEqual(await listed(), ['Plain chat'], 'the coding conversations of the agent are listed under their project')
@@ -699,8 +735,8 @@ try {
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Fix the build' }).waitFor()
       assert.deepEqual(await liveStreams(), [created])
     })
-    await check('switching back to Conversation shows the original conversation and does not list the coding one', async () => {
-      await modeButton('Conversation').click()
+    await check('switching back to Chat shows the original conversation and does not list the coding one', async () => {
+      await modeButton('Chat').click()
       await title.filter({ hasText: 'Plain chat' }).waitFor()
       assert.deepEqual(await listed(), ['Plain chat'])
       assert.equal(await rail.getByText('Fix the build').count(), 0)
@@ -723,18 +759,18 @@ try {
       await page.reload()
       await title.filter({ hasText: 'Fix the build' }).waitFor()
       assert.equal(await modeButton('Coding').getAttribute('aria-pressed'), 'true')
-      await modeButton('Conversation').click()
+      await modeButton('Chat').click()
       await title.filter({ hasText: 'Plain chat' }).waitFor()
       assert.deepEqual(await listed(), ['Plain chat'])
     })
-    await check('a coding conversation of another agent is restored across the agent switch, and Conversation keeps its agent', async () => {
+    await check('a coding conversation of another agent is restored across the agent switch, and Chat keeps its agent', async () => {
       await modeButton('Coding').click()
       await title.filter({ hasText: 'Fix the build' }).waitFor()
       const harness = rail.locator('.project-group', { hasText: 'Harness web' })
       if (await harness.locator('.coding-row').count() === 0) await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
       await harness.locator('.coding-row', { hasText: 'Explore the parser' }).click()
       await title.filter({ hasText: 'Explore the parser' }).waitFor()
-      await modeButton('Conversation').click()
+      await modeButton('Chat').click()
       await title.filter({ hasText: 'Plain chat' }).waitFor()
       assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentA)
       assert.deepEqual(await listed(), ['Plain chat'])
@@ -744,8 +780,8 @@ try {
       await emitState(c2, agentB)
       await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
     })
-    await check('a conversation created in Conversation mode leaves the Coding selection alone', async () => {
-      await modeButton('Conversation').click()
+    await check('a conversation created in Chat mode leaves the Coding selection alone', async () => {
+      await modeButton('Chat').click()
       await title.filter({ hasText: 'Plain chat' }).waitFor()
       await rail.getByText('New conversation', { exact: true }).click()
       await rail.locator('.create-form').getByLabel('Title').fill('Notes')
@@ -754,10 +790,10 @@ try {
       assert.deepEqual(await listed(), ['Plain chat', 'Notes'])
       await modeButton('Coding').click()
       await title.filter({ hasText: 'Explore the parser' }).waitFor()
-      await modeButton('Conversation').click()
+      await modeButton('Chat').click()
       await title.filter({ hasText: 'Notes' }).waitFor()
     })
-    await check('an agent with only coding conversations opens no conversation in Conversation mode', async () => {
+    await check('an agent with only coding conversations opens no conversation in Chat mode', async () => {
       await rail.getByLabel('Agent', { exact: true }).selectOption(agentB)
       await rail.getByText('No conversations yet.').waitFor()
       await title.filter({ hasText: 'No conversation selected' }).waitFor()
@@ -766,7 +802,7 @@ try {
       // Coding mode's selection is on this agent: it is shown without a reload of the list.
       await modeButton('Coding').click()
       await title.filter({ hasText: 'Explore the parser' }).waitFor()
-      await modeButton('Conversation').click()
+      await modeButton('Chat').click()
       await title.filter({ hasText: 'No conversation selected' }).waitFor()
       assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentB)
     })
@@ -774,19 +810,19 @@ try {
     await context.close()
   }
 
-  // 1c. Opening a coding conversation from Conversation mode (Needs input) carries the UI into Coding mode,
-  // and Conversation mode keeps its own selection.
+  // 1c. Opening a coding conversation from Chat mode (Needs input) carries the UI into Coding mode,
+  // and Chat mode keeps its own selection.
   {
     const { context, page, state } = await open({ setup: (value) => planQuestion(value, c2, agentB) })
     const rail = page.locator('[data-view="chat"] .workspace-rail')
     const title = page.locator('#messages-title')
-    const modeButton = (name) => rail.getByRole('group', { name: 'Chat mode' }).getByRole('button', { name, exact: true })
+    const modeButton = (name) => rail.getByRole('group', { name: 'Chat page mode' }).getByRole('button', { name, exact: true })
     await check('a Needs input entry for a coding conversation switches to Coding mode', async () => {
       await title.filter({ hasText: 'Plain chat' }).waitFor()
       await rail.locator('.conversation-needs-input', { hasText: 'Explore the parser' }).click()
       await title.filter({ hasText: 'Explore the parser' }).waitFor()
       assert.equal(await modeButton('Coding').getAttribute('aria-pressed'), 'true')
-      await modeButton('Conversation').click()
+      await modeButton('Chat').click()
       await title.filter({ hasText: 'Plain chat' }).waitFor()
       assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentA)
     })
@@ -1473,6 +1509,176 @@ try {
     await check('phone mode switch: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
+  // Subagents under the composer: Main first, live rates, drill-down into a child's live transcript, Back to Main,
+  // finished children cleared at the parent's next turn, the coding variant, phones and forced colors.
+  const chat = { view: 'chat', agentId: agentA, conversationId: plain, settingsSection: 'connections', settingsRegistry: 'providers', wikiPageId: null, chatMode: 'conversation' }
+  const subagentEvents = (page, conversationId) => page.waitForFunction((match) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(match)),
+    `/conversations/${conversationId}/events`)
+  const streamOpen = (page, conversationId) => page.evaluate((match) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(match)),
+    `/conversations/${conversationId}/events`)
+  const entry = (page, name) => page.locator('.subagent-entries').getByRole('button', { name: new RegExp(`^${name}`) })
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: chat, setup: s => addSubagents(s, plain, agentA) })
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    const list = page.locator('.subagent-list')
+    await check('subagents: listed under the composer, Main first, with status and the latest call’s rate', async () => {
+      await list.waitFor()
+      assert.equal(await page.evaluate(() => {
+        const form = document.querySelector('.message-form'), section = document.querySelector('.subagent-list')
+        return Boolean(form && section && form.compareDocumentPosition(section) & Node.DOCUMENT_POSITION_FOLLOWING)
+      }), true, 'the list follows the composer')
+      const rows = await list.locator('.subagent-entry').evaluateAll(items => items.map(item => [item.querySelector('.subagent-entry-title').textContent,
+        item.querySelector('.subagent-status').textContent, item.querySelector('.subagent-rate').textContent, item.classList.contains('finished'),
+        item.getAttribute('aria-current')]))
+      assert.deepEqual(rows, [['Main', 'Running', '55.5 tok/s', false, 'true'], ['Docs sweep', 'Queued', '—output rate unknown', false, null],
+        ['Parser audit', 'Running', '42.3 tok/s', false, null], ['Lexer tests', 'Completed', '61 tok/s', true, null]])
+      assert.equal(await list.getByRole('heading', { name: /Subagents/ }).textContent(), 'Subagents 2 active')
+      assert.equal(await list.getByRole('toolbar', { name: 'Main and subagents' }).count(), 1)
+      // Finished entries are dimmed with a muted (AA) text colour, never lowered opacity.
+      const [finished, activeColor] = await Promise.all([entry(page, 'Lexer tests'), entry(page, 'Parser audit')].map(item =>
+        item.evaluate(element => [getComputedStyle(element).color, getComputedStyle(element).opacity].join(' '))))
+      assert.notEqual(finished, activeColor)
+      assert.match(finished, / 1$/)
+      await shot('subagents-desktop-list')
+    })
+    await check('subagents: one Tab stop; arrows, Home and End move between entries; Enter opens one', async () => {
+      await entry(page, 'Main').focus()
+      assert.deepEqual(await list.locator('.subagent-entry').evaluateAll(items => items.map(item => item.tabIndex)), [0, -1, -1, -1])
+      await page.keyboard.press('ArrowDown')
+      assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-entry-title')?.textContent), 'Docs sweep')
+      await page.keyboard.press('End')
+      assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-entry-title')?.textContent), 'Lexer tests')
+      await page.keyboard.press('Home')
+      assert.equal(await page.evaluate(() => document.activeElement?.querySelector('.subagent-entry-title')?.textContent), 'Main')
+      await page.keyboard.press('ArrowDown'); await page.keyboard.press('ArrowRight')
+      assert.deepEqual(await list.locator('.subagent-entry').evaluateAll(items => items.map(item => item.tabIndex)), [-1, -1, 0, -1])
+      await page.keyboard.press('Enter')
+      await page.getByRole('region', { name: 'Subagent view' }).waitFor()
+    })
+    await check('subagents: a running child’s transcript and live tail replace the conversation, read-only, beside the parent stream', async () => {
+      const banner = page.getByRole('region', { name: 'Subagent view' })
+      assert.match(await banner.textContent(), /Viewing subagent:\s*Parser auditRunning/)
+      assert.equal(await entry(page, 'Parser audit').getAttribute('aria-current'), 'true')
+      assert.equal(await entry(page, 'Main').getAttribute('aria-current'), null)
+      assert.equal(await page.locator('.message-form').count(), 0, 'the composer is replaced')
+      await page.getByRole('note').filter({ hasText: 'Subagents take no messages.' }).waitFor()
+      await subagentEvents(page, childConversations.running)
+      assert.equal(await streamOpen(page, plain), true, 'the parent stream stays open for the list')
+      await emitState(childConversations.running, agentA)
+      const transcript = page.getByRole('region', { name: 'Subagent transcript' })
+      await transcript.getByText('Inspect the parser and report evidence.').waitFor()
+      await transcript.locator('.tool-group').first().waitFor()
+      assert.equal(await transcript.getByText('Audit the parser in parallel.').count(), 0, 'not the parent transcript')
+      await page.evaluate(([match, data]) => window.__emit(match, 'assistant-delta', data), [`/conversations/${childConversations.running}/events`,
+        { conversationId: childConversations.running, runId: subagentIds.running, sequence: 0, text: 'Tracing the tokenizer…', reset: true, complete: false }])
+      await transcript.locator('.partial-assistant', { hasText: 'Tracing the tokenizer…' }).waitFor()
+      await shot('subagents-desktop-drilldown')
+    })
+    await check('subagents: the parent snapshot updates the shown child’s status and rate without extra reads', async () => {
+      const requestsBefore = state.requests.length
+      state.subagents[plain].items[1] = { ...state.subagents[plain].items[1], status: 'completed', completedAt: stamp(26), outputTokensPerSecond: 70 }
+      await emitState(plain, agentA)
+      await page.getByRole('region', { name: 'Subagent view' }).getByText('Completed').waitFor()
+      assert.equal(await entry(page, 'Parser audit').locator('.subagent-rate').textContent(), '70 tok/s')
+      assert.equal(await entry(page, 'Parser audit').evaluate(element => element.classList.contains('finished')), true)
+      await page.waitForTimeout(300)
+      assert.deepEqual(state.requests.slice(requestsBefore).map(item => item.path)
+        .filter(path => Object.values(childConversations).some(id => path.includes(id))), [], 'no child reads for a list update')
+    })
+    await check('subagents: Back to Main restores the conversation and composer and closes the child stream', async () => {
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('.message-form').waitFor()
+      assert.equal(await page.getByRole('region', { name: 'Subagent view' }).count(), 0)
+      await page.locator('.messages').getByText('Audit the parser in parallel.').waitFor()
+      assert.equal(await entry(page, 'Main').getAttribute('aria-current'), 'true')
+      assert.equal(await streamOpen(page, childConversations.running), false)
+      // Main via its own entry returns too.
+      await entry(page, 'Lexer tests').click()
+      await page.getByRole('region', { name: 'Subagent view' }).waitFor()
+      await entry(page, 'Main').click()
+      await page.locator('.message-form').waitFor()
+    })
+    await check('subagents: finished children stay dimmed until the parent’s next turn starts, then the list clears', async () => {
+      state.transcripts[plain].runs = [{ ...state.transcripts[plain].runs[0], status: 'succeeded', completedAt: stamp(27) }]
+      state.subagents[plain] = { items: state.subagents[plain].items.map(item => ({ ...item, status: 'completed', completedAt: stamp(27) })), truncated: false }
+      await emitState(plain, agentA)
+      await page.locator('.subagent-entry.finished', { hasText: 'Docs sweep' }).waitFor()
+      assert.equal(await entry(page, 'Main').locator('.subagent-status').textContent(), 'Completed')
+      // The server lists no finished child of an earlier turn once the next one starts (docs/execution.md).
+      state.transcripts[plain].runs.push(runOf(uuid(633), plain, 'running', 28, null))
+      delete state.subagents[plain]
+      await emitState(plain, agentA)
+      await list.waitFor({ state: 'detached' })
+    })
+    await check('subagents: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: s => addSubagents(s, c1, agentA) })
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await check('subagents (coding): the child shares the worktree; the coding bar and inspector stay the parent’s', async () => {
+      await page.locator('.coding-bar').getByText('harness/add-the-coding-ui-1000').waitFor()
+      await entry(page, 'Parser audit').click()
+      const banner = page.getByRole('region', { name: 'Subagent view' })
+      await banner.getByText(/works in this conversation’s worktree/).waitFor()
+      await subagentEvents(page, childConversations.running)
+      await emitState(childConversations.running, agentA)
+      await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
+      await page.locator('.coding-bar').getByText('harness/add-the-coding-ui-1000').waitFor()
+      assert.equal(await page.locator('.coding-inspector').count(), 1)
+      assert.equal(await page.locator('.message-form').count(), 0)
+      await shot('subagents-desktop-coding')
+      await banner.getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('.message-form').waitFor()
+    })
+    await check('subagents (coding): no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+  for (const width of [390, 320]) {
+    const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: chat,
+      setup: s => addSubagents(s, plain, agentA) })
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    await check(`subagents phone ${width}px: one horizontally scrolling strip, no page overflow, drill-down fits`, async () => {
+      const strip = page.locator('.subagent-entries')
+      await strip.waitFor()
+      const box = await strip.evaluate(element => ({ right: element.getBoundingClientRect().right, scroll: element.scrollWidth > element.clientWidth,
+        display: getComputedStyle(element).display, width: innerWidth }))
+      assert.ok(box.right <= box.width + 0.5 && box.display === 'flex' && box.scroll, JSON.stringify(box))
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`subagents-phone-${width}-list`)
+      await entry(page, 'Lexer tests').scrollIntoViewIfNeeded()
+      await entry(page, 'Lexer tests').click()
+      await page.getByRole('region', { name: 'Subagent view' }).waitFor()
+      await subagentEvents(page, childConversations.finished)
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`subagents-phone-${width}-drilldown`)
+      await page.getByRole('button', { name: 'Back to Main' }).click()
+      await page.locator('.message-form').waitFor()
+    })
+    await check(`subagents phone ${width}px: no unexpected requests or page errors`, () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: chat, setup: s => addSubagents(s, plain, agentA), forcedColors: 'active' })
+    await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+    await emitState(plain, agentA)
+    await check('subagents forced colors: the shown entry uses the system Highlight and the list keeps a system outline', async () => {
+      await entry(page, 'Parser audit').click()
+      await page.getByRole('region', { name: 'Subagent view' }).waitFor()
+      const highlight = await page.evaluate(() => { const probe = document.createElement('span'); probe.style.background = 'Highlight'; probe.style.forcedColorAdjust = 'none'; document.body.append(probe); const value = getComputedStyle(probe).backgroundColor; probe.remove(); return value })
+      const canvasText = await page.evaluate(() => { const probe = document.createElement('span'); probe.style.color = 'CanvasText'; document.body.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value })
+      assert.equal(await entry(page, 'Parser audit').evaluate(element => getComputedStyle(element).backgroundColor), highlight)
+      assert.notEqual(await entry(page, 'Main').evaluate(element => getComputedStyle(element).backgroundColor), highlight)
+      for (const selector of ['.subagent-entries', '.subagent-banner'])
+        assert.equal(await page.locator(selector).evaluate(item => `${getComputedStyle(item).borderTopStyle} ${getComputedStyle(item).borderTopColor}`), `solid ${canvasText}`)
+      await shot('subagents-desktop-forced-colors')
+    })
+    await check('subagents forced colors: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
   for (const width of [390, 320]) {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
@@ -1483,7 +1689,7 @@ try {
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`phone-${width}-conversation`)
       await page.getByRole('button', { name: 'Projects' }).click()
-      await page.locator('.project-rail').getByRole('group', { name: 'Chat mode' }).waitFor()
+      await page.locator('.project-rail').getByRole('group', { name: 'Chat page mode' }).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
       await shot(`phone-${width}-rail`)
       await page.locator('.project-rail .coding-row', { hasText: 'Add the coding UI' }).click()

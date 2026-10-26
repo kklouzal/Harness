@@ -24,7 +24,7 @@ test('a conversation belongs to Coding mode exactly when it has a project', () =
   assert.equal(otherChatMode('coding'), 'conversation')
 })
 
-test('without an explicit choice Conversation mode opens its first ordinary conversation and Coding mode none', () => {
+test('without an explicit choice Chat mode opens its first ordinary conversation and Coding mode none', () => {
   assert.equal(defaultModeConversationId(agentList, 'conversation'), 'plain')
   assert.equal(defaultModeConversationId([coding], 'conversation'), null)
   assert.equal(defaultModeConversationId(agentList, 'coding'), null)

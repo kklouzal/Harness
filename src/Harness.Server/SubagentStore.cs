@@ -8,11 +8,15 @@ internal sealed class SubagentStore(
     IConfiguration configuration,
     RunCancellationCoordinator cancellation,
     RunWorkerWakeSignal runWake,
-    ConversationWakeSignal conversationWake)
+    ConversationWakeSignal conversationWake,
+    AssistantDeltaBroadcaster broadcaster)
 {
     internal const int MaximumActive = 4;
     internal const int MaximumPerRun = 32;
     internal const int MaximumSummaryCharacters = 8_000;
+    // The parent conversation's live list (ReadListAsync): newest first, active children kept.
+    internal const int MaximumListed = 32;
+    internal const int MaximumListedErrorCharacters = 500;
     internal const string SchemaSql = """
         CREATE TABLE IF NOT EXISTS subagent_tasks (
             id uuid PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
@@ -39,6 +43,9 @@ internal sealed class SubagentStore(
         ALTER TABLE subagent_tasks ADD COLUMN IF NOT EXISTS cleanup_error text;
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_scope_idx ON subagent_tasks(parent_execution_scope_id,created_at,id);
         CREATE INDEX IF NOT EXISTS subagent_tasks_unreported_idx ON subagent_tasks(created_at,id) WHERE reported_at IS NULL;
+        CREATE INDEX IF NOT EXISTS subagent_tasks_parent_conversation_idx ON subagent_tasks(parent_conversation_id,created_at,id);
+        -- ReadListAsync tells a parent's continuation runs (wake deliveries) from the runs that start a turn.
+        CREATE INDEX IF NOT EXISTS conversation_wakes_turn_run_idx ON conversation_wakes(delivered_run_id) WHERE delivery_kind='turn';
         CREATE OR REPLACE FUNCTION harness_delete_subagent_conversations() RETURNS trigger LANGUAGE plpgsql AS $body$
         BEGIN
             DELETE FROM conversations WHERE id IN (SELECT child_conversation_id FROM subagent_tasks WHERE parent_conversation_id=OLD.id);
@@ -128,6 +135,7 @@ internal sealed class SubagentStore(
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         runWake.Signal();
+        broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
         return content;
     }
 
@@ -219,6 +227,7 @@ internal sealed class SubagentStore(
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         cancellation.Cancel(taskId);
+        broadcaster.NotifyDurableStateChanged(parent.OwnerUserId, parent.ConversationId);
         return content;
     }
 
@@ -251,6 +260,67 @@ internal sealed class SubagentStore(
         await CompleteToolAsync(connection, transaction, parent, toolId, content, token);
         await transaction.CommitAsync(token);
         return content;
+    }
+
+    internal sealed record ListedSubagent(Guid Id, Guid ConversationId, string Title, string Status, DateTime CreatedAt,
+        DateTime? StartedAt, DateTime? CompletedAt, double? OutputTokensPerSecond, string? Error);
+    internal sealed record SubagentList(IReadOnlyList<ListedSubagent> Items, bool Truncated);
+
+    /// <summary>
+    /// The parent conversation's subagents for its live snapshot (docs/execution.md "Subagents"), or null when none
+    /// is listed. Listed: every queued or running child, and the finished children delegated during the current
+    /// turn: by the newest started, visible parent run that starts a turn (one not admitted by a wake delivery) or
+    /// by a later continuation run. A child whose creation receipt a rewind hid is never listed. Newest first,
+    /// at most <see cref="MaximumListed"/> (active children are kept when more exist; <c>Truncated</c> says so).
+    /// Status: queued, running, waiting (ended asking the parent a question), completed, failed (also
+    /// unconfirmed cleanup) or cancelled. The output rate is the derived output phase average of the child's
+    /// latest provider call (runs.provider_metrics), the same value the composer's telemetry line shows.
+    /// </summary>
+    internal static async Task<SubagentList?> ReadListAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid conversationId, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand($"""
+            WITH turn AS (
+                SELECT start.created_at,start.id FROM runs start
+                WHERE start.owner_user_id=@owner AND start.conversation_id=@conversation
+                    AND start.started_at IS NOT NULL AND start.transcript_hidden_by IS NULL
+                    AND NOT EXISTS(SELECT 1 FROM conversation_wakes w WHERE w.delivered_run_id=start.id AND w.delivery_kind='turn')
+                ORDER BY start.created_at DESC,start.id DESC LIMIT 1
+            )
+            SELECT id,child_conversation_id,title,status,created_at,started_at,completed_at,metrics,error,
+                row_number() OVER (ORDER BY active DESC,created_at DESC,id DESC) FROM (
+            SELECT t.id,t.child_conversation_id,t.title,
+                CASE WHEN t.cleanup_error IS NOT NULL AND t.settled_at IS NULL THEN 'failed'
+                    WHEN r.status='succeeded' AND EXISTS(SELECT 1 FROM tool_executions q
+                        WHERE q.run_id=t.id AND q.provider_tool_name='ask_user' AND q.status='succeeded') THEN 'waiting'
+                    WHEN r.status='succeeded' THEN 'completed' ELSE r.status END AS status,
+                t.created_at,r.started_at,r.completed_at,r.provider_metrics::text AS metrics,
+                CASE WHEN t.settled_at IS NOT NULL THEN COALESCE(t.cancellation_reason,r.error)
+                    ELSE COALESCE(t.cleanup_error,t.cancellation_reason,r.error) END AS error,
+                r.status IN ('queued','running') AS active
+            FROM subagent_tasks t JOIN runs r ON r.id=t.id JOIN runs origin ON origin.id=t.parent_run_id
+            WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation
+                AND EXISTS(SELECT 1 FROM tool_executions creation WHERE creation.id=t.creation_tool_id
+                    AND {TranscriptVisibility.ToolSql("creation")})
+                AND (r.status IN ('queued','running') OR NOT EXISTS(SELECT 1 FROM turn)
+                    OR (origin.created_at,origin.id) >= (SELECT created_at,id FROM turn))
+            ORDER BY r.status IN ('queued','running') DESC,t.created_at DESC,t.id DESC
+            LIMIT {MaximumListed + 1}) candidate
+            ORDER BY created_at DESC,id DESC;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        var items = new List<ListedSubagent>();
+        var truncated = false;
+        await using (var reader = await command.ExecuteReaderAsync(token))
+            while (await reader.ReadAsync(token))
+                if (reader.GetInt64(9) > MaximumListed) truncated = true;
+                else items.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+                    reader.GetDateTime(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5),
+                    reader.IsDBNull(6) ? null : reader.GetDateTime(6),
+                    ProviderTelemetryContract.DeserializeMetrics(reader.IsDBNull(7) ? null : reader.GetString(7))?.DerivedOutputTokensPerSecond,
+                    reader.IsDBNull(8) ? null : TextBounds.Truncate(reader.GetString(8), MaximumListedErrorCharacters)));
+        return items.Count == 0 ? null : new(items, truncated);
     }
 
     internal async Task RecordCleanupFailureAsync(Guid runId, CancellationToken token)
@@ -296,9 +366,12 @@ internal sealed class SubagentStore(
             if (await pending.ExecuteScalarAsync(token) is not true) return;
         // Bound the batch. No provider calls and no transcript materialization.
         var cancelled = new List<Guid>();
+        // Parents whose listed children changed status here (ReadListAsync).
+        var changedParents = new HashSet<(Guid Owner, Guid Conversation)>();
         await using (var command = new NpgsqlCommand("""
             SELECT t.id,t.owner_user_id,CASE WHEN t.created_at < clock_timestamp()-interval '1 hour'
-                THEN 'Subagent exceeded its one-hour lifetime.' ELSE 'Parent run failed, was cancelled, or its execution authority was revoked.' END
+                THEN 'Subagent exceeded its one-hour lifetime.' ELSE 'Parent run failed, was cancelled, or its execution authority was revoked.' END,
+                t.parent_conversation_id
             FROM subagent_tasks t JOIN runs r ON r.id=t.id
             JOIN runs parent ON parent.id=t.parent_run_id JOIN execution_scopes s ON s.id=t.parent_execution_scope_id
             WHERE t.reported_at IS NULL AND r.status IN ('queued','running')
@@ -306,9 +379,9 @@ internal sealed class SubagentStore(
                     OR t.created_at < clock_timestamp()-interval '1 hour') LIMIT 64;
             """, connection))
         {
-            var targets = new List<(Guid Id, Guid Owner, string Reason)>();
+            var targets = new List<(Guid Id, Guid Owner, string Reason, Guid Parent)>();
             await using (var reader = await command.ExecuteReaderAsync(token))
-                while (await reader.ReadAsync(token)) targets.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2)));
+                while (await reader.ReadAsync(token)) targets.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetGuid(3)));
             foreach (var target in targets)
             {
                 await using var transaction = await connection.BeginTransactionAsync(token);
@@ -323,9 +396,11 @@ internal sealed class SubagentStore(
                 }
                 await transaction.CommitAsync(token);
                 cancelled.Add(target.Id);
+                changedParents.Add((target.Owner, target.Parent));
             }
         }
         foreach (var id in cancelled) cancellation.Cancel(id);
+        foreach (var (owner, parent) in changedParents) broadcaster.NotifyDurableStateChanged(owner, parent);
         // Cancellation may predate worker registration, or happen through a user API.
         await using (var command = new NpgsqlCommand("""
             SELECT t.id FROM subagent_tasks t JOIN runs r ON r.id=t.id
@@ -336,10 +411,17 @@ internal sealed class SubagentStore(
             while (await reader.ReadAsync(token)) cancellation.Cancel(reader.GetGuid(0));
         }
         await using var tx = await connection.BeginTransactionAsync(token);
+        // A child cancelled before it started (by the user or the parent) has no run worker to notify its parent.
+        var unstartedParents = new List<(Guid Owner, Guid Conversation)>();
         await using (var command = new NpgsqlCommand("""
             UPDATE subagent_tasks t SET settled_at=clock_timestamp() FROM runs r
-            WHERE r.id=t.id AND r.status NOT IN ('queued','running') AND r.started_at IS NULL AND t.settled_at IS NULL;
-            """, connection, tx)) await command.ExecuteNonQueryAsync(token);
+            WHERE r.id=t.id AND r.status NOT IN ('queued','running') AND r.started_at IS NULL AND t.settled_at IS NULL
+            RETURNING t.owner_user_id,t.parent_conversation_id;
+            """, connection, tx))
+        {
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token)) unstartedParents.Add((reader.GetGuid(0), reader.GetGuid(1)));
+        }
         var completed = new List<(Guid Id, string Status, string? Error, string? Summary, Guid[] Jobs, bool Recovered)>();
         await using (var command = new NpgsqlCommand("""
             SELECT t.id,CASE WHEN t.cleanup_error IS NOT NULL AND t.settled_at IS NULL THEN 'cleanup_failed' WHEN r.status='succeeded' AND EXISTS(SELECT 1 FROM tool_executions q
@@ -378,6 +460,7 @@ internal sealed class SubagentStore(
             await command.ExecuteNonQueryAsync(token);
         }
         await tx.CommitAsync(token);
+        foreach (var (owner, parent) in unstartedParents.Distinct()) broadcaster.NotifyDurableStateChanged(owner, parent);
         if (completed.Count > 0) conversationWake.Signal();
     }
 

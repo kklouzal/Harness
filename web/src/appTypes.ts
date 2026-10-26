@@ -1,4 +1,5 @@
 import type { CodingSnapshot } from './codingApi.ts'
+import type { SubagentList } from './subagents.ts'
 import type { CurationFailureCount } from './curationRecovery.ts'
 import type { ProviderMetrics } from './providerTelemetry.ts'
 
@@ -206,7 +207,7 @@ export type Conversation = {
   providerName: string
   selectedModel: string
   reasoningEffort: string | null
-  /** The coding project of a coding conversation (Coding mode); null for an ordinary conversation (Conversation mode). */
+  /** The coding project of a coding conversation (Coding mode); null for an ordinary conversation (Chat mode). */
   projectId: string | null
 }
 
@@ -551,4 +552,6 @@ export type ConversationState = {
   coverage?: ConversationLiveCoverage
   /** Coding conversations only (codingApi.decodeCodingSnapshot). */
   coding?: CodingSnapshot
+  /** The conversation's listed subagents (subagents.ts); absent when none is listed. */
+  subagents?: SubagentList
 }

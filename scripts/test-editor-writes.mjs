@@ -457,7 +457,7 @@ try {
     await page.getByRole('alert').filter({ hasText: 'The conversation was created, but its response could not be read.' }).waitFor()
     assert.equal(await page.locator('[data-view="agents"]').count(), 1)
     assert.deepEqual(state.createdConversations.map(conversation => [conversation.id, conversation.title]), [[ids.newConversation, 'Acknowledged conversation']])
-    await page.getByRole('button', { name: 'Chat', exact: true }).click()
+    await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
     const create = page.locator('.create-form').locator('..')
     if (!await create.evaluate(element => element.open)) await create.locator('summary').click()
     assert.equal(await title.inputValue(), '')
@@ -870,7 +870,7 @@ try {
     await page.getByRole('button', { name: 'Delete Fixture agent', exact: true }).click()
     await page.getByRole('status').filter({ hasText: /1 selected file is awaiting upload or verification/ }).waitFor()
     await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
-    await page.getByRole('button', { name: 'Chat', exact: true }).click()
+    await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
     await page.waitForFunction(() => !document.querySelector('[aria-label="Pending file uploads"]'))
     assert.equal(state.agentDeleted, true)
     assert.equal(writes.filter(write => write.path.endsWith('/attachments')).length, 1)
@@ -1036,7 +1036,7 @@ try {
     await page.evaluate(() => { window.__bindingBodies.armed = true })
     await submit(page.getByRole('button', { name: 'Create account', exact: true }))
     await gate.admitted
-    await page.getByRole('button', { name: 'Chat', exact: true }).click()
+    await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
     await page.getByRole('button', { name: 'Settings', exact: true }).click()
     await page.waitForFunction(() => window.__bindingBodies.read
       && window.__bindingBodies.ready.includes('/api/channel-plugins') && window.__bindingBodies.ready.includes('/api/channel-bindings'))

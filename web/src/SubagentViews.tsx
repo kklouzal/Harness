@@ -1,0 +1,371 @@
+// The Chat page's subagent views (subagents.ts): the list under the composer, Main first, and the read-only
+// transcript of a selected child conversation. The child's transcript has its own live state, read from the
+// child conversation's own SSE stream and REST history, so the parent conversation's live state, queued turns and
+// composer stay untouched while a child is shown.
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { applyAssistantDelta, isAssistantDelta, reconcilePartialAssistant, type PartialAssistant } from './assistantDelta.ts'
+import { projectedQuestionExecutionIds, questionCards, questionTerminalMessageIds } from './askUser.ts'
+import { api, mergeOrdered } from './appApi.ts'
+import {
+  applyToolCallStart, decodeConversationMessages, decodeConversationReasoning, decodeConversationRuns,
+  decodeConversationToolExecutions, decodeRunsProviderMetrics, isConversationState, isToolCallStart, reconcileReadMembership,
+  reconcileToolCallStarts, reconcileToolExecutions, snapshotNeedsHistoryReconciliation, type LiveToolCallStart,
+} from './appState.ts'
+import type { ConversationCompaction, ConversationState, MaintenanceFailure, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
+import { ChatLiveTail } from './ChatLiveTail.tsx'
+import { ChatTranscript } from './ChatTranscript.tsx'
+import { createContentLoader, type ContentLoader } from './contentLoader.ts'
+import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
+import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
+import { openReconnectingEventSource } from './reconnectingEventSource.ts'
+import { reconcileRuns } from './runStatus.ts'
+import {
+  isActiveSubagent, subagentRateLabel, subagentStatusDescription, subagentStatusLabel, type MainStatus, type Subagent,
+} from './subagents.ts'
+import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
+import { hasRunDiagnostic } from './transcript.ts'
+import { prepareTranscript } from './transcriptView.ts'
+import { useChatHistory } from './useChatHistory.ts'
+
+type ListEntry = { key: string; title: string; status: MainStatus; rate: number | null; main: boolean }
+
+/**
+ * The conversation's entries under the composer: Main, then its listed subagents newest first. A toolbar of
+ * buttons (a vertical list on wide screens, a horizontal strip on phones): Tab enters it at the shown entry, either
+ * arrow axis, Home and End move between entries, and the shown one carries aria-current. Finished children are dimmed and keep their final status.
+ */
+export const SubagentList = memo(function SubagentList({ main, subagents, truncated, selectedId, select }: {
+  main: { status: MainStatus; rate: number | null }
+  subagents: readonly Subagent[]
+  truncated: boolean
+  /** The shown child's ID, or null when Main is shown. */
+  selectedId: string | null
+  select: (subagent: Subagent | null) => void
+}) {
+  const entries = useMemo((): ListEntry[] => [
+    { key: 'main', title: 'Main', status: main.status, rate: main.rate, main: true },
+    ...subagents.map(item => ({ key: item.id, title: item.title, status: item.status, rate: item.outputTokensPerSecond, main: false })),
+  ], [main.rate, main.status, subagents])
+  const selectedKey = selectedId !== null && subagents.some(item => item.id === selectedId) ? selectedId : selectedId === null ? 'main' : null
+  const [focusKey, setFocusKey] = useState<string | null>(null)
+  const tabKey = entries.some(entry => entry.key === focusKey) ? focusKey : selectedKey ?? 'main'
+  const toolbar = useRef<HTMLDivElement>(null)
+  const active = subagents.filter(item => isActiveSubagent(item.status)).length
+  const move = (event: KeyboardEvent<HTMLDivElement>) => {
+    const index = entries.findIndex(entry => entry.key === tabKey)
+    const next = event.key === 'ArrowDown' || event.key === 'ArrowRight' ? Math.min(entries.length - 1, index + 1)
+      : event.key === 'ArrowUp' || event.key === 'ArrowLeft' ? Math.max(0, index - 1)
+        : event.key === 'Home' ? 0 : event.key === 'End' ? entries.length - 1 : null
+    if (next === null) return
+    event.preventDefault()
+    const key = entries[next]!.key
+    setFocusKey(key)
+    toolbar.current?.querySelector<HTMLButtonElement>(`[data-entry="${CSS.escape(key)}"]`)?.focus()
+  }
+  return (
+    <section aria-labelledby="subagent-list-title" className="subagent-list">
+      <h3 id="subagent-list-title">Subagents <span>{active > 0 ? `${active} active` : 'none active'}</span></h3>
+      <div aria-label="Main and subagents" className="subagent-entries" onKeyDown={move} ref={toolbar} role="toolbar">
+        {entries.map(entry => {
+          const description = subagentStatusDescription(entry.status, entry.main)
+          return <button
+            aria-current={entry.key === selectedKey ? 'true' : undefined}
+            className={`subagent-entry${!entry.main && !isActiveSubagent(entry.status) ? ' finished' : ''}`}
+            data-entry={entry.key}
+            key={entry.key}
+            onClick={() => { setFocusKey(entry.key); select(entry.main ? null : subagents.find(item => item.id === entry.key) ?? null) }}
+            onFocus={() => setFocusKey(entry.key)}
+            tabIndex={entry.key === tabKey ? 0 : -1}
+            type="button"
+          >
+            <span className="subagent-entry-title">{entry.title}</span>
+            <span className={`subagent-status ${entry.status}`} title={description}>{subagentStatusLabel(entry.status)}</span>
+            <span className="subagent-rate" title="Output rate of the latest provider call (derived output phase average)">
+              {entry.rate === null ? <><span aria-hidden="true">—</span><span className="visually-hidden">output rate unknown</span></>
+                : subagentRateLabel(entry.rate)}
+            </span>
+          </button>
+        })}
+      </div>
+      {truncated && <p className="subagent-list-note">Only the newest {subagents.length} subagents are listed; active ones are always included.</p>}
+    </section>
+  )
+})
+
+/** The banner above a shown child's transcript. */
+export function SubagentBanner({ subagent, coding, back }: { subagent: Pick<Subagent, 'title' | 'status' | 'error'>; coding: boolean; back: () => void }) {
+  return (
+    <div aria-label="Subagent view" className="subagent-banner" role="region">
+      <div className="subagent-banner-copy">
+        <p><span>Viewing subagent:</span> <strong>{subagent.title}</strong>
+          <span className={`subagent-status ${subagent.status}`} title={subagentStatusDescription(subagent.status, false)}>{subagentStatusLabel(subagent.status)}</span></p>
+        {coding && <small>It works in this conversation’s worktree; the coding bar and inspector show the main conversation.</small>}
+        {subagent.error && <small className="subagent-banner-error">{subagent.error}</small>}
+      </div>
+      <button className="secondary-button" onClick={back} type="button">Back to Main</button>
+    </div>
+  )
+}
+
+/** Shown in the composer's place: a child conversation never takes user input (the server refuses it). */
+export function SubagentReadOnlyNote() {
+  return <p className="subagent-read-only" role="note">
+    Subagents take no messages. Their final report returns to the main conversation; continue the work there.
+  </p>
+}
+
+type ChildState = {
+  messages: Message[]
+  reasoningMessages: ReasoningMessage[]
+  runs: Run[]
+  toolExecutions: ToolExecution[]
+  compactions: ConversationCompaction[]
+  maintenanceFailures: MaintenanceFailure[]
+}
+const emptyChild: ChildState = { messages: [], reasoningMessages: [], runs: [], toolExecutions: [], compactions: [], maintenanceFailures: [] }
+const NO_IDS: ReadonlySet<string> = new Set()
+const answerNothing = () => false
+const ignore = () => {}
+
+/**
+ * A child conversation's transcript and live tail, as the main view renders them, without its controls. Its live
+ * window comes from the child's conversation stream; the full history is read only when that window is partial,
+ * after a reconnect, or when the server invalidates it.
+ */
+export function SubagentTranscript({ conversationId, assistantName, expandReasoningBlocks, active }: {
+  conversationId: string
+  assistantName: string | null
+  expandReasoningBlocks: boolean
+  active: boolean
+}) {
+  const [child, setChild] = useState<ChildState>(emptyChild)
+  // The committed rows, read by the stream's membership check and history reads (as ChatWorkspace's conversationRowsRef).
+  const childRef = useRef(child)
+  useLayoutEffect(() => { childRef.current = child }, [child])
+  const [loaders, setLoaders] = useState<{ reasoning: ContentLoader<string>; output: ContentLoader<ToolOutput> } | null>(null)
+  const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
+  const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
+  const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
+  const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
+  const [status, setStatus] = useState<{ loading: boolean; problem: string | null }>({ loading: true, problem: null })
+  const [attempt, setAttempt] = useState(0)
+
+  useEffect(() => {
+    setChild(emptyChild)
+    setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null)
+    setStatus({ loading: true, problem: null })
+    const controller = new AbortController()
+    const reasoning = createContentLoader({
+      read: (ids, signal) => api<unknown>(reasoningContentPath(conversationId, ids), { signal }),
+      decodeRow: decodeReasoningContentRow,
+    })
+    const output = createContentLoader({
+      read: (ids, signal) => api<unknown>(toolOutputPath(conversationId, ids), { signal }),
+      decodeRow: decodeToolOutputRow,
+    })
+    setLoaders({ reasoning, output })
+    let stopped = false
+    let receivedSnapshot = false
+    let historyInFlight = false
+    let historyRequested = false
+    const path = `/api/conversations/${encodeURIComponent(conversationId)}`
+    const stop = (problem: string) => {
+      stopped = true
+      stopEvents()
+      controller.abort()
+      setStatus({ loading: false, problem })
+    }
+    // Coalesced: at most one read in flight, and one more after it when requested meanwhile.
+    const readHistory = async () => {
+      if (stopped) return
+      if (historyInFlight) { historyRequested = true; return }
+      historyInFlight = true
+      const atStart = childRef.current
+      const versions = {
+        messages: new Map(atStart.messages.map(row => [row.id, row])),
+        reasoning: new Map(atStart.reasoningMessages.map(row => [row.id, row])),
+        runs: new Map(atStart.runs.map(row => [row.id, row])),
+        tools: new Map(atStart.toolExecutions.map(row => [row.id, row])),
+      }
+      try {
+        const [messages, reasoningRows, runs, tools] = await Promise.all([
+          api<unknown>(`${path}/messages`, { signal: controller.signal }).then(value => decodeConversationMessages(value, conversationId)),
+          api<unknown>(`${path}/reasoning-messages?includeContent=false`, { signal: controller.signal })
+            .then(value => decodeConversationReasoning(value, conversationId)),
+          api<unknown>(`${path}/runs`, { signal: controller.signal })
+            .then(value => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
+          api<unknown>(`${path}/tool-executions?includeOutput=false`, { signal: controller.signal })
+            .then(value => decodeConversationToolExecutions(value, conversationId)),
+        ])
+        if (stopped) return
+        setChild(current => ({
+          ...current,
+          messages: reconcileReadMembership(mergeOrdered(current.messages, messages), current.messages, messages, versions.messages),
+          reasoningMessages: reconcileReadMembership(mergeReasoningMessages(current.reasoningMessages, reasoningRows),
+            current.reasoningMessages, reasoningRows, versions.reasoning),
+          runs: reconcileReadMembership(reconcileRuns(current.runs, runs), current.runs, runs, versions.runs),
+          toolExecutions: reconcileReadMembership(reconcileToolExecutions(current.toolExecutions, tools), current.toolExecutions, tools, versions.tools),
+        }))
+        setStatus(current => current.problem ? current : { loading: false, problem: null })
+      } catch (reason) {
+        if (stopped || controller.signal.aborted) return
+        setStatus({ loading: false, problem: `The subagent’s full history could not be loaded (${reason instanceof Error ? reason.message : 'request failed'}); showing its recent live window.` })
+      } finally {
+        historyInFlight = false
+        if (historyRequested && !stopped) { historyRequested = false; queueMicrotask(() => { void readHistory() }) }
+      }
+    }
+    const parse = (event: Event): unknown => {
+      try { return JSON.parse((event as MessageEvent).data) } catch { return null }
+    }
+    const stopEvents = openReconnectingEventSource(
+      () => new EventSource(`${path}/events?includeOutput=false&liveWindow=true`),
+      (events) => {
+        events.addEventListener('conversation-state', (event) => {
+          const parsed = parse(event)
+          if (stopped) return
+          if (!isConversationState(parsed, conversationId)) { stop('Live updates for this subagent returned an invalid response and were stopped.'); return }
+          const snapshot = parsed as ConversationState
+          const membershipChanged = snapshotNeedsHistoryReconciliation(childRef.current, snapshot)
+          setChild(current => ({
+            messages: mergeOrdered(current.messages, snapshot.messages),
+            reasoningMessages: mergeReasoningMessages(current.reasoningMessages, snapshot.reasoningMessages),
+            runs: reconcileRuns(current.runs, snapshot.runs),
+            toolExecutions: reconcileToolExecutions(current.toolExecutions, snapshot.toolExecutions),
+            compactions: snapshot.compactions,
+            maintenanceFailures: snapshot.maintenanceFailures ?? [],
+          }))
+          setToolCallStarts(current => reconcileToolCallStarts(current, snapshot.toolExecutions, snapshot.runs))
+          setProviderProgress(current => current && snapshot.runs.some(run => run.id === current.runId
+            && (run.status === 'queued' || run.status === 'running')) ? current : null)
+          const first = !receivedSnapshot
+          receivedSnapshot = true
+          if (snapshot.coverage?.historyComplete === false && first || membershipChanged) void readHistory()
+          else setStatus(current => current.problem ? current : { loading: false, problem: null })
+        })
+        events.addEventListener('conversation-history-invalidated', () => { if (!stopped) void readHistory() })
+        const delta = (event: Event, reset: boolean) => {
+          const parsed = parse(event)
+          if (stopped) return
+          if (!isAssistantDelta(parsed, conversationId)) { setPartialAssistant(null); setPartialReasoning(null); return }
+          setProviderProgress(current => current?.runId === parsed.runId ? null : current)
+          if (parsed.reasoning) setPartialReasoning(partial => applyAssistantDelta(partial, parsed, reset))
+          else setPartialAssistant(partial => applyAssistantDelta(partial, parsed, reset))
+        }
+        events.addEventListener('assistant-delta', event => delta(event, false))
+        events.addEventListener('assistant-reset', event => delta(event, true))
+        events.addEventListener('tool-call-started', (event) => {
+          const parsed = parse(event)
+          if (stopped || !isToolCallStart(parsed, conversationId)) return
+          setProviderProgress(current => current?.runId === parsed.runId ? null : current)
+          setToolCallStarts(current => applyToolCallStart(current, parsed))
+        })
+        events.addEventListener('provider-progress', (event) => {
+          const parsed = parse(event)
+          if (stopped || !isProviderProgress(parsed, conversationId)) return
+          if (parsed.reset) setProviderProgress(current => current?.runId === parsed.runId ? null : current)
+          else setProviderProgress(parsed)
+        })
+      },
+      () => {
+        setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null)
+        setStatus(current => current.problem?.startsWith('Live updates disconnected') ? { ...current, problem: null } : current)
+        // A reconnect may have missed any number of changes.
+        if (receivedSnapshot) void readHistory()
+      },
+      () => {
+        if (stopped) return
+        setPartialAssistant(null); setPartialReasoning(null)
+        setStatus(current => ({ loading: current.loading, problem: 'Live updates disconnected; reconnecting in the background.' }))
+      },
+    )
+    return () => {
+      stopped = true
+      stopEvents()
+      controller.abort()
+      reasoning.dispose()
+      output.dispose()
+    }
+  }, [conversationId, attempt])
+
+  const { messages, reasoningMessages, runs, toolExecutions, compactions, maintenanceFailures } = child
+  const successfulCompactions = useMemo(() => compactions.filter(row => row.status === 'succeeded'), [compactions])
+  const rows = useMemo(() => prepareTranscript(messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic),
+    successfulCompactions), [messages, reasoningMessages, runs, successfulCompactions, toolExecutions])
+  const history = useChatHistory(rows, `subagent:${conversationId}:${attempt}`, active, false, async () => {})
+  const presentedQuestionIds = useMemo(() => projectedQuestionExecutionIds(toolExecutions, runs), [runs, toolExecutions])
+  const { questionByTerminalMessageId, deferredQuestionIds } = useMemo(() => questionCards(toolExecutions,
+    questionTerminalMessageIds(toolExecutions, presentedQuestionIds, messages)), [messages, presentedQuestionIds, toolExecutions])
+  const activeRun = runs.find(run => run.status === 'queued' || run.status === 'running') ?? null
+  const reasoningRuns = useMemo(() => reasoningMessages.map(row => ({ role: 'assistant' as const, runId: row.runId })), [reasoningMessages])
+  const assistant = reconcilePartialAssistant(partialAssistant, messages, runs)
+  const thinking = reconcilePartialAssistant(partialReasoning, reasoningRuns, runs)
+  const assistantText = assistant && !assistant.suppressed && assistant.content.trim() ? assistant.content : null
+  const reasoningText = thinking && !thinking.suppressed && thinking.content.trim() ? thinking.content : null
+  const visibleToolCallStarts = useMemo(() => reconcileToolCallStarts(toolCallStarts, toolExecutions, runs), [runs, toolCallStarts, toolExecutions])
+  const pendingCompaction = compactions.find(row => row.status === 'pending') ?? null
+  const latestCompaction = compactions.at(-1) ?? null
+  const latestRun = runs.at(-1) ?? null
+  const latestFailedCompaction = latestCompaction?.status === 'failed'
+    && (latestCompaction.triggerRunId === null || latestCompaction.triggerRunId === (activeRun?.id ?? latestRun?.id)) ? latestCompaction : null
+  const completedCompactionForActiveRun = activeRun
+    ? [...successfulCompactions].reverse().find(row => row.triggerRunId === activeRun.id) ?? null : null
+  const providerActivity = providerActivityText({ activeRun, goalAnalysisActive: false, providerProgress,
+    otherActivityVisible: reasoningText !== null || assistantText !== null || visibleToolCallStarts.length > 0 || Boolean(pendingCompaction)
+      || Boolean(activeRun && toolExecutions.some(tool => tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))) })
+
+  return <>
+    {status.problem && <div className="subagent-view-problem" role="status">
+      <p>{status.problem}</p>
+      {!status.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
+    </div>}
+    <div
+      aria-label="Subagent transcript"
+      className="messages subagent-messages"
+      onScroll={history.onScroll}
+      onTouchMove={history.onTouchMove}
+      onWheel={history.onWheel}
+      ref={history.messagesRef}
+      role="region"
+      tabIndex={-1}
+    >
+      <div ref={history.contentRef}>
+        {history.hasOlder && <div className="history-loader">
+          <button disabled={history.loadingOlder} onClick={history.loadOlder} type="button">
+            {history.loadingOlder ? 'Loading older history…' : 'Load older history'}</button>
+          {history.olderError && <p role="alert">{history.olderError}</p>}
+        </div>}
+        {status.loading && messages.length === 0 && <p className="muted" role="status">Loading the subagent’s transcript…</p>}
+        <ChatTranscript
+          activeQuestionId={null}
+          answerQuestion={answerNothing}
+          assistantName={assistantName}
+          deferredQuestionIds={deferredQuestionIds}
+          dismissQuestion={ignore}
+          editTurn={null}
+          expandReasoningBlocks={expandReasoningBlocks}
+          presentedQuestionIds={presentedQuestionIds}
+          questionAction={null}
+          questionByTerminalMessageId={questionByTerminalMessageId}
+          queuedQuestionIds={NO_IDS}
+          reasoningContent={loaders?.reasoning ?? null}
+          rows={history.rows}
+          runs={runs}
+          toolOutput={loaders?.output ?? null}
+        />
+        <ChatLiveTail
+          assistantName={assistantName}
+          completedCompactionForActiveRun={completedCompactionForActiveRun}
+          expandReasoningBlocks={expandReasoningBlocks}
+          latestFailedCompaction={latestFailedCompaction}
+          maintenanceFailures={maintenanceFailures}
+          partialAssistant={assistantText}
+          partialReasoning={reasoningText}
+          pendingCompaction={pendingCompaction}
+          providerActivity={providerActivity}
+          toolCallStarts={visibleToolCallStarts}
+        />
+      </div>
+    </div>
+  </>
+}

@@ -19,7 +19,7 @@ public sealed partial class SubagentStoreTests
             {
                 var child = await f.Create();
                 await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@child", ("child", child.Id));
-                var claim = f.Parent with { Id = child.Id, ConversationId = child.Conversation, IsSubagent = true };
+                var claim = f.Parent with { Id = child.Id, ConversationId = child.Conversation, ParentConversationId = f.Parent.ConversationId };
                 var tool = await f.Tool(claim);
                 await f.Execute("UPDATE tool_executions SET status='pending',started_at=NULL WHERE id=@tool", ("tool", tool));
                 await RunWorker.EnsureClaimExecutionEligibleAsync(f.ConnectionString, claim.OwnerUserId, claim.Id, f.Token);
@@ -43,7 +43,7 @@ public sealed partial class SubagentStoreTests
         {
             var child = await f.Create();
             await f.Execute("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@child", ("child", child.Id));
-            var claim = f.Parent with { Id = child.Id, ConversationId = child.Conversation, IsSubagent = true };
+            var claim = f.Parent with { Id = child.Id, ConversationId = child.Conversation, ParentConversationId = f.Parent.ConversationId };
             var tool = await f.Tool(claim);
             await f.Execute("UPDATE tool_executions SET status='pending',started_at=NULL WHERE id=@tool", ("tool", tool));
             await f.Execute("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run");

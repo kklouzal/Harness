@@ -157,7 +157,7 @@ export function App() {
   const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>(() =>
     initialWorkspaceNavigationRef.current?.settingsRegistry ?? 'providers')
   const [chatMode, setChatMode] = useState<ChatMode>(() => initialWorkspaceNavigationRef.current?.chatMode ?? 'conversation')
-  // Each Chat mode's last selection; the shown selection is always the shown mode's.
+  // Each Chat page mode's last selection; the shown selection is always the shown mode's.
   const [modeSelections, setModeSelections] = useState<ChatModeSelections>(() =>
     restoredModeSelections(initialWorkspaceNavigationRef.current))
   const chatModeRef = useRef(chatMode)
@@ -604,7 +604,7 @@ export function App() {
     setSelectedConversationId(conversationId)
   }
 
-  /** The Chat mode switch: the left mode keeps its selection (recorded as it settled) and the
+  /** The Chat page mode switch: the left mode keeps its selection (recorded as it settled) and the
    * entered mode shows its own last selection, or its empty state. */
   function switchChatMode(mode: ChatMode) {
     if (mode === chatMode) return

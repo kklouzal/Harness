@@ -19,7 +19,7 @@ export function otherChatMode(mode: ChatMode): ChatMode {
 }
 
 /** The conversation a mode opens without an explicit choice (an agent change, or a restore whose
- * conversation is gone): Conversation mode's first ordinary conversation; none in Coding mode,
+ * conversation is gone): Chat mode's first ordinary conversation; none in Coding mode,
  * whose conversations are chosen in their project. */
 export function defaultModeConversationId(conversations: readonly ModeConversation[], mode: ChatMode): string | null {
   if (mode === 'coding') return null
@@ -74,7 +74,7 @@ export type ModeSwitchStep =
 /** What switching to `mode` shows: its last selection while that agent exists, else the mode's
  * empty state on the current agent. A known conversation must still be listed and of the mode.
  * Coding mode's empty state belongs to no agent (its rail lists every agent's projects), so it
- * never changes the agent; Conversation mode's agent is its rail's agent choice. */
+ * never changes the agent; Chat mode's agent is its rail's agent choice. */
 export function modeSwitchStep(saved: ChatSelection | null, mode: ChatMode, current: {
   agentIds: readonly string[]
   agentId: string | null
