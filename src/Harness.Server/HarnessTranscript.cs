@@ -174,20 +174,36 @@ internal static class HarnessToolCatalog
                 ? tool with { Description = AskUserTool.ChildDescription }
                 : tool).ToArray());
 
-    // Known definitions support schema admission without advertising channel
-    // capabilities to conversations that are not currently bound to Cloak.
+    // Known definitions support schema admission without advertising channel or
+    // coding capabilities to conversations that do not currently have them.
     internal static readonly IReadOnlyList<HarnessToolDefinition> KnownTools =
+        Array.AsReadOnly(All.Concat(GitTools.Definitions).Concat(CloakTools.Definitions).ToArray());
+
+    // Coding overlay (GAP-REPORT §3.1): a coding conversation adds the git tools after the
+    // base catalogue; a child shares its parent's branch and receives git_inspect only.
+    private static readonly IReadOnlyList<HarnessToolDefinition> CloakForegroundTools =
         Array.AsReadOnly(All.Concat(CloakTools.Definitions).ToArray());
-    private static readonly IReadOnlyList<HarnessToolDefinition> CloakForegroundTools = KnownTools;
     private static readonly IReadOnlyList<HarnessToolDefinition> CloakChildTools =
         Array.AsReadOnly(ChildTools.Concat(CloakTools.Definitions).ToArray());
+    private static readonly IReadOnlyList<HarnessToolDefinition> CodingTools =
+        Array.AsReadOnly(All.Concat(GitTools.Definitions).ToArray());
+    private static readonly IReadOnlyList<HarnessToolDefinition> CodingChildTools =
+        Array.AsReadOnly(ChildTools.Concat(GitTools.ChildDefinitions).ToArray());
+    private static readonly IReadOnlyList<HarnessToolDefinition> CodingCloakTools =
+        Array.AsReadOnly(CodingTools.Concat(CloakTools.Definitions).ToArray());
+    private static readonly IReadOnlyList<HarnessToolDefinition> CodingCloakChildTools =
+        Array.AsReadOnly(CodingChildTools.Concat(CloakTools.Definitions).ToArray());
 
-    internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound) =>
-        (isSubagent, cloakBound) switch
+    internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool coding = false) =>
+        (isSubagent, cloakBound, coding) switch
         {
-            (true, true) => CloakChildTools,
-            (true, false) => ChildTools,
-            (false, true) => CloakForegroundTools,
+            (true, true, true) => CodingCloakChildTools,
+            (true, false, true) => CodingChildTools,
+            (false, true, true) => CodingCloakTools,
+            (false, false, true) => CodingTools,
+            (true, true, false) => CloakChildTools,
+            (true, false, false) => ChildTools,
+            (false, true, false) => CloakForegroundTools,
             _ => All
         };
 

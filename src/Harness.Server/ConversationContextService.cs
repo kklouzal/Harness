@@ -174,6 +174,7 @@ internal sealed class ConversationContextService(
         selectScope.Parameters.AddWithValue("conversation_id", conversationId);
         if (await selectScope.ExecuteScalarAsync(cancellationToken) is not Guid scopeId)
             return null;
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -189,8 +190,7 @@ internal sealed class ConversationContextService(
         }
 
         var isSubagent = reader.GetBoolean(27);
-        var systemPrompt = reader.GetString(0);
-        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
         GoalLedgerProjection? goalLedger = null;

@@ -64,7 +64,7 @@ All local git runs in the sidecar ([Execution](execution.md#sandboxed-git-runner
 
 ## Projects-module integration
 
-The projects module provides `IUpstreamProjectDirectory` (DI default: no projects) and calls the service:
+The projects module provides `IUpstreamProjectDirectory` (`CodingUpstreamDirectory`, see [Coding projects](coding.md#upstream-and-pull-requests)) and calls the service:
 
 | Contract | Direction |
 |---|---|
@@ -75,7 +75,7 @@ The projects module provides `IUpstreamProjectDirectory` (DI default: no project
 | `UpdateAfterTurnCommitAsync(owner, projectId, conversationId, newTip, rewritten)` after each turn commit, rewind or sync that moved the branch | projects → upstream |
 | `CloneProjectAsync(owner, projectId, url, token)` during clone-from-GitHub creation | projects → upstream |
 
-`project_upstreams.project_id` and `project_pull_requests.conversation_id` have no foreign keys to the projects tables yet; the projects module adds `(project_id, owner_user_id) → projects(id, owner_user_id) ON DELETE CASCADE` and `(conversation_id, owner_user_id) → project_branches(conversation_id, owner_user_id) ON DELETE CASCADE`.
+The projects module's schema adds `project_upstreams_project_fk` (`(project_id, owner_user_id) → projects(id, owner_user_id) ON DELETE CASCADE`) and `project_pull_requests_branch_fk` (`(conversation_id, owner_user_id) → project_branches(conversation_id, owner_user_id) ON DELETE CASCADE`).
 
 ## Verification
 

@@ -62,8 +62,8 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
 
-    // project_id has no foreign key yet: the projects table belongs to the projects
-    // module, which adds deny_rules_project_fk (ON DELETE CASCADE) when it creates it.
+    // project_id references projects through deny_rules_project_fk (ON DELETE CASCADE), which
+    // the projects module (CodingSchema) adds after creating its table.
     internal const string SchemaSql = """
         CREATE TABLE IF NOT EXISTS deny_rules (
             id uuid PRIMARY KEY,
@@ -214,6 +214,8 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
             return new(DenyRuleMutationStatus.NotFound);
         if (input.AgentId is { } agent && !await AgentExistsAsync(connection, transaction, ownerUserId, agent, cancellationToken))
             return new(DenyRuleMutationStatus.NotFound);
+        if (input.ProjectId is { } project && !await ProjectExistsAsync(connection, transaction, ownerUserId, project, cancellationToken))
+            return new(DenyRuleMutationStatus.NotFound);
         await using (var count = new NpgsqlCommand("SELECT count(*) FROM deny_rules WHERE owner_user_id=@owner", connection, transaction))
         {
             count.Parameters.AddWithValue("owner", ownerUserId);
@@ -250,6 +252,8 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
         var current = await GetAsync(connection, transaction, ownerUserId, ruleId, cancellationToken);
         if (current is null) return new(DenyRuleMutationStatus.NotFound);
         if (input.AgentId is { } agent && !await AgentExistsAsync(connection, transaction, ownerUserId, agent, cancellationToken))
+            return new(DenyRuleMutationStatus.NotFound);
+        if (input.ProjectId is { } project && !await ProjectExistsAsync(connection, transaction, ownerUserId, project, cancellationToken))
             return new(DenyRuleMutationStatus.NotFound);
         if (current.Revision != expectedRevision) return new(DenyRuleMutationStatus.Conflict, current);
         var moved = current.Scope != input.Scope || current.ProjectId != input.ProjectId || current.AgentId != input.AgentId;
@@ -313,6 +317,17 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
             "SELECT EXISTS (SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner FOR SHARE)", connection, transaction);
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("agent", agentId);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    // Project rules reference the owner's own project (deny_rules_project_fk cascades its deletion).
+    private static async Task<bool> ProjectExistsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand(
+            "SELECT EXISTS (SELECT 1 FROM projects WHERE id=@project AND owner_user_id=@owner FOR SHARE)", connection, transaction);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("project", projectId);
         return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 

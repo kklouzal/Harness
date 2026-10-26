@@ -44,7 +44,8 @@ internal sealed class RunWorker(
     ICloakToolService? cloakTools = null,
     WebFetchService? webFetch = null,
     UserNotificationBroadcaster? notificationBroadcaster = null,
-    ToolCallPolicyChain? toolPolicy = null) : BackgroundService
+    ToolCallPolicyChain? toolPolicy = null,
+    CodingRunHooks? coding = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -189,7 +190,7 @@ internal sealed class RunWorker(
                     goalLedgerObserver,
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
-                    notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy);
+                    notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -249,6 +250,8 @@ internal sealed class RunWorker(
     private async Task CloseRunResourcesAsync(RunClaim claim, CancellationToken stoppingToken)
     {
         await execRuntime.CloseInteractiveSessionsAsync(claim.AgentId, claim.Id, stoppingToken);
+        // D1.8: the turn commit; it records its own failures and never throws.
+        if (coding is not null) await coding.CommitTurnAsync(claim, stoppingToken);
         if (claim.IsSubagent && subagents is not null)
         {
             using var settlement = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
@@ -541,7 +544,8 @@ internal sealed class RunWorker(
         WebFetchService? webFetch = null,
         ExecutionRootResolver? executionRoots = null,
         UserNotificationBroadcaster? notificationBroadcaster = null,
-        ToolCallPolicyChain? toolPolicy = null)
+        ToolCallPolicyChain? toolPolicy = null,
+        CodingRunHooks? coding = null)
     {
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId);
         await toolCatalog.RefreshAsync(cancellationToken);
@@ -549,9 +553,9 @@ internal sealed class RunWorker(
         {
             goalLedgerObserver = null; // Delegated instructions already define the bounded task.
         }
-        if (providerPromptMetrics is not null && (claim.IsSubagent || cloakTools is not null))
+        if (providerPromptMetrics is not null && (claim.IsSubagent || cloakTools is not null || coding is not null))
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
-        if (providerRuntimeSystemMessage is not null && (claim.IsSubagent || cloakTools is not null))
+        if (providerRuntimeSystemMessage is not null && (claim.IsSubagent || cloakTools is not null || coding is not null))
             providerRuntimeSystemMessage = new ConversationRuntimeSystemMessage(providerRuntimeSystemMessage, () => toolCatalog.Tools);
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -642,10 +646,19 @@ internal sealed class RunWorker(
         // The run's single root derivation. The hosted worker always supplies its
         // resolver; direct callers without coding projects resolve agent roots.
         executionRoots ??= new(workspaceSettings, NoCodingRootSource.Instance);
-        var executionRoot = executionRoots.Prepare(
-            await executionRoots.ResolveAsync(context.AgentId, claim.ConversationId, cancellationToken));
+        var resolvedRoot = await executionRoots.ResolveAsync(context.AgentId, claim.ConversationId, cancellationToken);
+        if (coding is not null) await coding.EnsureWorktreeAsync(resolvedRoot, cancellationToken);
+        var executionRoot = executionRoots.Prepare(resolvedRoot);
         var workspace = executionRoot.ServerPath;
-        context = await DeliverProjectInstructionsAsync(connectionString, claim, context, workspace, cancellationToken);
+        // Coding overlay: the git tools join the catalogue before any request is prepared.
+        var codingSession = coding is null ? null : await coding.OpenAsync(claim, executionRoot, cancellationToken);
+        if (codingSession is not null)
+        {
+            toolCatalog.Coding = true;
+            await toolCatalog.RefreshAsync(cancellationToken);
+            contextTools.Coding = codingSession;
+        }
+        context = await DeliverProjectInstructionsAsync(connectionString, claim, context, workspace, cancellationToken, codingSession);
         contextTools.Context = context;
         SkillContextSession? skillSession = null;
         if (skillStore is not null && (providerCapabilities & ProviderCapabilities.InlineToolExecution) == 0)
@@ -763,7 +776,7 @@ internal sealed class RunWorker(
             if (outcome.Status != "compacted") return null;
             context = await DeliverProjectInstructionsAsync(connectionString, claim,
                 await LoadContextAsync(connectionString, claim, cancellationToken, replayPolicy: replayPolicy),
-                workspace, cancellationToken);
+                workspace, cancellationToken, codingSession);
             contextTools.Context = context;
             contextTools.PreviousNoOp = null;
             MediaViewTool.PreservePendingMedia(measuredMessages, context.Messages);
@@ -1239,7 +1252,8 @@ internal sealed class RunWorker(
                 conversationWakeStore,
                 assistantAttachments,
                 contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
-                PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy);
+                PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
+                Coding: contextTools.Coding);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1283,6 +1297,8 @@ internal sealed class RunWorker(
                     toolContext, parsedCall, cancellationToken);
                 if (result.TerminalContent is not null)
                 {
+                    if (contextTools.Coding is { } terminalCoding && acceptedCalls.Any(MayChangeFiles))
+                        await terminalCoding.CompleteGroupAsync(runSequence - 1, cancellationToken);
                     if (ledgerRefresh is not null) await ledgerRefresh.DisposeAsync();
                     await PersistSuccessAsync(
                         connectionString, claim, runSequence,
@@ -1297,6 +1313,10 @@ internal sealed class RunWorker(
                     replays[callIndex].ResultContent(ModelFacingResult(parsedCall, result.Content)),
                     result.Image, result.Video, result.Audio).WithSource(parsedCall.ExecutionId));
             }
+
+            // D1.7: the completed group is a tool-group checkpoint when it could change files.
+            if (contextTools.Coding is { } groupCoding && acceptedCalls.Any(MayChangeFiles))
+                await groupCoding.CompleteGroupAsync(runSequence - 1, cancellationToken);
 
             // Native steering owns wake delivery for steering-capable providers. Keeping
             // boundary delivery on the non-steering lane avoids racing an accepted offer
@@ -1541,7 +1561,7 @@ internal sealed class RunWorker(
             assistantAttachments,
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
-            ToolPolicy: toolPolicy);
+            ToolPolicy: toolPolicy, Coding: contextTools.Coding);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -1876,6 +1896,9 @@ internal sealed class RunWorker(
                         }, parsedCall, callbackCancellationToken);
                     if (parsedCall.SkillLookup is not null && toolResult.Success)
                         skillSession?.ObserveLookup(toolResult.Content, parsedCall.ExecutionId);
+                    // D1.7: each native callback is its own tool group.
+                    if (contextTools.Coding is { } coding && MayChangeFiles(parsedCall))
+                        await coding.CompleteGroupAsync(runSequence - 1, callbackCancellationToken);
                     if (toolResult.TerminalContent is not null)
                     {
                         pendingTerminalContent = toolResult.TerminalContent;
@@ -2441,6 +2464,12 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, WebFetch: arguments)
                 : Malformed(error);
         }
+        if (GitTools.IsKnown(call.Name))
+        {
+            return GitTools.TryParseArguments(call.Name, call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Git: arguments)
+                : Malformed(error);
+        }
         if (call.Name == SkillLookupTool.Name)
         {
             return SkillLookupTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
@@ -2638,6 +2667,11 @@ internal sealed class RunWorker(
         };
     }
 
+    // D1.7 potentially mutating calls; read-only groups skip git entirely.
+    private static bool MayChangeFiles(ParsedToolCall call) => call.ArgumentError is null
+        && (call.EditFile is not null || call.CreateFile is not null || call.Command is not null && !call.Background
+            || call.Interactive is not null || call.Git is { Mutating: true });
+
     private static string ModelFacingResult(ParsedToolCall call, string content) =>
         call.Correction is { } correction ? ToolCallNormalizer.WithNote(content, correction.Note) : content;
 
@@ -2822,7 +2856,7 @@ internal sealed class RunWorker(
             if (context.ToolPolicy is { } policy)
             {
                 var decision = await policy.EvaluateAsync(new(context.Claim.OwnerUserId, context.AgentId,
-                    context.Claim.ConversationId, context.Workspace, context.Root.ProjectId),
+                    context.Claim.ConversationId, context.Workspace, context.Root.ProjectId, context.Root.Mode),
                     PolicyOperation(call), cancellationToken);
                 if (decision.Refusal is { } refusal)
                 {
@@ -2852,6 +2886,18 @@ internal sealed class RunWorker(
                     mediaPreview: captured.MediaPreview);
                 NotifyChanged();
                 return new(captured.Content, captured.Success, Image: captured.Image, Video: captured.Video, Audio: captured.Audio);
+            }
+            if (call.Git is not null)
+            {
+                var coding = context.Coding ?? throw new InvalidOperationException(
+                    $"{call.Call.Name} is available only in coding conversations; nothing was run.");
+                var (gitContent, gitSucceeded) = await coding.ExecuteToolAsync(call.Git, call.ExecutionId, cancellationToken);
+                EnsureProviderToolResultBound(gitContent);
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim, call.ExecutionId, gitContent,
+                    gitSucceeded ? "succeeded" : "execution_failed",
+                    gitSucceeded ? null : $"{call.Call.Name} {call.Git.Action} failed; see the tool receipt.", cancellationToken);
+                NotifyChanged();
+                return new(gitContent, gitSucceeded);
             }
             if (call.WebSearch is not null)
             {
@@ -3009,6 +3055,8 @@ internal sealed class RunWorker(
                         call.ExecutionId,
                         cancellationToken);
                 content = ProviderToolResultContent(result);
+                if (context.Coding is { Mode: CodingMode.Build } coding)
+                    content = await coding.AppendGuardAsync(content, cancellationToken);
                 EnsureProviderToolResultBound(content);
                 await PersistToolCompletedAsync(
                     context.ConnectionString,
@@ -3041,6 +3089,8 @@ internal sealed class RunWorker(
                     cancellationToken);
                 content = ModelInputJson.Serialize(
                     ExecInteractiveTool.ToProviderPayload(result));
+                if (context.Coding is { Mode: CodingMode.Build } coding)
+                    content = await coding.AppendGuardAsync(content, cancellationToken);
                 EnsureProviderToolResultBound(content);
                 var auditResult = InteractiveAuditResult(result);
                 await PersistToolCompletedAsync(
@@ -3961,6 +4011,7 @@ internal sealed class RunWorker(
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (continuationId is not null)
         {
+            var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, claim.ConversationId, cancellationToken);
             await using var command = new NpgsqlCommand("""
             SELECT scope.provider_continuation_id, a.system_prompt
             FROM runs r
@@ -3984,7 +4035,8 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException(
                     "Provider continuation ID did not match the conversation's durable state.");
             if (!string.Equals(
-                    HarnessTranscript.WithCompactionAwareness(reader.GetString(1) + (claim.IsSubagent ? "\n\n" + SubagentTools.SystemPrompt : "")),
+                    HarnessTranscript.WithCompactionAwareness(
+                        CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay)),
                     expectedSystemPrompt,
                     StringComparison.Ordinal))
                 throw new InvalidOperationException(
@@ -4782,6 +4834,7 @@ internal sealed class RunWorker(
 
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
+        var codingOverlay = await CodingOverlay.LoadAsync(connection, null, claim.ConversationId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
@@ -4795,8 +4848,7 @@ internal sealed class RunWorker(
         }
 
         var agentId = reader.GetGuid(0);
-        var systemPrompt = reader.GetString(1);
-        if (claim.IsSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);
@@ -4859,6 +4911,38 @@ internal sealed class RunWorker(
     // that window's first request from this run: at admission and after adopting a
     // compaction. The frame renders at the run's durable input, inside its status.
     private static async Task<RunContext> DeliverProjectInstructionsAsync(string connectionString,
+        RunClaim claim, RunContext context, string workspace, CancellationToken cancellationToken,
+        CodingRunSession? coding = null)
+    {
+        context = await DeliverRootInstructionsAsync(connectionString, claim, context, workspace, cancellationToken);
+        return coding is null ? context : await DeliverCodingNoticeAsync(connectionString, claim, context, coding, cancellationToken);
+    }
+
+    // The coding-mode notice (CodingOverlay): same anchor and window as the instruction frame,
+    // recorded after it, so it wraps the instructions at the run's input. A compaction starts a
+    // new window, which re-announces Plan mode.
+    private static async Task<RunContext> DeliverCodingNoticeAsync(string connectionString, RunClaim claim,
+        RunContext context, CodingRunSession coding, CancellationToken cancellationToken)
+    {
+        if (context.Frames.Any(frame => frame.Kind == RuntimeFrameKind.Coding
+                && frame.AnchorMessageId == context.StatusAnchor)) return context;
+        var noticed = context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.Coding)?.SourceSha256;
+        if (await coding.FrameAsync(noticed, cancellationToken) is not { } due) return context;
+        if (!context.Messages.Any(message => message.Kind == HarnessMessageKind.User
+                && message.SourceMessageId == context.StatusAnchor))
+            throw new InvalidOperationException("The coding notice requires the run's durable input in its context.");
+        if (!await CodingOverlay.RecordFrameAsync(connectionString, claim, context.ScopeId, context.StatusWindow,
+                context.StatusAnchor, coding.Mode, due.Content, due.Rewinds, cancellationToken)) return context;
+        RuntimeStatusFrame frame = new(context.StatusAnchor, false, due.Content, RuntimeFrameKind.Coding,
+            coding.Mode == CodingMode.Plan ? "plan" : "build");
+        return context with
+        {
+            Messages = RuntimeStatusFrames.ProjectInstructionsOnly(context.Messages, [frame]),
+            Frames = [.. context.Frames, frame]
+        };
+    }
+
+    private static async Task<RunContext> DeliverRootInstructionsAsync(string connectionString,
         RunClaim claim, RunContext context, string workspace, CancellationToken cancellationToken)
     {
         if (context.Frames.Any(frame => frame.Kind == RuntimeFrameKind.ProjectInstructions
@@ -6060,7 +6144,8 @@ internal sealed class RunWorker(
         WebSearchTool.Arguments? WebSearch = null,
         WebFetchTool.Arguments? WebFetch = null,
         CloakToolArguments? Cloak = null,
-        ToolCallCorrection? Correction = null);
+        ToolCallCorrection? Correction = null,
+        GitTools.Arguments? Git = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
@@ -6106,7 +6191,8 @@ internal sealed class RunWorker(
         IProviderPromptMetricsCapability? PromptMetrics = null,
         IReadOnlyList<HarnessToolDefinition>? AdvertisedTools = null,
         bool NativeContinuation = false,
-        ToolCallPolicyChain? ToolPolicy = null)
+        ToolCallPolicyChain? ToolPolicy = null,
+        CodingRunSession? Coding = null)
     {
         internal string Workspace => Root.ServerPath;
     }
@@ -6121,6 +6207,8 @@ internal sealed class RunWorker(
         internal bool MaintenanceAvailable { get; } = maintenanceAvailable;
         internal ContextRequestMeasurement? Measurement { get; private set; }
         internal ParsedToolCall? Pending { get; set; }
+        // The run's coding context (worktree roots only); set once the root is resolved.
+        internal CodingRunSession? Coding { get; set; }
         internal ConversationCompactionOutcome? PreviousNoOp { get; set; }
         private int _requestSequence;
 
@@ -6160,7 +6248,7 @@ internal sealed class RunWorker(
         // earlier requests already carried its input unchanged.
         if (outcome.Status == "compacted")
             session.Context = await DeliverProjectInstructionsAsync(connectionString, claim, session.Context,
-                workspace, cancellationToken);
+                workspace, cancellationToken, session.Coding);
         session.ResetMeasurement();
         broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         return session.Context;

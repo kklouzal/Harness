@@ -1,0 +1,128 @@
+using System.Text;
+
+/// <summary>
+/// Coding-conversation commands (GAP-REPORT §6): <c>/plan</c>, <c>/build</c>, <c>/undo</c>,
+/// <c>/redo</c>, <c>/checkpoints</c> and <c>/diff</c>, available only in a conversation that codes in a
+/// project (not in a subagent transcript). Handlers re-read the invoker's route under lock before
+/// acting, then run the same service operations as the web API.
+/// </summary>
+internal sealed class CodingCommands(CodingService service) : ICommandModule
+{
+    private CommandAvailability CodingConversation => async (route, _, token) =>
+        !route.IsSubagentChild && await service.Store.GetBranchAsync(route.OwnerUserId, route.ConversationId, token)
+            is { ConversationExists: true };
+
+    public IEnumerable<CommandDefinition> Commands =>
+    [
+        new("plan", "Switch this coding conversation to Plan mode", CommandKind.Control, PlanAsync,
+            new("cancel", "cancel: also cancel running background commands", "[cancel]"),
+            Availability: CodingConversation, HelpSummary: "plan without changing files"),
+        new("build", "Switch this coding conversation to Build mode", CommandKind.Control, BuildAsync,
+            Availability: CodingConversation, HelpSummary: "allow changes again"),
+        new("undo", "Rewind files and conversation to before the last turn", CommandKind.Control, UndoAsync,
+            Availability: CodingConversation, HelpSummary: "undo the last turn's changes"),
+        new("redo", "Redo the last rewind before the next message", CommandKind.Control, RedoAsync,
+            Availability: CodingConversation, HelpSummary: "redo the last rewind"),
+        new("checkpoints", "List this conversation's recent checkpoints", CommandKind.Control, CheckpointsAsync,
+            Availability: CodingConversation, HelpSummary: "list recent checkpoints"),
+        new("diff", "Summarize this branch's changes against its base", CommandKind.Control, DiffAsync,
+            Availability: CodingConversation, HelpSummary: "show changed files against the base"),
+    ];
+
+    // The route must still be the invoker's (a channel binding can rotate between listing and invoking).
+    private static async Task<CommandRoute?> CurrentRouteAsync(CommandInvocation invocation, CodingStore store,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = await store.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        var route = await invocation.Authority.ReadAsync(connection, transaction, lockRows: true, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        var planned = invocation.RequiredRoute;
+        return route is not null && route.ConversationId == planned.ConversationId && route.OwnerUserId == planned.OwnerUserId
+            ? route : null;
+    }
+
+    private async Task<CommandResult> RunAsync(CommandInvocation invocation, CancellationToken cancellationToken,
+        Func<CommandRoute, Task<CommandResult>> action)
+    {
+        var route = await CurrentRouteAsync(invocation, service.Store, cancellationToken);
+        if (route is null) return CommandResult.Failed("coding_route_changed", "This conversation changed; run the command again.");
+        try { return await action(route); }
+        catch (CodingRunningJobsException exception)
+        {
+            return CommandResult.Failed("coding_mode_busy",
+                $"{exception.Jobs.Count} background command(s) are running with write access. Use /plan cancel to cancel them and switch.");
+        }
+        catch (CodingConflictException exception) { return CommandResult.Failed("coding_busy", exception.Message); }
+        catch (Exception exception) when (exception is KeyNotFoundException or ArgumentException or GitOperationException
+                                              or InvalidOperationException)
+        {
+            return CommandResult.Failed("coding_failed", exception.Message);
+        }
+    }
+
+    internal Task<CommandResult> PlanAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
+        RunAsync(invocation, cancellationToken, async route =>
+        {
+            var argument = invocation.Arguments?.Trim().ToLowerInvariant();
+            if (argument is not (null or "cancel"))
+                return CommandResult.Failed("coding_mode_rejected", "Use /plan, or /plan cancel to also cancel running background commands.");
+            await service.SetModeAsync(route.OwnerUserId, route.ConversationId, CodingMode.Plan, null, argument == "cancel",
+                cancellationToken);
+            return CommandResult.Completed("coding_mode_set",
+                "Plan mode: the agent investigates and writes a plan; files and the branch stay unchanged until /build.", conversationChanged: true);
+        });
+
+    internal Task<CommandResult> BuildAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
+        RunAsync(invocation, cancellationToken, async route =>
+        {
+            await service.SetModeAsync(route.OwnerUserId, route.ConversationId, CodingMode.Build, null, false, cancellationToken);
+            return CommandResult.Completed("coding_mode_set", "Build mode: the agent can change files again.", conversationChanged: true);
+        });
+
+    internal Task<CommandResult> UndoAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
+        RunAsync(invocation, cancellationToken, async route =>
+        {
+            var outcome = await service.UndoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
+            return CommandResult.Completed("coding_rewound",
+                $"Restored {outcome.RestoredPaths} file(s) to checkpoint {outcome.Checkpoint.Sequence}." +
+                (outcome.Rewind.Scope == "files_and_conversation"
+                    ? " The later messages are hidden when you send the next message; /redo undoes this until then."
+                    : " The conversation is unchanged; /redo undoes this until the next message."), conversationChanged: true);
+        });
+
+    internal Task<CommandResult> RedoAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
+        RunAsync(invocation, cancellationToken, async route =>
+        {
+            await service.RedoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
+            return CommandResult.Completed("coding_redone", "The rewind was redone: files and branch are back as they were.",
+                conversationChanged: true);
+        });
+
+    internal Task<CommandResult> CheckpointsAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
+        RunAsync(invocation, cancellationToken, async route =>
+        {
+            var checkpoints = await service.Store.ListCheckpointsAsync(route.ConversationId, 10, null, cancellationToken);
+            var text = new StringBuilder("Recent checkpoints (newest first):\n");
+            foreach (var checkpoint in checkpoints)
+                text.Append($"{checkpoint.Sequence}. {CodingCheckpoint.KindName(checkpoint.Kind)} {checkpoint.CommitSha[..10]} ")
+                    .Append($"+{checkpoint.Insertions}/-{checkpoint.Deletions} in {checkpoint.FilesChanged} file(s)")
+                    .Append(checkpoint.Label is null ? "" : $" — {checkpoint.Label}").Append('\n');
+            return CommandResult.Completed("coding_checkpoints", checkpoints.Count == 0 ? "No checkpoints yet." : text.ToString().TrimEnd());
+        });
+
+    internal Task<CommandResult> DiffAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
+        RunAsync(invocation, cancellationToken, async route =>
+        {
+            var branch = await service.RequireLiveBranchAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
+            var worktree = service.Worktree(branch);
+            var from = await service.MergeBaseAsync(worktree, cancellationToken);
+            var tree = await service.CaptureAsync(worktree, cancellationToken);
+            var fromTree = await service.Engine.TreeOfAsync(worktree.Root, from, cancellationToken);
+            var (text, truncated) = await service.Engine.DiffAsync(worktree.Root, fromTree, tree.TreeSha, null, statOnly: true,
+                3500, cancellationToken);
+            return CommandResult.Completed("coding_diff", text.Trim().Length == 0
+                ? $"No changes against {branch.DefaultBranch}."
+                : $"Changes against {branch.DefaultBranch}:\n{text.TrimEnd()}" + (truncated ? "\n…" : ""));
+        });
+}

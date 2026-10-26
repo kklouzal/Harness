@@ -55,6 +55,7 @@ public sealed class UpstreamPostgreSqlTests
         var directory = new FakeUpstreamDirectory { Owner = owner.Id };
         var project = Guid.NewGuid();
         directory.Projects[project] = new(project, owner.Id, "Demo Project", "main");
+        await ProjectRowAsync(owner.Id, project, "Demo Project", seed);
         FixtureGit.InitBare(Path.Combine(root, "projects", project.ToString("D"), "repo.git"));
         var factory = new DatabaseApplicationFactory(cs, owner, root, services =>
         {
@@ -127,7 +128,42 @@ public sealed class UpstreamPostgreSqlTests
         var tip = FixtureGit.Commit(harness.ProjectRepository, main, slug + " work", $"Agent: {slug}");
         var id = conversation ?? Guid.NewGuid();
         harness.Directory.Branches[id] = new(harness.ProjectId, id, slug, tip, $"Work on {slug}", [$"Agent: start {slug}"]);
+        await BranchRowAsync(harness.Owner.Id, harness.ProjectId, id, slug, tip);
         return (id, tip);
+    }
+
+    // Upstream rows reference the projects module's rows (project_upstreams_project_fk,
+    // project_pull_requests_branch_fk); the fake directory answers lookups, these rows satisfy the keys.
+    private static async Task ProjectRowAsync(Guid owner, Guid project, string name, string? main)
+    {
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO projects(id, owner_user_id, name, default_branch, state, main_commit)
+            VALUES (@id, @owner, @name, 'main', CASE WHEN @main IS NULL THEN 'creating' ELSE 'ready' END, @main);
+            """, connection);
+        command.Parameters.AddWithValue("id", project);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("name", name);
+        command.Parameters.Add(new NpgsqlParameter("main", NpgsqlTypes.NpgsqlDbType.Text) { Value = (object?)main ?? DBNull.Value });
+        await command.ExecuteNonQueryAsync();
+    }
+
+    private static async Task BranchRowAsync(Guid owner, Guid project, Guid conversation, string slug, string tip)
+    {
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit, worktree_state)
+            VALUES (@conversation, @project, @owner, gen_random_uuid(), @branch, @tip, 'removed')
+            ON CONFLICT (conversation_id) DO NOTHING;
+            """, connection);
+        command.Parameters.AddWithValue("conversation", conversation);
+        command.Parameters.AddWithValue("project", project);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("branch", "harness/" + slug);
+        command.Parameters.AddWithValue("tip", tip);
+        await command.ExecuteNonQueryAsync();
     }
 
     [PostgreSqlFact]
@@ -363,6 +399,7 @@ public sealed class UpstreamPostgreSqlTests
         // Refusals happen before anything is pushed, so the branch record needs no objects yet.
         var conversation = Guid.NewGuid();
         harness.Directory.Branches[conversation] = new(harness.ProjectId, conversation, "closing", harness.Seed, "Closing", []);
+        await BranchRowAsync(harness.Owner.Id, harness.ProjectId, conversation, "closing", harness.Seed);
         using (var noUpstream = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
             Assert.Equal("no_upstream", (await Json(noUpstream)).GetProperty("code").GetString());
         await Configure(harness, new { url = "https://github.com/octo/widgets", autoUpdatePullRequests = true, fetchIntervalSeconds = (int?)null });
@@ -493,6 +530,7 @@ public sealed class UpstreamPostgreSqlTests
         var token = TestContext.Current.CancellationToken;
         var project = Guid.NewGuid();
         harness.Directory.Projects[project] = new(project, harness.Owner.Id, "Cloned", "main");
+        await ProjectRowAsync(harness.Owner.Id, project, "Cloned", null);
         FixtureGit.InitBare(harness.ProjectRepositoryOf(project));
         var cloned = await harness.Service.CloneProjectAsync(harness.Owner.Id, project, "https://github.com/octo/widgets.git", Token, token);
         Assert.Equal(("main", harness.Seed), (cloned.DefaultBranch, cloned.HeadCommit));
@@ -505,6 +543,7 @@ public sealed class UpstreamPostgreSqlTests
 
         var empty = Guid.NewGuid();
         harness.Directory.Projects[empty] = new(empty, harness.Owner.Id, "Empty", "main");
+        await ProjectRowAsync(harness.Owner.Id, empty, "Empty", null);
         FixtureGit.InitBare(harness.ProjectRepositoryOf(empty));
         harness.Api.Name = "empty";
         FixtureGit.InitBare(harness.Git.Repository("octo", "empty"));

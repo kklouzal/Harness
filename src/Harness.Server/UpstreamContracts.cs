@@ -3,9 +3,8 @@ using System.Text;
 
 /// <summary>
 /// What the upstream (GitHub pull-request) subsystem needs from the projects module (GAP-REPORT
-/// §4.3/§4.5). The projects module replaces the DI default <see cref="NoUpstreamProjectDirectory"/>
-/// with its store. Every lookup is owner-scoped and returns null when the project or branch does
-/// not exist for that owner; failures propagate.
+/// §4.3/§4.5), implemented by <see cref="CodingUpstreamDirectory"/>. Every lookup is owner-scoped and
+/// returns null when the project or branch does not exist for that owner; failures propagate.
 /// </summary>
 internal interface IUpstreamProjectDirectory
 {
@@ -46,26 +45,6 @@ internal sealed record UpstreamBranchRecord(
     string TipCommit,
     string? Title,
     IReadOnlyList<string> TurnSummaries);
-
-/// <summary>No projects exist: nothing has an upstream (until the projects module is registered).</summary>
-internal sealed class NoUpstreamProjectDirectory : IUpstreamProjectDirectory
-{
-    internal static readonly NoUpstreamProjectDirectory Instance = new();
-
-    public Task<UpstreamProjectRecord?> FindProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
-        Task.FromResult<UpstreamProjectRecord?>(null);
-
-    public Task<UpstreamBranchRecord?> FindConversationBranchAsync(Guid ownerUserId, Guid conversationId,
-        CancellationToken cancellationToken) => Task.FromResult<UpstreamBranchRecord?>(null);
-
-    // Unreachable: upstream rows exist only for projects this directory returned.
-    public Task MarkBranchMergedAsync(Guid ownerUserId, Guid projectId, Guid conversationId, string? mergeCommit,
-        CancellationToken cancellationToken) =>
-        throw new InvalidOperationException("No projects module is registered; a merged branch cannot be archived.");
-
-    public Task DefaultBranchUpdatedAsync(Guid ownerUserId, Guid projectId, string commit, CancellationToken cancellationToken) =>
-        throw new InvalidOperationException("No projects module is registered; a default-branch update cannot be recorded.");
-}
 
 /// <summary>A GitHub repository named by a strictly validated <c>https://github.com/&lt;owner&gt;/&lt;repo&gt;(.git)</c> URL.</summary>
 internal sealed record GitHubRepository(string Owner, string Name)

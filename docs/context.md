@@ -50,6 +50,8 @@ Harness delivers the user's project instructions from the agent workspace to eve
 
 **Native providers.** Native Codex receives the frame in its user input: in the history of a new thread and in the single input of a resumed one, while the update path keeps the thread. Codex's own working-directory `AGENTS.md` discovery is disabled (`project_doc_max_bytes = 0`) so the content arrives once, with these update semantics. Native Claude Code receives the same user input; its own discovery stays disabled (`--setting-sources=` and an explicit system prompt). Nested results reach both through their Harness tool callbacks. Provider-internal opaque compaction can drop earlier user input that Harness cannot observe; a thread created before this release may also hold Codex's earlier copy of the file once.
 
+**Coding notices.** A coding conversation's mode notice and files-only rewind notes are a third frame kind (`coding_frames`) at the same anchor and window, recorded after the instruction frame so it wraps it; reload folds the frames in recording order. Plan mode is therefore announced again in every new window (after each compaction). See [Coding projects](coding.md#plan-mode).
+
 ## Automatic maintenance
 
 Default maintenance consideration begins at 70% of measured context capacity, with a protected recent suffix of 32,768 tokens capped at 25% of live capacity. These are consideration/protection settings, not the model’s maximum or a guarantee that a summary can be produced.

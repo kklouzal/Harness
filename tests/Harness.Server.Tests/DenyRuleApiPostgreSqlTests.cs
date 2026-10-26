@@ -50,11 +50,20 @@ public sealed class DenyRuleApiPostgreSqlTests
             using var again = await client.GetAsync("/api/rules", TestContext.Current.CancellationToken);
             Assert.Equal(DenyRuleDefaults.Global.Count - 1, (await Json(again)).GetProperty("rules").GetArrayLength());
 
-            // The projects module seeds coding defaults per project in its own transaction.
+            // The projects module seeds coding defaults per project in its own transaction
+            // (project rules reference a real project through deny_rules_project_fk).
             var project = Guid.NewGuid();
             await using (var connection = new NpgsqlConnection(cs))
             {
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using (var insert = new NpgsqlCommand(
+                    "INSERT INTO projects(id, owner_user_id, name, default_branch, state, main_commit) " +
+                    "VALUES (@id, @owner, 'Rules project', 'main', 'ready', repeat('a', 40));", connection))
+                {
+                    insert.Parameters.AddWithValue("id", project);
+                    insert.Parameters.AddWithValue("owner", owner.Id);
+                    await insert.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+                }
                 for (var attempt = 0; attempt < 2; attempt++)
                 {
                     await using var transaction = await connection.BeginTransactionAsync(TestContext.Current.CancellationToken);
