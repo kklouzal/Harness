@@ -22,6 +22,7 @@ internal sealed class GitIgnoreRules
     internal const string FileName = ".gitignore";
     internal const int MaxFileBytes = 256 * 1_024;
 
+    private static readonly System.Text.UTF8Encoding StrictUtf8 = new(false, true);
     private readonly Pattern[] _patterns;
 
     private GitIgnoreRules(string baseDirectory, Pattern[] patterns)
@@ -43,6 +44,31 @@ internal sealed class GitIgnoreRules
             if (TryParsePattern(line) is { } pattern) patterns.Add(pattern);
         }
         return new GitIgnoreRules(baseDirectory, patterns.ToArray());
+    }
+
+    // One directory's file ("." for the workspace root) through the confined workspace reader,
+    // which refuses symbolic links. Null when it is absent, unreadable, larger than
+    // min(MaxFileBytes, maximumBytes) or not UTF-8: it then contributes no rules.
+    // bytesRead counts what was read, including a file that failed to decode.
+    internal static GitIgnoreRules? TryLoad(string workspace, string directory, long maximumBytes, out int bytesRead)
+    {
+        bytesRead = 0;
+        var baseDirectory = directory == "." ? "" : directory;
+        try
+        {
+            using var stream = WorkspaceFileSystem.OpenFileForRead(
+                baseDirectory.Length == 0 ? FileName : $"{baseDirectory}/{FileName}", workspace);
+            if (stream.Length > Math.Min(MaxFileBytes, maximumBytes)) return null;
+            var buffer = new byte[stream.Length];
+            stream.ReadExactly(buffer);
+            bytesRead = buffer.Length;
+            return Parse(StrictUtf8.GetString(buffer), baseDirectory);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                              or System.Text.DecoderFallbackException)
+        {
+            return null;
+        }
     }
 
     // Null when no pattern of this file decides; true when ignored, false when re-included.

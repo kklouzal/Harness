@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
-using System.Net.Sockets;
 using System.Runtime.Versioning;
 using System.Text;
 using System.Text.Json;
@@ -42,7 +41,7 @@ public sealed class StorageHelperTests : IDisposable
         Directory.Delete(_root, recursive: true);
     }
 
-    private StorageHelperOptions Options => new(Path.Combine(_root, "workspaces"), Path.Combine(_root, "credentials"),
+    private StorageHelperOptions Options => new(Path.Combine(_root, "workspaces"),
         "/fake/mount.nfs", "/fake/mount.cifs", "/fake/umount", "/fake/stat", "/fake/setpriv")
     {
         GuardUserId = (int)Native.EffectiveUserId,
@@ -496,23 +495,7 @@ public sealed class StorageHelperTests : IDisposable
             noSocket.ListAsync(TestContext.Current.CancellationToken))).Code);
     }
 
-    private static HttpClient SocketClient(string socketPath) => new(new SocketsHttpHandler
-    {
-        ConnectCallback = async (_, cancellationToken) =>
-        {
-            var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-            try
-            {
-                await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), cancellationToken);
-                return new NetworkStream(socket, ownsSocket: true);
-            }
-            catch
-            {
-                socket.Dispose();
-                throw;
-            }
-        }
-    })
+    private static HttpClient SocketClient(string socketPath) => new(UnixSocketHttp.Handler(socketPath))
     { BaseAddress = new Uri("http://harness-storage-helper/") };
 
     /// <summary>Runs the probe executable for real and everything else through the fakes.</summary>

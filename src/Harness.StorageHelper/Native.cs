@@ -17,7 +17,7 @@ internal static class Native
     internal const uint SymbolicLinkType = 0xa000;
     internal const int ErrorNotFound = 2;
 
-    internal readonly record struct Metadata(uint Mode, uint UserId, uint GroupId, uint LinkCount)
+    internal readonly record struct Metadata(uint Mode, uint UserId, uint LinkCount)
     {
         internal bool IsDirectory => (Mode & FileTypeMask) == DirectoryType;
         internal bool IsSymbolicLink => (Mode & FileTypeMask) == SymbolicLinkType;
@@ -38,9 +38,8 @@ internal static class Native
             if (error == ErrorNotFound) return null;
             throw Failure($"Could not inspect {path}", error);
         }
-        // struct statx: stx_nlink @16, stx_uid @20, stx_gid @24, stx_mode @28 (u16).
-        return new(BitConverter.ToUInt16(buffer, 28), BitConverter.ToUInt32(buffer, 20),
-            BitConverter.ToUInt32(buffer, 24), BitConverter.ToUInt32(buffer, 16));
+        // struct statx: stx_nlink @16, stx_uid @20, stx_mode @28 (u16).
+        return new(BitConverter.ToUInt16(buffer, 28), BitConverter.ToUInt32(buffer, 20), BitConverter.ToUInt32(buffer, 16));
     }
 
     internal static long FileSystemType(string path)

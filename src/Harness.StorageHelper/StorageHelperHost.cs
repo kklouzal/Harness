@@ -51,7 +51,7 @@ internal static class StorageHelperHost
         // Sockets and files are created group-accessible at most; the client group is set below.
         Native.SetUmask(0x7); // 007
 
-        var options = new StorageHelperOptions(workspaceRoot, credentialDirectory);
+        var options = new StorageHelperOptions(workspaceRoot);
         PrepareWorkspace(options);
         var token = PublishControlFiles(socketPath, tokenPath, RemoteStorageValidation.WorkspaceGid);
         var credentials = new CredentialFiles(credentialDirectory, requireRootOwnedTmpfs: true);

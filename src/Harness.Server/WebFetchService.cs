@@ -186,7 +186,7 @@ internal sealed class WebFetchService : IDisposable
                 return new(requested.AbsoluteUri, current.AbsoluteUri, status, contentType, "markdown", converted.Title,
                     converted.Markdown, truncated, converted.Truncated, converted.LittleText, _clock.GetUtcNow());
             }
-            var plain = HtmlMarkdown.Sanitize(TextBounds.Truncate(text, MaximumContentChars));
+            var plain = TextBounds.Repair(TextBounds.Truncate(text, MaximumContentChars));
             return new(requested.AbsoluteUri, current.AbsoluteUri, status, contentType, "text", null, plain,
                 truncated, text.Length > MaximumContentChars, false, _clock.GetUtcNow());
         }

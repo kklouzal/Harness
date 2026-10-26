@@ -17,11 +17,10 @@ internal sealed class LanguagePackInstallException(string code, string message, 
 /// different digest fails without leaving the file behind. Redirects are followed manually (at
 /// most five) and every hop must stay on https.
 /// </summary>
-internal sealed class LanguagePackDownloader(HttpMessageInvoker transport, TimeProvider? timeProvider = null)
+internal sealed class LanguagePackDownloader(HttpMessageInvoker transport)
 {
     internal const int MaximumRedirects = 5;
     internal static readonly TimeSpan ReadInactivityTimeout = TimeSpan.FromSeconds(60);
-    private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
     /// <summary>Overall deadline: 60 s plus the time at 512 KiB/s, at most 45 minutes.</summary>
     internal static TimeSpan Deadline(long bytes) =>

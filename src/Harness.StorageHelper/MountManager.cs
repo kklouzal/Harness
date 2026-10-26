@@ -8,7 +8,6 @@ namespace Harness.StorageHelper;
 /// <summary>Executables, paths and bounds of the helper. Tests substitute executables and roots.</summary>
 internal sealed record StorageHelperOptions(
     string WorkspaceRoot,
-    string CredentialDirectory,
     string MountNfsExecutable = "/usr/sbin/mount.nfs",
     string MountCifsExecutable = "/usr/sbin/mount.cifs",
     string UmountExecutable = "/usr/bin/umount",

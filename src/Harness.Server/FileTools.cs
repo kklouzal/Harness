@@ -2087,28 +2087,11 @@ internal static class FileTools
 
         IgnoreScope? LoadIgnoreScope(IgnoreScope? parent, string directory)
         {
-            var path = directory == "." ? GitIgnoreRules.FileName : $"{directory}/{GitIgnoreRules.FileName}";
-            var remaining = MaxIgnoreBytes - state.IgnoreBytes;
-            try
-            {
-                using var stream = WorkspaceFileSystem.OpenFileForRead(path, workspace);
-                if (stream.Length > Math.Min(GitIgnoreRules.MaxFileBytes, remaining))
-                {
-                    state.UnappliedIgnoreFiles++;
-                    return parent;
-                }
-                var buffer = new byte[stream.Length];
-                stream.ReadExactly(buffer);
-                state.IgnoreBytes += buffer.Length;
-                var rules = GitIgnoreRules.Parse(StrictUtf8.GetString(buffer), directory == "." ? "" : directory);
-                return new IgnoreScope(parent, rules);
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-                                                  or DecoderFallbackException)
-            {
-                state.UnappliedIgnoreFiles++;
-                return parent;
-            }
+            var rules = GitIgnoreRules.TryLoad(workspace, directory, MaxIgnoreBytes - state.IgnoreBytes, out var read);
+            state.IgnoreBytes += read;
+            if (rules is not null) return new IgnoreScope(parent, rules);
+            state.UnappliedIgnoreFiles++;
+            return parent;
         }
     }
 
