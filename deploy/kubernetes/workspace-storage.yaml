@@ -279,6 +279,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
+    app.kubernetes.io/version: "b84ecfd"
+  annotations:
+    harness.openclaw.dev/source-commit: b84ecfd010e0015e804b0e95d191980d409dfea4
 spec:
   capacity:
     storage: 10Gi
@@ -308,6 +311,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
+    app.kubernetes.io/version: "b84ecfd"
+  annotations:
+    harness.openclaw.dev/source-commit: b84ecfd010e0015e804b0e95d191980d409dfea4
 spec:
   accessModes:
     - ReadWriteOnce

@@ -268,11 +268,11 @@ public sealed class DeploymentConfigurationTests
             RepositoryRoot, "deploy/kubernetes/workspace-storage.yaml"));
         var resources = yaml.Split("---", StringSplitOptions.TrimEntries);
 
-        Assert.Equal(10, resources.Length);
+        Assert.Equal(12, resources.Length);
         var expectedVolumes = new[]
         {
             "harness-workspaces", "harness-codex-home", "harness-channel-state",
-            "harness-web-search-state", "harness-claude-home"
+            "harness-web-search-state", "harness-claude-home", "harness-tools"
         };
         var expectedResources = expectedVolumes.SelectMany(name => new[]
         {
