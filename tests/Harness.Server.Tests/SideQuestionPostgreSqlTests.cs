@@ -278,6 +278,43 @@ public sealed class SideQuestionPostgreSqlTests
                 await cancel.ExecuteNonQueryAsync(Token);
             }
 
+            // A pending files-and-conversation rewind changes the next turn's projection: refused.
+            const string sha = "0123456789abcdef0123456789abcdef01234567";
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(Token);
+                await using var pending = new NpgsqlCommand($"""
+                    INSERT INTO projects(id, owner_user_id, name, default_branch, state, main_commit)
+                    VALUES (@project, @owner, 'Side project', 'main', 'ready', '{sha}');
+                    INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit, worktree_state)
+                    SELECT @conversation, @project, @owner, agent_id, 'harness/side-1a2b3c4d', '{sha}', 'present'
+                    FROM conversations WHERE id = @conversation;
+                    INSERT INTO coding_checkpoints(id, conversation_id, sequence, kind, commit_sha, tree_sha)
+                    VALUES (@checkpoint, @conversation, 1, 'base', '{sha}', '{sha}');
+                    INSERT INTO coding_rewinds(id, conversation_id, checkpoint_id, scope, origin, target_run_id, safety_ref,
+                        safety_commit, previous_tip, restored_paths, state)
+                    VALUES (gen_random_uuid(), @conversation, @checkpoint, 'files_and_conversation', 'user', gen_random_uuid(),
+                        'refs/harness/safety/side', '{sha}', '{sha}', 0, 'pending');
+                    """, connection);
+                pending.Parameters.AddWithValue("project", Guid.NewGuid());
+                pending.Parameters.AddWithValue("checkpoint", Guid.NewGuid());
+                pending.Parameters.AddWithValue("owner", owner.Id);
+                pending.Parameters.AddWithValue("conversation", conversation.Id);
+                await pending.ExecuteNonQueryAsync(Token);
+            }
+            var rewinding = await BtwAsync(client, conversation.Id, "What did we change?");
+            Assert.Equal("side_question_busy", rewinding.GetProperty("disposition").GetString());
+            Assert.Contains("rewind", rewinding.GetProperty("message").GetString());
+            Assert.Equal(requests, plugin.Requests.Count);
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(Token);
+                await using var settled = new NpgsqlCommand(
+                    "DELETE FROM projects WHERE owner_user_id = @owner AND name = 'Side project';", connection);
+                settled.Parameters.AddWithValue("owner", owner.Id);
+                await settled.ExecuteNonQueryAsync(Token);
+            }
+
             // A native-thread provider is refused before any provider work.
             await SelectAsync(client, conversation.Id, await ProviderAsync(client, native.ProviderType, "Native"));
             var refused = await BtwAsync(client, conversation.Id, "Anything?");

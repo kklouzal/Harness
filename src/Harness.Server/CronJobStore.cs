@@ -657,6 +657,7 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                          AND wake.delivered_at IS NULL
                          AND wake.wake_at <= @now
                          AND {{ConversationWakeStore.AutonomousWakeSql}})
+                   AND NOT {{CodingStore.PendingRewindSql("j.conversation_id")}}
                    AND NOT EXISTS (
                        SELECT 1
                        FROM cron_job_runs cr
@@ -782,6 +783,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
             }
         }
 
+        // Due wakes keep priority; a pending files-and-conversation rewind holds the occurrence
+        // like every autonomous turn (it would continue a timeline whose files were restored).
         await using (var command = new NpgsqlCommand($$"""
             SELECT EXISTS (
                 SELECT 1
@@ -790,7 +793,8 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                   AND wake.owner_user_id=@owner_user_id
                   AND wake.delivered_at IS NULL
                   AND wake.wake_at <= @now
-                  AND {{ConversationWakeStore.AutonomousWakeSql}});
+                  AND {{ConversationWakeStore.AutonomousWakeSql}})
+                OR {{CodingStore.PendingRewindSql("@conversation_id")}};
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);

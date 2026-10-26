@@ -180,6 +180,77 @@ public sealed class PersistentGoalStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task LegacyImportNeverReadsALedgerObservedInARewoundTurn()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-rewind-{Guid.NewGuid():N}", "Goal rewind owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, user) = await SeedRunningAsync(cs, owner.Id, token);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            Guid scope;
+            await using (var seed = new NpgsqlCommand("""
+                UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
+                INSERT INTO conversation_goal_ledger_updates(id,owner_user_id,conversation_id,
+                    run_id,execution_scope_id,revision,status,isolated,source_message_id,
+                    source_message_created_at,source_content_sha256,prompt_version,schema_version,
+                    ledger,evidence_version,started_at,completed_at)
+                SELECT gen_random_uuid(),@owner,@conversation,@run,m.execution_scope_id,1,'succeeded',FALSE,m.id,
+                    m.created_at,sha256(convert_to(m.content,'UTF8')),2,2,@ledger::jsonb,scope.evidence_epoch,
+                    clock_timestamp(),clock_timestamp()
+                FROM messages m JOIN execution_scopes scope ON scope.id=m.execution_scope_id WHERE m.id=@user
+                RETURNING execution_scope_id;
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("run", run);
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation);
+                seed.Parameters.AddWithValue("user", user);
+                seed.Parameters.AddWithValue("ledger", GoalLedgerContract.Serialize(new("Build package",
+                    [new("Build package", "active", [new("constraint", "Preserve units.")])])));
+                scope = (Guid)(await seed.ExecuteScalarAsync(token))!;
+            }
+
+            Assert.NotNull((await ReadAsync()).Ledger);
+            // Hidden wholly, or after a visible-through point: the snapshot carries hidden evidence.
+            foreach (var hide in new[]
+                     {
+                         "UPDATE runs SET transcript_hidden_by=gen_random_uuid() WHERE id=@run",
+                         "UPDATE runs SET transcript_hidden_by=NULL, visible_through_sequence=0 WHERE id=@run"
+                     })
+            {
+                await using (var command = new NpgsqlCommand(hide, connection))
+                {
+                    command.Parameters.AddWithValue("run", run);
+                    await command.ExecuteNonQueryAsync(token);
+                }
+                var hidden = await ReadAsync();
+                Assert.Equal(0, hidden.Revision);
+                Assert.Null(hidden.Ledger);
+            }
+
+            async Task<(long Revision, GoalLedger? Ledger, GoalLedgerCursor? Cursor)> ReadAsync()
+            {
+                await using var transaction = await connection.BeginTransactionAsync(token);
+                await using var epoch = new NpgsqlCommand("SELECT evidence_epoch FROM execution_scopes WHERE id=@scope", connection, transaction);
+                epoch.Parameters.AddWithValue("scope", scope);
+                var value = (long)(await epoch.ExecuteScalarAsync(token))!;
+                var legacy = await PersistentGoalStore.ReadLegacyAsync(connection, transaction, owner.Id, conversation, scope,
+                    value, token);
+                await transaction.RollbackAsync(token);
+                return legacy;
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(cs, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task StartupImportsIdleLegacyGoalsOnceAndOnlyKeepsProvenCoverage()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;

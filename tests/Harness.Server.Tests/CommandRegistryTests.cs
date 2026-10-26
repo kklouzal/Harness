@@ -118,6 +118,14 @@ public sealed class CommandRegistryTests : IDisposable
             new CommandDefinition("slow", "A slow turn", CommandKind.Turn, Reply, LongRunning: true))));
     }
 
+    [Fact]
+    public void CodingCommandsThatRunGitOrWaitForCleanupRunBesideTheChannelInbox()
+    {
+        var channels = new ChannelCommandService(Registry(BuiltIns(), new CodingCommands(null!)));
+        foreach (var name in new[] { "plan", "undo", "redo", "diff" }) Assert.True(channels.IsLongRunning(name), name);
+        foreach (var name in new[] { "build", "checkpoints" }) Assert.False(channels.IsLongRunning(name), name);
+    }
+
     [Theory]
     [InlineData("/status", "status", null)]
     [InlineData("  /STATUS  ", "status", null)]

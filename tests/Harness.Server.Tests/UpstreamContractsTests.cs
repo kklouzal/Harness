@@ -160,7 +160,7 @@ public sealed class UpstreamContractsTests
         var branch = new UpstreamBranchRecord(Guid.NewGuid(), Guid.NewGuid(), "fix-login", new string('a', 40),
             "Fix login for @admin <!-- x -->",
             [.. Enumerable.Range(1, UpstreamService.MaximumTurnSummaries + 2).Select(i => $"Agent: turn {i} cc @octocat"), "  ",
-                "Agent: " + new string('z', 500)]);
+                "Agent: fixes #12 and octo/other#3", "Agent: " + new string('z', 500)]);
         var title = UpstreamService.Title(branch);
         Assert.DoesNotContain("@admin", title, StringComparison.Ordinal);
         Assert.Equal("Harness: fix-login", UpstreamService.Title(branch with { Title = "  " }));
@@ -174,9 +174,12 @@ public sealed class UpstreamContractsTests
         Assert.StartsWith(UpstreamService.SummaryStart, body, StringComparison.Ordinal);
         Assert.EndsWith(UpstreamService.SummaryEnd, body, StringComparison.Ordinal);
         Assert.DoesNotContain("@octocat", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("#12", body, StringComparison.Ordinal);
+        Assert.DoesNotContain("other#3", body, StringComparison.Ordinal);
+        Assert.Contains("fixes #\u200b12", body, StringComparison.Ordinal);
         Assert.Equal(2, body.Split("<!--").Length - 1);
         Assert.Contains("[open in Harness](https://harness.local/?conversation=1)", body, StringComparison.Ordinal);
-        Assert.Contains("… 3 earlier turns", body, StringComparison.Ordinal);
+        Assert.Contains("… 4 earlier turns", body, StringComparison.Ordinal);
         Assert.DoesNotContain("turn 1 cc", body, StringComparison.Ordinal);
         Assert.All(body.Split('\n').Where(line => line.StartsWith("- Agent", StringComparison.Ordinal)),
             line => Assert.True(line.Length <= UpstreamService.MaximumSummaryLength + 2));

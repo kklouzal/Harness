@@ -207,6 +207,12 @@ public sealed class UpstreamPostgreSqlTests
             fetchIntervalSeconds = 900,
             extra = 1
         }, HttpStatusCode.BadRequest)).GetProperty("code").GetString());
+        Assert.Equal("invalid_request", (await Configure(harness, new
+        {
+            url = "https://github.com/octo/widgets",
+            autoUpdatePullRequests = "yes",
+            fetchIntervalSeconds = 900
+        }, HttpStatusCode.BadRequest)).GetProperty("code").GetString());
         Assert.Equal("invalid_settings", (await Configure(harness, new
         {
             url = "http://github.com/octo/widgets",
@@ -346,6 +352,35 @@ public sealed class UpstreamPostgreSqlTests
         Assert.Equal(rewritten, FixtureGit.Ref(harness.Upstream, "refs/heads/" + remote));
         Assert.NotNull((await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!.ForcedAt);
 
+        // Settings that made this conversation's kept branch name the default branch: never pushed.
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(token);
+            await using var reconfigure = new NpgsqlCommand(
+                "UPDATE project_upstreams SET default_branch=@branch, branch_prefix='other/' WHERE project_id=@project", connection);
+            reconfigure.Parameters.AddWithValue("branch", remote);
+            reconfigure.Parameters.AddWithValue("project", harness.ProjectId);
+            await reconfigure.ExecuteNonQueryAsync(token);
+        }
+        var onDefault = FixtureGit.Commit(harness.ProjectRepository, FixtureGit.Ref(harness.ProjectRepository, "refs/heads/main"),
+            "on default", "Agent: on default");
+        await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, conversation, onDefault, true, token);
+        await harness.Service.RunDueWorkAsync(16, token);
+        Assert.Equal(rewritten, FixtureGit.Ref(harness.Upstream, "refs/heads/" + remote));
+        record = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!;
+        Assert.Equal("invalid_settings", JsonSerializer.SerializeToElement(record.PushError).GetProperty("code").GetString());
+        using (var direct = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+            Assert.Equal("invalid_settings", (await Json(direct)).GetProperty("code").GetString());
+        Assert.Equal(rewritten, FixtureGit.Ref(harness.Upstream, "refs/heads/" + remote));
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(token);
+            await using var restore = new NpgsqlCommand(
+                "UPDATE project_upstreams SET default_branch='main', branch_prefix='harness/demo-project/' WHERE project_id=@project", connection);
+            restore.Parameters.AddWithValue("project", harness.ProjectId);
+            await restore.ExecuteNonQueryAsync(token);
+        }
+
         // Someone pushed to the branch on GitHub: Harness never overwrites it.
         var foreign = FixtureGit.Commit(harness.Upstream, rewritten, "foreign", "Update branch");
         FixtureGit.Run(harness.Upstream, "update-ref", "refs/heads/" + remote, foreign);
@@ -387,6 +422,34 @@ public sealed class UpstreamPostgreSqlTests
         await ConfigureWithToken(harness, revision, autoUpdate: false);
         Assert.Equal(UpstreamQueueStatus.AutoUpdateDisabled,
             await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, other, next, false, token));
+    }
+
+    [PostgreSqlFact]
+    public async Task AQueuedPushIsNotSentToAPullRequestMergedOrClosedSinceTheLastPoll()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        await ConfigureWithToken(harness);
+        foreach (var merge in new[] { true, false })
+        {
+            var slug = merge ? "merged-work" : "closed-work";
+            var remote = "harness/demo-project/" + slug;
+            var (conversation, tip) = await StartBranchAsync(harness, slug);
+            using (var opened = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+                Assert.Equal(HttpStatusCode.OK, opened.StatusCode);
+            var number = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!.Number!.Value;
+            if (merge) harness.Api.SquashMerge(number);
+            else harness.Api.Close(number);
+            // A turn commit queued before the worker noticed: read first, never pushed.
+            var late = FixtureGit.Commit(harness.ProjectRepository, tip, "late", "Agent: late");
+            Assert.Equal(UpstreamQueueStatus.Queued,
+                await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, conversation, late, false, token));
+            await harness.Service.RunDueWorkAsync(16, token);
+            Assert.Equal(tip, FixtureGit.Ref(harness.Upstream, "refs/heads/" + remote));
+            var record = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!;
+            Assert.Equal(merge ? "merged" : "closed", record.State);
+            Assert.Null(record.PushError);
+        }
     }
 
     [PostgreSqlFact]

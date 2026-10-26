@@ -305,6 +305,41 @@ public sealed class ChannelCodingBindingPostgreSqlTests
             Assert.Equal("control", Assert.Single(native, command => command.Name == name).Kind);
     }
 
+    [Fact]
+    public void AChangeSummaryThatDoesNotFitTheReplyIsLeftOutWithItsDiff()
+    {
+        var fits = ChannelOutboxStore.WithChanges(new("Done.", null), "Changed 1 file(s).");
+        Assert.Equal("Done.\n\nChanged 1 file(s).", fits?.Content);
+        // The caller then drops the generated diff too (it never travels without its summary).
+        Assert.Null(ChannelOutboxStore.WithChanges(new(new string('a', ChannelOutboxStore.MaxOutboxContentCharacters), null),
+            "Changed 1 file(s)."));
+    }
+
+    [PostgreSqlFact]
+    public async Task TheFirstMessageWithAnAttachmentCreatesThePendingWorktreeForItsInbox()
+    {
+        SkipWithoutGit();
+        await using var fixture = await StartAsync("coding-binding-attachment");
+        var agent = await CreateAgentAsync(fixture.Client);
+        var project = await CreateProjectAsync(fixture, agent, "Crashes");
+        var text = await CreateBindingAsync(fixture, Binding(fixture, agent, "Crash chat", "text", "single", project));
+        var conversation = text.GetProperty("conversationId").GetGuid();
+        var address = new ChannelNativeAddress("server", "text", null);
+        var envelope = Message("attach-1", "allowed", "Why does this crash?", address) with
+        {
+            Attachments = [new ChannelAttachmentReference("native-log", "crash.log", "file", "text/plain",
+                CodingChannelPlugin.AttachmentBytes.Length, address)]
+        };
+        var receipt = await ProcessAsync(fixture, fixture.Worker(), envelope);
+        Assert.Equal("admitted", await ScalarAsync<string>("SELECT status FROM channel_inbound_events WHERE id=@id", receipt.Id));
+        var branch = (await fixture.Service.Store.GetBranchAsync(fixture.Owner.Id, conversation, Token))!;
+        Assert.Equal("present", branch.WorktreeState);
+        var path = await ScalarAsync<string>("SELECT workspace_relative_path FROM message_attachments WHERE source_channel_event_id=@id",
+            receipt.Id);
+        Assert.Equal(CodingChannelPlugin.AttachmentBytes,
+            await File.ReadAllBytesAsync(Path.Combine(fixture.Service.Worktree(branch).ServerPath, path), Token));
+    }
+
     [PostgreSqlFact]
     public async Task ProjectBindingApiValidatesTheProjectAndBoundProjectsCannotBeDeleted()
     {
@@ -425,6 +460,11 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         // The final reply waits for the turn commit instead of being sent without its summary.
         Assert.False(await fixture.Outbox.PrepareNextPresentationAsync(Token));
         Assert.Null(await fixture.Outbox.ClaimAsync(Token));
+        // While held it wakes no outbox pass (the worker would otherwise spin until the settlement).
+        var outboxWake = fixture.Factory.Services.GetRequiredService<ChannelTransportWakeSignal>();
+        while (await outboxWake.WaitAsync(TimeSpan.Zero, Token)) { }
+        await fixture.Outbox.ProjectResponsesAsync(Token);
+        Assert.False(await outboxWake.WaitAsync(TimeSpan.Zero, Token));
         await hooks.CommitTurnAsync(Claim(first.Run), Token);
         Assert.True(await ScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM coding_turn_settlements WHERE run_id=@id)", first.Run));
         var commit = await ScalarAsync<string>("SELECT commit_sha FROM coding_checkpoints WHERE run_id=@id AND kind='turn'", first.Run);
@@ -513,14 +553,19 @@ public sealed class ChannelCodingBindingPostgreSqlTests
     }
 
     private sealed class CodingChannelPlugin : IChannelPlugin, IChannelInboundTextCapability,
-        IChannelInboundGroupMessagesCapability, IChannelInboundThreadsCapability
+        IChannelInboundGroupMessagesCapability, IChannelInboundThreadsCapability, IChannelInboundAttachmentsCapability
     {
         internal const string Type = "test-coding-channel";
+        internal static readonly byte[] AttachmentBytes = "crash log\n"u8.ToArray();
+
+        public Task DownloadAsync(ChannelAccountContext account, ChannelAttachmentReference attachment, Stream destination,
+            CancellationToken cancellationToken) => destination.WriteAsync(AttachmentBytes, cancellationToken).AsTask();
 
         public ChannelPluginDescriptor Descriptor { get; } = new(
             Type,
             "Test coding channel",
-            ChannelCapabilities.InboundText | ChannelCapabilities.InboundGroupMessages | ChannelCapabilities.InboundThreads,
+            ChannelCapabilities.InboundText | ChannelCapabilities.InboundGroupMessages | ChannelCapabilities.InboundThreads
+            | ChannelCapabilities.InboundAttachments,
             [],
             ChannelBindingPresentationDescriptor.Generic with
             {

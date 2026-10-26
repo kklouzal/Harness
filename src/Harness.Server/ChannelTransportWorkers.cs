@@ -1196,6 +1196,7 @@ internal sealed class ChannelOutboxStore(
     internal const long MaxGeneratedDeliveryBytes = 25 * 1024 * 1024;
 
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
+    private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
 
     internal async Task EnqueueResponseAsync(
         Guid eventId,
@@ -1233,59 +1234,9 @@ internal sealed class ChannelOutboxStore(
     // projected assistant rows.
     internal async Task ProjectResponsesAsync(CancellationToken cancellationToken)
     {
-        const string sql = """
-            WITH checkpoint AS (
-                SELECT started_at
-                FROM channel_projection_checkpoints
-                WHERE projection='assistant_messages_v1'
-            ), inserted AS (
-                INSERT INTO channel_outbox (
-                    id, owner_user_id, account_id, source_event_id, source_run_id,
-                    source_message_id, source_run_sequence,
-                    conversation_kind,
-                    native_scope_id, native_conversation_id, native_thread_id,
-                    native_target_user_id, native_group_id, content,
-                    presentation_pending, available_at, created_at)
-                SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
-                       NULL, NULL,
-                       e.conversation_kind, e.native_scope_id, e.native_conversation_id,
-                       e.native_thread_id,
-                       CASE WHEN e.conversation_kind='direct'
-                            THEN e.native_user_id ELSE NULL END,
-                       e.native_group_id, 'Harness could not complete that request.',
-                       true, COALESCE(r.completed_at, r.created_at),
-                       COALESCE(r.completed_at, r.created_at)
-                FROM runs r
-                INNER JOIN channel_inbound_events e
-                  ON e.id=r.channel_origin_event_id
-                 AND e.owner_user_id=r.owner_user_id
-                CROSS JOIN checkpoint c
-                WHERE e.status='admitted' AND e.kind='message'
-                  AND e.channel_mode='text' AND r.status='failed'
-                  AND COALESCE(r.completed_at, r.created_at) >= c.started_at
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM channel_outbox existing
-                      WHERE existing.source_run_id=r.id
-                        AND existing.source_run_sequence IS NULL
-                  )
-                ON CONFLICT DO NOTHING
-                RETURNING 1
-            )
-            SELECT EXISTS (SELECT 1 FROM inserted), EXISTS (
-                SELECT 1
-                FROM channel_outbox o
-                INNER JOIN channel_accounts a
-                  ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
-                WHERE o.status='queued' AND o.presentation_pending
-                  AND o.available_at <= clock_timestamp()
-                  AND a.enabled
-                  AND a.authentication_state IN ('not_required','authenticated')
-            );
-            """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var command = new NpgsqlCommand(_projectResponsesSql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (await reader.ReadAsync(cancellationToken)
             && (reader.GetBoolean(0) || reader.GetBoolean(1)))
@@ -1326,7 +1277,10 @@ internal sealed class ChannelOutboxStore(
         var changes = IsFinalReply(source) && turnChanges is not null
             ? await ReadTurnChangesAsync(turnChanges, source, cancellationToken)
             : null;
-        if (changes is not null) projection = WithChanges(projection, changes.Summary);
+        // A summary that does not fit the reply is left out, and so is its diff: the diff is never
+        // sent without the summary that introduces it.
+        if (changes is not null && WithChanges(projection, changes.Summary) is { } withChanges) projection = withChanges;
+        else changes = null;
         const string updateSql = """
             UPDATE channel_outbox
             SET content=@content, presentation=@presentation,
@@ -1399,14 +1353,15 @@ internal sealed class ChannelOutboxStore(
 
     // The outbox content bound (channel_outbox.content); a reply already at it keeps its text
     // unchanged rather than failing every presentation attempt.
-    private const int MaxOutboxContentCharacters = 1_048_576;
+    internal const int MaxOutboxContentCharacters = 1_048_576;
 
-    private static ChannelPresentationProjection WithChanges(
+    /// <summary>The reply with the change summary appended, or null when it would exceed the outbox content bound.</summary>
+    internal static ChannelPresentationProjection? WithChanges(
         ChannelPresentationProjection projection,
         string summary)
     {
         var content = projection.Content.TrimEnd() + "\n\n" + summary;
-        if (content.Length > MaxOutboxContentCharacters) return projection;
+        if (content.Length > MaxOutboxContentCharacters) return null;
         if (projection.Presentation is not { } presentation
             || presentation.Sections.Count >= ChannelPresentationContract.MaxSections
             || summary.Length > ChannelPresentationContract.MaxSectionContentCharacters)
@@ -1417,6 +1372,76 @@ internal sealed class ChannelOutboxStore(
                 new(ChannelPresentationSectionKind.Detail, "Changes", summary)]
         });
     }
+
+    private static string BuildProjectResponsesSql(IChannelTurnChangeSource? turnChanges) => $$"""
+            WITH checkpoint AS (
+                SELECT started_at
+                FROM channel_projection_checkpoints
+                WHERE projection='assistant_messages_v1'
+            ), inserted AS (
+                INSERT INTO channel_outbox (
+                    id, owner_user_id, account_id, source_event_id, source_run_id,
+                    source_message_id, source_run_sequence,
+                    conversation_kind,
+                    native_scope_id, native_conversation_id, native_thread_id,
+                    native_target_user_id, native_group_id, content,
+                    presentation_pending, available_at, created_at)
+                SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.id, r.id,
+                       NULL, NULL,
+                       e.conversation_kind, e.native_scope_id, e.native_conversation_id,
+                       e.native_thread_id,
+                       CASE WHEN e.conversation_kind='direct'
+                            THEN e.native_user_id ELSE NULL END,
+                       e.native_group_id, 'Harness could not complete that request.',
+                       true, COALESCE(r.completed_at, r.created_at),
+                       COALESCE(r.completed_at, r.created_at)
+                FROM runs r
+                INNER JOIN channel_inbound_events e
+                  ON e.id=r.channel_origin_event_id
+                 AND e.owner_user_id=r.owner_user_id
+                CROSS JOIN checkpoint c
+                WHERE e.status='admitted' AND e.kind='message'
+                  AND e.channel_mode='text' AND r.status='failed'
+                  AND COALESCE(r.completed_at, r.created_at) >= c.started_at
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM channel_outbox existing
+                      WHERE existing.source_run_id=r.id
+                        AND existing.source_run_sequence IS NULL
+                  )
+                ON CONFLICT DO NOTHING
+                RETURNING 1
+            )
+            SELECT EXISTS (SELECT 1 FROM inserted), EXISTS (
+                SELECT 1
+                FROM channel_outbox o
+                INNER JOIN channel_accounts a
+                  ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
+                INNER JOIN channel_inbound_events e ON e.id=o.source_event_id
+                LEFT JOIN runs r
+                  ON r.id=o.source_run_id AND r.owner_user_id=e.owner_user_id
+                WHERE o.status='queued' AND o.presentation_pending
+                  AND o.available_at <= clock_timestamp()
+                  AND a.enabled
+                  AND a.authentication_state IN ('not_required','authenticated')
+                  -- A held final reply wakes nothing until it is released (no busy loop).
+                  AND NOT {{HeldFinalReplySql(turnChanges)}}
+            );
+            """;
+
+    // A queued reply (o, its event e, its run r) that is its run's final reply while the turn-change
+    // source still awaits the run's settlement (bounded by that source).
+    private static string HeldFinalReplySql(IChannelTurnChangeSource? turnChanges) => $$"""
+        (o.source_run_id IS NOT NULL AND e.kind='message'
+            AND (o.source_run_sequence IS NULL
+                 OR r.status='succeeded' AND NOT EXISTS (
+                     SELECT 1 FROM messages later
+                     WHERE later.run_id=o.source_run_id
+                       AND later.owner_user_id=o.owner_user_id
+                       AND later.role='assistant'
+                       AND later.run_sequence > o.source_run_sequence))
+            AND {{turnChanges?.AwaitingSql("r") ?? "FALSE"}})
+        """;
 
     // The turn-change source contributes its bounded wait predicate.
     private static string BuildPresentationSelectSql(IChannelTurnChangeSource? turnChanges) => $$"""
@@ -1449,15 +1474,7 @@ internal sealed class ChannelOutboxStore(
               AND a.authentication_state IN ('not_required', 'authenticated')
               -- A run's final reply waits (bounded) until the run's changes are recorded,
               -- holding later replies of its route behind it.
-              AND NOT (o.source_run_id IS NOT NULL AND e.kind='message'
-                  AND (o.source_run_sequence IS NULL
-                       OR r.status='succeeded' AND NOT EXISTS (
-                           SELECT 1 FROM messages later
-                           WHERE later.run_id=o.source_run_id
-                             AND later.owner_user_id=o.owner_user_id
-                             AND later.role='assistant'
-                             AND later.run_sequence > o.source_run_sequence))
-                  AND {{turnChanges?.AwaitingSql("r") ?? "FALSE"}})
+              AND NOT {{HeldFinalReplySql(turnChanges)}}
               AND NOT EXISTS (
                   SELECT 1
                   FROM channel_outbox earlier
@@ -2041,7 +2058,7 @@ internal sealed class ChannelOutboxStore(
         bool AttachDiff,
         Guid? SourceMessageId);
 
-    private sealed record ChannelPresentationProjection(
+    internal sealed record ChannelPresentationProjection(
         string Content,
         ChannelMessagePresentation? Presentation);
 

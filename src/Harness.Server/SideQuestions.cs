@@ -216,16 +216,18 @@ internal sealed class SideQuestionService(
         $"The side answer took longer than {Deadline.TotalSeconds:N0} seconds and was stopped.", cause);
 
     // A side question reads the context the next turn would see; while a turn is queued or running
-    // (or a compaction is pending) that context is changing and the run owns the provider lane.
+    // (or a compaction or files-and-conversation rewind is pending) that context is changing and
+    // the run owns the provider lane.
     private async Task RefuseBusyAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($"""
             SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @conversation AND owner_user_id = @owner
                        AND status IN ('queued', 'running')),
                    EXISTS(SELECT 1 FROM conversation_compactions WHERE conversation_id = @conversation
-                       AND owner_user_id = @owner AND status = 'pending');
+                       AND owner_user_id = @owner AND status = 'pending'),
+                   {CodingStore.PendingRewindSql("@conversation")};
             """, connection);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", ownerUserId);
@@ -237,6 +239,10 @@ internal sealed class SideQuestionService(
         if (reader.GetBoolean(1))
             throw new SideQuestionException("side_question_busy",
                 "The conversation is being compacted. Ask the side question when that finishes.");
+        // The next turn applies the pending rewind's mask; its projection is not built here.
+        if (reader.GetBoolean(2))
+            throw new SideQuestionException("side_question_busy",
+                "A rewind of this conversation is pending: send the next message (which applies it) or redo it, then ask.");
     }
 
     private async Task<Guid> BeginAsync(Guid ownerUserId, Guid conversationId, ProviderConfig provider, CommandSurface surface,

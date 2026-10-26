@@ -79,6 +79,15 @@ internal static class UpstreamApi
 
     private static UpstreamSettingsUpdate ParseSettings(JsonElement value)
     {
+        try { return ParseSettingsFields(value); }
+        catch (Exception failure) when (failure is InvalidOperationException or FormatException or KeyNotFoundException)
+        {
+            throw InvalidShape();
+        }
+    }
+
+    private static UpstreamSettingsUpdate ParseSettingsFields(JsonElement value)
+    {
         var fields = Fields(value, ["expectedRevision", "url", "defaultBranch", "branchPrefix", "autoUpdatePullRequests",
             "fetchIntervalSeconds", "credentialAction", "token"]);
         if (!fields.Contains("url") || !fields.Contains("autoUpdatePullRequests") || !fields.Contains("fetchIntervalSeconds"))
@@ -108,15 +117,12 @@ internal static class UpstreamApi
             return Results.Json(new { error = failure.Message, code = failure.Code, retryAt = failure.RetryAt },
                 statusCode: Status(failure.Code));
         }
-        catch (Exception failure) when (failure is JsonException or InvalidOperationException or FormatException or KeyNotFoundException)
-        {
-            return Results.BadRequest(new
-            {
-                error = "The request must be one bounded JSON object with the documented fields and types. No credential is returned.",
-                code = "invalid_request"
-            });
-        }
     }
+
+    // Only the body's shape maps to invalid_request: the same exception types from the service are
+    // defects and propagate as server errors instead of being reported as the caller's mistake.
+    private static UpstreamException InvalidShape() =>
+        Invalid("The request must be one bounded JSON object with the documented fields and types. No credential is returned.");
 
     internal static int Status(string code) => code switch
     {
@@ -139,7 +145,8 @@ internal static class UpstreamApi
         if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit) limit.MaxRequestBodySize = MaximumBodyBytes;
         await using var bounded = new BoundedReadStream(context.Request.Body, MaximumBodyBytes,
             () => Invalid("The request body exceeds 16 KiB."), leaveOpen: true);
-        return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 3 }, token);
+        try { return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 3 }, token); }
+        catch (JsonException) { throw InvalidShape(); }
     }
 
     private static HashSet<string> Fields(JsonElement value, string[] allowed)

@@ -176,6 +176,37 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         }
     }
 
+    [PostgreSqlFact]
+    public async Task ARewindAppliedWhileCompactionMeasuresRefusesItBeforeSummarization()
+    {
+        var f = await RewindHistory.CreateAsync("rewind-compaction-race");
+        try
+        {
+            var provider = Assert.IsType<ProviderConfig>(
+                await new ProviderRegistryStore(f.Configuration).GetDefaultChatAsync(f.Owner, f.Token));
+            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000);
+            var applied = 0;
+            // Between the compaction's load and its pending row: a turn admission applies a rewind.
+            plugin.BeforePromptCount = _ =>
+            {
+                if (Interlocked.Exchange(ref applied, 1) == 0)
+                    Task.Run(() => f.ApplyAsync(new(Guid.NewGuid(), f.R1, 2))).WaitAsync(TimeSpan.FromSeconds(30)).GetAwaiter().GetResult();
+            };
+            var adapters = new ProviderAdapterCatalog([plugin]);
+            var policy = new CompactionPolicySettings(70, 10, 16);
+            var registry = new ProviderRegistryStore(f.Configuration);
+            var summary = new ProviderCompactionService(policy, registry, new CurrentIdentity(new(f.Owner, "Rewind owner")), adapters);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var outcome = await new ConversationCompactionMaintenance(f.Configuration, policy,
+                new StaticRuntimeSettingsAccessor(16), adapters, summary, broadcaster,
+                NullLogger<ConversationCompactionMaintenance>.Instance).CompactOrdinaryAsync(f.Owner, f.Conversation, provider, f.Token);
+            Assert.Equal(1, applied);
+            Assert.NotEqual("compacted", outcome.Status);
+            Assert.Empty(plugin.CompletionSources);
+        }
+        finally { await f.DisposeAsync(); }
+    }
+
     [PostgreSqlTheory]
     [InlineData("none")]
     [InlineData("before")]

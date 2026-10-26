@@ -182,7 +182,24 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         foreach (var branch in await Store.ListBranchesAsync(projectId, includeRetired: false, cancellationToken))
         {
             if (branch.Status is not ("abandoned" or "merged") || branch.WorktreeState == "removed") continue;
-            if (await HasUnsettledJobsAsync(branch.ConversationId, cancellationToken)) continue;
+            // A merged conversation still exists and can still take turns until its worktree is
+            // gone. Under the conversation row lock that turn and terminal admission take, the
+            // worktree is removed only while nothing works in it (turn, background command,
+            // subagent, terminal, or a run whose settlement and turn commit are still pending), so
+            // no uncommitted work is deleted under a running turn; a later turn is refused cleanly.
+            await using var connection = await Store.OpenAsync(cancellationToken);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await using (var idle = new NpgsqlCommand($"""
+                SELECT 1 FROM conversations WHERE id = @conversation FOR UPDATE;
+                SELECT {CodingStore.ActiveWorkSql("@conversation")};
+                """, connection, transaction))
+            {
+                idle.Parameters.AddWithValue("conversation", branch.ConversationId);
+                await using var reader = await idle.ExecuteReaderAsync(cancellationToken);
+                await reader.NextResultAsync(cancellationToken);
+                await reader.ReadAsync(cancellationToken);
+                if (reader.GetBoolean(0) || service.IsSettling(branch.ConversationId)) continue;
+            }
             var tip = await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}", cancellationToken);
             await Engine.RemoveWorktreeAsync(project, branch.ConversationId, cancellationToken);
             if (tip is not null)
@@ -191,6 +208,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
                 await Engine.RunAsync(project, ["update-ref", "-d", $"refs/heads/{branch.BranchName}", tip], token: cancellationToken);
             }
             await Store.SetWorktreeStateAsync(branch.ConversationId, "removed", null, cancellationToken);
+            await transaction.CommitAsync(cancellationToken);
             removed++;
         }
         // Directories under worktrees/ that no branch record owns (an interrupted creation or import).
@@ -377,17 +395,6 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         command.Parameters.AddWithValue("project", projectId);
         return await command.ExecuteScalarAsync(cancellationToken) as Guid?
                ?? throw new KeyNotFoundException("Project was not found.");
-    }
-
-    private async Task<bool> HasUnsettledJobsAsync(Guid conversationId, CancellationToken cancellationToken)
-    {
-        await using var connection = await Store.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            SELECT EXISTS(SELECT 1 FROM exec_jobs WHERE conversation_id = @conversation
-                AND (status IN ('queued', 'running') OR (started_at IS NOT NULL AND process_settled_at IS NULL)));
-            """, connection);
-        command.Parameters.AddWithValue("conversation", conversationId);
-        return await command.ExecuteScalarAsync(cancellationToken) is true;
     }
 
     private async Task<DateTime> StatusChangedAtAsync(Guid conversationId, CancellationToken cancellationToken)

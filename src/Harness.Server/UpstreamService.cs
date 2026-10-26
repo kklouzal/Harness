@@ -113,7 +113,7 @@ internal sealed class UpstreamService(
     {
         "remote_branch_diverged", "remote_branch_changed", "credentials_rejected", "permission_missing",
         "repository_not_found", "repository_moved", "push_rejected", "credential_missing", "credential_unreadable",
-        "credential_key_changed", "repository_alternates", "repository_unavailable", "project_offline"
+        "credential_key_changed", "repository_alternates", "repository_unavailable", "project_offline", "invalid_settings"
     };
 
     // ---- Settings ----
@@ -452,6 +452,12 @@ internal sealed class UpstreamService(
     private async Task<UpstreamPushResult> PushAsync(UpstreamProjectRecord project, UpstreamSettings upstream, string token,
         UpstreamPullRequestRecord record, string tip, bool rewritten, CancellationToken cancellationToken)
     {
+        // A record keeps the branch name it was first pushed under, also after a prefix change.
+        // Harness never writes the default branch, so settings that later made that name the
+        // default branch refuse the push (never a plain or force-with-lease push to it).
+        if (string.Equals(record.RemoteBranch, upstream.DefaultBranch, StringComparison.Ordinal))
+            throw new UpstreamException("invalid_settings",
+                $"This conversation's branch {record.RemoteBranch} is now the upstream's default branch, which Harness never pushes. Change the default branch setting back.");
         var repository = await git.OpenRepositoryAsync(project.ProjectId, cancellationToken);
         var recorded = record.PushedCommit;
         var result = await git.PushAsync(repository, upstream.Repository, token, tip, record.RemoteBranch,
@@ -460,7 +466,9 @@ internal sealed class UpstreamService(
             result = await git.PushAsync(repository, upstream.Repository, token, tip, record.RemoteBranch, recorded, cancellationToken);
         if (result.Succeeded)
         {
-            await store.RecordPushAsync(record.ConversationId, tip, result.Outcome == UpstreamPushOutcome.Forced, cancellationToken);
+            // The push landed: record it whatever the caller does, or a later rewrite would lease a
+            // stale commit and be refused for good (remote_branch_changed).
+            await store.RecordPushAsync(record.ConversationId, tip, result.Outcome == UpstreamPushOutcome.Forced, CancellationToken.None);
             return result;
         }
         throw result.Outcome == UpstreamPushOutcome.RejectedStale || recorded is not null
@@ -562,26 +570,43 @@ internal sealed class UpstreamService(
         }
         if (record is { State: "open", PendingCommit: { } pending } && record.NextPushAt <= now.UtcDateTime)
         {
+            GitHubPullRequest? pull = null;
+            var pushed = false;
             try
             {
-                await PushAsync(project, upstream, token, record, pending, record.PendingRewritten, cancellationToken);
-                if (await directory.FindConversationBranchAsync(lease.OwnerUserId, record.ConversationId, cancellationToken) is { } branch
-                    && record.Number is { } number)
+                if (record.Number is { } number)
                 {
-                    var read = await github.GetPullRequestAsync(upstream.Repository, token, number, null, cancellationToken);
-                    if (read.PullRequest is { } pull)
+                    // Read first, as the interactive open does: a pull request merged or closed since
+                    // the last poll receives no further push (that could recreate a deleted head branch).
+                    pull = (await github.GetPullRequestAsync(upstream.Repository, token, number, null, cancellationToken)).PullRequest;
+                    if (pull is not null && pull is not { State: "open", Merged: false })
                     {
-                        if (pull is { State: "open", Merged: false })
-                            pull = await RefreshBodyAsync(upstream, token, pull, branch, record.LinkUrl, cancellationToken);
                         await store.RecordPullRequestAsync(record.ConversationId, pull, null, null, NextPoll(pull), cancellationToken);
+                        if (pull.Merged && await store.GetPullRequestAsync(lease.OwnerUserId, lease.Key, cancellationToken) is { } mergedRecord)
+                            await SettleMergeAsync(project, upstream, mergedRecord, cancellationToken);
+                        return;
                     }
                 }
+                await PushAsync(project, upstream, token, record, pending, record.PendingRewritten, cancellationToken);
+                pushed = true;
             }
             catch (UpstreamException failure)
             {
                 await store.RecordPushFailureAsync(record.ConversationId, failure.Code, failure.Message,
                     PermanentPushFailures.Contains(failure.Code) ? null : failure.RetryAt ?? now.Add(FailureBackoff), cancellationToken);
             }
+            // The push landed: a failed summary refresh is a poll error, not a push error.
+            if (pushed && pull is not null)
+                try
+                {
+                    if (await directory.FindConversationBranchAsync(lease.OwnerUserId, record.ConversationId, cancellationToken) is { } branch)
+                        pull = await RefreshBodyAsync(upstream, token, pull, branch, record.LinkUrl, cancellationToken);
+                    await store.RecordPullRequestAsync(record.ConversationId, pull, null, null, NextPoll(pull), cancellationToken);
+                }
+                catch (UpstreamException failure)
+                {
+                    await RecordWorkFailureAsync(record, failure, clock.GetUtcNow(), cancellationToken);
+                }
             record = await store.GetPullRequestAsync(lease.OwnerUserId, lease.Key, cancellationToken) ?? record;
         }
         if (record is { State: "open", Number: { } prNumber } && record.NextPollAt <= clock.GetUtcNow().UtcDateTime)
@@ -764,8 +789,9 @@ internal sealed class UpstreamService(
     /// <summary>
     /// The pull-request body: a Harness-owned region between markers with the conversation link and
     /// turn summaries. With an existing body, only that region is replaced (or the body is returned
-    /// unchanged when the reviewer removed the markers). Mentions and comment markers are neutralized
-    /// so conversation text cannot notify GitHub users or close the region.
+    /// unchanged when the reviewer removed the markers). Mentions, issue references and comment markers
+    /// are neutralized so conversation text cannot notify GitHub users, reference or close issues, or
+    /// close the region.
     /// </summary>
     internal static string Body(UpstreamBranchRecord branch, string? link, string? existing)
     {
@@ -800,6 +826,9 @@ internal sealed class UpstreamService(
     private static string Neutralize(string text) =>
         new string(text.Select(c => char.IsControl(c) ? ' ' : c).ToArray())
             .Replace("@", "@​", StringComparison.Ordinal)
+            // Issue references (#12, owner/repo#12) would cross-reference other issues and, after a
+            // closing keyword ("fixes #12"), close them when the pull request merges.
+            .Replace("#", "#​", StringComparison.Ordinal)
             .Replace("<!--", "<!​--", StringComparison.Ordinal)
             .Replace("-->", "--​>", StringComparison.Ordinal);
 

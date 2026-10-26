@@ -378,6 +378,8 @@ internal sealed class ConversationCompactionMaintenance(
                 pendingId.Value,
                 ownerUserId,
                 conversationId,
+                loaded.ScopeId,
+                loaded.EvidenceEpoch,
                 loaded.ActiveCompaction?.Id,
                 triggerRunId,
                 cutoffGroup,
@@ -794,6 +796,8 @@ internal sealed class ConversationCompactionMaintenance(
         Guid id,
         Guid ownerUserId,
         Guid conversationId,
+        Guid scopeId,
+        long loadedEvidenceEpoch,
         Guid? parentId,
         Guid? triggerRunId,
         ConversationHistoryGroup cutoff,
@@ -837,6 +841,24 @@ internal sealed class ConversationCompactionMaintenance(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // Under the conversation lock turn admission takes: once this row is pending, admission
+        // refuses, so no rewind or edit can hide the loaded source while it is summarized. One
+        // applied since the load (a new evidence epoch) refuses the compaction before any provider
+        // sees the now-hidden content; CompleteAsync's fence alone would only reject the result.
+        await using (var fence = new NpgsqlCommand("""
+            SELECT 1 FROM conversations WHERE id = @conversation AND owner_user_id = @owner FOR UPDATE;
+            SELECT evidence_epoch FROM execution_scopes WHERE id = @scope AND owner_user_id = @owner;
+            """, connection, transaction))
+        {
+            fence.Parameters.AddWithValue("conversation", conversationId);
+            fence.Parameters.AddWithValue("owner", ownerUserId);
+            fence.Parameters.AddWithValue("scope", scopeId);
+            await using var reader = await fence.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) throw new CompactionContextChangedException();
+            await reader.NextResultAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken) || reader.GetInt64(0) != loadedEvidenceEpoch)
+                throw new CompactionContextChangedException();
+        }
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", ownerUserId);
