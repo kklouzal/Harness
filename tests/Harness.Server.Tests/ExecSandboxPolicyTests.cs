@@ -116,6 +116,30 @@ public sealed class ExecSandboxPolicyTests : IDisposable
     }
 
     [Fact]
+    public void PlanPreparationBreaksHardLinksFromWritableRuntimeDirectoriesToTrackedFiles()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Hard-link breaking uses statx link counts on Linux.");
+        _layout.CreateGitLayout();
+        var tracked = Path.Combine(_layout.Worktree, "main.c");
+        File.WriteAllText(tracked, "original\n");
+        Directory.CreateDirectory(Path.Combine(_layout.Worktree, ".home"));
+        var planted = Path.Combine(_layout.Worktree, ".home", "link");
+        // A hard link planted in Build mode, where both ends are writable.
+        Assert.Equal(0, link(tracked, planted));
+
+        ExecSandboxRoots.Prepare(_layout.Workspaces, _layout.Descriptor(CodingMode.Plan));
+
+        // The writable copy is now a private inode: a plan-mode write to it cannot reach the
+        // read-only tracked file, and its content was preserved.
+        Assert.Equal("original\n", File.ReadAllText(planted));
+        File.WriteAllText(planted, "evil\n");
+        Assert.Equal("original\n", File.ReadAllText(tracked));
+    }
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "link", SetLastError = true)]
+    private static extern int link(string existing, string created);
+
+    [Fact]
     public void PreparationFailsClosedOnMissingOrLinkedLayout()
     {
         var descriptor = _layout.Descriptor(CodingMode.Plan);

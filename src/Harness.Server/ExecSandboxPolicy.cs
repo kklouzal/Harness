@@ -191,8 +191,16 @@ internal static class ExecSandboxRoots
                 EnsureChain(tree, directory);
             rules.Add(new(worktree, plan ? ExecSandboxAccess.ReadExecute : ExecSandboxAccess.ReadWrite));
             if (plan)
+            {
+                // A plan-writable file that is a hard link to a tracked worktree or git file
+                // would let a plan-mode write reach it (Landlock authorizes by path, not inode),
+                // defeating the read-only worktree. Break such links before the policy grants
+                // write; the switch to plan already cancelled this conversation's Build processes.
+                foreach (var directory in PlanWritableDirectories)
+                    BreakSharedHardLinks(tree, directory);
                 rules.AddRange(PlanWritableDirectories.Select(directory =>
                     new ExecSandboxRule(Path.Combine([worktree, .. directory]), ExecSandboxAccess.ReadWrite)));
+            }
 
             rules.Add(new(repository, ExecSandboxAccess.ReadOnly));
             if (!plan)
@@ -247,6 +255,29 @@ internal static class ExecSandboxRoots
         }
         return new(root, projectPath, new([new(projectPath, ExecSandboxAccess.ReadWrite)], []),
             Path.Combine(projectPath, ExecutionRootLayout.RepositoryDirectory), null, null);
+    }
+
+    // Walks to the parent of a plan-writable chain on owned descriptors and makes its leaf
+    // tree private (no hard links shared outside it). Bounds match the file tools' scan budget.
+    private static void BreakSharedHardLinks(WorkspaceFileSystem.DirectoryHandle root, string[] names)
+    {
+        const long maximumEntries = 100_000;
+        const long maximumFileBytes = 256L * 1024 * 1024;
+        var current = root;
+        var owned = new List<WorkspaceFileSystem.DirectoryHandle>();
+        try
+        {
+            foreach (var name in names[..^1])
+            {
+                current = current.OpenExistingDirectory(name);
+                owned.Add(current);
+            }
+            current.BreakSharedHardLinks(names[^1], maximumEntries, maximumFileBytes);
+        }
+        finally
+        {
+            foreach (var handle in owned) handle.Dispose();
+        }
     }
 
     private static void EnsureChain(WorkspaceFileSystem.DirectoryHandle root, string[] names)
