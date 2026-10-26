@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { CompactionSnapshotProtocolError, loadCompactionPage, loadRecentCompactions, loadSuccessfulCompaction, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { CompactionSnapshotProtocolError, liveTailCompactions, loadCompactionPage, loadRecentCompactions, loadSuccessfulCompaction, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import type { ConversationCompaction } from './appTypes.ts'
 import { insertCompactionBoundaries } from './transcript.ts'
 
@@ -207,4 +207,18 @@ test('propagates HTTP failures and aborts without issuing another page', async (
   assert.equal(calls, 1)
   t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'Unavailable' }, { status: 503 }))
   await assert.rejects(loadCompactionPage('conversation-a', null, new AbortController().signal), /Unavailable/)
+})
+
+test('the live tail shows the active run\'s latest success and a failure of no run or of the current run', () => {
+  const forRun = (item: ConversationCompaction, triggerRunId: string | null) => ({ ...item, triggerRunId })
+  const earlier = forRun(compaction(1), 'run-a'), later = forRun(compaction(2), 'run-a'), other = forRun(compaction(3), 'run-b')
+  const successful = [earlier, later, other]
+  assert.deepEqual(liveTailCompactions(successful, successful, 'run-a', 'run-a'), { completedForActiveRun: later, latestFailed: null })
+  assert.deepEqual(liveTailCompactions(successful, successful, null, 'run-a'), { completedForActiveRun: null, latestFailed: null })
+  const failed = forRun(compaction(4, 'failed'), 'run-b')
+  assert.equal(liveTailCompactions([...successful, failed], successful, 'run-b', 'run-b').latestFailed, failed)
+  assert.equal(liveTailCompactions([...successful, failed], successful, null, 'run-b').latestFailed, failed, 'the latest run when none is active')
+  assert.equal(liveTailCompactions([...successful, failed], successful, 'run-c', 'run-c').latestFailed, null, 'another run\'s failure')
+  assert.equal(liveTailCompactions([...successful, forRun(failed, null)], successful, 'run-c', 'run-c').latestFailed?.id, failed.id)
+  assert.equal(liveTailCompactions([failed, later], [later], 'run-b', 'run-b').latestFailed, null, 'only the latest attempt')
 })
