@@ -240,6 +240,8 @@ export type ProjectStorageView = {
   /** The storage endpoint itself could not be read; the share's state is the last known one. */
   error: string | null
   recoveries: number
+  /** A location, a refusal or a failed storage read was observed: until then the share's state is not known at all. */
+  settled: boolean
 }
 
 export type StorageObservation =
@@ -249,18 +251,33 @@ export type StorageObservation =
   | { type: 'read_failed'; message: string }
 
 export function observeStorage(current: ProjectStorageView | undefined, event: StorageObservation): ProjectStorageView {
-  const base: ProjectStorageView = current ?? { state: 'unknown', reason: null, checkedAt: null, checking: false, error: null, recoveries: 0 }
+  const base: ProjectStorageView = current
+    ?? { state: 'unknown', reason: null, checkedAt: null, checking: false, error: null, recoveries: 0, settled: false }
   switch (event.type) {
     case 'checking': return { ...base, checking: true }
     case 'location': {
       const { state, reason, checkedAt } = event.location
       const recovered = current !== undefined && current.state !== 'online' && state === 'online'
-      return { state, reason, checkedAt, checking: false, error: null, recoveries: base.recoveries + (recovered ? 1 : 0) }
+      return { state, reason, checkedAt, checking: false, error: null, recoveries: base.recoveries + (recovered ? 1 : 0), settled: true }
     }
     // A route refused because the share is offline: offline at once, with the refusal as the reason until a read says more.
-    case 'refused': return base.state === 'offline' ? base : { ...base, state: 'offline', reason: event.message }
-    case 'read_failed': return { ...base, checking: false, error: event.message }
+    case 'refused': return base.state === 'offline' ? base : { ...base, state: 'offline', reason: event.message, settled: true }
+    // The endpoint failed: the tree's own routes decide (a 503 marks the share offline).
+    case 'read_failed': return { ...base, checking: false, error: event.message, settled: true }
   }
+}
+
+/**
+ * Why the project's tree (worktree diffs, files, checkpoint diffs, the branch state) must not be read
+ * yet, or null when it may be. A project not yet listed may be on a share; a share is read first
+ * (`settled`), so the first tree read never races the storage read; an offline share is never read.
+ * `remote` is null while the projects list is loading; a failed list leaves it to the server's gate.
+ */
+export function treeWait(remote: boolean | null, storage: ProjectStorageView | null): 'project' | 'share' | 'offline' | null {
+  if (remote === null) return 'project'
+  if (!remote) return null
+  if (storage?.state === 'offline') return 'offline'
+  return storage?.settled ? null : 'share'
 }
 
 export function storageUsage(report: StorageReport): { usedBytes: number | null; ratio: number | null; overQuota: boolean } {

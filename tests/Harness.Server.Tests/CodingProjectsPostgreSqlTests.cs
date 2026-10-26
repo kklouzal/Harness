@@ -676,6 +676,54 @@ public sealed class CodingProjectsPostgreSqlTests
         }
     }
 
+    // A directory larger than the listing bound: the first 1000 listable names in ordinal order,
+    // whatever the enumeration order; special files take no slot; `truncated` set; `omitted`
+    // counts a name that is not UTF-8 even when it sorts beyond the cut.
+    [PostgreSqlFact]
+    public async Task FileBrowserListingsKeepTheFirstNamesOfALargeDirectory()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-file-bound");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        var run = await AdmitTurnAsync(harness, conversation, "Many files");
+        var big = Path.Combine(worktree.ServerPath, "big");
+        Directory.CreateDirectory(big);
+        foreach (var index in Enumerable.Range(0, CodingEndpoints.MaxBrowserEntries + 2).Reverse())
+            await File.WriteAllTextAsync(Path.Combine(big, $"f{index:D4}"), "x", Token);
+        await PythonAsync("open(os.path.join(os.fsencode(sys.argv[1]), b'\\xff'), 'wb').write(b'x')");
+        try
+        {
+            Assert.NotNull(await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token));
+            await FinishRunAsync(harness, run);
+            await PythonAsync("os.mkfifo(os.path.join(sys.argv[1], 'a-fifo'))");
+            var expected = Enumerable.Range(0, CodingEndpoints.MaxBrowserEntries).Select(index => $"f{index:D4}").ToArray();
+            foreach (var at in new[] { $"ref=worktree&conversationId={conversation}", $"ref={Uri.EscapeDataString(branch.BranchName)}" })
+            {
+                var listing = await GetJsonAsync(harness, $"/api/projects/{project}/files?path=big&{at}");
+                Assert.True(listing.GetProperty("truncated").GetBoolean(), at);
+                Assert.Equal(1, listing.GetProperty("omitted").GetInt32());
+                Assert.Equal(expected, listing.GetProperty("entries").EnumerateArray().Select(entry => entry.GetProperty("name").GetString()!));
+            }
+        }
+        finally
+        {
+            await PythonAsync("os.remove(os.path.join(os.fsencode(sys.argv[1]), b'\\xff'))");
+        }
+
+        async Task PythonAsync(string statement)
+        {
+            using var python = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("python3")
+            {
+                ArgumentList = { "-c", "import os,sys; " + statement, big }
+            })!;
+            await python.WaitForExitAsync(Token);
+            Assert.Equal(0, python.ExitCode);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task TurnCommitsRewindsAcrossThemAndRedoRestoresFilesAndBranch()
     {

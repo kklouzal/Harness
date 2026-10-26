@@ -202,13 +202,15 @@ export type CodingStorageReporter = {
  * actions. Every read and action belongs to one conversation: switching aborts reads and ignores
  * late results.
  */
-export function useCodingConversation({ conversationId, agentId, snapshot, upstream, storageRecoveries, storage }: {
+export function useCodingConversation({ conversationId, agentId, snapshot, upstream, storageRecoveries, storage, treeReadable }: {
   conversationId: string | null
   agentId: string | null
   snapshot: CodingSnapshot | null
   upstream: UpstreamView | null
   storageRecoveries: number
   storage: CodingStorageReporter
+  /** False while the project's tree may not be read (codingModel `treeWait`): the branch state is read once it may. */
+  treeReadable: boolean
 }) {
   const storageRef = useRef(storage)
   storageRef.current = storage
@@ -247,7 +249,7 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   }
 
   useEffect(() => {
-    if (!conversationId || snapshotKey === null) return
+    if (!conversationId || snapshotKey === null || !treeReadable) return
     const controller = new AbortController()
     // Snapshot frames arrive in bursts while a run works; one read follows the burst.
     const timer = window.setTimeout(() => {
@@ -267,7 +269,7 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     return () => { window.clearTimeout(timer); controller.abort() }
     // The read follows the snapshot key and the tab's own changes, not every render of `state`.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [conversationId, snapshotKey, revision, storageRecoveries, stateAttempt])
+  }, [conversationId, snapshotKey, revision, storageRecoveries, stateAttempt, treeReadable])
 
   const upstreamConfigured = upstream?.configured === true
   const readPullRequest = useCallback(async (id: string, signal: AbortSignal) => {

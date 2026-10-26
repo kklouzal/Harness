@@ -710,7 +710,8 @@ internal static class CodingEndpoints
             // Names are returned exactly as stored; one that is not UTF-8 cannot be named in a
             // request, so it is counted, not shown.
             if (BrowserName(record[(tab + 1)..]) is not { } name) { omitted++; continue; }
-            if (entries.Count == MaxBrowserEntries) { truncated = true; break; }
+            // Past the bound only `omitted` is still counted (it covers the whole directory).
+            if (entries.Count == MaxBrowserEntries) { truncated = true; continue; }
             entries.Add(new
             {
                 name,
@@ -739,19 +740,25 @@ internal static class CodingEndpoints
     private static IResult ListWorktree(string worktree, string relative)
     {
         if (IsGitMetadata(relative)) return Results.NotFound(new { error = "The path is not a directory in the working tree." });
-        List<(string Name, WorkspaceFileSystem.EntryInfo Info)> found = [];
-        var truncated = false;
+        // The first MaxBrowserEntries listable names (ordinal) are selected while enumerating, in a
+        // max-heap holding one more (its presence is `truncated`): memory stays bounded however large
+        // the directory is. A name that cannot make the cut is not inspected, unless it may be one
+        // that is counted in `omitted`.
+        var kept = new PriorityQueue<(string Name, WorkspaceFileSystem.EntryInfo Info), string>(
+            MaxBrowserEntries + 2, Comparer<string>.Create((left, right) => string.CompareOrdinal(right, left)));
         var omitted = 0;
         try
         {
             using var directory = new WorkspaceFileSystem.DirectoryHandle(
                 WorkspaceFileSystem.OpenDirectory(worktree, relative.Length == 0 ? "." : relative), ".");
-            foreach (var name in directory.EnumerateEntryNames().Order(StringComparer.Ordinal))
+            foreach (var name in directory.EnumerateEntryNames())
             {
                 if (relative.Length == 0 && name == ".git") continue;
                 // The runtime decodes a name that is not UTF-8 lossily (U+FFFD), so it no longer
                 // names its entry: such names are counted, not shown (as for git listings).
                 if (!TextBounds.IsPersistable(name)) { omitted++; continue; }
+                var full = kept.Count > MaxBrowserEntries;
+                if (full && string.CompareOrdinal(name, kept.Peek().Name) > 0 && !name.Contains('\uFFFD')) continue;
                 var info = directory.Inspect(name);
                 if (info.Kind == WorkspaceFileSystem.EntryKind.Missing)
                 {
@@ -759,14 +766,18 @@ internal static class CodingEndpoints
                     continue;
                 }
                 if (info.Kind == WorkspaceFileSystem.EntryKind.Other) continue;
-                if (found.Count == MaxBrowserEntries) { truncated = true; break; }
-                found.Add((name, info));
+                if (!full) kept.Enqueue((name, info), name);
+                else if (string.CompareOrdinal(name, kept.Peek().Name) < 0) kept.EnqueueDequeue((name, info), name);
             }
         }
         catch (IOException)
         {
             return Results.NotFound(new { error = "The path is not a directory in the working tree (or passes through a symbolic link)." });
         }
+        var truncated = kept.Count > MaxBrowserEntries;
+        if (truncated) kept.Dequeue();
+        var found = new (string Name, WorkspaceFileSystem.EntryInfo Info)[kept.Count];
+        for (var index = found.Length - 1; index >= 0; index--) found[index] = kept.Dequeue();
         var entries = found.Select(entry => new
         {
             name = entry.Name,
