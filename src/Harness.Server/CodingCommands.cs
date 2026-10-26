@@ -6,10 +6,17 @@ using System.Text;
 /// project (not in a subagent transcript). Handlers re-read the invoker's route under lock before
 /// acting, then run the same service operations as the web API.
 /// </summary>
-internal sealed class CodingCommands(CodingService service) : ICommandModule
+// The coding service (and its workspace configuration) is resolved on first use: the
+// command registry is built at startup for adapter discovery, and hosts without a
+// workspace root still serve every non-coding command.
+internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
 {
+    private CodingService? _service;
+    private CodingService Service => _service ??= services.GetRequiredService<CodingService>();
+    private CodingStore Store => services.GetRequiredService<CodingStore>();
+
     private CommandAvailability CodingConversation => async (route, _, token) =>
-        !route.IsSubagentChild && await service.Store.GetBranchAsync(route.OwnerUserId, route.ConversationId, token)
+        !route.IsSubagentChild && await Store.GetBranchAsync(route.OwnerUserId, route.ConversationId, token)
             is { ConversationExists: true };
 
     public IEnumerable<CommandDefinition> Commands =>
@@ -45,7 +52,7 @@ internal sealed class CodingCommands(CodingService service) : ICommandModule
     private async Task<CommandResult> RunAsync(CommandInvocation invocation, CancellationToken cancellationToken,
         Func<CommandRoute, Task<CommandResult>> action)
     {
-        var route = await CurrentRouteAsync(invocation, service.Store, cancellationToken);
+        var route = await CurrentRouteAsync(invocation, Service.Store, cancellationToken);
         if (route is null) return CommandResult.Failed("coding_route_changed", "This conversation changed; run the command again.");
         try { return await action(route); }
         catch (CodingRunningJobsException exception)
@@ -67,7 +74,7 @@ internal sealed class CodingCommands(CodingService service) : ICommandModule
             var argument = invocation.Arguments?.Trim().ToLowerInvariant();
             if (argument is not (null or "cancel"))
                 return CommandResult.Failed("coding_mode_rejected", "Use /plan, or /plan cancel to also cancel running background commands.");
-            await service.SetModeAsync(route.OwnerUserId, route.ConversationId, CodingMode.Plan, null, argument == "cancel",
+            await Service.SetModeAsync(route.OwnerUserId, route.ConversationId, CodingMode.Plan, null, argument == "cancel",
                 cancellationToken);
             return CommandResult.Completed("coding_mode_set",
                 "Plan mode: the agent investigates and writes a plan; files and the branch stay unchanged until /build.", conversationChanged: true);
@@ -76,14 +83,14 @@ internal sealed class CodingCommands(CodingService service) : ICommandModule
     internal Task<CommandResult> BuildAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
         RunAsync(invocation, cancellationToken, async route =>
         {
-            await service.SetModeAsync(route.OwnerUserId, route.ConversationId, CodingMode.Build, null, false, cancellationToken);
+            await Service.SetModeAsync(route.OwnerUserId, route.ConversationId, CodingMode.Build, null, false, cancellationToken);
             return CommandResult.Completed("coding_mode_set", "Build mode: the agent can change files again.", conversationChanged: true);
         });
 
     internal Task<CommandResult> UndoAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
         RunAsync(invocation, cancellationToken, async route =>
         {
-            var outcome = await service.UndoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
+            var outcome = await Service.UndoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
             return CommandResult.Completed("coding_rewound",
                 $"Restored {outcome.RestoredPaths} file(s) to checkpoint {outcome.Checkpoint.Sequence}." +
                 (outcome.Rewind.Scope == "files_and_conversation"
@@ -94,7 +101,7 @@ internal sealed class CodingCommands(CodingService service) : ICommandModule
     internal Task<CommandResult> RedoAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
         RunAsync(invocation, cancellationToken, async route =>
         {
-            await service.RedoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
+            await Service.RedoAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
             return CommandResult.Completed("coding_redone", "The rewind was redone: files and branch are back as they were.",
                 conversationChanged: true);
         });
@@ -102,7 +109,7 @@ internal sealed class CodingCommands(CodingService service) : ICommandModule
     internal Task<CommandResult> CheckpointsAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
         RunAsync(invocation, cancellationToken, async route =>
         {
-            var checkpoints = await service.Store.ListCheckpointsAsync(route.ConversationId, 10, null, cancellationToken);
+            var checkpoints = await Service.Store.ListCheckpointsAsync(route.ConversationId, 10, null, cancellationToken);
             var text = new StringBuilder("Recent checkpoints (newest first):\n");
             foreach (var checkpoint in checkpoints)
                 text.Append($"{checkpoint.Sequence}. {CodingCheckpoint.KindName(checkpoint.Kind)} {checkpoint.CommitSha[..10]} ")
@@ -114,12 +121,12 @@ internal sealed class CodingCommands(CodingService service) : ICommandModule
     internal Task<CommandResult> DiffAsync(CommandInvocation invocation, CancellationToken cancellationToken) =>
         RunAsync(invocation, cancellationToken, async route =>
         {
-            var branch = await service.RequireLiveBranchAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
-            var worktree = service.Worktree(branch);
-            var from = await service.MergeBaseAsync(worktree, cancellationToken);
-            var tree = await service.CaptureAsync(worktree, cancellationToken);
-            var fromTree = await service.Engine.TreeOfAsync(worktree.Root, from, cancellationToken);
-            var (text, truncated) = await service.Engine.DiffAsync(worktree.Root, fromTree, tree.TreeSha, null, statOnly: true,
+            var branch = await Service.RequireLiveBranchAsync(route.OwnerUserId, route.ConversationId, cancellationToken);
+            var worktree = Service.Worktree(branch);
+            var from = await Service.MergeBaseAsync(worktree, cancellationToken);
+            var tree = await Service.CaptureAsync(worktree, cancellationToken);
+            var fromTree = await Service.Engine.TreeOfAsync(worktree.Root, from, cancellationToken);
+            var (text, truncated) = await Service.Engine.DiffAsync(worktree.Root, fromTree, tree.TreeSha, null, statOnly: true,
                 3500, cancellationToken);
             return CommandResult.Completed("coding_diff", text.Trim().Length == 0
                 ? $"No changes against {branch.DefaultBranch}."
