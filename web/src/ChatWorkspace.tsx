@@ -2696,8 +2696,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       selectConversation(conversation.conversationId)
     else openChannelConversation(conversation.agentId, conversation.conversationId)
   })
+  const [codingContentRevision, setCodingContentRevision] = useState(0)
   const codingConversationCreated = useStableCallback((result: CodingConversationCreated) => {
     codingProjects.reloadConversations(result.conversation.projectId)
+    // On phones the rail stays shown under a dialog it opened; the new conversation is the content.
+    setCodingContentRevision(value => value + 1)
     setCodingNotice(result.worktreeError ? { tone: 'warning', details: [],
       text: `The conversation was created, but its worktree is not ready: ${result.worktreeError} Harness retries before the first turn.` } : null)
     // The new conversation is not in the agent's loaded list yet: route through a list reload.
@@ -2810,6 +2813,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     active ? <><WorkspaceFrame
       labelledBy={chatMode === 'coding' ? 'projects-title' : 'conversations-title'}
       railLabel={chatMode === 'coding' ? 'Projects' : 'Conversations'}
+      contentRevision={codingContentRevision}
       view="chat"
       rail={chatMode === 'coding' ? <LazyView label="Projects" wrap={content => <WorkspaceRail className="project-rail" labelledBy="projects-title">
         <WorkspaceHeader title="Projects" titleId="projects-title" />{chatModeSwitch}{content}</WorkspaceRail>}><ProjectRail

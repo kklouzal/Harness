@@ -73,16 +73,17 @@ export const CodingBar = memo(function CodingBar({
         <button className="ghost-button" onClick={() => setPlanOpen(true)} type="button" aria-haspopup="dialog">
           <Icon name="file" /><span>Plan file</span>
         </button>
-        <span className="coding-bar-spacer" />
-        {issueCount > 0 && <button aria-controls={issuesId} aria-expanded={issuesOpen} className="issue-chip"
-          onClick={() => setIssuesOpen(open => !open)} type="button">
-          <Icon name="warning" />{issueCount} {issueCount === 1 ? 'issue' : 'issues'}
-        </button>}
-        <PullRequestControl action={pullRequestAction} dismissError={dismissPullRequestError} error={pullRequestError}
-          openPullRequest={openPullRequest} openSettings={() => openSettings('github')} pullRequest={pullRequest}
-          snapshot={snapshot} upstream={upstream} />
-        {project && <button aria-haspopup="dialog" aria-label={`Settings for ${project.name}`} className="icon-button"
-          onClick={() => openSettings('general')} title="Project settings" type="button"><Icon name="sliders" /></button>}
+        <div className="coding-bar-actions">
+          {issueCount > 0 && <button aria-controls={issuesId} aria-expanded={issuesOpen} className="issue-chip"
+            onClick={() => setIssuesOpen(open => !open)} type="button">
+            <Icon name="warning" />{issueCount} {issueCount === 1 ? 'issue' : 'issues'}
+          </button>}
+          <PullRequestControl action={pullRequestAction} dismissError={dismissPullRequestError} error={pullRequestError}
+            openPullRequest={openPullRequest} openSettings={() => openSettings('github')} pullRequest={pullRequest}
+            snapshot={snapshot} upstream={upstream} />
+          {project && <button aria-haspopup="dialog" aria-label={`Settings for ${project.name}`} className="icon-button"
+            onClick={() => openSettings('general')} title="Project settings" type="button"><Icon name="sliders" /></button>}
+        </div>
       </div>
       {runActive && <p className="coding-bar-hint">Plan and Build switch after the current turn finishes.</p>}
       {issuesOpen && issueCount > 0 && <div className="coding-issues" id={issuesId}>

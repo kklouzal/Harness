@@ -210,6 +210,7 @@ export function WorkspaceFrame({
   labelledBy,
   rail,
   railLabel,
+  contentRevision = 0,
   children,
 }: {
   view: WorkspaceViewId
@@ -217,9 +218,16 @@ export function WorkspaceFrame({
   rail: ReactNode
   /** Names the rail on the phone back control, such as "Conversations". */
   railLabel: string
+  /** Changing it shows the content pane, for a rail action that finishes outside the rail (a dialog). */
+  contentRevision?: number
   children: ReactNode
 }) {
   const [pane, setPane] = useState<'rail' | 'content'>('content')
+  const [shownRevision, setShownRevision] = useState(contentRevision)
+  if (shownRevision !== contentRevision) {
+    setShownRevision(contentRevision)
+    setPane('content')
+  }
   const back = useRef<HTMLButtonElement>(null)
   const frame = useRef<HTMLElement>(null)
   const showContent = (target: EventTarget) => {
