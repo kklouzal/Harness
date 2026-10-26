@@ -167,7 +167,7 @@ public sealed class ExecInteractiveToolTests
                 entered.TrySetResult();
                 if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("Preparation fixture was not released.");
                 Directory.CreateDirectory(workspace);
-                return workspace;
+                return new PreparedSandboxRoot(ExecRootDescriptor.Agent(agent), workspace, null, null, null, null);
             }));
         Task<int>? closing = null;
         Exception? primary = null;
@@ -1212,9 +1212,10 @@ public sealed class ExecInteractiveToolTests
     [Fact]
     public void RuntimeValidationRequiresAnInteractiveStartFence()
     {
+        var agent = Guid.NewGuid();
         var request = new InteractiveRuntimeRequest(
-            "start", Guid.NewGuid(), Guid.NewGuid(), "fixture", null, null, null, null,
-            null, 0, null, null, 1);
+            "start", agent, Guid.NewGuid(), "fixture", null, null, null, null,
+            null, 0, null, null, 1, Root: ExecRootDescriptor.Agent(agent));
         Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidateInteractive(request));
         Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidateInteractive(
             request with { FileFence = new(Guid.Empty, 0) }));

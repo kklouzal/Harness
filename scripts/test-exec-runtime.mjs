@@ -12,8 +12,13 @@ let stage = 'setup';
 await withRuntimeFixture(async fixture => {
   const { image, name, workspace, proofs, tokenPath, token, docker, request, marker } = fixture;
 let fence;
+// Exec control protocol v3: commands name their root; agent roots are the
+// original per-agent workspaces.
+function agentRoot(agentId) {
+  return { kind: 'agent', agentId, projectId: null, conversationId: null, mode: null };
+}
 function command(agentId, runId, source, timeoutSeconds = 5, additional = {}) {
-  return { agentId, runId, executionId: randomUUID(), command: source, timeoutSeconds,
+  return { root: agentRoot(agentId), runId, executionId: randomUUID(), command: source, timeoutSeconds,
     fileFence: fence, ...additional };
 }
 async function close(agentId, runId) {
@@ -43,7 +48,7 @@ function settled(result, status) {
   assert.equal((await request('/v1/execute', command(closedAgent, closedRun, 'touch forbidden'))).status, 409);
   assert.equal((await request('/v1/interactive', {
     action: 'start', agentId: closedAgent, runId: closedRun, command: 'touch forbidden',
-    waitSeconds: 0, activeSessionLimit: 1, fileFence: fence
+    waitSeconds: 0, activeSessionLimit: 1, fileFence: fence, root: agentRoot(closedAgent)
   })).status, 409);
   await assert.rejects(readdir(path.join(workspace, closedAgent)), { code: 'ENOENT' },
     'A closed run prepared its workspace before rejecting foreground/PTY work');
@@ -81,12 +86,82 @@ function settled(result, status) {
   settled(await request('/v1/execute', command(agent, randomUUID(), 'exit 7')), 'failed');
   settled(await request('/v1/execute', command(agent, randomUUID(), 'sleep 120', 1)), 'timed_out');
 
+  stage = 'worktree roots, sandbox policy and git runner';
+  const projectId = randomUUID();
+  const conversationId = randomUUID();
+  const projectRoot = { kind: 'project', agentId: agent, projectId, conversationId: null, mode: null };
+  const worktreeRoot = mode => ({ kind: 'worktree', agentId: agent, projectId, conversationId, mode });
+  const projectPath = `/workspaces/projects/${projectId}`;
+  const worktreePath = `${projectPath}/worktrees/${conversationId}`;
+  const hostWorktree = path.join(workspace, 'projects', projectId, 'worktrees', conversationId);
+  const identity = { GIT_AUTHOR_NAME: 'Agent', GIT_AUTHOR_EMAIL: 'agent@harness.local',
+    GIT_AUTHOR_DATE: '2026-10-26T12:00:00Z', GIT_COMMITTER_NAME: 'Harness',
+    GIT_COMMITTER_EMAIL: 'harness@harness.local', GIT_COMMITTER_DATE: '2026-10-26T12:00:00Z' };
+  const gitRequest = (root, args, environment = null) => ({ root, arguments: args, environment, stdin: null,
+    timeoutSeconds: 60, executionId: randomUUID(), fileFence: fence });
+  async function git(root, args, { environment = null, expect = 'succeeded' } = {}) {
+    const result = await request('/v1/git', gitRequest(root, args, environment));
+    assert.equal(result.status, 200, JSON.stringify(result.value));
+    const stderr = Buffer.from(result.value.stderr, 'base64').toString('utf8');
+    assert.equal(result.value.status, expect, `git ${args.join(' ')}: ${stderr}`);
+    assert.equal(result.value.processSettlementConfirmed, true);
+    assert.deepEqual(result.value.fence, fence);
+    return Buffer.from(result.value.stdout, 'base64').toString('utf8').trim();
+  }
+  await git(projectRoot, ['init', '--bare', '--initial-branch=main']);
+  const emptyTree = await git(projectRoot, ['mktree']);
+  const seed = await git(projectRoot, ['commit-tree', emptyTree, '-m', 'seed'], { environment: identity });
+  await git(projectRoot, ['update-ref', 'refs/heads/main', seed]);
+  await git(projectRoot, ['worktree', 'add', '-b', 'harness/fixture', worktreePath, 'main']);
+  assert.equal((await request('/v1/git', gitRequest(projectRoot, ['push', 'origin']))).status, 400,
+    'Network git was admitted');
+  assert.equal((await request('/v1/git', gitRequest(agentRoot(agent), ['status']))).status, 400,
+    'Agent-root git was admitted');
+  settled(await request('/v1/execute', { ...command(agent, randomUUID(), [
+    'set -e', `test "$PWD" = '${worktreePath}'`, 'test "$HOME" = "$PWD/.home"',
+    `test "$npm_config_cache" = '${projectPath}/caches/npm'`, 'test "$(git rev-parse --abbrev-ref HEAD)" = harness/fixture',
+    'printf built > built.txt', `touch '${projectPath}/caches/npm/entry'`,
+    `if touch '${projectPath}/repo.git/config.new' 2>/dev/null; then exit 3; fi`,
+    `if ls '/workspaces/${agent}' >/dev/null 2>&1; then exit 4; fi`].join('\n')), root: worktreeRoot('build') }), 'succeeded');
+  assert.equal(await readFile(path.join(hostWorktree, 'built.txt'), 'utf8'), 'built');
+  assert.equal(await git(worktreeRoot('build'), ['status', '--porcelain', '--', 'built.txt']), '?? built.txt');
+  settled(await request('/v1/execute', { ...command(agent, randomUUID(), [
+    'set -e', 'if printf x > built.txt 2>/dev/null; then exit 5; fi', 'if touch new.txt 2>/dev/null; then exit 6; fi',
+    'printf plan > .harness/plans/plan.md', 'touch .tmp/t .home/h .harness/exec-output/o',
+    `if touch '${projectPath}/caches/npm/plan' 2>/dev/null; then exit 7; fi`].join('\n')), root: worktreeRoot('plan') }), 'succeeded');
+  assert.equal(await readFile(path.join(hostWorktree, 'built.txt'), 'utf8'), 'built');
+  assert.equal(await readFile(path.join(hostWorktree, '.harness', 'plans', 'plan.md'), 'utf8'), 'plan');
+  await git(worktreeRoot('plan'), ['commit', '--allow-empty', '-m', 'plan'], { environment: identity, expect: 'failed' });
+  await git(worktreeRoot('build'), ['add', 'built.txt']);
+  await git(worktreeRoot('build'), ['commit', '-m', 'Agent: built'], { environment: identity });
+  assert.equal(await git(worktreeRoot('build'), ['log', '-1', '--format=%s']), 'Agent: built');
+  const worktreeJob = randomUUID();
+  const worktreeLogs = `.harness/exec-jobs/${conversationId}/${worktreeJob}`;
+  settled(await request('/v1/execute', { ...command(agent, undefined, 'printf job-in-worktree', null,
+    { executionId: worktreeJob, stdoutRelativePath: `${worktreeLogs}/stdout.log`,
+      stderrRelativePath: `${worktreeLogs}/stderr.log` }), root: worktreeRoot('plan') }), 'succeeded');
+  assert.equal(await readFile(path.join(hostWorktree, worktreeLogs, 'stdout.log'), 'utf8'), 'job-in-worktree');
+  const planTerminalRun = randomUUID();
+  const planTerminal = await request('/v1/interactive', {
+    action: 'start', agentId: agent, runId: planTerminalRun, waitSeconds: 0, activeSessionLimit: 1, fileFence: fence,
+    root: worktreeRoot('plan'),
+    command: 'if touch pty-denied 2>/dev/null; then touch .tmp/pty-wrote; else touch .tmp/pty-refused; fi; sleep 120' });
+  assert.equal(planTerminal.status, 200, JSON.stringify(planTerminal.value));
+  assert.equal(planTerminal.value.status, 'running');
+  for (let attempt = 0; ; attempt++) {
+    try { await readFile(path.join(hostWorktree, '.tmp', 'pty-refused')); break; }
+    catch (error) { if (error.code !== 'ENOENT' || attempt >= 200) throw error; }
+    await new Promise(resolve => setTimeout(resolve, 25));
+  }
+  await assert.rejects(readFile(path.join(hostWorktree, 'pty-denied')), { code: 'ENOENT' });
+  assert.equal((await close(agent, planTerminalRun)).closed, 1);
+
   stage = 'interactive lifecycle and closed-scope admission';
   const interactiveRun = randomUUID();
   const interactiveStart = {
     action: 'start', agentId: agent, runId: interactiveRun,
     command: 'touch pty-started; read -r value; printf "pty:%s\\n" "$value"; sleep 120',
-    waitSeconds: 0, activeSessionLimit: 1, fileFence: fence
+    waitSeconds: 0, activeSessionLimit: 1, fileFence: fence, root: agentRoot(agent)
   };
   assert.equal((await request('/v1/interactive', { ...interactiveStart, fileFence: null })).status, 400,
     'Interactive start without runtime authority was admitted');
@@ -239,7 +314,9 @@ function settled(result, status) {
   console.log(JSON.stringify({ image, imageId: await docker(['image', 'inspect', image, '--format', '{{.Id}}']),
     passed: ['prior-proof-cache-only-reclamation', 'closed-scope-no-workspace-effects', 'stale-foreground-no-workspace-effects',
       'stale-background-no-workspace-effects', 'missing-terminal-no-workspace-effects',
-      'pid1-owner-descriptor-protection', 'workspace-child-dumpability', 'normal', 'exit-failure', 'timeout', 'scoped-close', 'unrelated-foreground', 'detached-background',
+      'pid1-owner-descriptor-protection', 'workspace-child-dumpability', 'normal', 'exit-failure', 'timeout',
+      'worktree-build-policy', 'worktree-plan-policy', 'worktree-background-logs', 'worktree-plan-terminal',
+      'git-project-setup', 'git-worktree-commit', 'git-plan-read-only', 'git-subcommand-and-root-admission', 'scoped-close', 'unrelated-foreground', 'detached-background',
       'interactive-start-authority', 'interactive-pty-lifecycle', 'interactive-closed-scope-late-arrival',
       'interactive-startup-recovery-cutover', 'interactive-generation-fence',
       'duplicate-no-replay', 'closed-scope-late-arrival', 'disconnect-join', 'forced-supervisor-death-quarantine',

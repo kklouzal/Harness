@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/landlock.h>
+#include <linux/openat2.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdint.h>
@@ -34,10 +35,20 @@
 #ifndef LANDLOCK_SCOPE_SIGNAL
 #define LANDLOCK_SCOPE_SIGNAL (1ULL << 1)
 #endif
+#ifndef SYS_openat2
+#define SYS_openat2 437
+#endif
 
 #define INTERACTIVE_ARGUMENT "--interactive"
 #define PLAYWRIGHT_ARGUMENT "--playwright"
 #define PLAYWRIGHT_EXECUTABLE "/usr/local/bin/playwright-cli"
+#define SETTLEMENT_PROOF_ARGUMENT "--settlement-proof"
+#define POLICY_ARGUMENT "--policy"
+#define GIT_ARGUMENT "--git"
+#define GIT_EXECUTABLE "/usr/bin/git"
+#define MAX_POLICY_ENTRIES 32
+#define MAX_PATH_BYTES 4096
+#define UUID_TEXT_LENGTH 36
 #define CONTROL_INPUT 1
 #define CONTROL_RESIZE 2
 #define CONTROL_TERMINATE 3
@@ -67,6 +78,27 @@ static int cleanup_master = -1;
 static pid_t interactive_owner = -1;
 static pid_t proof_owner = -1;
 static int proof_fd = -1;
+
+// Sandbox policy (project worktree and project-setup roots). The sidecar builds
+// it from a root descriptor; it arrives as a counted argv block parsed before
+// the mode and workspace, so every entry is its own NUL-terminated argv string
+// and can never be confused with the command or git arguments. No inherited
+// descriptor is used (.NET cannot pass one without racing concurrent spawns),
+// and stdin stays free for the PTY control protocol and git input. Every entry
+// is revalidated here: canonical, symlink-free, an existing directory, and
+// inside the workspace's own project. Agent roots carry no policy and keep the
+// fixed workspace rule. Tests may repoint execution_root; production cannot.
+enum policy_class { POLICY_READ_WRITE, POLICY_READ_ONLY, POLICY_READ_EXECUTE, POLICY_TEMPORARY };
+struct policy_entry {
+    const char *path;
+    enum policy_class access_class;
+    int descriptor;
+};
+static const char *execution_root = "/workspaces";
+static int policy_requested = 0;
+static size_t policy_count = 0;
+static struct policy_entry policy_entries[MAX_POLICY_ENTRIES];
+static char policy_project[MAX_PATH_BYTES];
 
 static void terminate_session(pid_t session_id);
 static int confirm_interactive_cleanup(pid_t session_id);
@@ -118,12 +150,8 @@ static int create_ruleset(const void *attribute, size_t size, uint32_t flags)
     return (int)syscall(SYS_landlock_create_ruleset, attribute, size, flags);
 }
 
-static void add_path_rule(int ruleset, const char *path, uint64_t access)
+static void add_descriptor_rule(int ruleset, int parent, uint64_t access)
 {
-    int parent = open(path, O_PATH | O_CLOEXEC);
-    if (parent < 0)
-        fail("could not open an allowed path");
-
     struct harness_path_beneath_attr attribute = {
         .allowed_access = access,
         .parent_fd = parent,
@@ -133,15 +161,70 @@ static void add_path_rule(int ruleset, const char *path, uint64_t access)
         close(parent);
         fail("could not add an allowed path");
     }
+}
+
+static void add_path_rule(int ruleset, const char *path, uint64_t access)
+{
+    int parent = open(path, O_PATH | O_CLOEXEC);
+    if (parent < 0)
+        fail("could not open an allowed path");
+    add_descriptor_rule(ruleset, parent, access);
     close(parent);
 }
 
-static void enter_workspace(const char *requested_workspace, char workspace[4096])
+static int is_canonical_uuid(const char *text, size_t length)
+{
+    if (length != UUID_TEXT_LENGTH)
+        return 0;
+    for (size_t index = 0; index < length; index++) {
+        char value = text[index];
+        if (index == 8 || index == 13 || index == 18 || index == 23) {
+            if (value != '-')
+                return 0;
+        } else if (!((value >= '0' && value <= '9') || (value >= 'a' && value <= 'f'))) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Agent root: <root>/<uuid>. Policy roots: <root>/projects/<uuid> (project
+// setup) or <root>/projects/<uuid>/worktrees/<uuid>; the project directory
+// bounds every policy entry.
+static int workspace_has_root_shape(const char *workspace, int with_policy, char project[MAX_PATH_BYTES])
+{
+    size_t root_length = strlen(execution_root);
+    if (strncmp(workspace, execution_root, root_length) != 0 || workspace[root_length] != '/')
+        return 0;
+    const char *rest = workspace + root_length + 1;
+    if (!with_policy)
+        return is_canonical_uuid(rest, strlen(rest));
+    const char *projects = "projects/";
+    if (strncmp(rest, projects, strlen(projects)) != 0)
+        return 0;
+    const char *project_id = rest + strlen(projects);
+    const char *after_project = project_id + strnlen(project_id, UUID_TEXT_LENGTH);
+    if (!is_canonical_uuid(project_id, (size_t)(after_project - project_id)))
+        return 0;
+    if (*after_project != '\0') {
+        const char *worktrees = "/worktrees/";
+        if (strncmp(after_project, worktrees, strlen(worktrees)) != 0)
+            return 0;
+        const char *conversation = after_project + strlen(worktrees);
+        if (!is_canonical_uuid(conversation, strlen(conversation)))
+            return 0;
+    }
+    size_t project_length = (size_t)(after_project - workspace);
+    memcpy(project, workspace, project_length);
+    project[project_length] = '\0';
+    return 1;
+}
+
+static void enter_workspace(const char *requested_workspace, char workspace[MAX_PATH_BYTES])
 {
     if (realpath(requested_workspace, workspace) == NULL)
         fail("workspace is unavailable");
-    const char *prefix = "/workspaces/";
-    if (strncmp(workspace, prefix, strlen(prefix)) != 0 || workspace[strlen(prefix)] == '\0') {
+    if (!workspace_has_root_shape(workspace, policy_requested, policy_project)) {
         errno = EPERM;
         fail("workspace is outside the execution root");
     }
@@ -149,7 +232,120 @@ static void enter_workspace(const char *requested_workspace, char workspace[4096
         fail("could not enter workspace");
 }
 
-static void apply_landlock(const char *workspace)
+static int policy_path_is_lexically_canonical(const char *path)
+{
+    size_t length = strnlen(path, MAX_PATH_BYTES);
+    if (length < 2 || length >= MAX_PATH_BYTES || path[0] != '/' || path[length - 1] == '/')
+        return 0;
+    const char *component = path + 1;
+    while (1) {
+        const char *end = strchr(component, '/');
+        size_t component_length = end == NULL ? strlen(component) : (size_t)(end - component);
+        if (component_length == 0
+            || (component_length == 1 && component[0] == '.')
+            || (component_length == 2 && component[0] == '.' && component[1] == '.'))
+            return 0;
+        if (end == NULL)
+            return 1;
+        component = end + 1;
+    }
+}
+
+// Lexical policy parsing only; filesystem validation follows workspace entry.
+static int parse_policy(int argc, char **argv, int index)
+{
+    if (index + 1 >= argc) {
+        errno = EINVAL;
+        fail("invalid invocation");
+    }
+    const char *count_text = argv[index + 1];
+    size_t count_length = strlen(count_text);
+    if (count_length == 0 || count_length > 2 || count_text[0] == '0') {
+        errno = EINVAL;
+        fail("invalid sandbox policy count");
+    }
+    size_t count = 0;
+    for (size_t position = 0; position < count_length; position++) {
+        if (count_text[position] < '0' || count_text[position] > '9') {
+            errno = EINVAL;
+            fail("invalid sandbox policy count");
+        }
+        count = count * 10 + (size_t)(count_text[position] - '0');
+    }
+    if (count < 1 || count > MAX_POLICY_ENTRIES) {
+        errno = EINVAL;
+        fail("invalid sandbox policy count");
+    }
+    index += 2;
+    if ((size_t)(argc - index) < count * 2) {
+        errno = EINVAL;
+        fail("invalid invocation");
+    }
+    for (size_t entry = 0; entry < count; entry++) {
+        const char *access_class = argv[index];
+        const char *path = argv[index + 1];
+        enum policy_class parsed;
+        if (strcmp(access_class, "rw") == 0) parsed = POLICY_READ_WRITE;
+        else if (strcmp(access_class, "ro") == 0) parsed = POLICY_READ_ONLY;
+        else if (strcmp(access_class, "rx") == 0) parsed = POLICY_READ_EXECUTE;
+        else if (strcmp(access_class, "tmp") == 0) parsed = POLICY_TEMPORARY;
+        else {
+            errno = EINVAL;
+            fail("invalid sandbox policy class");
+        }
+        if (!policy_path_is_lexically_canonical(path)) {
+            errno = EINVAL;
+            fail("sandbox policy path is not canonical");
+        }
+        policy_entries[entry] = (struct policy_entry) {
+            .path = path, .access_class = parsed, .descriptor = -1
+        };
+        index += 2;
+    }
+    policy_count = count;
+    policy_requested = 1;
+    return index;
+}
+
+// Runs after enter_workspace established the project bound. The descriptor
+// opened here, with no symlink or magic-link resolution, is the one ruled.
+static void open_policy_entries(void)
+{
+    size_t project_length = strlen(policy_project);
+    for (size_t entry = 0; entry < policy_count; entry++) {
+        const char *path = policy_entries[entry].path;
+        char resolved[MAX_PATH_BYTES];
+        if (realpath(path, resolved) == NULL)
+            fail("sandbox policy path is unavailable");
+        if (strcmp(resolved, path) != 0) {
+            errno = EPERM;
+            fail("sandbox policy path is not its canonical location");
+        }
+        if (strncmp(path, policy_project, project_length) != 0
+            || (path[project_length] != '\0' && path[project_length] != '/')) {
+            errno = EPERM;
+            fail("sandbox policy path is outside the project");
+        }
+        for (size_t previous = 0; previous < entry; previous++) {
+            if (strcmp(policy_entries[previous].path, path) == 0) {
+                errno = EINVAL;
+                fail("sandbox policy path is duplicated");
+            }
+        }
+        struct open_how how = {
+            .flags = O_PATH | O_DIRECTORY | O_CLOEXEC,
+            .mode = 0,
+            .resolve = RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+        };
+        int descriptor = (int)syscall(SYS_openat2, AT_FDCWD, path, &how, sizeof(how));
+        if (descriptor < 0)
+            fail(errno == ENOTDIR ? "sandbox policy path is not a directory"
+                : "could not open a sandbox policy path");
+        policy_entries[entry].descriptor = descriptor;
+    }
+}
+
+static int create_confinement_ruleset(uint64_t *handled_access)
 {
     int abi = create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION);
     if (abi < 1)
@@ -178,27 +374,48 @@ static void apply_landlock(const char *workspace)
     int ruleset = create_ruleset(&ruleset_attribute, attribute_size, 0);
     if (ruleset < 0)
         fail("could not create Landlock ruleset");
+    *handled_access = handled;
+    return ruleset;
+}
 
-    const uint64_t read_only = LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
-    const uint64_t read_execute = read_only | LANDLOCK_ACCESS_FS_EXECUTE;
-    add_path_rule(ruleset, workspace, handled);
+static uint64_t read_only_access(uint64_t handled)
+{
+    return (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR) & handled;
+}
 
+static uint64_t read_execute_access(uint64_t handled)
+{
+    return (LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR |
+        LANDLOCK_ACCESS_FS_EXECUTE) & handled;
+}
+
+static uint64_t temporary_access(uint64_t handled)
+{
+    return handled &
+        ~(LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_MAKE_CHAR |
+            LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_IOCTL_DEV);
+}
+
+// The fixed system list is identical for every root and is never carried in a
+// policy, so a policy can neither widen nor narrow it.
+static void add_system_rules(int ruleset, uint64_t handled)
+{
     const char *executable_system[] = {
         "/usr", "/opt", "/bin", "/sbin", "/lib", "/lib64"
     };
     for (size_t index = 0; index < sizeof(executable_system) / sizeof(executable_system[0]); index++) {
         if (faccessat(AT_FDCWD, executable_system[index], F_OK, AT_EACCESS) == 0)
-            add_path_rule(ruleset, executable_system[index], read_execute & handled);
+            add_path_rule(ruleset, executable_system[index], read_execute_access(handled));
     }
     const char *readable_system[] = { "/etc", "/var" };
     for (size_t index = 0; index < sizeof(readable_system) / sizeof(readable_system[0]); index++) {
         if (faccessat(AT_FDCWD, readable_system[index], F_OK, AT_EACCESS) == 0)
-            add_path_rule(ruleset, readable_system[index], read_only & handled);
+            add_path_rule(ruleset, readable_system[index], read_only_access(handled));
     }
     const char *kernel_metadata[] = { "/proc", "/sys" };
     for (size_t index = 0; index < sizeof(kernel_metadata) / sizeof(kernel_metadata[0]); index++) {
         if (faccessat(AT_FDCWD, kernel_metadata[index], F_OK, AT_EACCESS) == 0)
-            add_path_rule(ruleset, kernel_metadata[index], read_only & handled);
+            add_path_rule(ruleset, kernel_metadata[index], read_only_access(handled));
     }
     const char *devices[] = {
         "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom", "/dev/tty"
@@ -210,19 +427,65 @@ static void apply_landlock(const char *workspace)
             add_path_rule(ruleset, devices[index], device_access);
     }
     const char *writable_temporary[] = { "/tmp", "/dev/shm" };
-    uint64_t temporary_access = handled &
-        ~(LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_MAKE_CHAR |
-            LANDLOCK_ACCESS_FS_MAKE_BLOCK | LANDLOCK_ACCESS_FS_IOCTL_DEV);
     for (size_t index = 0; index < sizeof(writable_temporary) / sizeof(writable_temporary[0]); index++) {
         if (faccessat(AT_FDCWD, writable_temporary[index], F_OK, AT_EACCESS) == 0)
-            add_path_rule(ruleset, writable_temporary[index], temporary_access);
+            add_path_rule(ruleset, writable_temporary[index], temporary_access(handled));
     }
+}
 
+static void enter_ruleset(int ruleset)
+{
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         fail("could not set no-new-privileges");
     if (syscall(SYS_landlock_restrict_self, ruleset, 0) != 0)
         fail("could not enter Landlock ruleset");
     close(ruleset);
+}
+
+// Agent root: the workspace has every handled right, plus the system list.
+static void apply_landlock(const char *workspace)
+{
+    uint64_t handled;
+    int ruleset = create_confinement_ruleset(&handled);
+    add_path_rule(ruleset, workspace, handled);
+    add_system_rules(ruleset, handled);
+    enter_ruleset(ruleset);
+}
+
+// Policy root: only the system list plus the validated, already opened entries;
+// the workspace itself gets no implicit rule.
+static void apply_policy_landlock(void)
+{
+    uint64_t handled;
+    int ruleset = create_confinement_ruleset(&handled);
+    add_system_rules(ruleset, handled);
+    for (size_t entry = 0; entry < policy_count; entry++) {
+        uint64_t access;
+        switch (policy_entries[entry].access_class) {
+        case POLICY_READ_WRITE: access = handled; break;
+        case POLICY_READ_ONLY: access = read_only_access(handled); break;
+        case POLICY_READ_EXECUTE: access = read_execute_access(handled); break;
+        default: access = temporary_access(handled); break;
+        }
+        if (policy_entries[entry].descriptor < 0) {
+            errno = EBADF;
+            fail("sandbox policy path was not validated");
+        }
+        add_descriptor_rule(ruleset, policy_entries[entry].descriptor, access);
+    }
+    enter_ruleset(ruleset);
+    for (size_t entry = 0; entry < policy_count; entry++) {
+        close(policy_entries[entry].descriptor);
+        policy_entries[entry].descriptor = -1;
+    }
+}
+
+static void apply_confinement(const char *workspace)
+{
+    if (policy_requested)
+        apply_policy_landlock();
+    else
+        apply_landlock(workspace);
 }
 
 static void exec_command(const char *command_text)
@@ -238,6 +501,26 @@ static void exec_command(const char *command_text)
     };
     execv("/bin/bash", command);
     fail("could not execute command shell");
+}
+
+// arguments[0] is replaced by the fixed git path; the rest are passed verbatim
+// (no shell). stdin/stdout/stderr and the sidecar-built environment are inherited.
+static void exec_git(char **arguments)
+{
+    umask(002);
+    arguments[0] = (char *)GIT_EXECUTABLE;
+    execv(GIT_EXECUTABLE, arguments);
+    fail("could not execute git");
+}
+
+static void exec_command_child(void *context)
+{
+    exec_command((const char *)context);
+}
+
+static void exec_git_child(void *context)
+{
+    exec_git((char **)context);
 }
 
 static void exec_playwright(char **arguments)
@@ -576,7 +859,7 @@ static void protect_supervisor(void)
         fail("could not protect execution supervisor");
 }
 
-static int run_supervised_command(const char *command_text)
+static int run_supervised(void (*exec_child)(void *), void *context)
 {
     protect_supervisor();
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
@@ -606,7 +889,7 @@ static int run_supervised_command(const char *command_text)
         restore_child_shutdown_signals(&previous_mask);
         if (setsid() < 0)
             fail("could not create child command session");
-        exec_command(command_text);
+        exec_child(context);
     }
     cleanup_child = child;
 
@@ -663,6 +946,16 @@ static int run_supervised_command(const char *command_text)
         return 128 + stop_signal;
     int result = command_exit_code(status);
     return result == 0 && (leftovers || unresolved) ? 125 : result;
+}
+
+static int run_supervised_command(const char *command_text)
+{
+    return run_supervised(exec_command_child, (void *)command_text);
+}
+
+static int run_supervised_git(char **arguments)
+{
+    return run_supervised(exec_git_child, arguments);
 }
 
 static int relay_interactive(pid_t child, int master)
@@ -842,7 +1135,7 @@ static int run_interactive(const char *workspace, const char *rows_text,
     int slave = -1;
     int master = open_pty(rows, columns, &slave);
 
-    apply_landlock(workspace);
+    apply_confinement(workspace);
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
         fail("could not configure interactive descendant cleanup");
     install_shutdown_handlers();
@@ -920,44 +1213,41 @@ static int run_interactive(const char *workspace, const char *rows_text,
 
 #include "playwright-owner.h"
 
+static void open_process_proof(const char *path)
+{
+    const char *prefix = "/run/harness-exec/process-proofs/";
+    if (strncmp(path, prefix, strlen(prefix)) != 0 || strlen(path + strlen(prefix)) != 32) {
+        errno = EINVAL; fail("invalid process proof path");
+    }
+    for (const char *p = path + strlen(prefix); *p; p++)
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) {
+            errno = EINVAL; fail("invalid process proof identity");
+        }
+    proof_fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (proof_fd < 0) fail("could not create protected process proof");
+    proof_owner = getpid();
+}
+
+static void invalid_invocation(void)
+{
+    errno = EINVAL;
+    fail("invalid invocation");
+}
+
+// Grammar (strictly left to right; anything else fails closed):
+//   [--settlement-proof PROOF] [--policy COUNT {CLASS PATH}xCOUNT] WORKSPACE COMMAND
+//   [--policy COUNT {CLASS PATH}xCOUNT] --interactive WORKSPACE ROWS COLUMNS COMMAND
+//   [--settlement-proof PROOF] --policy COUNT {CLASS PATH}xCOUNT --git WORKSPACE GITARG...
+//   --playwright WORKSPACE ARG...                (agent root, no policy)
+//   <browser owner mode> PROOF WORKSPACE -s=...  (agent root, no policy)
 int main(int argc, char **argv)
 {
-    int proof_mode = argc == 5 && strcmp(argv[1], "--settlement-proof") == 0;
     int browser_owner = argc == 5 && strcmp(argv[1], HPO_MANAGED_MODE) == 0;
     int browser_maintenance = argc == 5 && strcmp(argv[1], HPO_MAINTENANCE_MODE) == 0;
-    if (proof_mode || browser_owner || browser_maintenance) {
-        const char *prefix = "/run/harness-exec/process-proofs/";
-        const char *path = argv[2];
-        if (strncmp(path, prefix, strlen(prefix)) != 0 || strlen(path + strlen(prefix)) != 32) {
-            errno = EINVAL; fail("invalid process proof path");
-        }
-        for (const char *p = path + strlen(prefix); *p; p++)
-            if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) {
-                errno = EINVAL; fail("invalid process proof identity");
-            }
-        proof_fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (proof_fd < 0) fail("could not create protected process proof");
-        proof_owner = getpid();
-    }
-    int interactive = argc == 6 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0;
-    if (interactive)
-        interactive_owner = getpid();
-    int playwright = argc >= 4 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0;
-    if ((!interactive && !playwright && !proof_mode && !browser_owner && !browser_maintenance && argc != 3) ||
-        (argc > 1 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0 && !interactive) ||
-        (argc > 1 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0 && !playwright) ||
-        (argc > 1 && strcmp(argv[1], HPO_MANAGED_MODE) == 0 && !browser_owner) ||
-        (argc > 1 && strcmp(argv[1], HPO_MAINTENANCE_MODE) == 0 && !browser_maintenance)) {
-        errno = EINVAL;
-        fail("invalid invocation");
-    }
-
-    const char *requested_workspace = proof_mode || browser_owner || browser_maintenance ? argv[3] : interactive || playwright ? argv[2] : argv[1];
-    const char *command_text = proof_mode ? argv[4] : interactive ? argv[5] : argv[2];
-    char workspace[4096];
-    enter_workspace(requested_workspace, workspace);
-
+    char workspace[MAX_PATH_BYTES];
     if (browser_owner || browser_maintenance) {
+        open_process_proof(argv[2]);
+        enter_workspace(argv[3], workspace);
         if ((browser_owner && (strncmp(argv[4], "-s=conversation-", 16) != 0 || strlen(argv[4]) > 128))
             || (browser_maintenance && (strncmp(argv[4], "-s=", 3) != 0 || strlen(argv[4]) < 4
                 || strlen(argv[4]) > 250 || strchr(argv[4] + 3, '/') != NULL))) {
@@ -965,14 +1255,53 @@ int main(int argc, char **argv)
         }
         return run_playwright_owner(workspace, argv[4], browser_maintenance);
     }
+    if (argc > 1 && (strcmp(argv[1], HPO_MANAGED_MODE) == 0 || strcmp(argv[1], HPO_MAINTENANCE_MODE) == 0))
+        invalid_invocation();
+    if (argc > 1 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0) {
+        if (argc < 4)
+            invalid_invocation();
+        enter_workspace(argv[2], workspace);
+        apply_landlock(workspace);
+        if (setsid() < 0)
+            fail("could not create command process group");
+        exec_playwright(&argv[2]);
+    }
 
+    int index = 1;
+    int proof_mode = 0;
+    if (index < argc && strcmp(argv[index], SETTLEMENT_PROOF_ARGUMENT) == 0) {
+        if (index + 1 >= argc)
+            invalid_invocation();
+        open_process_proof(argv[index + 1]);
+        proof_mode = 1;
+        index += 2;
+    }
+    if (index < argc && strcmp(argv[index], POLICY_ARGUMENT) == 0)
+        index = parse_policy(argc, argv, index);
+    int remaining = argc - index;
+    int interactive = remaining >= 1 && strcmp(argv[index], INTERACTIVE_ARGUMENT) == 0;
+    int git = remaining >= 1 && strcmp(argv[index], GIT_ARGUMENT) == 0;
+    if (interactive) {
+        if (proof_mode || remaining != 5)
+            invalid_invocation();
+        interactive_owner = getpid();
+    } else if (git) {
+        if (!policy_requested || remaining < 3)
+            invalid_invocation();
+    } else if (remaining != 2 || strncmp(argv[index], "--", 2) == 0) {
+        invalid_invocation();
+    }
+
+    enter_workspace(interactive || git ? argv[index + 1] : argv[index], workspace);
+    if (policy_requested)
+        open_policy_entries();
     if (interactive)
-        return run_interactive(workspace, argv[3], argv[4], command_text);
+        return run_interactive(workspace, argv[index + 2], argv[index + 3], argv[index + 4]);
 
-    apply_landlock(workspace);
+    apply_confinement(workspace);
     if (setsid() < 0)
         fail("could not create command process group");
-    if (playwright)
-        exec_playwright(&argv[2]);
-    return run_supervised_command(command_text);
+    if (git)
+        return run_supervised_git(&argv[index + 1]);
+    return run_supervised_command(argv[index + 1]);
 }

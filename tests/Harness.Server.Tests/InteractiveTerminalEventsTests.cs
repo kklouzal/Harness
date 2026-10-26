@@ -322,11 +322,11 @@ public sealed class InteractiveTerminalEventsTests
         internal List<(long Offset, int WaitSeconds)> ReadCalls { get; } = [];
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
-            Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId,
+            ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
-            Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
             int? activeSessionLimit,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 

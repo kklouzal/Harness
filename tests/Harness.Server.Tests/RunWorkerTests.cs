@@ -2512,7 +2512,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var wake = new ExecJobWakeSignal();
             var store = new ExecJobStore(
                 PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-                Workspace(fixture), wake, broadcaster, cancellations);
+                Workspace(fixture).AgentRoots(), wake, broadcaster, cancellations);
             using var client = new HttpClient(new StubHandler(async request =>
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
@@ -5248,7 +5248,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var wake = new ExecJobWakeSignal();
             var store = new ExecJobStore(
                 PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
-                workspaceSettings, wake, broadcaster, cancellations);
+                workspaceSettings.AgentRoots(), wake, broadcaster, cancellations);
             using var client = new HttpClient(new StubHandler(async request =>
             {
                 requests.Add(JsonDocument.Parse(await request.Content!.ReadAsStringAsync()));
@@ -6612,7 +6612,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         public List<(Guid AgentId, Guid ConversationId, PlaywrightPageTool.Arguments Arguments)> PlaywrightCalls { get; } = [];
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
-            Guid agentId,
+            ExecRootDescriptor root,
             Guid runId,
             string command,
             TimeSpan timeout,
@@ -6620,22 +6620,22 @@ public sealed partial class RunWorkerPostgreSqlTests
             CancellationToken cancellationToken)
         {
             CallCount++;
-            AgentId = agentId;
+            AgentId = root.AgentId;
             if (ExecutionOverride is not null) return ExecutionOverride(cancellationToken);
             return ExecTool.ExecuteAsync(
                 command,
-                workspaces.EnsureAgentWorkspace(agentId),
+                workspaces.EnsureAgentWorkspace(root.AgentId),
                 timeout,
                 cancellationToken,
                 executionId);
         }
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
-            Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
             int? activeSessionLimit,
             CancellationToken cancellationToken)
         {
-            InteractiveCalls.Add((agentId, runId, arguments, activeSessionLimit));
+            InteractiveCalls.Add((root.AgentId, runId, arguments, activeSessionLimit));
             return Task.FromResult(arguments.Action == "start"
                 ? new InteractiveResult(
                     InteractiveSessionId, "running", null, "prompt> ", 0, 8, 8, false,
@@ -6676,11 +6676,11 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal List<(ExecInteractiveTool.Arguments Arguments, int? ActiveSessionLimit)> Calls { get; } = [];
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
-            Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId,
+            ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
-            Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+            ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
             int? activeSessionLimit,
             CancellationToken cancellationToken)
         {

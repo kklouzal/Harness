@@ -3,7 +3,7 @@ using NpgsqlTypes;
 
 internal sealed class ExecJobWorker(
     IConfiguration configuration,
-    WorkspaceSettings workspaceSettings,
+    ExecutionRootResolver executionRoots,
     ExecJobWakeSignal wakeSignal,
     ExecJobCancellationCoordinator cancellationCoordinator,
     DatabaseInitializationReadiness readiness,
@@ -62,7 +62,7 @@ internal sealed class ExecJobWorker(
                     nextEvidencePoll = DateTime.UtcNow.AddSeconds(30);
                     using var evidenceDeadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                     evidenceDeadline.CancelAfter(TimeSpan.FromSeconds(2));
-                    try { await ExecJobEvidence.BackfillAsync(_connectionString, workspaceSettings, evidenceDeadline.Token, recoveryBoundary); }
+                    try { await ExecJobEvidence.BackfillAsync(_connectionString, executionRoots, evidenceDeadline.Token, recoveryBoundary); }
                     catch (Exception exception) when (!stoppingToken.IsCancellationRequested &&
                         exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
                     {
@@ -288,7 +288,11 @@ internal sealed class ExecJobWorker(
             var unlimited = timeoutOverride is null && timeoutSeconds == -1;
             appliedTimeout = timeoutOverride ?? (unlimited ? default : TimeSpan.FromSeconds(timeoutSeconds!.Value));
             timeoutWasApplied = !unlimited;
-            workspace = workspaceSettings.EnsureAgentWorkspace(claim.AgentId);
+            // The job's root is resolved when it starts, so a coding job runs in
+            // its conversation's worktree under the current mode's policy.
+            var root = executionRoots.Prepare(
+                await executionRoots.ResolveAsync(claim.AgentId, claim.ConversationId, jobToken));
+            workspace = root.ServerPath;
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
             fence = execRuntime.FileExecutionFence
                 ?? throw new InvalidOperationException("Background execution has no confirmed runtime generation; command was not dispatched.");
@@ -296,7 +300,7 @@ internal sealed class ExecJobWorker(
                 claim, stdoutRelative, stderrRelative, fence, jobToken);
             dispatched = true;
             var result = await execRuntime.ExecuteBackgroundAsync(
-                claim.AgentId,
+                root.Descriptor,
                 claim.Id, fence,
                 ExecTool.WithConversationBrowserSession(
                     claim.Command, claim.ConversationId),
@@ -467,7 +471,7 @@ internal sealed class ExecJobWorker(
             conversationWakeSignal?.Signal();
             using var evidenceDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
             evidenceDeadline.CancelAfter(TimeSpan.FromSeconds(2));
-            try { await ExecJobEvidence.CaptureAsync(_connectionString, workspaceSettings, claim.Id, outputDrained, evidenceDeadline.Token); }
+            try { await ExecJobEvidence.CaptureAsync(_connectionString, executionRoots, claim.Id, outputDrained, evidenceDeadline.Token); }
             catch (Exception exception) when (!token.IsCancellationRequested &&
                 exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
             {

@@ -162,7 +162,7 @@ internal static class AttachmentEndpoints
 
     private static async Task<IResult> UploadAsync(
         Guid conversationId, HttpRequest request, IConfiguration configuration,
-        CurrentIdentity identity, WorkspaceSettings workspaces,
+        CurrentIdentity identity, ExecutionRootResolver executionRoots,
         ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
@@ -252,8 +252,10 @@ internal static class AttachmentEndpoints
 
         var id = Guid.NewGuid();
         var hash = SHA256.HashData(bytes);
-        var relative = Path.Combine("inbox", id.ToString("D"), fileName).Replace(Path.DirectorySeparatorChar, '/');
-        var workspace = workspaces.EnsureAgentWorkspace(agentId);
+        var root = executionRoots.Prepare(await executionRoots.ResolveAsync(agentId, conversationId, cancellationToken));
+        var relative = Path.Combine(root.ManagedAreaDirectory("inbox"), id.ToString("D"), fileName)
+            .Replace(Path.DirectorySeparatorChar, '/');
+        var workspace = root.ServerPath;
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
             relative, workspace, bytes, cancellationToken);
         try
@@ -318,7 +320,7 @@ internal static class AttachmentEndpoints
 
     private static async Task<IResult> DeleteStagedAsync(
         Guid conversationId, Guid attachmentId, IConfiguration configuration,
-        CurrentIdentity identity, WorkspaceSettings workspaces, CancellationToken cancellationToken,
+        CurrentIdentity identity, ExecutionRootResolver executionRoots, CancellationToken cancellationToken,
         bool confirmMissingCopies = false)
     {
         var sql = $"""
@@ -368,7 +370,7 @@ internal static class AttachmentEndpoints
                 await connection.DisposeAsync();
             }
             await ManagedAttachmentRetirements.CleanupAsync(configuration.GetConnectionString("Postgres")!,
-                workspaces, copy, explicitReconciliation: true, cancellationToken, confirmMissingCopies);
+                executionRoots, copy, explicitReconciliation: true, cancellationToken, confirmMissingCopies);
             return Results.NoContent();
         }
         catch (AttachmentRetirementCleanupException failure)

@@ -25,14 +25,14 @@ public sealed class ExecJobEvidenceTests
             await fixture.Execute("UPDATE exec_jobs SET stdout_path=@path,stdout_bytes=9003 WHERE id=@job", job, relative);
             await fixture.Execute("UPDATE exec_jobs SET stderr_path=@path WHERE id=@job", job,
                 ExecJobStore.JobOutputPath(fixture.Conversation, job, "stderr.log"));
-            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, true, token);
+            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, true, token);
             Assert.Null(await fixture.Snapshot(job)); // Another owner's mode grants no collection authority.
             await store.SetModeAsync(fixture.Owner, SkillMode.Disabled, token);
-            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, true, token);
+            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, true, token);
             Assert.Null(await fixture.Snapshot(job));
             await store.SetModeAsync(fixture.Owner, SkillMode.Shadow, token);
             await fixture.RequestHistory();
-            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, true, token);
+            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, true, token);
             var original = Assert.IsType<string>(await fixture.Snapshot(job));
             using (var snapshot = JsonDocument.Parse(original))
             {
@@ -48,10 +48,10 @@ public sealed class ExecJobEvidenceTests
                 Assert.False(root.GetProperty("stderr").GetProperty("available").GetBoolean());
             }
             await File.WriteAllTextAsync(path, "MUTATED", token);
-            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, true, token);
+            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, true, token);
             Assert.Equal(original, await fixture.Snapshot(job));
             await fixture.Execute("UPDATE exec_jobs SET learning_evidence=NULL WHERE id=@job", job);
-            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, true, token);
+            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, true, token);
             Assert.Null(await fixture.Snapshot(job)); // Retired evidence is not recollected.
 
         }
@@ -69,7 +69,7 @@ public sealed class ExecJobEvidenceTests
             var token = TestContext.Current.CancellationToken;
             await new SkillStore(fixture.ConnectionString).SetModeAsync(fixture.Owner, SkillMode.Active, token);
             var job = await fixture.Job(status, started);
-            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, false, token);
+            await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, false, token);
             var evidence = await fixture.Snapshot(job);
             if (!captured) { Assert.Null(evidence); continue; }
             using var snapshot = JsonDocument.Parse(Assert.IsType<string>(evidence));
@@ -88,12 +88,12 @@ public sealed class ExecJobEvidenceTests
         var token = TestContext.Current.CancellationToken;
         var job = await fixture.Job("succeeded", true);
         await new SkillStore(fixture.ConnectionString).SetModeAsync(fixture.Owner, SkillMode.Shadow, token);
-        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces, token);
+        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), token);
         Assert.Null(await fixture.Snapshot(job));
-        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, false, token);
+        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, false, token);
         Assert.Null(await fixture.Snapshot(job));
         await fixture.RequestHistory();
-        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces, token);
+        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), token);
         using var snapshot = JsonDocument.Parse(Assert.IsType<string>(await fixture.Snapshot(job)));
         Assert.Equal("retained_log_observation", snapshot.RootElement.GetProperty("provenance").GetString());
         Assert.False(snapshot.RootElement.GetProperty("output_finalized").GetBoolean());
@@ -112,16 +112,16 @@ public sealed class ExecJobEvidenceTests
         startedQuery.Parameters.AddWithValue("job", job);
         var startedAt = Assert.IsType<DateTime>(await startedQuery.ExecuteScalarAsync(token));
 
-        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces, token);
+        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), token);
         Assert.Null(await fixture.Snapshot(job));
-        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces, token, startedAt);
+        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), token, startedAt);
         Assert.Null(await fixture.Snapshot(job));
-        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, false, token, startedAt);
+        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, false, token, startedAt);
         Assert.Null(await fixture.Snapshot(job));
 
         // PostgreSQL timestamps resolve microseconds. Only strictly older starts
         // belong to the recovered generation; equal timestamps remain ineligible.
-        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces, token, startedAt.AddTicks(10));
+        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), token, startedAt.AddTicks(10));
         using var snapshot = JsonDocument.Parse(Assert.IsType<string>(await fixture.Snapshot(job)));
         var root = snapshot.RootElement;
         Assert.Equal("cancelled", root.GetProperty("status").GetString());
@@ -139,13 +139,13 @@ public sealed class ExecJobEvidenceTests
         var token = TestContext.Current.CancellationToken;
         await new SkillStore(fixture.ConnectionString).SetModeAsync(fixture.Owner, SkillMode.Active, token);
         var job = await fixture.Job("cancelled", true);
-        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces, token);
+        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), token);
         Assert.Null(await fixture.Snapshot(job));
 
         // The worker settled after a lost/cancelled runtime response. This durable
         // marker permits retrying evidence persistence, but proves no output drain.
         await fixture.Execute("UPDATE exec_jobs SET output_drained=false WHERE id=@job", job);
-        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces, token);
+        await ExecJobEvidence.BackfillAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), token);
         var original = Assert.IsType<string>(await fixture.Snapshot(job));
         using (var snapshot = JsonDocument.Parse(original))
         {
@@ -157,7 +157,7 @@ public sealed class ExecJobEvidenceTests
             Assert.Equal(JsonValueKind.Null, root.GetProperty("stderr").ValueKind);
             Assert.Equal(JsonValueKind.Null, root.GetProperty("exit_code").ValueKind);
         }
-        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, true, token);
+        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, true, token);
         Assert.Equal(original, await fixture.Snapshot(job));
     }
 
@@ -173,7 +173,7 @@ public sealed class ExecJobEvidenceTests
         await File.WriteAllTextAsync(replaced, "replacement file", token);
         await fixture.Execute("UPDATE exec_jobs SET stdout_path=@path WHERE id=@job", job,
             ExecJobStore.JobOutputPath(fixture.Conversation, job, "stdout.log"));
-        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, false, token);
+        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, false, token);
         using var snapshot = JsonDocument.Parse(Assert.IsType<string>(await fixture.Snapshot(job)));
         Assert.False(snapshot.RootElement.GetProperty("stdout").GetProperty("available").GetBoolean());
         Assert.Equal("replacement file", await File.ReadAllTextAsync(replaced, token));
@@ -192,7 +192,7 @@ public sealed class ExecJobEvidenceTests
         Directory.CreateDirectory(Path.GetDirectoryName(full)!);
         await File.WriteAllBytesAsync(full, [65, 0, 255, 66], token);
         await fixture.Execute("UPDATE exec_jobs SET stdout_path=@path,stdout_bytes=4 WHERE id=@job", job, relative);
-        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces, job, true, token);
+        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, true, token);
         using var snapshot = JsonDocument.Parse(Assert.IsType<string>(await fixture.Snapshot(job)));
         var stdout = snapshot.RootElement.GetProperty("stdout");
         Assert.Equal("utf8_replacement", stdout.GetProperty("text_encoding").GetString());

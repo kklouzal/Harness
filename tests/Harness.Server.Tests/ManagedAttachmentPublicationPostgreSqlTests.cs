@@ -321,10 +321,10 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
             if (holdCatalogue) await Release.Task.WaitAsync(token);
             return await noAdmission.GetPlaywrightOwnershipAsync(token);
         }
-        public Task<ExecTool.ExecResult> ExecuteAsync(Guid agent, Guid run, string command, TimeSpan timeout,
-            Guid execution, CancellationToken token) => noAdmission.ExecuteAsync(agent, run, command, timeout, execution, token);
-        public Task<InteractiveResult> ExecuteInteractiveAsync(Guid agent, Guid run, ExecInteractiveTool.Arguments args,
-            int? limit, CancellationToken token) => noAdmission.ExecuteInteractiveAsync(agent, run, args, limit, token);
+        public Task<ExecTool.ExecResult> ExecuteAsync(ExecRootDescriptor root, Guid run, string command, TimeSpan timeout,
+            Guid execution, CancellationToken token) => noAdmission.ExecuteAsync(root, run, command, timeout, execution, token);
+        public Task<InteractiveResult> ExecuteInteractiveAsync(ExecRootDescriptor root, Guid run, ExecInteractiveTool.Arguments args,
+            int? limit, CancellationToken token) => noAdmission.ExecuteInteractiveAsync(root, run, args, limit, token);
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid agent, Guid run, Guid conversation,
             PlaywrightPageTool.Arguments args, CancellationToken token) => noAdmission.ExecutePlaywrightAsync(agent, run, conversation, args, token);
         public Task<InteractiveResult> ReadInteractiveAsync(Guid agent, Guid run, Guid session, long offset,

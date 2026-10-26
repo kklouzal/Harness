@@ -28,6 +28,10 @@ builder.Services.AddSingleton<RuntimeRecoveryReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
+// The coding-projects store replaces this source; until then every
+// conversation executes in its agent workspace.
+builder.Services.AddSingleton<ICodingRootSource>(NoCodingRootSource.Instance);
+builder.Services.AddSingleton<ExecutionRootResolver>();
 builder.Services.AddSingleton(sp => CompactionPolicySettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => GoalLedgerSettings.FromConfiguration(
@@ -46,7 +50,7 @@ builder.Services.AddSingleton<MemoryStore>();
 builder.Services.AddSingleton<EmbeddingSpaceGuard>();
 builder.Services.AddSingleton(sp => new StorageGovernanceStore(
     sp.GetRequiredService<IConfiguration>(),
-    sp.GetRequiredService<WorkspaceSettings>(),
+    sp.GetRequiredService<ExecutionRootResolver>(),
     sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton(sp => new MemoryWikiStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<MemoryWikiWakeSignal>();
@@ -201,6 +205,7 @@ builder.Services.AddSingleton(execScheduling);
 builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
 builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
+builder.Services.AddSingleton<GitRunnerClient>();
 builder.Services.AddHostedService<ExecJobWorker>();
 
 var app = builder.Build();

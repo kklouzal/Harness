@@ -41,6 +41,89 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         Assert.False(Directory.Exists(Path.GetDirectoryName(fixture.SourcePath)));
     }
 
+    [PostgreSqlTheory]
+    [InlineData("upload")]
+    [InlineData("tool")]
+    public async Task WorktreeCopiesRetireFromTheirConversationRootUnderHarness(string source)
+    {
+        await using var fixture = await Fixture.CreateAsync(source, project: Guid.NewGuid());
+        var area = source == "tool" ? "outbox" : "inbox";
+        Assert.StartsWith($".harness/{area}/", fixture.Copy.WorkspacePath, StringComparison.Ordinal);
+        await fixture.RetireAsync();
+        Assert.Equal(area, await fixture.ScalarAsync<string>("SELECT managed_area FROM managed_attachment_retirements WHERE attachment_id=@id"));
+
+        // Without its coding binding the conversation resolves to the agent
+        // workspace; absence there is not proof, so the copy stays retained.
+        var unresolved = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
+            fixture.ConnectionString, fixture.Settings.AgentRoots(), fixture.Copy, explicitReconciliation: true, CancellationToken.None));
+        Assert.Equal("workspace_unavailable", unresolved.ErrorCode);
+        Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(fixture.SourcePath));
+
+        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Roots, fixture.Copy,
+            explicitReconciliation: true, CancellationToken.None));
+        Assert.False(File.Exists(fixture.SourcePath));
+        Assert.False(Directory.Exists(Path.GetDirectoryName(fixture.SourcePath)));
+        Assert.True(Directory.Exists(fixture.AgentWorkspace), "Retirement prunes only the copy's own directory.");
+        Assert.True(await fixture.ScalarAsync<bool>("SELECT completed_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
+    }
+
+    [PostgreSqlFact]
+    public async Task ExactLegacyPathCheckUpgradesAndUnknownDefinitionsFailClosed()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.RetireAsync();
+        var receipt = await fixture.ScalarAsync<string>("SELECT row_to_json(receipt)::text FROM managed_attachment_retirements receipt WHERE attachment_id=@id");
+        // Named legacy check, and the same expression under PostgreSQL's
+        // generated name from tables created before the check was named.
+        await fixture.ExecuteAsync("""
+            ALTER TABLE managed_attachment_retirements DROP CONSTRAINT managed_attachment_retirements_path_check;
+            ALTER TABLE managed_attachment_retirements DROP CONSTRAINT IF EXISTS managed_attachment_retirements_check;
+            ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_path_check
+                CHECK (workspace_relative_path=managed_area||'/'||attachment_id::text||'/'||original_file_name);
+            ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_check
+                CHECK (workspace_relative_path=managed_area||'/'||attachment_id::text||'/'||original_file_name);
+            """);
+        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        Assert.Equal(0L, await fixture.ScalarAsync<long>(
+            "SELECT count(*) FROM pg_constraint WHERE conrelid='managed_attachment_retirements'::regclass AND conname='managed_attachment_retirements_check'"));
+        Assert.Equal(receipt, await fixture.ScalarAsync<string>("SELECT row_to_json(receipt)::text FROM managed_attachment_retirements receipt WHERE attachment_id=@id"));
+        Assert.Equal(0L, await fixture.PathMigrationScratchCountAsync());
+        Assert.True(await fixture.ScalarAsync<bool>("""
+            SELECT convalidated AND pg_get_constraintdef(oid) LIKE '%.harness/%' FROM pg_constraint
+            WHERE conrelid='managed_attachment_retirements'::regclass AND conname='managed_attachment_retirements_path_check'
+            """));
+        var invalid = await Assert.ThrowsAsync<PostgresException>(() => fixture.ExecuteAsync("""
+            INSERT INTO managed_attachment_retirements(attachment_id,owner_user_id,agent_id,conversation_id,
+                workspace_relative_path,original_file_name,managed_area,byte_length,sha256,reason)
+            SELECT @extra,@owner,@agent,@conversation,'.other/inbox/'||@extra::text||'/x.txt','x.txt','inbox',
+                byte_length,sha256,'user_deleted' FROM managed_attachment_retirements WHERE attachment_id=@id;
+            """));
+        Assert.Equal(PostgresErrorCodes.CheckViolation, invalid.SqlState);
+
+        await fixture.ExecuteAsync("""
+            ALTER TABLE managed_attachment_retirements DROP CONSTRAINT managed_attachment_retirements_path_check;
+            ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_path_check CHECK (TRUE);
+            """);
+        try
+        {
+            var before = await fixture.SchemaAndReceiptsSnapshotAsync();
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => DatabaseInitializer.InitializeAsync(fixture.Configuration));
+            Assert.Contains("named retirement path constraint has an unknown definition", failure.MessageText, StringComparison.Ordinal);
+            Assert.Equal(before, await fixture.SchemaAndReceiptsSnapshotAsync());
+            Assert.Equal(0L, await fixture.PathMigrationScratchCountAsync());
+        }
+        finally
+        {
+            await fixture.ExecuteAsync("""
+                ALTER TABLE managed_attachment_retirements DROP CONSTRAINT managed_attachment_retirements_path_check;
+                ALTER TABLE managed_attachment_retirements ADD CONSTRAINT managed_attachment_retirements_path_check
+                    CHECK (workspace_relative_path=managed_area||'/'||attachment_id::text||'/'||original_file_name);
+                """);
+            await DatabaseInitializer.InitializeAsync(fixture.Configuration);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task ExactLegacyProvenanceChecksUpgradeWithoutChangingImmutablePendingReceipts()
     {
@@ -212,7 +295,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         await using var fixture = await Fixture.CreateAsync(channel ? "channel" : "upload", oneConnectionPool: true);
         if (channel)
         {
-            using var services = new ServiceCollection().AddSingleton(fixture.Settings).BuildServiceProvider();
+            using var services = new ServiceCollection().AddSingleton(fixture.Settings.AgentRoots()).BuildServiceProvider();
             var ingress = new ChannelAttachmentIngressService(fixture.Configuration, services, new ChannelAdapterCatalog([]));
             Assert.True(await ingress.DiscardExceptAsync(new(fixture.Copy.OwnerUserId, fixture.Account,
                 fixture.Copy.ChannelEventId!.Value, 0), [], CancellationToken.None));
@@ -362,15 +445,15 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         if (state == "after_unlink")
             await fixture.ExecuteAsync("UPDATE managed_attachment_retirements SET captured_at=clock_timestamp() WHERE attachment_id=@id");
         if (state == "after_unlink")
-            Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings,
+            Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings.AgentRoots(),
                 fixture.Copy, explicitReconciliation: false, CancellationToken.None));
         else
         {
             var blocked = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
-                fixture.ConnectionString, fixture.Settings, fixture.Copy, explicitReconciliation: false, CancellationToken.None));
+                fixture.ConnectionString, fixture.Settings.AgentRoots(), fixture.Copy, explicitReconciliation: false, CancellationToken.None));
             Assert.Equal("capture_unconfirmed", blocked.ErrorCode);
             var stillBlocked = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
-                fixture.ConnectionString, fixture.Settings, fixture.Copy, explicitReconciliation: true,
+                fixture.ConnectionString, fixture.Settings.AgentRoots(), fixture.Copy, explicitReconciliation: true,
                 CancellationToken.None, confirmMissingCopies: true));
             Assert.Equal("copies_present", stillBlocked.ErrorCode); // A present file is never absence.
         }
@@ -436,7 +519,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
             {
                 await transaction.CommitAsync(token);
                 // A concurrent worker can settle between COMMIT and ACK proof.
-                Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings,
+                Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings.AgentRoots(),
                     fixture.Copy, explicitReconciliation: true, CancellationToken.None));
                 throw new IOException("Controlled lost COMMIT acknowledgement");
             });
@@ -446,7 +529,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         Assert.False(Directory.Exists(Path.GetDirectoryName(fixture.SourcePath)));
         Directory.CreateDirectory(Path.GetDirectoryName(fixture.SourcePath)!);
         await File.WriteAllTextAsync(fixture.SourcePath, "Independent replacement after capture");
-        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings,
+        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings.AgentRoots(),
             fixture.Copy, explicitReconciliation: true, CancellationToken.None));
         Assert.Equal("Independent replacement after capture", await File.ReadAllTextAsync(fixture.SourcePath));
         Assert.Equal(0L, (await fixture.Store.GetStatusAsync(fixture.Copy.OwnerUserId)).PendingManagedCopyRetirements);
@@ -528,11 +611,11 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         {
             await fixture.ExecuteAsync("UPDATE managed_attachment_retirements SET available_at=clock_timestamp()-interval '1 second' WHERE attachment_id=@id");
             await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
-                fixture.ConnectionString, fixture.Settings, fixture.Copy, explicitReconciliation: false, CancellationToken.None));
+                fixture.ConnectionString, fixture.Settings.AgentRoots(), fixture.Copy, explicitReconciliation: false, CancellationToken.None));
             Assert.Equal(attempt, await fixture.ScalarAsync<int>("SELECT automatic_attempts FROM managed_attachment_retirements WHERE attachment_id=@id"));
             Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(fixture.SourcePath));
         }
-        Assert.False(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings,
+        Assert.False(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings.AgentRoots(),
             fixture.Copy, explicitReconciliation: false, CancellationToken.None));
         Assert.Equal(1L, (await fixture.Store.GetStatusAsync(fixture.Copy.OwnerUserId)).BlockedManagedCopyRetirements);
         File.SetUnixFileMode(privateRoot.FullName, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -541,7 +624,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         using (var destination = WorkspaceFileSystem.OpenRetirementDestination(fixture.Root.FullName, fixture.Copy.Id, fixture.Copy.FileName))
         using (var source = WorkspaceFileSystem.OpenParent(fixture.AgentWorkspace, fixture.Copy.WorkspacePath, false))
             Assert.True(source.TryMoveTo(destination));
-        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings,
+        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings.AgentRoots(),
             fixture.Copy, explicitReconciliation: true, CancellationToken.None));
         Assert.Equal(8, await fixture.ScalarAsync<int>("SELECT automatic_attempts FROM managed_attachment_retirements WHERE attachment_id=@id"));
         Assert.False(File.Exists(fixture.SourcePath));
@@ -556,7 +639,7 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         await fixture.ExecuteAsync("DELETE FROM users WHERE id=@owner");
         Assert.Equal(1L, await fixture.CountAsync("managed_attachment_retirements"));
         Directory.Delete(fixture.AgentWorkspace, recursive: true); // Exact isolated fixture, not production.
-        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings,
+        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Settings.AgentRoots(),
             fixture.Copy, explicitReconciliation: false, CancellationToken.None));
         Assert.False(Directory.Exists(fixture.AgentWorkspace));
         Assert.Equal(1L, await fixture.CountAsync("managed_attachment_retirements")); // Terminal proof remains.
@@ -616,7 +699,8 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
     }
 
     private sealed class Fixture(string cs, IConfiguration configuration, DirectoryInfo root,
-        ManagedAttachmentRetirement copy, Guid run, Guid tool, Guid channelEvent, Guid account) : IAsyncDisposable
+        ManagedAttachmentRetirement copy, Guid run, Guid tool, Guid channelEvent, Guid account,
+        Guid? project = null) : IAsyncDisposable
     {
         internal static readonly byte[] Bytes = Encoding.UTF8.GetBytes("Retirement fixture 🌄");
         internal string ConnectionString => cs;
@@ -624,14 +708,27 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         internal DirectoryInfo Root => root;
         internal ManagedAttachmentRetirement Copy => copy;
         internal Guid Account => account;
-        internal string AgentWorkspace => Path.Combine(root.FullName, copy.AgentId.ToString("D"));
+        // A coding conversation's copies live in its worktree, under .harness/.
+        internal string AgentWorkspace => project is { } projectId
+            ? Path.Combine(root.FullName, "projects", projectId.ToString("D"), "worktrees", copy.ConversationId.ToString("D"))
+            : Path.Combine(root.FullName, copy.AgentId.ToString("D"));
+        internal ExecutionRootResolver Roots
+        {
+            get
+            {
+                var source = new TestCodingRoots();
+                if (project is { } projectId) source.Bindings[copy.ConversationId] = new(projectId, copy.ConversationId, CodingMode.Plan);
+                return new(Settings, source);
+            }
+        }
         internal string SourcePath => Path.Combine(AgentWorkspace, copy.WorkspacePath);
         internal string QuarantinePath => Path.Combine(root.FullName, copy.QuarantinePath);
         internal string DeletePath => $"/api/conversations/{copy.ConversationId}/attachments/{copy.Id}";
         internal WorkspaceSettings Settings => new(root.FullName);
-        internal StorageGovernanceStore Store => new(cs, Settings, TimeProvider.System);
+        internal StorageGovernanceStore Store => new(cs, Settings.AgentRoots(), TimeProvider.System);
 
-        internal static async Task<Fixture> CreateAsync(string source = "upload", bool oneConnectionPool = false)
+        internal static async Task<Fixture> CreateAsync(string source = "upload", bool oneConnectionPool = false,
+            Guid? project = null)
         {
             var cs = PostgreSqlFactAttribute.ConnectionString!;
             if (oneConnectionPool)
@@ -643,10 +740,11 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
             var id = Guid.NewGuid(); var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
             var run = Guid.NewGuid(); var tool = Guid.NewGuid(); var channelEvent = Guid.NewGuid(); var account = Guid.NewGuid();
             var copy = new ManagedAttachmentRetirement(id, owner.Id, agent, conversation,
-                $"{(source == "tool" ? "outbox" : "inbox")}/{id:D}/fixture.txt", "fixture.txt", Bytes.LongLength,
+                $"{ExecutionRootLayout.ManagedAreaDirectory(project is not null, source == "tool" ? "outbox" : "inbox")}/{id:D}/fixture.txt",
+                "fixture.txt", Bytes.LongLength,
                 SHA256.HashData(Bytes), source == "tool" ? tool : null, source == "channel" ? channelEvent : null,
                 source == "channel" ? "retirement-native-file" : null);
-            var fixture = new Fixture(cs, configuration, root, copy, run, tool, channelEvent, account);
+            var fixture = new Fixture(cs, configuration, root, copy, run, tool, channelEvent, account, project);
             try
             {
                 await fixture.ExecuteAsync("""
@@ -700,6 +798,10 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
                     FROM pg_constraint constraint_row WHERE conrelid='managed_attachment_retirements'::regclass),
                 'receipts',(SELECT json_agg(row_to_json(receipt) ORDER BY attachment_id)
                     FROM managed_attachment_retirements receipt WHERE owner_user_id=@owner))::text;
+            """);
+        internal Task<long> PathMigrationScratchCountAsync() => ScalarAsync<long>("""
+            SELECT count(*) FROM pg_constraint WHERE conrelid='managed_attachment_retirements'::regclass
+                AND conname IN ('__harness_retirement_path_new','__harness_retirement_path_old');
             """);
         internal Task<long> MigrationScratchCountAsync() => ScalarAsync<long>("""
             SELECT count(*) FROM pg_constraint WHERE conrelid='managed_attachment_retirements'::regclass

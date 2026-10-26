@@ -36,7 +36,9 @@ internal sealed class StorageGovernanceStore
         attachment.message_id IS NULL AND attachment.created_at<@cutoff
         AND attachment.workspace_relative_path IN (
             'inbox/'||attachment.id::text||'/'||attachment.original_file_name,
-            'outbox/'||attachment.id::text||'/'||attachment.original_file_name)
+            'outbox/'||attachment.id::text||'/'||attachment.original_file_name,
+            '.harness/inbox/'||attachment.id::text||'/'||attachment.original_file_name,
+            '.harness/outbox/'||attachment.id::text||'/'||attachment.original_file_name)
         AND octet_length(attachment.original_file_name)<=240
         AND strpos(attachment.original_file_name,'/')=0 AND strpos(attachment.original_file_name,E'\\')=0
         AND attachment.original_file_name NOT IN ('.','..') AND attachment.original_file_name !~ '[[:cntrl:]]'
@@ -49,27 +51,27 @@ internal sealed class StorageGovernanceStore
         AND NOT EXISTS(SELECT 1 FROM managed_attachment_retirements retirement WHERE retirement.attachment_id=attachment.id)
         """;
     private readonly string _connectionString;
-    private readonly WorkspaceSettings _workspaces;
+    private readonly ExecutionRootResolver _executionRoots;
     private readonly TimeProvider _timeProvider;
 
     internal StorageGovernanceStore(
         IConfiguration configuration,
-        WorkspaceSettings workspaces,
+        ExecutionRootResolver executionRoots,
         TimeProvider timeProvider)
         : this(configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException(
                 "Required configuration 'ConnectionStrings:Postgres' is missing or empty."),
-            workspaces, timeProvider)
+            executionRoots, timeProvider)
     {
     }
 
     internal StorageGovernanceStore(
         string connectionString,
-        WorkspaceSettings workspaces,
+        ExecutionRootResolver executionRoots,
         TimeProvider timeProvider)
     {
         _connectionString = connectionString;
-        _workspaces = workspaces;
+        _executionRoots = executionRoots;
         _timeProvider = timeProvider;
     }
 
@@ -316,7 +318,7 @@ internal sealed class StorageGovernanceStore
         {
             try
             {
-                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _workspaces, copy,
+                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _executionRoots, copy,
                         explicitReconciliation: false, cancellationToken)) completed++;
             }
             catch (AttachmentRetirementCleanupException failure) { failures.Add(failure); }
@@ -360,7 +362,7 @@ internal sealed class StorageGovernanceStore
         {
             try
             {
-                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _workspaces, copy,
+                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _executionRoots, copy,
                         explicitReconciliation: false, cancellationToken)) completed++;
             }
             catch (AttachmentRetirementCleanupException failure) { failures.Add(failure); }

@@ -24,7 +24,7 @@ public sealed partial class SubagentStoreTests
                     ["ConnectionStrings:Postgres"] = f.ConnectionString
                 }).Build();
                 var workspaces = new WorkspaceSettings(root);
-                var store = new ExecJobStore(configuration, workspaces, signal, broadcast, cancellation);
+                var store = new ExecJobStore(configuration, workspaces.AgentRoots(), signal, broadcast, cancellation);
                 var ownJob = await EnqueueJob(f, store, f.Parent);
                 var childJob = await EnqueueJob(f, store, childClaim);
                 Assert.Equal(f.Parent.ConversationId, await store.ResolveAccessibleConversationAsync(f.Parent, ownJob, f.Token));

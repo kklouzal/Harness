@@ -1,19 +1,19 @@
 /// <summary>
 /// One policy for model-supplied workspace paths. Workspace tools take paths relative to the
-/// agent workspace root, but exec shows that root as <c>/workspaces/&lt;agent-id&gt;</c> (its initial
-/// cwd), while server-side tools open the same directory under the server's own workspace root
-/// (also ending in the agent-ID segment). Models therefore often send absolute exec paths.
+/// conversation's execution root (<see cref="ExecutionRoot"/>), but exec shows that root at its
+/// <c>/workspaces/...</c> path (its initial cwd: <c>/workspaces/&lt;agent-id&gt;</c> or
+/// <c>/workspaces/projects/&lt;project-id&gt;/worktrees/&lt;conversation-id&gt;</c>), while server-side
+/// tools open the same directory under the server's own workspace root. Models therefore often
+/// send absolute exec paths.
 /// </summary>
 internal static class WorkspacePathNormalization
 {
-    /// <summary>The agent workspace root as exec (and therefore the model) sees it.</summary>
-    internal static string ExecVisibleRoot(string workspace) =>
-        $"{ExecRuntimeHost.DefaultWorkspaceRoot}/" +
-        Path.GetFileName(Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)));
+    /// <summary>The execution root as exec (and therefore the model) sees it.</summary>
+    internal static string ExecVisibleRoot(string workspace) => ExecutionRootLayout.ExecVisiblePath(workspace);
 
     /// <summary>
-    /// Converts an absolute path that lexically names a location inside the calling agent's own
-    /// workspace, as exec or the server sees it, to the equivalent workspace-relative path and
+    /// Converts an absolute path that lexically names a location inside the calling conversation's
+    /// own execution root, as exec or the server sees it, to the equivalent workspace-relative path and
     /// returns a one-line <paramref name="note"/> for the tool result. Every other input,
     /// including relative paths, is returned unchanged with a null note.
     /// </summary>
@@ -60,9 +60,9 @@ internal static class WorkspacePathNormalization
         return path;
     }
 
-    /// <summary>Corrective message for an absolute path that does not name the agent workspace.</summary>
+    /// <summary>Corrective message for an absolute path that does not name the execution root.</summary>
     internal static string OutsideWorkspaceMessage(string workspace) =>
-        "Path must be relative to the agent workspace root (exec's initial directory " +
+        "Path must be relative to the workspace root (exec's initial directory " +
         $"{ExecVisibleRoot(workspace)}), for example 'src/app.py'. Absolute paths are accepted only " +
         "inside that directory; /tmp and other locations are not reachable here, so use '.tmp/' for " +
         "scratch files.";

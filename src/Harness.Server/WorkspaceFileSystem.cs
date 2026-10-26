@@ -41,6 +41,38 @@ internal static class WorkspaceFileSystem
         return parent.EnsureDirectory(agentId.ToString("D"), "workspace");
     }
 
+    // Sandbox policy rules (ExecSandbox managed fallback): an absolute directory
+    // whose every component is a plain directory, never a symbolic/magic link.
+    internal static SafeFileHandle OpenDirectoryWithoutLinks(string absolutePath)
+    {
+        RequireLinux();
+        if (!Path.IsPathFullyQualified(absolutePath) || absolutePath.Length < 2)
+            throw new IOException("Sandbox directory path must be absolute.");
+        using var root = OpenHandle("/", OPath | ODirectory | OCloexec);
+        return OpenAt2Handle(root, absolutePath[1..], OPath | ODirectory | OCloexec, 0,
+            preventMountTraversal: false);
+    }
+
+    // Fixed execution-root layout components beneath the operator-configured
+    // root (ExecutionRootLayout). Each is resolved on an owned fd with symbolic
+    // and magic links refused; a missing component is an IOException.
+    internal static DirectoryHandle OpenExistingDirectoryChain(string root, IReadOnlyList<string> segments)
+    {
+        RequireLinux();
+        var current = new DirectoryHandle(OpenHandle(root, OPath | ODirectory | OCloexec), ".");
+        try
+        {
+            foreach (var segment in segments)
+            {
+                var next = current.OpenExistingDirectory(segment);
+                current.Dispose();
+                current = next;
+            }
+            return current;
+        }
+        catch { current.Dispose(); throw; }
+    }
+
     private static SafeFileHandle OpenOrCreateDirectory(SafeFileHandle parent, string name)
     {
         ValidateEntryName(name);
@@ -307,6 +339,20 @@ internal static class WorkspaceFileSystem
                 throw new InvalidOperationException(
                     $"Derived agent {label} path must not be a symbolic link or reparse point, and must be a directory.", exception);
             }
+        }
+
+        // Existing directories only: never creates, follows or adopts a link.
+        internal DirectoryHandle OpenExistingDirectory(string name)
+        {
+            ValidateEntryName(name);
+            return new(OpenAt2Handle(_handle, name, OPath | ODirectory | ONoFollow | OCloexec, 0,
+                preventMountTraversal: false), ".");
+        }
+
+        internal DirectoryHandle? TryOpenExistingDirectory(string name)
+        {
+            try { return OpenExistingDirectory(name); }
+            catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return null; }
         }
 
         // The caller keeps this descriptor alive through lazy enumeration. The
