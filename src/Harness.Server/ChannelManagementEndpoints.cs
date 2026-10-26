@@ -635,18 +635,29 @@ internal static partial class ChannelManagementEndpoints
         if (!await AgentExistsAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
             return Results.NotFound();
+        var project = input.ProjectId is { } projectId
+            ? await LockBindingProjectAsync(connection, transaction, identity.User.Id, projectId, cancellationToken)
+            : null;
+        if (ProjectError(input, project) is { } projectError) return projectError;
 
         var conversationId = Guid.NewGuid();
         var bindingId = Guid.NewGuid();
         try
         {
-            if (!await InsertConversationAsync(
-                connection, transaction, identity.User.Id, request.AgentId,
-                conversationId, input.DisplayName, providerValidation.Selection,
-                cancellationToken))
-                return providerValidation.Selection is null
-                    ? ProviderUnavailable()
-                    : ProviderSelectionConflict();
+            var inserted = providerValidation.Selection is null && project is not null
+                ? await TryInsertProjectConversationAsync(
+                    connection, transaction, identity.User.Id, request.AgentId, project,
+                    conversationId, input.DisplayName, cancellationToken)
+                : await InsertConversationAsync(
+                    connection, transaction, identity.User.Id, request.AgentId,
+                    conversationId, input.DisplayName, providerValidation.Selection,
+                    cancellationToken);
+            if (!inserted)
+                return providerValidation.Selection is not null ? ProviderSelectionConflict()
+                    : project?.DefaultProviderId is not null ? ProjectProviderUnavailable()
+                    : ProviderUnavailable();
+            await MakeCanonicalCodingConversationAsync(connection, transaction, identity.User.Id,
+                request.AgentId, input, conversationId, cancellationToken);
             await InsertBindingAsync(
                 connection, transaction, identity.User.Id, bindingId,
                 request.AccountId, request.AgentId, conversationId, input,
@@ -727,7 +738,7 @@ internal static partial class ChannelManagementEndpoints
                    a.type, a.enabled, a.authentication_state,
                    b.conversation_kind, b.native_scope_id,
                    b.native_conversation_id, b.native_thread_id, b.routing_mode,
-                   b.channel_mode, a.configuration::text, a.revision
+                   b.channel_mode, a.configuration::text, a.revision, b.project_id
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -743,6 +754,7 @@ internal static partial class ChannelManagementEndpoints
         string? currentThreadId;
         string currentRoutingMode;
         string currentChannelMode;
+        Guid? currentProjectId;
         ChannelAccountContext currentAccount;
         await using (var command = new NpgsqlCommand(lockSql, connection, transaction))
         {
@@ -771,10 +783,15 @@ internal static partial class ChannelManagementEndpoints
                 ChannelConfiguration.Parse(reader.GetString(13)));
             if (reader.GetInt64(14) != observedAccount.Revision)
                 return Conflict("Channel account changed while the channel was being inspected. Refresh and try again.");
+            currentProjectId = reader.IsDBNull(15) ? null : reader.GetGuid(15);
         }
         if (!await AgentExistsAsync(
                 connection, transaction, identity.User.Id, request.AgentId, cancellationToken))
             return Results.NotFound();
+        var project = input.ProjectId is { } projectId
+            ? await LockBindingProjectAsync(connection, transaction, identity.User.Id, projectId, cancellationToken)
+            : null;
+        if (ProjectError(input, project) is { } projectError) return projectError;
         await using (var duplicate = new NpgsqlCommand("""
             SELECT 1
             FROM channel_bindings
@@ -806,7 +823,16 @@ internal static partial class ChannelManagementEndpoints
             || currentThreadId != input.Address.ThreadId
             || currentRoutingMode != input.RoutingMode
             || currentChannelMode != input.ChannelMode;
-        var resetsSubconversations = currentAgentId != request.AgentId || nativeTargetChanged;
+        // A coding binding's conversations belong to its project: changing the project (or
+        // making a single route's current non-coding conversation canonical for a project)
+        // starts a fresh conversation, and forum children are re-created on next use. The
+        // previous conversations keep their branches.
+        var projectChanged = currentProjectId != input.ProjectId;
+        var replacesConversation = currentAgentId != request.AgentId || projectChanged
+            || input.ProjectId is { } boundProject && input.RoutingMode == "single"
+            && !await IsCodingConversationOfAsync(connection, transaction, currentConversationId, boundProject,
+                cancellationToken);
+        var resetsSubconversations = currentAgentId != request.AgentId || projectChanged || nativeTargetChanged;
         if (resetsSubconversations && await HasOwnedInboundPreparationAsync(connection, transaction,
             identity.User.Id, bindingId, cancellationToken))
             return Conflict("Cannot change this route while an authorized inbound message is preparing or owns staged attachments.");
@@ -818,7 +844,7 @@ internal static partial class ChannelManagementEndpoints
                 "Cannot change this route while one of its sub-conversations has queued or running work.");
 
         var conversationId = currentConversationId;
-        if (currentAgentId != request.AgentId)
+        if (replacesConversation)
         {
             if (!await ChannelConversationControl.LockConversationAsync(
                     connection, transaction, identity.User.Id,
@@ -827,8 +853,9 @@ internal static partial class ChannelManagementEndpoints
             if (await ChannelConversationControl.HasActiveWorkAsync(
                     connection, transaction, identity.User.Id,
                     currentConversationId, cancellationToken))
-                return Conflict(
-                    "Cannot reassign a channel binding while its conversation has queued or running work.");
+                return Conflict(currentAgentId != request.AgentId
+                    ? "Cannot reassign a channel binding while its conversation has queued or running work."
+                    : "Cannot start this binding's new conversation (project or route change) while its conversation has queued or running work.");
             conversationId = Guid.NewGuid();
             var inserted = providerValidation.Selection is null
                 ? await ChannelConversationControl.TryCloneConversationAsync(
@@ -844,6 +871,8 @@ internal static partial class ChannelManagementEndpoints
                 return providerValidation.Selection is null
                     ? ProviderUnavailable()
                     : ProviderSelectionConflict();
+            await MakeCanonicalCodingConversationAsync(connection, transaction, identity.User.Id,
+                request.AgentId, input, conversationId, cancellationToken);
         }
         else if (providerValidation.Selection is not null)
         {
@@ -913,6 +942,8 @@ internal static partial class ChannelManagementEndpoints
                     ELSE FALSE END,
                 show_thinking = COALESCE(@show_thinking, show_thinking),
                 show_token_usage = COALESCE(@show_token_usage, show_token_usage),
+                project_id = @project_id,
+                attach_diff = @project_id IS NOT NULL AND COALESCE(@attach_diff, attach_diff),
                 enabled = @enabled,
                 revision = revision + 1,
                 updated_at = clock_timestamp()
@@ -926,7 +957,7 @@ internal static partial class ChannelManagementEndpoints
                     request.AgentId, conversationId, input);
                 await command.ExecuteNonQueryAsync(cancellationToken);
             }
-            if (currentAgentId == request.AgentId)
+            if (conversationId == currentConversationId)
             {
                 await using var renameConversation = new NpgsqlCommand("""
                     UPDATE conversations
@@ -1264,11 +1295,17 @@ internal static partial class ChannelManagementEndpoints
                     || address.ScopeId is null || address.ThreadId is not null))
                 throw new ChannelManagementValidationException(
                     "Voice channels require one group channel with a scope ID and no thread ID.");
+            if (request.ProjectId == Guid.Empty)
+                throw new ChannelManagementValidationException(
+                    "Project ID must be a project's ID, or null for a binding without a project.");
+            if (request.AttachDiff is true && request.ProjectId is null)
+                throw new ChannelManagementValidationException(
+                    "Attaching diffs is available only for bindings with a project.");
             var users = NormalizeAllowedUsers(request.AllowedUsers);
             input = new(
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
                 request.ShowThinking, request.ShowTokenUsage,
-                request.RequireAgentName, users);
+                request.RequireAgentName, users, request.ProjectId, request.AttachDiff);
             error = null;
             return true;
         }
@@ -1386,7 +1423,9 @@ internal static partial class ChannelManagementEndpoints
         NormalizedBinding input) =>
         (input, input.RequireAgentName is true && input.ChannelMode != "voice"
             ? Invalid("Require agent name is available only for voice channels.")
-            : null);
+            : input.ProjectId is not null && input.ChannelMode != "text"
+                ? Invalid("A project can be bound only to a text channel or forum.")
+                : null);
 
     private static async Task<bool> AgentExistsAsync(
         NpgsqlConnection connection,
@@ -1564,6 +1603,103 @@ internal static partial class ChannelManagementEndpoints
         bool conflict = false) => new(null,
         conflict ? Conflict(error) : Invalid(error));
 
+    // The binding's project, locked FOR KEY SHARE so project deletion (FOR UPDATE, which
+    // refuses bound projects) cannot interleave with this binding write.
+    private static async Task<BindingProject?> LockBindingProjectAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid projectId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT id, state, default_provider_id
+            FROM projects
+            WHERE id = @project_id AND owner_user_id = @owner_user_id
+            FOR KEY SHARE;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("project_id", projectId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        return await reader.ReadAsync(cancellationToken)
+            ? new(reader.GetGuid(0), reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetGuid(2))
+            : null;
+    }
+
+    private static IResult? ProjectError(NormalizedBinding input, BindingProject? project) =>
+        input.ProjectId is null ? null
+        : project is null ? Results.NotFound(new { error = "The project was not found." })
+        : project.State != "ready" ? Conflict("The project is still being created.")
+        : null;
+
+    // A single route converses in its canonical conversation, so a coding binding's canonical
+    // conversation is a coding conversation of its project. A forum's binding conversation is
+    // only the template its children are cloned from and stays a plain conversation.
+    private static Task MakeCanonicalCodingConversationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid agentId,
+        NormalizedBinding input,
+        Guid conversationId,
+        CancellationToken cancellationToken) =>
+        input.RoutingMode == "single"
+            ? ChannelConversationControl.MakeCodingConversationAsync(connection, transaction, ownerUserId,
+                agentId, input.ProjectId, conversationId, input.DisplayName, cancellationToken)
+            : Task.CompletedTask;
+
+    private static async Task<bool> IsCodingConversationOfAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid conversationId,
+        Guid projectId,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT EXISTS(SELECT 1 FROM coding_conversations
+                WHERE conversation_id = @conversation_id AND project_id = @project_id);
+            """, connection, transaction);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("project_id", projectId);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    // Without an explicit selection a coding binding starts with the project's pinned provider
+    // and model (the same default a project conversation created in Coding mode gets), falling
+    // back to the owner's default chat provider when the project pins none.
+    private static async Task<bool> TryInsertProjectConversationAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid ownerUserId,
+        Guid agentId,
+        BindingProject project,
+        Guid conversationId,
+        string displayName,
+        CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO conversations (
+                id, owner_user_id, agent_id, title, provider_id, selected_model)
+            SELECT @id, @owner_user_id, @agent_id, @title, provider.id,
+                   CASE WHEN project.default_provider_id IS NULL THEN NULL ELSE project.default_model END
+            FROM projects project
+            LEFT JOIN provider_defaults defaults ON defaults.owner_user_id = project.owner_user_id
+            INNER JOIN providers provider
+                ON provider.id = COALESCE(project.default_provider_id, defaults.default_chat_provider_id)
+               AND provider.owner_user_id = project.owner_user_id
+            WHERE project.id = @project_id AND project.owner_user_id = @owner_user_id
+              AND provider.enabled
+            RETURNING id;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("project_id", project.Id);
+        command.Parameters.AddWithValue("title",
+            ChannelConversationControl.ConversationTitle(displayName, conversationId));
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
     private static Task<bool> InsertConversationAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -1707,14 +1843,16 @@ internal static partial class ChannelManagementEndpoints
                 id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_scope_id,
                 native_conversation_id, native_thread_id, routing_mode,
-                channel_mode, require_agent_name, show_thinking, show_token_usage, enabled)
+                channel_mode, require_agent_name, show_thinking, show_token_usage,
+                project_id, attach_diff, enabled)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
                 @native_conversation_id, @native_thread_id, @routing_mode,
                 @channel_mode, COALESCE(@require_agent_name, FALSE),
                 COALESCE(@show_thinking, TRUE),
-                COALESCE(@show_token_usage, TRUE), @enabled);
+                COALESCE(@show_token_usage, TRUE), @project_id,
+                COALESCE(@attach_diff, FALSE), @enabled);
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -1750,6 +1888,10 @@ internal static partial class ChannelManagementEndpoints
             (object?)input.ShowThinking ?? DBNull.Value;
         command.Parameters.Add("show_token_usage", NpgsqlDbType.Boolean).Value =
             (object?)input.ShowTokenUsage ?? DBNull.Value;
+        command.Parameters.Add("project_id", NpgsqlDbType.Uuid).Value =
+            (object?)input.ProjectId ?? DBNull.Value;
+        command.Parameters.Add("attach_diff", NpgsqlDbType.Boolean).Value =
+            (object?)input.AttachDiff ?? DBNull.Value;
         command.Parameters.AddWithValue("enabled", input.Enabled);
     }
 
@@ -1806,7 +1948,8 @@ internal static partial class ChannelManagementEndpoints
                    b.created_at, b.updated_at,
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    b.native_available, b.native_availability_reason,
-                   b.native_observed_at, b.require_agent_name
+                   b.native_observed_at, b.require_agent_name,
+                   b.project_id, project.name, b.attach_diff
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -1816,6 +1959,8 @@ internal static partial class ChannelManagementEndpoints
                 ON c.id = b.conversation_id AND c.owner_user_id = b.owner_user_id
             INNER JOIN providers p
                 ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
+            LEFT JOIN projects project
+                ON project.id = b.project_id AND project.owner_user_id = b.owner_user_id
             WHERE b.owner_user_id = @owner_user_id
               AND (@binding_id IS NULL OR b.id = @binding_id)
             ORDER BY a.name, b.display_name, b.id;
@@ -1851,7 +1996,10 @@ internal static partial class ChannelManagementEndpoints
                 reader.GetBoolean(24),
                 reader.IsDBNull(25) ? null : reader.GetString(25),
                 reader.IsDBNull(26) ? null : reader.GetDateTime(26),
-                reader.GetBoolean(27)));
+                reader.GetBoolean(27),
+                reader.IsDBNull(28) ? null : reader.GetGuid(28),
+                reader.IsDBNull(29) ? null : reader.GetString(29),
+                reader.GetBoolean(30)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -1874,6 +2022,7 @@ internal static partial class ChannelManagementEndpoints
             row.ReasoningEffort,
             row.NativeAvailable, row.NativeAvailabilityReason,
             row.NativeObservedAt, row.RequireAgentName,
+            row.ProjectId, row.ProjectName, row.AttachDiff,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
                 : Array.Empty<ChannelAllowedUserResponse>())).ToArray();
@@ -2044,6 +2193,8 @@ internal static partial class ChannelManagementEndpoints
     private static IResult ProviderUnavailable() => Results.Json(
         new { error = "The default chat provider is unavailable." },
         statusCode: StatusCodes.Status503ServiceUnavailable);
+    private static IResult ProjectProviderUnavailable() => Conflict(
+        "The project's pinned chat provider is disabled. Choose a provider for the binding or change the project's default.");
     private static IResult ProviderSelectionConflict() => Conflict(
         "Provider configuration changed while the channel conversation was being saved. Refresh and try again.");
     private static IResult UnsupportedAuthentication() => Results.Json(
@@ -2101,7 +2252,9 @@ internal static partial class ChannelManagementEndpoints
         string? ReasoningEffort = null,
         bool? ShowThinking = null,
         bool? ShowTokenUsage = null,
-        bool? RequireAgentName = null);
+        bool? RequireAgentName = null,
+        Guid? ProjectId = null,
+        bool? AttachDiff = null);
 
     private sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -2118,7 +2271,9 @@ internal static partial class ChannelManagementEndpoints
         bool? ShowThinking,
         bool? ShowTokenUsage,
         bool? RequireAgentName,
-        IReadOnlyList<NormalizedAllowedUser> AllowedUsers);
+        IReadOnlyList<NormalizedAllowedUser> AllowedUsers,
+        Guid? ProjectId,
+        bool? AttachDiff);
 
     private sealed record NormalizedAllowedUser(
         string NativeUserId,
@@ -2182,6 +2337,9 @@ internal static partial class ChannelManagementEndpoints
         string? NativeAvailabilityReason,
         DateTime? NativeObservedAt,
         bool RequireAgentName,
+        Guid? ProjectId,
+        string? ProjectName,
+        bool AttachDiff,
         IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers);
 
     private static object RotationResponse(
@@ -2233,7 +2391,10 @@ internal static partial class ChannelManagementEndpoints
         bool NativeAvailable,
         string? NativeAvailabilityReason,
         DateTime? NativeObservedAt,
-        bool RequireAgentName);
+        bool RequireAgentName,
+        Guid? ProjectId,
+        string? ProjectName,
+        bool AttachDiff);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,
@@ -2244,6 +2405,8 @@ internal static partial class ChannelManagementEndpoints
         string ChannelMode,
         string? ScopeId,
         string ConversationId);
+
+    private sealed record BindingProject(Guid Id, string State, Guid? DefaultProviderId);
 
     private sealed record ValidatedProviderSelection(
         ProviderConfig Provider,

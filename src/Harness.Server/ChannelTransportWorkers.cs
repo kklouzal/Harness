@@ -1177,7 +1177,8 @@ internal sealed class ChannelOutboxStore(
     ChannelTypingWakeSignal typingWakeSignal,
     ChannelActivityWakeSignal activityWakeSignal,
     ConversationContextService contextService,
-    ILogger<ChannelOutboxStore> logger)
+    ILogger<ChannelOutboxStore> logger,
+    IChannelTurnChangeSource? turnChanges = null)
 {
     private static readonly JsonSerializerOptions PresentationJsonOptions = new(
         JsonSerializerDefaults.Web)
@@ -1187,6 +1188,11 @@ internal sealed class ChannelOutboxStore(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    // Cloak's per-message upload total; a generated file never pushes a reply past it.
+    internal const long MaxGeneratedDeliveryBytes = 25 * 1024 * 1024;
+
+    private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
 
     internal async Task EnqueueResponseAsync(
         Guid eventId,
@@ -1294,7 +1300,123 @@ internal sealed class ChannelOutboxStore(
     internal async Task<bool> PrepareNextPresentationAsync(
         CancellationToken cancellationToken)
     {
-        const string selectSql = """
+        ChannelPresentationSource? source = null;
+        await using (var connection = new NpgsqlConnection(_connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand(_presentationSelectSql, connection);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            if (await reader.ReadAsync(cancellationToken))
+                source = new(
+                    reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+                    reader.IsDBNull(3) ? null : reader.GetString(3),
+                    reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5),
+                    reader.IsDBNull(6) ? null : reader.GetString(6),
+                    reader.IsDBNull(7) ? null : reader.GetInt32(7),
+                    reader.GetBoolean(8), reader.GetBoolean(9), reader.GetBoolean(10),
+                    reader.IsDBNull(11) ? null : reader.GetString(11),
+                    reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetGuid(13));
+        }
+        if (source is null) return false;
+
+        var projection = await BuildPresentationAsync(source, cancellationToken);
+        var changes = IsFinalReply(source) && turnChanges is not null
+            ? await ReadTurnChangesAsync(turnChanges, source, cancellationToken)
+            : null;
+        if (changes is not null) projection = WithChanges(projection, changes.Summary);
+        const string updateSql = """
+            UPDATE channel_outbox
+            SET content=@content, presentation=@presentation,
+                generated_file_name=@file_name, generated_file_media_type=@file_media_type,
+                generated_file=@file,
+                presentation_pending=false, updated_at=clock_timestamp()
+            WHERE id=@id AND status='queued' AND presentation_pending;
+            """;
+        await using var updateConnection = new NpgsqlConnection(_connectionString);
+        await updateConnection.OpenAsync(cancellationToken);
+        await using var update = new NpgsqlCommand(updateSql, updateConnection);
+        update.Parameters.AddWithValue("id", source.Id);
+        update.Parameters.AddWithValue("content", projection.Content);
+        update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value =
+            projection.Presentation is null
+                ? DBNull.Value
+                : JsonSerializer.Serialize(
+                    ChannelPresentationContract.Validate(projection.Presentation),
+                    PresentationJsonOptions);
+        update.Parameters.Add("file_name", NpgsqlDbType.Text).Value =
+            (object?)changes?.File?.FileName ?? DBNull.Value;
+        update.Parameters.Add("file_media_type", NpgsqlDbType.Text).Value =
+            (object?)changes?.File?.MediaType ?? DBNull.Value;
+        update.Parameters.Add("file", NpgsqlDbType.Bytea).Value =
+            (object?)changes?.File?.Content ?? DBNull.Value;
+        return await update.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
+    // The final reply of a run: its last assistant message after success, or the failure notice.
+    private static bool IsFinalReply(ChannelPresentationSource source) =>
+        source.EventKind == "message" && source.RunId is not null
+        && (source.SourceRunSequence is null || source.IsTerminalAssistant);
+
+    // The diff rides with the reply's own files; it is left out (and the summary says so) when it
+    // would exceed the per-delivery file count or the channel's per-message upload total.
+    private async Task<ChannelTurnChanges?> ReadTurnChangesAsync(
+        IChannelTurnChangeSource source,
+        ChannelPresentationSource reply,
+        CancellationToken cancellationToken)
+    {
+        var changes = await source.ReadAsync(
+            reply.OwnerUserId, reply.RunId!.Value, reply.AttachDiff, cancellationToken);
+        if (changes?.File is not { } file) return changes;
+        long count = 0, bytes = 0;
+        if (reply.SourceMessageId is { } messageId)
+        {
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand("""
+                SELECT count(*), COALESCE(sum(byte_length), 0)::bigint
+                FROM message_attachments
+                WHERE owner_user_id=@owner AND message_id=@message;
+                """, connection);
+            command.Parameters.AddWithValue("owner", reply.OwnerUserId);
+            command.Parameters.AddWithValue("message", messageId);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            count = reader.GetInt64(0);
+            bytes = reader.GetInt64(1);
+        }
+        return count < AttachmentLimits.MaxFilesPerTurn
+               && bytes + file.Content.Length <= MaxGeneratedDeliveryBytes
+            ? changes
+            : changes with
+            {
+                Summary = changes.Summary + "\n(The diff was not attached: this reply already carries the most files a message can hold.)",
+                File = null
+            };
+    }
+
+    // The outbox content bound (channel_outbox.content); a reply already at it keeps its text
+    // unchanged rather than failing every presentation attempt.
+    private const int MaxOutboxContentCharacters = 1_048_576;
+
+    private static ChannelPresentationProjection WithChanges(
+        ChannelPresentationProjection projection,
+        string summary)
+    {
+        var content = projection.Content.TrimEnd() + "\n\n" + summary;
+        if (content.Length > MaxOutboxContentCharacters) return projection;
+        if (projection.Presentation is not { } presentation
+            || presentation.Sections.Count >= ChannelPresentationContract.MaxSections
+            || summary.Length > ChannelPresentationContract.MaxSectionContentCharacters)
+            return new(content, null);
+        return new(content, presentation with
+        {
+            Sections = [.. presentation.Sections,
+                new(ChannelPresentationSectionKind.Detail, "Changes", summary)]
+        });
+    }
+
+    // The turn-change source contributes its bounded wait predicate.
+    private static string BuildPresentationSelectSql(IChannelTurnChangeSource? turnChanges) => $$"""
             SELECT o.id, o.content, e.kind, e.disposition, o.source_run_id,
                    e.owner_user_id, r.status, o.source_run_sequence,
                    o.source_run_sequence IS NOT NULL
@@ -1308,7 +1430,8 @@ internal sealed class ChannelOutboxStore(
                          AND later.run_sequence > o.source_run_sequence
                    ),
                    COALESCE(b.show_thinking, TRUE),
-                   COALESCE(b.show_token_usage, TRUE), e.command_name
+                   COALESCE(b.show_token_usage, TRUE), e.command_name,
+                   COALESCE(b.attach_diff, FALSE), o.source_message_id
             FROM channel_outbox o
             INNER JOIN channel_accounts a
               ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
@@ -1321,6 +1444,17 @@ internal sealed class ChannelOutboxStore(
               AND o.available_at <= clock_timestamp()
               AND a.enabled
               AND a.authentication_state IN ('not_required', 'authenticated')
+              -- A run's final reply waits (bounded) until the run's changes are recorded,
+              -- holding later replies of its route behind it.
+              AND NOT (o.source_run_id IS NOT NULL AND e.kind='message'
+                  AND (o.source_run_sequence IS NULL
+                       OR r.status='succeeded' AND NOT EXISTS (
+                           SELECT 1 FROM messages later
+                           WHERE later.run_id=o.source_run_id
+                             AND later.owner_user_id=o.owner_user_id
+                             AND later.role='assistant'
+                             AND later.run_sequence > o.source_run_sequence))
+                  AND {{turnChanges?.AwaitingSql("r") ?? "FALSE"}})
               AND NOT EXISTS (
                   SELECT 1
                   FROM channel_outbox earlier
@@ -1349,44 +1483,6 @@ internal sealed class ChannelOutboxStore(
                      o.source_run_sequence NULLS LAST, o.id
             LIMIT 1;
             """;
-        ChannelPresentationSource? source = null;
-        await using (var connection = new NpgsqlConnection(_connectionString))
-        {
-            await connection.OpenAsync(cancellationToken);
-            await using var command = new NpgsqlCommand(selectSql, connection);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
-                source = new(
-                    reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
-                    reader.IsDBNull(3) ? null : reader.GetString(3),
-                    reader.IsDBNull(4) ? null : reader.GetGuid(4), reader.GetGuid(5),
-                    reader.IsDBNull(6) ? null : reader.GetString(6),
-                    reader.IsDBNull(7) ? null : reader.GetInt32(7),
-                    reader.GetBoolean(8), reader.GetBoolean(9), reader.GetBoolean(10),
-                    reader.IsDBNull(11) ? null : reader.GetString(11));
-        }
-        if (source is null) return false;
-
-        var projection = await BuildPresentationAsync(source, cancellationToken);
-        const string updateSql = """
-            UPDATE channel_outbox
-            SET content=@content, presentation=@presentation,
-                presentation_pending=false, updated_at=clock_timestamp()
-            WHERE id=@id AND status='queued' AND presentation_pending;
-            """;
-        await using var updateConnection = new NpgsqlConnection(_connectionString);
-        await updateConnection.OpenAsync(cancellationToken);
-        await using var update = new NpgsqlCommand(updateSql, updateConnection);
-        update.Parameters.AddWithValue("id", source.Id);
-        update.Parameters.AddWithValue("content", projection.Content);
-        update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value =
-            projection.Presentation is null
-                ? DBNull.Value
-                : JsonSerializer.Serialize(
-                    ChannelPresentationContract.Validate(projection.Presentation),
-                    PresentationJsonOptions);
-        return await update.ExecuteNonQueryAsync(cancellationToken) == 1;
-    }
 
     private async Task<ChannelPresentationProjection> BuildPresentationAsync(
         ChannelPresentationSource source,
@@ -1748,7 +1844,9 @@ internal sealed class ChannelOutboxStore(
                    claimed.native_group_id, claimed.content,
                    claimed.presentation::text,
                    e.native_message_id, e.native_user_id, e.occurred_at,
-                   claimed.source_message_id, claimed.owner_user_id
+                   claimed.source_message_id, claimed.owner_user_id,
+                   claimed.generated_file_name, claimed.generated_file_media_type,
+                   claimed.generated_file
             FROM claimed
             INNER JOIN channel_accounts a
               ON a.id=claimed.account_id AND a.owner_user_id=claimed.owner_user_id
@@ -1772,6 +1870,7 @@ internal sealed class ChannelOutboxStore(
         string sourceNativeUserId;
         Guid? sourceMessageId;
         Guid ownerUserId;
+        ChannelAttachmentUpload? generated = null;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
             if (!await reader.ReadAsync(cancellationToken))
@@ -1804,11 +1903,18 @@ internal sealed class ChannelOutboxStore(
                     reader.GetDateTime(14));
             sourceMessageId = reader.IsDBNull(15) ? null : reader.GetGuid(15);
             ownerUserId = reader.GetGuid(16);
+            if (!reader.IsDBNull(17))
+            {
+                var bytes = (byte[])reader.GetValue(19);
+                generated = new(reader.GetString(17), "file", reader.GetString(18), bytes.LongLength,
+                    _ => Task.FromResult<Stream>(new MemoryStream(bytes, writable: false)));
+            }
         }
-        var attachments = sourceMessageId is { } messageId
+        IReadOnlyList<ChannelAttachmentUpload> attachments = sourceMessageId is { } messageId
             ? await ReadAttachmentsAsync(
                 connection, transaction, ownerUserId, messageId, cancellationToken)
             : Array.Empty<ChannelAttachmentUpload>();
+        if (generated is not null) attachments = [.. attachments, generated];
         await transaction.CommitAsync(cancellationToken);
         var delivery = new ChannelDelivery(id, conversationKind, address,
             targetUserId, groupId, content, replyTo,
@@ -1928,7 +2034,9 @@ internal sealed class ChannelOutboxStore(
         bool IsTerminalAssistant,
         bool ShowThinking,
         bool ShowTokenUsage,
-        string? CommandName);
+        string? CommandName,
+        bool AttachDiff,
+        Guid? SourceMessageId);
 
     private sealed record ChannelPresentationProjection(
         string Content,

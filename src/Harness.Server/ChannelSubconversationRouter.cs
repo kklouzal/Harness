@@ -16,7 +16,9 @@ internal sealed record ChannelRoutePreparation(
     Guid? AgentId = null);
 
 // Creates only the durable Harness-side child mapping. Provider-specific code
-// decides which native identifier is a post/topic and emits it as ThreadId.
+// decides which native identifier is a post/topic and emits it as ThreadId. A
+// coding binding's child is a coding conversation of its project (database rows
+// only; the branch and worktree are created lazily before its first run).
 internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -38,7 +40,8 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
                      OR b.native_type_matches IS FALSE OR b.native_other_blocker IS NOT NULL
                      OR EXISTS(SELECT 1 FROM channel_native_scope_permissions permission
                         WHERE permission.owner_user_id=b.owner_user_id AND permission.account_id=b.account_id
-                            AND permission.native_scope_id=b.native_scope_id AND b.channel_mode='text' AND NOT permission.view_text)
+                            AND permission.native_scope_id=b.native_scope_id AND b.channel_mode='text' AND NOT permission.view_text),
+                   b.project_id
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
@@ -66,6 +69,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
         Guid templateConversationId;
         string displayName;
         string routingMode;
+        Guid? projectId;
         await using (var command = new NpgsqlCommand(sql, connection, transaction))
         {
             command.Parameters.AddWithValue("account_id", receipt.AccountId);
@@ -85,6 +89,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
             templateConversationId = reader.GetGuid(3);
             displayName = reader.GetString(4);
             routingMode = reader.GetString(5);
+            projectId = reader.IsDBNull(8) ? null : reader.GetGuid(8);
             if (!reader.GetBoolean(6))
                 return new(reader.GetBoolean(7) ? ChannelRoutePreparationStatus.NativeUnavailable
                     : ChannelRoutePreparationStatus.NativeVisibilityPending);
@@ -133,12 +138,12 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
         }
 
         var conversationId = Guid.NewGuid();
-        if (!await ChannelConversationControl.TryCloneConversationAsync(
-                connection, transaction, ownerUserId, agentId,
+        if (!await ChannelConversationControl.TryCloneBindingConversationAsync(
+                connection, transaction, ownerUserId, agentId, projectId,
                 templateConversationId, conversationId,
                 ChannelConversationControl.SubconversationTitle(
                     displayName, nativeId, conversationId),
-                cancellationToken))
+                displayName, cancellationToken))
             return new(ChannelRoutePreparationStatus.ProviderUnavailable);
 
         await using (var insert = new NpgsqlCommand("""

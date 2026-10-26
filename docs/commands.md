@@ -15,7 +15,7 @@ Harness has one server-side command registry for the web composer and channel ad
 | `/compact` | control | Starts the same manual compaction as the Compact button (idle conversations only). |
 | `/init [focus]` | turn | Asks the agent to inspect the workspace and create or improve the root `AGENTS.md` (build/test commands, layout, conventions, gotchas), using only facts it verified. The prompt matches how [project instructions](context.md#project-instructions) are delivered. |
 
-In a coding conversation (not its subagent transcripts) the coding module adds these control commands ([Coding projects](coding.md)):
+In a coding conversation (not its subagent transcripts), including one created by a [coding binding](channels.md#coding-bindings) on Cloak, the coding module adds these control commands ([Coding projects](coding.md)):
 
 | Command | Effect |
 |---|---|

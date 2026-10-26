@@ -394,14 +394,17 @@ internal sealed record CommandExecutionRoot(ExecutionRoot Root)
 // The one place a command's execution root is derived: the conversation's resolved
 // execution root (agent workspace, or the coding worktree). The resolver is created
 // on first use, so command paths that never reach a root (control commands) do not
-// depend on workspace configuration.
-internal sealed class CommandExecutionRoots(Lazy<ExecutionRootResolver> roots)
+// depend on workspace configuration. A coding conversation's pending worktree (one
+// created by a channel binding, or whose creation failed) is created first, exactly as
+// before a run, so its templates are the branch's own files.
+internal sealed class CommandExecutionRoots(Lazy<ExecutionRootResolver> roots, Lazy<CodingRunHooks>? coding = null)
 {
     internal async Task<CommandExecutionRoot> ResolveAsync(CommandRoute route, CancellationToken cancellationToken)
     {
         var resolver = roots.Value;
-        return new(resolver.Prepare(
-            await resolver.ResolveAsync(route.AgentId, route.ConversationId, cancellationToken)));
+        var root = await resolver.ResolveAsync(route.AgentId, route.ConversationId, cancellationToken);
+        if (coding is not null) await coding.Value.EnsureWorktreeAsync(root, cancellationToken);
+        return new(resolver.Prepare(root));
     }
 }
 

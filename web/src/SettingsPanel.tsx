@@ -198,7 +198,8 @@ function SettingsContent({ settings, channelSettings }: { settings: SettingsCont
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && channelSettings.detail}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'web-search' && <WebSearchSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'language-packs' && <LanguagePackSettings />}
-        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'rules' && <RulesSettings agents={settings.agents} />}
+        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'rules' && <RulesSettings agents={settings.agents}
+          clearProjectFilter={settings.clearRulesProjectFilter} projectFilter={settings.rulesProjectFilter} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'commands' && <CommandTemplateSettings />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'runtime' && <RuntimeSettingsForm settings={settings} />}
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'storage' && <StorageGovernanceCard settings={settings} />}

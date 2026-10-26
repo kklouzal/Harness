@@ -4474,6 +4474,20 @@ internal sealed class DatabaseInitializer(
                     AND native_scope_id IS NOT NULL
                     AND native_thread_id IS NULL));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        -- Coding bindings (docs/channels.md#coding-bindings): every conversation the
+        -- binding creates codes in this project. The owner-consistent foreign key to
+        -- projects belongs to the projects module (CodingSchema), which refuses
+        -- deleting a project that a binding still targets.
+        ALTER TABLE channel_bindings ADD COLUMN IF NOT EXISTS project_id uuid;
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS attach_diff boolean NOT NULL DEFAULT FALSE;
+        DO $$ BEGIN
+            ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_project_shape_check
+                CHECK ((project_id IS NULL OR channel_mode = 'text')
+                    AND (NOT attach_diff OR project_id IS NOT NULL));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        CREATE INDEX IF NOT EXISTS channel_bindings_project_idx
+            ON channel_bindings (project_id) WHERE project_id IS NOT NULL;
         CREATE INDEX IF NOT EXISTS channel_bindings_enabled_account_idx
             ON channel_bindings (account_id, owner_user_id, id)
             WHERE enabled;
@@ -4934,6 +4948,20 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS presentation jsonb;
         ALTER TABLE channel_outbox
             ADD COLUMN IF NOT EXISTS presentation_pending boolean NOT NULL DEFAULT false;
+        -- A file the presentation step generated for this delivery (a coding turn's
+        -- bounded .diff); stored with the row so a retry sends the same bytes.
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS generated_file_name text;
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS generated_file_media_type text;
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS generated_file bytea;
+        DO $$ BEGIN
+            ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_generated_file_check
+                CHECK ((generated_file_name IS NULL) = (generated_file IS NULL)
+                    AND (generated_file_name IS NULL) = (generated_file_media_type IS NULL)
+                    AND (generated_file_name IS NULL OR (
+                        generated_file_name ~ '^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$'
+                        AND generated_file_media_type ~ '^[a-z]+/[a-z0-9.+-]{1,100}$'
+                        AND octet_length(generated_file) BETWEEN 1 AND 1048576)));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         DO $migration$
         BEGIN
             IF NOT EXISTS (

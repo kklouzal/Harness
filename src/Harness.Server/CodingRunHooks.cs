@@ -25,28 +25,46 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
         return new(Service, Service.Worktree(branch), claim, root, logger);
     }
 
-    /// <summary>D1.8: the turn commit of a settled run. Never throws (a throw would block the conversation).</summary>
+    /// <summary>
+    /// D1.8: the turn commit of a settled run, then the settlement record that releases a channel
+    /// reply waiting to carry the turn's change summary. Never throws (a throw would block the
+    /// conversation); without the record the reply is sent after a bounded wait without a summary.
+    /// </summary>
     internal async Task CommitTurnAsync(RunWorker.RunClaim claim, CancellationToken cancellationToken)
     {
         if (claim.IsSubagent) return; // A child's changes are committed with its parent's turn.
+        CodingBranch? branch = null;
         try
         {
-            var branch = await Service.Store.GetBranchAsync(claim.ConversationId, cancellationToken);
-            if (branch is not { ConversationExists: true, WorktreeState: "present" }) return;
-            await Service.CommitTurnAsync(Service.Worktree(branch), claim.OwnerUserId, claim.Id, cancellationToken);
-            // A new tip (turn commit, milestone, sync or rewind) updates an open pull request; the
-            // upstream service only queues the push.
-            if (upstream is not null && await Service.UnnotifiedTipAsync(branch, cancellationToken) is { } moved)
+            branch = await Service.Store.GetBranchAsync(claim.ConversationId, cancellationToken);
+            if (branch is { ConversationExists: true, WorktreeState: "present" })
             {
-                await upstream.UpdateAfterTurnCommitAsync(claim.OwnerUserId, branch.ProjectId, branch.ConversationId, moved.Tip,
-                    moved.Rewritten, cancellationToken);
-                await Service.Store.SetNotifiedTipAsync(branch.ConversationId, moved.Tip, cancellationToken);
+                await Service.CommitTurnAsync(Service.Worktree(branch), claim.OwnerUserId, claim.Id, cancellationToken);
+                // A new tip (turn commit, milestone, sync or rewind) updates an open pull request;
+                // the upstream service only queues the push.
+                if (upstream is not null && await Service.UnnotifiedTipAsync(branch, cancellationToken) is { } moved)
+                {
+                    await upstream.UpdateAfterTurnCommitAsync(claim.OwnerUserId, branch.ProjectId, branch.ConversationId,
+                        moved.Tip, moved.Rewritten, cancellationToken);
+                    await Service.Store.SetNotifiedTipAsync(branch.ConversationId, moved.Tip, cancellationToken);
+                }
             }
         }
         catch (Exception failure)
         {
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(failure, "Turn commit for run {RunId} could not be attempted", claim.Id);
+        }
+        if (branch is null) return;
+        try
+        {
+            await Service.Store.RecordTurnSettledAsync(claim.Id, cancellationToken);
+        }
+        catch (Exception failure)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(failure, "The turn settlement of run {RunId} could not be recorded; its channel reply waits for its bound",
+                    claim.Id);
         }
     }
 }

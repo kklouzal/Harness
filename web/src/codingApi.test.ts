@@ -1,0 +1,240 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  codingConversationBody, codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
+  decodeCodingSnapshot, decodeCodingState, decodeFileContent, decodeFileListing, decodeModeResult, decodeProject, decodeProjectCreated,
+  decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageReport,
+  decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
+  runningJobsRefusal, upstreamDraft, upstreamRequestBody,
+} from './codingApi.ts'
+
+const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+const sha = (c: string) => c.repeat(40)
+const stamp = '2026-10-26T10:00:00.123456Z'
+const project = (overrides: Record<string, unknown> = {}) => ({
+  id: id(1), name: 'Harness', defaultBranch: 'main', defaultAgentId: id(2), defaultProviderId: null, defaultModel: null,
+  storageKind: 'local', state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3, revision: 3,
+  language: { packs: null, formatOnEdit: null }, createdAt: stamp, updatedAt: stamp, ...overrides,
+})
+const branch = (overrides: Record<string, unknown> = {}) => ({
+  conversationId: id(10), projectId: id(1), agentId: id(2), title: 'Add tests', branchName: 'harness/add-tests-0000',
+  baseCommit: sha('a'), forkedFromCheckpointId: null, status: 'active', worktree: { state: 'present', error: null },
+  mode: 'build', modeRevision: 1, syncOperation: null, lastActivityAt: stamp, createdAt: stamp, ...overrides,
+})
+const checkpoint = (sequence: number, overrides: Record<string, unknown> = {}) => ({
+  id: id(100 + sequence), sequence, kind: 'snapshot', runId: id(50), runSequence: 4, label: null, commit: sha('b'),
+  filesChanged: 2, insertions: 10, deletions: 1, omittedFiles: [], available: true, createdAt: stamp, ...overrides,
+})
+const diagnostic = (overrides: Record<string, unknown> = {}) => ({
+  id: id(200), projectId: id(1), conversationId: null, runId: null, kind: 'storage_warning', code: 'project_quota',
+  message: 'The project uses 11.0 GiB, above its soft quota of 10.0 GiB.', occurrences: 2, createdAt: stamp, lastSeenAt: stamp, ...overrides,
+})
+const snapshot = (overrides: Record<string, unknown> = {}) => ({
+  projectId: id(1), projectName: 'Harness', branch: 'harness/add-tests-0000', base: 'main', mode: 'plan', modeRevision: 2,
+  worktreeState: 'present', syncOperation: null, checkpointCount: 3, latestCheckpoint: checkpoint(3), redoAvailable: false,
+  diagnostics: [diagnostic()], ...overrides,
+})
+
+test('projects decode with their invariants', () => {
+  assert.equal(decodeProjects([project(), project({ id: id(3), state: 'creating', mainCommit: null })]).length, 2)
+  assert.throws(() => decodeProjects([project(), project()]), /invalid/)
+  for (const change of [{ state: 'ready', mainCommit: null }, { state: 'creating' }, { storageKind: 'nfs' }, { defaultBranch: '-x' },
+    { defaultModel: 'gpt', defaultProviderId: null }, { name: '' }, { name: 'x'.repeat(101) }, { revision: 0 }, { softQuotaBytes: 0 },
+    { createdAt: 'yesterday' }, { id: 'project' }, { language: null }, { language: { packs: ['Python'], formatOnEdit: null } },
+    { language: { packs: ['python', 'python'], formatOnEdit: null } }, { language: { packs: null, formatOnEdit: 'yes' } },
+    { language: { packs: Array.from({ length: 17 }, (_, index) => `p${index}`), formatOnEdit: null } }])
+    assert.throws(() => decodeProject(project(change)), JSON.stringify(change))
+  assert.deepEqual(decodeProject(project({ language: { packs: ['python'], formatOnEdit: true } })).language, { packs: ['python'], formatOnEdit: true })
+})
+
+test('project creation reports the copy', () => {
+  const created = decodeProjectCreated({ project: project(), omittedFiles: ['big.bin'], import: {
+    files: 3, directories: 1, symbolicLinks: 0, bytes: 900, skippedSpecial: 0, skippedRuntime: 2, skippedRepositories: 0 } })
+  assert.equal(created.import?.skippedRuntime, 2)
+  assert.equal(decodeProjectCreated({ project: project(), import: null, omittedFiles: [] }).import, null)
+  assert.throws(() => decodeProjectCreated({ project: project(), import: { files: -1 }, omittedFiles: [] }))
+})
+
+test('project create bodies validate the source and branch', () => {
+  const draft = { ...emptyProjectDraft(id(2)), name: '  Site  ' }
+  assert.deepEqual(projectCreateBody(draft), { name: 'Site', defaultBranch: 'main', defaultAgentId: id(2) })
+  assert.deepEqual(projectCreateBody({ ...draft, source: 'import', importPath: '/src/app/' }).import, { agentId: id(2), path: 'src/app' })
+  assert.deepEqual(projectCreateBody({ ...draft, source: 'import', importPath: '' }).import, { agentId: id(2), path: '.' })
+  assert.equal(projectCreateBody({ ...draft, defaultAgentId: '' }).defaultAgentId, null)
+  assert.throws(() => projectCreateBody({ ...draft, name: ' ' }), /project name/)
+  assert.throws(() => projectCreateBody({ ...draft, defaultBranch: 'feature/x' }), /simple branch/)
+  assert.throws(() => projectCreateBody({ ...draft, source: 'import', importPath: 'a/../b' }), /relative path/)
+  assert.throws(() => projectCreateBody({ ...draft, source: 'import', importAgentId: '' }), /agent/)
+  assert.equal(projectCreateBody({ ...draft, addDefaultIgnores: true }).addDefaultIgnores, true)
+  assert.equal('addDefaultIgnores' in projectCreateBody(draft), false)
+  assert.equal('addDefaultIgnores' in projectCreateBody({ ...draft, source: 'clone', cloneUrl: 'https://github.com/a/b', addDefaultIgnores: true }), false)
+})
+
+test('a clone names its repository, sends a token only when given, and takes the repository default branch', () => {
+  const draft = { ...emptyProjectDraft(id(2)), name: 'Site', source: 'clone' as const, cloneUrl: ' https://github.com/example/site.git ' }
+  assert.deepEqual(projectCreateBody(draft), { name: 'Site', defaultAgentId: id(2), clone: { url: 'https://github.com/example/site.git' } })
+  assert.deepEqual(projectCreateBody({ ...draft, cloneToken: ' github_pat_1 ', defaultBranch: 'not/simple' }).clone,
+    { url: 'https://github.com/example/site.git', token: 'github_pat_1' })
+  for (const url of ['https://gitlab.com/a/b', 'http://github.com/a/b', 'https://github.com/a', 'https://github.com/-a/b', 'https://github.com/a/b/'])
+    assert.throws(() => projectCreateBody({ ...draft, cloneUrl: url }), /github\.com/, url)
+  assert.throws(() => projectCreateBody({ ...draft, cloneToken: 'two words' }), /token/)
+})
+
+test('project updates replace the editable settings at a revision', () => {
+  const draft = projectSettingsDraft(decodeProject(project()))
+  assert.equal(draft.softQuotaGiB, '10')
+  assert.deepEqual(projectUpdateBody({ ...draft, defaultProviderId: id(4), defaultModel: ' m ' }, 3), {
+    revision: 3, name: 'Harness', defaultAgentId: id(2), defaultProviderId: id(4), defaultModel: 'm', softQuotaBytes: 10 * 1024 ** 3,
+    language: { packs: null, formatOnEdit: null } })
+  const selected = projectSettingsDraft(decodeProject(project({ language: { packs: ['typescript', 'python'], formatOnEdit: false } })))
+  assert.deepEqual([selected.languagePacks, selected.formatOnEdit], [['python', 'typescript'], 'off'])
+  assert.deepEqual(projectUpdateBody({ ...selected, formatOnEdit: 'on' }, 3).language, { packs: ['python', 'typescript'], formatOnEdit: true })
+  assert.throws(() => projectUpdateBody({ ...selected, languagePacks: Array.from({ length: 17 }, (_, index) => `p${index}`) }, 3), /at most 16/)
+  assert.throws(() => projectUpdateBody({ ...draft, defaultModel: 'm' }, 3), /provider/)
+  assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: '0' }, 3), /quota/)
+  assert.throws(() => projectUpdateBody({ ...draft, softQuotaGiB: 'ten' }, 3), /quota/)
+})
+
+test('coding conversations must belong to the listed project', () => {
+  assert.equal(decodeCodingConversations([branch(), branch({ conversationId: id(11), status: 'merged', mode: 'plan' })], id(1)).length, 2)
+  assert.throws(() => decodeCodingConversations([branch({ projectId: id(9) })], id(1)))
+  for (const change of [{ branchName: 'main' }, { status: 'deleted' }, { worktree: { state: 'gone', error: null } }, { mode: 'ask' },
+    { syncOperation: 'cherry-pick' }, { modeRevision: 0 }, { baseCommit: 'abc' }])
+    assert.throws(() => decodeCodingConversations([branch(change)], id(1)), JSON.stringify(change))
+  assert.deepEqual(codingConversationBody({ title: ' ', agentId: id(2), forkFromCheckpointId: null }),
+    { title: null, agentId: id(2), forkFromCheckpointId: null })
+  assert.throws(() => codingConversationBody({ title: '', agentId: '', forkFromCheckpointId: null }), /agent/)
+})
+
+test('the snapshot coding section is strict and bounded', () => {
+  assert.equal(decodeCodingSnapshot(snapshot()).mode, 'plan')
+  assert.equal(isCodingSnapshot(snapshot({ checkpointCount: 0, latestCheckpoint: null })), true)
+  for (const change of [{ checkpointCount: 0 }, { latestCheckpoint: null }, { diagnostics: Array.from({ length: 11 }, (_, n) => diagnostic({ id: id(300 + n) })) },
+    { diagnostics: [diagnostic({ kind: 'unknown' })] }, { diagnostics: [diagnostic({ code: 'Bad-Code' })] }, { mode: 'Plan' },
+    { worktreeState: 'deleted' }, { branch: 'main' }])
+    assert.equal(isCodingSnapshot(snapshot(change)), false, JSON.stringify(change))
+  assert.throws(() => decodeCodingSnapshot(snapshot({ latestCheckpoint: checkpoint(1, { kind: 'stash' }) })))
+})
+
+test('the live coding state names its conversation and plan path', () => {
+  const state = decodeCodingState({ conversation: branch(), base: 'main', planPath: `.harness/plans/${id(10)}.md`, gitError: null,
+    git: { head: 'harness/add-tests-0000', ahead: 2, behind: 1, changed: [{ status: ' M', path: 'a.ts' }], changedTruncated: false,
+      conflicts: [], invariantViolations: [{ code: 'branch_switched', message: 'The worktree is on main.' }] },
+    latestCheckpoint: null, redoAvailable: true, diagnostics: [] }, id(10))
+  assert.equal(state.git?.ahead, 2)
+  assert.equal(state.git?.invariantViolations[0]?.code, 'branch_switched')
+  assert.throws(() => decodeCodingState({ conversation: branch(), base: 'main', planPath: '.harness/plans/other.md', git: null,
+    gitError: null, latestCheckpoint: null, redoAvailable: false, diagnostics: [] }, id(10)))
+  assert.throws(() => decodeCodingState({ conversation: branch(), base: 'main', planPath: `.harness/plans/${id(10)}.md`, gitError: null,
+    git: { head: null, ahead: 0, behind: 0, changed: [{ status: 'M', path: 'a' }], changedTruncated: false, conflicts: [],
+      invariantViolations: [] }, latestCheckpoint: null, redoAvailable: false, diagnostics: [] }, id(10)))
+  assert.throws(() => decodeCodingState({ conversation: branch(), base: 'main', planPath: `.harness/plans/${id(10)}.md`, git: null,
+    gitError: null, latestCheckpoint: null, redoAvailable: false, diagnostics: [] }, id(11)))
+})
+
+test('mode results and running-job refusals', () => {
+  assert.deepEqual(decodeModeResult({ mode: 'plan', revision: 4 }), { mode: 'plan', revision: 4 })
+  assert.throws(() => decodeModeResult({ mode: 'plan', revision: 0 }))
+  assert.deepEqual(runningJobsRefusal({ error: 'x', runningJobs: [id(7)] }), [id(7)])
+  assert.equal(runningJobsRefusal({ error: 'A turn is running.' }), null)
+  assert.equal(runningJobsRefusal({ runningJobs: ['job'] }), null)
+})
+
+test('checkpoint pages are newest first', () => {
+  assert.equal(decodeCheckpointPage({ checkpoints: [checkpoint(3), checkpoint(2), checkpoint(1, { kind: 'base', runId: null })], more: false })
+    .checkpoints.length, 3)
+  assert.throws(() => decodeCheckpointPage({ checkpoints: [checkpoint(2), checkpoint(3)], more: false }))
+  assert.throws(() => decodeCheckpointPage({ checkpoints: [checkpoint(2, { omittedFiles: [1] })], more: false }))
+  const diff = decodeCheckpointDiff({ checkpoint: checkpoint(2), from: id(101), diff: 'diff --git a/x b/x\n', truncated: false }, id(102))
+  assert.equal(diff.from, id(101))
+  assert.throws(() => decodeCheckpointDiff({ checkpoint: checkpoint(2), from: null, diff: '', truncated: false }, id(103)))
+})
+
+test('diffs, rewinds and redo', () => {
+  assert.equal(decodeCodingDiff({ from: sha('c'), filesChanged: 1, insertions: 2, deletions: 0, diff: '', truncated: true, omittedFiles: [] })
+    .truncated, true)
+  assert.throws(() => decodeCodingDiff({ from: 'main', filesChanged: 1, insertions: 2, deletions: 0, diff: '', truncated: false, omittedFiles: [] }))
+  const outcome = { rewindId: id(400), scope: 'files_and_conversation', state: 'pending', checkpoint: checkpoint(2),
+    restoredFiles: ['a.ts'], branchResetTo: null, conversationHiddenAtNextMessage: true }
+  assert.equal(decodeRewindOutcome(outcome, id(102), 'files_and_conversation').restoredFiles.length, 1)
+  assert.throws(() => decodeRewindOutcome(outcome, id(102), 'files'))
+  assert.throws(() => decodeRewindOutcome({ ...outcome, conversationHiddenAtNextMessage: false }, id(102), 'files_and_conversation'))
+  assert.deepEqual(decodeRedoOutcome({ rewindId: id(400), state: 'redone' }), { rewindId: id(400), state: 'redone' })
+  assert.throws(() => decodeRedoOutcome({ rewindId: id(400), state: 'pending' }))
+})
+
+test('file listings and contents', () => {
+  const listing = decodeFileListing({ commit: sha('d'), path: 'src', truncated: false, entries: [
+    { name: 'app', type: 'directory', mode: '040000', size: null }, { name: 'main.ts', type: 'file', mode: '100644', size: 12 }] }, 'src')
+  assert.equal(listing.entries.length, 2)
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: 'lib', truncated: false, entries: [] }, 'src'))
+  assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false,
+    entries: [{ name: 'a/b', type: 'file', mode: '100644', size: 1 }] }, ''))
+  assert.equal(decodeFileContent({ commit: sha('d'), path: 'a.png', size: 9, binary: true, content: null, truncated: false }, 'a.png').binary, true)
+  assert.throws(() => decodeFileContent({ commit: sha('d'), path: 'a', size: 1, binary: true, content: 'x', truncated: false }, 'a'))
+})
+
+test('storage reports', () => {
+  const report = decodeStorageReport({ measurement: { historyBytes: 10, worktreeBytes: 20, dependencyBytes: 5, cacheBytes: 3, worktrees: 1,
+    truncated: false, measuredAt: stamp }, measuredAt: stamp, refreshRequested: false, snapshotCount: 4, softQuotaBytes: 100,
+  disk: { totalBytes: 1000, freeBytes: 400 }, warnings: [diagnostic()] })
+  assert.equal(report.warnings.length, 1)
+  assert.throws(() => decodeStorageReport({ measurement: null, measuredAt: null, refreshRequested: false, snapshotCount: 0,
+    softQuotaBytes: 100, disk: { totalBytes: 1, freeBytes: 2 }, warnings: [] }))
+})
+
+const upstream = (overrides: Record<string, unknown> = {}) => ({
+  projectId: id(1), configured: true, url: 'https://github.com/kklouzal/Harness', repositoryOwner: 'kklouzal', repositoryName: 'Harness',
+  defaultBranch: 'main', branchPrefix: 'harness/harness/', defaultBranchPrefix: 'harness/harness/', autoUpdatePullRequests: true,
+  fetchIntervalSeconds: 900, credentialConfigured: true, credentialUsable: true, credentialUpdatedAt: stamp, credentialExpiresAt: null,
+  credentialStorageAvailable: true, revision: 2, lastFetch: { at: stamp, status: 'up_to_date', error: null, upstreamCommit: sha('a'),
+    localCommit: sha('a'), nextAt: stamp }, ...overrides,
+})
+
+test('upstream views never carry a token and keep their invariants', () => {
+  assert.equal(decodeUpstream(upstream(), id(1)).credentialUsable, true)
+  const unset = decodeUpstream(upstream({ configured: false, url: null, repositoryOwner: null, repositoryName: null, defaultBranch: null,
+    branchPrefix: null, credentialConfigured: false, credentialUsable: false, credentialUpdatedAt: null, revision: null, lastFetch: null }), id(1))
+  assert.equal(upstreamDraft(unset).credentialAction, 'replace')
+  for (const change of [{ configured: false }, { revision: null }, { credentialConfigured: false }, { fetchIntervalSeconds: 30 }])
+    assert.throws(() => decodeUpstream(upstream(change), id(1)), JSON.stringify(change))
+  assert.throws(() => decodeUpstream(upstream(), id(2)))
+})
+
+test('upstream request bodies send the token only on replace', () => {
+  const draft = upstreamDraft(decodeUpstream(upstream(), id(1)))
+  const kept = upstreamRequestBody(draft, 2)
+  assert.equal('token' in kept, false)
+  assert.equal(kept.credentialAction, 'keep')
+  assert.equal(upstreamRequestBody({ ...draft, credentialAction: 'replace', token: ' github_pat_x ' }, 2).token, 'github_pat_x')
+  assert.throws(() => upstreamRequestBody({ ...draft, credentialAction: 'replace', token: '' }, 2), /token/)
+  assert.throws(() => upstreamRequestBody({ ...draft, url: 'https://gitlab.com/a/b' }, 2), /github/)
+  assert.throws(() => upstreamRequestBody({ ...draft, branchPrefix: 'harness' }, 2), /prefix/)
+  assert.equal(upstreamRequestBody({ ...draft, url: 'https://github.com/a-b/c.git', fetchIntervalSeconds: null }, null).fetchIntervalSeconds, null)
+  assert.equal(decodeUpstreamSync({ status: 'diverged', upstreamCommit: sha('a'), localCommit: sha('b'), message: 'Local main has commits.' }).status, 'diverged')
+})
+
+const pullRequest = (overrides: Record<string, unknown> = {}) => ({
+  conversationId: id(10), projectId: id(1), remoteBranch: 'harness/harness/add-tests-0000', number: 12,
+  url: 'https://github.com/kklouzal/Harness/pull/12', state: 'open', headCommit: sha('e'), mergeCommit: null, mergedAt: null, closedAt: null,
+  pushedCommit: sha('e'), pushedAt: stamp, forcedAt: null, pendingCommit: null, pushError: null, pollError: null, mergeSettled: false,
+  ...overrides,
+})
+
+test('pull requests', () => {
+  assert.equal(decodePullRequestRead({ pullRequest: null }, id(10)), null)
+  assert.equal(decodePullRequestRead({ pullRequest: pullRequest() }, id(10))?.number, 12)
+  assert.equal(decodePullRequestRead({ pullRequest: pullRequest({ state: null, number: null, url: null,
+    pushError: { code: 'permission_missing', message: 'Contents: write is missing.' } }) }, id(10))?.pushError?.code, 'permission_missing')
+  assert.throws(() => decodePullRequestRead({}, id(10)))
+  assert.throws(() => decodePullRequestRead({ pullRequest: pullRequest({ url: 'https://example.com/pull/12' }) }, id(10)))
+  assert.throws(() => decodePullRequestRead({ pullRequest: pullRequest({ conversationId: id(11) }) }, id(10)))
+  assert.equal(decodePullRequestOpened({ pullRequest: pullRequest(), created: true, push: 'created' }, id(10)).created, true)
+  assert.throws(() => decodePullRequestOpened({ pullRequest: pullRequest(), created: true, push: 'rejected' }, id(10)))
+})
+
+test('paths encode their parameters', () => {
+  assert.equal(codingPaths.file(id(1), 'a b/c#.ts', 'harness/x'), `/api/projects/${id(1)}/file?path=a%20b%2Fc%23.ts&ref=harness%2Fx`)
+  assert.equal(codingPaths.diff(id(10), 'head', { path: 'x.ts' }), `/api/conversations/${id(10)}/diff?base=head&maxBytes=131072&path=x.ts`)
+  assert.equal(codingPaths.checkpoints(id(10), 7), `/api/conversations/${id(10)}/checkpoints?limit=50&before=7`)
+})

@@ -328,6 +328,20 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         return Bound(result.Stdout, maximumBytes, result.StdoutTruncated);
     }
 
+    /// <summary>
+    /// The exact patch bytes of a commit against its first parent, cut at a line boundary (and never
+    /// inside a UTF-8 sequence) to <paramref name="maximumBytes"/>; <c>Truncated</c> when cut.
+    /// </summary>
+    internal async Task<(byte[] Patch, bool Truncated)> CommitPatchAsync(ExecRootDescriptor root, string commit,
+        int maximumBytes, CancellationToken token)
+    {
+        var result = await RunAsync(root, ["diff-tree", "-r", "-p", "--no-color", "--find-renames", commit + "^", commit],
+            token: token);
+        Require("diff", result);
+        var length = CutLength(result.Stdout, maximumBytes);
+        return (result.Stdout[..length], length < result.Stdout.Length || result.StdoutTruncated);
+    }
+
     internal async Task<(string Text, bool Truncated)> ShowAsync(ExecRootDescriptor root, string commit, bool statOnly,
         int maximumBytes, CancellationToken token)
     {
@@ -550,12 +564,20 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
 
     private static (string Text, bool Truncated) Bound(byte[] output, int maximumBytes, bool alreadyTruncated)
     {
-        if (output.Length <= maximumBytes) return (Encoding.UTF8.GetString(output), alreadyTruncated);
+        var cut = CutLength(output, maximumBytes);
+        return (Encoding.UTF8.GetString(output, 0, cut), alreadyTruncated || cut < output.Length);
+    }
+
+    // The longest prefix within the bound that ends at a line break (or, for one overlong line, at
+    // a UTF-8 sequence boundary).
+    private static int CutLength(byte[] output, int maximumBytes)
+    {
+        if (output.Length <= maximumBytes) return output.Length;
         var cut = maximumBytes;
         while (cut > 0 && output[cut - 1] != (byte)'\n') cut--;
         if (cut == 0) cut = maximumBytes;
         while (cut > 0 && (output[cut] & 0xc0) == 0x80) cut--;
-        return (Encoding.UTF8.GetString(output, 0, cut), true);
+        return cut;
     }
 
     [GeneratedRegex(@"(\d+) files? changed", RegexOptions.CultureInvariant)]

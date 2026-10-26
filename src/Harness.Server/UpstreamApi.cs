@@ -162,9 +162,14 @@ internal static class UpstreamApi
 /// and opens or updates its pull request. Available in coding conversations whose project has an
 /// upstream; anyone who can talk to the agent there may use it (GAP-REPORT §1).
 /// </summary>
-internal sealed class UpstreamCommands(UpstreamService service, UpstreamStore store, IUpstreamProjectDirectory directory)
-    : ICommandModule
+// Dependencies are resolved on first use: the command registry is built at startup for
+// adapter discovery, before workspace and upstream configuration are needed.
+internal sealed class UpstreamCommands(IServiceProvider services) : ICommandModule
 {
+    private UpstreamService Service => services.GetRequiredService<UpstreamService>();
+    private UpstreamStore Store => services.GetRequiredService<UpstreamStore>();
+    private IUpstreamProjectDirectory Directory => services.GetRequiredService<IUpstreamProjectDirectory>();
+
     public IEnumerable<CommandDefinition> Commands =>
     [
         new("pr", "Open or update this conversation's pull request", CommandKind.Control, OpenAsync,
@@ -173,8 +178,8 @@ internal sealed class UpstreamCommands(UpstreamService service, UpstreamStore st
 
     private async ValueTask<bool> AvailableAsync(CommandRoute route, CommandSurface surface, CancellationToken cancellationToken) =>
         !route.IsSubagentChild
-        && await directory.FindConversationBranchAsync(route.OwnerUserId, route.ConversationId, cancellationToken) is { } branch
-        && await store.GetAsync(route.OwnerUserId, branch.ProjectId, cancellationToken) is not null;
+        && await Directory.FindConversationBranchAsync(route.OwnerUserId, route.ConversationId, cancellationToken) is { } branch
+        && await Store.GetAsync(route.OwnerUserId, branch.ProjectId, cancellationToken) is not null;
 
     private async Task<CommandResult> OpenAsync(CommandInvocation invocation, CancellationToken cancellationToken)
     {
@@ -182,7 +187,7 @@ internal sealed class UpstreamCommands(UpstreamService service, UpstreamStore st
         var route = invocation.RequiredRoute;
         try
         {
-            var result = await service.OpenPullRequestAsync(route.OwnerUserId, route.ConversationId, null, cancellationToken);
+            var result = await Service.OpenPullRequestAsync(route.OwnerUserId, route.ConversationId, null, cancellationToken);
             var pull = result.PullRequest;
             var forced = result.Push == UpstreamPushOutcome.Forced ? " (the branch was rewritten, so it was force-updated with a lease)" : string.Empty;
             return CommandResult.Completed(result.Created ? "command_pull_request_opened" : "command_pull_request_updated",
