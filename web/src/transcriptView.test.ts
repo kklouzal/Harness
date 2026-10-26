@@ -161,6 +161,19 @@ test('goal-only warnings remain visible while the main run is active or successf
   assert.match(html, /data-run="succeeded"/)
 })
 
+test('a step-limited run shows its stop once it has ended, including a successful summary', async () => {
+  const { hasRunDiagnostic, isStepLimitedRun } = await import('./transcript.ts')
+  const runs = ['running', 'succeeded', 'failed'].map((status) => ({
+    id: status, status, error: status === 'failed' ? 'Final reply requested tools.' : null, stopReason: 'step_limit',
+    createdAt: '2026-01-01T00:00:00Z', completedAt: null,
+  }))
+  // The stop reason is recorded with the final notice; it is not shown before the run ends.
+  assert.deepEqual(runs.filter(hasRunDiagnostic).map((run) => run.id), ['succeeded', 'failed'])
+  assert.deepEqual(runs.filter(isStepLimitedRun).map((run) => run.id), ['succeeded', 'failed'])
+  assert.equal(isStepLimitedRun({ status: 'succeeded', stopReason: null }), false)
+  assert.equal(isStepLimitedRun({ status: 'succeeded' }), false)
+})
+
 test('a row element is reused while its data objects are unchanged, even after rows are prepared again', () => {
   const at = (second: number) => `2026-01-01T00:00:0${second}Z`
   const message = { id: 'm', runId: null, runSequence: null, createdAt: at(1), content: 'Hello' }

@@ -27,6 +27,7 @@ import { confirmedAttachmentPublicationId, decodeUploadedAttachment, decodeUploa
   uploadedAttachmentId, uploadFileLabel } from './attachmentUploads.ts'
 import {
   appendQueuedTurn,
+  queuedTurnPreview,
   removeDispatchedHead,
   removeLocalQueuedTurn,
   restoreEditingQueuedTurn,
@@ -331,6 +332,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   } | null>(null)
   const [resumeRuns, setResumeRuns] = useState<Record<string, string>>({})
   const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
+  // A steering message Harness accepted for the active run's next tool step.
+  // Shown only while that run is still the active one.
+  const [pendingSteering, setPendingSteering] = useState<{ runId: string; preview: string } | null>(null)
   const dispatchingConversationIdsRef = useRef(new Set<string>())
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [execJobsOpen, setExecJobsOpen] = useState(false)
@@ -2198,7 +2202,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         jsonRequest({ content: turn.content, requestId: turn.id }),
       ))
       let metricsRefreshError: string | null = null
-      if (result.disposition === 'steered') {
+      // Every disposition except restart means Harness now owns the message:
+      // delivered, pending for the run's next tool step, or already the next turn.
+      if (result.disposition !== 'restart') {
+        setPendingSteering(result.disposition === 'pending'
+          ? { runId, preview: queuedTurnPreview(turn.content, 80) } : null)
         setQueuedTurnsByConversation((current) => ({
           ...current,
           [conversationId]: removeDispatchedHead(
@@ -2737,6 +2745,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           Conversation contexts unavailable. {currentExecutionScopes ? 'Showing the last verified choices. ' : ''}{currentExecutionScopeRead.error}{' '}
           <button type="button" onClick={() => setExecutionScopeReload(revision => revision + 1)}>Retry contexts</button>
         </p>}
+        {selectedConversation && pendingSteering && activeRun?.id === pendingSteering.runId && (
+          <p className="provider-switch-note" role="status">
+            Steering “{pendingSteering.preview}” reaches this run after its current tool step; if the run finishes first, it becomes the next turn.
+          </p>
+        )}
         {selectedConversation && <ChatComposer
           activeRun={activeRun}
           attachmentError={[attachmentError, attachmentAdmissionError].filter(Boolean).join(' ') || null}

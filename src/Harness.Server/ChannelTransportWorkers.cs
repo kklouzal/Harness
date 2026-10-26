@@ -33,6 +33,22 @@ internal sealed record ChannelInboundReceipt(
     long SourceMutationRevision = 0,
     bool AttachmentCleanupPending = false);
 
+// The canonical user text of an inbound channel message: a native reply carries
+// its quoted target first. Turn admission, edits and boundary steering share it.
+internal static class ChannelInboundContent
+{
+    internal static string Project(string content, string? replyMessageId, string? replyUserId, string? replyContent)
+    {
+        if (replyMessageId is null) return content;
+        var identity = $"Native reply to message {replyMessageId} from user {replyUserId}";
+        return replyContent is { } repliedContent
+            ? $"[{identity}]\n{repliedContent}\n\n{content}"
+            : $"[{identity}; quoted content unavailable]\n\n{content}";
+    }
+}
+
+internal sealed record ChannelSteeringTarget(Guid RunId, Guid BindingId);
+
 internal sealed class ChannelInboxStore(
     IConfiguration configuration,
     ChannelInboxWakeSignal wakeSignal,
@@ -250,11 +266,14 @@ internal sealed class ChannelInboxStore(
         return applied is true;
     }
 
+    // steering: the active run that may take this waiting message at a tool-group
+    // boundary (RunSteeringStore); recomputed, or cleared, at every attempt.
     internal async Task RequeueAsync(
         ChannelInboundReceipt receipt,
         TimeSpan delay,
         string disposition,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ChannelSteeringTarget? steering = null)
     {
         const string sql = """
             UPDATE channel_inbound_events
@@ -262,6 +281,8 @@ internal sealed class ChannelInboxStore(
                 disposition = CASE WHEN disposition='attachment_cleanup_pending' THEN disposition
                     WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @disposition ELSE 'source_changed' END,
                 available_at = clock_timestamp() + CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @delay ELSE interval '0' END,
+                steering_run_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_run END,
+                steering_binding_id = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @steering_binding END,
                 lease_until = NULL, updated_at = clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner AND status='processing'
               AND attempt_count=@attempt;
@@ -272,6 +293,8 @@ internal sealed class ChannelInboxStore(
         AddReceiptParameters(command, receipt);
         command.Parameters.AddWithValue("disposition", disposition);
         command.Parameters.AddWithValue("delay", delay);
+        command.Parameters.Add("steering_run", NpgsqlDbType.Uuid).Value = (object?)steering?.RunId ?? DBNull.Value;
+        command.Parameters.Add("steering_binding", NpgsqlDbType.Uuid).Value = (object?)steering?.BindingId ?? DBNull.Value;
         if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
     }
 
@@ -355,7 +378,8 @@ internal sealed class ChannelInboxWorker(
     ChannelTypingWakeSignal typingWakeSignal,
     ChannelActivityWakeSignal activityWakeSignal,
     DatabaseInitializationReadiness readiness,
-    ILogger<ChannelInboxWorker> logger) : BackgroundService
+    ILogger<ChannelInboxWorker> logger,
+    ProviderPluginDescriptorCatalog? providerPlugins = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -574,7 +598,7 @@ internal sealed class ChannelInboxWorker(
                 cancellationToken, exception);
             return;
         }
-        var admission = await AdmitTurnAsync(receipt, attachmentIds, cancellationToken);
+        var (admission, steeringTarget) = await AdmitTurnAsync(receipt, attachmentIds, cancellationToken);
         switch (admission.Status)
         {
             case ConversationTurnAdmissionStatus.Admitted:
@@ -586,8 +610,11 @@ internal sealed class ChannelInboxWorker(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
                 break;
             case ConversationTurnAdmissionStatus.Busy:
+                // A steerable message stays first in its inbox: the active run takes it
+                // at its next tool-group boundary, or it becomes the next turn as before.
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
-                    "waiting_for_active_run", cancellationToken);
+                    steeringTarget is null ? "waiting_for_active_run" : "waiting_for_steering_boundary",
+                    cancellationToken, steeringTarget);
                 break;
             case ConversationTurnAdmissionStatus.CompactionPending:
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(5),
@@ -645,9 +672,20 @@ internal sealed class ChannelInboxWorker(
         }
     }
 
+    private async Task<(ConversationTurnAdmissionOutcome Outcome, ChannelSteeringTarget? Steering)> AdmitTurnAsync(
+        ChannelInboundReceipt receipt,
+        IReadOnlyList<Guid> attachmentIds,
+        CancellationToken cancellationToken)
+    {
+        var steering = (ChannelSteeringTarget?)null;
+        var outcome = await AdmitTurnAsync(receipt, attachmentIds, target => steering = target, cancellationToken);
+        return (outcome, steering);
+    }
+
     private async Task<ConversationTurnAdmissionOutcome> AdmitTurnAsync(
         ChannelInboundReceipt receipt,
         IReadOnlyList<Guid> attachmentIds,
+        Action<ChannelSteeringTarget> steerable,
         CancellationToken cancellationToken)
     {
         const string routeSql = """
@@ -788,6 +826,11 @@ internal sealed class ChannelInboxWorker(
             connection, transaction, receipt.OwnerUserId, conversationId,
             ProjectContent(receipt), $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
             cancellationToken, receipt.QuestionId);
+        if (outcome.Status == ConversationTurnAdmissionStatus.Busy && receipt.ChannelMode == "text"
+            && attachmentIds.Count == 0 && receipt.Attachments.Count == 0 && receipt.QuestionId is null
+            && await SteerableRunAsync(connection, transaction, receipt, bindingId, conversationId,
+                cancellationToken) is { } runId)
+            steerable(new(runId, bindingId));
         if (outcome.Status is not (
                 ConversationTurnAdmissionStatus.Admitted or
                 ConversationTurnAdmissionStatus.Replayed))
@@ -803,6 +846,50 @@ internal sealed class ChannelInboxWorker(
         }
         await transaction.CommitAsync(cancellationToken);
         return outcome;
+    }
+
+    // Text input may steer the conversation's active run when that run's tool loop
+    // is Harness-owned (deferred tools, no native steering) and it was started from
+    // this same channel address, so its reply returns where the message was sent.
+    // Voice input, files and question answers stay ordinary queued turns.
+    private async Task<Guid?> SteerableRunAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        ChannelInboundReceipt receipt,
+        Guid bindingId,
+        Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        if (providerPlugins is null) return null;
+        await using var command = new NpgsqlCommand("""
+            SELECT r.id, COALESCE(r.provider_type, p.type)
+            FROM runs r
+            INNER JOIN conversations c ON c.id=r.conversation_id AND c.owner_user_id=r.owner_user_id
+            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            INNER JOIN channel_inbound_events origin ON origin.id=r.channel_origin_event_id
+                AND origin.owner_user_id=r.owner_user_id
+            WHERE r.owner_user_id=@owner AND r.conversation_id=@conversation
+              AND r.status IN ('queued','running')
+              AND origin.binding_id=@binding AND origin.account_id=@account
+              AND origin.native_scope_id IS NOT DISTINCT FROM @scope_id
+              AND origin.native_conversation_id=@native_conversation
+              AND origin.native_thread_id IS NOT DISTINCT FROM @thread_id
+              AND NOT EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id);
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("binding", bindingId);
+        command.Parameters.AddWithValue("account", receipt.AccountId);
+        ChannelInboxStore.AddNullableText(command, "scope_id", receipt.Address.ScopeId);
+        command.Parameters.AddWithValue("native_conversation", receipt.Address.ConversationId);
+        ChannelInboxStore.AddNullableText(command, "thread_id", receipt.Address.ThreadId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return null;
+        var runId = reader.GetGuid(0);
+        return providerPlugins.TryGet(reader.GetString(1), out var descriptor)
+               && descriptor.Supports(ProviderCapabilities.DeferredToolExecution)
+               && !descriptor.Supports(ProviderCapabilities.RunSteering)
+            ? runId : null;
     }
 
     private async Task FailWithResponseAsync(
@@ -854,15 +941,9 @@ internal sealed class ChannelInboxWorker(
         }
     }
 
-    private static string ProjectContent(ChannelInboundReceipt receipt)
-    {
-        if (receipt.RepliedTo is not { } reply) return receipt.Content!;
-        var identity = $"Native reply to message {reply.NativeMessageId} " +
-                       $"from user {reply.NativeUserId}";
-        return reply.Content is { } repliedContent
-            ? $"[{identity}]\n{repliedContent}\n\n{receipt.Content}"
-            : $"[{identity}; quoted content unavailable]\n\n{receipt.Content}";
-    }
+    private static string ProjectContent(ChannelInboundReceipt receipt) =>
+        ChannelInboundContent.Project(receipt.Content!, receipt.RepliedTo?.NativeMessageId,
+            receipt.RepliedTo?.NativeUserId, receipt.RepliedTo?.Content);
 }
 
 internal sealed record ChannelTypingTarget(

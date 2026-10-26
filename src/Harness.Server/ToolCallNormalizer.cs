@@ -165,6 +165,13 @@ internal static class ToolCallNormalizer
 
     // The transport kept none of an oversized argument document. Name the limit
     // and the tool's own per-call text limits so the model can split the work.
+    // The central cut-off form for a call the provider was still writing when it
+    // reached its output limit. Even a complete-looking prefix never runs.
+    internal static string OutputLimitCutError(string providerLabel, string name, int receivedBytes) =>
+        $"{providerLabel} reached its output limit (finish_reason length) after {receivedBytes} bytes of arguments for " +
+        $"'{TextBounds.BoundDiagnostic(name, 100)}', so the call was cut off and no tool ran. Resend it as one complete call, " +
+        "splitting long content across smaller calls.";
+
     internal static string OversizedArgumentsError(
         string providerLabel, string name, HarnessToolDefinition? tool, int receivedBytes)
     {

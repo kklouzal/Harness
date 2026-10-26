@@ -20,16 +20,20 @@ export type SequencedRunError = {
   completedAt: string | null
   error: string | null
 }
+// The run reached its agent's step limit; its last reply was the requested summary.
+export function isStepLimitedRun(run: { status: string; stopReason?: string | null }): boolean {
+  return run.stopReason === 'step_limit' && run.status !== 'queued' && run.status !== 'running'
+}
 export function hasTerminalRunError<T extends { status: string; error: string | null }>(
   run: T,
 ): run is T & { status: SequencedRunError['status'] } {
   return run.status === 'failed' ||
     ((run.status === 'succeeded' || run.status === 'cancelled') && run.error !== null)
 }
-export function hasRunDiagnostic<T extends { status: string; error: string | null; goalLedgerError?: string | null }>(
+export function hasRunDiagnostic<T extends { status: string; error: string | null; goalLedgerError?: string | null; stopReason?: string | null }>(
   run: T,
 ): run is T & { status: SequencedRunError['status'] } {
-  return hasTerminalRunError(run) || Boolean(run.goalLedgerError)
+  return hasTerminalRunError(run) || Boolean(run.goalLedgerError) || isStepLimitedRun(run)
 }
 export type SequencedCompaction = {
   id: string

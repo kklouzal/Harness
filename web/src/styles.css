@@ -711,6 +711,11 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .agent-editor-body { display: flex; width: 100%; max-width: var(--content-max-width); margin-inline: auto; gap: var(--space-3); flex-direction: column; }
 .agent-identity-surface { align-self: stretch; }
 .agent-identity-surface label { margin-bottom: 0; }
+.agent-limits-surface { align-self: stretch; }
+.agent-limits-surface label { margin-bottom: 0; }
+.agent-limits-surface input { max-width: 12rem; }
+.agent-limits-surface small { display: block; margin-top: 0.375rem; color: var(--color-muted); }
+.agent-limits-surface small[role="alert"] { color: var(--color-danger); }
 .agent-prompt-surface { display: flex; min-height: 15rem; flex-direction: column; }
 .agent-prompt-surface textarea { min-height: 10rem; max-height: none; margin-top: 0; flex: 1 1 0; resize: none; font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.7; }
 @media (min-width: 721px) {
