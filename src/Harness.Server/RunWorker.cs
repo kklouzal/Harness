@@ -627,6 +627,8 @@ internal sealed class RunWorker(
             (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
             timeProvider ?? TimeProvider.System, conversationCompactionMaintenance is not null);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
+        context = await DeliverProjectInstructionsAsync(connectionString, claim, context, workspace, cancellationToken);
+        contextTools.Context = context;
         SkillContextSession? skillSession = null;
         if (skillStore is not null && (providerCapabilities & ProviderCapabilities.InlineToolExecution) == 0)
             skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim,
@@ -734,7 +736,9 @@ internal sealed class RunWorker(
             var outcome = await conversationCompactionMaintenance.MaintainAtBoundaryAsync(
                 claim.OwnerUserId, claim.ConversationId, claim.Id, provider, measurement, cancellationToken);
             if (outcome.Status != "compacted") return null;
-            context = await LoadContextAsync(connectionString, claim, cancellationToken, replayPolicy: replayPolicy);
+            context = await DeliverProjectInstructionsAsync(connectionString, claim,
+                await LoadContextAsync(connectionString, claim, cancellationToken, replayPolicy: replayPolicy),
+                workspace, cancellationToken);
             contextTools.Context = context;
             contextTools.PreviousNoOp = null;
             MediaViewTool.PreservePendingMedia(measuredMessages, context.Messages);
@@ -1189,7 +1193,7 @@ internal sealed class RunWorker(
             }
             if (contextTools.Pending is not null)
             {
-                context = await CompleteContextCheckpointAsync(connectionString, claim, provider,
+                context = await CompleteContextCheckpointAsync(connectionString, claim, provider, workspace,
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
                 lastAutomaticAttemptSequence = toolSequence; // The manual attempt already evaluated this boundary.
                 MediaViewTool.PreservePendingMedia(messages, context.Messages);
@@ -1311,8 +1315,8 @@ internal sealed class RunWorker(
             await GoalLedgerRunWarnings.RecordAsync(connectionString, claim, reason, deltaBroadcaster, cancellationToken);
         }
         var messages = supportsNativeContinuation
-            ? SelectNativeTurnMessages(
-                context.Messages, context.CurrentRunMessages, continuationId)
+            ? SelectNativeTurnMessages(context.Messages,
+                RuntimeStatusFrames.ProjectInstructionsOnly(context.CurrentRunMessages, context.Frames), continuationId)
             : context.Messages.ToList();
         if (skillStore is not null)
             skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
@@ -1908,7 +1912,7 @@ internal sealed class RunWorker(
                 if (goalLedgerObserver is not null)
                     goalLedgerProjection = await ObserveGoalLedgerBoundaryAsync(
                         connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
-                context = await CompleteContextCheckpointAsync(connectionString, claim, provider,
+                context = await CompleteContextCheckpointAsync(connectionString, claim, provider, workspace,
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
                 if (context.ProviderContinuationId is not null)
                     await ClearProviderContinuationAsync(connectionString, claim,
@@ -2618,6 +2622,7 @@ internal sealed class RunWorker(
             string status;
             string? error;
             Guid? observedExecJobId = null;
+            (string Path, bool Directory)? instructionTarget = null;
 
             if (context.Claim.IsSubagent && call.Call.Name.StartsWith("subagent_", StringComparison.Ordinal))
                 throw new InvalidOperationException("Subagents cannot invoke subagent controls or create nested subagents.");
@@ -2929,6 +2934,7 @@ internal sealed class RunWorker(
                 var result = FileTools.List(
                     call.FileList, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);
+                instructionTarget = (result.Path, true);
                 status = result.Outcome == "success" ? "succeeded" : "execution_failed";
                 error = result.Outcome == "success" ? null : result.Error ?? result.Code;
             }
@@ -2945,6 +2951,7 @@ internal sealed class RunWorker(
                 var result = await FileTools.ReadAsync(
                     call.ReadFile, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);
+                instructionTarget = (result.Path, false);
                 status = result.Outcome is "success" ? "succeeded" : "execution_failed";
                 error = result.Outcome is "success" ? null : result.Error ?? result.Code;
             }
@@ -2953,6 +2960,7 @@ internal sealed class RunWorker(
                 var result = await FileTools.EditAsync(
                     call.EditFile, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);
+                instructionTarget = (result.Path, false);
                 status = result.Outcome is "success" or "noop"
                     ? "succeeded"
                     : "execution_failed";
@@ -2963,6 +2971,7 @@ internal sealed class RunWorker(
                 var result = await FileTools.CreateAsync(
                     call.CreateFile, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);
+                instructionTarget = (result.Path, false);
                 status = result.Outcome is "success" ? "succeeded" : "execution_failed";
                 error = result.Outcome is "success" ? null : result.Error ?? result.Code;
             }
@@ -3274,6 +3283,14 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("Tool request was not parsed.");
             }
 
+            if (status == "succeeded" && instructionTarget is { } target)
+            {
+                var session = context.ContextTools
+                    ?? throw new InvalidOperationException("Project instructions require this run's context session.");
+                content = await ProjectInstructions.AppendNestedAsync(context.ConnectionString, context.Claim,
+                    session.Context.ScopeId, session.Context.DurableTools, call.ExecutionId, context.Workspace,
+                    target.Path, target.Directory, content, cancellationToken);
+            }
             EnsureProviderToolResultBound(content);
             await PersistStructuredToolCompletedAsync(
                 context.ConnectionString,
@@ -4501,14 +4518,13 @@ internal sealed class RunWorker(
               AND te.provider_turn_id IS NOT NULL
             ORDER BY te.requested_at, te.id;
 
-            SELECT f.window_key, f.anchor_message_id, f.system_role, f.content
-            FROM runtime_status_frames f
-            {RuntimeStatusFrames.RenderableJoin}
+            SELECT f.window_key, f.anchor_message_id, f.system_role, f.content, f.kind, f.source_sha256
+            FROM ({RuntimeStatusFrames.FrameUnionSql}) f
             INNER JOIN runs active_run ON active_run.execution_scope_id = f.scope_id
             WHERE active_run.id = @run_id
               AND active_run.owner_user_id = @owner_user_id
               AND active_run.status = 'running'
-            ORDER BY f.created_at, f.anchor_message_id;
+            ORDER BY f.created_at, f.anchor_message_id, f.kind;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -4582,7 +4598,35 @@ internal sealed class RunWorker(
             providerContinuationId,
             providerContinuationFingerprint,
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
-            statusWindow, statusAnchor, statusFrames.Any(frame => frame.AnchorMessageId == statusAnchor));
+            statusWindow, statusAnchor, statusFrames.Any(frame =>
+                frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames);
+    }
+
+    // Root project instructions are decided once per run and context window, before
+    // that window's first request from this run: at admission and after adopting a
+    // compaction. The frame renders at the run's durable input, inside its status.
+    private static async Task<RunContext> DeliverProjectInstructionsAsync(string connectionString,
+        RunClaim claim, RunContext context, string workspace, CancellationToken cancellationToken)
+    {
+        if (context.Frames.Any(frame => frame.Kind == RuntimeFrameKind.ProjectInstructions
+                && frame.AnchorMessageId == context.StatusAnchor)) return context;
+        var delivered = context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.ProjectInstructions);
+        var next = ProjectInstructions.NextRootFrame(delivered?.SourceSha256,
+            await ProjectInstructions.ReadAsync(workspace, ".", cancellationToken));
+        if (next is null) return context;
+        if (!context.Messages.Any(message => message.Kind == HarnessMessageKind.User
+                && message.SourceMessageId == context.StatusAnchor))
+            throw new InvalidOperationException("Project instructions require the run's durable input in its context.");
+        // Lost execution authority records nothing and sends nothing; admission then rejects.
+        if (!await ProjectInstructions.RecordFrameAsync(connectionString, claim, context.ScopeId,
+                context.StatusWindow, context.StatusAnchor, next, cancellationToken)) return context;
+        RuntimeStatusFrame frame = new(context.StatusAnchor, false, next.Content,
+            RuntimeFrameKind.ProjectInstructions, next.SourceSha256);
+        return context with
+        {
+            Messages = RuntimeStatusFrames.ProjectInstructionsOnly(context.Messages, [frame]),
+            Frames = [.. context.Frames, frame]
+        };
     }
 
     internal static async Task PersistToolStartedAsync(
@@ -5634,7 +5678,8 @@ internal sealed class RunWorker(
         IReadOnlyList<HarnessDurableMessage> DurableMessages,
         IReadOnlyList<HarnessDurableToolExecution> DurableTools,
         ProviderReasoningReplayPolicy ReplayPolicy, Guid ScopeId,
-        string StatusWindow, Guid StatusAnchor, bool StatusRecorded)
+        string StatusWindow, Guid StatusAnchor, bool StatusRecorded,
+        IReadOnlyList<RuntimeStatusFrame> Frames)
     {
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
             new(StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
@@ -5754,7 +5799,7 @@ internal sealed class RunWorker(
     }
 
     private static async Task<RunContext> CompleteContextCheckpointAsync(
-        string connectionString, RunClaim claim, ProviderConfig provider,
+        string connectionString, RunClaim claim, ProviderConfig provider, string workspace,
         ContextToolSession session, ConversationCompactionMaintenance? maintenance,
         AssistantDeltaBroadcaster? broadcaster, CancellationToken cancellationToken)
     {
@@ -5775,6 +5820,11 @@ internal sealed class RunWorker(
         session.Context = await LoadContextAsync(connectionString, claim, cancellationToken,
             replayPolicy: session.Context.ReplayPolicy,
             maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes(session.NativeContinuation));
+        // Only an adopted compaction starts a new window; otherwise this run's
+        // earlier requests already carried its input unchanged.
+        if (outcome.Status == "compacted")
+            session.Context = await DeliverProjectInstructionsAsync(connectionString, claim, session.Context,
+                workspace, cancellationToken);
         session.ResetMeasurement();
         broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         return session.Context;

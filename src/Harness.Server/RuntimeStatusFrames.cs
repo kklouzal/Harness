@@ -8,7 +8,14 @@ using Npgsql;
 // or effort already rebuilds the prefix, and it retires every frame. Frames are
 // never message content, so compaction summarizer sources (durable rows) cannot
 // contain them.
-internal sealed record RuntimeStatusFrame(Guid AnchorMessageId, bool SystemRole, string Content);
+//
+// Project instructions (ProjectInstructions) use the same anchor and window in
+// their own table. They always prefix the user carrier and render inside the
+// status, so reloading reproduces the order in which both were first sent.
+internal enum RuntimeFrameKind { Status, ProjectInstructions }
+
+internal sealed record RuntimeStatusFrame(Guid AnchorMessageId, bool SystemRole, string Content,
+    RuntimeFrameKind Kind = RuntimeFrameKind.Status, string? SourceSha256 = null);
 
 internal static class RuntimeStatusFrames
 {
@@ -36,17 +43,29 @@ internal static class RuntimeStatusFrames
             AND anchor.run_id=f.run_id AND anchor.run_sequence=0 AND anchor.role='user'
         """;
 
+    // Both frame tables as one relation: scope_id, window_key, the five Read columns, created_at.
+    internal const string FrameUnionSql = $"""
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,f.system_role,f.content,0 AS kind,
+            NULL::text AS source_sha256,f.created_at
+        FROM runtime_status_frames f {RenderableJoin}
+        UNION ALL
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,1,f.source_sha256,f.created_at
+        FROM project_instruction_frames f {RenderableJoin}
+        """;
+
     internal static RuntimeStatusFrame Read(NpgsqlDataReader reader, int offset) =>
-        new(reader.GetGuid(offset), reader.GetBoolean(offset + 1), reader.GetString(offset + 2));
+        new(reader.GetGuid(offset), reader.GetBoolean(offset + 1), reader.GetString(offset + 2),
+            reader.GetInt32(offset + 3) == 1 ? RuntimeFrameKind.ProjectInstructions : RuntimeFrameKind.Status,
+            reader.IsDBNull(offset + 4) ? null : reader.GetString(offset + 4));
 
     internal static async Task<IReadOnlyList<RuntimeStatusFrame>> LoadAsync(NpgsqlConnection connection,
         NpgsqlTransaction? transaction, Guid scopeId, string windowKey, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand($"""
-            SELECT f.anchor_message_id,f.system_role,f.content FROM runtime_status_frames f
-            {RenderableJoin}
+            SELECT f.anchor_message_id,f.system_role,f.content,f.kind,f.source_sha256
+            FROM ({FrameUnionSql}) f
             WHERE f.scope_id=@scope AND f.window_key=@window
-            ORDER BY f.created_at,f.anchor_message_id;
+            ORDER BY f.created_at,f.anchor_message_id,f.kind;
             """, connection, transaction);
         command.Parameters.AddWithValue("scope", scopeId);
         command.Parameters.AddWithValue("window", windowKey);
@@ -66,9 +85,10 @@ internal static class RuntimeStatusFrames
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(frames);
         if (frames.Count == 0) return messages.ToList();
-        var byAnchor = frames.ToDictionary(frame => frame.AnchorMessageId);
+        var byAnchor = frames.Where(frame => frame.Kind == RuntimeFrameKind.Status)
+            .ToDictionary(frame => frame.AnchorMessageId);
         var result = new List<HarnessMessage>(messages.Count + frames.Count);
-        foreach (var message in messages)
+        foreach (var message in ProjectInstructionsOnly(messages, frames))
         {
             if (message.Kind == HarnessMessageKind.User && message.SourceMessageId is { } source
                 && byAnchor.TryGetValue(source, out var frame))
@@ -84,6 +104,21 @@ internal static class RuntimeStatusFrames
         }
         HarnessTranscript.Validate(result);
         return result;
+    }
+
+    // Native continuation sends only the current run's messages (never the
+    // optional status), so it receives the instruction frame at its input alone.
+    internal static List<HarnessMessage> ProjectInstructionsOnly(IReadOnlyList<HarnessMessage> messages,
+        IReadOnlyList<RuntimeStatusFrame> frames)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentNullException.ThrowIfNull(frames);
+        var byAnchor = frames.Where(frame => frame.Kind == RuntimeFrameKind.ProjectInstructions)
+            .ToDictionary(frame => frame.AnchorMessageId);
+        if (byAnchor.Count == 0) return messages.ToList();
+        return messages.Select(message => message.Kind == HarnessMessageKind.User
+            && message.SourceMessageId is { } source && byAnchor.TryGetValue(source, out var frame)
+                ? message.WithContent(frame.Content + "\n\n" + message.Content) : message).ToList();
     }
 
     // Projects a new run's status at its durable input (never at a later live

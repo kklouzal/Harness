@@ -103,6 +103,8 @@ Search bounds the read itself by the smaller of the per-file limit and the remai
 
 File tools and `attach_file` take workspace-relative paths. An absolute path that lexically names the agent's own workspace, as exec shows it (`/workspaces/<agent-id>/…`) or as the server stores it, is converted to the equivalent relative path and the result carries a `note`; dot segments are resolved first and the converted path passes the same confinement, so this never reaches another workspace, a symlink target or `/tmp`. Other absolute paths are rejected with the workspace root and the `.tmp/` alternative. Unsupported-property errors list the tool's supported properties, and invalid-JSON errors include the parser's position.
 
+A successful `file_read`, `file_edit`, `file_create` or `file_list` below a subdirectory with its own `AGENTS.md` (or `CLAUDE.md`) appends that file once per context as a `project_instructions` object; see [project instructions](context.md#project-instructions).
+
 Exec-family and file-tool results are JSON for the model, not HTML: source text such as `<`, `&`, quotes and non-ASCII characters stays literal (only JSON-required escapes are applied), so `old_text` can be copied exactly from `file_read` or command output.
 
 The 16MiB file-mutation ceiling applies to both the existing file and the edited
@@ -195,7 +197,7 @@ When responding to isolated work, the composer uses the originating question or 
 
 ## Subagents
 
-Delegate only self-contained bounded work that can proceed independently. The parent retains orchestration, integration and final verification. A child receives the delegated task plus applicable agent instructions, shares the agent workspace and available work permissions, but does not inherit the parent transcript.
+Delegate only self-contained bounded work that can proceed independently. The parent retains orchestration, integration and final verification. A child receives the delegated task plus applicable agent instructions and the workspace's [project instructions](context.md#project-instructions), shares the agent workspace and available work permissions, but does not inherit the parent transcript.
 
 The current limits are **four active children per parent execution scope**, **32 creations per parent run**, and **one hour per child**. Child roles cannot recursively delegate or schedule their own continuations; their advertised catalog excludes `subagent_*` and `yield_until`. `ask_user` is still available with child-specific wording: it ends the child and returns the structured blocker to the parent, rather than promising direct user interaction. Avoid overlapping file edits because sharing a workspace is not conflict-free isolation.
 

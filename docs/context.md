@@ -4,7 +4,7 @@
 
 | Measurement | Meaning |
 |---|---|
-| Stored context estimate | Scope-selected durable history plus the eligible goal/retained-skill projection and the runtime-status frames retained in the current window. It excludes the next run's own new status and is not live native-provider occupancy. |
+| Stored context estimate | Scope-selected durable history plus the eligible goal/retained-skill projection and the runtime-status and project-instruction frames retained in the current window. It excludes the next run's own new frames and is not live native-provider occupancy. |
 | Candidate estimate | Current context with the draft included. Its difference includes template-boundary effects, not just draft text tokens. |
 | Provider-reported occupancy | The last current-context measurement actually reported by that provider. It may be unavailable for opaque native history. |
 | Cumulative usage | Work billed/reported across responses; not current occupied context. |
@@ -29,6 +29,26 @@ The block is recorded as a runtime-status frame (never as message content) befor
 Live provider load (TensorFold's server statistics) is never added to the block: the block is persisted and replayed unchanged, so a load reading would be stale at once and gives the model nothing to act on. Operators see it in the System status menu instead.
 
 A compact execution-capacity line in that block reports visible cgroup CPU, memory and PID ceilings from the sidecar. They are shared ceilings, not free resources or a safe concurrency count. The bounded local read is cached for up to 30 seconds and uses a one-second fetch deadline; unsupported/unreadable values remain unknown. It creates no model call.
+
+## Project instructions
+
+Harness delivers the user's project instructions from the agent workspace to every run, including subagent children (they share the workspace) and isolated Cron occurrences. In each directory the instruction file is `AGENTS.md`; `CLAUDE.md` is read only when no `AGENTS.md` entry exists there. An `AGENTS.md` that exists but cannot be delivered (a symlink, a directory, invalid UTF-8, a NUL character, a read failure) does not fall back to `CLAUDE.md`. Reads use the file tools' confinement: beneath the workspace root, no symlinks, regular files only. The root is a parameter of [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs), so a later project worktree can replace the agent workspace.
+
+**Root file.** At run admission Harness reads the workspace root's file and records a typed frame at the run's durable input, before the first request. The frame uses the runtime-status frame window, anchor and retirement rules (above) and always prefixes the user carrier, inside any status. Its header names the source and its authority: the user's project instructions, below the agent's system prompt and Harness rules. The frame is never message content, so it is not copied into history and Harness summarizers never receive it.
+
+- One baseline per context window, replayed unchanged by every later rebuild, tool iteration and run.
+- A later run whose file now reads differently records an *update* frame at its own input carrying the new content in full; earlier frames stay as sent. A removed file records a short update saying the earlier instructions no longer apply. An unchanged file records nothing.
+- The change key is what would be delivered (bounded text, omitted byte count, diagnostic or absence), so edits past the bound are not a change.
+- A changed file is noticed at the next run, or after a context replacement within the run, not between tool iterations of a running request.
+- Adopting a compaction or switching provider/model/effort starts a new window: that run records a fresh baseline at its retained input and the old frames retire. Restarted and resumed work reuses the recorded frame.
+- An unreadable or invalid file produces a short `[Harness project instructions unavailable]` frame naming the reason, never silence.
+- Instructions do not change the system prompt, so continuation fingerprints and the cached prefix are unaffected by edits to the file.
+
+**Nested files.** When `file_read`, `file_edit`, `file_create` or `file_list` succeeds on a path below a subdirectory with its own instruction file (searching from that directory, or the listed directory itself, up to but excluding the root), the result gains a `project_instructions` object: a note on authority and a `files` array of `path`, `applies_to`, `content` (or `error`), `omitted_bytes` when cut and `changed` when it replaces an earlier delivery. The touched file itself is not repeated. Delivery is recorded per scope and directory against that tool result: the file is due again only when that result no longer renders verbatim (a tool-pair summary replaced it or a compaction covered it) or the file reads differently. Results retained after compaction keep their delivery. A removed nested file is not announced.
+
+**Bounds.** Each file delivers at most 32 KiB of UTF-8 text (32,768 bytes), cut at a code-point boundary, and a stripped byte-order mark is not text. The bound carries a substantial engineering policy whole (about 8–11k tokens at the measured 3–4 bytes per token) while keeping a pathological file from consuming the context. Truncation is explicit: the frame states the omitted byte count and points to `file_read`. Nested text appended to one tool result is also bounded to 32 KiB; files beyond it wait for a later touch.
+
+**Native providers.** Native Codex receives the frame in its user input: in the history of a new thread and in the single input of a resumed one, while the update path keeps the thread. Codex's own working-directory `AGENTS.md` discovery is disabled (`project_doc_max_bytes = 0`) so the content arrives once, with these update semantics. Native Claude Code receives the same user input; its own discovery stays disabled (`--setting-sources=` and an explicit system prompt). Nested results reach both through their Harness tool callbacks. Provider-internal opaque compaction can drop earlier user input that Harness cannot observe; a thread created before this release may also hold Codex's earlier copy of the file once.
 
 ## Automatic maintenance
 
@@ -103,7 +123,7 @@ Actual errors remain bounded and content-safe. Snapshot changes, token-count fai
 
 ## Implementation reference
 
-[`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs).
+[`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs); [`RuntimeStatusFrames.cs`](../src/Harness.Server/RuntimeStatusFrames.cs); [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)
 

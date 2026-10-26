@@ -3546,9 +3546,10 @@ public sealed partial class CodexAppServerClientTests
             "tools.experimental_request_user_input.enabled",
             "tools.update_plan.enabled"
         };
-        Assert.Equal(falseKeys.Length + 1, config.EnumerateObject().Count());
+        Assert.Equal(falseKeys.Length + 2, config.EnumerateObject().Count());
         Assert.All(falseKeys, key => Assert.False(config.GetProperty(key).GetBoolean()));
         Assert.Equal("disabled", config.GetProperty("web_search").GetString());
+        Assert.Equal(0, config.GetProperty("project_doc_max_bytes").GetInt32());
     }
 
     private static Task ReplyAsync(FakeProcess process, JsonDocument request, object result) =>

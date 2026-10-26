@@ -312,7 +312,7 @@ choice, not a measured throughput limit; the reading it acts on can be up to 2 s
 
 ## Native Codex
 
-The shipped image pins `codex-cli 0.162.1`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again.
+The shipped image pins `codex-cli 0.162.1`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
 
 Provider settings offers sign-in even when Codex is already authenticated. The native
 device-code flow can replace expired access or choose another account without deleting

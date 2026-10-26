@@ -139,6 +139,10 @@ internal static class WorkspaceFileSystem
     internal static bool IsMissingPath(IOException exception) =>
         exception is WorkspaceIOException { NativeErrorCode: ErrorNotFound or ErrorNotDirectory };
 
+    // A symlink final or intermediate component refused by RESOLVE_NO_SYMLINKS.
+    internal static bool IsSymbolicLinkRefusal(IOException exception) =>
+        exception is WorkspaceIOException { NativeErrorCode: ErrorSymlinkLoop };
+
     internal static DirectoryHandle? OpenParentIfExists(string workspace, string relativePath)
     {
         try { return OpenParent(workspace, relativePath, createParents: false); }
