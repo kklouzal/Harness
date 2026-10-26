@@ -267,7 +267,7 @@ internal static class LanguagePackArchive
                     throw Refused(this, name, $"is outside the declared prefix '{prefix}'");
                 normalized = normalized[prefix.Length..];
             }
-            if (!IsSafeEntryPath(normalized))
+            if (!LanguagePackManifest.IsSafeRelativePath(normalized, MaximumEntryPathBytes))
                 throw Refused(this, name, "is not a safe relative path");
             return normalized;
         }
@@ -323,9 +323,4 @@ internal static class LanguagePackArchive
             Directory.CreateDirectory(Path.Combine(destination, parent), DirectoryMode);
         }
     }
-
-    internal static bool IsSafeEntryPath(string value) =>
-        value.Length > 0 && value[0] != '/' && !value.EndsWith('/') && TextBounds.IsPersistable(value)
-        && !value.Any(char.IsControl)
-        && value.Split('/').All(segment => segment.Length is > 0 and <= 255 && segment is not ("." or ".."));
 }

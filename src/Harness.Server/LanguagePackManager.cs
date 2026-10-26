@@ -306,8 +306,8 @@ internal sealed class LanguagePackManager(
     ILogger<LanguagePackManager> logger,
     TimeProvider timeProvider) : BackgroundService, ILanguagePackSource
 {
-    private readonly Channel<Operation> _queue = Channel.CreateBounded<Operation>(new BoundedChannelOptions(32)
-    { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+    // Unbounded, yet bounded in practice: the database admits one operation per pack id.
+    private readonly Channel<Operation> _queue = Channel.CreateUnbounded<Operation>(new UnboundedChannelOptions { SingleReader = true });
     private readonly ConcurrentDictionary<string, LanguagePackProgress> _progress = new(StringComparer.Ordinal);
     private readonly TaskCompletionSource _recovered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile IReadOnlyList<InstalledLanguagePack> _installed = [];
@@ -343,11 +343,11 @@ internal sealed class LanguagePackManager(
             foreach (var problem in problems)
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Language pack not loaded: {Problem}", problem);
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException
-                                          or System.Text.Json.JsonException)
+        catch (Exception exception) when (exception is not OperationCanceledException and not OutOfMemoryException)
         {
-            _volumeError = $"The tools volume at {installer.Files.Root} is unavailable: {TextBounds.BoundDiagnostic(exception.Message, 300)}";
-            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Language-pack tools volume is unavailable");
+            // The rest of Harness keeps running; installs are refused with this reason.
+            _volumeError = $"Language packs at {installer.Files.Root} could not be recovered: {TextBounds.BoundDiagnostic(exception.Message, 300)}";
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Language-pack recovery failed");
         }
         finally
         {
@@ -368,19 +368,25 @@ internal sealed class LanguagePackManager(
             return "operation_in_progress";
         _progress[id] = new LanguagePackProgress("install", shipped.Manifest.Version, shipped.Manifest.DownloadBytes,
             timeProvider.GetUtcNow());
-        await _queue.Writer.WriteAsync(operation, cancellationToken);
+        _queue.Writer.TryWrite(operation);
         return "accepted";
     }
 
     internal async Task<string> RequestUninstallAsync(string id, Guid? requestedBy, CancellationToken cancellationToken)
     {
         await WaitRecoveredAsync(cancellationToken);
-        if (_installed.FirstOrDefault(pack => pack.Id == id) is not { } installed) return "not_installed";
+        // The index, not the verified set: a damaged published pack can still be removed.
+        LanguagePackIndexEntry? published;
+        try { published = installer.Files.ReadIndex().FirstOrDefault(entry => entry.Id == id); }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or System.Text.Json.JsonException
+                                          or UnauthorizedAccessException)
+        { return "tools_volume_unavailable"; }
+        if (published is null) return "not_installed";
         var operation = new Operation(id, "uninstall", Guid.NewGuid(), null, null);
-        if (!await store.BeginAsync(id, "uninstall", installed.Version, operation.Id, requestedBy, cancellationToken))
+        if (!await store.BeginAsync(id, "uninstall", published.Version, operation.Id, requestedBy, cancellationToken))
             return "operation_in_progress";
-        _progress[id] = new LanguagePackProgress("uninstall", installed.Version, 0, timeProvider.GetUtcNow());
-        await _queue.Writer.WriteAsync(operation, cancellationToken);
+        _progress[id] = new LanguagePackProgress("uninstall", published.Version, 0, timeProvider.GetUtcNow());
+        _queue.Writer.TryWrite(operation);
         return "accepted";
     }
 
@@ -389,6 +395,11 @@ internal sealed class LanguagePackManager(
         var progress = _progress[operation.PackId];
         try
         {
+            try { installer.Files.DeleteExpiredRetirements(); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                logger.LogWarning(exception, "Retired language-pack trees could not be deleted; startup retries");
+            }
             if (operation.Kind == "install")
             {
                 await installer.InstallAsync(operation.Manifest!, operation.Bytes!, progress, stoppingToken);
@@ -410,14 +421,13 @@ internal sealed class LanguagePackManager(
         {
             // Startup reconciliation records the interruption; the stage was deleted.
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException
-                                          or HttpRequestException or FormatException or InvalidOperationException
-                                          or System.Text.Json.JsonException or NpgsqlException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
+            // Every failure ends the operation: the queue keeps serving and the row is released.
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(exception, "Language pack {Pack} {Kind} failed", operation.PackId, operation.Kind);
             try { _installed = installer.Files.ReadInstalled().Packs; }
-            catch (Exception readFailure) when (readFailure is IOException or InvalidDataException or System.Text.Json.JsonException)
+            catch (Exception readFailure) when (readFailure is not OutOfMemoryException)
             { _volumeError = "The tools volume index could not be read after a failed operation: " + readFailure.Message; }
             try { await store.FailAsync(operation.PackId, operation.Id, exception.Message, CancellationToken.None); }
             catch (NpgsqlException recordFailure)

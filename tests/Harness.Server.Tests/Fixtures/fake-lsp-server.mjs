@@ -5,7 +5,9 @@
 // without versions), --utf32 (negotiate utf-32 positions), --crash-on-open, --oversized,
 // --malformed-header, --bad-json, --slow-init=MS, --never-publish, --hang-shutdown,
 // --marker=PATH (append one line per start, for restart counting), --allocate=MB (hold that
-// much resident memory).
+// much resident memory), --exit-after=MS (exit that long after initialized), --null-version
+// (publish "version": null), --reencode-uris (publish URIs re-encoded with encodeURI), --many=N
+// (N extra error diagnostics per document).
 import { appendFileSync } from 'node:fs'
 import { randomFillSync } from 'node:crypto'
 
@@ -44,6 +46,8 @@ function diagnostics(uri) {
         severity, source: 'fake', code: severity === 1 ? 'E1' : 'W1', message })
     }
   })
+  for (let index = 0; index < Number(option('many') ?? 0); index++)
+    items.push({ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } }, severity: 1, source: 'fake', message: `many ${index}` })
   if (settings?.loud) items.push({ range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
     severity: 4, source: 'fake', message: 'loud setting active' })
   return items
@@ -51,8 +55,10 @@ function diagnostics(uri) {
 
 function publish(uri) {
   if (flags.has('--pull') || flags.has('--never-publish')) return
-  const params = { uri, diagnostics: diagnostics(uri) }
-  if (!flags.has('--no-version')) params.version = documents.get(uri).version
+  const published = flags.has('--reencode-uris') ? 'file://' + encodeURI(decodeURIComponent(uri.slice(7))) : uri
+  const params = { uri: published, diagnostics: diagnostics(uri) }
+  if (flags.has('--null-version')) params.version = null
+  else if (!flags.has('--no-version')) params.version = documents.get(uri).version
   send({ jsonrpc: '2.0', method: 'textDocument/publishDiagnostics', params })
 }
 
@@ -96,6 +102,7 @@ function handle(message) {
       return
     }
     case 'initialized':
+      if (option('exit-after')) setTimeout(() => process.exit(4), Number(option('exit-after')))
       send({ jsonrpc: '2.0', id: nextRequest++, method: 'workspace/configuration', params: { items: [{ section: 'fake' }] } })
       return
     case 'workspace/didChangeConfiguration':

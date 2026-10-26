@@ -86,16 +86,15 @@ internal static class LanguagePackTestKit
         var bytes = JsonSerializer.SerializeToUtf8Bytes(manifest);
         var parsed = LanguagePackManifest.Parse(bytes);
         var files = new LanguagePackFiles(toolsRoot);
-        var directory = files.PackDirectory(parsed.Id, parsed.Version);
+        var entry = new LanguagePackIndexEntry(parsed.Id, parsed.Version, parsed.Sha256, $"{parsed.Version}-fixture");
+        var directory = files.PackDirectory(entry);
         var server = Path.Combine(directory, "components", "server");
         Directory.CreateDirectory(server);
         File.WriteAllBytes(Path.Combine(directory, "manifest.json"), bytes);
         foreach (var script in new[] { "fake-lsp-server.mjs", "fake-formatter.mjs" })
             File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", script), Path.Combine(server, script), overwrite: true);
-        var index = files.ReadIndex().Where(entry => entry.Id != parsed.Id)
-            .Append(new LanguagePackIndexEntry(parsed.Id, parsed.Version, parsed.Sha256));
-        files.WriteIndex(index);
-        return files.ReadInstalled(new LanguagePackIndexEntry(parsed.Id, parsed.Version, parsed.Sha256));
+        files.ReplaceIndex(files.ReadIndex().Where(existing => existing.Id != parsed.Id).Append(entry));
+        return files.ReadInstalled(entry);
     }
 }
 
@@ -222,7 +221,7 @@ internal sealed class LanguageToolHarness : IAsyncDisposable
     internal async Task<JsonObject> EditAsync(string path, string oldText, string newText)
     {
         var token = TestContext.Current.CancellationToken;
-        var baseline = await Tools.CaptureBaselineAsync(Fixture.Workspace, path, token);
+        var baseline = Tools.CaptureBaseline(Fixture.Workspace, path);
         var result = await FileTools.EditAsync(new FileTools.EditFileArguments(path, [new(oldText, newText)], null), Fixture.Workspace, token);
         var content = await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, Fixture.AgentId, Fixture.Workspace, token);
         return JsonNode.Parse(content)!.AsObject();
@@ -231,7 +230,7 @@ internal sealed class LanguageToolHarness : IAsyncDisposable
     internal async Task<JsonObject> CreateAsync(string path, string content, string? expected = null)
     {
         var token = TestContext.Current.CancellationToken;
-        var baseline = await Tools.CaptureBaselineAsync(Fixture.Workspace, path, token);
+        var baseline = Tools.CaptureBaseline(Fixture.Workspace, path);
         var result = await FileTools.CreateAsync(new FileTools.CreateFileArguments(path, content, expected), Fixture.Workspace, token);
         return JsonNode.Parse(await Tools.AppendAfterEditAsync(FileTools.ProviderContent(result), baseline, Fixture.AgentId, Fixture.Workspace, token))!.AsObject();
     }

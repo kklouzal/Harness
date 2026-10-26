@@ -231,12 +231,12 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
     }
 
     /// <summary>Reads the file a file tool is about to change when an installed pack handles it.</summary>
-    internal async Task<LanguageEditBaseline?> CaptureBaselineAsync(string workspace, string requestedPath, CancellationToken cancellationToken)
+    internal LanguageEditBaseline? CaptureBaseline(string workspace, string requestedPath)
     {
         var path = WorkspacePathNormalization.Normalize(requestedPath, workspace, out _);
         if (!LanguagePackManifest.IsSafeRelativePath(path) || PackFor(path) is not { } pack) return null;
-        var (text, exists, _) = await ReadTextAsync(workspace, path, cancellationToken);
-        return new LanguageEditBaseline(path, pack, text, exists);
+        var read = LanguagePackText.ReadConfined(workspace, path, MaximumDocumentBytes);
+        return new LanguageEditBaseline(path, pack, read.Text, read.Exists);
     }
 
     /// <summary>
@@ -253,10 +253,11 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
         if (outcome != "success" || afterSha is null || result["path"]?.GetValue<string>() != baseline.Path) return content;
         var root = ExecRootDescriptor.Agent(agentId);
         var pack = baseline.Pack;
-        var (text, _, readProblem) = await ReadTextAsync(workspace, baseline.Path, cancellationToken);
+        var read = LanguagePackText.ReadConfined(workspace, baseline.Path, MaximumDocumentBytes);
+        var text = read.Text;
         if (text is null)
         {
-            result["diagnostics"] = Skipped(pack, readProblem ?? "the edited file could not be read back");
+            result["diagnostics"] = Skipped(pack, read.Problem ?? "the edited file could not be read back");
             return result.ToJsonString(ModelInputJson.Options);
         }
         if (await FormatSettingAsync(workspace, pack, cancellationToken) is { } setting)
@@ -286,10 +287,12 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
         var sync = reply.Value!;
         if (sync.Status is not (LanguageStatus.Ok or LanguageStatus.Timeout))
             return Status(pack, sync.Status, sync.Message);
-        IReadOnlyList<LanguageDiagnostic>? before = baseline.Existed
-            ? sync.Baseline is not null && (sync.BaselineComplete || baselineText is null) ? sync.Baseline : null
-            : [];
-        return DiagnosticsDelta.Describe(pack.Id, sync.Status, sync.Complete, before, sync.Current);
+        // A delta needs both whole lists; a truncated reply reports the current problems instead.
+        IReadOnlyList<LanguageDiagnostic>? before = sync.Truncated ? null
+            : baseline.Existed
+                ? sync.Baseline is not null && (sync.BaselineComplete || baselineText is null) ? sync.Baseline : null
+                : [];
+        return DiagnosticsDelta.Describe(pack.Id, sync.Status, sync.Complete, before, sync.Current, sync.CurrentTotals);
     }
 
     private async Task<(JsonObject Result, string? Text)> FormatAsync(ExecRootDescriptor root, string workspace,
@@ -303,6 +306,14 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
                 ["status"] = "skipped",
                 ["formatted"] = false,
                 ["error"] = $"files over {LanguageServerEndpoints.MaximumFormatBytes / 1024} KiB are not formatted"
+            }, null);
+        if (!stdin && LanguagePackText.ReadConfined(workspace, path, MaximumDocumentBytes).Text != text)
+            return (new JsonObject
+            {
+                ["status"] = "conflict",
+                ["formatted"] = false,
+                ["formatter"] = formatter.Id,
+                ["error"] = "The file changed after the edit; the in-place formatter was not run."
             }, null);
         var reply = await CallAsync<LanguageFormatReply>("v1/language/format",
             new LanguageFormatRequest(root, new LanguagePackReference(pack.Id, pack.Version), path,
@@ -338,9 +349,10 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
                 }, null);
             return (Formatted(formatter.Id, write.Sha256!, write.Diff ?? UnifiedDiff.Create(text, formatted, null)), formatted);
         }
-        var (after, _, problem) = await ReadTextAsync(workspace, path, cancellationToken);
+        var formattedRead = LanguagePackText.ReadConfined(workspace, path, MaximumDocumentBytes);
+        var after = formattedRead.Text;
         if (after is null)
-            return (new JsonObject { ["status"] = LanguageStatus.Failed, ["formatted"] = false, ["error"] = problem ?? "the formatted file could not be read" }, null);
+            return (new JsonObject { ["status"] = LanguageStatus.Failed, ["formatted"] = false, ["error"] = formattedRead.Problem ?? "the formatted file could not be read" }, null);
         if (after == text)
             return (new JsonObject { ["status"] = "unchanged", ["formatted"] = false, ["formatter"] = formatter.Id }, null);
         var sha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes(after))).ToLowerInvariant();
@@ -496,10 +508,15 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
     private static (string, bool) Receipt(string status, string message) =>
         (ModelInputJson.Serialize(new { status, error = message }), false);
 
+    // Confined like every other workspace access: no symbolic link is followed.
     private static bool IsDirectory(string workspace, string path)
     {
-        var info = new DirectoryInfo(Path.Combine(workspace, path));
-        return info.Exists && info.LinkTarget is null;
+        try
+        {
+            using var handle = WorkspaceFileSystem.OpenDirectory(workspace, path);
+            return true;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
     }
 
     private static JsonObject Skipped(InstalledLanguagePack pack, string reason) =>
@@ -522,27 +539,6 @@ internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntim
                                           or InvalidOperationException or JsonException or IOException or OperationCanceledException)
         {
             return new Reply<T>(null, "The execution runtime's language service is unavailable: " + TextBounds.BoundDiagnostic(exception.Message, 300));
-        }
-    }
-
-    /// <summary>Confined, bounded UTF-8 read: (text, exists, problem). A missing file is (null, false, null).</summary>
-    internal static async Task<(string? Text, bool Exists, string? Problem)> ReadTextAsync(string workspace, string path,
-        CancellationToken cancellationToken)
-    {
-        try
-        {
-            await using var stream = WorkspaceFileSystem.OpenFileForRead(path, workspace);
-            if (stream.Length > MaximumDocumentBytes)
-                return (null, true, $"the file is larger than the {MaximumDocumentBytes / 1024} KiB language-server document limit");
-            var bytes = new byte[stream.Length];
-            await stream.ReadExactlyAsync(bytes, cancellationToken);
-            return (LanguagePackText.StrictUtf8.GetString(bytes), true, null);
-        }
-        catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception)) { return (null, false, null); }
-        catch (DecoderFallbackException) { return (null, true, "the file is not valid UTF-8 text"); }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return (null, true, "the file could not be read: " + TextBounds.BoundDiagnostic(exception.Message, 200));
         }
     }
 }
@@ -582,7 +578,7 @@ internal static class DiagnosticsDelta
     }
 
     internal static JsonObject Describe(string packId, string status, bool complete,
-        IReadOnlyList<LanguageDiagnostic>? before, IReadOnlyList<LanguageDiagnostic> after)
+        IReadOnlyList<LanguageDiagnostic>? before, IReadOnlyList<LanguageDiagnostic> after, LanguageDiagnosticTotals? totals = null)
     {
         var result = new JsonObject { ["status"] = status, ["language_pack"] = packId, ["complete"] = complete };
         if (before is null)
@@ -600,7 +596,7 @@ internal static class DiagnosticsDelta
             if (omittedNew > 0) result["omitted_new"] = omittedNew;
             if (omittedResolved > 0) result["omitted_resolved"] = omittedResolved;
         }
-        result["totals"] = Totals(after);
+        result["totals"] = Totals(totals ?? LanguageDiagnosticTotals.Of(after));
         if (!complete)
             result["message"] = "The language server had not finished analysing the edit within the wait; these are its latest results. Call diagnostics for this file to refresh.";
         return result;
@@ -623,12 +619,12 @@ internal static class DiagnosticsDelta
             entries.Add(new JsonObject
             {
                 ["path"] = file.Path,
-                ["totals"] = Totals(file.Diagnostics),
+                ["totals"] = Totals(LanguageDiagnosticTotals.Of(file.Diagnostics)),
                 ["complete"] = file.Complete,
                 ["problems"] = items
             });
         }
-        return new JsonObject { ["files"] = entries, ["totals"] = Totals(all) };
+        return new JsonObject { ["files"] = entries, ["totals"] = Totals(LanguageDiagnosticTotals.Of(all)) };
     }
 
     private static JsonArray Items(IReadOnlyList<LanguageDiagnostic> items, int limit, out int omitted)
@@ -652,15 +648,11 @@ internal static class DiagnosticsDelta
         return array;
     }
 
-    private static JsonObject Totals(IEnumerable<LanguageDiagnostic> items)
+    private static JsonObject Totals(LanguageDiagnosticTotals totals) => new()
     {
-        var list = items.ToArray();
-        return new JsonObject
-        {
-            ["error"] = list.Count(item => item.Severity == "error"),
-            ["warning"] = list.Count(item => item.Severity == "warning"),
-            ["information"] = list.Count(item => item.Severity == "information"),
-            ["hint"] = list.Count(item => item.Severity == "hint")
-        };
-    }
+        ["error"] = totals.Error,
+        ["warning"] = totals.Warning,
+        ["information"] = totals.Information,
+        ["hint"] = totals.Hint
+    };
 }

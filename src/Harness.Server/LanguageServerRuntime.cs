@@ -72,6 +72,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
     private readonly SemaphoreSlim _admission = new(1, 1);
     private readonly SemaphoreSlim _formatters;
     private readonly CancellationTokenSource _stopping = new();
+    private readonly List<Task> _stops = [];
     private readonly Task _housekeeping;
     private readonly LanguagePackFiles _files;
 
@@ -124,16 +125,9 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             content ??= ReadDocument(root, path);
             IReadOnlyList<LanguageDiagnostic>? baseline = null;
             var baselineComplete = false;
-            if (session.IsOpen(path))
-            {
-                var current = session.Current(path);
-                if (baselineContent is null || current.Text == baselineContent)
-                {
-                    baseline = current.Diagnostics;
-                    baselineComplete = current.Complete;
-                }
-            }
-            if (baseline is null && baselineContent is not null)
+            if (await session.OpenBaselineAsync(path, baselineContent, cancellationToken) is { } open)
+                (baseline, baselineComplete) = open;
+            else if (baselineContent is not null)
             {
                 var half = DateTimeOffset.UtcNow + (deadline - DateTimeOffset.UtcNow) / 2;
                 var before = await session.UpdateAndWaitAsync(path, baselineContent, half, cancellationToken);
@@ -154,21 +148,25 @@ internal sealed class LanguageServerManager : IAsyncDisposable
     internal async Task<LanguageDiagnosticsResult> DiagnosticsAsync(LanguageRoot root, InstalledLanguagePack pack,
         string? path, bool directory, TimeSpan wait, CancellationToken cancellationToken)
     {
+        if (directory)
+        {
+            // Listing analysed files never starts (or evicts for) a server: a new one has analysed nothing.
+            var known = _sessions.TryGetValue(SessionKey(root, pack), out var running)
+                        && running.Pack.Manifest.Sha256 == pack.Manifest.Sha256
+                ? running.KnownDiagnostics(path)
+                : [];
+            return new LanguageDiagnosticsResult(LanguageStatus.Ok, null, known, known.Count);
+        }
         var deadline = Deadline(wait);
         var session = await AcquireAsync(root, pack, cancellationToken);
         try
         {
             if (!await session.WaitReadyAsync(Remaining(deadline), cancellationToken))
                 return new LanguageDiagnosticsResult(LanguageStatus.Starting, session.DescribeNotReady(), [], 0);
-            if (path is not null && !directory)
-            {
-                var text = ReadDocument(root, path);
-                var analysed = await session.UpdateAndWaitAsync(path, text, deadline, cancellationToken);
-                return new LanguageDiagnosticsResult(analysed.Complete ? LanguageStatus.Ok : LanguageStatus.Timeout, null,
-                    [new LanguageFileDiagnostics(path, analysed.Diagnostics, analysed.Complete)], 1);
-            }
-            var files = session.KnownDiagnostics(path);
-            return new LanguageDiagnosticsResult(LanguageStatus.Ok, null, files, files.Count);
+            var file = path ?? throw new LanguageOperationException(LanguageStatus.Failed, "A file path is required.");
+            var analysed = await session.UpdateAndWaitAsync(file, ReadDocument(root, file), deadline, cancellationToken);
+            return new LanguageDiagnosticsResult(analysed.Complete ? LanguageStatus.Ok : LanguageStatus.Timeout, null,
+                [new LanguageFileDiagnostics(file, analysed.Diagnostics, analysed.Complete)], 1);
         }
         finally
         {
@@ -248,76 +246,82 @@ internal sealed class LanguageServerManager : IAsyncDisposable
 
     internal string ReadDocument(LanguageRoot root, string path)
     {
-        try
-        {
-            using var stream = WorkspaceFileSystem.OpenFileForRead(path, root.Directory);
-            if (stream.Length > _options.MaximumDocumentBytes)
-                throw new LanguageOperationException(LanguageStatus.Unsupported,
-                    $"{path} is larger than the {_options.MaximumDocumentBytes / 1024} KiB language-server document limit.");
-            var bytes = new byte[stream.Length];
-            stream.ReadExactly(bytes);
-            return LanguagePackText.StrictUtf8.GetString(bytes);
-        }
-        catch (DecoderFallbackException)
-        {
-            throw new LanguageOperationException(LanguageStatus.Unsupported, $"{path} is not valid UTF-8 text.");
-        }
-        catch (IOException exception) when (exception is not LspProtocolException)
-        {
-            throw new LanguageOperationException(LanguageStatus.Failed,
-                WorkspaceFileSystem.IsMissingPath(exception) ? $"{path} does not exist." : $"{path} could not be read: {exception.Message}");
-        }
+        var read = LanguagePackText.ReadConfined(root.Directory, path, _options.MaximumDocumentBytes);
+        if (read.Text is not null) return read.Text;
+        throw new LanguageOperationException(read.Exists ? LanguageStatus.Unsupported : LanguageStatus.Failed,
+            read.Exists ? $"{path}: {read.Problem}." : $"{path} does not exist.");
     }
 
+    private static string SessionKey(LanguageRoot root, InstalledLanguagePack pack) => root.Key + "|" + pack.Id;
+
+    // Sessions leaving the table are stopped after the admission lock is released: a slow or
+    // wedged shutdown never blocks other roots' requests.
     private async Task<LanguageSession> AcquireAsync(LanguageRoot root, InstalledLanguagePack pack, CancellationToken cancellationToken)
     {
         RequireTools(pack);
-        var key = root.Key + "|" + pack.Id;
+        var key = SessionKey(root, pack);
+        var retired = new List<(LanguageSession Session, string Reason)>();
+        LanguageSession session;
         await _admission.WaitAsync(cancellationToken);
         try
         {
-            if (_sessions.TryGetValue(key, out var existing))
+            if (_stopping.IsCancellationRequested)
+                throw new LanguageOperationException(LanguageStatus.Unavailable, "The execution runtime is stopping.");
+            if (_sessions.TryGetValue(key, out var existing)
+                && existing.Pack.Manifest.Sha256 == pack.Manifest.Sha256 && existing.Root.Directory == root.Directory)
             {
-                if (existing.Pack.Manifest.Sha256 == pack.Manifest.Sha256 && existing.Root.Directory == root.Directory)
-                {
-                    existing.Acquire();
-                    existing.EnsureRunning();
-                    return existing;
-                }
-                _sessions.TryRemove(key, out _);
-                await existing.StopAsync("its language pack changed");
+                existing.Acquire();
+                existing.EnsureRunning();
+                return existing;
             }
-            await MakeRoomAsync(pack);
-            var session = new LanguageSession(key, root, pack, _options, _time, _logger);
+            if (existing is not null && _sessions.TryRemove(key, out _)) retired.Add((existing, "its language pack changed"));
+            MakeRoom(pack, retired);
+            session = new LanguageSession(key, root, pack, _options, _time, _logger);
             _sessions[key] = session;
             session.Acquire();
             session.EnsureRunning();
-            return session;
         }
         finally
         {
             _admission.Release();
+            foreach (var (victim, reason) in retired) _ = StopDetachedAsync(victim, reason);
+        }
+        return session;
+    }
+
+    private async Task StopDetachedAsync(LanguageSession session, string reason)
+    {
+        var stop = session.StopAsync(reason);
+        lock (_stops) _stops.Add(stop);
+        try { await stop; }
+        catch (Exception exception) when (exception is not OutOfMemoryException)
+        {
+            _logger?.LogWarning(exception, "Language server session {Session} did not stop cleanly", session.Key);
+        }
+        finally
+        {
+            lock (_stops) _stops.Remove(stop);
         }
     }
 
-    // Evicts least recently used idle sessions until the session count and memory budget admit the new one.
-    private async Task MakeRoomAsync(InstalledLanguagePack pack)
+    // Removes least recently used idle sessions until the session count and memory budget admit
+    // the new one; the caller stops them (also when admission then fails). Running sessions are
+    // measured now (housekeeping samples are up to an interval old); a session not yet measured
+    // counts at its full limits.
+    private void MakeRoom(InstalledLanguagePack pack, List<(LanguageSession Session, string Reason)> retired)
     {
         var needed = Budget(pack);
         while (true)
         {
             var sessions = _sessions.Values.ToArray();
-            // Measured now: housekeeping samples are up to an interval old, and an unmeasured
-            // (still starting) session counts at its full limits.
             var resident = sessions.Sum(session => session.MeasureResidentBytes() ?? Budget(session.Pack));
             if (sessions.Length < _options.MaximumSessions && resident + needed <= _options.MemoryBudgetBytes) return;
-            var victim = sessions.Where(session => !session.InUse).OrderBy(session => session.LastUsed).FirstOrDefault();
-            if (victim is null)
-                throw new LanguageOperationException(LanguageStatus.Unavailable,
+            var victim = sessions.Where(session => !session.InUse).OrderBy(session => session.LastUsed).FirstOrDefault()
+                ?? throw new LanguageOperationException(LanguageStatus.Unavailable,
                     $"Language-server capacity is in use ({sessions.Length} of {_options.MaximumSessions} sessions, " +
                     $"{resident >> 20} MiB of {_options.MemoryBudgetBytes >> 20} MiB); retry after current requests finish.");
             _sessions.TryRemove(victim.Key, out _);
-            await victim.StopAsync("evicted to make room for another language server");
+            retired.Add((victim, "evicted to make room for another language server"));
         }
     }
 
@@ -348,7 +352,15 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         using var timer = new PeriodicTimer(_options.HousekeepingInterval, _time);
         try
         {
-            while (await timer.WaitForNextTickAsync(_stopping.Token)) await HousekeepAsync();
+            while (await timer.WaitForNextTickAsync(_stopping.Token))
+            {
+                try { await HousekeepAsync(); }
+                catch (Exception exception) when (exception is not OutOfMemoryException and not OperationCanceledException)
+                {
+                    // One failed pass must not end idle, unpublish and memory enforcement.
+                    _logger?.LogWarning(exception, "Language-server housekeeping pass failed");
+                }
+            }
         }
         catch (OperationCanceledException) when (_stopping.IsCancellationRequested) { }
     }
@@ -392,8 +404,14 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         _stopping.Cancel();
         try { await _housekeeping; }
         catch (OperationCanceledException) { }
-        await Task.WhenAll(_sessions.Values.Select(session => session.StopAsync("the execution runtime is stopping")));
+        // Admission refuses new sessions once _stopping is set (checked under the admission lock).
+        await _admission.WaitAsync();
+        var sessions = _sessions.Values.ToArray();
         _sessions.Clear();
+        _admission.Release();
+        Task[] detached;
+        lock (_stops) detached = [.. _stops];
+        await Task.WhenAll(sessions.Select(session => session.StopAsync("the execution runtime is stopping")).Concat(detached));
     }
 }
 
@@ -426,11 +444,16 @@ internal static class LanguageProcess
         var startInfo = ExecSandbox.BuildStartInfo(root.Directory, command, useTrustedLauncher);
         ExecTool.ApplyEnvironment(startInfo, root.Directory);
         // The pack's own toolchain applies even before it is visible through the published index.
-        var current = startInfo.Environment["PATH"]!.Split(':');
+        // Normally already present through the published index; a tools root other than the
+        // sidecar mount (tests) still gets it, after the root's .tools/bin like the command PATH.
+        var current = startInfo.Environment["PATH"]!.Split(':').ToList();
         var toolchainPath = pack.Manifest.Toolchain.Path.Select(entry => pack.Manifest.Expand(entry, pack.Directory))
             .Where(entry => !current.Contains(entry, StringComparer.Ordinal)).ToArray();
         if (toolchainPath.Length > 0)
-            startInfo.Environment["PATH"] = string.Join(':', toolchainPath) + ":" + startInfo.Environment["PATH"];
+        {
+            current.InsertRange(1, toolchainPath);
+            startInfo.Environment["PATH"] = string.Join(':', current);
+        }
         foreach (var (name, value) in pack.Manifest.Toolchain.Environment)
             startInfo.Environment[name] = pack.Manifest.Expand(value, pack.Directory);
         foreach (var (name, value) in environment)

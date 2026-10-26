@@ -21,7 +21,7 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
     internal async Task<JsonObject> RunAsync(LanguageNavigation request, string text, CancellationToken cancellationToken)
     {
         var uri = LanguageUri.FromPath(Path.Combine(root.Directory, request.Path));
-        _texts[uri] = text;
+        _texts[LanguageUri.Key(uri)] = text;
         var lines = LanguagePositions.Lines(text);
         if (request.Action != "symbols" && (request.Line < 1 || request.Line > lines.Length))
             throw new LanguageOperationException(LanguageStatus.Failed,
@@ -87,6 +87,7 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
         foreach (var item in items)
         {
             if (locations.Count >= MaximumLocations) break;
+            if (item.ValueKind != JsonValueKind.Object) continue;
             var targetUri = item.TryGetProperty("targetUri", out var link) ? link : item.TryGetProperty("uri", out var plain) ? plain : default;
             var range = item.TryGetProperty("targetSelectionRange", out var selection) ? selection
                 : item.TryGetProperty("range", out var plainRange) ? plainRange : default;
@@ -142,10 +143,11 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String)
             return;
         total++;
-        var symbolUri = item.TryGetProperty("location", out var location) && location.TryGetProperty("uri", out var locationUri)
+        var hasLocation = item.TryGetProperty("location", out var location) && location.ValueKind == JsonValueKind.Object;
+        var symbolUri = hasLocation && location.TryGetProperty("uri", out var locationUri)
             && locationUri.ValueKind == JsonValueKind.String ? locationUri.GetString()! : uri;
         var range = item.TryGetProperty("selectionRange", out var selection) ? selection
-            : item.TryGetProperty("location", out var nested) && nested.TryGetProperty("range", out var nestedRange) ? nestedRange
+            : hasLocation && location.TryGetProperty("range", out var nestedRange) ? nestedRange
             : item.TryGetProperty("range", out var plain) ? plain : default;
         if (symbols.Count < MaximumSymbols && Location(symbolUri, range) is { } entry)
         {
@@ -178,7 +180,7 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
     ];
 
     private static string SymbolKind(JsonElement item) =>
-        item.TryGetProperty("kind", out var kind) && kind.TryGetInt32(out var value) && value >= 1 && value <= SymbolKinds.Length
+        item.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.Number && kind.TryGetInt32(out var value) && value >= 1 && value <= SymbolKinds.Length
             ? SymbolKinds[value - 1] : "unknown";
 
     private async Task<JsonObject> WorkspaceSymbolsAsync(string query, CancellationToken cancellationToken)
@@ -190,7 +192,8 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
         if (result.ValueKind == JsonValueKind.Array)
             foreach (var item in result.EnumerateArray())
             {
-                if (item.TryGetProperty("location", out var location) && location.TryGetProperty("uri", out var uri)
+                if (item.ValueKind == JsonValueKind.Object && item.TryGetProperty("location", out var location)
+                    && location.ValueKind == JsonValueKind.Object && location.TryGetProperty("uri", out var uri)
                     && uri.ValueKind == JsonValueKind.String)
                     AddSymbol(item, uri.GetString()!, null, 0, symbols, ref total);
             }
@@ -217,12 +220,16 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
         {
             foreach (var change in changes.EnumerateArray())
             {
+                if (change.ValueKind != JsonValueKind.Object) continue;
                 if (change.TryGetProperty("kind", out var kind) && kind.ValueKind == JsonValueKind.String)
                 {
-                    unsupported.Add($"{kind.GetString()} {Display(change.TryGetProperty("uri", out var target) ? target.GetString() : change.TryGetProperty("newUri", out var renamed) ? renamed.GetString() : null)}");
+                    var target = change.TryGetProperty("uri", out var oldUri) && oldUri.ValueKind == JsonValueKind.String ? oldUri.GetString()
+                        : change.TryGetProperty("newUri", out var renamed) && renamed.ValueKind == JsonValueKind.String ? renamed.GetString() : null;
+                    unsupported.Add($"{kind.GetString()} {Display(target)}");
                     continue;
                 }
-                if (change.TryGetProperty("textDocument", out var textDocument) && textDocument.TryGetProperty("uri", out var uri)
+                if (change.TryGetProperty("textDocument", out var textDocument) && textDocument.ValueKind == JsonValueKind.Object
+                    && textDocument.TryGetProperty("uri", out var uri) && uri.ValueKind == JsonValueKind.String
                     && change.TryGetProperty("edits", out var edits) && edits.ValueKind == JsonValueKind.Array)
                     Add(files, uri.GetString()!, edits);
             }
@@ -290,7 +297,8 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
         var spans = new List<(int Start, int End, string Text)>();
         foreach (var edit in edits)
         {
-            if (!edit.TryGetProperty("range", out var range) || !edit.TryGetProperty("newText", out var newText)
+            if (edit.ValueKind != JsonValueKind.Object
+                || !edit.TryGetProperty("range", out var range) || !edit.TryGetProperty("newText", out var newText)
                 || newText.ValueKind != JsonValueKind.String
                 || !LanguageDiagnosticConverter.TryPosition(range, "start", out var startLine, out var startCharacter)
                 || !LanguageDiagnosticConverter.TryPosition(range, "end", out var endLine, out var endCharacter)
@@ -301,7 +309,8 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
             if (end < start) return false;
             spans.Add((start, end, newText.GetString()!));
         }
-        spans.Sort((left, right) => left.Start.CompareTo(right.Start));
+        // Stable: insertions at one position keep the server's array order (LSP TextEdit[] semantics).
+        spans = spans.OrderBy(span => span.Start).ToList();
         for (var index = 1; index < spans.Count; index++)
             if (spans[index].Start < spans[index - 1].End) return false;
         var builder = new System.Text.StringBuilder(text.Length);
@@ -360,25 +369,12 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
     // of a file under the root. Files outside the root are not read (positions stay approximate).
     private string? Text(string uri)
     {
-        if (_texts.TryGetValue(uri, out var cached)) return cached;
-        var text = session.OpenText(uri);
-        if (text is null && LanguageUri.ToRelative(uri, root.Directory) is { } relative && _texts.Count < 64)
-        {
-            try
-            {
-                using var stream = WorkspaceFileSystem.OpenFileForRead(relative, root.Directory);
-                if (stream.Length <= options.MaximumDocumentBytes)
-                {
-                    var bytes = new byte[stream.Length];
-                    stream.ReadExactly(bytes);
-                    text = LanguagePackText.StrictUtf8.GetString(bytes);
-                }
-            }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
-                                              or System.Text.DecoderFallbackException)
-            { }
-        }
-        _texts[uri] = text;
+        var key = LanguageUri.Key(uri);
+        if (_texts.TryGetValue(key, out var cached)) return cached;
+        var text = session.DocumentText(key);
+        if (text is null && LanguageUri.ToRelative(key, root.Directory) is { } relative && _texts.Count < 64)
+            text = LanguagePackText.ReadConfined(root.Directory, relative, options.MaximumDocumentBytes).Text;
+        _texts[key] = text;
         return text;
     }
 

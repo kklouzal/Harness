@@ -24,8 +24,24 @@ internal sealed record LanguageFormatRequest(ExecRootDescriptor Root, LanguagePa
 [JsonUnmappedMemberHandling(JsonUnmappedMemberHandling.Disallow)]
 internal sealed record LanguageStatusRequest;
 
+/// <summary>Problem counts of a whole (possibly truncated) diagnostic list.</summary>
+internal sealed record LanguageDiagnosticTotals(int Error, int Warning, int Information, int Hint)
+{
+    internal static LanguageDiagnosticTotals Of(IEnumerable<LanguageDiagnostic> items)
+    {
+        var list = items.ToArray();
+        return new(list.Count(item => item.Severity == "error"), list.Count(item => item.Severity == "warning"),
+            list.Count(item => item.Severity == "information"), list.Count(item => item.Severity == "hint"));
+    }
+}
+
+/// <summary>
+/// <c>Truncated</c>: a list exceeded the reply bound, so a delta computed from these lists would
+/// be wrong; <c>CurrentTotals</c> always counts the whole current list.
+/// </summary>
 internal sealed record LanguageSyncReply(string Status, string? Message, IReadOnlyList<LanguageDiagnostic>? Baseline,
-    bool BaselineComplete, IReadOnlyList<LanguageDiagnostic> Current, bool Complete);
+    bool BaselineComplete, IReadOnlyList<LanguageDiagnostic> Current, bool Complete, LanguageDiagnosticTotals CurrentTotals,
+    bool Truncated);
 
 internal sealed record LanguageDiagnosticsReply(string Status, string? Message,
     IReadOnlyList<LanguageFileDiagnostics> Files, int AnalysedFiles, bool Truncated);
@@ -70,10 +86,11 @@ internal static class LanguageServerEndpoints
                 var result = await manager.SyncAsync(root, pack, request.Path, request.Content, request.BaselineContent,
                     TimeSpan.FromMilliseconds(request.WaitMilliseconds), context.RequestAborted);
                 return Results.Ok(new LanguageSyncReply(result.Status, result.Message, result.Baseline?.Take(MaximumReplyDiagnostics).ToArray(),
-                    result.BaselineComplete && (result.Baseline?.Count ?? 0) <= MaximumReplyDiagnostics,
-                    result.Current.Take(MaximumReplyDiagnostics).ToArray(),
-                    result.Complete && result.Current.Count <= MaximumReplyDiagnostics));
-            }, message => new LanguageSyncReply(message.Status, message.Message, null, false, [], false)));
+                    result.BaselineComplete, result.Current.Take(MaximumReplyDiagnostics).ToArray(), result.Complete,
+                    LanguageDiagnosticTotals.Of(result.Current),
+                    result.Current.Count > MaximumReplyDiagnostics || (result.Baseline?.Count ?? 0) > MaximumReplyDiagnostics));
+            }, message => new LanguageSyncReply(message.Status, message.Message, null, false, [], false,
+                new LanguageDiagnosticTotals(0, 0, 0, 0), false)));
         app.MapPost("/v1/language/diagnostics", async (LanguageDiagnosticsRequest request, HttpContext context) =>
             await HandleAsync(async () =>
             {

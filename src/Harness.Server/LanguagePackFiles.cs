@@ -3,7 +3,11 @@
 using System.Text;
 using System.Text.Json;
 
-internal sealed record LanguagePackIndexEntry(string Id, string Version, string ManifestSha256);
+/// <summary>
+/// One published pack: <c>Directory</c> is its leaf directory under <c>packs/&lt;id&gt;/</c>, unique per
+/// install (<c>&lt;version&gt;-&lt;random&gt;</c>), so publishing never displaces a tree before the index commit.
+/// </summary>
+internal sealed record LanguagePackIndexEntry(string Id, string Version, string ManifestSha256, string Directory);
 
 /// <summary>An installed pack as published in the tools volume: its manifest and directory.</summary>
 internal sealed record InstalledLanguagePack(LanguagePackManifest Manifest, string Directory)
@@ -13,18 +17,22 @@ internal sealed record InstalledLanguagePack(LanguagePackManifest Manifest, stri
 }
 
 /// <summary>
-/// Tools-volume layout (docs/language-packs.md): <c>packs/&lt;id&gt;/&lt;version&gt;/manifest.json</c> and
-/// <c>components/&lt;component&gt;/</c>; <c>packs/index.json</c> is the commit point listing the published
-/// version of each pack; <c>.staging/</c> and <c>.trash/</c> hold in-flight and retired trees on the
-/// same filesystem so publication is a rename. The server owns writes (rw at <c>Tools:RootPath</c>);
-/// the execution sidecar mounts the same tree read-only at <see cref="SidecarRoot"/>.
+/// Tools-volume layout (docs/language-packs.md): <c>packs/&lt;id&gt;/&lt;version&gt;-&lt;random&gt;/manifest.json</c>
+/// and <c>components/&lt;component&gt;/</c>; <c>packs/index.json</c> is the commit point naming the published
+/// directory of each pack; <c>.staging/</c> and <c>.trash/</c> hold in-flight and retired trees on the
+/// same filesystem so publication is a rename. Retired trees stay in <c>.trash/</c> for
+/// <see cref="RetirementGrace"/> (running language servers and commands may still use them) and
+/// are deleted by a later operation or at startup. The server owns writes (rw at
+/// <c>Tools:RootPath</c>); the execution sidecar mounts the same tree read-only at <see cref="SidecarRoot"/>.
 /// </summary>
-internal sealed class LanguagePackFiles(string root)
+internal sealed class LanguagePackFiles(string root, TimeProvider? timeProvider = null)
 {
     internal const string SidecarRoot = "/opt/harness-tools";
     internal const string DefaultServerRoot = "/var/lib/harness/tools";
-    internal const string IndexSchema = "harness.language-pack-index/1";
+    internal const string IndexSchema = "harness.language-pack-index/2";
+    internal static readonly TimeSpan RetirementGrace = TimeSpan.FromMinutes(15);
     private const int MaximumIndexBytes = 65_536;
+    private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
     internal string Root { get; } = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
     internal string PacksDirectory => Path.Combine(Root, "packs");
@@ -32,7 +40,7 @@ internal sealed class LanguagePackFiles(string root)
     internal string StagingDirectory => Path.Combine(Root, ".staging");
     internal string TrashDirectory => Path.Combine(Root, ".trash");
 
-    internal string PackDirectory(string id, string version) => Path.Combine(PacksDirectory, id, version);
+    internal string PackDirectory(LanguagePackIndexEntry entry) => Path.Combine(PacksDirectory, entry.Id, entry.Directory);
 
     internal static LanguagePackFiles FromConfiguration(IConfiguration configuration)
     {
@@ -60,29 +68,42 @@ internal sealed class LanguagePackFiles(string root)
         var info = new FileInfo(IndexPath);
         if (info.LinkTarget is not null || info.Length > MaximumIndexBytes)
             throw new InvalidDataException("Language-pack index is not a bounded regular file.");
-        using var document = JsonDocument.Parse(File.ReadAllBytes(IndexPath), new JsonDocumentOptions { MaxDepth = 8 });
+        return ParseIndex(File.ReadAllBytes(IndexPath));
+    }
+
+    internal static IReadOnlyList<LanguagePackIndexEntry> ParseIndex(byte[] bytes)
+    {
+        using var document = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 8 });
         var root = document.RootElement;
         if (root.ValueKind != JsonValueKind.Object || root.EnumerateObject().Count() != 2
-            || !root.TryGetProperty("schema", out var schema) || schema.GetString() != IndexSchema
+            || !root.TryGetProperty("schema", out var schema) || schema.ValueKind != JsonValueKind.String
+            || schema.GetString() != IndexSchema
             || !root.TryGetProperty("packs", out var packs) || packs.ValueKind != JsonValueKind.Array)
             throw new InvalidDataException("Language-pack index has an unsupported shape.");
         var entries = new List<LanguagePackIndexEntry>();
         foreach (var item in packs.EnumerateArray())
         {
-            if (item.ValueKind != JsonValueKind.Object || item.EnumerateObject().Count() != 3
-                || !item.TryGetProperty("id", out var id) || id.ValueKind != JsonValueKind.String
-                || !item.TryGetProperty("version", out var version) || version.ValueKind != JsonValueKind.String
-                || !item.TryGetProperty("manifest_sha256", out var sha) || sha.ValueKind != JsonValueKind.String)
+            if (item.ValueKind != JsonValueKind.Object || item.EnumerateObject().Count() != 4
+                || !TryText(item, "id", out var id) || !TryText(item, "version", out var version)
+                || !TryText(item, "manifest_sha256", out var sha) || !TryText(item, "directory", out var directory))
                 throw new InvalidDataException("Language-pack index entry has an unsupported shape.");
-            var entry = new LanguagePackIndexEntry(id.GetString()!, version.GetString()!, sha.GetString()!);
-            if (!LanguagePackManifest.IsSafeRelativePath(entry.Id) || entry.Id.Contains('/')
-                || !LanguagePackManifest.IsSafeRelativePath(entry.Version) || entry.Version.Contains('/')
+            var entry = new LanguagePackIndexEntry(id, version, sha, directory);
+            if (!IsSegment(entry.Id) || !IsSegment(entry.Version) || !IsSegment(entry.Directory)
+                || !entry.Directory.StartsWith(entry.Version + "-", StringComparison.Ordinal)
                 || entry.ManifestSha256.Length != 64 || entries.Any(existing => existing.Id == entry.Id))
                 throw new InvalidDataException("Language-pack index entry is invalid or duplicated.");
             entries.Add(entry);
         }
         return entries;
     }
+
+    private static bool TryText(JsonElement item, string name, out string value)
+    {
+        value = item.TryGetProperty(name, out var element) && element.ValueKind == JsonValueKind.String ? element.GetString()! : "";
+        return value.Length > 0;
+    }
+
+    private static bool IsSegment(string value) => LanguagePackManifest.IsSafeRelativePath(value) && !value.Contains('/');
 
     /// <summary>Reads and verifies every published pack; a damaged pack is reported, not loaded.</summary>
     internal (IReadOnlyList<InstalledLanguagePack> Packs, IReadOnlyList<string> Problems) ReadInstalled()
@@ -103,7 +124,7 @@ internal sealed class LanguagePackFiles(string root)
 
     internal InstalledLanguagePack ReadInstalled(LanguagePackIndexEntry entry)
     {
-        var directory = PackDirectory(entry.Id, entry.Version);
+        var directory = PackDirectory(entry);
         var manifestPath = Path.Combine(directory, "manifest.json");
         var info = new FileInfo(manifestPath);
         if (!info.Exists || info.LinkTarget is not null || info.Length > LanguagePackManifest.MaximumManifestBytes)
@@ -114,15 +135,24 @@ internal sealed class LanguagePackFiles(string root)
         return new InstalledLanguagePack(manifest, directory);
     }
 
-    /// <summary>Atomically replaces the index (temporary file, fsync, rename, directory fsync).</summary>
-    internal void WriteIndex(IEnumerable<LanguagePackIndexEntry> entries)
+    /// <summary>
+    /// Atomically replaces the index (temporary file, fsync, rename): the commit point. The
+    /// directory fsync that makes the rename durable follows separately (<see cref="SynchronizePacks"/>).
+    /// </summary>
+    internal void ReplaceIndex(IEnumerable<LanguagePackIndexEntry> entries)
     {
         Directory.CreateDirectory(PacksDirectory);
         var ordered = entries.OrderBy(entry => entry.Id, StringComparer.Ordinal).ToArray();
         var bytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
             schema = IndexSchema,
-            packs = ordered.Select(entry => new { id = entry.Id, version = entry.Version, manifest_sha256 = entry.ManifestSha256 })
+            packs = ordered.Select(entry => new
+            {
+                id = entry.Id,
+                version = entry.Version,
+                manifest_sha256 = entry.ManifestSha256,
+                directory = entry.Directory
+            })
         }, new JsonSerializerOptions { WriteIndented = true });
         var temporary = Path.Combine(PacksDirectory, $".index-{Guid.NewGuid():N}.tmp");
         try
@@ -138,78 +168,83 @@ internal sealed class LanguagePackFiles(string root)
         {
             if (File.Exists(temporary)) File.Delete(temporary);
         }
-        LinuxDirectoryDurability.Synchronize(PacksDirectory, "Language-pack index directory");
     }
 
+    internal void SynchronizePacks() => LinuxDirectoryDurability.Synchronize(PacksDirectory, "Language-pack index directory");
+
     /// <summary>
-    /// Publishes a fully staged pack directory. Order: retire any same-version tree, rename the
-    /// stage into place, then commit the index. A failure before the index commit restores the
-    /// previous tree, so the published state is always the old pack or the new one. After the
-    /// commit, other versions of the pack are retired; running language servers of an old version
-    /// are restarted by the sidecar when it observes the new index.
+    /// Publishes a fully staged pack under a new unique directory: flush the staged files to disk,
+    /// rename the stage into place, then commit the index. A failure before the index rename removes
+    /// the new directory again, so the published state is the old pack or the new one; nothing
+    /// published is moved before the commit. Afterwards other directories of the pack are retired.
     /// </summary>
     internal void Publish(string stagedPack, LanguagePackManifest manifest)
     {
         var parent = Path.Combine(PacksDirectory, manifest.Id);
         Directory.CreateDirectory(parent);
-        var target = PackDirectory(manifest.Id, manifest.Version);
-        string? displaced = null;
-        if (Directory.Exists(target))
-        {
-            displaced = Path.Combine(TrashDirectory, $"{manifest.Id}-{manifest.Version}-{Guid.NewGuid():N}");
-            Directory.Move(target, displaced);
-        }
+        var entry = new LanguagePackIndexEntry(manifest.Id, manifest.Version, manifest.Sha256,
+            $"{manifest.Version}-{Guid.NewGuid().ToString("N")[..12]}");
+        var target = PackDirectory(entry);
+        LinuxDirectoryDurability.SynchronizeFileSystem(stagedPack, "Staged language pack");
         var index = ReadIndex();
         try
         {
             Directory.Move(stagedPack, target);
             LinuxDirectoryDurability.Synchronize(parent, "Language-pack directory");
-            WriteIndex(index.Where(entry => entry.Id != manifest.Id)
-                .Append(new LanguagePackIndexEntry(manifest.Id, manifest.Version, manifest.Sha256)));
+            ReplaceIndex(index.Where(existing => existing.Id != manifest.Id).Append(entry));
         }
         catch
         {
             if (Directory.Exists(target) && !Directory.Exists(stagedPack)) Directory.Move(target, stagedPack);
-            if (displaced is not null && Directory.Exists(displaced)) Directory.Move(displaced, target);
             throw;
         }
-        if (displaced is not null) DeleteTree(displaced);
-        foreach (var previous in index.Where(entry => entry.Id == manifest.Id && entry.Version != manifest.Version))
-            Retire(PackDirectory(previous.Id, previous.Version));
+        // Committed: a failure from here on is reported, but the new pack stays published.
+        SynchronizePacks();
+        RetireUnpublished(manifest.Id, entry.Directory);
     }
 
-    /// <summary>Unpublishes a pack (index first), then deletes its files.</summary>
+    /// <summary>Unpublishes a pack (index first), then retires its files.</summary>
     internal void Remove(string id)
     {
         var index = ReadIndex();
-        if (index.Any(entry => entry.Id == id)) WriteIndex(index.Where(entry => entry.Id != id));
+        if (index.Any(entry => entry.Id == id))
+        {
+            ReplaceIndex(index.Where(entry => entry.Id != id));
+            SynchronizePacks();
+        }
         var directory = Path.Combine(PacksDirectory, id);
         if (Directory.Exists(directory)) Retire(directory);
     }
 
-    /// <summary>Removes abandoned staging and trash trees (startup, single-writer server).</summary>
+    /// <summary>
+    /// Startup recovery (single-writer server): removes abandoned stages, every retired tree and
+    /// pack directories the index does not publish (an interrupted upgrade or install).
+    /// </summary>
     internal void RemoveAbandoned()
     {
-        foreach (var directory in new[] { StagingDirectory, TrashDirectory })
-        {
-            if (!Directory.Exists(directory)) continue;
-            foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
-            {
-                if (entry is DirectoryInfo tree && tree.LinkTarget is null) DeleteTree(tree.FullName);
-                else entry.Delete();
-            }
-        }
-        // Unpublished version trees beside the published one (an interrupted upgrade).
-        var published = ReadIndex().ToDictionary(entry => entry.Id, entry => entry.Version, StringComparer.Ordinal);
+        DeleteChildren(StagingDirectory, _ => true);
+        DeleteChildren(TrashDirectory, _ => true);
         if (!Directory.Exists(PacksDirectory)) return;
+        var published = ReadIndex().ToDictionary(entry => entry.Id, StringComparer.Ordinal);
         foreach (var pack in new DirectoryInfo(PacksDirectory).EnumerateDirectories())
         {
             if (pack.LinkTarget is not null) continue;
-            foreach (var version in pack.EnumerateDirectories())
-                if (!published.TryGetValue(pack.Name, out var current) || current != version.Name)
-                    Retire(version.FullName);
+            RetireUnpublished(pack.Name, published.TryGetValue(pack.Name, out var entry) ? entry.Directory : null);
             if (!pack.EnumerateFileSystemInfos().Any()) pack.Delete();
         }
+        DeleteChildren(TrashDirectory, _ => true);
+    }
+
+    /// <summary>Deletes retired trees older than <see cref="RetirementGrace"/>.</summary>
+    internal void DeleteExpiredRetirements()
+    {
+        var cutoff = _time.GetUtcNow() - RetirementGrace;
+        DeleteChildren(TrashDirectory, name =>
+        {
+            var separator = name.IndexOf('-');
+            return separator > 0 && long.TryParse(name[..separator], out var seconds)
+                   && DateTimeOffset.FromUnixTimeSeconds(seconds) <= cutoff;
+        });
     }
 
     internal string CreateStage()
@@ -220,12 +255,30 @@ internal sealed class LanguagePackFiles(string root)
         return stage;
     }
 
+    private void RetireUnpublished(string id, string? keep)
+    {
+        var pack = new DirectoryInfo(Path.Combine(PacksDirectory, id));
+        if (!pack.Exists) return;
+        foreach (var version in pack.EnumerateDirectories())
+            if (version.LinkTarget is null && version.Name != keep) Retire(version.FullName);
+    }
+
+    // Moved, not deleted: running language servers and commands may still read the tree.
     private void Retire(string directory)
     {
         Directory.CreateDirectory(TrashDirectory);
-        var trash = Path.Combine(TrashDirectory, Guid.NewGuid().ToString("N"));
-        Directory.Move(directory, trash);
-        DeleteTree(trash);
+        Directory.Move(directory, Path.Combine(TrashDirectory, $"{_time.GetUtcNow().ToUnixTimeSeconds()}-{Guid.NewGuid():N}"));
+    }
+
+    private static void DeleteChildren(string directory, Func<string, bool> select)
+    {
+        if (!Directory.Exists(directory)) return;
+        foreach (var entry in new DirectoryInfo(directory).EnumerateFileSystemInfos())
+        {
+            if (!select(entry.Name)) continue;
+            if (entry is DirectoryInfo tree && tree.LinkTarget is null) DeleteTree(tree.FullName);
+            else entry.Delete();
+        }
     }
 
     internal static void DeleteTree(string directory)
@@ -247,23 +300,25 @@ internal sealed class LanguagePackFiles(string root)
 internal static class LanguagePackToolchainEnvironment
 {
     private static readonly Lock Gate = new();
-    private static (DateTime Modified, long Length, string[] Path, KeyValuePair<string, string>[] Variables)? _cache;
+    private static (string IndexSha256, string[] Path, KeyValuePair<string, string>[] Variables)? _cache;
 
     internal static (IReadOnlyList<string> Path, IReadOnlyList<KeyValuePair<string, string>> Variables) ForExecution(
         string toolsRoot = LanguagePackFiles.SidecarRoot)
     {
         var files = new LanguagePackFiles(toolsRoot);
-        FileInfo index;
+        string indexSha;
         try
         {
-            index = new FileInfo(files.IndexPath);
-            if (!index.Exists) return ([], []);
+            var info = new FileInfo(files.IndexPath);
+            if (!info.Exists || info.LinkTarget is not null || info.Length > 65_536) return ([], []);
+            // Keyed by content: a rewritten index of equal length and timestamp is still a change.
+            indexSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(files.IndexPath)));
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return ([], []); }
+        var cacheable = toolsRoot == LanguagePackFiles.SidecarRoot;
         lock (Gate)
         {
-            if (_cache is { } cached && cached.Modified == index.LastWriteTimeUtc && cached.Length == index.Length
-                && toolsRoot == LanguagePackFiles.SidecarRoot)
+            if (cacheable && _cache is { } cached && cached.IndexSha256 == indexSha)
                 return (cached.Path, cached.Variables);
         }
         var (packs, _) = TryReadInstalled(files);
@@ -276,8 +331,8 @@ internal static class LanguagePackToolchainEnvironment
                 variables.TryAdd(name, pack.Manifest.Expand(value, pack.Directory));
         }
         var result = (path.ToArray(), variables.ToArray());
-        if (toolsRoot == LanguagePackFiles.SidecarRoot)
-            lock (Gate) _cache = (index.LastWriteTimeUtc, index.Length, result.Item1, result.Item2);
+        if (cacheable)
+            lock (Gate) _cache = (indexSha, result.Item1, result.Item2);
         return result;
     }
 
@@ -295,8 +350,33 @@ internal static class LanguagePackToolchainEnvironment
         packPath.Count == 0 ? $"{toolsBin}:{systemPath}" : $"{toolsBin}:{string.Join(':', packPath)}:{systemPath}";
 }
 
-/// <summary>Bounded UTF-8 text helpers shared by the pack runtime.</summary>
+internal sealed record ConfinedText(string? Text, bool Exists, string? Problem);
+
+/// <summary>Bounded UTF-8 text helpers shared by the pack runtime (server and sidecar).</summary>
 internal static class LanguagePackText
 {
     internal static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    /// <summary>
+    /// Confined (openat2 beneath the root, no symbolic links), bounded, strict UTF-8 read of a
+    /// root-relative file. A missing file is <c>(null, false, null)</c>; other failures name the problem.
+    /// </summary>
+    internal static ConfinedText ReadConfined(string root, string path, int maximumBytes)
+    {
+        try
+        {
+            using var stream = WorkspaceFileSystem.OpenFileForRead(path, root);
+            if (stream.Length > maximumBytes)
+                return new(null, true, $"the file is larger than the {maximumBytes / 1024} KiB language-server document limit");
+            var bytes = new byte[stream.Length];
+            stream.ReadExactly(bytes);
+            return new(StrictUtf8.GetString(bytes), true, null);
+        }
+        catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception)) { return new(null, false, null); }
+        catch (DecoderFallbackException) { return new(null, true, "the file is not valid UTF-8 text"); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            return new(null, true, "the file could not be read: " + TextBounds.BoundDiagnostic(exception.Message, 200));
+        }
+    }
 }

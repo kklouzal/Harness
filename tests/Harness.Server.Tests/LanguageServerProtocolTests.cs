@@ -59,11 +59,14 @@ public sealed class LanguageServerProtocolTests
         internal LspMessageReader ServerReader { get; }
         internal List<string> Notifications { get; } = [];
 
-        internal Wire(Func<string, JsonElement?, JsonNode?> requests)
+        internal int Stalls;
+
+        internal Wire(Func<string, JsonElement?, JsonNode?> requests, TimeSpan? writeTimeout = null)
         {
             _clientInput = new AnonymousPipeClientStream(PipeDirection.In, _toClient.ClientSafePipeHandle);
             _clientOutput = new AnonymousPipeClientStream(PipeDirection.Out, _fromClient.ClientSafePipeHandle);
-            Connection = new LspConnection(_clientInput, _clientOutput, 4096, requests, (method, _) => { lock (Notifications) Notifications.Add(method); });
+            Connection = new LspConnection(_clientInput, _clientOutput, 4096, requests, (method, _) => { lock (Notifications) Notifications.Add(method); },
+                () => Interlocked.Increment(ref Stalls), writeTimeout);
             ServerReader = new LspMessageReader(_fromClient, 4096);
         }
 
@@ -123,6 +126,34 @@ public sealed class LanguageServerProtocolTests
         var errorRequest = await wire.ReceiveAsync();
         await wire.SendAsync(new { jsonrpc = "2.0", id = errorRequest.GetProperty("id").GetInt64(), error = new { code = -32803, message = "failed" } });
         Assert.Equal(-32803, (await Assert.ThrowsAsync<LspResponseException>(() => error)).Code);
+    }
+
+    [Fact]
+    public async Task AServerThatStopsReadingIsStoppedInsteadOfBlockingWriters()
+    {
+        // The scripted server never reads; a 1 MiB message fills the pipe.
+        await using var wire = new Wire((_, _) => null, TimeSpan.FromMilliseconds(500));
+        var token = TestContext.Current.CancellationToken;
+        var started = System.Diagnostics.Stopwatch.StartNew();
+        var failure = await Assert.ThrowsAsync<LspProtocolException>(() =>
+            wire.Connection.NotifyAsync("textDocument/didOpen", new JsonObject { ["text"] = new string('x', 1 << 20) }, token));
+        Assert.Contains("did not read its input", failure.Message);
+        Assert.True(started.Elapsed < TimeSpan.FromSeconds(5));
+        Assert.Equal(1, wire.Stalls);
+        await Assert.ThrowsAsync<LspProtocolException>(() => wire.Connection.RequestAsync("shutdown", null, TimeSpan.FromSeconds(1), token));
+    }
+
+    [Fact]
+    public async Task MalformedNotificationsAreDroppedWithoutEndingTheConnection()
+    {
+        await using var wire = new Wire((_, _) => throw new InvalidOperationException("bad kind"));
+        var token = TestContext.Current.CancellationToken;
+        await wire.SendAsync(new { jsonrpc = "2.0", id = 9, method = "workspace/configuration", @params = 5 });
+        Assert.Equal(-32602, (await wire.ReceiveAsync()).GetProperty("error").GetProperty("code").GetInt32());
+        var pending = wire.Connection.RequestAsync("textDocument/hover", null, TimeSpan.FromSeconds(10), token);
+        var request = await wire.ReceiveAsync();
+        await wire.SendAsync(new { jsonrpc = "2.0", id = request.GetProperty("id").GetInt64(), result = 1 });
+        Assert.Equal(1, (await pending).GetInt32());
     }
 
     [Fact]

@@ -58,7 +58,7 @@ public sealed class LanguagePackPostgreSqlTests
             // Restart: an interrupted operation ends with an error; the index (commit point) wins.
             Assert.True(await store.BeginAsync("alpha", "install", "3", Guid.NewGuid(), user.Id, token));
             Assert.True(await store.BeginAsync("beta", "install", "1", Guid.NewGuid(), user.Id, token));
-            await store.ReconcileAsync([new LanguagePackIndexEntry("alpha", "3", new string('b', 64))], ["gamma 1: published manifest does not match the index"], token);
+            await store.ReconcileAsync([new LanguagePackIndexEntry("alpha", "3", new string('b', 64), "3-fixture")], ["gamma 1: published manifest does not match the index"], token);
             var rows = (await store.ListAsync(token)).ToDictionary(item => item.PackId);
             Assert.Equal(("3", null), (rows["alpha"].ActiveVersion, rows["alpha"].Operation));
             Assert.Contains("interrupted by a server restart", rows["beta"].LastError);

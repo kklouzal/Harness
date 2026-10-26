@@ -6,7 +6,9 @@ using System.Text.Json.Nodes;
 /// <summary>
 /// One (execution root, pack) session: the pack's language server plus its linters, the open
 /// documents they share, and the diagnostics each server published or returned. Document
-/// mutations are serialized; waits for analysis are bounded by the caller's deadline.
+/// state changes under <c>_documentGate</c> (one synchronization at a time) and is read under
+/// <c>_gate</c>; waits for analysis are bounded by the caller's deadline. Any server process
+/// ending is a session crash: every server restarts together after the backoff.
 /// </summary>
 internal sealed class LanguageSession
 {
@@ -29,11 +31,14 @@ internal sealed class LanguageSession
     private sealed class Document(string uri, string languageId)
     {
         internal string Uri { get; } = uri;
+        internal string Key { get; } = LanguageUri.Key(uri);
         internal string LanguageId { get; } = languageId;
         internal int Version { get; set; }
         internal string Text { get; set; } = "";
         internal DateTimeOffset LastUsed { get; set; }
     }
+
+    private sealed record Synchronized(string Uri, int Version, string Text, IReadOnlyList<LanguageServerInstance> Instances);
 
     internal LanguageSession(string key, LanguageRoot root, InstalledLanguagePack pack, LanguageRuntimeOptions options,
         TimeProvider time, ILogger? logger)
@@ -79,9 +84,11 @@ internal sealed class LanguageSession
         Task<bool>? startup;
         lock (_gate) startup = _state is "starting" or "ready" ? _startup : null;
         if (startup is null) return false;
-        try { return await startup.WaitAsync(wait, cancellationToken); }
+        try { return await startup.WaitAsync(wait, cancellationToken) && Ready; }
         catch (TimeoutException) { return false; }
     }
+
+    private bool Ready { get { lock (_gate) return _state == "ready"; } }
 
     internal string DescribeNotReady()
     {
@@ -103,13 +110,11 @@ internal sealed class LanguageSession
         var linterProblems = new List<string>();
         try
         {
-            var primary = await LanguageServerInstance.StartAsync(this, Pack.Manifest.LanguageServer, primary: true, _options);
-            started.Add(primary);
+            started.Add(await LanguageServerInstance.StartAsync(this, Pack.Manifest.LanguageServer, primary: true, _options));
             foreach (var linter in Pack.Manifest.Linters)
             {
                 try { started.Add(await LanguageServerInstance.StartAsync(this, linter, primary: false, _options)); }
-                catch (Exception exception) when (exception is IOException or TimeoutException or LanguageOperationException
-                                                  or InvalidOperationException or System.ComponentModel.Win32Exception)
+                catch (Exception exception) when (exception is not OutOfMemoryException)
                 {
                     // Linters are optional diagnostics sources; the language server keeps serving
                     // and the session status names the missing linter.
@@ -117,45 +122,46 @@ internal sealed class LanguageSession
                     _logger?.LogWarning(exception, "Linter {Linter} of pack {Pack} did not start", linter.Id, Pack.Id);
                 }
             }
-            lock (_gate)
-            {
-                if (_state != "starting")
-                {
-                    _ = StopInstancesAsync(started);
-                    return false;
-                }
-                _instances = started;
-                foreach (var document in _documents.Values) document.Version = 0;
-                _state = "ready";
-                _error = linterProblems.Count == 0 ? null : TextBounds.BoundDiagnostic(string.Join("; ", linterProblems), 500);
-            }
-            return true;
         }
-        catch (Exception exception) when (exception is IOException or TimeoutException or LanguageOperationException
-                                          or InvalidOperationException or System.ComponentModel.Win32Exception or JsonException)
+        catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             await StopInstancesAsync(started);
             RecordCrash("did not start: " + exception.Message);
             return false;
         }
+        lock (_gate)
+        {
+            if (_state == "starting")
+            {
+                _instances = started;
+                foreach (var document in _documents.Values) document.Version = 0;
+                _state = "ready";
+                _error = linterProblems.Count == 0 ? null : TextBounds.BoundDiagnostic(string.Join("; ", linterProblems), 500);
+            }
+        }
+        if (!Ready)
+        {
+            // Stopped (or crashed) while starting: these processes are not the session's.
+            await StopInstancesAsync(started);
+            return false;
+        }
+        // A server that ended before it was published raised no crash yet.
+        foreach (var instance in started.Where(instance => instance.Ended)) OnInstanceExited(instance);
+        return Ready;
     }
 
     /// <summary>A server process ended or broke the protocol while the session was live.</summary>
     internal void OnInstanceExited(LanguageServerInstance instance)
     {
-        bool primary;
+        List<LanguageServerInstance> survivors;
         lock (_gate)
         {
             if (!_instances.Contains(instance)) return;
-            primary = instance.Primary;
-            _instances = _instances.Where(item => item != instance).ToList();
+            survivors = _instances.Where(item => item != instance).ToList();
+            _instances = [];
         }
-        if (primary)
-        {
-            var survivors = _instances;
-            _ = StopInstancesAsync(survivors);
-            RecordCrash($"exited ({instance.ExitDescription()})");
-        }
+        _ = StopInstancesAsync(survivors);
+        RecordCrash($"{instance.Spec.Id} exited ({instance.ExitDescription()})");
     }
 
     private void RecordCrash(string error)
@@ -224,80 +230,107 @@ internal sealed class LanguageSession
         await StopInstancesAsync(instances);
     }
 
+    /// <summary>Stops the session for good, including a start still in progress.</summary>
     internal async Task StopAsync(string reason)
     {
         List<LanguageServerInstance> instances;
+        Task<bool>? startup;
         lock (_gate)
         {
             _state = "stopping";
             _error = reason;
             instances = _instances;
             _instances = [];
+            startup = _startup;
         }
         await StopInstancesAsync(instances);
+        // A start in progress sees the state and stops what it started before completing.
+        if (startup is not null)
+            try { await startup.WaitAsync(TimeSpan.FromSeconds(Pack.Manifest.LanguageServer.StartupTimeoutSeconds) + _options.ShutdownTimeout * 2); }
+            catch (TimeoutException) { _logger?.LogWarning("Language server start of pack {Pack} did not settle while stopping", Pack.Id); }
         lock (_gate) _state = "stopped";
     }
 
     private Task StopInstancesAsync(IEnumerable<LanguageServerInstance> instances) =>
         Task.WhenAll(instances.Select(instance => instance.ShutdownAsync(_options.ShutdownTimeout)));
 
-    internal bool IsOpen(string path)
+    /// <summary>
+    /// The analysis to compare an edit against: the open document's current diagnostics when its
+    /// text is the given baseline (or no baseline text was given), else null.
+    /// </summary>
+    internal async Task<(IReadOnlyList<LanguageDiagnostic> Diagnostics, bool Complete)?> OpenBaselineAsync(string path,
+        string? baselineText, CancellationToken cancellationToken)
     {
-        lock (_gate) return _documents.TryGetValue(path, out var document) && document.Version > 0;
-    }
-
-    internal (string Text, IReadOnlyList<LanguageDiagnostic> Diagnostics, bool Complete) Current(string path)
-    {
-        List<LanguageServerInstance> instances;
-        Document document;
-        lock (_gate)
+        await _documentGate.WaitAsync(cancellationToken);
+        try
         {
-            document = _documents[path];
-            instances = _instances;
+            Document? document;
+            List<LanguageServerInstance> instances;
+            string text;
+            int version;
+            lock (_gate)
+            {
+                if (!_documents.TryGetValue(path, out document) || document.Version == 0) return null;
+                instances = _instances;
+                text = document.Text;
+                version = document.Version;
+            }
+            if (baselineText is not null && baselineText != text) return null;
+            return (Merge(instances.Select(instance => instance.Diagnostics(document.Key, text))),
+                instances.All(instance => instance.HasAnalysed(document.Key, version)));
         }
-        var complete = instances.All(instance => instance.HasAnalysed(document.Uri, document.Version));
-        return (document.Text, Merge(instances.Select(instance => instance.Diagnostics(document.Uri, document.Text))), complete);
+        finally
+        {
+            _documentGate.Release();
+        }
     }
 
     /// <summary>Opens or changes a document in every server and waits for each server's analysis of it.</summary>
     internal async Task<(IReadOnlyList<LanguageDiagnostic> Diagnostics, bool Complete)> UpdateAndWaitAsync(
         string path, string text, DateTimeOffset deadline, CancellationToken cancellationToken)
     {
+        var synchronized = await SynchronizeAsync(path, text, closeLeastRecentlyUsed: true, cancellationToken);
+        var key = LanguageUri.Key(synchronized.Uri);
+        var results = await Task.WhenAll(synchronized.Instances.Select(instance =>
+            instance.WaitForDiagnosticsAsync(synchronized.Uri, key, synchronized.Version, text, deadline, cancellationToken)));
+        return (Merge(results.Select(result => result.Diagnostics)), results.All(result => result.Complete));
+    }
+
+    // Brings every server's copy of the document to this text (a new version when it changed).
+    private async Task<Synchronized> SynchronizeAsync(string path, string text, bool closeLeastRecentlyUsed,
+        CancellationToken cancellationToken)
+    {
         var languageId = Pack.Manifest.LanguageIdFor(Path.GetFileName(path))
             ?? throw new LanguageOperationException(LanguageStatus.Unsupported, $"Language pack {Pack.Id} does not handle {path}.");
-        Document document;
-        List<LanguageServerInstance> instances;
         await _documentGate.WaitAsync(cancellationToken);
         try
         {
+            Synchronized synchronized;
             lock (_gate)
             {
-                instances = _instances;
-                if (!_documents.TryGetValue(path, out document!))
+                if (_instances.Count == 0) throw new LanguageOperationException(LanguageStatus.Starting, DescribeNotReady());
+                if (!_documents.TryGetValue(path, out var document))
                     _documents[path] = document = new Document(LanguageUri.FromPath(Path.Combine(Root.Directory, path)), languageId);
                 document.LastUsed = _time.GetUtcNow();
+                if (document.Version == 0 || document.Text != text)
+                {
+                    document.Version++;
+                    document.Text = text;
+                }
+                synchronized = new Synchronized(document.Uri, document.Version, text, _instances);
             }
-            if (instances.Count == 0) throw new LanguageOperationException(LanguageStatus.Starting, DescribeNotReady());
-            var changed = document.Version == 0 || document.Text != text;
-            if (changed)
-            {
-                document.Version++;
-                document.Text = text;
-            }
-            foreach (var instance in instances)
-                await instance.SynchronizeAsync(document.Uri, document.LanguageId, document.Version, text, cancellationToken);
-            await CloseLeastRecentlyUsedAsync(instances, cancellationToken);
+            foreach (var instance in synchronized.Instances)
+                await instance.SynchronizeAsync(synchronized.Uri, languageId, synchronized.Version, text, cancellationToken);
+            if (closeLeastRecentlyUsed) await CloseLeastRecentlyUsedAsync(synchronized.Instances, cancellationToken);
+            return synchronized;
         }
         finally
         {
             _documentGate.Release();
         }
-        var results = await Task.WhenAll(instances.Select(instance =>
-            instance.WaitForDiagnosticsAsync(document.Uri, document.Version, text, deadline, cancellationToken)));
-        return (Merge(results.Select(result => result.Diagnostics)), results.All(result => result.Complete));
     }
 
-    private async Task CloseLeastRecentlyUsedAsync(List<LanguageServerInstance> instances, CancellationToken cancellationToken)
+    private async Task CloseLeastRecentlyUsedAsync(IReadOnlyList<LanguageServerInstance> instances, CancellationToken cancellationToken)
     {
         List<Document> close;
         lock (_gate)
@@ -320,22 +353,22 @@ internal sealed class LanguageSession
         lock (_gate) instances = _instances;
         var prefix = directory is null or "" or "." ? null : directory.TrimEnd('/') + "/";
         var files = new SortedDictionary<string, List<IReadOnlyList<LanguageDiagnostic>>>(StringComparer.Ordinal);
-        var complete = new Dictionary<string, bool>(StringComparer.Ordinal);
         foreach (var instance in instances)
-            foreach (var (uri, items) in instance.AllDiagnostics(uri => DocumentText(uri)))
+            foreach (var (key, items) in instance.AllDiagnostics(DocumentText))
             {
-                var path = LanguageUri.ToRelative(uri, Root.Directory);
+                var path = LanguageUri.ToRelative(key, Root.Directory);
                 if (path is null || prefix is not null && !path.StartsWith(prefix, StringComparison.Ordinal)) continue;
                 if (!files.TryGetValue(path, out var list)) files[path] = list = [];
                 list.Add(items);
-                complete[path] = true;
             }
-        return files.Select(pair => new LanguageFileDiagnostics(pair.Key, Merge(pair.Value), complete[pair.Key])).ToArray();
+        return files.Select(pair => new LanguageFileDiagnostics(pair.Key, Merge(pair.Value), true)).ToArray();
     }
 
-    private string? DocumentText(string uri)
+    /// <summary>The text of an open document by URI or document key, or null.</summary>
+    internal string? DocumentText(string uriOrKey)
     {
-        lock (_gate) return _documents.Values.FirstOrDefault(document => document.Uri == uri)?.Text;
+        var key = LanguageUri.Key(uriOrKey);
+        lock (_gate) return _documents.Values.FirstOrDefault(document => document.Key == key)?.Text;
     }
 
     internal static IReadOnlyList<LanguageDiagnostic> Merge(IEnumerable<IReadOnlyList<LanguageDiagnostic>> sources) =>
@@ -354,47 +387,15 @@ internal sealed class LanguageSession
     internal async Task<JsonObject> NavigateAsync(LanguageNavigation request, string text, DateTimeOffset deadline,
         CancellationToken cancellationToken)
     {
+        if (request.Action != "symbols" || request.Query is null)
+            await SynchronizeAsync(request.Path, text, closeLeastRecentlyUsed: false, cancellationToken);
         LanguageServerInstance primary;
         lock (_gate)
             primary = _instances.FirstOrDefault(instance => instance.Primary)
                 ?? throw new LanguageOperationException(LanguageStatus.Starting, DescribeNotReady());
-        if (request.Action != "symbols" || request.Query is null)
-            await UpdateDocumentOnlyAsync(request.Path, text, cancellationToken);
         var navigator = new LanguageNavigator(this, primary, Root, deadline, _options);
         return await navigator.RunAsync(request, text, cancellationToken);
     }
-
-    private async Task UpdateDocumentOnlyAsync(string path, string text, CancellationToken cancellationToken)
-    {
-        var languageId = Pack.Manifest.LanguageIdFor(Path.GetFileName(path))
-            ?? throw new LanguageOperationException(LanguageStatus.Unsupported, $"Language pack {Pack.Id} does not handle {path}.");
-        await _documentGate.WaitAsync(cancellationToken);
-        try
-        {
-            Document document;
-            List<LanguageServerInstance> instances;
-            lock (_gate)
-            {
-                instances = _instances;
-                if (!_documents.TryGetValue(path, out document!))
-                    _documents[path] = document = new Document(LanguageUri.FromPath(Path.Combine(Root.Directory, path)), languageId);
-                document.LastUsed = _time.GetUtcNow();
-            }
-            if (document.Version == 0 || document.Text != text)
-            {
-                document.Version++;
-                document.Text = text;
-            }
-            foreach (var instance in instances)
-                await instance.SynchronizeAsync(document.Uri, document.LanguageId, document.Version, text, cancellationToken);
-        }
-        finally
-        {
-            _documentGate.Release();
-        }
-    }
-
-    internal string? OpenText(string uri) => DocumentText(uri);
 
     internal LanguageSessionStatus Describe()
     {
@@ -406,7 +407,12 @@ internal sealed class LanguageSession
     }
 }
 
-/// <summary>One running language server or linter process with its LSP connection and diagnostics.</summary>
+/// <summary>
+/// One running language server or linter process with its LSP connection and diagnostics.
+/// Documents and diagnostics are keyed by <see cref="LanguageUri.Key"/> (the decoded absolute
+/// path), so a server's own URI spelling cannot hide its results. Stored diagnostics are capped
+/// per file and in total bytes when they arrive.
+/// </summary>
 internal sealed class LanguageServerInstance
 {
     private readonly LanguageSession _session;
@@ -420,9 +426,12 @@ internal sealed class LanguageServerInstance
     private readonly HashSet<string> _open = new(StringComparer.Ordinal);
     private TaskCompletionSource _pulse = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private long _sequence;
+    private long _storedBytes;
     private int _stopping;
 
-    private sealed record Published(int? Version, long Sequence, DateTimeOffset At, JsonElement Items, string? ResultId);
+    internal const long MaximumStoredDiagnosticBytes = 32L << 20;
+
+    private sealed record Published(int? Version, long Sequence, JsonElement Items, long Bytes, string? ResultId);
 
     private LanguageServerInstance(LanguageSession session, LanguagePackServer spec, bool primary,
         LanguageRuntimeOptions options, Process process)
@@ -434,7 +443,7 @@ internal sealed class LanguageServerInstance
         _process = process;
         _ = _stderr.DrainAsync(process.StandardError.BaseStream);
         _connection = new LspConnection(process.StandardOutput.BaseStream, process.StandardInput.BaseStream,
-            options.MaximumMessageBytes, HandleRequest, HandleNotification);
+            options.MaximumMessageBytes, HandleRequest, HandleNotification, Kill);
         _ = _connection.Completion.ContinueWith(_ => OnEnded(), TaskScheduler.Default);
         process.Exited += (_, _) => OnEnded();
     }
@@ -445,6 +454,26 @@ internal sealed class LanguageServerInstance
     internal JsonElement Capabilities { get; private set; }
     internal bool PullDiagnostics { get; private set; }
     internal LspConnection Connection => _connection;
+
+    /// <summary>The process exited or its connection ended.</summary>
+    internal bool Ended
+    {
+        get
+        {
+            try { return _connection.Completion.IsCompleted || _process.HasExited; }
+            catch (InvalidOperationException) { return true; }
+        }
+    }
+
+    // A blocked stdin write: kill the process (its pipes close, the writer fails, the
+    // connection completes and the session records a crash).
+    private void Kill()
+    {
+        try { _process.Kill(entireProcessTree: true); }
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception
+                                          or NotSupportedException)
+        { }
+    }
     private bool _saveNotifications;
     private bool _saveIncludesText;
 
@@ -592,37 +621,49 @@ internal sealed class LanguageServerInstance
             || !value.TryGetProperty("uri", out var uri) || uri.ValueKind != JsonValueKind.String
             || !value.TryGetProperty("diagnostics", out var diagnostics) || diagnostics.ValueKind != JsonValueKind.Array)
             return;
-        int? version = value.TryGetProperty("version", out var versionElement) && versionElement.TryGetInt32(out var parsed)
-            ? parsed : null;
-        Store(uri.GetString()!, version, diagnostics, null);
+        int? version = value.TryGetProperty("version", out var versionElement) && versionElement.ValueKind == JsonValueKind.Number
+            && versionElement.TryGetInt32(out var parsed) ? parsed : null;
+        Store(LanguageUri.Key(uri.GetString()!), version, diagnostics, null);
     }
 
-    private void Store(string uri, int? version, JsonElement items, string? resultId)
+    private void Store(string key, int? version, JsonElement items, string? resultId)
     {
+        // Cap at arrival: the conversion limit alone would still retain whole oversized messages.
+        var kept = items.GetArrayLength() <= _options.MaximumDiagnosticsPerFile
+            ? items.Clone()
+            : JsonSerializer.SerializeToElement(items.EnumerateArray().Take(_options.MaximumDiagnosticsPerFile));
+        var bytes = (long)kept.GetRawText().Length * 2;
         TaskCompletionSource pulse;
         lock (_gate)
         {
-            if (!_published.ContainsKey(uri) && _published.Count >= _options.MaximumDiagnosticFiles)
+            if (_published.Remove(key, out var previous)) _storedBytes -= previous.Bytes;
+            while (_published.Count > 0 && (_published.Count >= _options.MaximumDiagnosticFiles
+                                            || _storedBytes + bytes > MaximumStoredDiagnosticBytes))
             {
-                var oldest = _published.OrderBy(pair => pair.Value.Sequence).First().Key;
-                _published.Remove(oldest);
+                var oldest = _published.MinBy(pair => pair.Value.Sequence);
+                _published.Remove(oldest.Key);
+                _storedBytes -= oldest.Value.Bytes;
             }
-            _published[uri] = new Published(version, ++_sequence, DateTimeOffset.UtcNow, items.Clone(), resultId);
+            _published[key] = new Published(version, ++_sequence, kept, bytes, resultId);
+            _storedBytes += bytes;
             pulse = _pulse;
             _pulse = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         }
         pulse.TrySetResult();
     }
 
+    // The instance records a document as open at a version only after the notification was
+    // written; a failed write fails the connection (and so the session) instead.
     internal async Task SynchronizeAsync(string uri, string languageId, int version, string text, CancellationToken cancellationToken)
     {
+        var key = LanguageUri.Key(uri);
         bool open;
+        long sequence;
         lock (_gate)
         {
-            open = _open.Contains(uri);
-            if (open && _sent.TryGetValue(uri, out var sent) && sent.Version == version) return;
-            _sent[uri] = (version, _sequence);
-            _open.Add(uri);
+            open = _open.Contains(key);
+            if (open && _sent.TryGetValue(key, out var sent) && sent.Version == version) return;
+            sequence = _sequence;
         }
         if (!open)
             await _connection.NotifyAsync("textDocument/didOpen", new JsonObject
@@ -635,6 +676,11 @@ internal sealed class LanguageServerInstance
                 ["textDocument"] = new JsonObject { ["uri"] = uri, ["version"] = version },
                 ["contentChanges"] = new JsonArray(new JsonObject { ["text"] = text })
             }, cancellationToken);
+        lock (_gate)
+        {
+            _open.Add(key);
+            _sent[key] = (version, sequence);
+        }
         if (_saveNotifications)
         {
             var saved = new JsonObject { ["textDocument"] = new JsonObject { ["uri"] = uri } };
@@ -645,11 +691,12 @@ internal sealed class LanguageServerInstance
 
     internal async Task CloseAsync(string uri, CancellationToken cancellationToken)
     {
+        var key = LanguageUri.Key(uri);
         lock (_gate)
         {
-            if (!_open.Remove(uri)) return;
-            _sent.Remove(uri);
-            _published.Remove(uri);
+            if (!_open.Remove(key)) return;
+            _sent.Remove(key);
+            if (_published.Remove(key, out var previous)) _storedBytes -= previous.Bytes;
         }
         await _connection.NotifyAsync("textDocument/didClose", new JsonObject
         {
@@ -657,19 +704,19 @@ internal sealed class LanguageServerInstance
         }, cancellationToken);
     }
 
-    internal bool HasAnalysed(string uri, int version)
+    internal bool HasAnalysed(string key, int version)
     {
-        lock (_gate) return Analysed(uri, version);
+        lock (_gate) return Analysed(key, version);
     }
 
     // Push servers: a publication for this version, or (when they publish no versions) any
     // publication after the change was sent. Pull servers are asked on every wait instead.
-    private bool Analysed(string uri, int version) =>
-        _published.TryGetValue(uri, out var published) && _sent.TryGetValue(uri, out var sent) && sent.Version == version
+    private bool Analysed(string key, int version) =>
+        _published.TryGetValue(key, out var published) && _sent.TryGetValue(key, out var sent) && sent.Version == version
         && (published.Version is { } publishedVersion ? publishedVersion >= version : published.Sequence > sent.Sequence);
 
     internal async Task<(IReadOnlyList<LanguageDiagnostic> Diagnostics, bool Complete)> WaitForDiagnosticsAsync(
-        string uri, int version, string text, DateTimeOffset deadline, CancellationToken cancellationToken)
+        string uri, string key, int version, string text, DateTimeOffset deadline, CancellationToken cancellationToken)
     {
         if (PullDiagnostics)
         {
@@ -683,59 +730,60 @@ internal sealed class LanguageServerInstance
                         && provider.TryGetProperty("identifier", out var identifier) && identifier.ValueKind == JsonValueKind.String)
                         parameters["identifier"] = identifier.GetString();
                     string? previous;
-                    lock (_gate) previous = _published.TryGetValue(uri, out var cached) ? cached.ResultId : null;
+                    lock (_gate) previous = _published.TryGetValue(key, out var cached) ? cached.ResultId : null;
                     if (previous is not null) parameters["previousResultId"] = previous;
                     var report = await _connection.RequestAsync("textDocument/diagnostic", parameters, remaining, cancellationToken);
                     if (report.ValueKind == JsonValueKind.Object && report.TryGetProperty("kind", out var kind))
                     {
                         var resultId = report.TryGetProperty("resultId", out var id) && id.ValueKind == JsonValueKind.String ? id.GetString() : null;
-                        if (kind.GetString() == "full" && report.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
-                            Store(uri, version, items, resultId);
-                        else if (kind.GetString() == "unchanged")
+                        if (kind.ValueKind == JsonValueKind.String && kind.GetString() == "full"
+                            && report.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
+                            Store(key, version, items, resultId);
+                        else if (kind.ValueKind == JsonValueKind.String && kind.GetString() == "unchanged")
                             lock (_gate)
-                                if (_published.TryGetValue(uri, out var cached))
-                                    _published[uri] = cached with { Version = version, Sequence = ++_sequence };
+                                if (_published.TryGetValue(key, out var cached))
+                                    _published[key] = cached with { Version = version, Sequence = ++_sequence };
                     }
                 }
                 catch (TimeoutException) { }
                 catch (LspResponseException) { /* e.g. ServerCancelled; fall back to what was published. */ }
             }
-            return (Diagnostics(uri, text), HasAnalysed(uri, version));
+            return (Diagnostics(key, text), HasAnalysed(key, version));
         }
         while (true)
         {
             Task pulse;
             lock (_gate)
             {
-                if (Analysed(uri, version)) break;
+                if (Analysed(key, version)) break;
                 pulse = _pulse.Task;
             }
             var remaining = deadline - DateTimeOffset.UtcNow;
             if (remaining <= TimeSpan.Zero || _connection.Completion.IsCompleted)
-                return (Diagnostics(uri, text), false);
+                return (Diagnostics(key, text), false);
             try { await pulse.WaitAsync(remaining, cancellationToken); }
             catch (TimeoutException) { }
         }
-        return (Diagnostics(uri, text), true);
+        return (Diagnostics(key, text), true);
     }
 
-    internal IReadOnlyList<LanguageDiagnostic> Diagnostics(string uri, string? text)
+    internal IReadOnlyList<LanguageDiagnostic> Diagnostics(string key, string? text)
     {
         JsonElement items;
         lock (_gate)
         {
-            if (!_published.TryGetValue(uri, out var published)) return [];
+            if (!_published.TryGetValue(key, out var published)) return [];
             items = published.Items;
         }
         return LanguageDiagnosticConverter.Convert(items, text, PositionEncoding, Spec.Id, _options.MaximumDiagnosticsPerFile);
     }
 
-    internal IEnumerable<(string Uri, IReadOnlyList<LanguageDiagnostic> Items)> AllDiagnostics(Func<string, string?> text)
+    internal IEnumerable<(string Key, IReadOnlyList<LanguageDiagnostic> Items)> AllDiagnostics(Func<string, string?> text)
     {
         KeyValuePair<string, Published>[] published;
         lock (_gate) published = _published.ToArray();
-        foreach (var (uri, value) in published)
-            yield return (uri, LanguageDiagnosticConverter.Convert(value.Items, text(uri), PositionEncoding, Spec.Id,
+        foreach (var (key, value) in published)
+            yield return (key, LanguageDiagnosticConverter.Convert(value.Items, text(key), PositionEncoding, Spec.Id,
                 _options.MaximumDiagnosticsPerFile));
     }
 
@@ -811,15 +859,22 @@ internal static class LanguageUri
             if (slash < 0 || !rest[..slash].Equals("localhost", StringComparison.OrdinalIgnoreCase)) return null;
             rest = rest[slash..];
         }
-        try { return Uri.UnescapeDataString(rest); }
-        catch (UriFormatException) { return null; }
+        try { return Path.GetFullPath(Uri.UnescapeDataString(rest)); }
+        catch (Exception exception) when (exception is UriFormatException or ArgumentException) { return null; }
     }
 
-    /// <summary>The root-relative path of a URI, or null when it is outside the root.</summary>
-    internal static string? ToRelative(string uri, string root)
+    /// <summary>
+    /// Identity of a document whatever a server's percent-encoding: the decoded, lexically
+    /// normalized absolute path for file URIs (and plain absolute paths); other URIs as given.
+    /// </summary>
+    internal static string Key(string uriOrPath) =>
+        uriOrPath.StartsWith('/') ? Path.GetFullPath(uriOrPath) : ToPath(uriOrPath) ?? uriOrPath;
+
+    /// <summary>The root-relative path of a URI or document key, or null when it is outside the root.</summary>
+    internal static string? ToRelative(string uriOrKey, string root)
     {
-        var path = ToPath(uri);
-        if (path is null) return null;
+        var path = Key(uriOrKey);
+        if (!path.StartsWith('/')) return null;
         var prefix = root.TrimEnd('/') + "/";
         return path.StartsWith(prefix, StringComparison.Ordinal) && path.Length > prefix.Length ? path[prefix.Length..] : null;
     }
@@ -878,7 +933,8 @@ internal static class LanguageDiagnosticConverter
                 || !TryPosition(range, "end", out var endLine, out var endCharacter)
                 || !item.TryGetProperty("message", out var messageElement) || messageElement.ValueKind != JsonValueKind.String)
                 continue;
-            var severity = item.TryGetProperty("severity", out var severityElement) && severityElement.TryGetInt32(out var value)
+            var severity = item.TryGetProperty("severity", out var severityElement) && severityElement.ValueKind == JsonValueKind.Number
+                && severityElement.TryGetInt32(out var value)
                 ? value switch { 1 => "error", 2 => "warning", 3 => "information", 4 => "hint", _ => "error" }
                 : "error";
             var source = item.TryGetProperty("source", out var sourceElement) && sourceElement.ValueKind == JsonValueKind.String
@@ -912,8 +968,9 @@ internal static class LanguageDiagnosticConverter
         line = character = 0;
         return range.ValueKind == JsonValueKind.Object && range.TryGetProperty(name, out var position)
             && position.ValueKind == JsonValueKind.Object
-            && position.TryGetProperty("line", out var lineElement) && lineElement.TryGetInt32(out line) && line >= 0
-            && position.TryGetProperty("character", out var characterElement) && characterElement.TryGetInt32(out character)
-            && character >= 0;
+            && position.TryGetProperty("line", out var lineElement) && lineElement.ValueKind == JsonValueKind.Number
+            && lineElement.TryGetInt32(out line) && line >= 0
+            && position.TryGetProperty("character", out var characterElement) && characterElement.ValueKind == JsonValueKind.Number
+            && characterElement.TryGetInt32(out character) && character >= 0;
     }
 }

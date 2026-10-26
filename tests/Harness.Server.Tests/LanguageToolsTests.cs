@@ -138,6 +138,17 @@ public sealed class LanguageToolsTests
     }
 
     [Fact]
+    public async Task ReplyTruncationReportsCurrentProblemsWithWholeTotalsInsteadOfAWrongDelta()
+    {
+        await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest(serverArgs: ["--many=250"]));
+        var created = await harness.CreateAsync("a.fake", "x\n");
+        var diagnostics = created["diagnostics"]!;
+        Assert.Equal("unavailable", diagnostics["baseline"]!.GetValue<string>());
+        Assert.Equal(250, diagnostics["totals"]!["error"]!.GetValue<int>());
+        Assert.Equal(LanguageToolService.MaximumNewItems, diagnostics["current"]!.AsArray().Count);
+    }
+
+    [Fact]
     public async Task UnhandledFilesFailedEditsAndUnavailableRuntimesLeaveResultsExplicit()
     {
         await using var harness = await LanguageToolHarness.StartAsync(LanguagePackTestKit.Manifest());
@@ -148,7 +159,7 @@ public sealed class LanguageToolsTests
 
         var unavailable = new LanguageToolService(harness.Source, new TestSidecarRuntime(new HttpClient(new FailingHandler()) { BaseAddress = new Uri("http://sidecar/") }));
         var token = TestContext.Current.CancellationToken;
-        var baseline = await unavailable.CaptureBaselineAsync(harness.Fixture.Workspace, "b.fake", token);
+        var baseline = unavailable.CaptureBaseline(harness.Fixture.Workspace, "b.fake");
         var created = await FileTools.CreateAsync(new FileTools.CreateFileArguments("b.fake", "x\n"), harness.Fixture.Workspace, token);
         var content = JsonNode.Parse(await unavailable.AppendAfterEditAsync(FileTools.ProviderContent(created), baseline,
             harness.Fixture.AgentId, harness.Fixture.Workspace, token))!;

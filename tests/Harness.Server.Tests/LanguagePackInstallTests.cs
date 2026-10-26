@@ -280,19 +280,28 @@ public sealed class LanguagePackInstallTests : IDisposable
         var (v2, v2Bytes, corrupted) = Pack("2", corrupt: "tool");
         var failure = await Assert.ThrowsAsync<LanguagePackInstallException>(() => Installer(corrupted).InstallAsync(v2, v2Bytes, Progress(v2), token));
         Assert.Equal("sha256_mismatch", failure.Code);
-        Assert.Equal("1", Assert.Single(files.ReadIndex()).Version);
-        Assert.False(Directory.Exists(files.PackDirectory("fake", "2")));
+        var first = Assert.Single(files.ReadIndex());
+        Assert.Equal("1", first.Version);
+        Assert.Equal([first.Directory], Directory.EnumerateDirectories(Path.Combine(files.PacksDirectory, "fake")).Select(Path.GetFileName));
         Assert.Empty(Directory.EnumerateFileSystemEntries(files.StagingDirectory));
 
+        // An upgrade publishes a new directory; the old tree is retired, not deleted, while users may hold it.
         var (good, goodBytes, goodHandler) = Pack("2");
         await Installer(goodHandler).InstallAsync(good, goodBytes, Progress(good), token);
-        Assert.Equal("2", Assert.Single(files.ReadInstalled().Packs).Version);
-        Assert.False(Directory.Exists(files.PackDirectory("fake", "1")));
-        Assert.Empty(Directory.EnumerateFileSystemEntries(files.TrashDirectory));
+        var upgraded = Assert.Single(files.ReadInstalled().Packs);
+        Assert.Equal("2", upgraded.Version);
+        Assert.False(Directory.Exists(files.PackDirectory(first)));
+        Assert.Single(Directory.EnumerateDirectories(files.TrashDirectory));
+        files.DeleteExpiredRetirements();
+        Assert.Single(Directory.EnumerateDirectories(files.TrashDirectory));
 
         files.Remove("fake");
         Assert.Empty(files.ReadIndex());
         Assert.False(Directory.Exists(Path.Combine(files.PacksDirectory, "fake")));
+        Assert.Equal(2, Directory.EnumerateDirectories(files.TrashDirectory).Count());
+        new LanguagePackFiles(files.Root, new ManualLanguageClock(DateTimeOffset.UtcNow + LanguagePackFiles.RetirementGrace + TimeSpan.FromMinutes(1)))
+            .DeleteExpiredRetirements();
+        Assert.Empty(Directory.EnumerateFileSystemEntries(files.TrashDirectory));
     }
 
     [Fact]
@@ -309,7 +318,7 @@ public sealed class LanguagePackInstallTests : IDisposable
         // A crash after a stage, a retired tree or an unpublished version were left behind.
         Directory.CreateDirectory(Path.Combine(installer.Files.StagingDirectory, "abandoned", "pack"));
         Directory.CreateDirectory(Path.Combine(installer.Files.TrashDirectory, "retired"));
-        Directory.CreateDirectory(installer.Files.PackDirectory("fake", "9"));
+        Directory.CreateDirectory(Path.Combine(installer.Files.PacksDirectory, "fake", "9-unpublished"));
         installer.Files.RemoveAbandoned();
         Assert.Empty(Directory.EnumerateFileSystemEntries(installer.Files.StagingDirectory));
         Assert.Empty(Directory.EnumerateFileSystemEntries(installer.Files.TrashDirectory));

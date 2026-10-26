@@ -411,8 +411,8 @@ internal sealed partial record LanguagePackManifest(
         }
     }
 
-    internal static bool IsSafeRelativePath(string value) =>
-        value.Length is > 0 and <= 512 && value[0] != '/' && !value.EndsWith('/') && TextBounds.IsPersistable(value)
+    internal static bool IsSafeRelativePath(string value, int maximumLength = 512) =>
+        value.Length > 0 && value.Length <= maximumLength && value[0] != '/' && !value.EndsWith('/') && TextBounds.IsPersistable(value)
         && !value.Contains('\\') && !value.Any(char.IsControl)
         && value.Split('/').All(segment => segment.Length is > 0 and <= 255 && segment is not ("." or ".."));
 

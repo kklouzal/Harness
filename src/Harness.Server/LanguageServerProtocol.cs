@@ -119,7 +119,10 @@ internal sealed class LspMessageReader(Stream stream, int maximumContentBytes)
 /// timeouts (a timed-out request is cancelled with <c>$/cancelRequest</c>); server requests are
 /// answered by <paramref name="handleRequest"/>; notifications go to <paramref name="handleNotification"/>.
 /// The connection completes (and every pending request fails) at end of output or the first
-/// protocol violation.
+/// protocol violation. A write that cannot finish within <see cref="WriteTimeout"/> (the server
+/// stopped reading its input) calls <c>stalled</c>, which kills the process, so no caller can wait
+/// on a blocked pipe indefinitely; replies to server requests are written off the read loop, so
+/// output keeps draining while input is blocked.
 /// </summary>
 internal sealed class LspConnection : IAsyncDisposable
 {
@@ -130,16 +133,23 @@ internal sealed class LspConnection : IAsyncDisposable
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
     private readonly SemaphoreSlim _writeGate = new(1, 1);
     private readonly CancellationTokenSource _closed = new();
+    private readonly Action _stalled;
+    private readonly TimeSpan _writeTimeout;
     private long _nextId;
     private Exception? _fault;
 
+    internal static readonly TimeSpan WriteTimeout = TimeSpan.FromSeconds(10);
+
     internal LspConnection(Stream input, Stream output, int maximumContentBytes,
-        Func<string, JsonElement?, JsonNode?> handleRequest, Action<string, JsonElement?> handleNotification)
+        Func<string, JsonElement?, JsonNode?> handleRequest, Action<string, JsonElement?> handleNotification,
+        Action stalled, TimeSpan? writeTimeout = null)
     {
+        _writeTimeout = writeTimeout ?? WriteTimeout;
         _reader = new LspMessageReader(input, maximumContentBytes);
         _output = output;
         _handleRequest = handleRequest;
         _handleNotification = handleNotification;
+        _stalled = stalled;
         Completion = Task.Run(ReadLoopAsync);
     }
 
@@ -196,19 +206,51 @@ internal sealed class LspConnection : IAsyncDisposable
         catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
     }
 
+    // The caller's token bounds only the wait for the write gate; a started frame is never
+    // abandoned half-written. A stalled gate or write fails the connection and kills the server.
     private async Task SendAsync(JsonNode message, CancellationToken cancellationToken)
     {
         var frame = LspMessageReader.Frame(JsonSerializer.SerializeToUtf8Bytes(message));
-        await _writeGate.WaitAsync(cancellationToken);
+        if (!await _writeGate.WaitAsync(_writeTimeout, cancellationToken))
+            throw Stall("its input stayed blocked by an earlier message");
         try
         {
             if (_closed.IsCancellationRequested) throw Closed();
-            await _output.WriteAsync(frame, cancellationToken);
-            await _output.FlushAsync(cancellationToken);
+            var write = WriteFrameAsync(frame);
+            if (await Task.WhenAny(write, Task.Delay(_writeTimeout, CancellationToken.None)) != write)
+            {
+                _ = write.ContinueWith(task => _ = task.Exception, TaskScheduler.Default);
+                throw Stall($"it did not read its input for {_writeTimeout.TotalSeconds:0.#} s");
+            }
+            await write;
         }
         finally
         {
             _writeGate.Release();
+        }
+    }
+
+    private async Task WriteFrameAsync(byte[] frame)
+    {
+        await _output.WriteAsync(frame, CancellationToken.None);
+        await _output.FlushAsync(CancellationToken.None);
+    }
+
+    private LspProtocolException Stall(string reason)
+    {
+        var failure = new LspProtocolException($"Language server was stopped because {reason}.");
+        Interlocked.CompareExchange(ref _fault, failure, null);
+        _closed.Cancel();
+        _stalled();
+        return failure;
+    }
+
+    private async Task ReplyAsync(JsonNode reply)
+    {
+        try { await SendAsync(reply, _closed.Token); }
+        catch (Exception exception) when (exception is IOException or OperationCanceledException or ObjectDisposedException)
+        {
+            // The connection is failing; its completion reports the cause.
         }
     }
 
@@ -224,17 +266,17 @@ internal sealed class LspConnection : IAsyncDisposable
                 {
                     throw new LspProtocolException("Language server sent a message that is not JSON: " + exception.Message);
                 }
-                using (document) await DispatchAsync(document.RootElement);
+                using (document) Dispatch(document.RootElement);
             }
-            Volatile.Write(ref _fault, new LspProtocolException("Language server output ended."));
+            Interlocked.CompareExchange(ref _fault, new LspProtocolException("Language server output ended."), null);
         }
         catch (OperationCanceledException) when (_closed.IsCancellationRequested)
         {
-            Volatile.Write(ref _fault, new LspProtocolException("Language server connection was closed."));
+            Interlocked.CompareExchange(ref _fault, new LspProtocolException("Language server connection was closed."), null);
         }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException)
         {
-            Volatile.Write(ref _fault, exception);
+            Interlocked.CompareExchange(ref _fault, exception, null);
         }
         finally
         {
@@ -244,7 +286,7 @@ internal sealed class LspConnection : IAsyncDisposable
         }
     }
 
-    private async Task DispatchAsync(JsonElement message)
+    private void Dispatch(JsonElement message)
     {
         if (message.ValueKind != JsonValueKind.Object)
             throw new LspProtocolException("Language server sent a JSON-RPC message that is not an object.");
@@ -262,14 +304,24 @@ internal sealed class LspConnection : IAsyncDisposable
                 result = null;
                 error = new JsonObject { ["code"] = exception.Code, ["message"] = exception.Message };
             }
+            catch (Exception exception) when (exception is InvalidOperationException or FormatException)
+            {
+                // Malformed parameters of one request do not end the connection.
+                result = null;
+                error = new JsonObject { ["code"] = -32602, ["message"] = "Invalid params." };
+            }
             var reply = new JsonObject { ["jsonrpc"] = "2.0", ["id"] = JsonNode.Parse(idElement.GetRawText()) };
             if (error is null) reply["result"] = result;
             else reply["error"] = error;
-            await SendAsync(reply, _closed.Token);
+            _ = ReplyAsync(reply);
         }
         else if (hasMethod)
         {
-            _handleNotification(methodElement.GetString()!, parameters);
+            try { _handleNotification(methodElement.GetString()!, parameters); }
+            catch (Exception exception) when (exception is InvalidOperationException or FormatException)
+            {
+                // A notification with unexpected value kinds is dropped, not a connection failure.
+            }
         }
         else if (hasId && idElement.ValueKind == JsonValueKind.Number && idElement.TryGetInt64(out var id)
                  && _pending.TryGetValue(id, out var pending))

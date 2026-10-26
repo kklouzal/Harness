@@ -140,6 +140,50 @@ public sealed class LanguageServerRuntimeTests
     }
 
     [Fact]
+    public async Task ALinterThatExitsCrashesTheWholeSessionForARestart()
+    {
+        var linters = new JsonArray(new JsonObject
+        {
+            ["id"] = "fake-lint",
+            ["command"] = "${tool:node}",
+            ["args"] = new JsonArray("${component:server}/fake-lsp-server.mjs", "--exit-after=200"),
+            ["memory_limit_mib"] = 128,
+            ["startup_timeout_seconds"] = 20
+        });
+        await using var fixture = new LanguageRuntimeFixture();
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest(linters: linters));
+        await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, TestContext.Current.CancellationToken);
+        var state = await WaitForStateAsync(fixture, "restarting");
+        Assert.Contains("fake-lint exited", state.Error);
+    }
+
+    [Theory]
+    [InlineData("--null-version")]
+    [InlineData("--reencode-uris")]
+    public async Task NullVersionsAndOtherUriSpellingsStillMatchTheDocument(string flag)
+    {
+        await using var fixture = new LanguageRuntimeFixture();
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest(serverArgs: [flag]));
+        var token = TestContext.Current.CancellationToken;
+        var result = await fixture.Manager.SyncAsync(fixture.Root, pack, "dir+x/a b@c.fake", "ERROR: spelled\n", null, Wait, token);
+        Assert.True(result.Complete);
+        Assert.Equal("spelled", Assert.Single(result.Current).Message);
+        Assert.Equal("ready", Assert.Single(fixture.Manager.Status()).State);
+        var listed = await fixture.Manager.DiagnosticsAsync(fixture.Root, pack, null, true, Wait, token);
+        Assert.Equal("dir+x/a b@c.fake", Assert.Single(listed.Files).Path);
+    }
+
+    [Fact]
+    public async Task ListingAnalysedFilesNeverStartsAServer()
+    {
+        await using var fixture = new LanguageRuntimeFixture();
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest());
+        var listed = await fixture.Manager.DiagnosticsAsync(fixture.Root, pack, null, true, Wait, TestContext.Current.CancellationToken);
+        Assert.Empty(listed.Files);
+        Assert.Empty(fixture.Manager.Status());
+    }
+
+    [Fact]
     public async Task IdleSessionsStopAndRemovedPacksStopAtHousekeeping()
     {
         var clock = new ManualLanguageClock(DateTimeOffset.UtcNow);
@@ -154,7 +198,7 @@ public sealed class LanguageServerRuntimeTests
         Assert.Empty(fixture.Manager.Status());
 
         await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, token);
-        new LanguagePackFiles(fixture.ToolsRoot).WriteIndex([]);
+        new LanguagePackFiles(fixture.ToolsRoot).ReplaceIndex([]);
         await fixture.Manager.HousekeepAsync();
         Assert.Empty(fixture.Manager.Status());
         var failure = Assert.Throws<LanguageOperationException>(() => fixture.Manager.ResolvePack(pack.Id, pack.Version));

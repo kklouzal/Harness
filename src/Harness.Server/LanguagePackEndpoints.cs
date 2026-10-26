@@ -86,9 +86,11 @@ internal static class LanguagePackEndpoints
             _ => throw new InvalidOperationException("Unknown language-pack operation outcome.")
         };
         if (status != 202) return Results.Json(new { error = message, code = outcome }, statusCode: status);
-        var shipped = manager.Catalog.Find(id)?.Manifest
-            ?? manager.Installed.First(pack => pack.Id == id).Manifest;
-        return Results.Json(Describe(manager, await store.ListAsync(token), shipped), statusCode: 202);
+        var manifest = manager.Catalog.Find(id)?.Manifest ?? manager.Installed.FirstOrDefault(pack => pack.Id == id)?.Manifest;
+        // A damaged pack this build no longer offers has no manifest to describe.
+        return manifest is null
+            ? Results.Json(new { id, operation = new { kind = "uninstall" } }, statusCode: 202)
+            : Results.Json(Describe(manager, await store.ListAsync(token), manifest), statusCode: 202);
     }
 
     private static object Describe(LanguagePackManager manager, IReadOnlyList<LanguagePackRow> rows, LanguagePackManifest manifest)
