@@ -19,6 +19,11 @@ internal sealed class CodingChannelReplies(GitEngine engine, CodingStore store, 
     // success and its turn commit); the reply is then sent without a change summary.
     internal const int SettlementWaitSeconds = 120;
 
+    // The summary runs in the outbox's single producer pass: each git read is short-bounded so a
+    // slow or stalling share delays every channel's deliveries by seconds, not minutes; a reply
+    // whose read timed out states that its list or diff is unavailable.
+    internal static readonly TimeSpan GitReadTimeout = TimeSpan.FromSeconds(15);
+
     public string AwaitingSql(string run) => $"""
         (EXISTS(SELECT 1 FROM project_branches awaiting_branch WHERE awaiting_branch.conversation_id = {run}.conversation_id)
          AND NOT EXISTS(SELECT 1 FROM coding_turn_settlements awaiting_settlement WHERE awaiting_settlement.run_id = {run}.id)
@@ -93,7 +98,7 @@ internal sealed class CodingChannelReplies(GitEngine engine, CodingStore store, 
         CancellationToken cancellationToken)
     {
         var result = await engine.RunAsync(root, ["diff-tree", "-r", "-z", "--name-only", "--no-renames", commit + "^", commit],
-            token: cancellationToken);
+            token: cancellationToken, timeout: GitReadTimeout);
         if (result.Status != "succeeded")
             throw new GitOperationException($"git diff-tree {result.Status}" + (result.ExitCode is { } code ? $" (exit {code})" : ""));
         var records = Encoding.UTF8.GetString(result.Stdout).Split('\0');
@@ -104,7 +109,7 @@ internal sealed class CodingChannelReplies(GitEngine engine, CodingStore store, 
     private async Task<ChannelGeneratedFile?> DiffFileAsync(ExecRootDescriptor root, TurnCommit turn,
         CancellationToken cancellationToken)
     {
-        var (patch, truncated) = await engine.CommitPatchAsync(root, turn.Commit, MaximumDiffBytes, cancellationToken);
+        var (patch, truncated) = await engine.CommitPatchAsync(root, turn.Commit, MaximumDiffBytes, cancellationToken, GitReadTimeout);
         if (patch.Length == 0) return null;
         var content = !truncated ? patch : [
             .. patch,

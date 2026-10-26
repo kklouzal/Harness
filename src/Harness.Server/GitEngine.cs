@@ -400,10 +400,10 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     /// inside a UTF-8 sequence) to <paramref name="maximumBytes"/>; <c>Truncated</c> when cut.
     /// </summary>
     internal async Task<(byte[] Patch, bool Truncated)> CommitPatchAsync(ExecRootDescriptor root, string commit,
-        int maximumBytes, CancellationToken token)
+        int maximumBytes, CancellationToken token, TimeSpan timeout)
     {
         var result = await RunAsync(root, ["diff-tree", "-r", "-p", "--no-color", "--find-renames", commit + "^", commit],
-            token: token);
+            token: token, timeout: timeout);
         Require("diff", result);
         var length = CutLength(result.Stdout, maximumBytes);
         return (result.Stdout[..length], length < result.Stdout.Length || result.StdoutTruncated);
