@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, jsonRequest } from './appApi.ts'
+import { api, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
@@ -22,7 +22,6 @@ import {
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 
-const failureText = (failure: unknown, fallback: string) => failure instanceof Error ? failure.message : fallback
 const when = (timestamp: string) => new Date(timestamp).toLocaleString()
 
 /** Installation-wide language packs on the shared tools volume, and the language

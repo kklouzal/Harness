@@ -1,5 +1,5 @@
 import { memo, useEffect, useId, useState, type ReactNode } from 'react'
-import { ApiError, api } from './appApi.ts'
+import { ApiError, api, failureText } from './appApi.ts'
 import {
   codingPaths, decodeFileContent, type CodingDiagnostic, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
@@ -7,7 +7,7 @@ import {
 import {
   aheadBehindLabel, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
 } from './codingModel.ts'
-import { failureText, STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
+import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'

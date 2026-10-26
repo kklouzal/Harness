@@ -1,6 +1,6 @@
 import { compactByteCount } from './byteCount.ts'
 import { LANGUAGE_PACK_ID_PATTERN } from './codingApi.ts'
-import { isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord } from './jsonValues.ts'
 
 /** Installation-wide language packs on the shared tools volume (GET /api/language-packs). */
 export type LanguagePackComponent = {
@@ -101,7 +101,7 @@ function names(value: unknown, path: string): string[] {
   return value.map((item, index) => name(item, `${path}[${index}]`))
 }
 function oneOf<T extends string>(value: unknown, options: readonly T[], path: string): T {
-  return typeof value === 'string' && (options as readonly string[]).includes(value) ? value as T : fail(path)
+  return isOneOf(options, value) ? value : fail(path)
 }
 /** Rendered as a link target, so only absolute web URLs are accepted (never javascript: or data:). */
 function webUrl(value: unknown, path: string): string {

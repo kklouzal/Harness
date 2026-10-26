@@ -1,5 +1,5 @@
 import { interactiveTerminalStatuses, type InteractiveTerminalStatus } from './interactiveTerminal.ts'
-import { isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord } from './jsonValues.ts'
 import {
   emptyStorageDraft, MAX_SHARE_LENGTH, MAX_STORAGE_OPTION_LENGTH, MAX_STORAGE_OPTIONS, MAX_STORAGE_PATH_LENGTH, storageRequestBody,
   type RemoteStorageKind, type StorageDraft,
@@ -45,8 +45,6 @@ const isText = (value: unknown, maximum: number): value is string =>
 const optionalText = (value: unknown, maximum: number): value is string | null => value === null || isText(value, maximum)
 const isStrings = (value: unknown, maximum: number): value is string[] =>
   Array.isArray(value) && value.length <= maximum && value.every(item => typeof item === 'string')
-const oneOf = <T extends string>(values: readonly T[], value: unknown): value is T =>
-  typeof value === 'string' && (values as readonly string[]).includes(value)
 
 function invalid(label: string): never {
   throw new Error(`${label} returned invalid data.`)
@@ -131,7 +129,7 @@ export function decodeProject(value: unknown): CodingProject {
     || typeof value.defaultBranch !== 'string' || !DEFAULT_BRANCH_PATTERN.test(value.defaultBranch)
     || !optionalId(value.defaultAgentId) || !optionalId(value.defaultProviderId) || !optionalText(value.defaultModel, 500)
     || (value.defaultModel !== null && value.defaultProviderId === null)
-    || !oneOf(storageKinds, value.storageKind) || !oneOf(['creating', 'ready'] as const, value.state)
+    || !isOneOf(storageKinds, value.storageKind) || !isOneOf(['creating', 'ready'] as const, value.state)
     || !optionalSha(value.mainCommit) || (value.state === 'ready') !== (value.mainCommit !== null)
     || !Number.isSafeInteger(value.softQuotaBytes) || (value.softQuotaBytes as number) <= 0
     || !Number.isSafeInteger(value.revision) || (value.revision as number) < 1
@@ -316,10 +314,10 @@ export function decodeCodingConversation(value: unknown, projectId?: string): Co
     || (projectId !== undefined && value.projectId !== projectId) || !isId(value.agentId)
     || !optionalText(value.title, MAX_CODING_TITLE_LENGTH) || typeof value.branchName !== 'string'
     || !branchPattern.test(value.branchName) || !isSha(value.baseCommit) || !optionalId(value.forkedFromCheckpointId)
-    || !oneOf(branchStatuses, value.status) || !isRecord(value.worktree) || !oneOf(worktreeStates, value.worktree.state)
-    || !optionalText(value.worktree.error, 1000) || !oneOf(modes, value.mode)
+    || !isOneOf(branchStatuses, value.status) || !isRecord(value.worktree) || !isOneOf(worktreeStates, value.worktree.state)
+    || !optionalText(value.worktree.error, 1000) || !isOneOf(modes, value.mode)
     || !Number.isSafeInteger(value.modeRevision) || (value.modeRevision as number) < 1
-    || !(value.syncOperation === null || oneOf(syncOperations, value.syncOperation))
+    || !(value.syncOperation === null || isOneOf(syncOperations, value.syncOperation))
     || !isTimestamp(value.lastActivityAt) || !isTimestamp(value.createdAt)) invalid(label)
   return {
     conversationId: value.conversationId, projectId: value.projectId, agentId: value.agentId, title: value.title,
@@ -354,7 +352,7 @@ function decodeCodingConversationRow(value: unknown, projectId: string): CodingC
   if (value.pullRequest !== null) {
     const raw = value.pullRequest
     if (!isRecord(raw) || !Number.isSafeInteger(raw.number) || (raw.number as number) < 1
-      || !oneOf(pullRequestStates, raw.state) || typeof raw.url !== 'string' || !pullRequestUrl.test(raw.url))
+      || !isOneOf(pullRequestStates, raw.state) || typeof raw.url !== 'string' || !pullRequestUrl.test(raw.url))
       invalid(label)
     pullRequest = { number: raw.number as number, state: raw.state, url: raw.url }
   }
@@ -405,7 +403,7 @@ export type CodingCheckpoint = {
 
 export function decodeCheckpoint(value: unknown): CodingCheckpoint {
   if (!isRecord(value) || !isId(value.id) || !Number.isSafeInteger(value.sequence) || (value.sequence as number) < 1
-    || !oneOf(checkpointKinds, value.kind) || !optionalId(value.runId)
+    || !isOneOf(checkpointKinds, value.kind) || !optionalId(value.runId)
     || !(value.runSequence === null || isCount(value.runSequence)) || !optionalText(value.label, 200)
     || !isSha(value.commit) || !isCount(value.filesChanged) || !isCount(value.insertions) || !isCount(value.deletions)
     || !isStrings(value.omittedFiles, 1000) || typeof value.available !== 'boolean' || !isTimestamp(value.createdAt))
@@ -448,7 +446,7 @@ export type CodingDiagnostic = {
 
 export function decodeDiagnostic(value: unknown): CodingDiagnostic {
   if (!isRecord(value) || !isId(value.id) || !isId(value.projectId) || !optionalId(value.conversationId)
-    || !optionalId(value.runId) || !oneOf(diagnosticKinds, value.kind) || typeof value.code !== 'string'
+    || !optionalId(value.runId) || !isOneOf(diagnosticKinds, value.kind) || typeof value.code !== 'string'
     || !codePattern.test(value.code) || !isText(value.message, 1000) || !Number.isSafeInteger(value.occurrences)
     || (value.occurrences as number) < 1 || !isTimestamp(value.createdAt) || !isTimestamp(value.lastSeenAt))
     invalid('The coding diagnostic')
@@ -473,7 +471,7 @@ export type PendingRewindView = {
 
 function decodePendingRewind(value: unknown, label: string): PendingRewindView | null {
   if (value === null) return null
-  if (!isRecord(value) || !isId(value.rewindId) || !oneOf(['files', 'files_and_conversation'] as const, value.scope)
+  if (!isRecord(value) || !isId(value.rewindId) || !isOneOf(['files', 'files_and_conversation'] as const, value.scope)
     || !isId(value.checkpointId) || !Number.isSafeInteger(value.sequence) || (value.sequence as number) < 1
     || !isCount(value.restoredFileCount) || !isTimestamp(value.createdAt)) invalid(label)
   return { rewindId: value.rewindId, scope: value.scope, checkpointId: value.checkpointId, sequence: value.sequence as number,
@@ -515,9 +513,9 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
   if (!isRecord(value) || !isId(value.projectId) || !isText(value.projectName, MAX_PROJECT_NAME_LENGTH)
     || typeof value.branch !== 'string' || !branchPattern.test(value.branch) || typeof value.base !== 'string'
     || !DEFAULT_BRANCH_PATTERN.test(value.base) || !optionalSha(value.mainCommit)
-    || !oneOf(modes, value.mode) || !Number.isSafeInteger(value.modeRevision)
-    || (value.modeRevision as number) < 1 || !oneOf(worktreeStates, value.worktreeState)
-    || !(value.syncOperation === null || oneOf(syncOperations, value.syncOperation)) || !isCount(value.checkpointCount)
+    || !isOneOf(modes, value.mode) || !Number.isSafeInteger(value.modeRevision)
+    || (value.modeRevision as number) < 1 || !isOneOf(worktreeStates, value.worktreeState)
+    || !(value.syncOperation === null || isOneOf(syncOperations, value.syncOperation)) || !isCount(value.checkpointCount)
     || !Array.isArray(value.diagnostics) || value.diagnostics.length > 10
     || !Array.isArray(value.terminals) || value.terminals.length > MAX_CODING_TERMINALS)
     invalid(label)
@@ -602,7 +600,7 @@ export function decodeCodingState(value: unknown, conversationId: string): Codin
 export type ModeResult = { mode: CodingMode; revision: number }
 
 export function decodeModeResult(value: unknown): ModeResult {
-  if (!isRecord(value) || !oneOf(modes, value.mode) || !Number.isSafeInteger(value.revision) || (value.revision as number) < 1)
+  if (!isRecord(value) || !isOneOf(modes, value.mode) || !Number.isSafeInteger(value.revision) || (value.revision as number) < 1)
     invalid('The mode change')
   return { mode: value.mode, revision: value.revision as number }
 }
@@ -658,7 +656,7 @@ export type CheckpointDiff = {
 
 export function decodeCheckpointDiff(value: unknown, checkpointId: string): CheckpointDiff {
   const label = 'The checkpoint diff'
-  if (!isRecord(value) || !oneOf(['parent', 'previous', 'checkpoint', 'none'] as const, value.base) || !optionalId(value.from)
+  if (!isRecord(value) || !isOneOf(['parent', 'previous', 'checkpoint', 'none'] as const, value.base) || !optionalId(value.from)
     || !optionalSha(value.fromCommit) || typeof value.diff !== 'string' || typeof value.truncated !== 'boolean'
     || (value.from === null) !== (value.base === 'parent' || value.base === 'none')
     || (value.fromCommit === null) !== (value.base === 'none')) invalid(label)
@@ -715,7 +713,7 @@ export function decodeFileListing(value: unknown, path: string, source: FileSour
   if (!isRecord(value) || !sourceCommit(value.commit, source) || value.path !== path || typeof value.truncated !== 'boolean'
     || !Array.isArray(value.entries) || value.entries.length > 1000) invalid(label)
   const entries = list(value.entries, entry => {
-    if (!isRecord(entry) || !isText(entry.name, 4096) || entry.name.includes('/') || !oneOf(entryTypes, entry.type)
+    if (!isRecord(entry) || !isText(entry.name, 4096) || entry.name.includes('/') || !isOneOf(entryTypes, entry.type)
       || typeof entry.mode !== 'string' || !/^[0-7]{6}$/.test(entry.mode) || !(entry.size === null || isCount(entry.size)))
       invalid(label)
     return { name: entry.name, type: entry.type, mode: entry.mode, size: entry.size }
@@ -771,7 +769,7 @@ const gitConfigKeys = ['core.symlinks', 'core.filemode', 'core.ignorecase'] as c
 
 export function decodeStorageLocation(value: unknown): StorageLocation {
   const label = 'The storage location'
-  if (!isRecord(value) || !oneOf(storageKinds, value.kind) || !oneOf(storageStates, value.state) || !isStrings(value.differences, 32)
+  if (!isRecord(value) || !isOneOf(storageKinds, value.kind) || !isOneOf(storageStates, value.state) || !isStrings(value.differences, 32)
     || !value.differences.every(item => isText(item, 2000))) invalid(label)
   if (value.kind === 'local') {
     if (value.state !== 'online' || value.reason !== null || value.differences.length > 0) invalid(label)
@@ -790,7 +788,7 @@ export function decodeStorageLocation(value: unknown): StorageLocation {
   let gitConfig: StorageLocation['gitConfig'] = null
   if (value.gitConfig !== null) {
     const raw = value.gitConfig
-    if (!isRecord(raw) || !Object.entries(raw).every(([key, setting]) => oneOf(gitConfigKeys, key) && (setting === 'true' || setting === 'false')))
+    if (!isRecord(raw) || !Object.entries(raw).every(([key, setting]) => isOneOf(gitConfigKeys, key) && (setting === 'true' || setting === 'false')))
       invalid(label)
     gitConfig = { ...raw as Record<string, 'true' | 'false'> }
   }
@@ -950,7 +948,7 @@ export type UpstreamSyncResult = {
 }
 
 export function decodeUpstreamSync(value: unknown): UpstreamSyncResult {
-  if (!isRecord(value) || !oneOf(['up_to_date', 'fast_forwarded', 'diverged'] as const, value.status) || !isSha(value.upstreamCommit)
+  if (!isRecord(value) || !isOneOf(['up_to_date', 'fast_forwarded', 'diverged'] as const, value.status) || !isSha(value.upstreamCommit)
     || !optionalSha(value.localCommit) || !isText(value.message, 4000)) invalid('The upstream sync')
   return { status: value.status, upstreamCommit: value.upstreamCommit, localCommit: value.localCommit as string | null, message: value.message }
 }
@@ -986,7 +984,7 @@ export type PullRequest = {
 
 function decodeChecks(value: unknown): PullRequestChecks | null {
   if (value === null) return null
-  if (!isRecord(value) || !oneOf(checkStates, value.state) || !isCount(value.total) || !isCount(value.failed)
+  if (!isRecord(value) || !isOneOf(checkStates, value.state) || !isCount(value.total) || !isCount(value.failed)
     || value.failed > value.total || typeof value.partial !== 'boolean'
     || (value.state === 'failure') !== (value.failed > 0) || (value.state === 'none' || value.state === 'unavailable') !== (value.total === 0)
     || (value.state === 'unavailable' && !value.partial)) invalid('The pull request')
@@ -1006,7 +1004,7 @@ export function decodePullRequest(value: unknown, conversationId: string): PullR
   if (!isRecord(value) || value.conversationId !== conversationId || !isId(value.projectId) || !isText(value.remoteBranch, 200)
     || !(value.number === null || Number.isSafeInteger(value.number) && (value.number as number) > 0)
     || !(value.url === null || typeof value.url === 'string' && pullRequestUrl.test(value.url))
-    || !(value.state === null || oneOf(pullRequestStates, value.state))
+    || !(value.state === null || isOneOf(pullRequestStates, value.state))
     || (value.state !== null) !== (value.number !== null) || (value.number !== null) !== (value.url !== null)
     || !optionalSha(value.headCommit) || !optionalSha(value.mergeCommit) || !optionalTimestamp(value.mergedAt)
     || !optionalTimestamp(value.closedAt) || !optionalSha(value.pushedCommit) || !optionalTimestamp(value.pushedAt)
@@ -1032,7 +1030,7 @@ export type PullRequestOpened = { pullRequest: PullRequest; created: boolean; pu
 
 export function decodePullRequestOpened(value: unknown, conversationId: string): PullRequestOpened {
   if (!isRecord(value) || typeof value.created !== 'boolean'
-    || !oneOf(['created', 'fast_forwarded', 'forced', 'up_to_date'] as const, value.push)) invalid('The pull request')
+    || !isOneOf(['created', 'fast_forwarded', 'forced', 'up_to_date'] as const, value.push)) invalid('The pull request')
   const pullRequest = decodePullRequest(value.pullRequest, conversationId)
   if (pullRequest === null || pullRequest.state === null) invalid('The pull request')
   return { pullRequest, created: value.created, push: value.push }
@@ -1049,7 +1047,7 @@ const terminalStates = ['starting', 'open', 'unsettled'] as const
 export type CodingTerminalEntry = { id: string; mode: CodingMode; createdAt: string; cleanupError: string | null }
 
 export function decodeTerminalEntry(value: unknown): CodingTerminalEntry {
-  if (!isRecord(value) || !isId(value.id) || !oneOf(modes, value.mode) || !isTimestamp(value.createdAt)
+  if (!isRecord(value) || !isId(value.id) || !isOneOf(modes, value.mode) || !isTimestamp(value.createdAt)
     || !optionalText(value.cleanupError, 1000)) invalid('The terminal')
   return { id: value.id, mode: value.mode, createdAt: value.createdAt, cleanupError: value.cleanupError }
 }
@@ -1080,7 +1078,7 @@ export type CodingTerminal = {
 const isDimension = (value: unknown): value is number => Number.isInteger(value) && (value as number) >= 1 && (value as number) <= 500
 
 function decodeTerminalSession(value: unknown): CodingTerminalSession {
-  if (!isRecord(value) || !isId(value.sessionId) || !oneOf(interactiveTerminalStatuses, value.status)
+  if (!isRecord(value) || !isId(value.sessionId) || !isOneOf(interactiveTerminalStatuses, value.status)
     || !(value.exitCode === null || Number.isSafeInteger(value.exitCode)) || !isCount(value.outputBytes)
     || !isDimension(value.rows) || !isDimension(value.columns) || !isTimestamp(value.startedAt)
     || !optionalTimestamp(value.completedAt) || !(value.error === null || typeof value.error === 'string'))
@@ -1091,8 +1089,8 @@ function decodeTerminalSession(value: unknown): CodingTerminalSession {
 }
 
 export function decodeCodingTerminal(value: unknown): CodingTerminal {
-  if (!isRecord(value) || !isId(value.id) || !oneOf(modes, value.mode) || typeof value.readOnly !== 'boolean'
-    || value.readOnly !== (value.mode === 'plan') || !oneOf(terminalStates, value.state) || !isTimestamp(value.createdAt)
+  if (!isRecord(value) || !isId(value.id) || !isOneOf(modes, value.mode) || typeof value.readOnly !== 'boolean'
+    || value.readOnly !== (value.mode === 'plan') || !isOneOf(terminalStates, value.state) || !isTimestamp(value.createdAt)
     || !optionalText(value.cleanupError, 1000)) invalid('The terminal')
   const session = value.session === null ? null : decodeTerminalSession(value.session)
   if ((session !== null) !== (value.state === 'open')) invalid('The terminal')

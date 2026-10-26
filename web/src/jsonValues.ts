@@ -2,6 +2,10 @@
 export const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
 
+/** True when `value` is one of the decoder's own enum `values`. */
+export const isOneOf = <T extends string>(values: readonly T[], value: unknown): value is T =>
+  typeof value === 'string' && (values as readonly string[]).includes(value)
+
 // The server trims and blank-checks text with .NET Char.IsWhiteSpace. Unlike
 // String.prototype.trim, that keeps U+FEFF and removes U+0085, so decoders of
 // server-validated text use this definition rather than rejecting valid rows.

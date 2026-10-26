@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
-import { jsonRequest } from './appApi.ts'
+import { failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { readLanguagePack, readLanguagePackCatalog, readLanguagePackRuntime, withLanguagePack } from './languagePacks.ts'
 
@@ -11,10 +11,8 @@ import { readLanguagePack, readLanguagePackCatalog, readLanguagePackRuntime, wit
 const source = readFileSync(new URL('./LanguagePackSettings.tsx', import.meta.url), 'utf8')
 const begin = source.indexOf('  async function loadCatalog('), end = source.indexOf('  useEffect(', begin)
 assert.ok(begin > 0 && end > begin)
-const failureBegin = source.indexOf('const failureText'), failureEnd = source.indexOf('\n', failureBegin)
-assert.ok(failureBegin > 0)
-const methods = source.slice(failureBegin, failureEnd) + '\n' + source.slice(begin, end)
-const keys = ['request', 'latestRequestGuard', 'jsonRequest', 'readLanguagePack', 'readLanguagePackCatalog', 'readLanguagePackRuntime',
+const methods = source.slice(begin, end)
+const keys = ['request', 'failureText', 'latestRequestGuard', 'jsonRequest', 'readLanguagePack', 'readLanguagePackCatalog', 'readLanguagePackRuntime',
   'withLanguagePack', 'lifetime', 'catalogGeneration', 'runtimeGeneration', 'mutationBusy',
   'setCatalog', 'setLoading', 'setLoadError', 'setPending', 'setActionError', 'setMessage', 'setRuntime', 'setRuntimeLoading', 'setRuntimeError']
 const create = new Function(stripTypeScriptTypes(`function create({${keys.join(',')}}) { ${methods}\nreturn { loadCatalog, loadRuntime, change }; }`, { mode: 'strip' }) + '\nreturn create;')() as
@@ -27,7 +25,7 @@ function fixture() {
   const lifetime = { current: new AbortController() }
   const refs = { lifetime, catalogGeneration: { current: 0 }, runtimeGeneration: { current: 0 }, mutationBusy: { current: false } }
   const calls: Call[] = []
-  const shared: Record<string, any> = { ...refs, latestRequestGuard, jsonRequest, readLanguagePack, readLanguagePackCatalog, readLanguagePackRuntime, withLanguagePack,
+  const shared: Record<string, any> = { ...refs, failureText, latestRequestGuard, jsonRequest, readLanguagePack, readLanguagePackCatalog, readLanguagePackRuntime, withLanguagePack,
     request: (path: string, init: RequestInit) => new Promise((resolve, reject) => calls.push({ path, init, resolve, reject })) }
   for (const key of Object.keys(state)) shared['set' + key[0]!.toUpperCase() + key.slice(1)] = (value: unknown) => {
     state[key] = typeof value === 'function' ? (value as (current: unknown) => unknown)(state[key]) : value

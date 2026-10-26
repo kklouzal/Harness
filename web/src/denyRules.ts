@@ -1,4 +1,4 @@
-import { isRecord } from './jsonValues.ts'
+import { isOneOf, isRecord } from './jsonValues.ts'
 
 export type RuleScope = 'global' | 'project' | 'agent'
 export type RuleKind = 'tool' | 'shell' | 'path' | 'network'
@@ -40,15 +40,13 @@ export const MAX_POSITION = 1_000_000
 const optionalId = (value: unknown) => value === null || typeof value === 'string' && uuid.test(value)
 const optionalText = (value: unknown, maximum: number) => value === null || typeof value === 'string' && value.length <= maximum
 const optionalTimestamp = (value: unknown) => value === null || typeof value === 'string' && Number.isFinite(Date.parse(value))
-const includes = <T extends string>(values: readonly T[], value: unknown): value is T =>
-  typeof value === 'string' && (values as readonly string[]).includes(value)
 
 export function readDenyRule(value: unknown): DenyRule {
   if (!isRecord(value)) throw new Error('Invalid rule.')
   const rule = value
-  const valid = optionalId(rule.id) && includes(scopes, rule.scope) && optionalId(rule.projectId) && optionalId(rule.agentId) &&
-    includes(kinds, rule.kind) && includes(effects, rule.effect) &&
-    (rule.access === null ? rule.kind !== 'path' : includes(accesses, rule.access) && rule.kind === 'path') &&
+  const valid = optionalId(rule.id) && isOneOf(scopes, rule.scope) && optionalId(rule.projectId) && optionalId(rule.agentId) &&
+    isOneOf(kinds, rule.kind) && isOneOf(effects, rule.effect) &&
+    (rule.access === null ? rule.kind !== 'path' : isOneOf(accesses, rule.access) && rule.kind === 'path') &&
     typeof rule.pattern === 'string' && rule.pattern.length >= 1 && rule.pattern.length <= MAX_PATTERN_LENGTH &&
     typeof rule.note === 'string' && rule.note.length <= MAX_NOTE_LENGTH && typeof rule.enabled === 'boolean' &&
     Number.isSafeInteger(rule.position) && Number.isSafeInteger(rule.revision) && (rule.revision as number) >= 0 &&
@@ -181,12 +179,12 @@ export function readRuleEvaluation(value: unknown): RuleEvaluation {
   const denials = value.denials.map(item => {
     if (!isRecord(item) || typeof item.subjectKind !== 'string' || typeof item.subject !== 'string' ||
       typeof item.construct !== 'string' || typeof item.reason !== 'string' || typeof item.suggestion !== 'string' ||
-      typeof item.uncertain !== 'boolean' || !(item.scope === null || includes(scopes, item.scope))) throw invalid()
+      typeof item.uncertain !== 'boolean' || !(item.scope === null || isOneOf(scopes, item.scope))) throw invalid()
     return { ...item, rule: item.rule === null ? null : readDenyRule(item.rule) } as RuleEvaluationDenial
   })
   const matches = value.matches.map(item => {
     if (!isRecord(item) || typeof item.subjectKind !== 'string' || typeof item.subject !== 'string' ||
-      !includes(scopes, item.scope) || item.match !== 'definite' && item.match !== 'possible') throw invalid()
+      !isOneOf(scopes, item.scope) || item.match !== 'definite' && item.match !== 'possible') throw invalid()
     return { ...item, rule: readDenyRule(item.rule) } as RuleEvaluationMatch
   })
   const list = <T>(raw: unknown, check: (item: Record<string, unknown>) => boolean): T[] | null => {
@@ -198,7 +196,7 @@ export function readRuleEvaluation(value: unknown): RuleEvaluation {
     strings(item.argv) && Array.isArray(item.dynamic) && item.dynamic.length === item.argv.length &&
     item.dynamic.every(flag => typeof flag === 'boolean') && typeof item.origin === 'string')
   const paths = list<RuleEvaluation['paths'] extends (infer T)[] | null ? T : never>(value.paths, item =>
-    typeof item.path === 'string' && includes(accesses, item.access) && typeof item.construct === 'string' && typeof item.origin === 'string')
+    typeof item.path === 'string' && isOneOf(accesses, item.access) && typeof item.construct === 'string' && typeof item.origin === 'string')
   const opaque = list<RuleEvaluation['opaque'] extends (infer T)[] | null ? T : never>(value.opaque, item =>
     typeof item.construct === 'string' && typeof item.source === 'string' && typeof item.suggestion === 'string' && typeof item.origin === 'string')
   if (value.allowed !== (denials.length === 0) || typeof value.parser.available !== 'boolean' || !optionalText(value.parser.error, 4000))

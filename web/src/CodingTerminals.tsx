@@ -1,10 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, jsonRequest } from './appApi.ts'
+import { api, failureText, jsonRequest } from './appApi.ts'
 import {
   codingPaths, decodeCodingTerminal, decodeCodingTerminals, MAX_CODING_TERMINALS, terminalInputBody,
   type CodingMode, type CodingTerminal, type CodingTerminalEntry,
 } from './codingApi.ts'
-import { failureText } from './codingHooks.ts'
 import { MAX_TERMINAL_PENDING_BYTES, TerminalInputQueue, terminalStatusText, type TerminalStatus } from './codingTerminal.ts'
 import type { InteractiveTerminalEvent } from './interactiveTerminal.ts'
 import { TerminalSurface, type TerminalInput } from './InteractiveTerminalPanel.ts'
