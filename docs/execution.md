@@ -9,7 +9,7 @@
 | Program requiring stdin/terminal state | `exec_interactive`; a PTY owned by the current run. |
 | Browser work across turns | `playwright_page`; conversation-scoped managed browser, subject to idle expiry. |
 | Read one public web page as text | `web_fetch`; Core-executed, private-network guarded, no browser or JavaScript ([Web Fetch](web-fetch.md)). |
-| Files | `file_list`, `file_search`, `file_read`, `file_create`, `file_edit`; confined to the agent workspace. |
+| Files | `file_list`, `file_search`, `file_read`, `file_create`, `file_edit`; confined to the conversation's execution root. |
 | Scheduled independent work | `cron_list` / `cron_edit` or the Cron UI. |
 | Resume this work after a delay | `yield_until`; persist a wake and end the current turn. |
 | Parallel bounded analysis/work | `subagent_create`, `subagent_status`, `subagent_cancel`, `subagent_wait`. |
@@ -19,13 +19,42 @@ The fixed catalogue and each tool’s parser are authoritative for exact fields.
 
 ## Commands and persistent workspaces
 
-`exec` invokes `/bin/bash --noprofile --norc -c` in the selected agent’s persistent workspace. `command` is a nonblank bounded string. Optional `background`, `parallel`, and `steer_on_complete` default to false. `parallel` applies only to compatible foreground siblings in one batch; steering on completion applies only to a background job. `timeout_seconds` is a JSON integer, not a quoted string (`60`, not `"60"`): a positive override or `-1` for explicitly unlimited background work only. A rejected argument has not dispatched a command; correct the matching tool submission rather than coercing the value or treating the field as unavailable.
+`exec` invokes `/bin/bash --noprofile --norc -c` in the conversation's persistent execution root (see [Execution roots and sandbox policy](#execution-roots-and-sandbox-policy)): the selected agent’s workspace, or a coding conversation's project worktree. `command` is a nonblank bounded string. Optional `background`, `parallel`, and `steer_on_complete` default to false. `parallel` applies only to compatible foreground siblings in one batch; steering on completion applies only to a background job. `timeout_seconds` is a JSON integer, not a quoted string (`60`, not `"60"`): a positive override or `-1` for explicitly unlimited background work only. A rejected argument has not dispatched a command; correct the matching tool submission rather than coercing the value or treating the field as unavailable.
 
 Foreground/background default timeouts are 900/3,600 seconds and are adjustable in Runtime Settings. A foreground shell that leaves owned descendants behind fails and those descendants are terminated. Cancellation/timeouts target the complete owned process group; a successful shell exit alone is not permission to retain untracked daemon work.
 
-The command environment is deliberately bounded: Bash and trusted tool PATH, the workspace’s `.tools/bin`, `.home`, `.tmp`, locale/time zone, and the documented noninteractive/Playwright settings. No server/database/identity/Codex/channel secrets, `BASH_ENV`, profile or arbitrary workspace environment file is inherited. `TMPDIR` is persistent per-agent scratch; global `/tmp` and `/dev/shm` remain bounded shared volatile mounts.
+The command environment is deliberately bounded: Bash and trusted tool PATH, the root’s `.tools/bin`, `.home`, `.tmp`, locale/time zone, and the documented noninteractive/Playwright settings; a worktree root adds its project's dependency-cache variables. No server/database/identity/Codex/channel secrets, `BASH_ENV`, profile or arbitrary workspace environment file is inherited. `TMPDIR` is persistent per-agent scratch; global `/tmp` and `/dev/shm` remain bounded shared volatile mounts.
 
-System packages cannot be installed at runtime. The reviewed exec image provides `esbuild` 0.28.2 on `PATH`. Bake other common dependencies into the reviewed exec image; put occasional user-owned tools in the workspace. New workspace ignores cover `.harness`, `.tools`, `.home`, `.tmp` and Playwright state without replacing an existing user-maintained ignore file. No automatic `STATE.md` is created to compete with the goal ledger.
+System packages cannot be installed at runtime. The reviewed exec image provides `esbuild` 0.28.2 on `PATH`. Bake other common dependencies into the reviewed exec image; put occasional user-owned tools in the workspace. New agent-workspace ignores cover `.harness`, `.tools`, `.home`, `.tmp` and Playwright state without replacing an existing user-maintained ignore file; worktrees are never seeded with one (their runtime directories are excluded through the repository's `info/exclude`). No automatic `STATE.md` is created to compete with the goal ledger.
+
+## Execution roots and sandbox policy
+
+Every conversation has one execution root, resolved by `ExecutionRootResolver` from the agent and conversation: a coding conversation (or a subagent child of one, through `subagent_tasks`) runs in its project worktree, everything else in the agent workspace. Runs, background jobs, attachment uploads and retirement, and job-log readers all use this one resolver; readers resolve without creating or repairing a root, and a missing, replaced or symbolic-link worktree fails explicitly instead of being recreated. Until the coding-project store supplies coding bindings, every conversation resolves to its agent workspace. The browser stays rooted at the agent workspace.
+
+| Root | Sidecar path | Server path |
+|---|---|---|
+| Agent | `/workspaces/<agent-id>` | `Workspaces:RootPath/<agent-id>` |
+| Worktree | `/workspaces/projects/<project-id>/worktrees/<conversation-id>` | `Workspaces:RootPath/projects/...` (same layout) |
+| Project setup (git only) | `/workspaces/projects/<project-id>` | same layout |
+
+The project directory also holds the shared bare repository `repo.git` and the per-project dependency caches `caches/{npm,pnpm-store,uv,pip,nuget,ccache}`. Worktree commands get `HOME=<worktree>/.home`, `TMPDIR=<worktree>/.tmp`, `<worktree>/.tools/bin` first on `PATH`, and `npm_config_cache`, `npm_config_store_dir`, `UV_CACHE_DIR`, `UV_LINK_MODE=hardlink`, `PIP_CACHE_DIR`, `NUGET_PACKAGES` and `CCACHE_DIR` pointing at those caches, created on demand. Harness-managed attachment areas are `inbox/` and `outbox/` in an agent workspace and `.harness/inbox/` and `.harness/outbox/` in a worktree, so uploads never become repository content. Absolute paths that file tools accept are the root's own exec path (`/workspaces/<agent-id>/…` or the worktree path).
+
+The server never sends filesystem paths to the sidecar. Requests carry a root descriptor; the sidecar maps its IDs to the fixed layout, opens every component with symbolic links refused, creates only the runtime directories (`.home`, `.tmp`, `.tools/bin`, `.harness/{plans,exec-output,exec-jobs}`, `repo.git/logs`, caches), and builds the policy itself. A layout that is missing or contains links is refused before anything is created. Policies (classes `rw` every right, `ro` read, `rx` read and execute, `tmp` write without execute or device creation):
+
+| Root | Rules |
+|---|---|
+| Agent | The workspace `rw` (unchanged; no policy is sent). |
+| Worktree, build | Worktree `rw`; `repo.git` `ro`, with `objects`, `refs`, `logs`, `worktrees/<conversation>` (and `rr-cache` when present) `rw`; each project cache `rw`. |
+| Worktree, plan | Worktree `rx`; `.harness/plans`, `.harness/exec-output`, `.harness/exec-jobs`, `.home`, `.tmp` `rw`; `repo.git` `ro`; caches `ro`. |
+| Project setup | The project directory `rw`. |
+
+Every root also receives the same fixed system rules (tools and libraries read/execute, configuration and kernel metadata read-only, standard devices, writable no-execute `/tmp` and `/dev/shm`); a policy can neither widen nor narrow them. Other agents' workspaces and other projects are never granted. A Landlock domain cannot be narrowed after start, so a background job or terminal started in build mode keeps build access until it ends.
+
+The native launcher receives a policy as a counted argument block, `--policy COUNT CLASS PATH ...`, before the mode and workspace, so a path can never be confused with the command, and stdin stays free for terminal control and git input. It refuses anything outside its grammar (at most 32 entries), then re-validates each entry: lexically canonical, identical to its `realpath`, opened with `openat2` refusing symbolic and magic links, a directory, and inside the workspace's own project directory. A policy workspace must be a project directory or one of its worktrees; a policy-less workspace must be exactly `/workspaces/<agent-id>`. Any failure stops before confinement with exit 125. The managed fallback (`--harness-exec-sandbox`, used without the isolated runtime) applies the same classes, scope check and link refusal with its smaller fixed system list.
+
+### Sandboxed git runner
+
+All Harness-initiated local git runs in the sidecar through `POST /v1/git`, under the root's policy (worktree build/plan, or project setup for `init --bare`, `worktree add/lock/remove` and maintenance). There is no server-side local git: a worktree's hooks, config and `gitdir`/`commondir` files are agent-writable, and inside the sandbox they can do nothing the agent cannot already do. A request carries the root descriptor, an argv whose first element is an allowlisted local subcommand (no transport, credential, daemon or interactive commands; no global options), an optional environment overlay limited to `GIT_INDEX_FILE` (a relative path inside the root's own git directory) and `GIT_AUTHOR_*`/`GIT_COMMITTER_*`, at most 4 MiB of stdin, and a 1–900 second timeout. The sidecar runs `/usr/bin/git` directly with `-c core.hooksPath=/dev/null -c core.fsmonitor=false -c gc.auto=0 -c maintenance.auto=false -c protocol.allow=never`, `--no-ext-diff --no-textconv` for diff-producing commands (`--no-textconv` for `blame`), and an environment it builds from scratch: explicit `GIT_DIR`/`GIT_COMMON_DIR`/`GIT_WORK_TREE` (never discovery), `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_ATTR_NOSYSTEM=1`, `GIT_NO_REPLACE_OBJECTS=1`, `GIT_OPTIONAL_LOCKS=0`, no prompts/editors/pagers, a nonexistent `HOME`, `C` locale and the configured time zone. It is supervised and settled like a foreground command (its own one-request scope in the foreground allowance). The reply has the exit status, stdout (first 512 KiB) and stderr (first 64 KiB) as bytes with truncation flags, and the duration; a result without confirmed process settlement is an error, never a success. Credentialed network git is a separate, server-side Phase 3 path.
 
 ## Verification evidence and browser readiness
 
@@ -33,7 +62,7 @@ An `exec` success means the process exited successfully, not that every printed 
 
 `playwright_page` permits absolute HTTP(S) URLs without embedded credentials and `about:blank`, not `file://`. Serve workspace artifacts over HTTP, establish that the tracked server job has started, and independently verify its endpoint is ready. A queued receipt is not a running service, and a running process is not proof that its HTTP endpoint is listening. Use `open` to establish a browser session before `goto`, then inspect the page and relevant console/request failures. Keep any server foreground inside its tracked background command; shell-detached descendants are terminated after their owning command exits.
 
-Landlock confines persistent access to that workspace plus permitted immutable tools/configuration and standard devices. Other agents’ workspaces and server-control files remain denied. The sidecar still shares its network, PID/user environment and volatile filesystems among commands; this is not a hostile-tenant VM boundary.
+Landlock confines persistent access to the root's policy plus permitted immutable tools/configuration and standard devices. Other agents’ workspaces and server-control files remain denied. The sidecar still shares its network, PID/user environment and volatile filesystems among commands; this is not a hostile-tenant VM boundary.
 
 The trusted PID1 runtime and native supervisors disable their own dumpability so
 same-UID workspace commands cannot reopen their process descriptors or debug
@@ -87,7 +116,9 @@ An earlier caller deadline still wins. Expiry means the reply is unavailable,
 not that the action was unreceived or processes settled: mutating requests are
 never replayed, and existing scope cleanup or background lease quarantine applies.
 
-These private server/sidecar protocol changes require matching new server and
+The private control protocol is versioned (`ControlProtocolVersion`, currently 3:
+root descriptors on execute/interactive-start and the git runner). These private
+server/sidecar protocol changes require matching new server and
 execution images at an authorized cutover. Mixed-version cleanup responses are
 rejected, not interpreted as confirmation. Source development does not alter the
 currently deployed runtime or recover existing production work.
@@ -112,7 +143,7 @@ A successful `file_edit`, and a `file_create` that replaces a file, returns `dif
 
 `file_create` content is capped at 61,440 UTF-8 bytes (the same per-call bound as `file_edit` text). Without `expected_sha256` it only creates new files. Its `already_exists` conflict reports the current size and sha256 and the exact retry (`expected_sha256` set to that sha256) for a deliberate whole-file replacement; a stale hash or a hash for a missing file writes nothing and says what to do. `file_create` and artifact paths reject escapes/symlinks according to their confined filesystem contracts.
 
-File tools and `attach_file` take workspace-relative paths. An absolute path that lexically names the agent's own workspace, as exec shows it (`/workspaces/<agent-id>/…`) or as the server stores it, is converted to the equivalent relative path and the result carries a `note`; dot segments are resolved first and the converted path passes the same confinement, so this never reaches another workspace, a symlink target or `/tmp`. Other absolute paths are rejected with the workspace root and the `.tmp/` alternative. Unsupported-property errors list the tool's supported properties, and invalid-JSON errors include the parser's position.
+File tools and `attach_file` take root-relative paths. An absolute path that lexically names the conversation's own execution root, as exec shows it (`/workspaces/<agent-id>/…` or `/workspaces/projects/<project-id>/worktrees/<conversation-id>/…`) or as the server stores it, is converted to the equivalent relative path and the result carries a `note`; dot segments are resolved first and the converted path passes the same confinement, so this never reaches another workspace, a symlink target or `/tmp`. Other absolute paths are rejected with the workspace root and the `.tmp/` alternative. Unsupported-property errors list the tool's supported properties, and invalid-JSON errors include the parser's position.
 
 A successful `file_read`, `file_edit`, `file_create` or `file_list` below a subdirectory with its own `AGENTS.md` (or `CLAUDE.md`) appends that file once per context as a `project_instructions` object; see [project instructions](context.md#project-instructions).
 
@@ -228,6 +259,6 @@ The durable wake queue does not silently discard its oldest events. Its receipts
 
 ## Implementation reference
 
-[`ExecTool.cs`](../src/Harness.Server/ExecTool.cs); [`ExecInteractiveTool.cs`](../src/Harness.Server/ExecInteractiveTool.cs); [`FileTools.cs`](../src/Harness.Server/FileTools.cs); [`ExecJobStore.cs`](../src/Harness.Server/ExecJobStore.cs); [`ConversationWakes.cs`](../src/Harness.Server/ConversationWakes.cs); [`CronJobStore.cs`](../src/Harness.Server/CronJobStore.cs); [`CronJobRetirementWorker.cs`](../src/Harness.Server/CronJobRetirementWorker.cs); [`SubagentStore.cs`](../src/Harness.Server/SubagentStore.cs); [`RunExecutionSettlement.cs`](../src/Harness.Server/RunExecutionSettlement.cs); [`ConversationDeletionSettlement.cs`](../src/Harness.Server/ConversationDeletionSettlement.cs).
+[`ExecTool.cs`](../src/Harness.Server/ExecTool.cs); [`ExecutionRoots.cs`](../src/Harness.Server/ExecutionRoots.cs); [`ExecSandboxPolicy.cs`](../src/Harness.Server/ExecSandboxPolicy.cs); [`GitRunner.cs`](../src/Harness.Server/GitRunner.cs); [`launcher.c`](../src/Harness.ExecLauncher/launcher.c); [`ExecInteractiveTool.cs`](../src/Harness.Server/ExecInteractiveTool.cs); [`FileTools.cs`](../src/Harness.Server/FileTools.cs); [`ExecJobStore.cs`](../src/Harness.Server/ExecJobStore.cs); [`ConversationWakes.cs`](../src/Harness.Server/ConversationWakes.cs); [`CronJobStore.cs`](../src/Harness.Server/CronJobStore.cs); [`CronJobRetirementWorker.cs`](../src/Harness.Server/CronJobRetirementWorker.cs); [`SubagentStore.cs`](../src/Harness.Server/SubagentStore.cs); [`RunExecutionSettlement.cs`](../src/Harness.Server/RunExecutionSettlement.cs); [`ConversationDeletionSettlement.cs`](../src/Harness.Server/ConversationDeletionSettlement.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)

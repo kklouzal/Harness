@@ -163,7 +163,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         // into a later test's global background cleanup.
         await File.WriteAllBytesAsync(retainedPath, plugin.Bytes);
         Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString,
-            fixture.Factory.Services.GetRequiredService<WorkspaceSettings>(), cleanup.Copy,
+            fixture.Factory.Services.GetRequiredService<WorkspaceSettings>().AgentRoots(), cleanup.Copy,
             explicitReconciliation: true, CancellationToken.None));
         if (!nativeEdit)
         {
@@ -272,7 +272,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal(2, plugin.DownloadCount);
             Assert.Equal(0, await fixture.ScalarAsync<int>("SELECT automatic_attempts FROM managed_attachment_retirements WHERE attachment_id=@copy", ("copy", cleanup.Copy.Id)));
             Assert.Equal(plugin.Bytes, await File.ReadAllBytesAsync(originalPath));
-            Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, settings, cleanup.Copy,
+            Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, settings.AgentRoots(), cleanup.Copy,
                 explicitReconciliation: true, CancellationToken.None));
             Assert.False(File.Exists(originalPath));
             Assert.False(await inbox.HasPendingCurrentAttachmentCleanupAsync(recovered, CancellationToken.None));
@@ -355,7 +355,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var originalPath = Path.Combine(settings.EnsureAgentWorkspace(fixture.Agent), held.Copy.WorkspacePath);
             var path = File.Exists(originalPath) ? originalPath : Path.Combine(settings.RootPath, held.Copy.QuarantinePath);
             await File.WriteAllBytesAsync(path, plugin.Bytes);
-            Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, settings, held.Copy,
+            Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, settings.AgentRoots(), held.Copy,
                 explicitReconciliation: true, CancellationToken.None));
         }
         await ResolveAsync(heldCopies[1]);

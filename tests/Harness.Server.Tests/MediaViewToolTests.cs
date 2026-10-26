@@ -157,7 +157,7 @@ public sealed class MediaViewToolTests
             {
                 var error = await Assert.ThrowsAsync<IOException>(() =>
                     MediaViewTool.ReadAsync(outside, workspace.FullName, true, true, CancellationToken.None));
-                Assert.Contains("relative to the agent workspace root", error.Message, StringComparison.Ordinal);
+                Assert.Contains("relative to the workspace root", error.Message, StringComparison.Ordinal);
             }
         }
         finally { root.Delete(true); }

@@ -108,11 +108,11 @@ internal sealed class NoopExecRuntime : IExecRuntime
         Task.FromResult(new PlaywrightOwnershipCatalog(_browserFixtureFence, []));
 
     public Task<ExecTool.ExecResult> ExecuteAsync(
-        Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId,
+        ExecRootDescriptor root, Guid runId, string command, TimeSpan timeout, Guid executionId,
         CancellationToken cancellationToken) => throw new NotSupportedException();
 
     public Task<InteractiveResult> ExecuteInteractiveAsync(
-        Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
+        ExecRootDescriptor root, Guid runId, ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit,
         CancellationToken cancellationToken) => throw new NotSupportedException();
 
@@ -216,3 +216,23 @@ internal sealed record UserQuestionChoiceResponse(
     string Id,
     string Label,
     string? Description);
+
+internal static class ExecutionRootTestSupport
+{
+    /// <summary>Resolver for tests without coding projects: every conversation uses its agent root.</summary>
+    internal static ExecutionRootResolver AgentRoots(this WorkspaceSettings workspaces) =>
+        new(workspaces, NoCodingRootSource.Instance);
+}
+
+/// <summary>In-memory coding bindings and subagent parents for resolver-dependent tests.</summary>
+internal sealed class TestCodingRoots : ICodingRootSource
+{
+    internal Dictionary<Guid, CodingRootBinding> Bindings { get; } = [];
+    internal Dictionary<Guid, Guid> Parents { get; } = [];
+
+    public Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken) =>
+        Task.FromResult(Bindings.TryGetValue(conversationId, out var binding) ? binding : null);
+
+    public Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken) =>
+        Task.FromResult(Parents.TryGetValue(conversationId, out var parent) ? parent : (Guid?)null);
+}

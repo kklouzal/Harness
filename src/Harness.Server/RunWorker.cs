@@ -8,6 +8,7 @@ internal sealed class RunWorker(
     IConfiguration configuration,
     ProviderAdapterCatalog providerAdapters,
     WorkspaceSettings workspaceSettings,
+    ExecutionRootResolver executionRoots,
     AssistantDeltaBroadcaster deltaBroadcaster,
     RunWorkerWakeSignal wakeSignal,
     ChannelVoiceOutboxWakeSignal voiceWakeSignal,
@@ -185,7 +186,7 @@ internal sealed class RunWorker(
                     assistantAttachments,
                     goalLedgerObserver,
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
-                    voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch);
+                    voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -530,7 +531,8 @@ internal sealed class RunWorker(
         WebSearchService? webSearch = null,
         ICloakToolService? cloakTools = null,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null,
-        WebFetchService? webFetch = null)
+        WebFetchService? webFetch = null,
+        ExecutionRootResolver? executionRoots = null)
     {
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId);
         await toolCatalog.RefreshAsync(cancellationToken);
@@ -628,7 +630,12 @@ internal sealed class RunWorker(
         var contextTools = new ContextToolSession(contextStatusService, context,
             (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
             timeProvider ?? TimeProvider.System, conversationCompactionMaintenance is not null);
-        var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
+        // The run's single root derivation. The hosted worker always supplies its
+        // resolver; direct callers without coding projects resolve agent roots.
+        executionRoots ??= new(workspaceSettings, NoCodingRootSource.Instance);
+        var executionRoot = executionRoots.Prepare(
+            await executionRoots.ResolveAsync(context.AgentId, claim.ConversationId, cancellationToken));
+        var workspace = executionRoot.ServerPath;
         context = await DeliverProjectInstructionsAsync(connectionString, claim, context, workspace, cancellationToken);
         contextTools.Context = context;
         SkillContextSession? skillSession = null;
@@ -652,7 +659,7 @@ internal sealed class RunWorker(
             }
             await ExecuteInlineToolRunAsync(
                 connectionString, claim, provider, providerTurnExecutor, modelSupport, context,
-                workspace, deltaBroadcaster, cancellationToken, logger,
+                executionRoot, deltaBroadcaster, cancellationToken, logger,
                 execJobStore, runtimeSettingsAccessor, memoryStore, memoryWikiStore,
                 memoryEditQueue,
                 (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
@@ -1081,7 +1088,7 @@ internal sealed class RunWorker(
                 connectionString,
                 claim,
                 context.AgentId,
-                workspace,
+                executionRoot,
                 execJobStore,
                 runtimeSettingsAccessor,
                 memoryStore,
@@ -1252,7 +1259,7 @@ internal sealed class RunWorker(
         IProviderTurnExecutor providerTurnExecutor,
         HarnessProviderModelSupport modelSupport,
         RunContext context,
-        string workspace,
+        ExecutionRoot executionRoot,
         AssistantDeltaBroadcaster? deltaBroadcaster,
         CancellationToken cancellationToken,
         ILogger<RunWorker>? logger,
@@ -1370,7 +1377,7 @@ internal sealed class RunWorker(
             connectionString,
             claim,
             context.AgentId,
-            workspace,
+            executionRoot,
             execJobStore,
             runtimeSettingsAccessor,
             memoryStore,
@@ -1794,7 +1801,7 @@ internal sealed class RunWorker(
                         },
                             MaxCompletionTokens: maxCompletionTokens,
                             ThinkingTokenBudget: -1,
-                            WorkingDirectory: workspace,
+                            WorkingDirectory: executionRoot.ServerPath,
                             ToolCallStartedCallback: call =>
                             {
                                 ProviderResultContract.ValidateToolCallStart(call);
@@ -1914,7 +1921,7 @@ internal sealed class RunWorker(
                 if (goalLedgerObserver is not null)
                     goalLedgerProjection = await ObserveGoalLedgerBoundaryAsync(
                         connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
-                context = await CompleteContextCheckpointAsync(connectionString, claim, provider, workspace,
+                context = await CompleteContextCheckpointAsync(connectionString, claim, provider, executionRoot.ServerPath,
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
                 if (context.ProviderContinuationId is not null)
                     await ClearProviderContinuationAsync(connectionString, claim,
@@ -2789,6 +2796,9 @@ internal sealed class RunWorker(
                         : (await context.RuntimeSettingsAccessor.GetAsync(cancellationToken))
                             .ForegroundExecTimeoutSeconds);
                 var timeout = TimeSpan.FromSeconds(timeoutSeconds);
+                if (context.ExecRuntime is null && context.Root.Kind != ExecutionRootKind.Agent)
+                    throw new InvalidOperationException(
+                        "Coding worktree commands require the isolated execution runtime; no command was run.");
                 var result = context.ExecRuntime is null
                     ? await ExecTool.ExecuteAsync(
                         command,
@@ -2797,7 +2807,7 @@ internal sealed class RunWorker(
                         cancellationToken: cancellationToken,
                         executionId: call.ExecutionId)
                     : await context.ExecRuntime.ExecuteAsync(
-                        context.AgentId,
+                        context.Root.Descriptor,
                         context.Claim.Id,
                         command,
                         timeout,
@@ -2829,7 +2839,7 @@ internal sealed class RunWorker(
                             .InteractiveSessionLimit;
                 }
                 var result = await context.ExecRuntime.ExecuteInteractiveAsync(
-                    context.AgentId,
+                    context.Root.Descriptor,
                     context.Claim.Id,
                     call.Interactive,
                     activeSessionLimit,
@@ -5775,7 +5785,7 @@ internal sealed class RunWorker(
         string ConnectionString,
         RunClaim Claim,
         Guid AgentId,
-        string Workspace,
+        ExecutionRoot Root,
         ExecJobStore? ExecJobStore,
         IRuntimeSettingsAccessor? RuntimeSettingsAccessor,
         MemoryStore? MemoryStore,
@@ -5805,7 +5815,10 @@ internal sealed class RunWorker(
         bool SupportsAudioToolResults = false,
         IProviderPromptMetricsCapability? PromptMetrics = null,
         IReadOnlyList<HarnessToolDefinition>? AdvertisedTools = null,
-        bool NativeContinuation = false);
+        bool NativeContinuation = false)
+    {
+        internal string Workspace => Root.ServerPath;
+    }
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,

@@ -89,7 +89,7 @@ docker compose config --quiet
 git diff --check
 ```
 
-Linux/GCC headers are required for native launcher checks. Run `scripts/test-exec-launcher` from a checkout outside `/tmp` and `/dev/shm`: confined commands may write those trees, so a proof fixture beneath them is forgeable and the script refuses to start. Complete frontend tests require the pinned React packages; missing-module load errors are not passing or skipped assertions. A supplemental TypeScript syntax check does not replace the project’s actual compiler/build.
+Linux/GCC headers are required for native launcher checks. Run `scripts/test-exec-launcher` from a checkout outside `/tmp` and `/dev/shm`: confined commands may write those trees, so a proof fixture beneath them is forgeable and the script refuses to start. For the same reason its sandbox-policy fixtures (worktree build/plan rules, project scoping, link and `..` refusal, git mode) and the managed-sandbox confinement tests create their layouts inside the checkout; the managed tests skip with that reason in a `/tmp` checkout. Complete frontend tests require the pinned React packages; missing-module load errors are not passing or skipped assertions. A supplemental TypeScript syntax check does not replace the project’s actual compiler/build.
 
 The upload-proxy check requires an existing `nginx` executable (or
 `HARNESS_TEST_NGINX_EXECUTABLE`) and uses ephemeral loopback listeners and an owned
@@ -120,8 +120,10 @@ sudo env HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:local-audit \
 ```
 
 It checks native owner-descriptor isolation, foreground timeout/disconnect/scope
-joins, detached background isolation, duplicate and delayed-request fencing, and
-deliberately killed supervisor quarantine. Destroying that exact test container
+joins, detached background isolation, duplicate and delayed-request fencing,
+worktree build/plan policies (commands, background logs, a terminal), the
+sandboxed git runner (project setup, worktree commit, plan-mode read-only history,
+subcommand/root admission), and deliberately killed supervisor quarantine. Destroying that exact test container
 is required cleanup; it never treats killing a supervisor as child settlement.
 
 ### Isolated PostgreSQL

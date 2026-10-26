@@ -19,7 +19,7 @@ internal static class ExecTool
 
     private const string BashPath = "/bin/bash";
     private const string BashInvocation = "/bin/bash --noprofile --norc -c";
-    private const string SystemPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+    internal const string SystemPath = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
     private const string HomeDirectory = ".home";
     private const string OutputRoot = ".harness/exec-output";
     private const int SigTerm = 15;
@@ -308,7 +308,8 @@ internal static class ExecTool
         CancellationToken cancellationToken = default,
         Guid? executionId = null,
         bool useTrustedLauncher = false,
-        FileProcessOwner? processOwner = null)
+        FileProcessOwner? processOwner = null,
+        ExecSandboxPolicy? policy = null)
     {
         var outputDirectory = $"{OutputRoot}/{(executionId ?? Guid.NewGuid()):N}";
         using var stdout = new BoundedUtf8Capture(
@@ -329,8 +330,8 @@ internal static class ExecTool
             } : null;
             var process = localProcess ?? new Process { EnableRaisingEvents = true };
             var proofPath = processOwner?.Prepare(process, useTrustedLauncher);
-            process.StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command, useTrustedLauncher, proofPath);
-            environment = ApplyEnvironment(process.StartInfo, workingDirectory);
+            process.StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command, useTrustedLauncher, proofPath, policy);
+            environment = ApplyEnvironment(process.StartInfo, workingDirectory, policy);
             using var readerShutdown = new CancellationTokenSource();
             using var timeoutSource = new CancellationTokenSource(timeout ?? Timeout);
             using var linked = CancellationTokenSource.CreateLinkedTokenSource(
@@ -501,9 +502,13 @@ internal static class ExecTool
         error = result.Error
     };
 
+    // HOME/TMPDIR/.tools/bin are always inside the execution root (agent
+    // workspace or worktree, D1.4); a policy root adds its own variables
+    // (per-project dependency caches, D1.3).
     internal static ExecEnvironment ApplyEnvironment(
         ProcessStartInfo startInfo,
-        string workingDirectory)
+        string workingDirectory,
+        ExecSandboxPolicy? policy = null)
     {
         var toolsBin = Path.Combine(workingDirectory, ".tools", "bin");
         var home = EnsureExecutionDirectories(workingDirectory);
@@ -530,6 +535,8 @@ internal static class ExecTool
         startInfo.Environment["DEBIAN_FRONTEND"] = environment.DebianFrontend;
         startInfo.Environment["TMPDIR"] = environment.Tmpdir;
         startInfo.Environment["TMUX_TMPDIR"] = environment.TmuxTmpdir;
+        foreach (var (name, value) in policy?.Environment ?? [])
+            startInfo.Environment[name] = value;
         return environment;
     }
 
@@ -549,7 +556,7 @@ internal static class ExecTool
         return value;
     }
 
-    private static string ConfiguredTimeZone()
+    internal static string ConfiguredTimeZone()
     {
         var value = Environment.GetEnvironmentVariable(TimeZoneEnvironmentVariable);
         if (string.IsNullOrEmpty(value)) value = DefaultTimeZone;

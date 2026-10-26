@@ -12,8 +12,12 @@ case "$launcher_repository/" in
 esac
 launcher_test_dir=$(mktemp -d)
 launcher_proof_dir=''
-trap 'launcher_exit=$?; rm -f -- "$launcher_test_dir/relay-lifecycle" "$launcher_test_dir/command-lifecycle" "$launcher_test_dir/proof-lifecycle" "$launcher_test_dir/supervisor-boundary" "$launcher_test_dir/workspace-file-type-layout" "$launcher_test_dir/process-handle-lifecycle" "$launcher_test_dir/playwright-owner-lifecycle" "$launcher_test_dir/browser-owner-daemon.pid" "$launcher_test_dir/browser-owner-child.pid" || launcher_exit=1; rmdir -- "$launcher_test_dir" || launcher_exit=1; if [[ -n "$launcher_proof_dir" ]]; then rm -f -- "$launcher_proof_dir/proof" "$launcher_proof_dir/browser-proof" || launcher_exit=1; rmdir -- "$launcher_proof_dir" || launcher_exit=1; fi; exit "$launcher_exit"' EXIT
+launcher_roots_dir=''
+trap 'launcher_exit=$?; rm -f -- "$launcher_test_dir/relay-lifecycle" "$launcher_test_dir/command-lifecycle" "$launcher_test_dir/proof-lifecycle" "$launcher_test_dir/supervisor-boundary" "$launcher_test_dir/workspace-file-type-layout" "$launcher_test_dir/process-handle-lifecycle" "$launcher_test_dir/playwright-owner-lifecycle" "$launcher_test_dir/policy-confinement" "$launcher_test_dir/browser-owner-daemon.pid" "$launcher_test_dir/browser-owner-child.pid" || launcher_exit=1; rmdir -- "$launcher_test_dir" || launcher_exit=1; if [[ -n "$launcher_proof_dir" ]]; then rm -f -- "$launcher_proof_dir/proof" "$launcher_proof_dir/browser-proof" || launcher_exit=1; rmdir -- "$launcher_proof_dir" || launcher_exit=1; fi; if [[ -n "$launcher_roots_dir" ]]; then rm -rf -- "$launcher_roots_dir" || launcher_exit=1; fi; exit "$launcher_exit"' EXIT
 launcher_proof_dir=$(mktemp -d "$launcher_repository/.launcher-proof-XXXXXX")
+# Policy fixtures also live outside /tmp: /tmp is a writable system rule and
+# would mask the worktree, plan-mode and cross-project denials under test.
+launcher_roots_dir=$(mktemp -d "$launcher_repository/.launcher-roots-XXXXXX")
 gcc -O2 -Wall -Wextra -Werror \
   -o "$launcher_test_dir/workspace-file-type-layout" \
   "$launcher_repository/tests/Harness.ExecLauncher.Tests/workspace-file-type-layout.c"
@@ -49,3 +53,8 @@ gcc -O2 -Wall -Wextra -Werror \
   "$launcher_repository/tests/Harness.ExecLauncher.Tests/supervisor-boundary.c"
 "$launcher_test_dir/supervisor-boundary" "$launcher_test_dir"
 echo 'Launcher foreground/interactive supervisor boundary passed.'
+gcc -O2 -Wall -Wextra -Werror \
+  -o "$launcher_test_dir/policy-confinement" \
+  "$launcher_repository/tests/Harness.ExecLauncher.Tests/policy-confinement.c"
+"$launcher_test_dir/policy-confinement" "$launcher_roots_dir"
+echo 'Launcher sandbox policy confinement passed.'

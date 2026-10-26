@@ -2445,7 +2445,7 @@ internal static class FeatureEndpoints
 
     private static async Task<IResult> GetExecJobAsync(
         Guid conversationId, Guid jobId, IConfiguration configuration, CurrentIdentity identity,
-        WorkspaceSettings workspaceSettings, ExecJobStore execJobStore, CancellationToken cancellationToken)
+        ExecutionRootResolver executionRoots, ExecJobStore execJobStore, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
@@ -2462,7 +2462,7 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
         var response = ReadExecJob(reader, conversationId, capacity);
-        var agentWorkspace = Path.Combine(workspaceSettings.RootPath, reader.GetGuid(12).ToString("D"));
+        var agentWorkspace = (await executionRoots.ResolveAsync(reader.GetGuid(12), conversationId, cancellationToken)).ServerPath;
         var stdoutTail = ExecJobStore.ReadTail(
             agentWorkspace, conversationId, jobId, response.StdoutPath, "stdout.log");
         var stderrTail = ExecJobStore.ReadTail(
