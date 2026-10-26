@@ -2130,6 +2130,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     chooseStagedAttachments([])
   }
 
+  /** Publishes a turn admission (`{ message, run }`) of the selected conversation. */
+  function acceptTurn(conversationId: string, value: unknown) {
+    applyAcceptedTurn({
+      forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
+      setToolCallStarts, setProviderProgress, setChannelError,
+    }, conversationId, value)
+  }
+
   /** Runs a draft that names a listed slash command; false sends the draft as a message. */
   function submitSlashCommand(conversationId: string, content: string,
     loaded: { conversationId: string; listing: CommandListing } | null): boolean {
@@ -2198,10 +2206,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         // A template may name another agent, so the response chooses the agent to open.
         openCreatedConversation({ agentId: result.conversation.agentId, explicitNavigationGeneration }, result.conversation)
       } else if (result.outcome === 'turn' && selectedConversationIdRef.current === conversationId) {
-        applyAcceptedTurn({
-          forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
-          setToolCallStarts, setProviderProgress, setChannelError,
-        }, conversationId, result.turn)
+        acceptTurn(conversationId, result.turn)
       }
       notice = commandResultNotice(conversationId, result, invocation)
     } catch (reason) {
@@ -2363,10 +2368,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         : current)
       setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
       if (selectedConversationIdRef.current === conversationId)
-        applyAcceptedTurn({
-          forceMessagesScrollToBottom, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
-          setToolCallStarts, setProviderProgress, setChannelError,
-        }, conversationId, value)
+        acceptTurn(conversationId, value)
     } catch (reason) {
       if (reason instanceof AcknowledgedResponseError) setEditingTurn((current) => current?.requestId === edit.requestId ? null : current)
       setChannelError('mutation', reason instanceof AcknowledgedResponseError
