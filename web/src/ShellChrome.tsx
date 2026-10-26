@@ -1,4 +1,5 @@
-import { memo, type KeyboardEvent } from 'react'
+import { memo, useEffect, useRef, useState, type KeyboardEvent } from 'react'
+import { BrandMark, Icon, workspaceViewIcons } from './icons.tsx'
 import type { Agent, CurrentUser, Health, ProviderStatus } from './appTypes.ts'
 import { notificationText, type HarnessNotification } from './notifications.ts'
 import { compactModelName, providerRuntimeRows, shellHealthLabel } from './shellStatus.ts'
@@ -30,28 +31,71 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
   details.querySelector('summary')?.focus()
 }
 
-/** Brand, primary navigation and the system status menu. */
+/** Brand, primary navigation and the system status menu. On phones the navigation
+ * collapses behind a menu button naming the current view; choosing a view, Escape or
+ * a press outside the header closes it. */
 export const ShellHeader = memo(function ShellHeader({
   activeView, pendingQuestionCount, apiStatus, databaseStatus, providerStatus, currentUser, selectView,
   refreshProviderStatus,
 }: ShellHeaderProps) {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const header = useRef<HTMLElement>(null)
+  const menuToggle = useRef<HTMLButtonElement>(null)
+  useEffect(() => {
+    if (!menuOpen) return
+    const closeOutside = (event: PointerEvent) => {
+      if (!header.current?.contains(event.target as Node)) setMenuOpen(false)
+    }
+    document.addEventListener('pointerdown', closeOutside)
+    return () => document.removeEventListener('pointerdown', closeOutside)
+  }, [menuOpen])
+  const pendingLabel = `${pendingQuestionCount} ${pendingQuestionCount === 1 ? 'conversation needs' : 'conversations need'} input`
   return (
-    <header className="topbar">
+    <header className="topbar" ref={header} onKeyDown={(event) => {
+      if (event.key !== 'Escape' || !menuOpen) return
+      event.preventDefault()
+      setMenuOpen(false)
+      menuToggle.current?.focus()
+    }}>
       <div className="brand">
+        <BrandMark />
         <h1>Harness</h1>
         <span>Local command center</span>
       </div>
-      <nav className="primary-navigation" aria-label="Primary navigation">
+      <button
+        aria-controls="primary-navigation"
+        aria-expanded={menuOpen}
+        aria-label={`Navigation: ${workspaceViews[activeView].label}${pendingQuestionCount > 0 ? `, ${pendingLabel}` : ''}`}
+        className="nav-menu-toggle"
+        onClick={() => setMenuOpen((open) => !open)}
+        ref={menuToggle}
+        type="button"
+      >
+        <Icon name={workspaceViewIcons[activeView]} />
+        <span>{workspaceViews[activeView].label}</span>
+        {pendingQuestionCount > 0 && <span aria-hidden="true" className="nav-attention-count">{pendingQuestionCount}</span>}
+        <Icon className="nav-menu-chevron" name="chevronDown" />
+      </button>
+      <nav
+        aria-label="Primary navigation"
+        className={`primary-navigation${menuOpen ? ' open' : ''}`}
+        id="primary-navigation"
+      >
         {workspaceViewIds.map((viewId) => (
           <button
             aria-current={activeView === viewId ? 'page' : undefined}
             key={viewId}
-            onClick={() => selectView(viewId)}
+            onClick={() => {
+              setMenuOpen(false)
+              selectView(viewId)
+            }}
+            title={workspaceViews[viewId].label}
             type="button"
           >
-            {workspaceViews[viewId].label}
+            <Icon name={workspaceViewIcons[viewId]} />
+            <span className="nav-label">{workspaceViews[viewId].label}</span>
             {viewId === 'chat' && pendingQuestionCount > 0 &&
-              <span className="nav-attention-count" aria-label={`${pendingQuestionCount} ${pendingQuestionCount === 1 ? 'conversation needs' : 'conversations need'} input`}>{pendingQuestionCount}</span>}
+              <span className="nav-attention-count" aria-label={pendingLabel}>{pendingQuestionCount}</span>}
           </button>
         ))}
       </nav>

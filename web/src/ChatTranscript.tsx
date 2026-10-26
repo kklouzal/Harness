@@ -36,6 +36,8 @@ type ChatTranscriptProps = {
   toolOutput: ContentLoader<ToolOutput> | null
   answerQuestion: (executionId: string, content: string) => boolean
   dismissQuestion: (executionId: string) => void
+  /** The conversation's agent, which labels assistant messages; null shows the role. */
+  assistantName: string | null
 }
 
 /**
@@ -45,14 +47,14 @@ type ChatTranscriptProps = {
  */
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-  presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion,
+  presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, assistantName,
 }: ChatTranscriptProps) {
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
   // Every prop except `rows` is a renderer input: row elements are reused only while all
   // of them are unchanged, so moving the history window re-renders only rows it adds.
   const elements = useMemo((): TranscriptElementCache => new Map(), [
     runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-    presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion,
+    presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, assistantName,
   ])
   return renderTranscript(
     rows,
@@ -70,7 +72,7 @@ export const ChatTranscript = memo(function ChatTranscript({
           timestamp={message.createdAt}
           tool={questionTool}
         />
-      ) : <TranscriptMessage message={message} usage={usage} />
+      ) : <TranscriptMessage assistantName={assistantName} message={message} usage={usage} />
     },
     (tools) => (
       <ToolGroupBubble
@@ -122,11 +124,16 @@ export const ChatTranscript = memo(function ChatTranscript({
  * decoded copies, so equality is by rendered value rather than identity; an
  * unchanged message never re-parses its markdown.
  */
-const TranscriptMessage = memo(function TranscriptMessage({ message, usage }: { message: Message; usage: string | null }) {
+const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assistantName }: {
+  message: Message
+  usage: string | null
+  assistantName: string | null
+}) {
   return (
-    <article>
+    <article data-role={message.role}>
       <div className="message-header">
-        <span className="message-label"><strong>{message.role}</strong>{usage && <span>{usage}</span>}</span>
+        <span className="message-label"><strong data-initial={message.role === 'assistant' ? (assistantName?.trim().charAt(0) || 'A').toUpperCase() : undefined}>
+          {message.role === 'assistant' && assistantName ? assistantName : message.role}</strong>{usage && <span>{usage}</span>}</span>
         <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
       </div>
       <MessageBody content={message.content} kind={message.role === 'assistant' ? 'assistant' : 'plain'} />
@@ -154,7 +161,8 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage }: { 
       )}
     </article>
   )
-}, (previous, next) => previous.usage === next.usage && renderedMessageEqual(previous.message, next.message))
+}, (previous, next) => previous.usage === next.usage && previous.assistantName === next.assistantName
+  && renderedMessageEqual(previous.message, next.message))
 
 /**
  * One durable reasoning row. Text that arrived with the row renders directly; otherwise it

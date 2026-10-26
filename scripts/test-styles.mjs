@@ -50,6 +50,7 @@ try {
   await page.route('**/*', route => route.abort())
   await page.setContent(`<style>${styles}</style><div class="app-shell">
     <header class="topbar"><div class="brand"><h1>Harness</h1><span>Workspace</span></div>
+      <button class="nav-menu-toggle" aria-expanded="false">Navigation: Chat</button>
       <nav class="primary-navigation">${Array.from({ length: 10 }, (_, i) => `<button>Navigation ${i}</button>`).join('')}</nav>
       <details class="system-status" open><summary><span class="health-dot ready"></span><strong>System ready</strong></summary>
         <dl class="status-list"><div><dt>Server</dt><dd>Ready</dd></div><div><dt>Database</dt><dd>Ready</dd></div></dl></details>
@@ -82,6 +83,14 @@ try {
   })
   for (const width of [320, 560, 760, 900, 1300]) {
     await page.setViewportSize({ width, height: 900 })
+    // Phones (<= 720px) collapse the navigation behind its menu button; wider layouts show it inline.
+    const phone = width <= 720
+    await check(`navigation is ${phone ? 'behind the menu button' : 'inline'} at ${width}px`, async () => {
+      const shown = await page.evaluate(() => [document.querySelector('.nav-menu-toggle'), document.querySelector('.primary-navigation')]
+        .map(element => getComputedStyle(element).display !== 'none'))
+      assert.deepEqual(shown, phone ? [true, false] : [false, true])
+    })
+    await page.evaluate(open => document.querySelector('.primary-navigation').classList.toggle('open', open), phone)
     // A resize can retain an already-focused element without a new focus scroll.
     // Exercise an actual fresh focus transition, as keyboard navigation does.
     await page.locator('.primary-navigation button').first().focus()
@@ -96,6 +105,7 @@ try {
       })
       assert.deepEqual(values, { left: true, right: true, summary: true })
     })
+    await page.evaluate(() => document.querySelector('.primary-navigation').classList.remove('open'))
   }
   await page.close()
 
@@ -261,13 +271,24 @@ try {
   })
   await focusPage.setViewportSize({ width: 390, height: 780 })
   await settle(focusPage)
-  await check('phone layout keeps rail lists visible, wraps action rows and names the status summary', async () => {
+  await check('phone layout shows one pane at a time with a reachable rail list, wraps action rows and names the status summary', async () => {
+    // WorkspaceFrame's data-pane and back control: the rail pane, then the content pane with its back control.
     const layout = await focusPage.evaluate(() => {
-      const form = document.querySelector('.https-settings'), list = document.querySelector('.help-navigation')
-      return { listHeight: list.getBoundingClientRect().height >= list.scrollHeight - 1 && list.scrollHeight > 40,
-        actionsFit: form.scrollWidth <= form.clientWidth + 1 }
+      const frame = document.querySelector('.workspace-frame'), form = document.querySelector('.https-settings')
+      const list = document.querySelector('.help-navigation'), content = document.querySelector('.workspace-content')
+      const paneSwitch = Object.assign(document.createElement('div'), { className: 'workspace-pane-switch', innerHTML: '<button type="button">Help topics</button>' })
+      frame.querySelector('.workspace-rail').after(paneSwitch)
+      const shown = element => getComputedStyle(element).display !== 'none' && element.getBoundingClientRect().height > 0
+      frame.dataset.pane = 'rail'
+      const listStyle = getComputedStyle(list), listBox = list.getBoundingClientRect()
+      const rail = { list: listBox.height > 40 && (listBox.height >= list.scrollHeight - 1 || ['auto', 'scroll'].includes(listStyle.overflowY)),
+        content: shown(content), back: shown(paneSwitch) }
+      frame.dataset.pane = 'content'
+      const detail = { rail: shown(frame.querySelector('.workspace-rail')), back: shown(paneSwitch), actionsFit: form.scrollWidth <= form.clientWidth + 1 }
+      paneSwitch.remove(); delete frame.dataset.pane
+      return { rail, detail }
     })
-    assert.deepEqual(layout, { listHeight: true, actionsFit: true })
+    assert.deepEqual(layout, { rail: { list: true, content: false, back: false }, detail: { rail: false, back: true, actionsFit: true } })
     assert.match(await focusPage.locator('.system-status > summary').ariaSnapshot(), /System ready/)
     assert.doesNotMatch(await focusPage.locator('.system-status > summary').ariaSnapshot(), /[▾▴]/)
     assert.doesNotMatch(await focusPage.locator('.wiki-breadcrumbs').ariaSnapshot(), /\//)
@@ -283,7 +304,7 @@ try {
       <div class="workspace-toolbar">${['Provider', 'Model', 'Thinking'].map(label => `<label class="conversation-selection-field"><span>${label}</span><select aria-label="${label}"><option>A long provider or model name</option></select></label>`).join('')}</div></header>
       <div class="messages">${'<article><p class="plain-message-body">Transcript message</p></article>'.repeat(30)}</div>
       <form class="message-form"><label for="message">New user message</label><textarea id="message"></textarea>
-        <div class="attachment-controls"><button type="button">Attach files</button><span>Up to 6 files, 25 MiB each, 150 MiB total.</span></div>
+        <div class="attachment-controls"><button type="button"><svg class="icon" aria-hidden="true" viewBox="0 0 24 24"></svg><span class="attach-label">Attach files</span></button><span>Up to 6 files, 25 MiB each, 150 MiB total.</span></div>
         <div class="queue-status"><span class="composer-status-text">Ready · Stored context unavailable</span><span class="provider-metrics-status">Latest provider call · TTFT 3.2 s</span></div>
         <div class="composer-actions"><label class="reasoning-expand-toggle"><input type="checkbox"> Expand Reasoning Blocks</label>
           <button class="manual-compaction" type="button">Clear Ctx</button><button class="manual-compaction" type="button">Compact</button><button class="message-submit" type="submit">Send</button></div>

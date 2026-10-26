@@ -1,4 +1,5 @@
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { Icon } from './icons.tsx'
 import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes } from './agentView.ts'
 import { api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
@@ -265,6 +266,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   return (
       <WorkspaceFrame
       labelledBy="agents-title"
+      railLabel="Agents"
       view="agents"
       rail={(
       <WorkspaceRail label="Agent directory">
@@ -287,7 +289,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
           }}
           type="button"
         >
-          <span className="rail-action-icon" aria-hidden="true">+</span>
+          <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
           <span><strong>Create agent</strong><small>Define a new assistant</small></span>
           <span className="row-arrow" aria-hidden="true">{createAgentOpen ? '−' : '›'}</span>
         </button>

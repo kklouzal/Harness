@@ -28,17 +28,19 @@ type ChatLiveTailProps = {
   maintenanceFailures: MaintenanceFailure[]
   /** Assistant-working status text, or null when the indicator is hidden. */
   providerActivity: string | null
+  /** The conversation's agent, which labels the streaming response; null shows the role. */
+  assistantName: string | null
 }
 
 /** Live activity rendered after the durable transcript. Each streaming delta
  * re-renders only this subtree, and only the bubble whose text changed. */
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, toolCallStarts, pendingCompaction,
-  completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, providerActivity,
+  completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, providerActivity, assistantName,
 }: ChatLiveTailProps) {
   return <>
     {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
-    {partialAssistant !== null && <PartialAssistant content={partialAssistant} />}
+    {partialAssistant !== null && <PartialAssistant assistantName={assistantName} content={partialAssistant} />}
     {toolCallStarts.length > 0 && (
       <ToolCallsStarted toolCalls={toolCallStarts} />
     )}
@@ -72,10 +74,10 @@ const PartialReasoning = memo(function PartialReasoning({ content, expand }: { c
   )
 })
 
-const PartialAssistant = memo(function PartialAssistant({ content }: { content: string }) {
+const PartialAssistant = memo(function PartialAssistant({ content, assistantName }: { content: string; assistantName: string | null }) {
   return (
     <article className="partial-assistant" aria-label="Assistant response in progress">
-      <div className="message-header"><strong>assistant</strong><span>responding…</span></div>
+      <div className="message-header"><strong data-initial={(assistantName?.trim().charAt(0) || 'A').toUpperCase()}>{assistantName ?? 'assistant'}</strong><span>responding…</span></div>
       <MessageBody content={content} kind="assistant" />
     </article>
   )

@@ -2544,6 +2544,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   return (
     active ? <WorkspaceFrame
       labelledBy="conversations-title"
+      railLabel="Conversations"
       view="chat"
       rail={<ConversationRail
         agents={agents}
@@ -2700,6 +2701,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             <ChatTranscript
               activeQuestionId={activeQuestionId}
               answerQuestion={stableAnswerQuestion}
+              assistantName={selectedAgent?.name ?? null}
               deferredQuestionIds={deferredQuestionIds}
               dismissQuestion={stableDismissQuestion}
               expandReasoningBlocks={expandReasoningBlocks}
@@ -2712,6 +2714,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               toolOutput={toolOutput}
             />
             <ChatLiveTail
+              assistantName={selectedAgent?.name ?? null}
               completedCompactionForActiveRun={completedCompactionForActiveRun}
               expandReasoningBlocks={expandReasoningBlocks}
               latestFailedCompaction={latestFailedCompaction}

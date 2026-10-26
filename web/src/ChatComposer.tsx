@@ -5,6 +5,7 @@ import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
 import { AttachmentInlineMedia, ConfirmButton, attachmentKindLabel, compactByteCount } from './AppPrimitives.tsx'
+import { Icon } from './icons.tsx'
 
 type ChatComposerProps = {
   selectedConversationId: string | null
@@ -121,7 +122,7 @@ export const ChatComposer = memo(function ChatComposer({
           onClick={() => attachmentInputRef.current?.click()}
           type="button"
         >
-          {uploadingAttachments ? 'Uploading…' : 'Attach files'}
+          <Icon name="paperclip" /><span className="attach-label">{uploadingAttachments ? 'Uploading…' : 'Attach files'}</span>
         </button>
         <span>Up to 6 files, 25 MiB each, 150 MiB total. Paste files into the message box to attach them.</span>
       </div>

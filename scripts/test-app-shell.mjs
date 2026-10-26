@@ -2224,13 +2224,23 @@ try {
       providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
     await page.goto(origin + '/#/channel-bindings')
     await check('phone Channel Bindings keeps binding rows scrollable and binding forms within the page', async () => {
+      // Phones show one pane: the detail first, the directory behind its back control.
       const rail = page.getByRole('complementary', { name: 'Binding directory', exact: true })
+      const showDirectory = () => page.getByRole('button', { name: 'Bindings', exact: true }).click()
+      await showDirectory()
       await rail.getByRole('button', { name: /^Overflow binding 5/ }).waitFor()
-      const dimensions = await rail.evaluate((element) => ({ height: element.clientHeight, scroll: element.scrollHeight, width: element.clientWidth }))
-      assert.ok(dimensions.height > 60 && dimensions.scroll > dimensions.height)
+      const list = rail.locator('.workspace-list[aria-label="Channel bindings"]')
+      // Every row stays reachable: the list either shows all rows or scrolls inside the directory pane.
+      const reach = await list.evaluate((element) => ({ height: element.clientHeight, scroll: element.scrollHeight,
+        scrolls: ['auto', 'scroll'].includes(getComputedStyle(element).overflowY) }))
+      assert.ok(reach.height > 60 && (reach.scroll <= reach.height + 1 || reach.scrolls), 'every binding row is reachable in the directory pane')
+      await rail.getByRole('button', { name: /^Overflow binding 5/ }).scrollIntoViewIfNeeded()
+      assert.ok(await rail.getByRole('button', { name: /^Overflow binding 5/ }).isVisible())
       await rail.getByRole('button', { name: /^Overflow binding 5/ }).click()
       assert.equal(new URL(page.url()).hash, '#/channel-bindings')
       await page.getByRole('button', { name: 'Edit Overflow binding 5', exact: true }).waitFor()
+      assert.equal(await rail.isVisible(), false, 'choosing a binding shows its detail pane')
+      await showDirectory()
       await rail.getByRole('button', { name: /^Voice room/ }).click()
       await page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
       assert.equal(await page.getByRole('checkbox', { name: 'Only respond when agent name is spoken', exact: true }).isChecked(), true)
@@ -2438,13 +2448,15 @@ try {
     await page.goto(origin)
     await check('phone Chat agent selector fits the rail and switches conversations', async () => {
       await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
+      // Phones open on the conversation; its back control reveals the conversation rail.
+      await page.getByRole('button', { name: 'Conversations', exact: true }).click()
       const bounds = await page.locator('.chat-agent-selector').evaluate((element) => {
         const rail = element.parentElement.getBoundingClientRect(), field = element.getBoundingClientRect()
-        return { railLeft: rail.left, railRight: rail.right, left: field.left, right: field.right, columns: getComputedStyle(element).gridColumn }
+        return { railLeft: rail.left, railRight: rail.right, left: field.left, right: field.right, width: field.width }
       })
-      assert.equal(bounds.columns, '1 / -1')
-      assert.ok(bounds.left >= bounds.railLeft && bounds.right <= bounds.railRight)
+      assert.ok(bounds.width > 0 && bounds.left >= bounds.railLeft && bounds.right <= bounds.railRight)
       await page.locator('#chat-agent').selectOption(agentB)
+      await page.getByRole('button', { name: 'Beta conversation', exact: true }).click()
       await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
       assert.equal(await page.locator('#chat-agent').inputValue(), agentB)
       if (process.env.HARNESS_TEST_SCREENSHOT_DIR) {

@@ -61,6 +61,7 @@ export function MemoryWikiPanel({
   return (
     <WorkspaceFrame
       labelledBy="memory-wiki-title"
+      railLabel="Wiki pages"
       view="memory-wiki"
       rail={(
         <WorkspaceRail className="memory-wiki-rail" labelledBy="memory-wiki-title">

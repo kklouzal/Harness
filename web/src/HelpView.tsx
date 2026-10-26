@@ -53,7 +53,7 @@ function HelpNavigation() {
 
 export function HelpView() {
   return (
-    <WorkspaceFrame labelledBy="help-title" view="help" rail={<HelpNavigation />}>
+    <WorkspaceFrame labelledBy="help-title" railLabel="Help topics" view="help" rail={<HelpNavigation />}>
       <WorkspaceContent label="Harness help">
         <WorkspaceHeader eyebrow="Provider compatibility" title="Run providers with full Harness support" titleId="help-content-title" meta="Use flags supported by the exact server build and parsers appropriate for the served model." />
         <WorkspaceBody as="article" className="help-content" labelledBy="help-content-title" scrollFocusable>

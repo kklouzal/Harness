@@ -1,4 +1,5 @@
 import { ChannelSettings, type ChannelSettingsView } from './ChannelsView.tsx'
+import { Icon } from './icons.tsx'
 import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
 import { SkillModeSettings } from './SkillModeSettings.tsx'
@@ -50,6 +51,7 @@ export function SettingsPanel({ active, bindingsActive, settings }: {
     >
       {(channelSettings) => bindingsActive ? <ChannelBindingsPanel channels={channelSettings} /> : active ? <WorkspaceFrame
         labelledBy="settings-title"
+        railLabel="Settings"
         view="settings"
         rail={<SettingsRail channelSettings={channelSettings} settings={settings} />}
       >
@@ -98,7 +100,7 @@ function SettingsRail({ settings, channelSettings }: { settings: SettingsControl
     </nav>
     {settingsRegistry === 'providers' ? <>
       <button className="rail-action" onClick={() => openProviderForm()} type="button">
-        <span className="rail-action-icon" aria-hidden="true">+</span>
+        <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
         <span><strong>Add provider</strong><small>Register a new connection</small></span>
         <span className="row-arrow" aria-hidden="true">›</span>
       </button>

@@ -5,6 +5,7 @@ import { CountBadge, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceH
 export function ChannelBindingsPanel({ channels }: { channels: ChannelSettingsView }) {
   return <WorkspaceFrame
     labelledBy="channel-bindings-workspace-title"
+    railLabel="Bindings"
     view="channel-bindings"
     rail={<WorkspaceRail label="Binding directory">
       <WorkspaceHeader

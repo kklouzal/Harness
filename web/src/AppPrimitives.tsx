@@ -14,6 +14,7 @@ import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import { ToolCallDetails } from './ToolCallDetails.tsx'
+import { Icon } from './icons.tsx'
 
 const noSubscription = () => () => {}
 
@@ -190,30 +191,67 @@ export function ConversationCompactionBubble({
   )
 }
 
+/**
+ * A view's rail beside its content. On phones (styles.css) only one pane is shown at a
+ * time: the content, with a back control naming the rail, until that control reveals the
+ * rail; choosing a rail item or submitting a rail form shows the content again. Wider
+ * layouts show both panes and ignore the pane state, which then never changes.
+ */
 export function WorkspaceFrame({
   view,
   labelledBy,
   className,
   rail,
+  railLabel,
   children,
 }: {
   view: WorkspaceViewId
   labelledBy: string
   className?: string
   rail: ReactNode
+  /** Names the rail on the phone back control, such as "Conversations". */
+  railLabel: string
   children: ReactNode
 }) {
+  const [pane, setPane] = useState<'rail' | 'content'>('content')
+  const back = useRef<HTMLButtonElement>(null)
+  const frame = useRef<HTMLElement>(null)
+  const showContent = (target: EventTarget) => {
+    if (pane !== 'rail' || !(target instanceof Element) || !target.closest(`.${workspaceClasses.rail}`)) return
+    setPane('content')
+    // The activated rail control is about to be hidden; keep focus in the shown pane.
+    window.requestAnimationFrame(() => back.current?.focus())
+  }
   return (
     <section
       aria-labelledby={labelledBy}
       className={className ? `${workspaceClasses.frame} ${className}` : workspaceClasses.frame}
+      data-pane={pane}
       data-view={view}
+      onClick={(event) => { if ((event.target as Element).closest?.(railSelectionSelector)) showContent(event.target) }}
+      onSubmit={(event) => showContent(event.target)}
+      ref={frame}
     >
       {rail}
+      <div className="workspace-pane-switch">
+        <button onClick={() => {
+          setPane('rail')
+          window.requestAnimationFrame(() => frame.current
+            ?.querySelector<HTMLElement>(`.${workspaceClasses.rail} [aria-current="true"], .${workspaceClasses.rail} button:not(:disabled)`)?.focus())
+        }} ref={back} type="button">
+          <Icon name="back" /><span>{railLabel}</span>
+        </button>
+      </div>
       {children}
     </section>
   )
 }
+
+/** Rail controls that open an item in the content pane (rather than acting within the rail). */
+const railSelectionSelector = [
+  `.${workspaceClasses.row}`, '.provider-card-select', '.wiki-topic-page button', '.settings-navigation button',
+  '.rail-action:not([aria-expanded])',
+].join(', ')
 
 function workspaceClassName(base: string, className?: string): string {
   return className ? `${base} ${className}` : base

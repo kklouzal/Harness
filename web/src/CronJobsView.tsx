@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Icon } from './icons.tsx'
 import { AcknowledgedResponseError, jsonRequest, type ApiResponseAcknowledgement } from './appApi.ts'
 import {
   CRON_MAXIMUM_DURATION_SECONDS,
@@ -606,6 +607,7 @@ export function CronJobsView({
   return (
     <WorkspaceFrame
       labelledBy="cron-title"
+      railLabel="Cron jobs"
       view="cron"
       rail={(
       <WorkspaceRail label="Cron jobs">
@@ -616,7 +618,7 @@ export function CronJobsView({
           titleId="cron-title"
         />
         <button aria-describedby={agent && eligibleProviders.length === 0 ? 'cron-provider-required' : undefined} className="rail-action" disabled={!agent || eligibleProviders.length === 0} onClick={openCreate} type="button">
-          <span className="rail-action-icon" aria-hidden="true">+</span>
+          <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
           <span><strong>Add cron job</strong><small>Schedule an agent prompt</small></span>
           <span className="row-arrow" aria-hidden="true">›</span>
         </button>

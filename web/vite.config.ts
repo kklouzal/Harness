@@ -4,6 +4,9 @@ import react from '@vitejs/plugin-react'
 export default defineConfig({
   plugins: [react()],
   build: {
+    // The CSP (deploy/nginx-security-headers.conf) admits only same-origin images and fonts,
+    // so no asset may be inlined as a data: URI.
+    assetsInlineLimit: 0,
     rolldownOptions: {
       output: {
         codeSplitting: {

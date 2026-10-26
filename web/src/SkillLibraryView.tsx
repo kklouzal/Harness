@@ -109,7 +109,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
     return () => { current.current?.abort(); current.current = null }
   }, [load, perform])
 
-  return <WorkspaceFrame labelledBy="skill-library-title" view="skill-library" rail={
+  return <WorkspaceFrame labelledBy="skill-library-title" railLabel="Library controls" view="skill-library" rail={
     <WorkspaceRail label="Skill Library controls">
       <WorkspaceHeader eyebrow="Shared across your agents" title="Skill Library" titleId="skill-library-title" />
       <WorkspaceBody>

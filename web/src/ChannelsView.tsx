@@ -1,4 +1,5 @@
 import { FormEvent, ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
+import { Icon } from './icons.tsx'
 import { AcknowledgedResponseError, createRequestId, jsonRequest } from './appApi.ts'
 import {
   accountAuthenticationReady,
@@ -967,7 +968,7 @@ export function ChannelSettings({
   const accountRail = <>
     {!bindingsActive && <>
     <button aria-controls="channel-account-panel" aria-expanded={showAccountForm} className="rail-action" disabled={plugins.length === 0 || mutation} id="channel-account-toggle" onClick={toggleAccountForm} type="button">
-      <span className="rail-action-icon" aria-hidden="true">+</span>
+      <span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add account</strong><small>Connect an adapter identity</small></span>
       <span className="row-arrow" aria-hidden="true">{showAccountForm ? '−' : '›'}</span>
     </button>
@@ -1044,7 +1045,7 @@ export function ChannelSettings({
   })
   const bindingRail = <>
     <button aria-label="Add binding" className="rail-action" disabled={mutation || accounts.length === 0 || agents.length === 0}
-      onClick={openNewBinding} type="button"><span className="rail-action-icon" aria-hidden="true">+</span>
+      onClick={openNewBinding} type="button"><span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add binding</strong><small>Connect a channel to an agent</small></span></button>
     <div className="binding-directory-search"><label htmlFor="binding-search">Find a binding</label>
       <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, account, agent or channel" /></div>
