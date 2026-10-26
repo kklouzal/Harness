@@ -20,7 +20,12 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var f = await RewindHistory.CreateAsync("rewind-admission");
         try
         {
-            await f.ExecuteAsync("INSERT INTO goal_ledgers(scope_id) VALUES(@scope);");
+            const string establishedLedger = "SELECT count(*) FROM goal_ledgers WHERE scope_id=@scope AND (initialized OR semantic_revision<>0)";
+            await f.ExecuteAsync("""
+                INSERT INTO goal_ledgers(scope_id,semantic_revision,initialized) VALUES(@scope,7,TRUE)
+                ON CONFLICT (scope_id) DO UPDATE SET semantic_revision=7, initialized=TRUE;
+                """);
+            Assert.Equal(1L, await f.ScalarAsync(establishedLedger));
             var before = await f.EpochsAsync();
             var rewinds = new FakeRewinds(new(Guid.NewGuid(), f.R1, 2));
             var outcome = await f.Admission(rewinds).AdmitAsync(f.Owner, f.Conversation, "NEW TURN after the rewind",
@@ -36,7 +41,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.Equal(DBNull.Value, await f.ScalarAsync("SELECT transcript_hidden_by FROM messages WHERE id=@runless_visible"));
             Assert.Equal(DBNull.Value, await f.ScalarAsync($"SELECT transcript_hidden_by FROM runs WHERE id='{outcome.RunId:D}'"));
             Assert.Equal(DBNull.Value, await f.ScalarAsync("SELECT provider_continuation_id FROM execution_scopes WHERE id=@scope"));
-            Assert.Equal(0L, await f.ScalarAsync("SELECT count(*) FROM goal_ledgers WHERE scope_id=@scope"));
+            // The established ledger is gone; the new turn's input may only mark a fresh one dirty.
+            Assert.Equal(0L, await f.ScalarAsync(establishedLedger));
             var after = await f.EpochsAsync();
             Assert.Equal(before.Evidence + 1, after.Evidence);
             Assert.Equal(before.Autonomous + 1, after.Autonomous);
@@ -132,7 +138,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             await new GoalLedgerStore(f.Configuration).FailAsync(goals, f.Owner, f.Conversation, "Rewind reader fixture", f.Token);
 
             // Memory recall over past messages (lexical recall and direct retrieval).
-            var memory = new MemoryStore(f.Configuration, registry, new ProviderAdapterCatalog([]));
+            var memory = new MemoryStore(f.Configuration, registry, adapters);
             Assert.Empty(await memory.SearchLexicalAsync(f.Owner, f.Agent, "HIDDEN", 20, f.Token));
             Assert.Contains(await memory.SearchLexicalAsync(f.Owner, f.Agent, "RUNLESS", 20, f.Token),
                 item => item.Content.StartsWith("RUNLESS VISIBLE", StringComparison.Ordinal));
@@ -367,11 +373,33 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         }
     }
 
-    private sealed class RewindChatDescriptor(string type) : IProviderPlugin
+    // Admission checks only the provider's advertised chat support; nothing is executed.
+    private sealed class RewindChatDescriptor(string type) : IProviderPlugin, IProviderChatCapability, IProviderTurnExecutor,
+        IProviderPromptMetricsCapability, IProviderModelCatalogCapability, IProviderDeferredToolExecutionCapability
     {
+        public string ProviderType => type;
+        public IProviderTurnExecutor TurnExecutor => this;
         public ProviderPluginDescriptor Descriptor { get; } = new(type, "Rewind chat",
             ProviderCapabilities.Chat | ProviderCapabilities.Tools | ProviderCapabilities.ModelCatalog
-            | ProviderCapabilities.PromptMetrics, []);
+            | ProviderCapabilities.PromptMetrics | ProviderCapabilities.DeferredToolExecution, []);
+
+        public Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+            throw new NotSupportedException();
+
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice toolChoice, CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
+
+        public Task<IReadOnlyList<ProviderModel>> ListModelsAsync(ProviderConfig provider,
+            CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
     // History (oldest first): a visible run-less request; R1 = user, answer, tool group G1

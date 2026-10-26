@@ -34,6 +34,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
                     providerTurnExecutor: executor,
                     providerPromptMetrics: native ? null : new RuntimeStatusPromptMetrics(),
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50),
                     providerCapabilities: native
                         ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
                         : ProviderCapabilities.DeferredToolExecution);
