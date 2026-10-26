@@ -10,7 +10,12 @@ export function ViewLoading({ label }: { label: string }) {
   )
 }
 
-type BoundaryProps = { label: string; children: ReactNode }
+type BoundaryProps = {
+  label: string
+  children: ReactNode
+  /** Places the loading and failure states where the view would be (a rail or inspector slot). */
+  wrap?: ((content: ReactNode) => ReactNode) | undefined
+}
 
 /**
  * Contains a code-split view's load or render failure to that view. A chunk can
@@ -30,21 +35,23 @@ class ViewErrorBoundary extends Component<BoundaryProps, { failed: boolean }> {
 
   override render(): ReactNode {
     if (!this.state.failed) return this.props.children
-    return (
+    const failure = (
       <div className={workspaceClasses.empty} role="alert">
         <h2>{this.props.label} is unavailable</h2>
         <p className="muted">This view could not be loaded. Reload Harness to try again.</p>
         <button onClick={() => window.location.reload()} type="button">Reload Harness</button>
       </div>
     )
+    return this.props.wrap ? this.props.wrap(failure) : failure
   }
 }
 
 /** Suspense plus failure containment for one lazily loaded workspace view. */
-export function LazyView({ label, children }: BoundaryProps) {
+export function LazyView({ label, children, wrap }: BoundaryProps) {
+  const loading = <ViewLoading label={label} />
   return (
-    <ViewErrorBoundary label={label}>
-      <Suspense fallback={<ViewLoading label={label} />}>{children}</Suspense>
+    <ViewErrorBoundary label={label} wrap={wrap}>
+      <Suspense fallback={wrap ? wrap(loading) : loading}>{children}</Suspense>
     </ViewErrorBoundary>
   )
 }

@@ -175,7 +175,7 @@ try {
     preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
   browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
-  const lazyChunk = /\/assets\/(xterm|SettingsPanel|CronJobsView|HelpView|SkillLibraryView|MemoryWikiPanel|SkillModeSettings)-/
+  const lazyChunk = /\/assets\/(xterm|SettingsPanel|CronJobsView|HelpView|SkillLibraryView|MemoryWikiPanel|SkillModeSettings|CodingViews)-/
   const indexHtml = await fs.readFile(path.join(output, 'index.html'), 'utf8')
   const bindingsOnly = process.env.HARNESS_TEST_SHELL_SCOPE === 'bindings'
 
@@ -774,7 +774,9 @@ try {
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/conversations`)).length, betaLists)
       assert.equal(requested(new RegExp(`/api/conversations/${alpha}/messages`)).length, alphaReads)
       const selector = page.locator('.chat-agent-selector')
-      assert.equal(await selector.evaluate((element) => element.previousElementSibling?.querySelector('h2')?.textContent), 'Conversations')
+      // The rail header, then the Conversation/Coding switch, then the agent selector.
+      assert.deepEqual(await selector.evaluate((element) => [element.previousElementSibling?.className,
+        element.previousElementSibling?.previousElementSibling?.querySelector('h2')?.textContent]), ['chat-mode-bar', 'Conversations'])
       await page.getByRole('combobox', { name: 'Agent', exact: true }).selectOption(agentB)
       await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
       await page.locator('[data-transcript-key]').first().waitFor()

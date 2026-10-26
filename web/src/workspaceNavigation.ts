@@ -4,6 +4,8 @@ export const WORKSPACE_NAVIGATION_KEY = 'harness.workspace-navigation.v1'
 
 export type SettingsSectionId = 'connections' | 'channels' | 'runtime' | 'storage' | 'web-search' | 'rules' | 'commands'
 export type SettingsRegistryId = 'providers' | 'channels'
+/** The Chat page's rail: ordinary conversations, or coding projects and their conversations. */
+export type ChatMode = 'conversation' | 'coding'
 
 export type WorkspaceNavigation = {
   view: WorkspaceViewId
@@ -12,6 +14,7 @@ export type WorkspaceNavigation = {
   settingsSection: SettingsSectionId
   settingsRegistry: SettingsRegistryId
   wikiPageId: string | null
+  chatMode: ChatMode
 }
 
 type StorageReader = Pick<Storage, 'getItem'>
@@ -19,6 +22,7 @@ type StorageWriter = Pick<Storage, 'setItem'>
 
 const settingsSections: readonly SettingsSectionId[] = ['connections', 'channels', 'runtime', 'storage', 'web-search', 'rules', 'commands']
 const settingsRegistries: readonly SettingsRegistryId[] = ['providers', 'channels']
+const chatModes: readonly ChatMode[] = ['conversation', 'coding']
 
 function optionalId(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
@@ -34,6 +38,8 @@ export function readWorkspaceNavigation(storage: StorageReader): WorkspaceNaviga
     if (typeof record.view !== 'string' || !workspaceViewIds.includes(record.view as WorkspaceViewId)) return null
     if (typeof record.settingsSection !== 'string' || !settingsSections.includes(record.settingsSection as SettingsSectionId)) return null
     if (typeof record.settingsRegistry !== 'string' || !settingsRegistries.includes(record.settingsRegistry as SettingsRegistryId)) return null
+    // Snapshots written before the Coding mode existed have no chatMode; they were Conversation mode.
+    if (record.chatMode !== undefined && (typeof record.chatMode !== 'string' || !chatModes.includes(record.chatMode as ChatMode))) return null
     return {
       view: record.view as WorkspaceViewId,
       agentId: optionalId(record.agentId),
@@ -41,6 +47,7 @@ export function readWorkspaceNavigation(storage: StorageReader): WorkspaceNaviga
       settingsSection: record.settingsSection as SettingsSectionId,
       settingsRegistry: record.settingsRegistry as SettingsRegistryId,
       wikiPageId: optionalId(record.wikiPageId),
+      chatMode: (record.chatMode as ChatMode | undefined) ?? 'conversation',
     }
   } catch {
     return null

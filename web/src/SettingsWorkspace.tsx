@@ -128,7 +128,11 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
 export type SettingsWorkspaceHandle = {
   /** Reload runtime, HTTPS and storage status when the Settings view is opened. */
   open(): void
+  /** Show Settings → Rules limited to the global rules and one project's rules. */
+  openProjectRules(project: RulesProjectFilter): void
 }
+
+export type RulesProjectFilter = { id: string; name: string }
 
 type SettingsWorkspaceProps = {
   /** Whether the Settings view is shown. Hidden, the owner keeps provider drafts
@@ -171,7 +175,8 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
     void settings.loadHttpsAutomation()
     void settings.loadStorageStatus()
   })
-  useImperativeHandle(props.ref, () => ({ open }), [open])
+  const openProjectRules = useStableCallback((project: RulesProjectFilter) => settings.openProjectRules(project))
+  useImperativeHandle(props.ref, () => ({ open, openProjectRules }), [open, openProjectRules])
   useEffect(() => {
     // A direct/restored Settings route has no navigation click to call open().
     // Normal navigation already initializes synchronously through that handle.
@@ -199,6 +204,7 @@ function useSettingsController({
     selectedAgentIdRef, setConversations, setContextEstimate, setProviderStatus, setRuntimeSettings,
     acknowledgeContextControlChange, openChannelConversation,
   } = controls
+  const [rulesProjectFilter, setRulesProjectFilter] = useState<RulesProjectFilter | null>(null)
   const [settingsTokens, setSettingsTokens] = useState('')
   const [settingsPercentage, setSettingsPercentage] = useState('')
   const [settingsForegroundExecSeconds, setSettingsForegroundExecSeconds] = useState('')
@@ -1012,7 +1018,13 @@ function useSettingsController({
     setRegistryStatusRefreshRevision((current) => current + 1)
   }
 
+  function openProjectRules(project: RulesProjectFilter) {
+    openSettingsSection('rules')
+    setRulesProjectFilter(project)
+  }
+
   function openSettingsSection(section: SettingsSection) {
+    setRulesProjectFilter(null)
     providerEditorGenerationRef.current += 1
     providerFormReturnFocusRef.current = null
     registryStatusAbortRef.current?.abort()
@@ -1041,6 +1053,9 @@ function useSettingsController({
   }
 
   return {
+    rulesProjectFilter,
+    clearRulesProjectFilter: () => setRulesProjectFilter(null),
+    openProjectRules,
     loadRuntimeSettings,
     loadStorageStatus,
     acknowledgeContextControlChange,

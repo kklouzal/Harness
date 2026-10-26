@@ -1,4 +1,4 @@
-import { memo, type FormEvent } from 'react'
+import { memo, type FormEvent, type ReactNode } from 'react'
 import type { Agent, Conversation } from './appTypes.ts'
 import type { PendingUserQuestion } from './notifications.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
@@ -36,6 +36,8 @@ type ConversationRailProps = {
   selectAgent: (agentId: string) => void
   selectView: (view: WorkspaceViewId) => void
   openChannelConversation: (agentId: string, conversationId: string) => void
+  /** The Chat page's Conversation/Coding switch. */
+  modeSwitch: ReactNode
 }
 
 /** Conversation directory and per-conversation controls. Memoized so transcript
@@ -47,7 +49,7 @@ export const ConversationRail = memo(function ConversationRail({
   conversationDeletionArmed, conversationDeletionAriaLabel, conversationTitle, newConversationAgentId,
   creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
   setNewConversationAgentId, updateConversation, createConversation, confirmConversationDeletion,
-  selectConversation, selectAgent, selectView, openChannelConversation,
+  selectConversation, selectAgent, selectView, openChannelConversation, modeSwitch,
 }: ConversationRailProps) {
   return (
     <WorkspaceRail labelledBy="conversations-title">
@@ -56,6 +58,7 @@ export const ConversationRail = memo(function ConversationRail({
         title="Conversations"
         titleId="conversations-title"
       />
+      {modeSwitch}
       <div className="chat-agent-selector">
         <label htmlFor="chat-agent">Agent</label>
         <select
@@ -117,31 +120,19 @@ export const ConversationRail = memo(function ConversationRail({
               </button>
             ))}
           </div>
-          {selectedConversation && (
-            <details className="conversation-controls">
-              <summary>Manage selected</summary>
-              <form className="edit-form" onSubmit={updateConversation}>
-                <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
-                <div className="form-actions">
-                  <button disabled={selectedConversationMutating || selectedAgentMutating} type="submit">
-                    {savingConversationId === selectedConversation.id ? 'Saving…' : 'Save title'}
-                  </button>
-                  {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
-                </div>
-                <button
-                  aria-label={conversationDeletionAriaLabel}
-                  className="danger-button"
-                  disabled={!conversationDeletionAllowed}
-                  onClick={confirmConversationDeletion}
-                  type="button"
-                >
-                  {deletingConversationId === selectedConversation.id
-                    ? 'Deleting…'
-                    : conversationDeletionArmed ? 'Confirm' : 'Delete conversation'}
-                </button>
-              </form>
-            </details>
-          )}
+          {selectedConversation && <ConversationManageControls
+            conversationDeletionAllowed={conversationDeletionAllowed}
+            conversationDeletionAriaLabel={conversationDeletionAriaLabel}
+            conversationDeletionArmed={conversationDeletionArmed}
+            conversationEditStatus={conversationEditStatus}
+            deleting={deletingConversationId === selectedConversation.id}
+            editConversationTitle={editConversationTitle}
+            confirmConversationDeletion={confirmConversationDeletion}
+            saveDisabled={selectedConversationMutating || selectedAgentMutating}
+            saving={savingConversationId === selectedConversation.id}
+            setEditConversationTitle={setEditConversationTitle}
+            updateConversation={updateConversation}
+          />}
           <details className="conversation-controls">
             <summary>New conversation</summary>
             <form className="create-form" onSubmit={createConversation}>
@@ -162,3 +153,47 @@ export const ConversationRail = memo(function ConversationRail({
     </WorkspaceRail>
   )
 })
+
+/** Rename and delete for the selected conversation; shared by the conversation and project rails. */
+export function ConversationManageControls({
+  editConversationTitle, conversationEditStatus, saving, deleting, saveDisabled, conversationDeletionAllowed,
+  conversationDeletionArmed, conversationDeletionAriaLabel, setEditConversationTitle, updateConversation, confirmConversationDeletion,
+}: {
+  editConversationTitle: string
+  conversationEditStatus: string | null
+  saving: boolean
+  deleting: boolean
+  saveDisabled: boolean
+  conversationDeletionAllowed: boolean
+  conversationDeletionArmed: boolean
+  conversationDeletionAriaLabel: string | undefined
+  setEditConversationTitle: (value: string) => void
+  updateConversation: (event: FormEvent) => void
+  confirmConversationDeletion: () => void
+}) {
+  return (
+    <details className="conversation-controls">
+      <summary>Manage selected</summary>
+      <form className="edit-form" onSubmit={updateConversation}>
+        <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
+        <div className="form-actions">
+          <button disabled={saveDisabled} type="submit">
+            {saving ? 'Saving…' : 'Save title'}
+          </button>
+          {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
+        </div>
+        <button
+          aria-label={conversationDeletionAriaLabel}
+          className="danger-button"
+          disabled={!conversationDeletionAllowed}
+          onClick={confirmConversationDeletion}
+          type="button"
+        >
+          {deleting
+            ? 'Deleting…'
+            : conversationDeletionArmed ? 'Confirm' : 'Delete conversation'}
+        </button>
+      </form>
+    </details>
+  )
+}

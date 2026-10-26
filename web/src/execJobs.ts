@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from 'react'
+import { createElement, Fragment, type ReactNode } from 'react'
 import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
 import type { ExecJob, ExecJobStatus, InteractiveSession } from './appTypes.ts'
 import { decodeExecJobScheduling, execJobReadiness } from './execJobScheduling.ts'
@@ -146,28 +146,9 @@ type RuntimeInspectorProps = {
   notice?: string | null
 }
 
-export function RuntimeInspector({
-  open,
-  conversationId,
-  jobs,
-  interactiveSessions,
-  selectedJobId,
-  detail,
-  detailLoading,
-  error,
-  cancellingJobId,
-  onToggle,
-  onSelect,
-  onCancel,
-  onSettle,
-  notice,
-}: RuntimeInspectorProps) {
-  const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
-  const duration = selectedJob ? formatDuration(selectedJob) : null
-  const stdoutPath = safeExecJobRelativePath(selectedJob?.stdoutPath ?? null)
-  const stderrPath = safeExecJobRelativePath(selectedJob?.stderrPath ?? null)
+export function RuntimeInspector(props: RuntimeInspectorProps) {
+  const { open, jobs, interactiveSessions, onToggle } = props
   const activityCount = jobs.length + interactiveSessions.length
-  const activeInteractiveSessions = interactiveSessions.filter((session) => session.status === 'running').length
   return createElement('aside', {
     'aria-label': 'Runtime activity',
     className: `jobs-inspector${open ? ' open' : ' collapsed'}`,
@@ -186,7 +167,32 @@ export function RuntimeInspector({
       type: 'button',
     }, open ? '›' : createElement('span', null, 'Runtime ', createElement('b', null, activityCount))),
   ),
-  open && createElement('div', { className: 'jobs-inspector-body' },
+  open && createElement('div', { className: 'jobs-inspector-body' }, createElement(RuntimeInspectorBody, props)),
+  )
+}
+
+/** The Runtime panel's content: interactive terminals, background jobs and the selected job.
+ * Also the Runtime pane of the coding inspector. */
+export function RuntimeInspectorBody({
+  conversationId,
+  jobs,
+  interactiveSessions,
+  selectedJobId,
+  detail,
+  detailLoading,
+  error,
+  cancellingJobId,
+  onSelect,
+  onCancel,
+  onSettle,
+  notice,
+}: Omit<RuntimeInspectorProps, 'open' | 'onToggle'>) {
+  const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
+  const duration = selectedJob ? formatDuration(selectedJob) : null
+  const stdoutPath = safeExecJobRelativePath(selectedJob?.stdoutPath ?? null)
+  const stderrPath = safeExecJobRelativePath(selectedJob?.stderrPath ?? null)
+  const activeInteractiveSessions = interactiveSessions.filter((session) => session.status === 'running').length
+  return createElement(Fragment, null,
     error && createElement('p', { className: 'job-inspector-error', role: 'alert' }, error),
     notice && createElement('p', { className: 'job-inspector-error', role: 'status' }, notice),
     createElement('section', { 'aria-labelledby': 'interactive-sessions-heading', className: 'runtime-section' },
@@ -297,5 +303,5 @@ export function RuntimeInspector({
       ],
     ),
     ),
-  ))
+  )
 }

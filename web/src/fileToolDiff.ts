@@ -9,7 +9,8 @@ export type FileDiffLine = {
 export type FileDiff = { lines: FileDiffLine[]; added: number; removed: number; truncated: boolean }
 
 const DIFF_TOOLS = new Set(['file_edit', 'file_create'])
-const HUNK = /^@@ -(\d+),(\d+) \+(\d+),(\d+) @@/
+// A count is omitted when it is 1 (git's form); file tool diffs always carry both.
+const HUNK = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/
 
 /**
  * The `diff` of a file_edit or replacing file_create result (hunks-only unified text plus
@@ -26,10 +27,11 @@ export function fileToolDiff(toolName: string | null, resultJson: string): FileD
   const { unified, added, removed, truncated } = diff as Record<string, unknown>
   if (typeof unified !== 'string' || !Number.isInteger(added) || !Number.isInteger(removed)
     || typeof truncated !== 'boolean') return null
-  return { lines: parseUnified(unified), added: added as number, removed: removed as number, truncated }
+  return { lines: parseUnifiedHunks(unified), added: added as number, removed: removed as number, truncated }
 }
 
-function parseUnified(unified: string): FileDiffLine[] {
+/** Rows of unified hunks (from the first `@@` line on); anything else becomes a note row. */
+export function parseUnifiedHunks(unified: string): FileDiffLine[] {
   const rows = unified.split('\n')
   if (rows.at(-1) === '') rows.pop()
   const lines: FileDiffLine[] = []

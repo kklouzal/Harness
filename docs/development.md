@@ -168,6 +168,7 @@ npm --prefix web run test:provider-telemetry
 npm --prefix web run test:live-snapshots
 npm --prefix web run test:agent-editor
 npm --prefix web run test:editor-writes
+npm --prefix web run test:coding
 ```
 
 These use the project’s UI smoke harnesses; they do not install browsers automatically or certify a real model’s visual understanding. The native `src/Harness.BrowserRuntime` npm dependencies must also be installed from its own lockfile (`npm --prefix src/Harness.BrowserRuntime ci`); `web` dependency installation alone does not populate that directory. Set `HARNESS_TEST_CHROMIUM_EXECUTABLE` only to an installed compatible executable when needed. Test the relevant live provider’s schema/tokenization/tool/media boundary separately without unbounded exploratory calls or production mutations.
