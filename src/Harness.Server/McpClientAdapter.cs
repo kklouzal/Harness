@@ -170,14 +170,49 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
                 .ToArray();
         }
 
+        // Sent through the client's request path (MRTR retries and x-mcp-header mirroring stay the
+        // SDK's) with a Harness request ID, so a cancelled call on a legacy session can be named in
+        // notifications/cancelled: the SDK only closes the Streamable HTTP response stream there.
         public async Task<McpCallResult> CallToolAsync(string name, JsonElement arguments, IProgress<McpProgress>? progress,
             CancellationToken token)
         {
-            var values = new Dictionary<string, object?>(StringComparer.Ordinal);
-            foreach (var property in arguments.EnumerateObject()) values[property.Name] = property.Value.Clone();
-            var result = await Client.CallToolAsync(name, values,
-                progress is null ? null : new Progress(progress), cancellationToken: token);
+            var id = new RequestId("harness-" + Guid.NewGuid().ToString("N"));
+            var progressToken = Guid.NewGuid().ToString("N");
+            var parameters = new JsonObject { ["name"] = name, ["arguments"] = JsonNode.Parse(arguments.GetRawText()) };
+            if (progress is not null) parameters["_meta"] = new JsonObject { ["progressToken"] = progressToken };
+            await using var listener = progress is null ? null : Client.RegisterNotificationHandler(
+                NotificationMethods.ProgressNotification, (notification, _) =>
+                {
+                    if (notification.Params?.Deserialize<ProgressNotificationParams>(McpJsonUtilities.DefaultOptions) is { } update
+                        && update.ProgressToken.ToString() == progressToken)
+                        progress.Report(new(update.Progress.Progress, update.Progress.Total, update.Progress.Message));
+                    return default;
+                });
+            using var cancellation = Client.NegotiatedProtocolVersion == "2026-07-28"
+                ? default : token.Register(() => _ = SendCancelledAsync(id));
+            var response = await Client.SendRequestAsync(
+                new JsonRpcRequest { Id = id, Method = RequestMethods.ToolsCall, Params = parameters }, token);
+            var result = response.Result?.Deserialize<CallToolResult>(McpJsonUtilities.DefaultOptions)
+                ?? throw new McpProtocolException("The MCP server returned an empty tools/call result.", McpErrorCode.InternalError);
             return new(result.Content.Select(Map).ToArray(), result.StructuredContent, result.IsError == true);
+        }
+
+        private async Task SendCancelledAsync(RequestId id)
+        {
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await Client.SendMessageAsync(new JsonRpcNotification
+                {
+                    Method = NotificationMethods.CancelledNotification,
+                    Params = JsonSerializer.SerializeToNode(new CancelledNotificationParams { RequestId = id, Reason = "Cancelled by Harness." },
+                        McpJsonUtilities.DefaultOptions)
+                }, timeout.Token);
+            }
+            catch (Exception)
+            {
+                // Best effort: the server may already have finished or the connection may be gone.
+            }
         }
 
         private static McpContentItem Map(ContentBlock block) => block switch
@@ -209,9 +244,5 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
             }
         }
 
-        private sealed class Progress(IProgress<McpProgress> target) : IProgress<ProgressNotificationValue>
-        {
-            public void Report(ProgressNotificationValue value) => target.Report(new(value.Progress, value.Total, value.Message));
-        }
     }
 }
