@@ -205,7 +205,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             await Assert.ThrowsAsync<PostgresException>(() => local.ExecuteNonQueryAsync(Token));
         }
         var remote = await harness.Get<CodingStore>().ListAsync(Token);
-        Assert.Contains(remote, item => item.ProjectId == id && item.Settings.Export == "/exports/code");
+        Assert.Contains(remote, item => item.ProjectId == id && item.Settings?.Export == "/exports/code");
 
         using var storage = await harness.Client.GetAsync($"/api/projects/{id}/storage", Token);
         Assert.Equal(HttpStatusCode.OK, storage.StatusCode);
