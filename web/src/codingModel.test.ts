@@ -3,7 +3,7 @@ import test from 'node:test'
 import type { CodingCheckpoint, PendingRewindView, PullRequest, StorageReport } from './codingApi.ts'
 import {
   branchStatusPresentation, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, checksPresentation, diffBlocks, effectiveMode,
-  gitConfigFacts, groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary,
+  gitConfigFacts, groupCheckpoints, modeSwitchBusyText, modeSwitchReducer, observeStorage, orderEntries, pullRequestPresentation, rewindSummary, treeWait,
   storageSourceLabel, storageUsage,
   type ModeSwitch,
 } from './codingModel.ts'
@@ -164,4 +164,20 @@ test('storage observations: refusals mark offline at once, and only a return to 
   assert.equal(observeStorage(back, { type: 'location', location: { state: 'online', reason: null, checkedAt: null } }).recoveries, 1)
   // The first read of a share is not a recovery.
   assert.equal(observeStorage(undefined, { type: 'location', location: { state: 'online', reason: null, checkedAt: null } }).recoveries, 0)
+})
+
+test('tree reads wait for the project and, on a share, for its first storage read; an offline share is never read', () => {
+  const online = { type: 'location', location: { state: 'online', reason: null, checkedAt: null } } as const
+  const checking = observeStorage(undefined, { type: 'checking' })
+  assert.equal(checking.settled, false, 'a read in flight says nothing about the share yet')
+  assert.equal(treeWait(null, null), 'project', 'the project list has not said where the project lives')
+  assert.equal(treeWait(false, null), null, 'the workspace disk is always readable')
+  assert.equal(treeWait(true, null), 'share')
+  assert.equal(treeWait(true, checking), 'share')
+  assert.equal(treeWait(true, observeStorage(checking, online)), null)
+  assert.equal(treeWait(true, observeStorage(undefined, { type: 'location', location: { state: 'unknown', reason: null, checkedAt: null } })), null,
+    'a share the server has not probed yet is left to its own gate')
+  assert.equal(treeWait(true, observeStorage(undefined, { type: 'refused', message: 'offline' })), 'offline')
+  assert.equal(treeWait(true, observeStorage(checking, { type: 'read_failed', message: 'Network down.' })), null,
+    'a failed storage read leaves the decision to the tree routes, whose 503 marks the share offline')
 })

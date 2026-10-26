@@ -172,7 +172,7 @@ import { ConversationManageControls, ConversationRail } from './ConversationRail
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 import type { ChatMode } from './workspaceNavigation.ts'
 import { codingPaths, decodeCodingSnapshot, type InvariantViolation, type CodingCheckpoint, type CodingConversation, type CodingConversationCreated, type CodingProject, type CodingSnapshot } from './codingApi.ts'
-import { rewindSummary } from './codingModel.ts'
+import { rewindSummary, treeWait } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, useCodingConversation, useCodingProjects } from './codingHooks.ts'
 import type { ProjectSettingsTab } from './CodingBar.tsx'
 import type { CodingInspectorTab } from './CodingInspector.tsx'
@@ -546,6 +546,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // kept current by refusals and the hook's bounded polling while it is not online.
   const codingStorageRemote = codingProject !== null && codingProject.storageKind !== 'local'
   const codingStorage = selectedCodingProjectId && codingStorageRemote ? codingProjects.storage[selectedCodingProjectId] ?? null : null
+  // Tree reads (diffs, files, the branch state) wait until the project is listed and, on a share, until its state was read.
+  const codingProjectsStatus = codingProjects.projects?.status ?? 'loading'
+  const codingTreeWait = selectedCoding
+    ? treeWait(codingProjectsStatus === 'loaded' ? codingStorageRemote : codingProjectsStatus === 'failed' ? false : null, codingStorage)
+    : null
   const { checkStorage, reportStorageFailure } = codingProjects
   const reportCodingStorage = useStableCallback((failure: unknown) =>
     selectedCodingProjectId !== null && reportStorageFailure(selectedCodingProjectId, failure))
@@ -565,6 +570,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     upstream: codingUpstream?.status === 'loaded' ? codingUpstream.value : null,
     storageRecoveries: codingStorage?.recoveries ?? 0,
     storage: { report: reportCodingStorage, suspect: suspectCodingStorage },
+    treeReadable: codingTreeWait === null,
   })
   const { reloadUpstream: reloadCodingUpstream } = codingProjects
   const codingUpstreamKnown = codingUpstream !== undefined
@@ -3281,6 +3287,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         refreshKey={`${selectedCoding.latestCheckpoint?.id ?? ''}|${selectedCoding.pendingRewind?.rewindId ?? ''}|${codingSession.revision}|${codingStorage?.recoveries ?? 0}`}
         reportStorageFailure={reportCodingStorage}
         storage={codingStorage}
+        treeWait={codingTreeWait}
         checkStorage={checkCodingStorage}
         rewind={codingSession.rewind}
         rewindAction={codingSession.action?.kind === 'rewind' || codingSession.action?.kind === 'redo' ? codingSession.action : null}

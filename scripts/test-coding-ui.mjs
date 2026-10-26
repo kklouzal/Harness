@@ -107,6 +107,7 @@ function addRemoteProject(state) {
   state.agentConversations[agentA].push(conversation(c4, agentA, 'Tune the build'))
   state.checkpoints[c4] = [checkpoint(2, 'turn', runA, 'Coder: Cache the toolchain', 20), checkpoint(1, 'base', null, null, 1, 0, 0, 0)]
   state.shares[p4] = { state: 'offline', reason: 'The share did not answer a probe within 5 s.', checkedAt: stamp(30), credential: null }
+  state.slowFirstStorageRead = new Set([p4])
 }
 const shareOffline = (state, projectId) => state.shares[projectId]?.state === 'offline'
 const offlineRefusal = (state, projectId) => ({ status: 503, json: { code: 'project_storage_offline',
@@ -323,6 +324,11 @@ async function route(state, request) {
       return json(upstreamView(state, id))
     }
     if (tail === 'upstream/sync') return json({ status: 'up_to_date', upstreamCommit: sha('a'), localCommit: sha('a'), message: 'main is up to date with GitHub.' })
+    // The first storage read of a project on a share answers late, so tree reads issued before its state is applied show up.
+    if (tail === 'storage' && state.slowFirstStorageRead?.has(id)) {
+      state.slowFirstStorageRead.delete(id)
+      await new Promise(resolve => setTimeout(resolve, 400))
+    }
     if (tail === 'storage') return json({ location: location(state, current), measurement: { historyBytes: 1_200_000_000, worktreeBytes: 8_900_000_000, dependencyBytes: 6_100_000_000,
       cacheBytes: 1_100_000_000, worktrees: 3, truncated: false, measuredAt: stamp(4) }, measuredAt: stamp(4),
     refreshRequested: url.searchParams.get('refresh') === 'true', snapshotCount: 42, softQuotaBytes: current.softQuotaBytes,
@@ -1253,8 +1259,9 @@ try {
       await inspector.getByText('Rewinds, forks and checkpoint diffs are available again when the share answers.').waitFor()
       await inspector.getByRole('tab', { name: /^Terminal/ }).click()
       assert.equal(await inspector.getByRole('button', { name: 'New terminal' }).isDisabled(), true)
-      assert.equal(state.requests.some(r => r.path.endsWith('/diff') || r.path.endsWith('/files') || r.path.endsWith('/file')), false,
-        'panes that read the share wait instead of failing')
+      const treeReads = state.requests.filter(r => r.path.endsWith('/diff') || r.path.endsWith('/files') || r.path.endsWith('/file'))
+      assert.deepEqual(treeReads.map(r => `${r.method} ${r.path}${r.search}`), [], 'panes that read the share wait instead of failing: '
+        + JSON.stringify(state.requests.map(r => [r.method, r.path, r.at])))
       await inspector.getByRole('tab', { name: /Changes/ }).click()
       await shot('desktop-storage-offline')
       await bar.getByRole('button', { name: 'Check now' }).click()
