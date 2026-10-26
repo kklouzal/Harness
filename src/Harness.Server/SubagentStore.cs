@@ -44,6 +44,9 @@ internal sealed class SubagentStore(
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_scope_idx ON subagent_tasks(parent_execution_scope_id,created_at,id);
         CREATE INDEX IF NOT EXISTS subagent_tasks_unreported_idx ON subagent_tasks(created_at,id) WHERE reported_at IS NULL;
         CREATE INDEX IF NOT EXISTS subagent_tasks_parent_conversation_idx ON subagent_tasks(parent_conversation_id,created_at,id);
+        -- ReadListAsync's bounded probes: a parent's unreported (every active) children, and the children of its current turn's runs.
+        CREATE INDEX IF NOT EXISTS subagent_tasks_parent_unreported_idx ON subagent_tasks(parent_conversation_id) WHERE reported_at IS NULL;
+        CREATE INDEX IF NOT EXISTS subagent_tasks_parent_run_idx ON subagent_tasks(parent_run_id);
         -- ReadListAsync tells a parent's continuation runs (wake deliveries) from the runs that start a turn.
         CREATE INDEX IF NOT EXISTS conversation_wakes_turn_run_idx ON conversation_wakes(delivered_run_id) WHERE delivery_kind='turn';
         CREATE OR REPLACE FUNCTION harness_delete_subagent_conversations() RETURNS trigger LANGUAGE plpgsql AS $body$
@@ -308,14 +311,23 @@ internal sealed class SubagentStore(
                     AND start.started_at IS NOT NULL AND start.transcript_hidden_by IS NULL
                     AND NOT EXISTS(SELECT 1 FROM conversation_wakes w WHERE w.delivered_run_id=start.id AND w.delivery_kind='turn')
                 ORDER BY start.created_at DESC,start.id DESC LIMIT 1
+            ),
+            -- Bounded probes instead of a scan of the conversation's whole delegation history: an active child is
+            -- never reported yet, and the current turn's children belong to its runs (all of them without a turn).
+            listed AS (
+                SELECT t.id FROM subagent_tasks t JOIN runs r ON r.id=t.id
+                WHERE t.parent_conversation_id=@conversation AND t.reported_at IS NULL AND r.status IN ('queued','running')
+                UNION
+                SELECT t.id FROM runs origin JOIN subagent_tasks t ON t.parent_run_id=origin.id
+                WHERE origin.owner_user_id=@owner AND origin.conversation_id=@conversation
+                    AND (origin.created_at,origin.id) >= (COALESCE((SELECT created_at FROM turn),'-infinity'),
+                        COALESCE((SELECT id FROM turn),'00000000-0000-0000-0000-000000000000'))
             )
             SELECT id,child_conversation_id,title,status,created_at,started_at,completed_at,metrics,error,
                 row_number() OVER (ORDER BY active DESC,created_at DESC,id DESC) FROM (
             SELECT {ItemColumnsSql},r.status IN ('queued','running') AS active
-            FROM subagent_tasks t JOIN runs r ON r.id=t.id JOIN runs origin ON origin.id=t.parent_run_id
+            FROM listed JOIN subagent_tasks t ON t.id=listed.id JOIN runs r ON r.id=t.id
             WHERE t.owner_user_id=@owner AND t.parent_conversation_id=@conversation AND {VisibleSql}
-                AND (r.status IN ('queued','running') OR NOT EXISTS(SELECT 1 FROM turn)
-                    OR (origin.created_at,origin.id) >= (SELECT created_at,id FROM turn))
             ORDER BY active DESC,t.created_at DESC,t.id DESC
             LIMIT {MaximumListed + 1}) candidate
             ORDER BY created_at DESC,id DESC;
@@ -426,20 +438,35 @@ internal sealed class SubagentStore(
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             UPDATE subagent_tasks SET cleanup_error='Foreground cleanup or settlement could not be confirmed. This task remains quarantined until server restart and execution-runtime recovery; do not assume its processes stopped.'
-            WHERE id=@id AND settled_at IS NULL;
+            WHERE id=@id AND settled_at IS NULL
+            RETURNING owner_user_id,parent_conversation_id,true;
             """, connection);
         command.Parameters.AddWithValue("id", runId);
-        await command.ExecuteNonQueryAsync(token);
+        await NotifyChangedParentAsync(command, token);
     }
 
     internal async Task SettleAsync(Guid runId, CancellationToken token)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(token);
-        await using var command = new NpgsqlCommand("UPDATE subagent_tasks SET settled_at=clock_timestamp() WHERE id=@id AND settled_at IS NULL", connection);
+        await using var command = new NpgsqlCommand("""
+            UPDATE subagent_tasks SET settled_at=clock_timestamp() WHERE id=@id AND settled_at IS NULL
+            RETURNING owner_user_id,parent_conversation_id,cleanup_error IS NOT NULL;
+            """, connection);
         command.Parameters.AddWithValue("id", runId);
-        await command.ExecuteNonQueryAsync(token);
+        await NotifyChangedParentAsync(command, token);
         conversationWake.Signal();
+    }
+
+    // Unconfirmed cleanup lists a child as failed with its diagnostic until settlement (ReadListAsync). Both changes
+    // happen after the child's run worker last notified the parent, so they notify the parent's stream themselves
+    // when the listed state changed (the command returns owner, parent and whether it did).
+    private async Task NotifyChangedParentAsync(NpgsqlCommand command, CancellationToken token)
+    {
+        (Guid Owner, Guid Parent)? changed = null;
+        await using (var reader = await command.ExecuteReaderAsync(token))
+            if (await reader.ReadAsync(token) && reader.GetBoolean(2)) changed = (reader.GetGuid(0), reader.GetGuid(1));
+        if (changed is { } parent) broadcaster.NotifyDurableStateChanged(parent.Owner, parent.Parent);
     }
 
     internal async Task RecoverAsync(CancellationToken token)

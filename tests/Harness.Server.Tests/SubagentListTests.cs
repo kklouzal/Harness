@@ -180,6 +180,48 @@ public sealed partial class SubagentStoreTests
         });
     }
 
+    [PostgreSqlFact]
+    public async Task CleanupFailureAndItsSettlementNotifyTheParentStream()
+    {
+        await WithStore(async f =>
+        {
+            var child = await f.Create();
+            var clean = await f.Create();
+            await f.Finish(child, "succeeded", "Report.");
+            await f.Finish(clean, "succeeded", "Report.");
+            using var subscription = f.Broadcaster.Subscribe(f.Parent.OwnerUserId, f.Parent.ConversationId)!;
+            // Recorded after the child's run worker last notified the parent: the list shows the failure at once.
+            await f.Store.RecordCleanupFailureAsync(child.Id, f.Token);
+            Assert.True(subscription.DurableStateChanges.TryRead(out _));
+            Assert.Equal("failed", (await f.List())!.Items.Single(item => item.Id == child.Id).Status);
+            // Confirmed settlement restores the run's outcome.
+            await f.Store.SettleAsync(child.Id, f.Token);
+            Assert.True(subscription.DurableStateChanges.TryRead(out _));
+            Assert.Equal("completed", (await f.List())!.Items.Single(item => item.Id == child.Id).Status);
+            // Settlement without a recorded failure changes nothing listed and does not notify.
+            await f.Store.SettleAsync(clean.Id, f.Token);
+            Assert.False(subscription.DurableStateChanges.TryRead(out _));
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task LinksNeverReachAnotherParentsChildrenOrRows()
+    {
+        await WithStore(async f =>
+        {
+            var own = await f.Create();
+            var other = await NewParentWithQueuedChild(f);
+            var otherCreation = (Guid)(await f.Scalar("SELECT creation_tool_id FROM subagent_tasks WHERE id=@child", ("child", other.Child)))!;
+            // A typed report header or a tool row ID of the owner's other conversation opens nothing here.
+            Assert.Empty((await f.Store.ReadLinkedAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, other.Child, null, f.Token))!);
+            Assert.Empty((await f.Store.ReadLinkedAsync(f.Parent.OwnerUserId, f.Parent.ConversationId, null, otherCreation, f.Token))!);
+            Assert.Equal(other.Child, Assert.Single((await f.Store.ReadLinkedAsync(f.Parent.OwnerUserId, other.Parent, other.Child, null, f.Token))!).Id);
+            Assert.Empty((await f.Store.ReadLinkedAsync(f.Parent.OwnerUserId, other.Parent, own.Id, null, f.Token))!);
+            // Each conversation's live list holds only its own children.
+            Assert.Equal([own.Id], (await f.List())!.Items.Select(item => item.Id));
+        });
+    }
+
     // A second parent conversation of the fixture's agent, with one queued child.
     private static async Task<(Guid Parent, Guid Child)> NewParentWithQueuedChild(Fixture f)
     {

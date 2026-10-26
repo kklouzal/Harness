@@ -35,10 +35,12 @@ const isTimestamp = (value: unknown): value is string =>
   typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value))
 const isNullableTimestamp = (value: unknown): value is string | null => value === null || isTimestamp(value)
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
+// The title column bounds Unicode characters (code points, as subagent_create validates them), not UTF-16 units.
+const codePoints = (value: string): number => [...value].length
 
 function isSubagent(value: unknown, parentConversationId: string): value is Subagent {
   return isRecord(value) && isId(value.id) && isId(value.conversationId) && value.conversationId !== parentConversationId
-    && typeof value.title === 'string' && value.title.length > 0 && value.title.length <= MAX_TITLE_CHARACTERS
+    && typeof value.title === 'string' && value.title.length > 0 && codePoints(value.title) <= MAX_TITLE_CHARACTERS
     && isOneOf(subagentStatuses, value.status) && isTimestamp(value.createdAt)
     && isNullableTimestamp(value.startedAt) && isNullableTimestamp(value.completedAt)
     && (value.outputTokensPerSecond === null
