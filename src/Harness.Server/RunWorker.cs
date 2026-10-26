@@ -41,7 +41,8 @@ internal sealed class RunWorker(
     SubagentStore? subagents = null,
     WebSearchService? webSearch = null,
     ICloakToolService? cloakTools = null,
-    WebFetchService? webFetch = null) : BackgroundService
+    WebFetchService? webFetch = null,
+    LanguageToolService? languageTools = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -185,7 +186,7 @@ internal sealed class RunWorker(
                     assistantAttachments,
                     goalLedgerObserver,
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
-                    voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch);
+                    voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, languageTools: languageTools);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -530,17 +531,19 @@ internal sealed class RunWorker(
         WebSearchService? webSearch = null,
         ICloakToolService? cloakTools = null,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null,
-        WebFetchService? webFetch = null)
+        WebFetchService? webFetch = null,
+        LanguageToolService? languageTools = null)
     {
-        var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId);
+        var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId,
+            languageTools is null ? null : token => LanguagePackStore.AnyInstalledAsync(connectionString, token));
         await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
         {
             goalLedgerObserver = null; // Delegated instructions already define the bounded task.
         }
-        if (providerPromptMetrics is not null && (claim.IsSubagent || cloakTools is not null))
+        if (providerPromptMetrics is not null && (claim.IsSubagent || cloakTools is not null || languageTools is not null))
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
-        if (providerRuntimeSystemMessage is not null && (claim.IsSubagent || cloakTools is not null))
+        if (providerRuntimeSystemMessage is not null && (claim.IsSubagent || cloakTools is not null || languageTools is not null))
             providerRuntimeSystemMessage = new ConversationRuntimeSystemMessage(providerRuntimeSystemMessage, () => toolCatalog.Tools);
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -675,7 +678,7 @@ internal sealed class RunWorker(
                 ledgerRefresh,
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
-                voiceOutboxWakeSignal, webFetch);
+                voiceOutboxWakeSignal, webFetch, languageTools);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1098,7 +1101,7 @@ internal sealed class RunWorker(
                 conversationWakeStore,
                 assistantAttachments,
                 contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
-                PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools);
+                PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, LanguageTools: languageTools);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1283,7 +1286,7 @@ internal sealed class RunWorker(
         ConversationCompactionMaintenance? conversationCompactionMaintenance,
         SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch,
         ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
-        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch)
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, LanguageToolService? languageTools)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -1387,7 +1390,8 @@ internal sealed class RunWorker(
             conversationWakeStore,
             assistantAttachments,
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
-            PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation);
+            PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
+            LanguageTools: languageTools);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -2253,6 +2257,18 @@ internal sealed class RunWorker(
                     CreateFile: arguments)
                 : Malformed(error);
         }
+        if (call.Name == LanguageTools.DiagnosticsName)
+        {
+            return LanguageTools.TryParseDiagnosticsArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Diagnostics: arguments)
+                : Malformed(error);
+        }
+        if (call.Name == LanguageTools.NavigateName)
+        {
+            return LanguageTools.TryParseNavigateArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Navigate: arguments)
+                : Malformed(error);
+        }
         if (call.Name == AttachFileTool.Name)
         {
             return AttachFileTool.TryParseArguments(
@@ -2976,9 +2992,13 @@ internal sealed class RunWorker(
             }
             else if (call.EditFile is not null)
             {
+                var baseline = context.LanguageTools is null ? null
+                    : await context.LanguageTools.CaptureBaselineAsync(context.Workspace, call.EditFile.Path, cancellationToken);
                 var result = await FileTools.EditAsync(
                     call.EditFile, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);
+                if (context.LanguageTools is not null)
+                    content = await context.LanguageTools.AppendAfterEditAsync(content, baseline, context.AgentId, context.Workspace, cancellationToken);
                 instructionTarget = (result.Path, false);
                 status = result.Outcome is "success" or "noop"
                     ? "succeeded"
@@ -2987,12 +3007,27 @@ internal sealed class RunWorker(
             }
             else if (call.CreateFile is not null)
             {
+                var baseline = context.LanguageTools is null ? null
+                    : await context.LanguageTools.CaptureBaselineAsync(context.Workspace, call.CreateFile.Path, cancellationToken);
                 var result = await FileTools.CreateAsync(
                     call.CreateFile, context.Workspace, cancellationToken);
                 content = FileTools.ProviderContent(result);
+                if (context.LanguageTools is not null)
+                    content = await context.LanguageTools.AppendAfterEditAsync(content, baseline, context.AgentId, context.Workspace, cancellationToken);
                 instructionTarget = (result.Path, false);
                 status = result.Outcome is "success" ? "succeeded" : "execution_failed";
                 error = result.Outcome is "success" ? null : result.Error ?? result.Code;
+            }
+            else if (call.Diagnostics is not null || call.Navigate is not null)
+            {
+                var (languageContent, languageSuccess) = context.LanguageTools is null
+                    ? (ModelInputJson.Serialize(new { status = LanguageStatus.Unavailable, error = "Language tools are unavailable in this runtime." }), false)
+                    : call.Diagnostics is not null
+                        ? await context.LanguageTools.DiagnosticsToolAsync(context.AgentId, context.Workspace, call.Diagnostics, cancellationToken)
+                        : await context.LanguageTools.NavigateToolAsync(context.AgentId, context.Workspace, call.Navigate!, cancellationToken);
+                content = languageContent;
+                status = languageSuccess ? "succeeded" : "execution_failed";
+                error = languageSuccess ? null : "Language tool did not complete; see its status and error.";
             }
             else if (call.Attachment is not null)
             {
@@ -5760,7 +5795,9 @@ internal sealed class RunWorker(
         WebSearchTool.Arguments? WebSearch = null,
         WebFetchTool.Arguments? WebFetch = null,
         CloakToolArguments? Cloak = null,
-        ToolCallCorrection? Correction = null);
+        ToolCallCorrection? Correction = null,
+        LanguageTools.DiagnosticsArguments? Diagnostics = null,
+        LanguageTools.NavigateArguments? Navigate = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
@@ -5805,7 +5842,8 @@ internal sealed class RunWorker(
         bool SupportsAudioToolResults = false,
         IProviderPromptMetricsCapability? PromptMetrics = null,
         IReadOnlyList<HarnessToolDefinition>? AdvertisedTools = null,
-        bool NativeContinuation = false);
+        bool NativeContinuation = false,
+        LanguageToolService? LanguageTools = null);
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,

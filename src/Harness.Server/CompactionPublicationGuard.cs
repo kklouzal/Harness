@@ -77,7 +77,7 @@ internal static class CompactionPublicationGuard
 
     // Database-only configuration fence. Name/order/timestamps/transport timing
     // are excluded: they are not part of the counted prompt or summary policy.
-    internal static async Task<(string Fingerprint, bool CloakBound)> ConfigurationAsync(string connectionString,
+    internal static async Task<(string Fingerprint, bool CloakBound, bool LanguageTools)> ConfigurationAsync(string connectionString,
         Guid owner, Guid conversation, Guid contextProvider, CancellationToken token,
         NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null)
     {
@@ -121,8 +121,10 @@ internal static class CompactionPublicationGuard
         var bindings = await CloakToolService.ReadBindingsAsync(connectionString, owner, conversation,
             token, connection, current);
         parts.Add(JsonSerializer.Serialize(bindings));
+        var languageTools = await LanguagePackStore.AnyInstalledAsync(connectionString, token, connection, current);
+        if (languageTools) parts.Add("language-tools"); // Unchanged fingerprints while no pack is installed.
         if (snapshot is not null) await snapshot.CommitAsync(token);
-        return (Hash(parts), bindings.Count > 0);
+        return (Hash(parts), bindings.Count > 0, languageTools);
     }
 
     private static string Hash<T>(T value) => Convert.ToHexString(

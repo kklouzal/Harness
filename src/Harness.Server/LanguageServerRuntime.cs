@@ -1,0 +1,575 @@
+using System.Collections.Concurrent;
+using System.Diagnostics;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+
+/// <summary>
+/// Execution-sidecar language-server limits. The sidecar has 2 CPU / 3 GiB shared with commands,
+/// PTYs and browsers, so the defaults are conservative: three concurrent (root, pack) sessions,
+/// 1.5 GiB of language-server resident memory in total, ten minutes idle before a session stops.
+/// Each server's own soft limit comes from its manifest (<c>memory_limit_mib</c>).
+/// </summary>
+internal sealed record LanguageRuntimeOptions
+{
+    internal int MaximumSessions { get; init; } = 3;
+    internal long MemoryBudgetBytes { get; init; } = 1536L << 20;
+    internal TimeSpan IdleTimeout { get; init; } = TimeSpan.FromMinutes(10);
+    internal TimeSpan HousekeepingInterval { get; init; } = TimeSpan.FromSeconds(15);
+    internal int MaximumOpenDocuments { get; init; } = 64;
+    internal int MaximumDocumentBytes { get; init; } = 1 << 20;
+    internal int MaximumMessageBytes { get; init; } = 16 << 20;
+    internal int MaximumDiagnosticsPerFile { get; init; } = 500;
+    internal int MaximumDiagnosticFiles { get; init; } = 2_000;
+    internal TimeSpan RequestTimeout { get; init; } = TimeSpan.FromSeconds(15);
+    internal TimeSpan ShutdownTimeout { get; init; } = TimeSpan.FromSeconds(3);
+    internal int MaximumCrashes { get; init; } = 5;
+    internal TimeSpan CrashWindow { get; init; } = TimeSpan.FromMinutes(10);
+    internal TimeSpan MaximumBackoff { get; init; } = TimeSpan.FromSeconds(60);
+    internal int MaximumConcurrentFormatters { get; init; } = 2;
+    internal bool UseTrustedLauncher { get; init; } = true;
+    internal string ToolsRoot { get; init; } = LanguagePackFiles.SidecarRoot;
+}
+
+/// <summary>An execution root as the sidecar resolved it: a stable key and its directory.</summary>
+internal sealed record LanguageRoot(string Key, string Directory);
+
+internal sealed record LanguageDiagnostic(
+    string Severity, int Line, int Column, int EndLine, int EndColumn, string Message, string? Source, string? Code);
+
+internal sealed record LanguageFileDiagnostics(string Path, IReadOnlyList<LanguageDiagnostic> Diagnostics, bool Complete);
+
+/// <summary>Outcome vocabulary shared by every language operation (see docs/language-packs.md).</summary>
+internal static class LanguageStatus
+{
+    internal const string Ok = "ok";
+    internal const string Starting = "starting";
+    internal const string Timeout = "timeout";
+    internal const string Unavailable = "unavailable";
+    internal const string Unsupported = "unsupported";
+    internal const string Failed = "failed";
+}
+
+internal sealed class LanguageOperationException(string status, string message) : Exception(message)
+{
+    internal string Status { get; } = status;
+}
+
+/// <summary>
+/// Owns every language-server session in the sidecar: one per (execution root, pack), started on
+/// first use, stopped after <see cref="LanguageRuntimeOptions.IdleTimeout"/>, when its pack is no
+/// longer published, or when a server exceeds its memory limit. Crashes restart with exponential
+/// backoff; too many crashes in the crash window disable the session for that window. Servers are
+/// launched exactly like commands: through the trusted launcher (Landlock rooted at the execution
+/// root, the tools volume read-only under <c>/opt</c>), with the command environment.
+/// </summary>
+internal sealed class LanguageServerManager : IAsyncDisposable
+{
+    private readonly LanguageRuntimeOptions _options;
+    private readonly TimeProvider _time;
+    private readonly ILogger? _logger;
+    private readonly ConcurrentDictionary<string, LanguageSession> _sessions = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim _admission = new(1, 1);
+    private readonly SemaphoreSlim _formatters;
+    private readonly CancellationTokenSource _stopping = new();
+    private readonly Task _housekeeping;
+    private readonly LanguagePackFiles _files;
+
+    internal LanguageServerManager(LanguageRuntimeOptions? options = null, TimeProvider? timeProvider = null, ILogger? logger = null)
+    {
+        _options = options ?? new LanguageRuntimeOptions();
+        _time = timeProvider ?? TimeProvider.System;
+        _logger = logger;
+        _files = new LanguagePackFiles(_options.ToolsRoot);
+        _formatters = new SemaphoreSlim(_options.MaximumConcurrentFormatters, _options.MaximumConcurrentFormatters);
+        _housekeeping = Task.Run(HousekeepingLoopAsync);
+    }
+
+    internal LanguageRuntimeOptions Options => _options;
+
+    /// <summary>Resolves a published pack by id and exact version; a changed index is reported, not followed.</summary>
+    internal InstalledLanguagePack ResolvePack(string id, string version)
+    {
+        LanguagePackIndexEntry? entry;
+        try { entry = _files.ReadIndex().FirstOrDefault(item => item.Id == id); }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException or UnauthorizedAccessException)
+        {
+            throw new LanguageOperationException(LanguageStatus.Unavailable, "The language-pack index could not be read: " + exception.Message);
+        }
+        if (entry is null || entry.Version != version)
+            throw new LanguageOperationException(LanguageStatus.Unavailable,
+                $"Language pack {id} {version} is not the published version in the execution runtime (published: {entry?.Version ?? "none"}).");
+        try { return _files.ReadInstalled(entry); }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or FormatException or UnauthorizedAccessException)
+        {
+            throw new LanguageOperationException(LanguageStatus.Unavailable, $"Language pack {id} {version} failed verification: {exception.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Synchronizes one document and waits (bounded) for its diagnostics. When the document was not
+    /// yet open and <paramref name="baselineContent"/> is given, the baseline is opened and analysed
+    /// first so the caller can compute a before/after delta; an open document's current analysis is
+    /// the baseline otherwise.
+    /// </summary>
+    internal async Task<LanguageSyncResult> SyncAsync(LanguageRoot root, InstalledLanguagePack pack, string path,
+        string? content, string? baselineContent, TimeSpan wait, CancellationToken cancellationToken)
+    {
+        var deadline = Deadline(wait);
+        var session = await AcquireAsync(root, pack, cancellationToken);
+        try
+        {
+            if (!await session.WaitReadyAsync(Remaining(deadline), cancellationToken))
+                return LanguageSyncResult.NotReady(session.DescribeNotReady());
+            content ??= ReadDocument(root, path);
+            IReadOnlyList<LanguageDiagnostic>? baseline = null;
+            var baselineComplete = false;
+            if (session.IsOpen(path))
+            {
+                var current = session.Current(path);
+                if (baselineContent is null || current.Text == baselineContent)
+                {
+                    baseline = current.Diagnostics;
+                    baselineComplete = current.Complete;
+                }
+            }
+            if (baseline is null && baselineContent is not null)
+            {
+                var half = _time.GetUtcNow() + (deadline - _time.GetUtcNow()) / 2;
+                var before = await session.UpdateAndWaitAsync(path, baselineContent, half, cancellationToken);
+                baseline = before.Diagnostics;
+                baselineComplete = before.Complete;
+            }
+            var after = await session.UpdateAndWaitAsync(path, content, deadline, cancellationToken);
+            return new LanguageSyncResult(after.Complete ? LanguageStatus.Ok : LanguageStatus.Timeout, null,
+                baseline, baselineComplete, after.Diagnostics, after.Complete);
+        }
+        finally
+        {
+            session.Release();
+        }
+    }
+
+    /// <summary>Current diagnostics for one file (opened from disk and analysed) or every analysed file under a directory.</summary>
+    internal async Task<LanguageDiagnosticsResult> DiagnosticsAsync(LanguageRoot root, InstalledLanguagePack pack,
+        string? path, bool directory, TimeSpan wait, CancellationToken cancellationToken)
+    {
+        var deadline = Deadline(wait);
+        var session = await AcquireAsync(root, pack, cancellationToken);
+        try
+        {
+            if (!await session.WaitReadyAsync(Remaining(deadline), cancellationToken))
+                return new LanguageDiagnosticsResult(LanguageStatus.Starting, session.DescribeNotReady(), [], 0);
+            if (path is not null && !directory)
+            {
+                var text = ReadDocument(root, path);
+                var analysed = await session.UpdateAndWaitAsync(path, text, deadline, cancellationToken);
+                return new LanguageDiagnosticsResult(analysed.Complete ? LanguageStatus.Ok : LanguageStatus.Timeout, null,
+                    [new LanguageFileDiagnostics(path, analysed.Diagnostics, analysed.Complete)], 1);
+            }
+            var files = session.KnownDiagnostics(path);
+            return new LanguageDiagnosticsResult(LanguageStatus.Ok, null, files, files.Count);
+        }
+        finally
+        {
+            session.Release();
+        }
+    }
+
+    internal async Task<JsonObject> NavigateAsync(LanguageRoot root, InstalledLanguagePack pack, LanguageNavigation request,
+        CancellationToken cancellationToken)
+    {
+        var deadline = Deadline(_options.RequestTimeout);
+        var session = await AcquireAsync(root, pack, cancellationToken);
+        try
+        {
+            if (!await session.WaitReadyAsync(Remaining(deadline), cancellationToken))
+                throw new LanguageOperationException(LanguageStatus.Starting, session.DescribeNotReady());
+            return await session.NavigateAsync(request, ReadDocument(root, request.Path), deadline, cancellationToken);
+        }
+        finally
+        {
+            session.Release();
+        }
+    }
+
+    /// <summary>
+    /// Runs the pack formatter confined to the root. Stdin mode returns the formatted text;
+    /// in-place mode returns null text after a successful run (the caller re-reads the file).
+    /// </summary>
+    internal async Task<LanguageFormatResult> FormatAsync(LanguageRoot root, InstalledLanguagePack pack, string path,
+        string? content, CancellationToken cancellationToken)
+    {
+        var formatter = pack.Manifest.Formatter
+            ?? throw new LanguageOperationException(LanguageStatus.Unsupported, $"Language pack {pack.Id} has no formatter.");
+        RequireTools(pack);
+        if (!_formatters.Wait(0))
+            if (!await _formatters.WaitAsync(TimeSpan.FromSeconds(formatter.TimeoutSeconds), cancellationToken))
+                throw new LanguageOperationException(LanguageStatus.Timeout, "Formatter capacity is busy; the file was left as edited.");
+        try
+        {
+            var file = Path.Combine(root.Directory, path);
+            var argv = new[] { pack.Manifest.Expand(formatter.Command, pack.Directory, root.Directory, file) }
+                .Concat(formatter.Args.Select(argument => pack.Manifest.Expand(argument, pack.Directory, root.Directory, file)))
+                .ToArray();
+            var stopwatch = Stopwatch.StartNew();
+            var input = formatter.Mode == LanguagePackFormatterMode.Stdin
+                ? content ?? ReadDocument(root, path)
+                : null;
+            var (exitCode, stdout, stderr, timedOut) = await LanguageProcess.RunAsync(root, pack, argv, formatter.Environment,
+                input, _options.MaximumDocumentBytes * 2, TimeSpan.FromSeconds(formatter.TimeoutSeconds),
+                _options.UseTrustedLauncher, cancellationToken);
+            if (timedOut)
+                return new LanguageFormatResult(LanguageStatus.Timeout, null,
+                    $"Formatter {formatter.Id} exceeded {formatter.TimeoutSeconds} s and was stopped.", stopwatch.ElapsedMilliseconds);
+            if (exitCode != 0)
+                return new LanguageFormatResult(LanguageStatus.Failed, null,
+                    $"Formatter {formatter.Id} exited with {exitCode}: {TextBounds.BoundDiagnostic(stderr.Trim(), 1_000)}",
+                    stopwatch.ElapsedMilliseconds);
+            if (formatter.Mode == LanguagePackFormatterMode.InPlace)
+                return new LanguageFormatResult(LanguageStatus.Ok, null, null, stopwatch.ElapsedMilliseconds);
+            string text;
+            try { text = LanguagePackText.StrictUtf8.GetString(stdout); }
+            catch (DecoderFallbackException)
+            {
+                return new LanguageFormatResult(LanguageStatus.Failed, null, $"Formatter {formatter.Id} output is not UTF-8.",
+                    stopwatch.ElapsedMilliseconds);
+            }
+            return new LanguageFormatResult(LanguageStatus.Ok, text, null, stopwatch.ElapsedMilliseconds);
+        }
+        finally
+        {
+            _formatters.Release();
+        }
+    }
+
+    internal IReadOnlyList<LanguageSessionStatus> Status() =>
+        _sessions.Values.OrderBy(session => session.Key, StringComparer.Ordinal).Select(session => session.Describe()).ToArray();
+
+    internal string ReadDocument(LanguageRoot root, string path)
+    {
+        try
+        {
+            using var stream = WorkspaceFileSystem.OpenFileForRead(path, root.Directory);
+            if (stream.Length > _options.MaximumDocumentBytes)
+                throw new LanguageOperationException(LanguageStatus.Unsupported,
+                    $"{path} is larger than the {_options.MaximumDocumentBytes / 1024} KiB language-server document limit.");
+            var bytes = new byte[stream.Length];
+            stream.ReadExactly(bytes);
+            return LanguagePackText.StrictUtf8.GetString(bytes);
+        }
+        catch (DecoderFallbackException)
+        {
+            throw new LanguageOperationException(LanguageStatus.Unsupported, $"{path} is not valid UTF-8 text.");
+        }
+        catch (IOException exception) when (exception is not LspProtocolException)
+        {
+            throw new LanguageOperationException(LanguageStatus.Failed,
+                WorkspaceFileSystem.IsMissingPath(exception) ? $"{path} does not exist." : $"{path} could not be read: {exception.Message}");
+        }
+    }
+
+    private async Task<LanguageSession> AcquireAsync(LanguageRoot root, InstalledLanguagePack pack, CancellationToken cancellationToken)
+    {
+        RequireTools(pack);
+        var key = root.Key + "|" + pack.Id;
+        await _admission.WaitAsync(cancellationToken);
+        try
+        {
+            if (_sessions.TryGetValue(key, out var existing))
+            {
+                if (existing.Pack.Manifest.Sha256 == pack.Manifest.Sha256 && existing.Root.Directory == root.Directory)
+                {
+                    existing.Acquire();
+                    existing.EnsureRunning();
+                    return existing;
+                }
+                _sessions.TryRemove(key, out _);
+                await existing.StopAsync("its language pack changed");
+            }
+            await MakeRoomAsync(pack);
+            var session = new LanguageSession(key, root, pack, _options, _time, _logger);
+            _sessions[key] = session;
+            session.Acquire();
+            session.EnsureRunning();
+            return session;
+        }
+        finally
+        {
+            _admission.Release();
+        }
+    }
+
+    // Evicts least recently used idle sessions until the session count and memory budget admit the new one.
+    private async Task MakeRoomAsync(InstalledLanguagePack pack)
+    {
+        var needed = (long)pack.Manifest.LanguageServer.MemoryLimitMiB << 20;
+        while (true)
+        {
+            var sessions = _sessions.Values.ToArray();
+            var resident = sessions.Sum(session => session.ResidentBytes ?? (long)session.Pack.Manifest.LanguageServer.MemoryLimitMiB << 20);
+            if (sessions.Length < _options.MaximumSessions && resident + needed <= _options.MemoryBudgetBytes) return;
+            var victim = sessions.Where(session => !session.InUse).OrderBy(session => session.LastUsed).FirstOrDefault();
+            if (victim is null)
+                throw new LanguageOperationException(LanguageStatus.Unavailable,
+                    $"Language-server capacity is in use ({sessions.Length} of {_options.MaximumSessions} sessions, " +
+                    $"{resident >> 20} MiB of {_options.MemoryBudgetBytes >> 20} MiB); retry after current requests finish.");
+            _sessions.TryRemove(victim.Key, out _);
+            await victim.StopAsync("evicted to make room for another language server");
+        }
+    }
+
+    private static void RequireTools(InstalledLanguagePack pack)
+    {
+        foreach (var requirement in pack.Manifest.Requires)
+            if (!File.Exists(requirement.Path))
+                throw new LanguageOperationException(LanguageStatus.Unavailable,
+                    $"Language pack {pack.Id} requires {requirement.Name} at {requirement.Path}, which this execution image does not provide.");
+    }
+
+    private DateTimeOffset Deadline(TimeSpan wait) => _time.GetUtcNow() + wait;
+
+    private TimeSpan Remaining(DateTimeOffset deadline)
+    {
+        var remaining = deadline - _time.GetUtcNow();
+        return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
+    }
+
+    private async Task HousekeepingLoopAsync()
+    {
+        using var timer = new PeriodicTimer(_options.HousekeepingInterval, _time);
+        try
+        {
+            while (await timer.WaitForNextTickAsync(_stopping.Token)) await HousekeepAsync();
+        }
+        catch (OperationCanceledException) when (_stopping.IsCancellationRequested) { }
+    }
+
+    /// <summary>Stops idle, oversized and unpublished sessions (also called directly by tests).</summary>
+    internal async Task HousekeepAsync()
+    {
+        IReadOnlyList<LanguagePackIndexEntry>? index = null;
+        try { index = _files.ReadIndex(); }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or JsonException or UnauthorizedAccessException) { }
+        var now = _time.GetUtcNow();
+        foreach (var session in _sessions.Values.ToArray())
+        {
+            string? reason = null;
+            if (index is not null && !index.Any(entry => entry.Id == session.Pack.Id && entry.ManifestSha256 == session.Pack.Manifest.Sha256))
+                reason = "its language pack is no longer published";
+            else if (!session.InUse && now - session.LastUsed >= _options.IdleTimeout)
+                reason = "it was idle";
+            else if (session.MeasureMemory() is { } exceeded)
+            {
+                await session.FailAsync(exceeded);
+                continue;
+            }
+            if (reason is null) continue;
+            await _admission.WaitAsync();
+            try
+            {
+                if (session.InUse && reason == "it was idle") continue;
+                _sessions.TryRemove(new KeyValuePair<string, LanguageSession>(session.Key, session));
+            }
+            finally
+            {
+                _admission.Release();
+            }
+            await session.StopAsync(reason);
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        _stopping.Cancel();
+        try { await _housekeeping; }
+        catch (OperationCanceledException) { }
+        await Task.WhenAll(_sessions.Values.Select(session => session.StopAsync("the execution runtime is stopping")));
+        _sessions.Clear();
+    }
+}
+
+internal sealed record LanguageSyncResult(
+    string Status, string? Message, IReadOnlyList<LanguageDiagnostic>? Baseline, bool BaselineComplete,
+    IReadOnlyList<LanguageDiagnostic> Current, bool Complete)
+{
+    internal static LanguageSyncResult NotReady(string message) =>
+        new(LanguageStatus.Starting, message, null, false, [], false);
+}
+
+internal sealed record LanguageDiagnosticsResult(
+    string Status, string? Message, IReadOnlyList<LanguageFileDiagnostics> Files, int AnalysedFiles);
+
+internal sealed record LanguageFormatResult(string Status, string? Content, string? Message, long DurationMilliseconds);
+
+internal sealed record LanguageNavigation(string Action, string Path, int Line, int Column, string? NewName, string? Query);
+
+internal sealed record LanguageSessionStatus(
+    string PackId, string PackVersion, string RootKey, string State, long? RssBytes, DateTimeOffset StartedAt,
+    DateTimeOffset LastUsedAt, int Restarts, int OpenDocuments, string? Error);
+
+/// <summary>Starting confined pack processes (language servers, linters, formatters) and observing their resources.</summary>
+internal static class LanguageProcess
+{
+    internal static Process Start(LanguageRoot root, InstalledLanguagePack pack, IReadOnlyList<string> argv,
+        IReadOnlyDictionary<string, string> environment, bool useTrustedLauncher)
+    {
+        var command = "exec " + string.Join(' ', argv.Select(Quote));
+        var startInfo = ExecSandbox.BuildStartInfo(root.Directory, command, useTrustedLauncher);
+        ExecTool.ApplyEnvironment(startInfo, root.Directory);
+        // The pack's own toolchain applies even before it is visible through the published index.
+        var toolchainPath = pack.Manifest.Toolchain.Path.Select(entry => pack.Manifest.Expand(entry, pack.Directory)).ToArray();
+        if (toolchainPath.Length > 0)
+            startInfo.Environment["PATH"] = string.Join(':', toolchainPath) + ":" + startInfo.Environment["PATH"];
+        foreach (var (name, value) in pack.Manifest.Toolchain.Environment)
+            startInfo.Environment[name] = pack.Manifest.Expand(value, pack.Directory);
+        foreach (var (name, value) in environment)
+            startInfo.Environment[name] = pack.Manifest.Expand(value, pack.Directory, root.Directory);
+        var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
+        if (!process.Start()) throw new LanguageOperationException(LanguageStatus.Failed, "The language-pack process could not be started.");
+        return process;
+    }
+
+    /// <summary>Runs a short-lived pack process with bounded stdout and a stderr tail.</summary>
+    internal static async Task<(int ExitCode, byte[] Stdout, string Stderr, bool TimedOut)> RunAsync(LanguageRoot root,
+        InstalledLanguagePack pack, IReadOnlyList<string> argv, IReadOnlyDictionary<string, string> environment,
+        string? stdin, int maximumStdout, TimeSpan timeout, bool useTrustedLauncher, CancellationToken cancellationToken)
+    {
+        using var process = Start(root, pack, argv, environment, useTrustedLauncher);
+        var stdout = new BoundedBuffer(maximumStdout);
+        var stderr = new BoundedBuffer(4_096, keepTail: true);
+        var stdoutTask = stdout.DrainAsync(process.StandardOutput.BaseStream);
+        var stderrTask = stderr.DrainAsync(process.StandardError.BaseStream);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
+        try
+        {
+            if (stdin is not null)
+            {
+                try
+                {
+                    await process.StandardInput.BaseStream.WriteAsync(LanguagePackText.StrictUtf8.GetBytes(stdin), deadline.Token);
+                }
+                catch (IOException) { /* The process exited before reading its input; its exit status reports why. */ }
+            }
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(deadline.Token);
+            await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            await StopAsync(process, useTrustedLauncher);
+            return (-1, [], stderr.Text, true);
+        }
+        catch
+        {
+            await StopAsync(process, useTrustedLauncher);
+            throw;
+        }
+        if (stdout.Overflowed)
+            return (-1, [], $"output exceeded {maximumStdout} bytes", false);
+        return (process.ExitCode, stdout.ToArray(), stderr.Text, false);
+    }
+
+    internal static async Task StopAsync(Process process, bool useTrustedLauncher)
+    {
+        try
+        {
+            if (process.HasExited) return;
+            await ExecTool.TerminateExecutionAsync(process, process.Id, useTrustedLauncher);
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or IOException
+                                          or System.ComponentModel.Win32Exception) { }
+    }
+
+    /// <summary>Resident memory of a process and all of its descendants, from /proc; null when unreadable.</summary>
+    internal static long? TreeResidentBytes(int rootPid, string procRoot = "/proc")
+    {
+        var parents = new Dictionary<int, int>();
+        try
+        {
+            foreach (var directory in Directory.EnumerateDirectories(procRoot))
+            {
+                if (!int.TryParse(Path.GetFileName(directory), out var pid)) continue;
+                try
+                {
+                    var stat = File.ReadAllText(Path.Combine(directory, "stat"));
+                    var close = stat.LastIndexOf(')');
+                    var fields = stat[(close + 2)..].Split(' ');
+                    if (fields.Length > 1 && int.TryParse(fields[1], out var parent)) parents[pid] = parent;
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
+        if (!parents.ContainsKey(rootPid)) return null;
+        var tree = new HashSet<int> { rootPid };
+        bool added;
+        do
+        {
+            added = false;
+            foreach (var (pid, parent) in parents)
+                if (tree.Contains(parent) && tree.Add(pid)) added = true;
+        } while (added);
+        long total = 0;
+        foreach (var pid in tree)
+        {
+            try
+            {
+                foreach (var line in File.ReadLines(Path.Combine(procRoot, pid.ToString(System.Globalization.CultureInfo.InvariantCulture), "status")))
+                {
+                    if (!line.StartsWith("VmRSS:", StringComparison.Ordinal)) continue;
+                    var parts = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (parts.Length >= 2 && long.TryParse(parts[1], out var kib)) total += kib * 1024;
+                    break;
+                }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        }
+        return total;
+    }
+
+    private static string Quote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
+
+    internal sealed class BoundedBuffer(int limit, bool keepTail = false)
+    {
+        private readonly MemoryStream _data = new();
+        internal bool Overflowed { get; private set; }
+
+        internal async Task DrainAsync(Stream stream)
+        {
+            var chunk = new byte[16_384];
+            try
+            {
+                while (true)
+                {
+                    var read = await stream.ReadAsync(chunk);
+                    if (read == 0) return;
+                    lock (_data)
+                    {
+                        if (keepTail)
+                        {
+                            _data.Write(chunk, 0, read);
+                            if (_data.Length > limit)
+                            {
+                                var tail = _data.ToArray()[^limit..];
+                                _data.SetLength(0);
+                                _data.Write(tail);
+                            }
+                        }
+                        else if (_data.Length + read > limit) Overflowed = true;
+                        else _data.Write(chunk, 0, read);
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+        }
+
+        internal byte[] ToArray() { lock (_data) return _data.ToArray(); }
+
+        internal string Text
+        {
+            get { lock (_data) return Encoding.UTF8.GetString(_data.ToArray()); }
+        }
+    }
+}

@@ -1,0 +1,434 @@
+using System.Collections.Concurrent;
+using System.Threading.Channels;
+using Npgsql;
+
+/// <summary>The packs this server build offers: manifests embedded from <c>LanguagePacks/*.json</c>.</summary>
+internal sealed class LanguagePackCatalog
+{
+    internal LanguagePackCatalog(IEnumerable<(LanguagePackManifest Manifest, byte[] Bytes)> packs)
+    {
+        Packs = packs.OrderBy(pack => pack.Manifest.Id, StringComparer.Ordinal).ToArray();
+        if (Packs.Select(pack => pack.Manifest.Id).Distinct(StringComparer.Ordinal).Count() != Packs.Count)
+            throw new InvalidOperationException("Shipped language packs must have unique ids.");
+    }
+
+    internal IReadOnlyList<(LanguagePackManifest Manifest, byte[] Bytes)> Packs { get; }
+
+    internal (LanguagePackManifest Manifest, byte[] Bytes)? Find(string id) =>
+        Packs.FirstOrDefault(pack => pack.Manifest.Id == id) is { Manifest: not null } found ? found : null;
+
+    /// <summary>Loads and strictly validates every embedded manifest; an invalid one stops startup.</summary>
+    internal static LanguagePackCatalog LoadShipped()
+    {
+        var assembly = typeof(LanguagePackCatalog).Assembly;
+        var packs = new List<(LanguagePackManifest, byte[])>();
+        foreach (var name in assembly.GetManifestResourceNames().Where(name =>
+                     name.StartsWith("LanguagePacks.", StringComparison.Ordinal) && name.EndsWith(".json", StringComparison.Ordinal)))
+        {
+            using var stream = assembly.GetManifestResourceStream(name)
+                ?? throw new InvalidOperationException($"Language-pack resource {name} is unavailable.");
+            using var buffer = new MemoryStream();
+            stream.CopyTo(buffer);
+            var bytes = buffer.ToArray();
+            packs.Add((LanguagePackManifest.Parse(bytes), bytes));
+        }
+        return new LanguagePackCatalog(packs);
+    }
+}
+
+/// <summary>
+/// Filesystem half of an install: download and verify every component into a private stage,
+/// extract it safely, write the manifest, then publish atomically (<see cref="LanguagePackFiles.Publish"/>).
+/// Any failure deletes the stage; the previously published version (if any) stays in place.
+/// </summary>
+internal sealed class LanguagePackInstaller(LanguagePackFiles files, LanguagePackDownloader downloader)
+{
+    internal LanguagePackFiles Files { get; } = files;
+
+    internal async Task InstallAsync(LanguagePackManifest manifest, byte[] manifestBytes, LanguagePackProgress progress,
+        CancellationToken cancellationToken)
+    {
+        if (LanguagePackManifest.Parse(manifestBytes).Sha256 != manifest.Sha256)
+            throw new InvalidOperationException("Language-pack manifest bytes do not match the parsed manifest.");
+        var (installed, _) = Files.ReadInstalled();
+        RejectConflicts(manifest, installed.Where(pack => pack.Id != manifest.Id).Select(pack => pack.Manifest));
+        var stage = Files.CreateStage();
+        try
+        {
+            var pack = Path.Combine(stage, "pack");
+            var components = Path.Combine(pack, "components");
+            var downloads = Path.Combine(stage, "downloads");
+            Directory.CreateDirectory(components);
+            Directory.CreateDirectory(downloads);
+            foreach (var component in manifest.Components)
+            {
+                var archive = Path.Combine(downloads, component.Id);
+                progress.Set("downloading", component.Id);
+                await downloader.DownloadAsync(component.Artifact, archive, progress.AddBytes, cancellationToken);
+                progress.Set("extracting", component.Id);
+                await Task.Run(() => LanguagePackArchive.Extract(archive, component, Path.Combine(components, component.Id),
+                    cancellationToken), cancellationToken);
+                File.Delete(archive);
+            }
+            progress.Set("publishing", null);
+            await using (var manifestFile = new FileStream(Path.Combine(pack, "manifest.json"), FileMode.CreateNew, FileAccess.Write))
+            {
+                await manifestFile.WriteAsync(manifestBytes, cancellationToken);
+                manifestFile.Flush(flushToDisk: true);
+            }
+            cancellationToken.ThrowIfCancellationRequested();
+            Files.Publish(pack, manifest);
+        }
+        finally
+        {
+            if (Directory.Exists(stage)) LanguagePackFiles.DeleteTree(stage);
+        }
+    }
+
+    /// <summary>Installed packs must not claim the same file pattern or set one variable differently.</summary>
+    internal static void RejectConflicts(LanguagePackManifest candidate, IEnumerable<LanguagePackManifest> installed)
+    {
+        foreach (var other in installed)
+        {
+            var shared = candidate.Files.Select(file => file.Pattern).Intersect(other.Files.Select(file => file.Pattern)).FirstOrDefault();
+            if (shared is not null)
+                throw new LanguagePackInstallException("conflict",
+                    $"Pack {candidate.Id} claims {shared}, which installed pack {other.Id} already handles. Uninstall {other.Id} first.");
+            foreach (var (name, value) in candidate.Toolchain.Environment)
+                if (other.Toolchain.Environment.TryGetValue(name, out var existing) && existing != value)
+                    throw new LanguagePackInstallException("conflict",
+                        $"Pack {candidate.Id} sets {name} differently from installed pack {other.Id}.");
+        }
+    }
+}
+
+/// <summary>Live progress of the current operation (memory only; status and errors persist in the database).</summary>
+internal sealed class LanguagePackProgress(string kind, string version, long bytesTotal, DateTimeOffset startedAt)
+{
+    private long _bytesDone;
+    internal string Kind { get; } = kind;
+    internal string Version { get; } = version;
+    internal DateTimeOffset StartedAt { get; } = startedAt;
+    internal long BytesTotal { get; } = bytesTotal;
+    internal long BytesDone => Interlocked.Read(ref _bytesDone);
+    internal volatile string Phase = "queued";
+    internal volatile string? Component;
+
+    internal void Set(string phase, string? component) { Phase = phase; Component = component; }
+    internal void AddBytes(long bytes) => Interlocked.Add(ref _bytesDone, bytes);
+}
+
+internal sealed record LanguagePackRow(
+    string PackId, string? ActiveVersion, string? ActiveManifestSha256, DateTimeOffset? InstalledAt,
+    string? Operation, Guid? OperationId, string? OperationVersion, DateTimeOffset? OperationStartedAt,
+    string? LastError, DateTimeOffset? LastErrorAt);
+
+/// <summary>
+/// Durable install state (global: packs are installation-wide tools). One row per pack id; the
+/// published state itself is the tools-volume index, which startup reconciles into this table.
+/// </summary>
+internal sealed class LanguagePackStore(string connectionString)
+{
+    internal const string SchemaSql = """
+        CREATE TABLE IF NOT EXISTS language_pack_installations (
+            pack_id text PRIMARY KEY CHECK (pack_id ~ '^[a-z][a-z0-9-]{0,31}$'),
+            active_version text NULL CHECK (active_version IS NULL OR length(active_version) BETWEEN 1 AND 64),
+            active_manifest_sha256 text NULL CHECK (active_manifest_sha256 IS NULL OR active_manifest_sha256 ~ '^[0-9a-f]{64}$'),
+            installed_at timestamptz NULL,
+            operation text NULL CHECK (operation IS NULL OR operation IN ('install','uninstall')),
+            operation_id uuid NULL,
+            operation_version text NULL CHECK (operation_version IS NULL OR length(operation_version) BETWEEN 1 AND 64),
+            operation_started_at timestamptz NULL,
+            requested_by uuid NULL REFERENCES users(id) ON DELETE SET NULL,
+            last_error text NULL CHECK (last_error IS NULL OR length(last_error) <= 2000),
+            last_error_at timestamptz NULL,
+            updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            CONSTRAINT language_pack_installations_active_check
+                CHECK ((active_version IS NULL) = (active_manifest_sha256 IS NULL) AND (active_version IS NULL) = (installed_at IS NULL)),
+            CONSTRAINT language_pack_installations_operation_check
+                CHECK ((operation IS NULL) = (operation_id IS NULL) AND (operation IS NULL) = (operation_version IS NULL)
+                    AND (operation IS NULL) = (operation_started_at IS NULL)),
+            CONSTRAINT language_pack_installations_error_check CHECK ((last_error IS NULL) = (last_error_at IS NULL))
+        );
+        """;
+
+    /// <summary>The tool-catalogue predicate: language tools are advertised while any pack is installed.</summary>
+    internal const string AvailableSql = "SELECT EXISTS(SELECT 1 FROM language_pack_installations WHERE active_version IS NOT NULL)";
+
+    internal static async Task<bool> AnyInstalledAsync(string connectionString, CancellationToken cancellationToken,
+        NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null)
+    {
+        await using var owned = existing is null ? new NpgsqlConnection(connectionString) : null;
+        var connection = existing ?? owned!;
+        if (owned is not null) await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(AvailableSql, connection, transaction);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
+    internal async Task<IReadOnlyList<LanguagePackRow>> ListAsync(CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT pack_id,active_version,active_manifest_sha256,installed_at,operation,operation_id,operation_version,
+                   operation_started_at,last_error,last_error_at
+            FROM language_pack_installations ORDER BY pack_id
+            """, connection);
+        var rows = new List<LanguagePackRow>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            rows.Add(new LanguagePackRow(reader.GetString(0), Nullable<string>(reader, 1), Nullable<string>(reader, 2),
+                reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3), Nullable<string>(reader, 4),
+                reader.IsDBNull(5) ? null : reader.GetGuid(5), Nullable<string>(reader, 6),
+                reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7), Nullable<string>(reader, 8),
+                reader.IsDBNull(9) ? null : reader.GetFieldValue<DateTimeOffset>(9)));
+        return rows;
+    }
+
+    /// <summary>Admits one operation for a pack; false when another operation is in progress.</summary>
+    internal async Task<bool> BeginAsync(string packId, string operation, string version, Guid operationId,
+        Guid? requestedBy, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO language_pack_installations AS p(pack_id,operation,operation_id,operation_version,operation_started_at,requested_by)
+            VALUES(@pack,@operation,@id,@version,clock_timestamp(),@user)
+            ON CONFLICT (pack_id) DO UPDATE SET operation=EXCLUDED.operation,operation_id=EXCLUDED.operation_id,
+                operation_version=EXCLUDED.operation_version,operation_started_at=EXCLUDED.operation_started_at,
+                requested_by=EXCLUDED.requested_by,updated_at=clock_timestamp()
+            WHERE p.operation IS NULL
+            RETURNING 1
+            """, connection);
+        command.Parameters.AddWithValue("pack", packId);
+        command.Parameters.AddWithValue("operation", operation);
+        command.Parameters.AddWithValue("id", operationId);
+        command.Parameters.AddWithValue("version", version);
+        command.Parameters.AddWithValue("user", (object?)requestedBy ?? DBNull.Value);
+        return await command.ExecuteScalarAsync(cancellationToken) is not null;
+    }
+
+    internal async Task CompleteInstallAsync(string packId, Guid operationId, string version, string manifestSha256,
+        CancellationToken cancellationToken) =>
+        await ExecuteAsync("""
+            UPDATE language_pack_installations SET active_version=@version,active_manifest_sha256=@sha,
+                installed_at=clock_timestamp(),operation=NULL,operation_id=NULL,operation_version=NULL,
+                operation_started_at=NULL,last_error=NULL,last_error_at=NULL,updated_at=clock_timestamp()
+            WHERE pack_id=@pack AND operation_id=@id
+            """, cancellationToken, ("pack", packId), ("id", operationId), ("version", version), ("sha", manifestSha256));
+
+    internal async Task CompleteRemovalAsync(string packId, Guid operationId, CancellationToken cancellationToken) =>
+        await ExecuteAsync("DELETE FROM language_pack_installations WHERE pack_id=@pack AND operation_id=@id",
+            cancellationToken, ("pack", packId), ("id", operationId));
+
+    /// <summary>Ends a failed operation; the published version (if any) is unchanged.</summary>
+    internal async Task FailAsync(string packId, Guid operationId, string error, CancellationToken cancellationToken) =>
+        await ExecuteAsync("""
+            UPDATE language_pack_installations SET operation=NULL,operation_id=NULL,operation_version=NULL,
+                operation_started_at=NULL,last_error=@error,last_error_at=clock_timestamp(),updated_at=clock_timestamp()
+            WHERE pack_id=@pack AND operation_id=@id
+            """, cancellationToken, ("pack", packId), ("id", operationId), ("error", TextBounds.BoundDiagnostic(error, 2000)));
+
+    /// <summary>
+    /// Startup reconciliation with the published index (the commit point): active columns follow the
+    /// index, interrupted operations end with an error, and rows that hold nothing are removed.
+    /// </summary>
+    internal async Task ReconcileAsync(IReadOnlyList<LanguagePackIndexEntry> published, IReadOnlyList<string> problems,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var command = new NpgsqlCommand("""
+            UPDATE language_pack_installations SET last_error='The operation was interrupted by a server restart; nothing beyond the published version was kept.',
+                last_error_at=clock_timestamp(),operation=NULL,operation_id=NULL,operation_version=NULL,operation_started_at=NULL,
+                updated_at=clock_timestamp()
+            WHERE operation IS NOT NULL;
+            UPDATE language_pack_installations p SET active_version=NULL,active_manifest_sha256=NULL,installed_at=NULL,
+                updated_at=clock_timestamp()
+            WHERE active_version IS NOT NULL AND NOT EXISTS(SELECT 1 FROM unnest(@ids::text[],@versions::text[]) AS i(id,version)
+                WHERE i.id=p.pack_id AND i.version=p.active_version);
+            INSERT INTO language_pack_installations AS p(pack_id,active_version,active_manifest_sha256,installed_at)
+            SELECT i.id,i.version,i.sha,clock_timestamp() FROM unnest(@ids::text[],@versions::text[],@hashes::text[]) AS i(id,version,sha)
+            ON CONFLICT (pack_id) DO UPDATE SET active_version=EXCLUDED.active_version,
+                active_manifest_sha256=EXCLUDED.active_manifest_sha256,
+                installed_at=COALESCE(CASE WHEN p.active_version=EXCLUDED.active_version THEN p.installed_at END, clock_timestamp()),
+                updated_at=clock_timestamp()
+            WHERE p.active_version IS DISTINCT FROM EXCLUDED.active_version
+               OR p.active_manifest_sha256 IS DISTINCT FROM EXCLUDED.active_manifest_sha256;
+            DELETE FROM language_pack_installations WHERE active_version IS NULL AND operation IS NULL AND last_error IS NULL;
+            """, connection, transaction))
+        {
+            command.Parameters.AddWithValue("ids", published.Select(entry => entry.Id).ToArray());
+            command.Parameters.AddWithValue("versions", published.Select(entry => entry.Version).ToArray());
+            command.Parameters.AddWithValue("hashes", published.Select(entry => entry.ManifestSha256).ToArray());
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        foreach (var problem in problems)
+        {
+            var id = problem.Split(' ', 2)[0];
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO language_pack_installations AS p(pack_id,last_error,last_error_at) VALUES(@pack,@error,clock_timestamp())
+                ON CONFLICT (pack_id) DO UPDATE SET last_error=EXCLUDED.last_error,last_error_at=EXCLUDED.last_error_at,
+                    updated_at=clock_timestamp()
+                """, connection, transaction);
+            command.Parameters.AddWithValue("pack", id);
+            command.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic("Published files failed verification and were not loaded: " + problem, 2000));
+            await command.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+    }
+
+    private async Task ExecuteAsync(string sql, CancellationToken cancellationToken, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    private static T? Nullable<T>(NpgsqlDataReader reader, int ordinal) where T : class =>
+        reader.IsDBNull(ordinal) ? null : reader.GetFieldValue<T>(ordinal);
+}
+
+/// <summary>
+/// Owns pack operations: startup recovery, one operation at a time (later requests wait in
+/// order), progress, and the installed-pack snapshot used by the language tools. Operations run on
+/// this hosted service, never on the HTTP request that admitted them; shutdown cancels the current
+/// one, whose stage is deleted, and startup recovery records it as interrupted.
+/// </summary>
+internal sealed class LanguagePackManager(
+    LanguagePackCatalog catalog,
+    LanguagePackInstaller installer,
+    LanguagePackStore store,
+    DatabaseInitializationReadiness readiness,
+    ILogger<LanguagePackManager> logger,
+    TimeProvider timeProvider) : BackgroundService
+{
+    private readonly Channel<Operation> _queue = Channel.CreateBounded<Operation>(new BoundedChannelOptions(32)
+        { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
+    private readonly ConcurrentDictionary<string, LanguagePackProgress> _progress = new(StringComparer.Ordinal);
+    private readonly TaskCompletionSource _recovered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private volatile IReadOnlyList<InstalledLanguagePack> _installed = [];
+    private volatile string? _volumeError = "The tools volume has not been checked yet.";
+
+    private sealed record Operation(string PackId, string Kind, Guid Id, LanguagePackManifest? Manifest, byte[]? Bytes);
+
+    internal LanguagePackCatalog Catalog => catalog;
+    internal IReadOnlyList<InstalledLanguagePack> Installed => _installed;
+    internal string? VolumeError => _volumeError;
+    internal LanguagePackProgress? Progress(string id) => _progress.TryGetValue(id, out var progress) ? progress : null;
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await readiness.WaitAsync(stoppingToken);
+        await RecoverAsync(stoppingToken);
+        await foreach (var operation in _queue.Reader.ReadAllAsync(stoppingToken))
+            await RunAsync(operation, stoppingToken);
+    }
+
+    private async Task RecoverAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            installer.Files.EnsureWritable();
+            installer.Files.RemoveAbandoned();
+            var index = installer.Files.ReadIndex();
+            var (packs, problems) = installer.Files.ReadInstalled();
+            await store.ReconcileAsync(index.Where(entry => packs.Any(pack => pack.Id == entry.Id)).ToArray(), problems,
+                cancellationToken);
+            _installed = packs;
+            _volumeError = null;
+            foreach (var problem in problems)
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Language pack not loaded: {Problem}", problem);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException
+                                          or System.Text.Json.JsonException)
+        {
+            _volumeError = $"The tools volume at {installer.Files.Root} is unavailable: {TextBounds.BoundDiagnostic(exception.Message, 300)}";
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Language-pack tools volume is unavailable");
+        }
+        finally
+        {
+            _recovered.TrySetResult();
+        }
+    }
+
+    internal Task WaitRecoveredAsync(CancellationToken cancellationToken) => _recovered.Task.WaitAsync(cancellationToken);
+
+    internal async Task<string> RequestInstallAsync(string id, Guid? requestedBy, CancellationToken cancellationToken)
+    {
+        await WaitRecoveredAsync(cancellationToken);
+        if (catalog.Find(id) is not { } shipped) return "unknown_pack";
+        if (_volumeError is not null) return "tools_volume_unavailable";
+        if (_installed.Any(pack => pack.Id == id && pack.Manifest.Sha256 == shipped.Manifest.Sha256)) return "already_installed";
+        var operation = new Operation(id, "install", Guid.NewGuid(), shipped.Manifest, shipped.Bytes);
+        if (!await store.BeginAsync(id, "install", shipped.Manifest.Version, operation.Id, requestedBy, cancellationToken))
+            return "operation_in_progress";
+        _progress[id] = new LanguagePackProgress("install", shipped.Manifest.Version, shipped.Manifest.DownloadBytes,
+            timeProvider.GetUtcNow());
+        await _queue.Writer.WriteAsync(operation, cancellationToken);
+        return "accepted";
+    }
+
+    internal async Task<string> RequestUninstallAsync(string id, Guid? requestedBy, CancellationToken cancellationToken)
+    {
+        await WaitRecoveredAsync(cancellationToken);
+        if (_installed.FirstOrDefault(pack => pack.Id == id) is not { } installed) return "not_installed";
+        var operation = new Operation(id, "uninstall", Guid.NewGuid(), null, null);
+        if (!await store.BeginAsync(id, "uninstall", installed.Version, operation.Id, requestedBy, cancellationToken))
+            return "operation_in_progress";
+        _progress[id] = new LanguagePackProgress("uninstall", installed.Version, 0, timeProvider.GetUtcNow());
+        await _queue.Writer.WriteAsync(operation, cancellationToken);
+        return "accepted";
+    }
+
+    private async Task RunAsync(Operation operation, CancellationToken stoppingToken)
+    {
+        var progress = _progress[operation.PackId];
+        try
+        {
+            if (operation.Kind == "install")
+            {
+                await installer.InstallAsync(operation.Manifest!, operation.Bytes!, progress, stoppingToken);
+                _installed = installer.Files.ReadInstalled().Packs;
+                await store.CompleteInstallAsync(operation.PackId, operation.Id, operation.Manifest!.Version,
+                    operation.Manifest.Sha256, CancellationToken.None);
+            }
+            else
+            {
+                progress.Set("removing", null);
+                await Task.Run(() => installer.Files.Remove(operation.PackId), stoppingToken);
+                _installed = installer.Files.ReadInstalled().Packs;
+                await store.CompleteRemovalAsync(operation.PackId, operation.Id, CancellationToken.None);
+            }
+            if (logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation("Language pack {Pack} {Kind} completed", operation.PackId, operation.Kind);
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
+        {
+            // Startup reconciliation records the interruption; the stage was deleted.
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidDataException
+                                          or HttpRequestException or FormatException or InvalidOperationException
+                                          or System.Text.Json.JsonException or NpgsqlException)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Language pack {Pack} {Kind} failed", operation.PackId, operation.Kind);
+            try { _installed = installer.Files.ReadInstalled().Packs; }
+            catch (Exception readFailure) when (readFailure is IOException or InvalidDataException or System.Text.Json.JsonException)
+            { _volumeError = "The tools volume index could not be read after a failed operation: " + readFailure.Message; }
+            try { await store.FailAsync(operation.PackId, operation.Id, exception.Message, CancellationToken.None); }
+            catch (NpgsqlException recordFailure)
+            {
+                // The row keeps its operation; startup reconciliation ends it from the published index.
+                logger.LogError(recordFailure, "Language pack {Pack} failure could not be recorded", operation.PackId);
+            }
+        }
+        finally
+        {
+            _progress.TryRemove(operation.PackId, out _);
+        }
+    }
+}

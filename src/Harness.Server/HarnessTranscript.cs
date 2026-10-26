@@ -171,20 +171,21 @@ internal static class HarnessToolCatalog
 
     // Known definitions support schema admission without advertising channel
     // capabilities to conversations that are not currently bound to Cloak.
+    // Language tools follow the same pattern while any language pack is installed.
     internal static readonly IReadOnlyList<HarnessToolDefinition> KnownTools =
-        Array.AsReadOnly(All.Concat(CloakTools.Definitions).ToArray());
-    private static readonly IReadOnlyList<HarnessToolDefinition> CloakForegroundTools = KnownTools;
-    private static readonly IReadOnlyList<HarnessToolDefinition> CloakChildTools =
-        Array.AsReadOnly(ChildTools.Concat(CloakTools.Definitions).ToArray());
+        Array.AsReadOnly(All.Concat(CloakTools.Definitions).Concat(LanguageTools.Definitions).ToArray());
+    private static readonly IReadOnlyList<HarnessToolDefinition>[] Conversations =
+    [
+        ChildTools, Combine(ChildTools, false, true), Combine(ChildTools, true, false), Combine(ChildTools, true, true),
+        All, Combine(All, false, true), Combine(All, true, false), Combine(All, true, true)
+    ];
 
-    internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound) =>
-        (isSubagent, cloakBound) switch
-        {
-            (true, true) => CloakChildTools,
-            (true, false) => ChildTools,
-            (false, true) => CloakForegroundTools,
-            _ => All
-        };
+    private static IReadOnlyList<HarnessToolDefinition> Combine(IReadOnlyList<HarnessToolDefinition> role, bool cloak, bool language) =>
+        Array.AsReadOnly(role.Concat(cloak ? CloakTools.Definitions : []).Concat(language ? LanguageTools.Definitions : []).ToArray());
+
+    /// <summary>One stable list instance per (role, Cloak binding, language packs installed) combination.</summary>
+    internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool languageTools) =>
+        Conversations[(isSubagent ? 0 : 4) + (cloakBound ? 2 : 0) + (languageTools ? 1 : 0)];
 
     internal static string ContinuationFingerprint(
         ProviderConfig provider,

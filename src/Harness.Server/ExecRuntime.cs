@@ -80,6 +80,10 @@ internal interface IExecRuntime
 
     Task<PlaywrightOwnershipCatalog> GetPlaywrightOwnershipAsync(CancellationToken cancellationToken) =>
         throw new NotSupportedException("Runtime does not implement a current managed browser ownership catalogue.");
+
+    // Language-server control (LanguageServerEndpoints); replies are bounded like every runtime reply.
+    Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
+        throw new NotSupportedException("Runtime does not implement language-server control; nothing was sent.");
 }
 
 internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
@@ -412,6 +416,9 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             activeSessionLimit, fence), TimeSpan.FromSeconds(arguments.WaitSeconds) + RuntimeResponseGrace, cancellationToken);
     }
 
+    public Task<T> PostLanguageRuntimeAsync<T>(string path, object request, TimeSpan budget, CancellationToken cancellationToken) =>
+        PostWithinDeadlineAsync<T>(path, request, budget, cancellationToken, waitForAvailability: false);
+
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
         Guid runId,
@@ -735,6 +742,7 @@ internal static class ExecRuntimeHost
         await using var fileExecutions = new TrackedFileExecutionRegistry(RuntimeIdentity.Current.InstanceId);
         var lifecycle = new RuntimeLifecycleJournal();
         await using var interactiveSessions = new InteractiveSessionManager(fileExecutions);
+        await using var languageServers = new LanguageServerManager(logger: app.Logger);
         await using var playwrightSessions = new PlaywrightSessionManager(
             workspaces, logger: app.Logger, sessionClosed: lifecycle.Add,
             admissionFence: fileExecutions.State().Fence, executionScopes: fileExecutions);
@@ -953,6 +961,7 @@ internal static class ExecRuntimeHost
                 return Results.Conflict(new { error = exception.Message });
             }
         });
+        app.MapLanguageServerEndpoints(workspaces, languageServers);
         app.MapPost("/v2/playwright/owners", (PlaywrightOwnershipRequest request) =>
         {
             try { return Results.Ok(playwrightSessions.GetOwnership(request.FileFence)); }
