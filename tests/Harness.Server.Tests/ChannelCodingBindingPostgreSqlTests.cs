@@ -450,6 +450,11 @@ public sealed class ChannelCodingBindingPostgreSqlTests
         // The final reply waits for the turn commit instead of being sent without its summary.
         Assert.False(await fixture.Outbox.PrepareNextPresentationAsync(Token));
         Assert.Null(await fixture.Outbox.ClaimAsync(Token));
+        // While held it wakes no outbox pass (the worker would otherwise spin until the settlement).
+        var outboxWake = fixture.Factory.Services.GetRequiredService<ChannelTransportWakeSignal>();
+        while (await outboxWake.WaitAsync(TimeSpan.Zero, Token)) { }
+        await fixture.Outbox.ProjectResponsesAsync(Token);
+        Assert.False(await outboxWake.WaitAsync(TimeSpan.Zero, Token));
         await hooks.CommitTurnAsync(Claim(first.Run), Token);
         Assert.True(await ScalarAsync<bool>("SELECT EXISTS(SELECT 1 FROM coding_turn_settlements WHERE run_id=@id)", first.Run));
         var commit = await ScalarAsync<string>("SELECT commit_sha FROM coding_checkpoints WHERE run_id=@id AND kind='turn'", first.Run);
