@@ -3140,6 +3140,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         conversationId={selectedConversationId}
         diagnostics={selectedCoding.diagnostics}
         fork={forkCodingConversation}
+        mode={codingSession.mode?.mode ?? selectedCoding.mode}
         open={codingInspector.open}
         pendingRewind={codingSession.pendingRewind}
         projectId={selectedCoding.projectId}
@@ -3152,6 +3153,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         runtimeCount={visibleExecJobs.length + interactiveSessions.length}
         setTab={setCodingInspectorTab}
         tab={codingInspector.tab}
+        terminals={selectedCoding.terminals}
         toggle={toggleCodingInspector}
         violations={codingSession.state?.value?.git?.invariantViolations ?? EMPTY_VIOLATIONS}
       /></LazyView> : <ChatRuntimeInspector

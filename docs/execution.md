@@ -108,7 +108,7 @@ Private runtime replies have operation-specific deadlines covering headers and
 body reads. Foreground and finite background commands allow their rounded-up
 native timeout plus 20 seconds; explicitly unlimited background services remain
 caller-owned without a reply deadline. Interactive actions allow their requested
-wait plus 20 seconds, browser actions 75+20 seconds, PTY reads their requested wait
+wait plus 20 seconds (a project terminal's start waits 0), browser actions 75+20 seconds, PTY reads their requested wait
 plus 5 seconds, and PTY lists 5 seconds. Scoped/startup closure allows 35 seconds,
 file cancellation 25 seconds, and fenced startup recovery 40 seconds, derived
 from the native 20-second join and bounded availability/receipt allowances.
@@ -117,7 +117,10 @@ not that the action was unreceived or processes settled: mutating requests are
 never replayed, and existing scope cleanup or background lease quarantine applies.
 
 The private control protocol is versioned (`ControlProtocolVersion`, currently 3:
-root descriptors on execute/interactive-start and the git runner). These private
+root descriptors on execute/interactive-start and the git runner). Interactive
+start requests may add `retention` and session listings report it; this is
+additive, and the server refuses project terminals from a runtime whose listing
+does not report `window` rather than running them with bounded retention. These private
 server/sidecar protocol changes require matching new server and
 execution images at an authorized cutover. Mixed-version cleanup responses are
 rejected, not interpreted as confirmation. Source development does not alter the
@@ -187,6 +190,8 @@ Input is bounded to 16 KiB per action; result text to 32 KiB; retained output to
 
 The browser’s terminal inspector is read-only. It has an independent output cursor and cannot consume the model’s cursor or submit input. Ambiguous omitted session IDs reject rather than choose a terminal arbitrarily. A new run cannot adopt the preceding run’s PTY.
 
+**Retention.** A start chooses how its PTY retains output (`retention` on the private start request). Agent sessions use `bounded`: the first 1 MiB, then the session ends with `output_limit_exceeded`, so the model's cursor never loses bytes. The user's [project terminals](coding.md#project-terminals) use `window`: the newest 512 KiB–1 MiB stay readable and older output is dropped (down to half the buffer at a time, the cut moved to a UTF-8 lead byte); offsets stay absolute stream positions, a reader behind the window resumes at its oldest byte (the result's start offset then exceeds the requested one), and control replies (input, resize) carry state but no output copy. Session listings report each session's `retention`; a start reply from a runtime that does not report `window` is refused and closed. A project terminal is the one PTY of its own scope (its terminal ID in place of a run ID), so the per-run limit is irrelevant to it and closing it fences, closes and joins exactly that scope; it shares the process-wide cap of 32.
+
 ## Deny rules
 
 Deny rules are guardrails the user sets in **Settings → Rules** (and, for a coding project, in the versioned `.harness/rules` file). They refuse matching tool calls **before** anything runs. They are not the security boundary: the sandbox and credential separation remain that boundary.
@@ -196,7 +201,7 @@ Deny rules are guardrails the user sets in **Settings → Rules** (and, for a co
 | Kind | Pattern | Checked on |
 |---|---|---|
 | `tool` | One exact Harness tool name. | Every call of that tool. The tool stays in the advertised catalogue (changing the request would drop prompt caches and native threads); its calls are refused. |
-| `shell` | Command words (below). | `exec` commands (foreground and background) and `exec_interactive` **start** commands. Input sent to a running PTY is keystrokes, not analysable shell text, and is not checked. |
+| `shell` | Command words (below). | `exec` commands (foreground and background) and `exec_interactive` **start** commands. Input sent to a running PTY is keystrokes, not analysable shell text, and is not checked. The user's [project terminals](coding.md#project-terminals) are not agent tool calls and are not checked either; their sandbox applies. |
 | `path` (`read`, `write`, `read_write`) | Gitignore-style glob, root-relative. | `file_read`, `attach_file`, `media_view` (read); `file_create` (write); `file_edit` (both); `file_list`/`file_search` (the path read; entries/matches under read-denied paths are removed from results with a note); shell redirect targets and the file operands of well-known commands. |
 
 `network` kind and the `ask` effect exist in the schema for later and are refused at creation.

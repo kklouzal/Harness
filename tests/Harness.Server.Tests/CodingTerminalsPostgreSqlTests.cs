@@ -445,10 +445,15 @@ public sealed class CodingTerminalsPostgreSqlTests
         Assert.Equal(0, await RowsAsync(harness, conversation));
         Assert.Empty(await harness.Runtime.ListInteractiveSessionsAsync(agent, idle, Token));
 
-        // A runtime that lost the session (it restarted) has its terminal settled.
+        // A runtime that lost the session (it restarted) has its terminal settled by the sweep or a listing.
         var lost = (await OpenAsync(harness, conversation)).GetProperty("id").GetGuid();
         await harness.Runtime.CloseInteractiveSessionsAsync(agent, lost, Token);
         await harness.Terminals.SweepAsync(Token);
+        Assert.Equal(0, await RowsAsync(harness, conversation));
+        var lostListed = (await OpenAsync(harness, conversation)).GetProperty("id").GetGuid();
+        await harness.Runtime.CloseInteractiveSessionsAsync(agent, lostListed, Token);
+        using (var list = await harness.Client.GetAsync(Terminals(conversation), Token))
+            Assert.Empty((await Json(list)).EnumerateArray());
         Assert.Equal(0, await RowsAsync(harness, conversation));
 
         // Agent deletion closes the terminals of its conversations.

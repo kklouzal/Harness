@@ -188,7 +188,11 @@ internal sealed class CodingTerminalService(
         var views = new List<CodingTerminalView>(entries.Length);
         foreach (var entry in entries.OrderBy(entry => entry.CreatedAt))
         {
-            var session = ReadSessionId(entry) is { } sessionId ? await SummaryAsync(entry, sessionId, cancellationToken) : null;
+            InteractiveSessionSummary? session = null;
+            if (ReadSessionId(entry) is { } sessionId
+                && (session = await SummaryAsync(entry, sessionId, cancellationToken)) is null
+                && await SettleAsync(entry))
+                continue; // The runtime no longer has it (it restarted): settled, so not listed.
             views.Add(View(entry, session));
         }
         return views;
@@ -434,11 +438,17 @@ internal sealed class CodingTerminalService(
         lock (_gate) return _entries.Values.Where(predicate).ToArray();
     }
 
+    // A view is "open" exactly when it carries the runtime's session.
     private CodingTerminalView View(Entry entry, InteractiveSessionSummary? session)
     {
         lock (_gate)
             return new(entry.Id, entry.Mode == CodingMode.Plan ? "plan" : "build", entry.Mode == CodingMode.Plan,
-                entry.State switch { TerminalState.Starting => "starting", TerminalState.Open => "open", _ => "unsettled" },
+                entry.State switch
+                {
+                    TerminalState.Open when session is not null => "open",
+                    TerminalState.Starting or TerminalState.Open => "starting",
+                    _ => "unsettled"
+                },
                 entry.CreatedAt, entry.CleanupError, session is null ? null : new(session.SessionId, session.Status,
                     session.ExitCode, session.OutputBytes, session.Rows, session.Columns, session.StartedAt, session.CompletedAt,
                     session.Error));
