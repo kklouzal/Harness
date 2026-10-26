@@ -85,9 +85,11 @@ export function McpConversationControl({ conversationId, locked, subagent, refre
       <span className="conversation-mcp-value">{summary}</span>
       {attention && <span className="visually-hidden">, an enabled server needs attention</span>}
     </button>
-    {open && <McpSelectionDialog conversationId={conversationId} loaded={current} locked={locked} onAdopt={next =>
-      setLoaded({ conversationId, selection: next, loading: false, error: null })} onClose={() => setOpen(false)} request={request}
-    subagent={subagent} />}
+    {open && <McpSelectionDialog conversationId={conversationId} loaded={current} locked={locked} onAdopt={next => {
+      // A saved selection supersedes any read still in flight.
+      generation.current += 1
+      setLoaded({ conversationId, selection: next, loading: false, error: null })
+    }} onClose={() => setOpen(false)} request={request} subagent={subagent} />}
   </>
 }
 

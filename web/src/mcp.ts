@@ -7,7 +7,7 @@ import { isOneOf, isRecord } from './jsonValues.ts'
 // an unknown enum value, a malformed row or an out-of-bound field rejects the whole response, so a
 // contract mismatch is diagnosable and never rendered as partial data.
 
-export const MCP_SERVER_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/
+const MCP_SERVER_NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/
 /** `sanitize(server) + "__" + sanitize(tool)`, at most 50 characters (MCP-DESIGN.md Naming). */
 const HARNESS_NAME_PATTERN = /^[A-Za-z0-9_-]{1,50}$/
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
@@ -18,20 +18,20 @@ const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
 
 export const mcpTransports = ['auto', 'streamable_http', 'sse'] as const
 export type McpTransport = typeof mcpTransports[number]
-export const mcpAuthKinds = ['none', 'headers', 'bearer', 'oauth'] as const
+const mcpAuthKinds = ['none', 'headers', 'bearer', 'oauth'] as const
 export type McpAuthKind = typeof mcpAuthKinds[number]
-export const mcpServerStatuses = ['connected', 'connecting', 'failed', 'sign_in_required', 'disabled'] as const
+const mcpServerStatuses = ['connected', 'connecting', 'failed', 'sign_in_required', 'disabled'] as const
 /** `last_status`; null until the server is first contacted. */
 export type McpServerStatus = typeof mcpServerStatuses[number]
 export type McpCredentialAction = 'keep' | 'replace' | 'remove'
 
 // Contract bounds (MCP-DESIGN.md Storage).
-export const MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS = 30
-export const MCP_DEFAULT_CALL_TIMEOUT_SECONDS = 120
+const MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS = 30
+const MCP_DEFAULT_CALL_TIMEOUT_SECONDS = 120
 export const MCP_MAX_CALL_TIMEOUT_SECONDS = 900
-export const MCP_DEFAULT_RESULT_MODEL_BYTES = 32_768
-export const MCP_MAX_TOOL_DESCRIPTION = 10_000
-export const MCP_MAX_INSTRUCTIONS_BYTES = 2_048
+const MCP_DEFAULT_RESULT_MODEL_BYTES = 32_768
+const MCP_MAX_TOOL_DESCRIPTION = 10_000
+const MCP_MAX_INSTRUCTIONS_BYTES = 2_048
 // Display and input bounds of this page; the server validates its own limits and reports `field`.
 const MAX_TOOL_NAME = 256
 const MAX_TITLE = 1_000
