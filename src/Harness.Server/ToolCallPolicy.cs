@@ -135,7 +135,7 @@ internal sealed class DenyRuleToolPolicy(DenyRuleStore store, BashParserLibrary 
             : new ShellPathRoot(WorkspacePathNormalization.ExecVisibleRoot(workspaceRoot), workspaceRoot);
         return DenyRuleEvaluator.Evaluate(rules, new(operation.ToolName, operation.ShellCommand, paths),
             () => new BashCommandAnalyzer(parser.Parser, parser.Diagnostic,
-                workspaceRoot is null ? null : new WorkspaceShellScriptReader(workspaceRoot), root), root);
+                workspaceRoot is null ? null : new WorkspaceShellScriptReader(workspaceRoot, root), root), root);
     }
 
     private static bool HasReadPathDenies(DenyRuleSet rules) => rules.Scopes().Any(scope => scope.Rules.Any(rule =>

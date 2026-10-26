@@ -114,9 +114,11 @@ internal enum ShellScriptReadStatus
     NotFound,
     TooLarge,
     Unreadable,
+    /// <summary>A symbolic link leads outside the root; <see cref="ShellScriptRead.Target"/> is its absolute target.</summary>
+    OutsideRoot,
 }
 
-internal sealed record ShellScriptRead(ShellScriptReadStatus Status, byte[]? Content = null, string? Error = null);
+internal sealed record ShellScriptRead(ShellScriptReadStatus Status, byte[]? Content = null, string? Error = null, string? Target = null);
 
 /// <summary>Reads workspace files named by shell commands (scripts run by path or sourced).</summary>
 internal interface IShellScriptReader
@@ -125,31 +127,62 @@ internal interface IShellScriptReader
     ShellScriptRead Read(string relativePath, int maximumBytes);
 }
 
-/// <summary>Reads scripts with the same openat2 confinement and symlink refusal as the file tools.</summary>
-internal sealed class WorkspaceShellScriptReader(string workspace) : IShellScriptReader
+/// <summary>
+/// Reads scripts with the same openat2 confinement as the file tools. A symbolic link as the
+/// final path component (for example node_modules/.bin entries) is followed lexically within
+/// the root, at most <see cref="MaxLinks"/> times; a link that leaves the root is reported
+/// with its target. Links in parent directories are refused.
+/// </summary>
+internal sealed class WorkspaceShellScriptReader(string workspace, ShellPathRoot? root = null) : IShellScriptReader
 {
+    private readonly ShellPathRoot _root = root ?? new(WorkspacePathNormalization.ExecVisibleRoot(workspace),
+        Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace)));
+
+    internal const int MaxLinks = 8;
+
     public ShellScriptRead Read(string relativePath, int maximumBytes)
     {
-        try
+        var path = relativePath;
+        for (var link = 0; link <= MaxLinks; link++)
         {
-            using var stream = WorkspaceFileSystem.OpenFileForRead(relativePath, workspace);
-            var buffer = new byte[maximumBytes + 1];
-            var total = 0;
-            int read;
-            while (total < buffer.Length && (read = stream.Read(buffer, total, buffer.Length - total)) > 0)
-                total += read;
-            return total > maximumBytes
-                ? new(ShellScriptReadStatus.TooLarge)
-                : new(ShellScriptReadStatus.Found, buffer[..total]);
+            try
+            {
+                using var parent = WorkspaceFileSystem.OpenParent(workspace, path, createParents: false);
+                if (parent.ReadSymbolicLink(parent.FileName) is { } target)
+                {
+                    var directory = path.Contains('/') ? path[..path.LastIndexOf('/')] : "";
+                    string? next;
+                    if (target.StartsWith('/'))
+                    {
+                        next = BashCommandAnalyzer.WorkspaceRelative(target, _root);
+                        if (next is null) return new(ShellScriptReadStatus.OutsideRoot, Target: target);
+                    }
+                    else next = directory.Length == 0 ? target : directory + "/" + target;
+                    next = BashCommandAnalyzer.NormalizeRelative(next);
+                    if (next is null or ".") return new(ShellScriptReadStatus.Unreadable, Error: "the symbolic link leaves the workspace");
+                    path = next;
+                    continue;
+                }
+                using var stream = parent.OpenFileForRead();
+                var buffer = new byte[maximumBytes + 1];
+                var total = 0;
+                int read;
+                while (total < buffer.Length && (read = stream.Read(buffer, total, buffer.Length - total)) > 0)
+                    total += read;
+                return total > maximumBytes
+                    ? new(ShellScriptReadStatus.TooLarge)
+                    : new(ShellScriptReadStatus.Found, buffer[..total]);
+            }
+            catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception))
+            {
+                return new(ShellScriptReadStatus.NotFound);
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return new(ShellScriptReadStatus.Unreadable, Error: TextBounds.BoundDiagnostic(exception.Message, 200));
+            }
         }
-        catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception))
-        {
-            return new(ShellScriptReadStatus.NotFound);
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
-        {
-            return new(ShellScriptReadStatus.Unreadable, Error: TextBounds.BoundDiagnostic(exception.Message, 200));
-        }
+        return new(ShellScriptReadStatus.Unreadable, Error: $"more than {MaxLinks} symbolic links");
     }
 }
 
@@ -200,6 +233,10 @@ internal sealed class BashCommandAnalyzer
             return state.ToAnalysis();
         }
         AnalyzeSource(Encoding.UTF8.GetBytes(command), "command", 0, state);
+        foreach (var (path, construct) in state.MissingPrograms)
+            if (state.Paths.Any(access => (access.Access & PathAccess.Write) != 0 && access.Path.Literal is { } written
+                    && ResolveScriptPath(written, out _) == path))
+                state.Opaque.Add(construct);
         return state.ToAnalysis();
     }
 
@@ -209,6 +246,8 @@ internal sealed class BashCommandAnalyzer
         internal readonly List<ShellPathAccess> Paths = [];
         internal readonly List<ShellOpaqueConstruct> Opaque = [];
         internal readonly HashSet<string> ScriptsSeen = new(StringComparer.Ordinal);
+        /// <summary>Programs run by path that did not exist yet: opaque only if this command writes them.</summary>
+        internal readonly List<(string Path, ShellOpaqueConstruct Construct)> MissingPrograms = [];
         internal int TotalBytes;
         internal int Scripts;
         internal bool CommandLimitReported;
@@ -407,6 +446,9 @@ internal sealed class BashCommandAnalyzer
             case "watch":
                 UnwrapWatch(scope, node, arguments, source);
                 return;
+            case "curl" or "wget":
+                CollectDownloadOutputs(scope, command, arguments);
+                break;
             case "eval":
                 AnalyzeCode(scope, arguments, source, "eval",
                     "Run the command directly instead of through eval; if it must be built at run time, write it to a workspace script and run the script.");
@@ -431,6 +473,21 @@ internal sealed class BashCommandAnalyzer
         if (literalName.Contains('/'))
             InspectScript(scope, name, source, "script run by path", requireShellInterpreter: true);
         CollectOperandPaths(scope, command, arguments);
+    }
+
+    /// <summary>Files written by curl -o/--output and wget -O/--output-document.</summary>
+    private static void CollectDownloadOutputs(Scope scope, string command, IReadOnlyList<ShellWord> arguments)
+    {
+        var flags = command == "curl" ? new[] { "-o", "--output" } : ["-O", "--output-document"];
+        for (var index = 0; index < arguments.Count; index++)
+        {
+            var literal = arguments[index].Literal;
+            if (literal is null) continue;
+            if (flags.Contains(literal, StringComparer.Ordinal) && index + 1 < arguments.Count)
+                scope.State.Paths.Add(new(arguments[++index], PathAccess.Write, $"{command} {literal}", scope.Origin));
+            else if (flags[1] is var longFlag && literal.StartsWith(longFlag + "=", StringComparison.Ordinal))
+                scope.State.Paths.Add(new(ShellWord.FromLiteral(literal[(longFlag.Length + 1)..]), PathAccess.Write, $"{command} {longFlag}", scope.Origin));
+        }
     }
 
     private void Continue(Scope scope, int node, IReadOnlyList<ShellWord> argv, string source, bool stdinFromRuntime = false)
@@ -782,10 +839,23 @@ internal sealed class BashCommandAnalyzer
         var read = _scripts.Read(resolved, MaxScriptBytes);
         switch (read.Status)
         {
+            case ShellScriptReadStatus.NotFound when requireShellInterpreter:
+                // A program run by path that does not exist yet is built or installed by this
+                // command (a compiler, npm ci) or fails. It is opaque only when this command
+                // itself writes that file, which would make writing a script a way around rules.
+                scope.State.MissingPrograms.Add((resolved, new(construct + " created by the same command",
+                    TextBounds.BoundDiagnostic(source, 300),
+                    $"'{resolved}' is written and run in one command, so it cannot be inspected first. Write it in one call and run it in a later call.",
+                    scope.Origin)));
+                return;
             case ShellScriptReadStatus.NotFound:
-                if (requireShellInterpreter && !literal.Contains('/')) return;
                 Opaque(scope, construct + " not found", source,
-                    $"'{resolved}' does not exist in the workspace (paths are resolved from the workspace root; cd is not followed). Create the script first, then run it by its path from the workspace root.");
+                    $"'{resolved}' does not exist in the workspace yet, so the shell code it would run cannot be inspected (paths are resolved from the workspace root; cd is not followed). Create the file in one call, then run it in a later call by its path from the workspace root.");
+                return;
+            case ShellScriptReadStatus.OutsideRoot:
+                if (WritableTemporaryRoots.Any(root => read.Target == root || read.Target!.StartsWith(root + "/", StringComparison.Ordinal)))
+                    Opaque(scope, construct + " outside the workspace", source,
+                        $"'{resolved}' links to '{read.Target}' in a temporary directory, which cannot be inspected. Keep scripts inside the workspace.");
                 return;
             case ShellScriptReadStatus.TooLarge:
                 Opaque(scope, construct + " too large to inspect", source,

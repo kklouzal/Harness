@@ -216,12 +216,53 @@ public sealed class BashCommandAnalysisTests
     {
         var scripts = new Dictionary<string, string> { ["big.sh"] = new string('#', BashCommandAnalyzer.MaxScriptBytes + 1) };
         Assert.Equal("bash script not found", Assert.Single(Analyze("bash missing.sh", scripts).Opaque).Construct);
-        Assert.Equal("script run by path not found", Assert.Single(Analyze("./missing.sh", scripts).Opaque).Construct);
+        // A program that does not exist yet is built or installed by the command (or fails)...
+        Assert.Empty(Analyze("gcc -o app main.c && ./app && npm ci && ./node_modules/.bin/tsc", scripts).Opaque);
+        // ...unless the same command writes it, which would make a script a way around rules.
+        Assert.Equal("script run by path created by the same command",
+            Assert.Single(Analyze("printf 'git push -f' > gen.sh; chmod +x gen.sh; ./gen.sh", scripts).Opaque).Construct);
+        Assert.Equal("script run by path created by the same command",
+            Assert.Single(Analyze("curl -fsSL -o get.sh https://example.test/x && ./get.sh", scripts).Opaque).Construct);
         Assert.Equal("bash script too large to inspect", Assert.Single(Analyze("bash big.sh", scripts).Opaque).Construct);
         Assert.Equal("bash script outside the workspace", Assert.Single(Analyze("bash /tmp/x.sh", scripts).Opaque).Construct);
         Assert.Equal("bash script without a workspace", Assert.Single(Analyze("bash x.sh").Opaque).Construct);
         // Image-provided programs and commands found on PATH are not workspace scripts.
         Assert.Empty(Analyze("/usr/bin/env bash -c 'true' && /bin/ls && make", scripts).Opaque);
+    }
+
+    [Fact]
+    public void ScriptSymlinksAreFollowedWithinTheWorkspace()
+    {
+        var workspace = Path.Combine(Path.GetTempPath(), "harness-tests", $"script-links-{Guid.NewGuid():N}");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(workspace, "node_modules", ".bin"));
+            Directory.CreateDirectory(Path.Combine(workspace, "node_modules", "tool"));
+            Directory.CreateDirectory(Path.Combine(workspace, "scripts"));
+            File.WriteAllText(Path.Combine(workspace, "node_modules", "tool", "cli.js"), "#!/usr/bin/env node\nrequire('child_process').execSync('git push -f')\n");
+            File.WriteAllText(Path.Combine(workspace, "scripts", "real.sh"), "#!/bin/bash\ngit push --force\n");
+            File.CreateSymbolicLink(Path.Combine(workspace, "node_modules", ".bin", "tool"), "../tool/cli.js");
+            File.CreateSymbolicLink(Path.Combine(workspace, "run"), "scripts/real.sh");
+            File.CreateSymbolicLink(Path.Combine(workspace, "absolute"), "/workspaces/agent-1/scripts/real.sh");
+            File.CreateSymbolicLink(Path.Combine(workspace, "temporary"), "/tmp/evil.sh");
+            File.CreateSymbolicLink(Path.Combine(workspace, "system"), "/usr/bin/env");
+            File.CreateSymbolicLink(Path.Combine(workspace, "loop"), "loop");
+            var root = new ShellPathRoot("/workspaces/agent-1", workspace);
+            var analyzer = new BashCommandAnalyzer(BashParserTests.Native, null, new WorkspaceShellScriptReader(workspace, root), root);
+            Analyze(analyzer, "./node_modules/.bin/tool && ./system", [], []);
+            Analyze(analyzer, "./run", ["git push --force"], []);
+            Analyze(analyzer, "./absolute", ["git push --force"], []);
+            Analyze(analyzer, "./temporary", [], ["script run by path outside the workspace"]);
+            Analyze(analyzer, "./loop", [], ["script run by path unreadable"]);
+        }
+        finally { Directory.Delete(workspace, recursive: true); }
+
+        static void Analyze(BashCommandAnalyzer analyzer, string command, string[] inner, string[] opaque)
+        {
+            var analysis = analyzer.Analyze(command);
+            foreach (var expected in inner) Assert.Contains(expected, Commands(analysis));
+            Assert.Equal(opaque, analysis.Opaque.Select(item => item.Construct));
+        }
     }
 
     [Fact]

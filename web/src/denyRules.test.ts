@@ -1,0 +1,110 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  emptyRuleDraft, evaluationRequestBody, groupRules, readDenyRuleList, readRuleEvaluation, ruleDraft, ruleRequestBody,
+  type DenyRule,
+} from './denyRules.ts'
+
+const agentId = '20000000-0000-4000-8000-000000000002'
+const projectId = '30000000-0000-4000-8000-000000000003'
+const rule = (overrides: Partial<DenyRule> = {}): DenyRule => ({
+  id: '10000000-0000-4000-8000-000000000001', scope: 'global', projectId: null, agentId: null, kind: 'shell', effect: 'deny',
+  access: null, pattern: 'git * push * {--force*,-f*} *', note: 'No force pushes.', enabled: true, position: 1,
+  defaultKey: 'force-push', source: 'settings', revision: 1, createdAt: '2026-10-26T00:00:00Z', updatedAt: '2026-10-26T00:00:00Z',
+  validationError: null, ...overrides,
+})
+const list = (rules: unknown[]) => ({ rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
+
+test('rule lists decode every scope and kind', () => {
+  const decoded = readDenyRuleList(list([
+    rule(),
+    rule({ id: '10000000-0000-4000-8000-000000000004', scope: 'agent', agentId, kind: 'path', access: 'read', pattern: 'secrets/**' }),
+    rule({ id: null, scope: 'project', projectId, source: 'project_file', revision: 0, createdAt: null, updatedAt: null, defaultKey: null }),
+  ]))
+  assert.equal(decoded.rules.length, 3)
+  assert.equal(decoded.parser.available, true)
+})
+for (const change of [
+  { scope: 'team' }, { kind: 'process' }, { effect: 'block' }, { access: 'read' }, { pattern: '' }, { pattern: 'x'.repeat(1001) },
+  { scope: 'agent' }, { agentId }, { enabled: 'true' }, { position: 1.5 }, { id: null }, { createdAt: 'yesterday' },
+]) {
+  test(`malformed rule ${JSON.stringify(change)} is rejected`, () => assert.throws(() => readDenyRuleList(list([rule(change as Partial<DenyRule>)]))))
+}
+test('a path rule must carry its access', () => {
+  assert.throws(() => readDenyRuleList(list([rule({ kind: 'path', access: null })])))
+})
+test('malformed list envelopes are rejected', () => {
+  for (const bad of [null, [], { rules: [] }, { rules: [], parser: { available: 'yes', error: null }, knownTools: [] },
+    { rules: [], parser: { available: true, error: null }, knownTools: ['Bad Tool'] }])
+    assert.throws(() => readDenyRuleList(bad))
+})
+
+test('groups follow evaluation order and name agents', () => {
+  const groups = groupRules([
+    rule({ id: '10000000-0000-4000-8000-000000000005', scope: 'agent', agentId, position: 2 }),
+    rule({ id: '10000000-0000-4000-8000-000000000006', scope: 'agent', agentId, position: 1 }),
+    rule({ id: '10000000-0000-4000-8000-000000000007', scope: 'project', projectId }),
+    rule({ position: 9 }), rule({ id: '10000000-0000-4000-8000-000000000008', position: 3 }),
+  ], [{ id: agentId, name: 'Coder' }])
+  assert.deepEqual(groups.map(group => group.title), ['Global', 'Project 30000000', 'Agent: Coder'])
+  assert.deepEqual(groups[0].rules.map(item => item.position), [3, 9])
+  assert.deepEqual(groups[2].rules.map(item => item.position), [1, 2])
+  assert.deepEqual(groupRules([], []).map(group => group.key), ['global'])
+})
+
+test('drafts become validated create and update bodies', () => {
+  const draft = { ...emptyRuleDraft(), pattern: 'git push *', note: 'Ask first.' }
+  assert.deepEqual(ruleRequestBody(draft), {
+    scope: 'global', agentId: null, projectId: null, kind: 'shell', effect: 'deny', access: null,
+    pattern: 'git push *', note: 'Ask first.', enabled: true,
+  })
+  const path = ruleRequestBody({ ...draft, scope: 'agent', agentId, kind: 'path', access: 'write', position: '4' }, 3)
+  assert.equal(path.access, 'write')
+  assert.equal(path.agentId, agentId)
+  assert.equal(path.position, 4)
+  assert.equal(path.expectedRevision, 3)
+  assert.deepEqual(ruleDraft(rule({ scope: 'agent', agentId })).agentId, agentId)
+})
+for (const [name, change] of [
+  ['empty pattern', { pattern: '' }], ['multi-line pattern', { pattern: 'a\nb' }], ['long note', { note: 'x'.repeat(2001) }],
+  ['missing agent', { scope: 'agent' }], ['missing project', { scope: 'project', projectId: 'p1' }],
+  ['fractional order', { position: '1.5' }], ['negative order', { position: '-1' }],
+] as const) {
+  test(`invalid draft (${name}) creates no request`, () =>
+    assert.throws(() => ruleRequestBody({ ...emptyRuleDraft(), pattern: 'git *', ...change })))
+}
+test('reserved rules cannot be turned into editable drafts', () => {
+  assert.throws(() => ruleDraft(rule({ effect: 'ask' })))
+  assert.throws(() => ruleDraft(rule({ kind: 'network' })))
+})
+
+test('evaluations decode decisions, parsed commands and opacity', () => {
+  const evaluation = readRuleEvaluation({
+    allowed: false, analysed: true,
+    denials: [{ subjectKind: 'command', subject: 'git push -f', construct: 'script', reason: 'Matches.', suggestion: 'Ask.',
+      uncertain: false, scope: 'global', rule: rule() }],
+    matches: [{ subjectKind: 'command', subject: 'git push -f', scope: 'global', match: 'definite', rule: rule() }],
+    commands: [{ argv: ['git', 'push', '-f'], dynamic: [false, false, false], origin: 'command' }],
+    paths: [{ path: 'out', access: 'write', construct: "redirect '>'", origin: 'command' }],
+    opaque: [], parser: { available: true, error: null },
+  })
+  assert.equal(evaluation.commands?.[0].argv.join(' '), 'git push -f')
+  assert.equal(evaluation.denials[0].rule?.defaultKey, 'force-push')
+  const unparsed = readRuleEvaluation({ allowed: true, analysed: false, denials: [], matches: [], commands: null, paths: null,
+    opaque: null, parser: { available: false, error: 'missing' } })
+  assert.equal(unparsed.commands, null)
+})
+test('an evaluation whose verdict contradicts its denials is rejected', () => {
+  assert.throws(() => readRuleEvaluation({ allowed: true, analysed: false, denials: [{ subjectKind: 'tool', subject: 'exec',
+    construct: 'tool', reason: 'r', suggestion: 's', uncertain: false, scope: 'global', rule: null }], matches: [],
+    parser: { available: true, error: null } }))
+  assert.throws(() => readRuleEvaluation({ allowed: true, analysed: true, denials: [], matches: [],
+    commands: [{ argv: ['a'], dynamic: [], origin: 'command' }], parser: { available: true, error: null } }))
+})
+test('evaluation requests carry exactly one subject', () => {
+  assert.deepEqual(evaluationRequestBody({ subject: 'command', text: 'ls', access: 'read', agentId: '' }), { agentId: null, command: 'ls' })
+  assert.deepEqual(evaluationRequestBody({ subject: 'path', text: '.env', access: 'read', agentId }), { agentId, path: '.env', access: 'read' })
+  assert.deepEqual(evaluationRequestBody({ subject: 'tool', text: 'exec', access: 'read', agentId: '' }), { agentId: null, tool: 'exec' })
+  assert.throws(() => evaluationRequestBody({ subject: 'command', text: '', access: 'read', agentId: '' }))
+  assert.throws(() => evaluationRequestBody({ subject: 'command', text: 'ls', access: 'read', agentId: 'not-an-id' }))
+})

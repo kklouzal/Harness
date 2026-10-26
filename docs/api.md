@@ -209,6 +209,18 @@ See the [TensorFold metric contract](providers.md#tensorfold) for interval and c
 | `GET /api/skills/settings` | — | Owner-wide `mode`: disabled, shadow, or active. | [handler](../src/Harness.Server/SkillEndpoints.cs) |
 | `PUT /api/skills/settings` | { mode } | Update the separate Skills mode; invalid modes return 400. | [handler](../src/Harness.Server/SkillEndpoints.cs) |
 
+### Deny rules
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/rules` | — | `{ rules: [{ id, scope, projectId, agentId, kind, effect, access, pattern, note, enabled, position, defaultKey, source, revision, createdAt, updatedAt, validationError }], parser: { available, error }, knownTools }` for the owner, ordered global, project, agent, then position. `validationError` is set for a stored rule that no longer compiles (for example a removed tool); it does not apply. | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+| `POST /api/rules` | `{ scope, agentId?, projectId?, kind, effect, access?, pattern, note?, enabled?, position? }` | `201` rule. `scope` `global` takes neither target, `agent` requires an owned `agentId` (else `404`), `project` requires `projectId`. `kind` `tool`/`shell`/`path`; `effect` `deny`/`allow`; `access` (`read`/`write`/`read_write`) only and always for path rules; `network` and `ask` are reserved and rejected. Invalid patterns return `400` with the parser's reason. Omitted `position` appends to the scope. At most 1,000 rules per owner (`409`). | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+| `PUT /api/rules/{ruleId}` | Same fields + required `expectedRevision` | Full update; `409` when the revision is stale. Moving a rule to another scope without `position` appends it there. | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+| `DELETE /api/rules/{ruleId}` | `expectedRevision?` (query) | `204`; `409` for a stale supplied revision; `404` when absent. Deleted defaults are not recreated. | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+| `POST /api/rules/evaluate` | `{ agentId?, projectId?, command \| tool \| path + access }` (exactly one subject) | Runs nothing. Returns `{ allowed, analysed, denials, matches, commands, paths, opaque, parser }`: the decision, every matching rule (`definite`/`possible`), and, when shell analysis ran, the simple commands (`argv` with per-word `dynamic` flags and `origin`), path accesses and opaque constructs. Scripts are read from the agent's workspace; without an agent only global (and the given project's Settings) rules apply. | [handler](../src/Harness.Server/DenyRuleEndpoints.cs) |
+
+Rule semantics, defaults and `.harness/rules` are described in [Execution](execution.md#deny-rules).
+
 ### Schedules and background jobs
 
 | Method and path | Input | Behavior | Source |

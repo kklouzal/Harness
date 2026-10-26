@@ -86,7 +86,7 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
                 (scope = 'global' AND project_id IS NULL AND agent_id IS NULL)
                 OR (scope = 'project' AND project_id IS NOT NULL AND agent_id IS NULL)
                 OR (scope = 'agent' AND agent_id IS NOT NULL AND project_id IS NULL)),
-            CONSTRAINT deny_rules_access_check CHECK ((kind = 'path') = (access IS NOT NULL)),
+            CONSTRAINT deny_rules_path_access_check CHECK ((kind = 'path') = (access IS NOT NULL)),
             FOREIGN KEY (agent_id, owner_user_id) REFERENCES agents (id, owner_user_id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS deny_rules_owner_scope_idx
@@ -111,53 +111,53 @@ internal sealed class DenyRuleStore(IConfiguration configuration)
     {
         await using (var schema = new NpgsqlCommand(SchemaSql, connection, transaction))
             await schema.ExecuteNonQueryAsync(cancellationToken);
-        var owners = new List<Guid>();
-        await using (var users = new NpgsqlCommand("SELECT id FROM users ORDER BY id", connection, transaction))
-        await using (var reader = await users.ExecuteReaderAsync(cancellationToken))
-            while (await reader.ReadAsync(cancellationToken)) owners.Add(reader.GetGuid(0));
-        foreach (var owner in owners)
-            await SeedAsync(connection, transaction, owner, null, DenyRuleDefaults.Global, cancellationToken);
+        foreach (var rule in DenyRuleDefaults.Global)
+            await SeedAsync(connection, transaction, null, null, rule, cancellationToken);
     }
 
     /// <summary>Seeds the coding-project defaults once for a new project (projects module hook).</summary>
-    internal static Task SeedProjectDefaultsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
-        SeedAsync(connection, transaction, ownerUserId, projectId, DenyRuleDefaults.Project, cancellationToken);
-
-    private static async Task SeedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid ownerUserId, Guid? projectId, IReadOnlyList<DenyRuleDefault> defaults, CancellationToken cancellationToken)
+    internal static async Task SeedProjectDefaultsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
     {
-        var target = projectId is { } project ? $"project:{project:D}" : "global";
-        foreach (var rule in defaults)
-        {
-            // The seed marker survives deletion of the row, so a removed default stays removed.
-            await using var command = new NpgsqlCommand("""
-                WITH marker AS (
-                    INSERT INTO deny_rule_seeds (owner_user_id, target, default_key)
-                    VALUES (@owner, @target, @key)
-                    ON CONFLICT DO NOTHING
-                    RETURNING 1)
-                INSERT INTO deny_rules (id, owner_user_id, scope, project_id, agent_id, kind, effect, access,
-                    pattern, note, enabled, position, default_key)
-                SELECT @id, @owner, @scope, @project, NULL, @kind, @effect, @access, @pattern, @note, true,
-                    COALESCE((SELECT max(position) FROM deny_rules
-                        WHERE owner_user_id=@owner AND scope=@scope AND project_id IS NOT DISTINCT FROM @project), 0) + 1,
-                    @key
-                FROM marker;
-                """, connection, transaction);
-            command.Parameters.AddWithValue("id", Guid.NewGuid());
-            command.Parameters.AddWithValue("owner", ownerUserId);
-            command.Parameters.AddWithValue("target", target);
-            command.Parameters.AddWithValue("key", rule.Key);
-            command.Parameters.AddWithValue("scope", projectId is null ? "global" : "project");
-            command.Parameters.Add(new NpgsqlParameter("project", NpgsqlDbType.Uuid) { Value = (object?)projectId ?? DBNull.Value });
-            command.Parameters.AddWithValue("kind", DenyRuleNames.Kind(rule.Kind));
-            command.Parameters.AddWithValue("effect", DenyRuleNames.Effect(rule.Effect));
-            command.Parameters.Add(new NpgsqlParameter("access", NpgsqlDbType.Text) { Value = (object?)DenyRuleNames.Access(rule.Access) ?? DBNull.Value });
-            command.Parameters.AddWithValue("pattern", rule.Pattern);
-            command.Parameters.AddWithValue("note", rule.Note);
-            await command.ExecuteNonQueryAsync(cancellationToken);
-        }
+        foreach (var rule in DenyRuleDefaults.Project)
+            await SeedAsync(connection, transaction, ownerUserId, projectId, rule, cancellationToken);
+    }
+
+    /// <summary>
+    /// Seeds one default for one owner and project, or (with no owner) globally for every
+    /// owner. The seed marker survives deletion of the row, so a removed default stays removed;
+    /// defaults added by later releases are seeded once.
+    /// </summary>
+    private static async Task SeedAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid? ownerUserId, Guid? projectId, DenyRuleDefault rule, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            WITH marked AS (
+                INSERT INTO deny_rule_seeds (owner_user_id, target, default_key)
+                SELECT id, @target, @key FROM users WHERE @owner IS NULL OR id=@owner
+                ON CONFLICT DO NOTHING
+                RETURNING owner_user_id)
+            INSERT INTO deny_rules (id, owner_user_id, scope, project_id, agent_id, kind, effect, access,
+                pattern, note, enabled, position, default_key)
+            SELECT gen_random_uuid(), marked.owner_user_id, @scope, @project, NULL, @kind, @effect, @access,
+                @pattern, @note, true,
+                COALESCE((SELECT max(existing.position) FROM deny_rules existing
+                    WHERE existing.owner_user_id=marked.owner_user_id AND existing.scope=@scope
+                      AND existing.project_id IS NOT DISTINCT FROM @project), 0) + 1,
+                @key
+            FROM marked;
+            """, connection, transaction);
+        command.Parameters.Add(new NpgsqlParameter("owner", NpgsqlDbType.Uuid) { Value = (object?)ownerUserId ?? DBNull.Value });
+        command.Parameters.AddWithValue("target", projectId is { } project ? $"project:{project:D}" : "global");
+        command.Parameters.AddWithValue("key", rule.Key);
+        command.Parameters.AddWithValue("scope", projectId is null ? "global" : "project");
+        command.Parameters.Add(new NpgsqlParameter("project", NpgsqlDbType.Uuid) { Value = (object?)projectId ?? DBNull.Value });
+        command.Parameters.AddWithValue("kind", DenyRuleNames.Kind(rule.Kind));
+        command.Parameters.AddWithValue("effect", DenyRuleNames.Effect(rule.Effect));
+        command.Parameters.Add(new NpgsqlParameter("access", NpgsqlDbType.Text) { Value = (object?)DenyRuleNames.Access(rule.Access) ?? DBNull.Value });
+        command.Parameters.AddWithValue("pattern", rule.Pattern);
+        command.Parameters.AddWithValue("note", rule.Note);
+        await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
     internal async Task<IReadOnlyList<DenyRule>> ListAsync(Guid ownerUserId, CancellationToken cancellationToken)
