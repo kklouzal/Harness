@@ -71,6 +71,17 @@ public sealed partial class SubagentStoreTests
                     Assert.Equal(path, item.GetProperty("stdout_path").GetString());
                     Assert.NotEqual("not_queued", item.GetProperty("completion_notice_at_read").GetProperty("kind").GetString());
                 }
+                // A subagent created in a rewound part of the parent's turn is not the parent's:
+                // its jobs leave the parent's history while the parent's own visible job stays.
+                await f.Execute("""
+                    UPDATE tool_executions SET run_sequence=1000
+                    WHERE id=(SELECT creation_tool_id FROM subagent_tasks WHERE id=@child);
+                    UPDATE runs SET visible_through_sequence=999 WHERE id=@run;
+                    """, ("child", child.Id));
+                using (var rewound = JsonDocument.Parse(JsonSerializer.Serialize(await store.ListProviderPayloadAsync(
+                    f.Parent.OwnerUserId, f.Parent.ConversationId, new(20, null, null, null, false), f.Token, f.Parent))))
+                    Assert.Equal(ownJob, Assert.Single(rewound.RootElement.GetProperty("jobs").EnumerateArray()).GetProperty("job_id").GetGuid());
+                await f.Execute("UPDATE runs SET visible_through_sequence=NULL WHERE id=@run;");
                 using (var status = JsonDocument.Parse(JsonSerializer.Serialize(await store.GetProviderPayloadAsync(
                     f.Parent.OwnerUserId, actualConversation, childJob, f.Token))))
                 {
