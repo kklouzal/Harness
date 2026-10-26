@@ -118,7 +118,11 @@ internal static class OpenAiChatStreamParser
                 EnrichTensorFoldMetrics(state, providerLabel);
 
             if (state.FinishReason == "length")
-                throw new ProviderCompletionLimitException(providerLabel, Partial(content, reasoning), state.Usage, state.ProviderMetrics);
+            {
+                var cutCalls = CutCalls(calls);
+                throw new ProviderCompletionLimitException(providerLabel, Partial(content, reasoning), state.Usage, state.ProviderMetrics,
+                    cutCalls ?? [], cutToolCallIdentityMissing: cutCalls is null);
+            }
 
             var hasContent = content.Length != 0;
             var hasCalls = calls.Count != 0;
@@ -165,6 +169,23 @@ internal static class OpenAiChatStreamParser
         {
             throw new ProviderStreamErrorException(signal.Message, Partial(content, reasoning));
         }
+    }
+
+    // The calls in progress at an output-limit stop. Without an ID and name for
+    // each, no trustworthy receipt can answer them (null).
+    private static IReadOnlyList<ProviderToolCall>? CutCalls(List<ToolCallBuilder> calls)
+    {
+        var result = new List<ProviderToolCall>(calls.Count);
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var call in calls)
+        {
+            if (string.IsNullOrWhiteSpace(call.Id) || string.IsNullOrWhiteSpace(call.Name) || !ids.Add(call.Id))
+                return null;
+            result.Add(call.Oversized
+                ? new ProviderToolCall(call.Id, call.Name, HarnessToolCall.OversizedArgumentsPlaceholder(call.ArgumentBytes), call.ArgumentBytes)
+                : new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
+        }
+        return result;
     }
 
     private static PartialProviderTurn Partial(StringBuilder content, StringBuilder reasoning) =>
@@ -946,18 +967,30 @@ internal static class OpenAiChatStreamParser
             string providerLabel,
             PartialProviderTurn partialTurn,
             ProviderUsage? usage,
-            HarnessProviderMetrics? providerMetrics = null)
+            HarnessProviderMetrics? providerMetrics = null,
+            IReadOnlyList<ProviderToolCall>? cutToolCalls = null,
+            bool cutToolCallIdentityMissing = false)
             : base($"{providerLabel} exhausted its completion-token budget (finish_reason 'length').")
         {
             PartialTurn = partialTurn;
             Usage = usage;
             ProviderMetrics = providerMetrics;
+            CutToolCalls = cutToolCalls ?? [];
+            CutToolCallIdentityMissing = cutToolCallIdentityMissing;
         }
 
         public string FinishReason => "length";
         public PartialProviderTurn PartialTurn { get; }
         public ProviderUsage? Usage { get; }
         public HarnessProviderMetrics? ProviderMetrics { get; }
+        public IReadOnlyList<ProviderToolCall> CutToolCalls { get; }
+        public bool CutToolCallIdentityMissing { get; }
+        IReadOnlyList<HarnessToolCall> IHarnessCompletionLimitFailure.CutToolCalls =>
+            CutToolCalls.Select(call => new HarnessToolCall(call.Id, call.Name, call.ArgumentsJson)
+            {
+                OversizedArgumentBytes = call.OversizedArgumentBytes,
+                CutByOutputLimit = true
+            }).ToArray();
         HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
             new(PartialTurn.Content, PartialTurn.ReasoningContent);
         HarnessTurnUsage? IHarnessCompletionLimitFailure.Usage => Usage is null

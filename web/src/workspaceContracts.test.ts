@@ -2,15 +2,20 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { decodeAgent, decodeAgents, decodeConversation, decodeConversations, decodeCurrentUser, decodeExecutionScopes } from './workspaceContracts.ts'
 
-const agent = { id: 'a1', ownerUserId: 'u1', name: 'Builder', systemPrompt: '' }
+const agent = { id: 'a1', ownerUserId: 'u1', name: 'Builder', systemPrompt: '', stepLimit: null }
 const conversation = { id: 'c1', ownerUserId: 'u1', agentId: 'a1', title: 'Plan', providerId: 'p1',
   providerName: 'Local', selectedModel: 'model', reasoningEffort: null }
 
 test('agents decode to exactly the response fields and reject malformed or duplicate rows', () => {
   assert.deepEqual(decodeAgent({ ...agent, extra: true }), agent)
   assert.deepEqual(decodeAgents([agent, { ...agent, id: 'a2' }]).map((item) => item.id), ['a1', 'a2'])
-  for (const invalid of [null, { ...agent, id: '' }, { ...agent, name: '   ' }, { ...agent, systemPrompt: null }, { ...agent, ownerUserId: 3 }])
+  for (const invalid of [null, { ...agent, id: '' }, { ...agent, name: '   ' }, { ...agent, systemPrompt: null }, { ...agent, ownerUserId: 3 },
+    { ...agent, stepLimit: 0 }, { ...agent, stepLimit: 10001 }, { ...agent, stepLimit: 2.5 }, { ...agent, stepLimit: '5' }])
     assert.throws(() => decodeAgent(invalid), /Agent data is invalid/)
+  assert.equal(decodeAgent({ ...agent, stepLimit: 25 }).stepLimit, 25)
+  // An older server without the field means no limit, not invalid data.
+  const { stepLimit: _omitted, ...legacy } = agent
+  assert.equal(decodeAgent(legacy).stepLimit, null)
   assert.throws(() => decodeAgents({}), /Agent list returned an invalid response/)
   assert.throws(() => decodeAgents([agent, agent]), /duplicate/)
 })

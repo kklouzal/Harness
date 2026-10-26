@@ -148,6 +148,20 @@ builder.Services.AddSingleton<ChannelVoiceOutboxStore>();
 builder.Services.AddSingleton<ChannelVoiceIngressQueue>();
 builder.Services.AddSingleton<ChannelVoiceContextStore>();
 builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
+// One command registry for web and channels. Feature modules add commands with
+// AddSingleton<ICommandModule, ...>(); the interpolation policy is the deny-rule seam.
+builder.Services.AddSingleton<ICommandModule, BuiltInCommands>();
+builder.Services.AddSingleton<ICommandInterpolationPolicy, ToolPolicyCommandInterpolationPolicy>();
+builder.Services.AddSingleton<CommandInterpolationRunner>();
+builder.Services.AddSingleton(sp => new CommandExecutionRoots(
+    new Lazy<ExecutionRootResolver>(sp.GetRequiredService<ExecutionRootResolver>)));
+builder.Services.AddSingleton<CommandTemplateStore>();
+builder.Services.AddSingleton<CommandTemplateExpander>();
+builder.Services.AddSingleton<CommandTemplateCatalog>();
+builder.Services.AddSingleton<CommandRegistry>();
+// Read when a bridge starts: adapter discovery at startup must not build the registry graph.
+builder.Services.AddSingleton(sp => new Lazy<ChannelNativeCommandSet>(
+    () => sp.GetRequiredService<CommandRegistry>().NativeChannelCommands));
 builder.Services.AddSingleton<ChannelCommandService>();
 builder.Services.AddSingleton<CloakRuntimeControl>();
 builder.Services.AddSingleton<CloakRuntimeHost>();
@@ -195,6 +209,11 @@ builder.Services.AddSingleton<RunCancellationCoordinator>();
 builder.Services.AddSingleton<RunSteeringCoordinator>();
 builder.Services.AddSingleton<RunSteeringService>();
 builder.Services.AddSingleton<CronJobStore>();
+builder.Services.AddSingleton<DenyRuleStore>();
+builder.Services.AddSingleton(_ => BashParserLibrary.FromApplicationDirectory());
+builder.Services.AddSingleton<DenyRuleToolPolicy>();
+builder.Services.AddSingleton<IToolCallPolicy>(sp => sp.GetRequiredService<DenyRuleToolPolicy>());
+builder.Services.AddSingleton<ToolCallPolicyChain>();
 builder.Services.AddSingleton<SubagentStore>();
 builder.Services.AddHostedService<RunWorker>();
 builder.Services.AddHostedService<SubagentWorker>();
@@ -476,6 +495,7 @@ app.MapPut("/api/settings", async (
 });
 
 app.MapHarnessFeatures();
+app.MapCommandEndpoints();
 app.MapToolCallDetails();
 app.MapGoalLedger();
 app.MapSkills();
@@ -483,6 +503,7 @@ app.MapWebSearch();
 app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();
+app.MapDenyRules();
 app.MapMemoryWiki();
 app.MapStorageGovernance();
 app.MapProviderAuthentication();

@@ -6,7 +6,26 @@ export function agentSystemPromptBytes(prompt: string): number {
 
 const DEFAULT_AGENT_PROMPT_PREVIEW = 96
 
-type AgentEditableFields = { name: string; systemPrompt: string }
+// RunStepLimit on the server: the provider calls one run may make; null is unlimited.
+export const AGENT_STEP_LIMIT_MIN = 1
+export const AGENT_STEP_LIMIT_MAX = 10_000
+
+export function isAgentStepLimit(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value)
+    && value >= AGENT_STEP_LIMIT_MIN && value <= AGENT_STEP_LIMIT_MAX
+}
+
+/** The editor's text: blank is unlimited (null); anything else must be a whole number in range. */
+export function parseAgentStepLimit(text: string): { value: number | null } | { error: string } {
+  const trimmed = text.trim()
+  if (trimmed === '') return { value: null }
+  const value = /^\d+$/.test(trimmed) ? Number(trimmed) : Number.NaN
+  return isAgentStepLimit(value)
+    ? { value }
+    : { error: `Enter a whole number from ${AGENT_STEP_LIMIT_MIN} to ${AGENT_STEP_LIMIT_MAX.toLocaleString()}, or leave it blank for no limit.` }
+}
+
+type AgentEditableFields = { name: string; systemPrompt: string; stepLimit: number | null }
 
 export function agentPromptPreview(prompt: string, maximum = DEFAULT_AGENT_PROMPT_PREVIEW): string {
   const normalized = prompt.trim().replace(/\s+/g, ' ')
@@ -22,4 +41,5 @@ export function agentDraftIsDirty(
   draft: AgentEditableFields,
 ): boolean {
   return saved.name !== draft.name || saved.systemPrompt !== draft.systemPrompt
+    || saved.stepLimit !== draft.stepLimit
 }

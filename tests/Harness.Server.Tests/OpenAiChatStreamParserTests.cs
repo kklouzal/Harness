@@ -419,6 +419,41 @@ public sealed class OpenAiChatStreamParserTests
     }
 
     [Fact]
+    public async Task LengthInsideToolCallArgumentsReportsTheCutCallsWithTheirReceivedPrefix()
+    {
+        var stream = Chunk("{\"content\":\"Writing the file.\",\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{\\\"command\\\":\\\"ls\\\"}\"}},{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"file_create\",\"arguments\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"content\\\":\\\"abc\"}}]}")
+            + Chunk("{}", "length") + Done;
+
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
+            Parse(stream));
+
+        Assert.False(exception.CutToolCallIdentityMissing);
+        Assert.Equal("Writing the file.", exception.PartialTurn.Content);
+        // Every call in the stopped response is reported, even one whose JSON looks complete.
+        Assert.Equal(
+            [new OpenAiChatStreamParser.ProviderToolCall("c1", "exec", "{\"command\":\"ls\"}"),
+             new OpenAiChatStreamParser.ProviderToolCall("c2", "file_create", "{\"path\":\"a.txt\",\"content\":\"abc")],
+            exception.CutToolCalls);
+        var cut = ((IHarnessCompletionLimitFailure)exception).CutToolCalls;
+        Assert.All(cut, call => Assert.True(call.CutByOutputLimit));
+        Assert.Equal(["c1", "c2"], cut.Select(call => call.CallId));
+    }
+
+    [Fact]
+    public async Task LengthBeforeAToolCallHasAnIdentityLeavesNoAnswerableCall()
+    {
+        var stream = Chunk("{\"tool_calls\":[{\"index\":0,\"type\":\"function\",\"function\":{\"arguments\":\"{\"}}]}")
+            + Chunk("{}", "length") + Done;
+
+        var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
+            Parse(stream));
+
+        Assert.True(exception.CutToolCallIdentityMissing);
+        Assert.Empty(exception.CutToolCalls);
+        Assert.False(OutputLimitContinuation.CanRecover(exception));
+    }
+
+    [Fact]
     public async Task LlamaCppCompletionLimitRetainsNativeCacheHitTelemetry()
     {
         var stream = Chunk("{\"content\":\"unfinished answer\"}")

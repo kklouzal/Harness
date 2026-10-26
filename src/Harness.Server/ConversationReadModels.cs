@@ -62,7 +62,9 @@ internal sealed record RunResponse(
     string ProviderName,
     string ProviderModel,
     string? ProviderReasoningEffort,
-    string? GoalLedgerError)
+    string? GoalLedgerError,
+    // Why Harness ended the run early, beyond its status: "step_limit" or null.
+    string? StopReason)
 {
     internal static RunResponse Read(DbDataReader reader, int offset = 0) => new(
         reader.GetGuid(offset),
@@ -83,7 +85,8 @@ internal sealed record RunResponse(
         reader.GetGuid(offset + 14), reader.GetString(offset + 15),
         reader.GetString(offset + 16),
         reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17),
-        reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18));
+        reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18),
+        reader.IsDBNull(offset + 19) ? null : reader.GetString(offset + 19));
 }
 
 // A row carries either its output (stdout, stderr) or, when a reader omits it

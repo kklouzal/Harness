@@ -163,6 +163,13 @@ internal static class ToolCallNormalizer
         $"{providerLabel} requested unknown tool '{TextBounds.BoundDiagnostic(name, 100)}'. The closest advertised tool is " +
         $"'{canonical}'; call it by that exact name. '{canonical}' was not run because the arguments were invalid for it: {argumentError}";
 
+    // The central cut-off form for a call the provider was still writing when it
+    // reached its output limit. Even a complete-looking prefix never runs.
+    internal static string OutputLimitCutError(string providerLabel, string name, int receivedBytes) =>
+        $"{providerLabel} reached its output limit (finish_reason length) after {receivedBytes} bytes of arguments for " +
+        $"'{TextBounds.BoundDiagnostic(name, 100)}', so the call was cut off and no tool ran. Resend it as one complete call, " +
+        "splitting long content across smaller calls.";
+
     // The transport kept none of an oversized argument document. Name the limit
     // and the tool's own per-call text limits so the model can split the work.
     internal static string OversizedArgumentsError(
