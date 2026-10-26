@@ -113,7 +113,7 @@ internal sealed class UpstreamService(
     {
         "remote_branch_diverged", "remote_branch_changed", "credentials_rejected", "permission_missing",
         "repository_not_found", "repository_moved", "push_rejected", "credential_missing", "credential_unreadable",
-        "credential_key_changed", "repository_alternates", "repository_unavailable", "project_offline"
+        "credential_key_changed", "repository_alternates", "repository_unavailable", "project_offline", "invalid_settings"
     };
 
     // ---- Settings ----
@@ -452,6 +452,12 @@ internal sealed class UpstreamService(
     private async Task<UpstreamPushResult> PushAsync(UpstreamProjectRecord project, UpstreamSettings upstream, string token,
         UpstreamPullRequestRecord record, string tip, bool rewritten, CancellationToken cancellationToken)
     {
+        // A record keeps the branch name it was first pushed under, also after a prefix change.
+        // Harness never writes the default branch, so settings that later made that name the
+        // default branch refuse the push (never a plain or force-with-lease push to it).
+        if (string.Equals(record.RemoteBranch, upstream.DefaultBranch, StringComparison.Ordinal))
+            throw new UpstreamException("invalid_settings",
+                $"This conversation's branch {record.RemoteBranch} is now the upstream's default branch, which Harness never pushes. Change the default branch setting back.");
         var repository = await git.OpenRepositoryAsync(project.ProjectId, cancellationToken);
         var recorded = record.PushedCommit;
         var result = await git.PushAsync(repository, upstream.Repository, token, tip, record.RemoteBranch,

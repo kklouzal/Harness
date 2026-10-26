@@ -346,6 +346,35 @@ public sealed class UpstreamPostgreSqlTests
         Assert.Equal(rewritten, FixtureGit.Ref(harness.Upstream, "refs/heads/" + remote));
         Assert.NotNull((await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!.ForcedAt);
 
+        // Settings that made this conversation's kept branch name the default branch: never pushed.
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(token);
+            await using var reconfigure = new NpgsqlCommand(
+                "UPDATE project_upstreams SET default_branch=@branch, branch_prefix='other/' WHERE project_id=@project", connection);
+            reconfigure.Parameters.AddWithValue("branch", remote);
+            reconfigure.Parameters.AddWithValue("project", harness.ProjectId);
+            await reconfigure.ExecuteNonQueryAsync(token);
+        }
+        var onDefault = FixtureGit.Commit(harness.ProjectRepository, FixtureGit.Ref(harness.ProjectRepository, "refs/heads/main"),
+            "on default", "Agent: on default");
+        await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, conversation, onDefault, true, token);
+        await harness.Service.RunDueWorkAsync(16, token);
+        Assert.Equal(rewritten, FixtureGit.Ref(harness.Upstream, "refs/heads/" + remote));
+        record = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!;
+        Assert.Equal("invalid_settings", JsonSerializer.SerializeToElement(record.PushError).GetProperty("code").GetString());
+        using (var direct = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+            Assert.Equal("invalid_settings", (await Json(direct)).GetProperty("code").GetString());
+        Assert.Equal(rewritten, FixtureGit.Ref(harness.Upstream, "refs/heads/" + remote));
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(token);
+            await using var restore = new NpgsqlCommand(
+                "UPDATE project_upstreams SET default_branch='main', branch_prefix='harness/demo-project/' WHERE project_id=@project", connection);
+            restore.Parameters.AddWithValue("project", harness.ProjectId);
+            await restore.ExecuteNonQueryAsync(token);
+        }
+
         // Someone pushed to the branch on GitHub: Harness never overwrites it.
         var foreign = FixtureGit.Commit(harness.Upstream, rewritten, "foreign", "Update branch");
         FixtureGit.Run(harness.Upstream, "update-ref", "refs/heads/" + remote, foreign);
