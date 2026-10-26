@@ -306,6 +306,31 @@ public sealed class ChannelCodingBindingPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task TheFirstMessageWithAnAttachmentCreatesThePendingWorktreeForItsInbox()
+    {
+        SkipWithoutGit();
+        await using var fixture = await StartAsync("coding-binding-attachment");
+        var agent = await CreateAgentAsync(fixture.Client);
+        var project = await CreateProjectAsync(fixture, agent, "Crashes");
+        var text = await CreateBindingAsync(fixture, Binding(fixture, agent, "Crash chat", "text", "single", project));
+        var conversation = text.GetProperty("conversationId").GetGuid();
+        var address = new ChannelNativeAddress("server", "text", null);
+        var envelope = Message("attach-1", "allowed", "Why does this crash?", address) with
+        {
+            Attachments = [new ChannelAttachmentReference("native-log", "crash.log", "file", "text/plain",
+                CodingChannelPlugin.AttachmentBytes.Length, address)]
+        };
+        var receipt = await ProcessAsync(fixture, fixture.Worker(), envelope);
+        Assert.Equal("admitted", await ScalarAsync<string>("SELECT status FROM channel_inbound_events WHERE id=@id", receipt.Id));
+        var branch = (await fixture.Service.Store.GetBranchAsync(fixture.Owner.Id, conversation, Token))!;
+        Assert.Equal("present", branch.WorktreeState);
+        var path = await ScalarAsync<string>("SELECT workspace_relative_path FROM message_attachments WHERE source_channel_event_id=@id",
+            receipt.Id);
+        Assert.Equal(CodingChannelPlugin.AttachmentBytes,
+            await File.ReadAllBytesAsync(Path.Combine(fixture.Service.Worktree(branch).ServerPath, path), Token));
+    }
+
+    [PostgreSqlFact]
     public async Task ProjectBindingApiValidatesTheProjectAndBoundProjectsCannotBeDeleted()
     {
         SkipWithoutGit();
@@ -513,14 +538,19 @@ public sealed class ChannelCodingBindingPostgreSqlTests
     }
 
     private sealed class CodingChannelPlugin : IChannelPlugin, IChannelInboundTextCapability,
-        IChannelInboundGroupMessagesCapability, IChannelInboundThreadsCapability
+        IChannelInboundGroupMessagesCapability, IChannelInboundThreadsCapability, IChannelInboundAttachmentsCapability
     {
         internal const string Type = "test-coding-channel";
+        internal static readonly byte[] AttachmentBytes = "crash log\n"u8.ToArray();
+
+        public Task DownloadAsync(ChannelAccountContext account, ChannelAttachmentReference attachment, Stream destination,
+            CancellationToken cancellationToken) => destination.WriteAsync(AttachmentBytes, cancellationToken).AsTask();
 
         public ChannelPluginDescriptor Descriptor { get; } = new(
             Type,
             "Test coding channel",
-            ChannelCapabilities.InboundText | ChannelCapabilities.InboundGroupMessages | ChannelCapabilities.InboundThreads,
+            ChannelCapabilities.InboundText | ChannelCapabilities.InboundGroupMessages | ChannelCapabilities.InboundThreads
+            | ChannelCapabilities.InboundAttachments,
             [],
             ChannelBindingPresentationDescriptor.Generic with
             {

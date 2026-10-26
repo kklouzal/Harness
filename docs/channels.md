@@ -119,7 +119,7 @@ the authorized conversation has queued/running work.
 
 ## Coding bindings
 
-A text binding can target a [coding project](coding.md) of its owner (**Channel Bindings → Project**). Every conversation such a binding creates is a coding conversation of that project: the database rows (`project_branches`, `coding_conversations`) are written in the same transaction as the conversation, and the branch ref and worktree follow lazily before its first run, so routing never runs git.
+A text binding can target a [coding project](coding.md) of its owner (**Channel Bindings → Project**). Every conversation such a binding creates is a coding conversation of that project: the database rows (`project_branches`, `coding_conversations`) are written in the same transaction as the conversation, and the branch ref and worktree follow lazily before its first run (or before a command or an inbound attachment needs the worktree; an attachment whose worktree cannot be created is answered with `attachment_unavailable`), so routing never runs git.
 
 | Channel | Conversations |
 |---|---|
