@@ -7,10 +7,10 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "637ff27da665"
+    app.kubernetes.io/version: "ffb3d4e5475b"
   annotations:
-    harness.openclaw.dev/source-commit: 637ff27da6651e5bb9f2b1d421eadbcade7e7ff0
-    harness.openclaw.dev/rebuilt-at: "2026-10-26T00:04:21.070671+00:00"
+    harness.openclaw.dev/source-commit: ffb3d4e5475b26a5e492c66ccaa2323d367bacfb
+    harness.openclaw.dev/rebuilt-at: "2026-10-26T02:20:46.847619+00:00"
 spec:
   replicas: 1
   selector:
@@ -23,15 +23,15 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: web
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "637ff27da665"
+        app.kubernetes.io/version: "ffb3d4e5475b"
       annotations:
-        harness.openclaw.dev/source-commit: 637ff27da6651e5bb9f2b1d421eadbcade7e7ff0
+        harness.openclaw.dev/source-commit: ffb3d4e5475b26a5e492c66ccaa2323d367bacfb
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:637ff27da665
+          image: harness-web:ffb3d4e5475b
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
