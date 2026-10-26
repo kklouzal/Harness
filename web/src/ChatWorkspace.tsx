@@ -116,7 +116,7 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
-import { SegmentedControl, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { SegmentedControl, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import type {
   Agent,
@@ -265,7 +265,8 @@ type ChatWorkspaceProps = {
   agentMutations: RequestGuard
   /** Which rail the Chat page shows (persisted per tab by the shell). */
   chatMode: ChatMode
-  setChatMode: (mode: ChatMode) => void
+  /** Switches the mode; the shell restores the entered mode's own selection. */
+  switchChatMode: (mode: ChatMode) => void
   ref?: Ref<ChatWorkspaceHandle>
 }
 
@@ -282,7 +283,7 @@ type CodingDialog =
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
   loadingAgents, loadingConversations, providers, providerPlugins, runtimeSettings, contextControlRevision, composerDrafts,
-  queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, chatMode, setChatMode, ref,
+  queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, chatMode, switchChatMode, ref,
 }: ChatWorkspaceProps) {
   const {
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
@@ -454,6 +455,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
     conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
+  // Conversation mode lists only ordinary conversations; coding ones are listed under their project.
+  const ordinaryConversations = useMemo(() => conversations.filter((conversation) => conversation.projectId === null), [conversations])
   // The transcript's agent is the conversation's own: across an agent switch the old
   // transcript is still rendered once before the conversation state resets.
   const conversationAgentName = selectedConversation
@@ -2853,12 +2856,27 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 900px)').matches)
       setCodingInspector(current => current.open ? { ...current, open: false } : current)
   }, [selectedConversationId])
+  // Coding mode without a selected coding conversation: the rail's create actions, never a conversation of the other mode.
+  const codingEmptyProjects = codingProjects.projects?.status === 'loaded' ? codingProjects.projects.value : null
+  const codingEmptyState = useMemo(() => <WorkspaceEmptyState
+    description="Coding conversations are listed under their project in the Projects rail. Each one works on its own branch and worktree."
+    title="Select a coding conversation or create a project">
+    <div className="coding-empty-actions">
+      <button aria-haspopup="dialog" onClick={openCreateProject} type="button"><Icon name="plus" />New project</button>
+      {codingEmptyProjects?.filter(project => project.state === 'ready').map(project => {
+        const offline = project.storageKind !== 'local' && codingProjects.storage[project.id]?.state === 'offline'
+        return <button aria-haspopup="dialog" className="secondary-button" disabled={offline} key={project.id}
+          onClick={() => openNewCodingConversation(project)} title={offline ? 'A new conversation needs the project’s share, which is offline.' : undefined}
+          type="button"><Icon name="plus" />New conversation in {project.name}</button>
+      })}
+    </div>
+  </WorkspaceEmptyState>, [codingEmptyProjects, codingProjects.storage, openCreateProject, openNewCodingConversation])
   const chatModeSwitch = useMemo(() => <div className="chat-mode-bar">
-    <SegmentedControl className="chat-mode-switch" label="Chat mode" onChange={setChatMode} options={[
+    <SegmentedControl className="chat-mode-switch" label="Chat mode" onChange={switchChatMode} options={[
       { value: 'conversation', label: <><Icon name="chat" />Conversation</>, title: 'Conversations with your agents' },
       { value: 'coding', label: <><Icon name="code" />Coding</>, title: 'Projects: each conversation works on its own git branch' },
     ]} value={chatMode} />
-  </div>, [chatMode, setChatMode])
+  </div>, [chatMode, switchChatMode])
   const codingRailSelected = useMemo(() => selectedCoding && codingSession.mode ? {
     snapshot: selectedCoding, mode: codingSession.mode.mode, state: codingSession.state?.value ?? null,
     pullRequest: codingSession.pullRequest?.value ?? null,
@@ -2959,7 +2977,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         selectedConversationId={selectedConversationId}
       /></LazyView> : <ConversationRail
         agents={agents}
-        conversations={conversations}
+        conversations={ordinaryConversations}
         pendingQuestions={pendingQuestions}
         selectedAgent={selectedAgent}
         selectedConversation={selectedConversation}
@@ -2994,9 +3012,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     >
       <WorkspaceContent labelledBy="messages-title">
         <WorkspaceHeader
-          eyebrow={selectedCoding ? `Coding · ${selectedCoding.projectName}` : 'Messages'}
+          eyebrow={selectedCoding ? `Coding · ${selectedCoding.projectName}` : chatMode === 'coding' ? 'Coding' : 'Messages'}
           title={<span className="conversation-title-with-timer">
-            <span>{selectedConversation?.title ?? 'No conversation selected'}</span>
+            <span>{selectedConversation?.title ?? (chatMode === 'coding' ? 'No coding conversation selected' : 'No conversation selected')}</span>
             {selectedConversation && timerRun?.conversationId === selectedConversation.id
               && <TurnTimer key={timerRun.id} run={timerRun} />}
           </span>}
@@ -3125,7 +3143,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 </small>}
               </div>
             )}
-            {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
+            {!selectedConversation && (chatMode === 'coding' ? codingEmptyState
+              : <p className="muted">Choose a conversation to view its messages.</p>)}
             {selectedConversation && loadingMessages && <p className="muted" role="status">Loading messages…</p>}
             {selectedConversation && !loadingMessages && messages.length === 0
               && reasoningMessages.length === 0 && toolExecutions.length === 0

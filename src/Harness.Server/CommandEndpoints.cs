@@ -208,17 +208,17 @@ internal static class CommandEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name, c.selected_model, c.reasoning_effort
+            SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name, c.selected_model, c.reasoning_effort, cc.project_id
             FROM conversations c
             INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
             WHERE c.id=@id AND c.owner_user_id=@owner;
             """, connection);
         command.Parameters.AddWithValue("id", conversationId);
         command.Parameters.AddWithValue("owner", owner);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
-            ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
-                reader.GetGuid(4), reader.GetString(5), reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetString(7))
+            ? FeatureEndpoints.ReadConversationResponse(reader)
             : null;
     }
 

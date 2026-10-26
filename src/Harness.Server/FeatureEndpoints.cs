@@ -875,7 +875,8 @@ internal static class FeatureEndpoints
             WHERE c.id=@conversation AND c.owner_user_id=@owner
               AND p.id=@provider AND p.owner_user_id=@owner
             RETURNING c.id, c.owner_user_id, c.agent_id, c.title,
-                      c.provider_id, p.name, c.selected_model, c.reasoning_effort
+                      c.provider_id, p.name, c.selected_model, c.reasoning_effort,
+                      (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = c.id)
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation", conversationId);
@@ -886,10 +887,7 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-            response = new ConversationResponse(
-                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
-                reader.GetGuid(4), reader.GetString(5), reader.GetString(6),
-                reader.IsDBNull(7) ? null : reader.GetString(7));
+            response = ReadConversationResponse(reader);
         }
         await transaction.CommitAsync(cancellationToken);
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
@@ -1080,8 +1078,9 @@ internal static class FeatureEndpoints
             );
 
             SELECT c.id, c.owner_user_id, c.agent_id, c.title, c.provider_id, p.name,
-                   c.selected_model, c.reasoning_effort
+                   c.selected_model, c.reasoning_effort, cc.project_id
             FROM conversations c INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            LEFT JOIN coding_conversations cc ON cc.conversation_id = c.id
             WHERE c.agent_id = @agent_id AND c.owner_user_id = @owner_user_id
               AND NOT EXISTS (
                   SELECT 1 FROM cron_jobs j WHERE j.conversation_id=c.id)
@@ -1104,12 +1103,7 @@ internal static class FeatureEndpoints
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            conversations.Add(new ConversationResponse(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.GetGuid(2),
-                reader.GetString(3), reader.GetGuid(4), reader.GetString(5),
-                reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetString(7)));
+            conversations.Add(ReadConversationResponse(reader));
         }
 
         return Results.Ok(conversations);
@@ -1242,7 +1236,7 @@ internal static class FeatureEndpoints
             WHERE id = @agent_id AND owner_user_id = @owner_user_id
             RETURNING id, owner_user_id, agent_id, title, provider_id,
                 (SELECT name FROM providers WHERE providers.id=conversations.provider_id),
-                selected_model, reasoning_effort;
+                selected_model, reasoning_effort, NULL::uuid;
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -1258,12 +1252,7 @@ internal static class FeatureEndpoints
             return Results.NotFound();
         }
 
-        return Results.Json(new ConversationResponse(
-            reader.GetGuid(0),
-            reader.GetGuid(1),
-            reader.GetGuid(2),
-            reader.GetString(3), reader.GetGuid(4), reader.GetString(5),
-            reader.GetString(6), reader.IsDBNull(7) ? null : reader.GetString(7)), statusCode: StatusCodes.Status201Created);
+        return Results.Json(ReadConversationResponse(reader), statusCode: StatusCodes.Status201Created);
     }
 
     private static async Task<IResult> ListMessagesAsync(
@@ -1755,7 +1744,8 @@ internal static class FeatureEndpoints
             WHERE id = @id AND owner_user_id = @owner_user_id
             RETURNING id, owner_user_id, agent_id, title, provider_id,
                 (SELECT name FROM providers WHERE providers.id=conversations.provider_id),
-                selected_model, reasoning_effort;
+                selected_model, reasoning_effort,
+                (SELECT cc.project_id FROM coding_conversations cc WHERE cc.conversation_id = conversations.id);
             """;
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -1770,10 +1760,7 @@ internal static class FeatureEndpoints
             return Results.NotFound();
         }
 
-        var response = new ConversationResponse(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
-            reader.GetGuid(4), reader.GetString(5), reader.GetString(6),
-            reader.IsDBNull(7) ? null : reader.GetString(7));
+        var response = ReadConversationResponse(reader);
         await reader.DisposeAsync();
         deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
         notificationBroadcaster.NotifyAttentionChanged(currentIdentity.User.Id);
@@ -2708,9 +2695,20 @@ internal static class FeatureEndpoints
     private static AgentResponse ReadAgentResponse(NpgsqlDataReader reader) => new(
         reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
         reader.IsDBNull(4) ? null : reader.GetInt32(4));
+    /// <summary>
+    /// A conversation as every conversation endpoint returns it. <paramref name="ProjectId"/> names the
+    /// coding project of a coding conversation (its <c>coding_conversations</c> row, fixed at creation)
+    /// and is null for an ordinary conversation; the web's Conversation and Coding modes are split by it.
+    /// </summary>
     internal sealed record ConversationResponse(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
-        Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort);
+        Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort, Guid? ProjectId);
+
+    /// <summary>Reads the nine conversation columns, in <see cref="ConversationResponse"/> order.</summary>
+    internal static ConversationResponse ReadConversationResponse(NpgsqlDataReader reader) => new(
+        reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
+        reader.GetGuid(4), reader.GetString(5), reader.GetString(6),
+        reader.IsDBNull(7) ? null : reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetGuid(8));
 
     internal sealed record TurnResponse(MessageResponse Message, RunResponse Run);
 

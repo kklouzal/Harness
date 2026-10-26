@@ -97,6 +97,15 @@ test('navigation consumes only the exact request generation and intended agent l
     { agentId: 'b', conversationId: 'both' })
 })
 
+test('a mode-switch navigation that names no conversation consumes its load without a target', () => {
+  // Restoring a Chat mode whose last selection had no conversation: the load is matched (so no
+  // default conversation is chosen) but nothing is opened.
+  const request = { generation: 4, agentId: 'b', conversationId: null, mode: 'coding' as const }
+  const load = { generation: 21, agentId: 'b', navigationGeneration: request.generation }
+  assert.equal(unsentNavigationMatchesLoad(request, load, 21), true)
+  assert.equal(resolveUnsentNavigation(request, load, 21, knownB), null)
+})
+
 test('same-agent absence does not fall back and a moved target is removable', () => {
   const request = { generation: 3, agentId: 'a', conversationId: 'draft' }
   const moved = [{ id: 'draft', agentId: 'b', title: 'Moved' }]

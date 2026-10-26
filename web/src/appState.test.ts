@@ -240,19 +240,26 @@ test('conversation deletion confirmation is scoped and resets when ineligible', 
   })
 })
 
+const listed = (...ids: string[]) => ids.map((id) => ({ id, projectId: id.startsWith('coding') ? 'project' : null }))
+
 test('post-delete selection prefers the following displayed conversation', () => {
-  const conversations = [{ id: 'first' }, { id: 'target' }, { id: 'following' }, { id: 'last' }]
+  const conversations = listed('first', 'target', 'following', 'last')
   assert.equal(adjacentConversationIdAfterDelete(conversations, 'target'), 'following')
   assert.equal(adjacentConversationIdAfterDelete(conversations, 'first'), 'target')
 })
 
 test('post-delete selection falls back to preceding only when no following item remains', () => {
-  assert.equal(adjacentConversationIdAfterDelete(
-    [{ id: 'first' }, { id: 'middle' }, { id: 'last' }],
-    'last',
-  ), 'middle')
-  assert.equal(adjacentConversationIdAfterDelete([{ id: 'only' }], 'only'), null)
-  assert.equal(adjacentConversationIdAfterDelete([{ id: 'preserve' }], 'missing'), null)
+  assert.equal(adjacentConversationIdAfterDelete(listed('first', 'middle', 'last'), 'last'), 'middle')
+  assert.equal(adjacentConversationIdAfterDelete(listed('only'), 'only'), null)
+  assert.equal(adjacentConversationIdAfterDelete(listed('preserve'), 'missing'), null)
+})
+
+test('post-delete selection stays within the deleted conversation’s Chat mode', () => {
+  // The Conversation rail skips coding conversations; deleting a coding conversation shows Coding's empty state.
+  assert.equal(adjacentConversationIdAfterDelete(listed('target', 'coding-next', 'following'), 'target'), 'following')
+  assert.equal(adjacentConversationIdAfterDelete(listed('previous', 'target', 'coding-next'), 'target'), 'previous')
+  assert.equal(adjacentConversationIdAfterDelete(listed('target', 'coding-only'), 'target'), null)
+  assert.equal(adjacentConversationIdAfterDelete(listed('plain', 'coding-target', 'coding-next'), 'coding-target'), null)
 })
 
 test('resource-scoped mutation error is hidden after switching while bootstrap remains', () => {

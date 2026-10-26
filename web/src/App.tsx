@@ -40,6 +40,16 @@ import {
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
 import { api } from './appApi.ts'
+import {
+  acceptsNavigationTarget,
+  conversationMode,
+  defaultModeConversationId,
+  modeSwitchStep,
+  otherChatMode,
+  recordShownSelection,
+  restoredModeSelections,
+  type ChatModeSelections,
+} from './chatSelection.ts'
 import { decodeAgents, decodeConversations, decodeCurrentUser } from './workspaceContracts.ts'
 import { decodeRuntimeSettings } from './runtimeSettings.ts'
 import type {
@@ -147,6 +157,10 @@ export function App() {
   const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>(() =>
     initialWorkspaceNavigationRef.current?.settingsRegistry ?? 'providers')
   const [chatMode, setChatMode] = useState<ChatMode>(() => initialWorkspaceNavigationRef.current?.chatMode ?? 'conversation')
+  // Each Chat mode's last selection; the shown selection is always the shown mode's.
+  const [modeSelections, setModeSelections] = useState<ChatModeSelections>(() =>
+    restoredModeSelections(initialWorkspaceNavigationRef.current))
+  const chatModeRef = useRef(chatMode)
   const [selectedSettingsProviderId, setSelectedSettingsProviderId] = useState<string | null>(null)
   const selectedSettingsProviderIdRef = useRef(selectedSettingsProviderId)
   const chatRef = useRef<ChatWorkspaceHandle>(null)
@@ -230,6 +244,7 @@ export function App() {
     selectedSettingsProviderIdRef.current = selectedSettingsProviderId
     selectedConversationIdRef.current = selectedConversationId
     selectedAgentIdRef.current = selectedAgentId
+    chatModeRef.current = chatMode
     agentsRef.current = agents
     conversationsRef.current = conversations
     composerSessionRef.current = composerSession
@@ -255,6 +270,7 @@ export function App() {
         settingsRegistry,
         wikiPageId: selectedWikiPageId,
         chatMode,
+        otherModeSelection: modeSelections[otherChatMode(chatMode)],
       })
     } catch {
       // Navigation recovery is optional; a blocked storage area must not affect the workspace.
@@ -262,6 +278,7 @@ export function App() {
   }, [
     activeView,
     chatMode,
+    modeSelections,
     selectedAgentId,
     selectedConversationId,
     selectedWikiPageId,
@@ -269,6 +286,16 @@ export function App() {
     settingsSection,
     workspaceNavigationReady,
   ])
+
+  useEffect(() => {
+    setModeSelections((current) => recordShownSelection(current, {
+      mode: chatMode,
+      agentId: selectedAgentId,
+      conversationId: selectedConversationId,
+      reconciledAgentId: reconciledConversationAgentId,
+      conversations,
+    }))
+  }, [chatMode, conversations, reconciledConversationAgentId, selectedAgentId, selectedConversationId])
 
   useEffect(() => {
     setComposerConversations((current) => {
@@ -510,18 +537,21 @@ export function App() {
         chatRef.current?.confirmConversationDirectory(agentId, items)
         setConversations(items)
         setReconciledConversationAgentId(selectedAgentId)
-        const target = resolveUnsentNavigation(
-          pendingUnsentNavigationRef.current,
+        const pendingRequest = pendingUnsentNavigationRef.current
+        const route = resolveUnsentNavigation(
+          pendingRequest,
           { generation: loadGeneration, agentId: selectedAgentId, navigationGeneration },
           conversationListGenerationRef.current,
           items,
         )
         const matchingPendingLoad = unsentNavigationMatchesLoad(
-          pendingUnsentNavigationRef.current,
+          pendingRequest,
           { generation: loadGeneration, agentId: selectedAgentId, navigationGeneration },
           conversationListGenerationRef.current,
         )
         if (matchingPendingLoad) pendingUnsentNavigationRef.current = null
+        const routed = route ? items.find((conversation) => conversation.id === route.conversationId) : undefined
+        const target = routed && matchingPendingLoad && acceptsNavigationTarget(routed, pendingRequest.mode) ? routed : null
         const initialRoute = initialNotificationRouteRef.current
         const initialTarget = initialRoute?.agentId === selectedAgentId
           ? items.find((conversation) => conversation.id === initialRoute.conversationId)
@@ -529,22 +559,24 @@ export function App() {
         const restored = initialWorkspaceNavigationRef.current
         const restoredConversationId = restored?.agentId === selectedAgentId ? restored.conversationId : null
         if (restored?.agentId === selectedAgentId) restored.conversationId = null
+        // A restored conversation reopens only in the mode it was saved under.
         const restoredTarget = restoredConversationId
-          ? items.find((conversation) => conversation.id === restoredConversationId) ?? null
+          ? items.find((conversation) => conversation.id === restoredConversationId
+            && conversationMode(conversation) === chatModeRef.current) ?? null
           : null
+        // A linked or navigated-to conversation carries the UI into its own mode.
         if (initialTarget) {
           initialNotificationRouteRef.current = null
           window.history.replaceState(null, '', window.location.pathname + window.location.hash)
+          setChatMode(conversationMode(initialTarget))
           setSelectedConversationId(initialTarget.id)
-        } else if (target) setSelectedConversationId(target.conversationId)
-        else if (restoredTarget) {
+        } else if (target) {
+          setChatMode(conversationMode(target))
+          setSelectedConversationId(target.id)
+        } else if (restoredTarget) {
           setSelectedConversationId(restoredTarget.id)
-        } else if (restored?.agentId === selectedAgentId) {
-          const firstConversation = items[0]
-          if (firstConversation) setSelectedConversationId(firstConversation.id)
         } else if (!matchingPendingLoad) {
-          const firstConversation = items[0]
-          if (firstConversation) setSelectedConversationId(firstConversation.id)
+          setSelectedConversationId(defaultModeConversationId(items, chatModeRef.current))
         }
       })
       .catch((reason: Error) => !controller.signal.aborted &&
@@ -567,7 +599,42 @@ export function App() {
   function selectConversation(conversationId: string) {
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
+    const conversation = conversationsRef.current.find((item) => item.id === conversationId)
+    if (conversation) setChatMode(conversationMode(conversation))
     setSelectedConversationId(conversationId)
+  }
+
+  /** The Chat mode switch: the left mode keeps its selection (recorded as it settled) and the
+   * entered mode shows its own last selection, or its empty state. */
+  function switchChatMode(mode: ChatMode) {
+    if (mode === chatMode) return
+    explicitNavigationGenerationRef.current += 1
+    pendingUnsentNavigationRef.current = null
+    const step = modeSwitchStep(modeSelections[mode], mode, {
+      agentIds: agents.map((agent) => agent.id),
+      agentId: selectedAgentId,
+      reconciledAgentId: reconciledConversationAgentId,
+      conversations,
+    })
+    setChatMode(mode)
+    if (!step.navigate) {
+      setSelectedConversationId(step.conversationId)
+      return
+    }
+    pendingUnsentNavigationRef.current = {
+      generation: ++unsentNavigationGenerationRef.current,
+      agentId: step.agentId,
+      conversationId: step.conversationId,
+      mode,
+    }
+    setSelectedConversationId(null)
+    if (step.agentId === selectedAgentId) {
+      setConversationListRevision((current) => current + 1)
+      return
+    }
+    setConversations([])
+    chatRef.current?.resetConversationState()
+    setSelectedAgentId(step.agentId)
   }
 
   function selectView(view: WorkspaceViewId) {
@@ -592,6 +659,8 @@ export function App() {
       explicitNavigationGenerationRef.current += 1
       pendingUnsentNavigationRef.current = null
       setActiveView('chat')
+      const conversation = conversations.find((item) => item.id === route.conversationId)
+      if (conversation) setChatMode(conversationMode(conversation))
       setSelectedConversationId(route.conversationId)
       return
     }
@@ -655,6 +724,7 @@ export function App() {
   }, [stableSelectView])
   const stableSelectAgent = useStableCallback(selectAgent)
   const stableSelectConversation = useStableCallback(selectConversation)
+  const stableSwitchChatMode = useStableCallback(switchChatMode)
   const stableOpenChannelConversation = useStableCallback(openChannelConversation)
   const stableOpenUnsentWork = useStableCallback(openUnsentWork)
   const stableOpenProjectRules = useStableCallback(openProjectRules)
@@ -761,7 +831,7 @@ export function App() {
         selectedAgent={selectedAgent}
         selectedAgentId={selectedAgentId}
         selectedConversationId={selectedConversationId}
-        setChatMode={setChatMode}
+        switchChatMode={stableSwitchChatMode}
       />
       <AgentsWorkspace
         active={activeView === 'agents'}

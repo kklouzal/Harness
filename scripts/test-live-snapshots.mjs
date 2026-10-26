@@ -63,7 +63,7 @@ try {
   const modelCatalogQueries = [], providerCatalogQueries = [], providerSelectionMutations = []
   const conversation = id => ({ id, ownerUserId: owner, agentId, title: id === conversationId ? 'Live fixture' : 'Other fixture',
     providerId: selectedProviderId, providerName: selectedProviderId === 'provider-a' ? 'Fixture provider' : 'Second provider',
-    selectedModel, reasoningEffort: selectedReasoningEffort })
+    selectedModel, reasoningEffort: selectedReasoningEffort, projectId: null })
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
     goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false,

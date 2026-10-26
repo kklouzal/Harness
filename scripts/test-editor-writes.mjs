@@ -228,7 +228,7 @@ async function scenario(name, view, body, configure = () => {}) {
     }
     const conversation = () => ({ id: ids.conversation, ownerUserId: 'fixture-user', agentId: ids.agent,
       title: state.conversationTitle, providerId: ids.provider, providerName: 'Fixture provider',
-      selectedModel: 'fixture-model', reasoningEffort: null })
+      selectedModel: 'fixture-model', reasoningEffort: null, projectId: null })
     if (p === `/api/agents/${ids.agent}/conversations`) {
       if (state.failConversationDirectory && method === 'GET') return json({ error: 'Controlled full directory read failure.' }, 503)
       if (method === 'POST') {

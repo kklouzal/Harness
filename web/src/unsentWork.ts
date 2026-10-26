@@ -4,6 +4,7 @@ import {
   type ComposerConversationMetadata,
   type ComposerSessionState,
 } from './composerSession.ts'
+import type { ChatMode } from './workspaceNavigation.ts'
 
 type UnsentRouteStatus = 'routable' | 'unresolved' | 'missing'
 
@@ -39,10 +40,14 @@ type LocalUnsentWorkSummary = {
   pendingFileBytes: number
 }
 
+/** A navigation that opens an agent's conversation once its list has loaded (unsent work,
+ * notifications, created conversations, a Chat mode switch). A mode switch names its `mode`,
+ * accepts only that mode's conversation, and may name none (that mode's empty state). */
 export type UnsentNavigationRequest = {
   generation: number
   agentId: string
-  conversationId: string
+  conversationId: string | null
+  mode?: ChatMode
 }
 
 type UnsentConversationLoadIdentity = {
@@ -235,6 +240,6 @@ export function resolveUnsentNavigation(
   currentLoadGeneration: number,
   conversations: KnownConversation[],
 ): { agentId: string; conversationId: string } | null {
-  if (!unsentNavigationMatchesLoad(request, load, currentLoadGeneration)) return null
-  return safeUnsentRoute(request, [{ id: load.agentId }], conversations, load.agentId)
+  if (!unsentNavigationMatchesLoad(request, load, currentLoadGeneration) || request.conversationId === null) return null
+  return safeUnsentRoute({ agentId: request.agentId, conversationId: request.conversationId }, [{ id: load.agentId }], conversations, load.agentId)
 }

@@ -26,7 +26,7 @@ const agentA = uuid(1), agentB = uuid(2), agentC = uuid(3)
 const alpha = uuid(11), empty = uuid(12), beta = uuid(13)
 const stamp = (s) => new Date(Date.UTC(2026, 9, 1, 0, 0, s)).toISOString()
 const conversation = (id, agentId, title) => ({ id, ownerUserId: 'fixture-user', agentId, title,
-  providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null })
+  providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null })
 const run = (id, conversationId, status, s, error = null) => ({ id, ownerUserId: 'fixture-user', conversationId, status,
   createdAt: stamp(s), startedAt: stamp(s), completedAt: status === 'running' ? null : stamp(s + 1), error,
   promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null,

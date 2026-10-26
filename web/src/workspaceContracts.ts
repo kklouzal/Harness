@@ -37,12 +37,14 @@ export function decodeConversation(value: unknown, agentId?: string): Conversati
   if (!isRecord(value) || !id(value.id) || !id(value.ownerUserId) || !id(value.agentId)
       || (agentId !== undefined && value.agentId !== agentId) || !text(value.title) || !id(value.providerId)
       || !text(value.providerName) || !text(value.selectedModel)
-      || !(value.reasoningEffort === null || text(value.reasoningEffort)))
+      || !(value.reasoningEffort === null || text(value.reasoningEffort))
+      // Required: a missing project would file a coding conversation under Conversation mode.
+      || !(value.projectId === null || id(value.projectId)))
     throw new Error('Conversation data is invalid.')
   return {
     id: value.id, ownerUserId: value.ownerUserId, agentId: value.agentId, title: value.title,
     providerId: value.providerId, providerName: value.providerName, selectedModel: value.selectedModel,
-    reasoningEffort: value.reasoningEffort,
+    reasoningEffort: value.reasoningEffort, projectId: value.projectId,
   }
 }
 

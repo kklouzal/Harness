@@ -77,6 +77,7 @@ try {
     if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [{
       id: conversationId, ownerUserId: 'fixture-user', agentId, title: 'Fixture conversation',
       providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null,
+      projectId: null,
     }] })
     if (pathname === `/api/conversations/${conversationId}/events`) return route.fulfill({ contentType: 'text/event-stream', body:
       'event: conversation-state\ndata: ' + JSON.stringify({ conversationId, agentId, messages,

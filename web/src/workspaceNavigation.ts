@@ -6,15 +6,20 @@ export type SettingsSectionId = 'connections' | 'channels' | 'runtime' | 'storag
 export type SettingsRegistryId = 'providers' | 'channels'
 /** The Chat page's rail: ordinary conversations, or coding projects and their conversations. */
 export type ChatMode = 'conversation' | 'coding'
+/** One Chat mode's selection: the agent shown and, when one is open, its conversation of that mode. */
+export type ChatSelection = { agentId: string; conversationId: string | null }
 
 export type WorkspaceNavigation = {
   view: WorkspaceViewId
+  /** The shown selection, which belongs to `chatMode` (and whose agent the other views share). */
   agentId: string | null
   conversationId: string | null
   settingsSection: SettingsSectionId
   settingsRegistry: SettingsRegistryId
   wikiPageId: string | null
   chatMode: ChatMode
+  /** The other Chat mode's last selection, restored when the mode is switched back. */
+  otherModeSelection: ChatSelection | null
 }
 
 type StorageReader = Pick<Storage, 'getItem'>
@@ -26,6 +31,14 @@ const chatModes: readonly ChatMode[] = ['conversation', 'coding']
 
 function optionalId(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
+}
+
+/** A malformed selection is no selection, as for the other optional identifiers. */
+function optionalSelection(value: unknown): ChatSelection | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  const agentId = optionalId(record.agentId)
+  return agentId ? { agentId, conversationId: optionalId(record.conversationId) } : null
 }
 
 export function readWorkspaceNavigation(storage: StorageReader): WorkspaceNavigation | null {
@@ -48,6 +61,8 @@ export function readWorkspaceNavigation(storage: StorageReader): WorkspaceNaviga
       settingsRegistry: record.settingsRegistry as SettingsRegistryId,
       wikiPageId: optionalId(record.wikiPageId),
       chatMode: (record.chatMode as ChatMode | undefined) ?? 'conversation',
+      // Snapshots written before per-mode selections hold only the shown mode's selection.
+      otherModeSelection: optionalSelection(record.otherModeSelection),
     }
   } catch {
     return null

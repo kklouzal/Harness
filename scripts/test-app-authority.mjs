@@ -64,7 +64,7 @@ try {
   const codexProviderId = '44444444-4444-4444-8444-444444444444'
   const stamp = '2026-10-06T00:00:00Z'
   let agent = { id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: 'Original prompt' }
-  let conversation = { id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null }
+  let conversation = { id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId: null }
   let runStatus = 'succeeded', currentRunId = 'run-a', storedCount = 100, turnCount = 0
   let messages = [{ id: 'message-a', conversationId, runId: null, runSequence: null, role: 'user', content: 'Original durable text', createdAt: stamp }]
   const tool = { id: 'tool-a', ownerUserId: owner, agentId, conversationId, runId: 'run-a', sequence: 0, runSequence: 0,

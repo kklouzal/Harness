@@ -206,6 +206,8 @@ export type Conversation = {
   providerName: string
   selectedModel: string
   reasoningEffort: string | null
+  /** The coding project of a coding conversation (Coding mode); null for an ordinary conversation (Conversation mode). */
+  projectId: string | null
 }
 
 /** Canonical context choices for one owned conversation, read independently

@@ -4,7 +4,7 @@ import { decodeAgent, decodeAgents, decodeConversation, decodeConversations, dec
 
 const agent = { id: 'a1', ownerUserId: 'u1', name: 'Builder', systemPrompt: '', stepLimit: null }
 const conversation = { id: 'c1', ownerUserId: 'u1', agentId: 'a1', title: 'Plan', providerId: 'p1',
-  providerName: 'Local', selectedModel: 'model', reasoningEffort: null }
+  providerName: 'Local', selectedModel: 'model', reasoningEffort: null, projectId: null }
 
 test('agents decode to exactly the response fields and reject malformed or duplicate rows', () => {
   assert.deepEqual(decodeAgent({ ...agent, extra: true }), agent)
@@ -28,6 +28,15 @@ test('conversation lists must belong to the requested agent', () => {
     { ...conversation, reasoningEffort: '' }, { ...conversation, providerName: 7 }])
     assert.throws(() => decodeConversation(invalid), /Conversation data is invalid/)
   assert.throws(() => decodeConversations([conversation, conversation], 'a1'), /duplicate/)
+})
+
+test('a conversation names its coding project, or null for an ordinary conversation', () => {
+  assert.equal(decodeConversation({ ...conversation, projectId: 'project-1' }).projectId, 'project-1')
+  assert.equal(decodeConversation(conversation).projectId, null)
+  // Absent is not ordinary: a list without the field cannot be split between Conversation and Coding mode.
+  const { projectId: _omitted, ...legacy } = conversation
+  for (const invalid of [legacy, { ...conversation, projectId: '' }, { ...conversation, projectId: 4 }])
+    assert.throws(() => decodeConversation(invalid), /Conversation data is invalid/)
 })
 
 test('the current user needs an id and a display name', () => {

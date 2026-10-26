@@ -20,7 +20,7 @@ const uuid = (n) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
 const sha = (c) => c.repeat(40)
 const stamp = (minutes) => new Date(Date.UTC(2026, 9, 26, 9, minutes)).toISOString()
 const agentA = uuid(1), agentB = uuid(2)
-const plain = uuid(11), c1 = uuid(31), c2 = uuid(32), c3 = uuid(33), created = uuid(34)
+const plain = uuid(11), notes = uuid(12), c1 = uuid(31), c2 = uuid(32), c3 = uuid(33), created = uuid(34)
 const p1 = uuid(21), p2 = uuid(22), p3 = uuid(23), p4 = uuid(26), c4 = uuid(36)
 const runA = uuid(41), runB = uuid(42), runQ = uuid(43), job = uuid(51), questionTool = uuid(61), questionMessage = uuid(802)
 const providerId = uuid(62)
@@ -42,8 +42,9 @@ const branch = (conversationId, projectId, agentId, title, slug, overrides = {})
 const checkpoint = (sequence, kind, runId, label, minutes, files = 1, insertions = 4, deletions = 1) => ({ id: uuid(100 + sequence),
   sequence, kind, runId, runSequence: runId ? sequence : null, label, commit: sha(String(sequence % 10)), filesChanged: files, insertions,
   deletions, omittedFiles: [], available: true, createdAt: stamp(minutes) })
-const conversation = (id, agentId, title) => ({ id, ownerUserId: 'fixture-user', agentId, title, providerId: 'provider-a',
-  providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null })
+/** An agent-list conversation (GET /api/agents/{id}/conversations); a coding conversation names its project. */
+const conversation = (id, agentId, title, projectId = null) => ({ id, ownerUserId: 'fixture-user', agentId, title, providerId: 'provider-a',
+  providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, projectId })
 const patch = [
   ' README.md       | 3 ++-', ' src/codingApi.ts | 2 ++', ' old.txt         | 1 -', ' 3 files changed, 4 insertions(+), 2 deletions(-)', '',
   'diff --git a/README.md b/README.md', 'index 1111111..2222222 100644', '--- a/README.md', '+++ b/README.md', '@@ -1,3 +1,3 @@',
@@ -60,8 +61,8 @@ function fixture() {
     requests: [], errors: [],
     agents: [{ id: agentA, ownerUserId: 'fixture-user', name: 'Coder', systemPrompt: '' },
       { id: agentB, ownerUserId: 'fixture-user', name: 'Reviewer', systemPrompt: '' }],
-    agentConversations: { [agentA]: [conversation(plain, agentA, 'Plain chat'), conversation(c1, agentA, 'Add the coding UI'),
-      conversation(c3, agentA, 'Old spike')], [agentB]: [conversation(c2, agentB, 'Explore the parser')] },
+    agentConversations: { [agentA]: [conversation(plain, agentA, 'Plain chat'), conversation(c1, agentA, 'Add the coding UI', p1),
+      conversation(c3, agentA, 'Old spike', p1)], [agentB]: [conversation(c2, agentB, 'Explore the parser', p1)] },
     projects: [project(p1, 'Harness web', { revision: 3 }), project(p2, 'Scratch')],
     projectConversations: {
       [p1]: [branch(c1, p1, agentA, 'Add the coding UI', 'add-the-coding-ui-1000'),
@@ -104,7 +105,7 @@ const nasSettings = { kind: 'nfs', server: 'nas.lan', export: '/srv/exports/code
 function addRemoteProject(state) {
   state.projects.push(project(p4, 'Shared NAS', { storageKind: 'nfs', storage: nasSettings }))
   state.projectConversations[p4] = [branch(c4, p4, agentA, 'Tune the build', 'tune-the-build-1000')]
-  state.agentConversations[agentA].push(conversation(c4, agentA, 'Tune the build'))
+  state.agentConversations[agentA].push(conversation(c4, agentA, 'Tune the build', p4))
   state.checkpoints[c4] = [checkpoint(2, 'turn', runA, 'Coder: Cache the toolchain', 20), checkpoint(1, 'base', null, null, 1, 0, 0, 0)]
   state.shares[p4] = { state: 'offline', reason: 'The share did not answer a probe within 5 s.', checkedAt: stamp(30), credential: null }
   state.slowFirstStorageRead = new Set([p4])
@@ -248,6 +249,11 @@ async function route(state, request) {
       note: 'Another project.', enabled: true, position: 1, defaultKey: null, source: 'settings', revision: 1, createdAt: stamp(0), updatedAt: stamp(0), validationError: null },
   ] })
   const agentList = /^\/api\/agents\/([^/]+)\/conversations$/.exec(p)
+  if (agentList && method === 'POST') {
+    const value = conversation(notes, agentList[1], body().title)
+    state.agentConversations[agentList[1]].push(value)
+    return json(value, 201)
+  }
   if (agentList) return json(state.agentConversations[agentList[1]] ?? [])
 
   if (p === '/api/language-packs') return json({ toolsVolume: { available: true, error: null }, packs: [
@@ -310,7 +316,7 @@ async function route(state, request) {
       const value = branch(created, id, request.agentId, request.title ?? 'New coding conversation', 'fix-the-build-1000',
         { forkedFromCheckpointId: request.forkFromCheckpointId })
       state.projectConversations[id].unshift(value)
-      state.agentConversations[request.agentId].push(conversation(created, request.agentId, value.title))
+      state.agentConversations[request.agentId].push(conversation(created, request.agentId, value.title, id))
       state.checkpoints[created] = [checkpoint(1, 'base', null, null, 40, 0, 0, 0)]
       return json({ conversation: value, worktreeError: null }, 201)
     }
@@ -641,6 +647,150 @@ try {
       await rail.locator('.project-toggle', { hasText: 'Upstream clone' }).getByText('trunk').waitFor()
     })
     await check('no unexpected requests or page errors (creation)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 1b. The two modes keep separate selections (the owner's report): a Conversation-mode selection never shows in
+  // Coding mode and a coding conversation never shows in, or is listed by, Conversation mode; both survive a reload.
+  {
+    const { context, page, state, emitState } = await open()
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const title = page.locator('#messages-title')
+    const modeButton = (name) => rail.getByRole('group', { name: 'Chat mode' }).getByRole('button', { name, exact: true })
+    const listed = () => rail.locator('.workspace-list .workspace-row strong').allTextContents()
+    const codingEmpty = page.locator('.workspace-content').getByRole('heading', { name: 'Select a coding conversation or create a project' })
+    const liveStreams = () => page.evaluate(() => window.__sources.filter(source => source.readyState !== 2 && /\/conversations\/[^/]+\/events/.test(source.url))
+      .map(source => source.url.split('/')[3]))
+    const navigation = () => page.evaluate((key) => JSON.parse(sessionStorage.getItem(key) ?? 'null'), WORKSPACE_NAVIGATION_KEY)
+    await check('Conversation mode lists only ordinary conversations', async () => {
+      await rail.getByRole('button', { name: 'Plain chat' }).click()
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      assert.deepEqual(await listed(), ['Plain chat'], 'the coding conversations of the agent are listed under their project')
+      assert.equal(await rail.locator('.workspace-header .count-badge [aria-hidden="true"]').textContent(), '1')
+    })
+    await check('switching to Coding shows the Coding empty state, not the ordinary conversation', async () => {
+      await modeButton('Coding').click()
+      await codingEmpty.waitFor()
+      await title.filter({ hasText: 'No coding conversation selected' }).waitFor()
+      assert.equal(await page.locator('#message').count(), 0, 'no composer without a conversation')
+      assert.equal(await page.locator('.coding-bar').count(), 0)
+      await page.waitForFunction(() => !window.__sources.some(source => source.readyState !== 2 && /\/conversations\/[^/]+\/events/.test(source.url)))
+    })
+    await check('creating a project keeps the Coding empty state', async () => {
+      await rail.getByRole('button', { name: /New project/ }).click()
+      const dialog = page.getByRole('dialog', { name: 'New project' })
+      await dialog.getByLabel('Name').fill('Owner project')
+      await dialog.getByRole('button', { name: 'Create project' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await rail.locator('.project-toggle', { hasText: 'Owner project' }).waitFor()
+      await codingEmpty.waitFor()
+      await title.filter({ hasText: 'No coding conversation selected' }).waitFor()
+      assert.deepEqual(await liveStreams(), [])
+    })
+    await check('a coding conversation created from the empty state is shown', async () => {
+      await page.locator('.workspace-content').getByRole('button', { name: 'New conversation in Owner project' }).click()
+      const dialog = page.getByRole('dialog', { name: 'New coding conversation' })
+      await dialog.getByLabel('Title').fill('Fix the build')
+      await dialog.getByRole('button', { name: 'Create conversation' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await title.filter({ hasText: 'Fix the build' }).waitFor()
+      await emitState(created, agentA)
+      await page.locator('.coding-bar').getByText('harness/fix-the-build-1000').waitFor()
+      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Fix the build' }).waitFor()
+      assert.deepEqual(await liveStreams(), [created])
+    })
+    await check('switching back to Conversation shows the original conversation and does not list the coding one', async () => {
+      await modeButton('Conversation').click()
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      assert.deepEqual(await listed(), ['Plain chat'])
+      assert.equal(await rail.getByText('Fix the build').count(), 0)
+      assert.equal(await page.locator('.coding-bar').count(), 0)
+      await page.waitForFunction((id) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(`/conversations/${id}/events`)), plain)
+      assert.deepEqual(await liveStreams(), [plain], 'the stream follows the shown conversation')
+    })
+    await check('switching to Coding again restores the coding conversation', async () => {
+      await modeButton('Coding').click()
+      await title.filter({ hasText: 'Fix the build' }).waitFor()
+      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Fix the build' }).waitFor()
+      await emitState(created, agentA)
+      await page.locator('.coding-bar').getByText('harness/fix-the-build-1000').waitFor()
+      await page.waitForFunction((key) => JSON.parse(sessionStorage.getItem(key) ?? '{}').conversationId !== undefined, WORKSPACE_NAVIGATION_KEY)
+      const saved = await navigation()
+      assert.deepEqual([saved.chatMode, saved.agentId, saved.conversationId, saved.otherModeSelection],
+        ['coding', agentA, created, { agentId: agentA, conversationId: plain }])
+    })
+    await check('a reload restores the mode and both selections', async () => {
+      await page.reload()
+      await title.filter({ hasText: 'Fix the build' }).waitFor()
+      assert.equal(await modeButton('Coding').getAttribute('aria-pressed'), 'true')
+      await modeButton('Conversation').click()
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      assert.deepEqual(await listed(), ['Plain chat'])
+    })
+    await check('a coding conversation of another agent is restored across the agent switch, and Conversation keeps its agent', async () => {
+      await modeButton('Coding').click()
+      await title.filter({ hasText: 'Fix the build' }).waitFor()
+      const harness = rail.locator('.project-group', { hasText: 'Harness web' })
+      if (await harness.locator('.coding-row').count() === 0) await rail.locator('.project-toggle', { hasText: 'Harness web' }).click()
+      await harness.locator('.coding-row', { hasText: 'Explore the parser' }).click()
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      await modeButton('Conversation').click()
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentA)
+      assert.deepEqual(await listed(), ['Plain chat'])
+      await modeButton('Coding').click()
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      // The project rail is mounted afresh; the conversation's snapshot opens its project.
+      await emitState(c2, agentB)
+      await rail.locator('.coding-row[aria-current="true"]', { hasText: 'Explore the parser' }).waitFor()
+    })
+    await check('a conversation created in Conversation mode leaves the Coding selection alone', async () => {
+      await modeButton('Conversation').click()
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      await rail.getByText('New conversation', { exact: true }).click()
+      await rail.locator('.create-form').getByLabel('Title').fill('Notes')
+      await rail.locator('.create-form').getByRole('button', { name: 'Create conversation' }).click()
+      await title.filter({ hasText: 'Notes' }).waitFor()
+      assert.deepEqual(await listed(), ['Plain chat', 'Notes'])
+      await modeButton('Coding').click()
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      await modeButton('Conversation').click()
+      await title.filter({ hasText: 'Notes' }).waitFor()
+    })
+    await check('an agent with only coding conversations opens no conversation in Conversation mode', async () => {
+      await rail.getByLabel('Agent', { exact: true }).selectOption(agentB)
+      await rail.getByText('No conversations yet.').waitFor()
+      await title.filter({ hasText: 'No conversation selected' }).waitFor()
+      assert.deepEqual(await listed(), [])
+      await page.locator('.workspace-content').getByText('Choose a conversation to view its messages.').waitFor()
+      // Coding mode's selection is on this agent: it is shown without a reload of the list.
+      await modeButton('Coding').click()
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      await modeButton('Conversation').click()
+      await title.filter({ hasText: 'No conversation selected' }).waitFor()
+      assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentB)
+    })
+    await check('separate selections: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 1c. Opening a coding conversation from Conversation mode (Needs input) carries the UI into Coding mode,
+  // and Conversation mode keeps its own selection.
+  {
+    const { context, page, state } = await open({ setup: (value) => planQuestion(value, c2, agentB) })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const title = page.locator('#messages-title')
+    const modeButton = (name) => rail.getByRole('group', { name: 'Chat mode' }).getByRole('button', { name, exact: true })
+    await check('a Needs input entry for a coding conversation switches to Coding mode', async () => {
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      await rail.locator('.conversation-needs-input', { hasText: 'Explore the parser' }).click()
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      assert.equal(await modeButton('Coding').getAttribute('aria-pressed'), 'true')
+      await modeButton('Conversation').click()
+      await title.filter({ hasText: 'Plain chat' }).waitFor()
+      assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentA)
+    })
+    await check('needs input: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
 
@@ -1308,6 +1458,21 @@ try {
   }
 
   // 6. Phone layouts and the forced-colors palette.
+  {
+    const { context, page, state, overflow } = await open({ viewport: { width: 390, height: 844 } })
+    await check('phone: switching to a mode without a selection keeps the rail shown, and its content is the empty state', async () => {
+      await page.locator('#messages-title', { hasText: 'Plain chat' }).waitFor()
+      await page.getByRole('button', { name: 'Conversations' }).click()
+      await page.locator('[data-view="chat"] .workspace-rail').getByRole('button', { name: 'Coding', exact: true }).click()
+      await page.locator('.project-rail').getByRole('button', { name: /New project/ }).waitFor()
+      assert.equal(await page.locator('[data-view="chat"]').getAttribute('data-pane'), 'rail')
+      await page.getByRole('button', { name: 'Hide Projects' }).click()
+      await page.getByRole('heading', { name: 'Select a coding conversation or create a project' }).waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+    })
+    await check('phone mode switch: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
   for (const width of [390, 320]) {
     const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()

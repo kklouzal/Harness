@@ -24,6 +24,7 @@ const navigation: WorkspaceNavigation = {
   settingsRegistry: 'providers',
   wikiPageId: 'wiki:summary',
   chatMode: 'conversation',
+  otherModeSelection: null,
 }
 
 test('round-trips a validated workspace navigation snapshot', () => {
@@ -47,6 +48,24 @@ test('the Chat page mode persists, and snapshots from before Coding mode restore
   assert.deepEqual(readWorkspaceNavigation(storage), value)
   const { chatMode: _mode, ...older } = navigation
   assert.deepEqual(readWorkspaceNavigation(storageWith(JSON.stringify(older))), navigation)
+})
+
+test('both Chat modes’ selections persist; a snapshot with one selection holds only its own mode’s', () => {
+  const value: WorkspaceNavigation = { ...navigation, view: 'chat', chatMode: 'coding', conversationId: 'coding-1',
+    otherModeSelection: { agentId: 'agent-2', conversationId: 'conversation-1' } }
+  const storage = storageWith(null)
+  writeWorkspaceNavigation(storage, value)
+  assert.deepEqual(readWorkspaceNavigation(storage), value)
+  // The other mode may have an agent but no open conversation.
+  const agentOnly: WorkspaceNavigation = { ...value, otherModeSelection: { agentId: 'agent-2', conversationId: null } }
+  assert.deepEqual(readWorkspaceNavigation(storageWith(JSON.stringify(agentOnly))), agentOnly)
+  // Written before per-mode selections: the selection is the snapshot's mode's, the other mode has none.
+  const { otherModeSelection: _other, ...older } = value
+  assert.deepEqual(readWorkspaceNavigation(storageWith(JSON.stringify(older))), { ...value, otherModeSelection: null })
+  for (const malformed of [{ agentId: '' }, { conversationId: 'conversation-1' }, 'agent-2', 7, { agentId: 3, conversationId: 'x' }])
+    assert.equal(readWorkspaceNavigation(storageWith(JSON.stringify({ ...value, otherModeSelection: malformed })))?.otherModeSelection, null)
+  assert.deepEqual(readWorkspaceNavigation(storageWith(JSON.stringify({ ...value, otherModeSelection: { agentId: 'agent-2', conversationId: '' } })))
+    ?.otherModeSelection, { agentId: 'agent-2', conversationId: null })
 })
 
 test('normalizes empty persisted identifiers to no selection', () => {

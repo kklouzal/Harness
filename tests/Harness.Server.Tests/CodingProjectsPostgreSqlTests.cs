@@ -854,6 +854,35 @@ public sealed class CodingProjectsPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AgentConversationListsAndConversationWritesNameTheCodingProject()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-kind");
+        var agent = await CreateAgentAsync(harness.Client, "Ada");
+        var (project, coding) = await ProjectWithConversationAsync(harness, agent);
+        using var created = await harness.Client.PostAsJsonAsync($"/api/agents/{agent}/conversations", new { title = "Plain chat" }, Token);
+        Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+        var ordinary = await Json(created);
+        var ordinaryId = ordinary.GetProperty("id").GetGuid();
+        Assert.Equal(JsonValueKind.Null, ordinary.GetProperty("projectId").ValueKind);
+
+        // The agent's list keeps both kinds; the web splits them between Conversation and Coding mode by projectId.
+        var rows = (await GetJsonAsync(harness, $"/api/agents/{agent}/conversations")).EnumerateArray().ToArray();
+        Assert.Equal(2, rows.Length);
+        Assert.Equal(project, Assert.Single(rows, row => row.GetProperty("id").GetGuid() == coding).GetProperty("projectId").GetGuid());
+        Assert.Equal(JsonValueKind.Null, Assert.Single(rows, row => row.GetProperty("id").GetGuid() == ordinaryId)
+            .GetProperty("projectId").ValueKind);
+
+        // A write that returns the conversation keeps naming its project.
+        using var renamed = await harness.Client.PutAsJsonAsync($"/api/conversations/{coding}", new { title = "Fix the lexer" }, Token);
+        Assert.Equal(HttpStatusCode.OK, renamed.StatusCode);
+        Assert.Equal(project, (await Json(renamed)).GetProperty("projectId").GetGuid());
+        using var renamedOrdinary = await harness.Client.PutAsJsonAsync($"/api/conversations/{ordinaryId}", new { title = "Plain chat, renamed" }, Token);
+        Assert.Equal(HttpStatusCode.OK, renamedOrdinary.StatusCode);
+        Assert.Equal(JsonValueKind.Null, (await Json(renamedOrdinary)).GetProperty("projectId").ValueKind);
+    }
+
+    [PostgreSqlFact]
     public async Task ConversationListCountsMovedBranchesOnlyTurnDiffsMatchTheirStatsAndPendingRewindsAreNamed()
     {
         SkipWithoutGit();

@@ -37,7 +37,7 @@ const listingBody = {
 const listing: CommandListing = decodeCommandListing(structuredClone(listingBody))
 const conversation = {
   id: 'conversation-1', ownerUserId: 'user-1', agentId: 'agent-1', title: 'Chat', providerId: 'provider-1',
-  providerName: 'Provider', selectedModel: 'model-b', reasoningEffort: null,
+  providerName: 'Provider', selectedModel: 'model-b', reasoningEffort: null, projectId: null,
 }
 
 test('parses /name arguments with case-insensitive names and the rest after whitespace as arguments', () => {
