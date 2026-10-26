@@ -39,6 +39,12 @@ export const ShellHeader = memo(function ShellHeader({
   refreshProviderStatus,
 }: ShellHeaderProps) {
   const [menuOpen, setMenuOpen] = useState(false)
+  // A view change from any route (a menu choice, Back/Forward, a notification) closes the menu.
+  const [menuView, setMenuView] = useState(activeView)
+  if (menuView !== activeView) {
+    setMenuView(activeView)
+    setMenuOpen(false)
+  }
   const header = useRef<HTMLElement>(null)
   const menuToggle = useRef<HTMLButtonElement>(null)
   useEffect(() => {

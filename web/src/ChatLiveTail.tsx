@@ -7,7 +7,7 @@ import { goalLedgerFailureConsequence, goalLedgerStatusLabel } from './goalLedge
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MessageBody } from './messageBody.ts'
-import { ConversationCompactionBubble, ToolCallStartedGroupBubble } from './AppPrimitives.tsx'
+import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInitial } from './AppPrimitives.tsx'
 
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
@@ -77,7 +77,7 @@ const PartialReasoning = memo(function PartialReasoning({ content, expand }: { c
 const PartialAssistant = memo(function PartialAssistant({ content, assistantName }: { content: string; assistantName: string | null }) {
   return (
     <article className="partial-assistant" aria-label="Assistant response in progress">
-      <div className="message-header"><strong data-initial={(assistantName?.trim().charAt(0) || 'A').toUpperCase()}>{assistantName ?? 'assistant'}</strong><span>responding…</span></div>
+      <div className="message-header"><strong data-initial={assistantInitial(assistantName)}>{assistantName ?? 'assistant'}</strong><span>responding…</span></div>
       <MessageBody content={content} kind="assistant" />
     </article>
   )

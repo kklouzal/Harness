@@ -2499,6 +2499,12 @@ try {
       await cronToggle.click()
       await page.mouse.click(195, 600)
       assert.equal(await cronToggle.getAttribute('aria-expanded'), 'false', 'a press outside the header closes the menu')
+      await cronToggle.click()
+      await page.goBack()
+      await page.waitForFunction(() => window.location.hash === '#/chat')
+      assert.equal(await nav.isVisible(), false, 'a view change from Back closes the menu')
+      await page.goForward()
+      await page.waitForFunction(() => window.location.hash === '#/cron')
       assert.deepEqual(state.errors, [])
     })
     await check('phone panes keep keyboard focus in the pane that is shown', async () => {

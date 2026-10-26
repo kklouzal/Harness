@@ -13,6 +13,7 @@ import {
   LoadedContentStatus,
   ToolGroupBubble,
   UserQuestionCard,
+  assistantInitial,
   attachmentKindLabel,
   compactByteCount,
   useLoadedContent,
@@ -132,7 +133,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
   return (
     <article data-role={message.role}>
       <div className="message-header">
-        <span className="message-label"><strong data-initial={message.role === 'assistant' ? (assistantName?.trim().charAt(0) || 'A').toUpperCase() : undefined}>
+        <span className="message-label"><strong data-initial={message.role === 'assistant' ? assistantInitial(assistantName) : undefined}>
           {message.role === 'assistant' && assistantName ? assistantName : message.role}</strong>{usage && <span>{usage}</span>}</span>
         <time dateTime={message.createdAt}>{new Date(message.createdAt).toLocaleString()}</time>
       </div>

@@ -59,6 +59,11 @@ export function compactByteCount(bytes: number): string {
   return `${(bytes / 1_073_741_824).toFixed(2)} GiB`
 }
 
+/** The avatar letter (data-initial) shared by streaming and durable assistant turns. */
+export function assistantInitial(assistantName: string | null): string {
+  return (assistantName?.trim().charAt(0) || 'A').toUpperCase()
+}
+
 /** Token records measure the model context window. Byte records measure Harness's own
  * transcript transport bound, not the window, so they say so instead of borrowing its form. */
 function compactionUsage(
@@ -200,14 +205,12 @@ export function ConversationCompactionBubble({
 export function WorkspaceFrame({
   view,
   labelledBy,
-  className,
   rail,
   railLabel,
   children,
 }: {
   view: WorkspaceViewId
   labelledBy: string
-  className?: string
   rail: ReactNode
   /** Names the rail on the phone back control, such as "Conversations". */
   railLabel: string
@@ -225,7 +228,7 @@ export function WorkspaceFrame({
   return (
     <section
       aria-labelledby={labelledBy}
-      className={className ? `${workspaceClasses.frame} ${className}` : workspaceClasses.frame}
+      className={workspaceClasses.frame}
       data-pane={pane}
       data-view={view}
       onClick={(event) => { if ((event.target as Element).closest?.(railSelectionSelector)) showContent(event.target) }}
