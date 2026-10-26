@@ -466,7 +466,9 @@ internal sealed class UpstreamService(
             result = await git.PushAsync(repository, upstream.Repository, token, tip, record.RemoteBranch, recorded, cancellationToken);
         if (result.Succeeded)
         {
-            await store.RecordPushAsync(record.ConversationId, tip, result.Outcome == UpstreamPushOutcome.Forced, cancellationToken);
+            // The push landed: record it whatever the caller does, or a later rewrite would lease a
+            // stale commit and be refused for good (remote_branch_changed).
+            await store.RecordPushAsync(record.ConversationId, tip, result.Outcome == UpstreamPushOutcome.Forced, CancellationToken.None);
             return result;
         }
         throw result.Outcome == UpstreamPushOutcome.RejectedStale || recorded is not null

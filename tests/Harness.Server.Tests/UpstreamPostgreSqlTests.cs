@@ -207,6 +207,12 @@ public sealed class UpstreamPostgreSqlTests
             fetchIntervalSeconds = 900,
             extra = 1
         }, HttpStatusCode.BadRequest)).GetProperty("code").GetString());
+        Assert.Equal("invalid_request", (await Configure(harness, new
+        {
+            url = "https://github.com/octo/widgets",
+            autoUpdatePullRequests = "yes",
+            fetchIntervalSeconds = 900
+        }, HttpStatusCode.BadRequest)).GetProperty("code").GetString());
         Assert.Equal("invalid_settings", (await Configure(harness, new
         {
             url = "http://github.com/octo/widgets",
