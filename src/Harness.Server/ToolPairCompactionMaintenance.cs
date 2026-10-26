@@ -56,7 +56,7 @@ internal sealed class ToolPairCompactionMaintenance(
             previousFailure = await ConversationMaintenanceFailures.ReadVersionAsync(
                 _connectionString, ownerUserId, conversationId, loaded.ScopeId, "toolPair", cancellationToken);
             var effectiveTools = await ConversationToolCatalog.ResolveAsync(loaded.IsSubagent, _connectionString,
-                ownerUserId, conversationId, cancellationToken);
+                ownerUserId, conversationId, cancellationToken, triggerRunId);
             if (loaded.GoalFrames.Count == 0 && loaded.GoalLedger is not null)
                 loaded = loaded with
                 {
@@ -427,6 +427,8 @@ internal sealed class ToolPairCompactionMaintenance(
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
         var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
+        var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, ownerUserId, conversationId,
+            triggerRunId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -436,7 +438,7 @@ internal sealed class ToolPairCompactionMaintenance(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var isSubagent = reader.GetBoolean(17);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions);
         var scopeId = reader.GetGuid(14);
         var effort = reader.IsDBNull(15) ? null : reader.GetString(15);
         var agentId = reader.GetGuid(16);

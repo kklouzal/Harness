@@ -1,6 +1,5 @@
 using System.Net;
 using System.Net.Http.Headers;
-using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Text;
@@ -11,12 +10,9 @@ internal sealed record WebFetchDocument(string RequestedUrl, string FinalUrl, in
     string Format, string? Title, string Content, bool DownloadTruncated, bool ContentTruncated, bool LittleText,
     DateTimeOffset FetchedAt);
 
-// Fetches one public http(s) resource for web_fetch. Destination safety does not rely
-// on the URL text: every connection, including each redirect hop, resolves the host
-// once inside SocketsHttpHandler.ConnectCallback, rejects the whole answer if any
-// address is not public, and connects to exactly the address that passed, so a DNS
-// answer cannot change between validation and connection. Proxies are disabled for
-// the same reason. Work is bounded by a deadline, a download cap, a converted-text cap,
+// Fetches one public http(s) resource for web_fetch. Destination safety is the shared
+// GuardedConnector with the public-address policy: every connection, including each
+// redirect hop, is checked on its resolved addresses, and proxies are disabled. Work is bounded by a deadline, a download cap, a converted-text cap,
 // concurrent and waiting admission limits and a small owner-scoped cache.
 internal sealed class WebFetchService : IDisposable
 {
@@ -41,8 +37,7 @@ internal sealed class WebFetchService : IDisposable
 
     private readonly HttpClient _client;
     private readonly TimeProvider _clock;
-    private readonly Func<IPEndPoint, bool> _allowDestination;
-    private readonly Func<string, CancellationToken, Task<IPAddress[]>> _resolve;
+    private readonly GuardedConnector _connector;
     private readonly TimeSpan _operationTimeout;
     private readonly SemaphoreSlim _active = new(MaximumConcurrent, MaximumConcurrent);
     private readonly object _sync = new();
@@ -52,7 +47,7 @@ internal sealed class WebFetchService : IDisposable
 
     public WebFetchService(TimeProvider clock)
         : this(clock, endpoint => WebFetchAddressPolicy.IsPublic(endpoint.Address),
-            (host, token) => Dns.GetHostAddressesAsync(host, token))
+            GuardedConnector.SystemResolver)
     {
     }
 
@@ -63,8 +58,7 @@ internal sealed class WebFetchService : IDisposable
         Func<string, CancellationToken, Task<IPAddress[]>> resolve, TimeSpan? operationTimeout = null)
     {
         _clock = clock;
-        _allowDestination = allowDestination;
-        _resolve = resolve;
+        _connector = new GuardedConnector(allowDestination, resolve);
         _operationTimeout = operationTimeout ?? OperationTimeout;
         _client = new HttpClient(new SocketsHttpHandler
         {
@@ -192,49 +186,21 @@ internal sealed class WebFetchService : IDisposable
         }
     }
 
+    // The shared guard decides; this callback words its failures for web_fetch receipts.
     private async ValueTask<Stream> ConnectAsync(SocketsHttpConnectionContext context, CancellationToken token)
     {
-        var host = context.DnsEndPoint.Host;
-        var addresses = IPAddress.TryParse(host.Trim('[', ']'), out var literal)
-            ? [literal]
-            : await ResolveAsync(host, token);
-        var endpoints = addresses.Select(address => new IPEndPoint(address, context.DnsEndPoint.Port)).ToArray();
-        if (endpoints.Length == 0)
-            throw new WebFetchException("dns_failed", "The host name did not resolve to any address. Check the URL.");
-        if (!endpoints.All(_allowDestination))
-            throw new WebFetchException("blocked_destination",
-                "web_fetch refused this destination: the host resolves to a private, loopback, link-local or otherwise non-public address. Only public internet addresses are fetched; no request was sent.");
-
-        SocketException? last = null;
-        foreach (var endpoint in endpoints)
+        try { return await _connector.ConnectAsync(context, token); }
+        catch (GuardedConnectionException failure)
         {
-            var socket = new Socket(endpoint.AddressFamily, SocketType.Stream, ProtocolType.Tcp) { NoDelay = true };
-            try
+            throw failure.Failure switch
             {
-                await socket.ConnectAsync(endpoint, token);
-                return new NetworkStream(socket, ownsSocket: true);
-            }
-            catch (SocketException failure)
-            {
-                socket.Dispose();
-                last = failure;
-            }
-            catch
-            {
-                socket.Dispose();
-                throw;
-            }
-        }
-        throw new WebFetchException("connect_failed",
-            $"web_fetch could not connect to the server ({last?.SocketErrorCode.ToString() ?? "no address"}). Check the URL or retry later.");
-    }
-
-    private async Task<IPAddress[]> ResolveAsync(string host, CancellationToken token)
-    {
-        try { return await _resolve(host, token); }
-        catch (SocketException)
-        {
-            throw new WebFetchException("dns_failed", "The host name could not be resolved. Check the URL.");
+                GuardedConnectionFailure.DnsFailed => new WebFetchException("dns_failed", "The host name could not be resolved. Check the URL."),
+                GuardedConnectionFailure.NoAddress => new WebFetchException("dns_failed", "The host name did not resolve to any address. Check the URL."),
+                GuardedConnectionFailure.BlockedDestination => new WebFetchException("blocked_destination",
+                    "web_fetch refused this destination: the host resolves to a private, loopback, link-local or otherwise non-public address. Only public internet addresses are fetched; no request was sent."),
+                _ => new WebFetchException("connect_failed",
+                    $"web_fetch could not connect to the server ({failure.SocketError}). Check the URL or retry later.")
+            };
         }
     }
 

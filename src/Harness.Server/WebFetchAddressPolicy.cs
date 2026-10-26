@@ -40,6 +40,29 @@ internal static class WebFetchAddressPolicy
     private static readonly IPNetwork Nat64 = IPNetwork.Parse("64:ff9b::/96");
     private static readonly IPNetwork SixToFour = IPNetwork.Parse("2002::/16");
 
+    // Owner-approved LAN reach (an MCP server's allowPrivateNetwork): loopback, RFC 1918, CGNAT
+    // and IPv6 unique-local addresses. Link-local (including cloud metadata 169.254.169.254),
+    // multicast, unspecified and reserved ranges stay refused.
+    private static readonly IPNetwork[] PrivateIPv4 =
+    [
+        IPNetwork.Parse("10.0.0.0/8"),
+        IPNetwork.Parse("100.64.0.0/10"),
+        IPNetwork.Parse("127.0.0.0/8"),
+        IPNetwork.Parse("172.16.0.0/12"),
+        IPNetwork.Parse("192.168.0.0/16")
+    ];
+    private static readonly IPNetwork UniqueLocal = IPNetwork.Parse("fc00::/7");
+
+    internal static bool IsPrivateNetwork(IPAddress address)
+    {
+        if (address.AddressFamily == AddressFamily.InterNetworkV6 && address.IsIPv4MappedToIPv6)
+            return IsPrivateNetwork(address.MapToIPv4());
+        return address.AddressFamily == AddressFamily.InterNetwork
+            ? PrivateIPv4.Any(network => network.Contains(address))
+            : address.AddressFamily == AddressFamily.InterNetworkV6
+              && (IPAddress.IPv6Loopback.Equals(address) || UniqueLocal.Contains(address));
+    }
+
     internal static bool IsPublic(IPAddress address)
     {
         if (address.AddressFamily == AddressFamily.InterNetwork)

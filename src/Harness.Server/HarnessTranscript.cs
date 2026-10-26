@@ -129,7 +129,9 @@ internal sealed record HarnessToolDefinition(
     // Default to decoder enforcement. A tool may opt out only when its own
     // admission/parser rejects invalid arguments before any effects. TensorFold
     // honors this selection; other providers retain their existing strict policy.
-    bool RequiresStrictArguments = true);
+    bool RequiresStrictArguments = true,
+    // Set for a selected MCP tool (docs/mcp.md): the dynamic family outside the static catalogues.
+    McpToolBinding? Mcp = null);
 
 internal static class HarnessToolCatalog
 {
@@ -196,6 +198,23 @@ internal static class HarnessToolCatalog
     internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound, bool coding = false,
         bool languageTools = false) =>
         Conversations[(isSubagent ? 8 : 0) + (cloakBound ? 4 : 0) + (coding ? 2 : 0) + (languageTools ? 1 : 0)];
+
+    // Catalogues are rebuilt per run from the static lists plus the run's MCP snapshot, so change
+    // detection compares what is advertised rather than list identity.
+    internal static bool StructurallyEqual(IReadOnlyList<HarnessToolDefinition> left, IReadOnlyList<HarnessToolDefinition> right)
+    {
+        if (ReferenceEquals(left, right)) return true;
+        if (left.Count != right.Count) return false;
+        for (var index = 0; index < left.Count; index++)
+        {
+            var (a, b) = (left[index], right[index]);
+            if (!ReferenceEquals(a, b) && (a.Name != b.Name || a.Description != b.Description
+                    || a.RequiresStrictArguments != b.RequiresStrictArguments || a.Mcp != b.Mcp
+                    || !JsonElement.DeepEquals(a.InputSchema, b.InputSchema)))
+                return false;
+        }
+        return true;
+    }
 
     internal static string ContinuationFingerprint(
         ProviderConfig provider,

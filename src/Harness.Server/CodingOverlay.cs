@@ -21,10 +21,13 @@ internal static class CodingOverlay
     private const string BlockClose = "[/Harness coding mode]";
 
     /// <summary>The single system-prompt derivation: agent prompt, subagent block, coding block.</summary>
-    internal static string EffectiveSystemPrompt(string agentPrompt, bool isSubagent, CodingOverlayContext? coding)
+    // mcpInstructions is the run's framed MCP server instructions (McpRunCatalog), from its snapshot.
+    internal static string EffectiveSystemPrompt(string agentPrompt, bool isSubagent, CodingOverlayContext? coding,
+        string? mcpInstructions = null)
     {
         var prompt = isSubagent ? agentPrompt + "\n\n" + SubagentTools.SystemPrompt : agentPrompt;
-        return coding is null ? prompt : prompt + "\n\n" + Block(coding);
+        prompt = coding is null ? prompt : prompt + "\n\n" + Block(coding);
+        return mcpInstructions is null ? prompt : prompt + "\n\n" + mcpInstructions;
     }
 
     internal const int MaximumLanguageNotesCharacters = 6_000;
@@ -292,6 +295,14 @@ internal sealed class PlanModeToolPolicy : IToolCallPolicy
     {
         if (subject.Mode != CodingMode.Plan) return ToolPolicyDecision.Allowed;
         var plan = CodingOverlay.PlanPath(PlanConversation(subject.WorkspaceRoot));
+        // A remote tool's effects are unknown unless its owner marked it read-only in Settings.
+        if (operation.Mcp is { ReadOnly: false } mcp)
+        {
+            var refusal = $"{operation.ToolName} was not run: this conversation is in Plan mode, which allows only MCP tools marked read-only, " +
+                $"and '{mcp.ToolName}' on MCP server '{mcp.ServerName}' is not. Continue planning with read-only tools, or ask the user " +
+                "to switch to Build mode (ask_user with intent request_build_mode) or to mark the tool read-only in Settings → MCP servers.";
+            return new(new(PolicyName, refusal, ModelInputJson.Serialize(new { status = "refused", error = refusal, policy = PolicyName, mode = "plan" })));
+        }
         string? error = operation.ToolName switch
         {
             FileTools.EditName or FileTools.CreateName

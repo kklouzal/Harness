@@ -195,9 +195,11 @@ internal static class DenyRuleValidation
         switch (definition.Kind)
         {
             case DenyRuleKind.Tool:
-                if (!KnownToolNames.Contains(definition.Pattern))
+                // MCP tools are dynamic (servers add and rename them), so their rules are checked by
+                // form: '<server>__<tool>' where '*' matches any characters (docs/mcp.md#policies).
+                if (!KnownToolNames.Contains(definition.Pattern) && !McpToolNaming.ValidRulePattern(definition.Pattern))
                 {
-                    error = $"Tool rules name one tool exactly; '{TextBounds.BoundDiagnostic(definition.Pattern, 80)}' is not a Harness tool. Known tools: {string.Join(", ", KnownToolNames.Order(StringComparer.Ordinal))}.";
+                    error = $"Tool rules name one Harness tool exactly, or MCP tools as '<server>__<tool>' where '*' matches any characters (for example 'github__*'); '{TextBounds.BoundDiagnostic(definition.Pattern, 80)}' is neither. Known tools: {string.Join(", ", KnownToolNames.Order(StringComparer.Ordinal))}.";
                     return null;
                 }
                 return (null, null);
@@ -445,7 +447,7 @@ internal static class DenyRuleEvaluator
 
         if (request.ToolName is { } tool)
             Decide(rules, DenyRuleKind.Tool, null, "tool", tool, "tool",
-                rule => rule.Rule.Pattern == tool ? PatternMatch.Definite : PatternMatch.None, denials, matches,
+                rule => McpToolNaming.RuleMatches(rule.Rule.Pattern, tool) ? PatternMatch.Definite : PatternMatch.None, denials, matches,
                 $"Use another tool, or ask the user to change the rule in Settings → Rules.");
 
         if (request.ShellCommand is { } command && rules.RequiresShellAnalysis)

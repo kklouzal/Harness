@@ -147,10 +147,11 @@ internal sealed class ConversationCompactionMaintenance(
             previousFailure = await ConversationMaintenanceFailures.ReadVersionAsync(
                 _connectionString, ownerUserId, conversationId, loaded.ScopeId, "conversation", cancellationToken);
             var configurationSnapshot = await CompactionPublicationGuard.ConfigurationAsync(
-                _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken);
-            var effectiveTools = HarnessToolCatalog.ForConversation(loaded.IsSubagent, configurationSnapshot.CloakBound,
+                _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken, runId: triggerRunId);
+            var effectiveTools = ConversationToolCatalog.WithMcp(HarnessToolCatalog.ForConversation(loaded.IsSubagent,
+                configurationSnapshot.CloakBound,
                 await CodingStore.IsCodingConversationAsync(_connectionString, conversationId, cancellationToken),
-                configurationSnapshot.LanguageTools);
+                configurationSnapshot.LanguageTools), configurationSnapshot.Mcp);
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
             var goalFrames = GoalGuidance.Retained(loaded.GoalState, contextProvider,
@@ -651,6 +652,8 @@ internal sealed class ConversationCompactionMaintenance(
             ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken) : null;
         var snapshot = transaction ?? ownedTransaction;
         var codingOverlay = await CodingOverlay.LoadAsync(connection, snapshot, conversationId, cancellationToken);
+        var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, snapshot, ownerUserId, conversationId,
+            triggerRunId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, snapshot);
         command.Parameters.Add("run_id", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
@@ -665,7 +668,7 @@ internal sealed class ConversationCompactionMaintenance(
         var effort = reader.IsDBNull(16) ? null : reader.GetString(16);
         var agentId = reader.GetGuid(17);
         var evidenceEpoch = reader.GetInt64(18);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions);
         var active = ActiveConversationCompaction.Read(reader, 1);
         var compactedAt = reader.IsDBNull(13) ? (DateTime?)null : reader.GetDateTime(13);
         GoalLedgerProjection? goalLedger = null;
@@ -961,7 +964,7 @@ internal sealed class ConversationCompactionMaintenance(
             throw new InvalidOperationException("The active run or compaction changed before completion.");
         var projected = ConversationCompactionProjection.Apply(current.Messages, current.Tools, current.ActiveCompaction);
         var configuration = await CompactionPublicationGuard.ConfigurationAsync(_connectionString,
-            ownerUserId, conversationId, contextProvider.Id, cancellationToken, connection, transaction);
+            ownerUserId, conversationId, contextProvider.Id, cancellationToken, connection, transaction, triggerRunId);
         var settings = await runtimeSettings.GetAsync(cancellationToken);
         var frames = GoalGuidance.Retained(current.GoalState, contextProvider,
             current.ReasoningEffort, current.SystemPrompt, current.ActiveCompaction?.Id);
