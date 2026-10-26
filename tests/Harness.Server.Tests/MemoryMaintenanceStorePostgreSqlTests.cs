@@ -604,6 +604,91 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         }
     }
 
+    // A rewind that hides a member of an unfinished page must keep it from the dreaming model:
+    // the frozen page fails its currency checks, then is retracted whole with its uncurated
+    // candidates, and only the still-visible message becomes eligible again.
+    [PostgreSqlFact]
+    public async Task ARewindHidingAMemberOfAnUnfinishedDreamPageRetractsItBeforeTheModelSeesIt()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"maintenance-page-rewind-{Guid.NewGuid():N}",
+            "Maintenance Page Rewind"));
+        try
+        {
+            using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var posted = new List<MessageResponse>();
+            foreach (var content in new[] { "I prefer tabs over spaces.", "Rewound: I prefer spaces." })
+            {
+                using var response = await client.PostAsJsonAsync(
+                    $"/api/conversations/{conversation.Id}/messages", new { content });
+                posted.Add((await response.Content.ReadFromJsonAsync<MessageResponse>())!);
+            }
+
+            var store = new MemoryMaintenanceStore(connectionString);
+            await store.EnsureDueRunsAsync();
+            // The shared test database may hold other scopes' due runs; settle them first.
+            MemoryMaintenanceStore.MaintenanceRun run;
+            while ((run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
+                       await store.ClaimAsync())).ConversationId != conversation.Id)
+                Assert.True(await store.CompleteAsync(run));
+            var batch = (await store.LoadDreamMessageBatchAsync(run, 10)).Messages;
+            Assert.Equal(posted.Select(message => message.Id), batch.Select(message => message.Id));
+            Assert.True(await store.CreateDreamPageAsync(run, batch, 1, null));
+            var page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(
+                await store.LoadDueDreamPageAsync(run));
+            Assert.True(await store.RecordDreamProgressAsync(run, page, [page.Messages[0]],
+            [
+                new MemoryMaintenanceStore.DreamEdit(
+                    MemoryEditAction.Remember, "The user prefers tabs.", [posted[0].Id])
+            ], 1, 0, stageComplete: false));
+            page = Assert.IsType<MemoryMaintenanceStore.DreamPage>(
+                await store.LoadDueDreamPageAsync(run));
+            Assert.Equal(1, page.StageItemCursor);
+            Assert.True(await store.IsDreamPageCurrentAsync(run, page));
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using (var hide = new NpgsqlCommand(
+                "UPDATE messages SET transcript_hidden_by=gen_random_uuid() WHERE id=@message;",
+                connection))
+            {
+                hide.Parameters.AddWithValue("message", posted[1].Id);
+                Assert.Equal(1, await hide.ExecuteNonQueryAsync());
+            }
+
+            Assert.False(await store.IsDreamPageCurrentAsync(run, page));
+            await Assert.ThrowsAsync<DreamProjectionChangedException>(() =>
+                store.RecordDreamProgressAsync(run, page, [page.Messages[1]], [], 2, 0,
+                    stageComplete: true));
+            await Assert.ThrowsAsync<DreamProjectionChangedException>(() =>
+                store.LoadDueDreamPageAsync(run));
+            await using (var remaining = new NpgsqlCommand("""
+                SELECT (SELECT count(*) FROM memory_dream_pages WHERE conversation_id=@conversation),
+                       (SELECT count(*) FROM memory_write_candidates
+                        WHERE owner_user_id=@owner AND origin='dream');
+                """, connection))
+            {
+                remaining.Parameters.AddWithValue("conversation", conversation.Id);
+                remaining.Parameters.AddWithValue("owner", owner.Id);
+                await using var reader = await remaining.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(0, reader.GetInt64(0));
+                Assert.Equal(0, reader.GetInt64(1));
+            }
+            Assert.Null(await store.LoadDueDreamPageAsync(run));
+            Assert.Equal(posted[0].Id, Assert.Single(
+                (await store.LoadDreamMessageBatchAsync(run, 10)).Messages).Id);
+            Assert.True(await store.CompleteAsync(run));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task PersistedEmptyPageIsAnExplicitFailureRatherThanAnInvalidationRetry()
     {
