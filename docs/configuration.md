@@ -45,6 +45,7 @@
 | `ProjectStorage:HelperTokenPath` | Kubernetes manifest only | absolute path of the helper's control token, re-read after a 401; default `/run/harness-storage/token` |
 | `ProjectStorage:CredentialPath` | Kubernetes manifest only | server-only directory for SMB credentials (one 0600 file per project); default `/var/lib/harness/storage-credentials`; refused inside workspaces or shared control directories |
 | `ProjectStorage:ProbeIntervalSeconds` | direct backend key only | remote-share probe interval, integer 2–300 (default 10); cached availability older than twice this is re-probed on demand |
+| `ProjectStorage:DeniedNetworks` | Kubernetes manifest only | comma-separated CIDRs no project share server may be in, besides the fixed loopback/link-local/unspecified/multicast/broadcast refusals ([Server addresses](remote-storage.md#server-addresses)); default `172.16.64.0/18,10.96.0.0/12` (this cluster's pod and service networks), `none` for no extra networks. Must equal the helper's `HARNESS_STORAGE_DENIED_NETWORKS` |
 | `ProjectStorage:StallAbortSeconds` | direct backend key only | silence after which a remote share is force-detached so blocked operations fail, integer 10–600 (default 30) |
 | `Upstream:CredentialKeyPath` | not in Compose by default | optional absolute path of the server-only key file that encrypts GitHub upstream tokens; see [GitHub upstream](#github-upstream) |
 | `HttpsAutomation:Enabled` | Kubernetes manifest only | opt-in cert-manager/ingress reconciliation; disabled outside a prepared Kubernetes deployment |

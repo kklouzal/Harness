@@ -160,7 +160,9 @@ internal sealed class LanguageSession
             survivors = _instances.Where(item => item != instance).ToList();
             _instances = [];
         }
-        _ = StopInstancesAsync(survivors);
+        // The ended instance is stopped too: a protocol violation leaves its process running
+        // (and unread), and an exited one still owns its pipes and process group.
+        _ = Task.WhenAll(StopInstancesAsync(survivors), instance.ShutdownAsync(TimeSpan.Zero));
         RecordCrash($"{instance.Spec.Id} exited ({instance.ExitDescription()})");
     }
 
@@ -868,13 +870,14 @@ internal static class LanguageUri
     /// normalized absolute path for file URIs (and plain absolute paths); other URIs as given.
     /// </summary>
     internal static string Key(string uriOrPath) =>
-        uriOrPath.StartsWith('/') ? Path.GetFullPath(uriOrPath) : ToPath(uriOrPath) ?? uriOrPath;
+        uriOrPath.StartsWith('/') && !uriOrPath.Contains('\0') ? Path.GetFullPath(uriOrPath) : ToPath(uriOrPath) ?? uriOrPath;
 
     /// <summary>The root-relative path of a URI or document key, or null when it is outside the root.</summary>
     internal static string? ToRelative(string uriOrKey, string root)
     {
         var path = Key(uriOrKey);
-        if (!path.StartsWith('/')) return null;
+        // A server-sent path with NUL names no file; it is never inside the root.
+        if (!path.StartsWith('/') || path.Contains('\0')) return null;
         var prefix = root.TrimEnd('/') + "/";
         return path.StartsWith(prefix, StringComparison.Ordinal) && path.Length > prefix.Length ? path[prefix.Length..] : null;
     }
@@ -887,8 +890,9 @@ internal static class LanguagePositions
 
     internal static int ToColumn(string? line, int character, string encoding)
     {
-        if (line is null || character <= 0) return Math.Max(0, character) + 1;
-        if (encoding == "utf-32") return character + 1;
+        // LSP positions are uintegers; one past the line end means the line end.
+        if (line is null || character <= 0) return character == int.MaxValue ? int.MaxValue : Math.Max(0, character) + 1;
+        if (encoding == "utf-32") return Math.Min(character, line.TrimEnd('\r').EnumerateRunes().Count()) + 1;
         var units = 0;
         var scalars = 0;
         foreach (var rune in line.TrimEnd('\r').EnumerateRunes())
@@ -930,7 +934,8 @@ internal static class LanguageDiagnosticConverter
             if (result.Count >= limit) break;
             if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("range", out var range)
                 || !TryPosition(range, "start", out var startLine, out var startCharacter)
-                || !TryPosition(range, "end", out var endLine, out var endCharacter)
+                // A diagnostic needs a complete range; only its start is reported.
+                || !TryPosition(range, "end", out _, out _)
                 || !item.TryGetProperty("message", out var messageElement) || messageElement.ValueKind != JsonValueKind.String)
                 continue;
             var severity = item.TryGetProperty("severity", out var severityElement) && severityElement.ValueKind == JsonValueKind.Number
@@ -949,8 +954,7 @@ internal static class LanguageDiagnosticConverter
                 : null;
             var message = Clip(messageElement.GetString()!.Trim());
             result.Add(new LanguageDiagnostic(severity, startLine + 1,
-                LanguagePositions.ToColumn(LineAt(lines, startLine), startCharacter, encoding), endLine + 1,
-                LanguagePositions.ToColumn(LineAt(lines, endLine), endCharacter, encoding), message, source, code));
+                LanguagePositions.ToColumn(LineAt(lines, startLine), startCharacter, encoding), message, source, code));
         }
         return result;
     }

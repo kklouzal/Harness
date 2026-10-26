@@ -10,6 +10,9 @@ internal sealed record CodingWorktree(CodingBranch Branch, string ServerPath, st
     internal Guid ConversationId => Branch.ConversationId;
 }
 
+/// <summary>The live worktree against a commit: stats, bounded patch text and the untracked files left out.</summary>
+internal sealed record CodingWorktreeDiff(GitDiffStats Stats, string Text, bool Truncated, IReadOnlyList<string> OmittedFiles);
+
 internal sealed record CodingRestoreOutcome(CodingRewind Rewind, CodingCheckpoint Checkpoint, int RestoredPaths, string? ResetTo);
 
 /// <summary>An edited turn was not admitted and the files it restored could not be put back.</summary>
@@ -150,17 +153,11 @@ internal sealed class CodingService(
 
     // Projects -------------------------------------------------------------------------------------
 
-    /// <summary>
-    /// Creates an empty project, one imported by copy (<paramref name="importAgentId"/>), or one
-    /// cloned from GitHub (<paramref name="cloneUrl"/>): the bare repository is initialized in the
-    /// sidecar, the upstream service fetches the default branch and saves the upstream, then HEAD
-    /// and the project's default branch and main commit follow the repository's default branch.
-    /// </summary>
     // Appends the language packs' default ignores to an imported tree's .gitignore through the
     // confined, revision-checked file write (the copy may already contain one).
     private static async Task AppendGitIgnoreAsync(string tree, string addition, CancellationToken cancellationToken)
     {
-        var existing = LanguagePackText.ReadConfined(tree, ".gitignore", 1 << 20);
+        var existing = LanguagePackText.ReadConfined(tree, ".gitignore", 1 << 20, "imported .gitignore");
         if (existing.Exists && existing.Text is null)
             throw new ArgumentException($"The imported .gitignore could not be extended: {existing.Problem}.");
         var current = existing.Text ?? "";
@@ -175,6 +172,12 @@ internal sealed class CodingService(
             throw new ArgumentException($"The imported .gitignore could not be extended: {written.Error}");
     }
 
+    /// <summary>
+    /// Creates an empty project, one imported by copy (<paramref name="importAgentId"/>), or one
+    /// cloned from GitHub (<paramref name="cloneUrl"/>): the bare repository is initialized in the
+    /// sidecar, the upstream service fetches the default branch and saves the upstream, then HEAD
+    /// and the project's default branch and main commit follow the repository's default branch.
+    /// </summary>
     internal async Task<CodingProjectCreated> CreateProjectAsync(Guid ownerUserId, string name, string defaultBranch,
         Guid? defaultAgentId, Guid? defaultProviderId, string? defaultModel, Guid? importAgentId, string? importPath,
         CancellationToken cancellationToken, string? cloneUrl = null, string? cloneToken = null,
@@ -192,7 +195,7 @@ internal sealed class CodingService(
             if (projectStorage is null || storageCredentials is null)
                 throw new InvalidOperationException("Remote project storage is unavailable in this server.");
             // Field-level errors before anything is created (the helper re-validates the same grammar).
-            RemoteStorageValidation.Validate(storage, storageCredential);
+            RemoteStorageValidation.Validate(storage, storageCredential, projectStorage.DeniedNetworks);
         }
         // The import copies <workspaces>/<agent id>: only an agent of this owner may be the source.
         if (importAgentId is { } source && !await OwnsAgentAsync(ownerUserId, source, cancellationToken))
@@ -1127,6 +1130,21 @@ internal sealed class CodingService(
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
         return await engine.CaptureTreeAsync(worktree.Root, worktree.ServerPath, cancellationToken);
+    }
+
+    /// <summary>
+    /// The live worktree (captured through the private index, serialized with the conversation's
+    /// other git work) against <paramref name="from"/>: change stats and the bounded patch text.
+    /// </summary>
+    internal async Task<CodingWorktreeDiff> WorktreeDiffAsync(CodingWorktree worktree, string from, IReadOnlyList<string>? paths,
+        bool statOnly, int maximumBytes, CancellationToken cancellationToken)
+    {
+        var tree = await CaptureAsync(worktree, cancellationToken);
+        var fromTree = await engine.TreeOfAsync(worktree.Root, from, cancellationToken);
+        var stats = await engine.DiffStatsAsync(worktree.Root, fromTree, tree.TreeSha, cancellationToken);
+        var (text, truncated) = await engine.DiffAsync(worktree.Root, fromTree, tree.TreeSha, paths, statOnly, maximumBytes,
+            cancellationToken);
+        return new(stats, text, truncated, tree.OmittedFiles);
     }
 
     internal async Task<string> MergeBaseAsync(CodingWorktree worktree, CancellationToken cancellationToken)

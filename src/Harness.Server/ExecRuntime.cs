@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -284,24 +283,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             throw new InvalidOperationException("Execution runtime token path must be absolute.");
         _tokenPath = tokenPath;
 
-        var handler = new SocketsHttpHandler
-        {
-            ConnectCallback = async (_, cancellationToken) =>
-            {
-                var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                try
-                {
-                    await socket.ConnectAsync(new UnixDomainSocketEndPoint(socketPath), cancellationToken);
-                    return new NetworkStream(socket, ownsSocket: true);
-                }
-                catch
-                {
-                    socket.Dispose();
-                    throw;
-                }
-            }
-        };
-        _client = new HttpClient(handler)
+        _client = new HttpClient(UnixSocketHttp.Handler(socketPath))
         {
             BaseAddress = new Uri("http://harness-exec-runtime/"),
             Timeout = System.Threading.Timeout.InfiniteTimeSpan,

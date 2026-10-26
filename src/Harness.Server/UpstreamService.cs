@@ -783,7 +783,7 @@ internal sealed class UpstreamService(
     internal static string Title(UpstreamBranchRecord branch)
     {
         var title = Neutralize(string.IsNullOrWhiteSpace(branch.Title) ? $"Harness: {branch.BranchSlug}" : branch.Title.Trim());
-        return title.Length <= GitHubClient.MaximumTitleLength ? title : title[..(GitHubClient.MaximumTitleLength - 1)] + "…";
+        return TextBounds.Ellipsize(title, GitHubClient.MaximumTitleLength);
     }
 
     /// <summary>
@@ -810,7 +810,7 @@ internal sealed class UpstreamService(
             foreach (var summary in summaries.TakeLast(MaximumTurnSummaries))
             {
                 var line = Neutralize(summary.ReplaceLineEndings(" ").Trim());
-                builder.Append("- ").Append(line.Length <= MaximumSummaryLength ? line : line[..(MaximumSummaryLength - 1)] + "…").Append('\n');
+                builder.Append("- ").Append(TextBounds.Ellipsize(line, MaximumSummaryLength)).Append('\n');
             }
         }
         builder.Append(SummaryEnd);

@@ -105,12 +105,78 @@ public sealed class BashCommandAnalysisTests
     [InlineData("watch -x -n 1 rm -rf .", "rm -rf .")]
     [InlineData("flock /tmp/lock rm -rf .", "rm -rf .")]
     [InlineData("sudo nohup env A=1 nice rm -rf .", "rm -rf .")]
+    // Long options whose value is the next word must not be mistaken for the real command.
+    [InlineData("timeout --signal KILL 5 rm -rf .", "rm -rf .")]
+    [InlineData("timeout --kill-after 1 5 rm -rf .", "rm -rf .")]
+    [InlineData("timeout --sig KILL 5 rm -rf .", "rm -rf .")]
+    [InlineData("nice --adjustment 5 rm -rf .", "rm -rf .")]
+    [InlineData("stdbuf --output L rm -rf .", "rm -rf .")]
+    [InlineData("ionice --class 2 rm -rf .", "rm -rf .")]
+    [InlineData("sudo --user root rm -rf .", "rm -rf .")]
+    // Combined short clusters that end in a value-taking flag.
+    [InlineData("sudo -iu root rm -rf .", "rm -rf .")]
+    [InlineData("sudo -u root rm -rf .", "rm -rf .")]
+    // Newly modelled command-running wrappers.
+    [InlineData("taskset -c 0-3 rm -rf .", "rm -rf .")]
+    [InlineData("taskset 0x3 rm -rf .", "rm -rf .")]
+    [InlineData("chrt -f 99 rm -rf .", "rm -rf .")]
+    [InlineData("prlimit --nofile=1024 rm -rf .", "rm -rf .")]
+    [InlineData("strace -f -o log rm -rf .", "rm -rf .")]
+    [InlineData("unshare -r rm -rf .", "rm -rf .")]
+    [InlineData("nsenter -t 1 -m rm -rf .", "rm -rf .")]
+    [InlineData("chroot /jail rm -rf .", "rm -rf .")]
+    [InlineData("busybox rm -rf .", "rm -rf .")]
+    [InlineData("runuser -u root -- rm -rf .", "rm -rf .")]
+    // env -S and its short-cluster/attached forms re-analyse the split string.
+    [InlineData("env -S 'rm -rf .'", "rm -rf .")]
+    [InlineData("env -vS 'rm -rf .'", "rm -rf .")]
+    [InlineData("env -S'rm -rf .'", "rm -rf .")]
     public void WrappersAreUnwrappedToTheRealCommand(string command, string inner)
     {
         var analysis = Analyze(command);
         Assert.Empty(analysis.Opaque);
         Assert.Contains(inner, Commands(analysis));
         Assert.Equal(command.Split(' ')[0], Commands(analysis)[0].Split(' ')[0]);
+    }
+
+    [Theory]
+    // su/runuser/sg/script -c and parallel run a command string or template.
+    [InlineData("su -c 'rm -rf .' root", "rm -rf .")]
+    [InlineData("runuser -c 'rm -rf .' root", "rm -rf .")]
+    [InlineData("sg docker -c 'rm -rf .'", "rm -rf .")]
+    [InlineData("script -qc 'rm -rf .' /dev/null", "rm -rf .")]
+    public void CommandStringWrappersAnalyseTheirCommand(string command, string inner)
+    {
+        var analysis = Analyze(command);
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains(inner, Commands(analysis));
+    }
+
+    [Fact]
+    public void AnsiCUnicodeEscapesInACommandNameAreDecoded()
+    {
+        // $'git' is "git"; \x and \c forms decode too.
+        Assert.Contains("git status", Commands(Analyze("$'\\u0067\\u0069\\u0074' status")));
+        Assert.Contains("git status", Commands(Analyze("$'\\U00000067it' status")));
+    }
+
+    [Fact]
+    public void AliasExpansionWithADefinitionIsOpaque()
+    {
+        // The dangerous pair (non-interactive alias expansion + a definition) cannot be read.
+        Assert.Contains(Analyze("shopt -s expand_aliases; alias g=git; g push -f").Opaque,
+            opaque => opaque.Construct == "alias expansion enabled");
+        // A definition without expansion enabled is not opaque (aliases do not expand then).
+        Assert.DoesNotContain(Analyze("alias ll='ls -la'; ll").Opaque,
+            opaque => opaque.Construct == "alias expansion enabled");
+    }
+
+    [Fact]
+    public void TheBracketTestCommandIsNotAGlobCommandName()
+    {
+        var analysis = Analyze("[ -f a ] && make; [ \"$x\" = y ] || exit 1");
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains("make", Commands(analysis));
     }
 
     [Fact]

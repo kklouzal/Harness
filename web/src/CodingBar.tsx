@@ -1,11 +1,13 @@
 import { memo, useEffect, useId, useState, type ReactNode } from 'react'
-import { ApiError, api } from './appApi.ts'
+import { ApiError, api, failureText } from './appApi.ts'
 import {
   codingPaths, decodeFileContent, type CodingDiagnostic, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
 } from './codingApi.ts'
-import { aheadBehindLabel, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch } from './codingModel.ts'
-import { failureText, type Loadable } from './codingHooks.ts'
+import {
+  aheadBehindLabel, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
+} from './codingModel.ts'
+import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
 import { MessageBody } from './messageBody.ts'
 import { Icon } from './icons.tsx'
@@ -29,6 +31,10 @@ type CodingBarProps = {
   /** A turn is queued or running: the server refuses mode changes then. */
   runActive: boolean
   openSettings: (tab: ProjectSettingsTab) => void
+  /** The project's share (null on the workspace disk); offline disables what would be refused. */
+  storage: ProjectStorageView | null
+  /** Check now: re-probes the share. */
+  checkStorage: () => void
 }
 
 /**
@@ -38,14 +44,17 @@ type CodingBarProps = {
  */
 export const CodingBar = memo(function CodingBar({
   snapshot, mode, modeSwitch, setMode, dismissModeSwitch, state, project, upstream, pullRequest, pullRequestError, pullRequestAction,
-  openPullRequest, dismissPullRequestError, runActive, openSettings,
+  openPullRequest, dismissPullRequestError, runActive, openSettings, storage, checkStorage,
 }: CodingBarProps) {
+  const offline = storage?.state === 'offline'
   const [issuesOpen, setIssuesOpen] = useState(false)
   const [planOpen, setPlanOpen] = useState(false)
   const issuesId = useId()
   const git = state?.git ?? null
   const violations = git?.invariantViolations ?? []
-  const issueCount = violations.length + snapshot.diagnostics.length + (state?.gitError ? 1 : 0)
+  // While the share is offline the git view's error is that refusal, which the offline notice explains.
+  const gitError = offline ? null : state?.gitError ?? null
+  const issueCount = violations.length + snapshot.diagnostics.length + (gitError ? 1 : 0)
   const pending = modeSwitch.status === 'pending'
   const modeLabel = mode.mode === 'plan' ? 'Plan' : 'Build'
   return (
@@ -54,10 +63,7 @@ export const CodingBar = memo(function CodingBar({
         <span className="branch-chip" title={`Branch ${snapshot.branch}, based on ${snapshot.base}`}>
           <Icon name="branch" />
           <code>{snapshot.branch}</code>
-          {git && <span className="ahead-behind" title={aheadBehindLabel(git.ahead, git.behind, snapshot.base)}>
-            <span aria-hidden="true">↑{git.ahead} ↓{git.behind}</span>
-            <span className="visually-hidden">{aheadBehindLabel(git.ahead, git.behind, snapshot.base)}</span>
-          </span>}
+          {git && <AheadBehind ahead={git.ahead} base={snapshot.base} behind={git.behind} />}
         </span>
         <SegmentedControl
           className="mode-toggle"
@@ -70,7 +76,8 @@ export const CodingBar = memo(function CodingBar({
           ]}
           value={mode.mode}
         />
-        <button className="ghost-button" onClick={() => setPlanOpen(true)} type="button" aria-haspopup="dialog">
+        <button className="ghost-button" disabled={offline} onClick={() => setPlanOpen(true)} type="button" aria-haspopup="dialog"
+          title={offline ? 'The plan file is on the share, which is offline.' : undefined}>
           <Icon name="file" /><span>Plan file</span>
         </button>
         <div className="coding-bar-actions">
@@ -79,15 +86,17 @@ export const CodingBar = memo(function CodingBar({
             <Icon name="warning" />{issueCount} {issueCount === 1 ? 'issue' : 'issues'}
           </button>}
           <PullRequestControl action={pullRequestAction} dismissError={dismissPullRequestError} error={pullRequestError}
-            openPullRequest={openPullRequest} openSettings={() => openSettings('github')} pullRequest={pullRequest}
+            offline={offline} openPullRequest={openPullRequest} openSettings={() => openSettings('github')} pullRequest={pullRequest}
             snapshot={snapshot} upstream={upstream} />
           {project && <button aria-haspopup="dialog" aria-label={`Settings for ${project.name}`} className="icon-button"
             onClick={() => openSettings('general')} title="Project settings" type="button"><Icon name="sliders" /></button>}
         </div>
       </div>
       {runActive && <p className="coding-bar-hint">Plan and Build switch after the current turn finishes.</p>}
+      {offline && <StorageOfflineNotice check={checkStorage} storage={storage} />}
+      <StorageAnnouncement storage={storage} />
       {issuesOpen && issueCount > 0 && <div className="coding-issues" id={issuesId}>
-        <CodingIssues diagnostics={snapshot.diagnostics} gitError={state?.gitError ?? null} violations={violations} />
+        <CodingIssues diagnostics={snapshot.diagnostics} gitError={gitError} violations={violations} />
       </div>}
       {modeSwitch.status === 'jobs' && <div className="coding-notice attention" role="alert">
         <p>
@@ -111,6 +120,51 @@ export const CodingBar = memo(function CodingBar({
     </section>
   )
 })
+
+/** Commits ahead of and behind the base branch: arrows on screen, the sentence for assistive technology. */
+export function AheadBehind({ ahead, behind, base }: { ahead: number; behind: number; base: string }) {
+  const label = aheadBehindLabel(ahead, behind, base)
+  return <span className="ahead-behind" title={label}>
+    <span aria-hidden="true">↑{ahead} ↓{behind}</span>
+    <span className="visually-hidden">{label}</span>
+  </span>
+}
+
+/** A pane's or settings tab's failed read, with its retry. */
+export function PaneError({ message, retry }: { message: string; retry: () => void }) {
+  return <div className="pane-error" role="alert"><p>{message}</p><button className="secondary-button" onClick={retry} type="button">Retry</button></div>
+}
+
+/**
+ * The offline state of a project's share: why, when it was last checked and what waits for it.
+ * Shown in the coding bar and the inspector; nothing here is destructive, and the hook's bounded
+ * polling brings the views back when the share answers.
+ */
+export function StorageOfflineNotice({ storage, check, compact = false }: { storage: ProjectStorageView; check: () => void; compact?: boolean }) {
+  return <div className={`coding-notice danger storage-offline${compact ? ' compact' : ''}`}>
+    <Icon name="warning" />
+    <div className="storage-offline-copy">
+      <p><strong>Project storage is offline.</strong> {storage.reason ?? 'The share does not answer.'}</p>
+      {/* The inspector's copy is short: the coding bar above it says what waits and when it is checked. */}
+      {!compact && <p className="storage-offline-detail">Runs, rewinds, file views, diffs and pull requests wait until the share answers again;
+        Harness never falls back to local storage. It checks every {STORAGE_RECOVERY_POLL_MS / 1000} seconds{storage.checkedAt
+        ? <>, last at <time dateTime={storage.checkedAt}>{new Date(storage.checkedAt).toLocaleTimeString()}</time></> : null}.</p>}
+      {storage.error && <p className="storage-offline-detail">The last check failed: {storage.error}</p>}
+    </div>
+    <div className="coding-notice-actions">
+      <button aria-busy={storage.checking || undefined} className="secondary-button" onClick={check} type="button">
+        <Icon name="refresh" />{storage.checking ? 'Checking…' : 'Check now'}</button>
+    </div>
+  </div>
+}
+
+/** One polite live region for the share's state, present before it changes so the change is announced once. */
+function StorageAnnouncement({ storage }: { storage: ProjectStorageView | null }) {
+  // The state only: the reason is in the visible notice, and it is refined by the read after a refusal.
+  const text = storage?.state === 'offline' ? 'Project storage is offline; runs and file views wait until the share answers.'
+    : storage?.state === 'online' && storage.recoveries > 0 ? 'Project storage is online again.' : ''
+  return <p className="visually-hidden" role="status">{text}</p>
+}
 
 const diagnosticLabels: Record<CodingDiagnostic['kind'], string> = {
   snapshot_failed: 'Checkpoint failed',
@@ -142,7 +196,8 @@ export function CodingIssues({ violations, diagnostics, gitError }: {
   </ul>
 }
 
-function PullRequestControl({ snapshot, upstream, pullRequest, error, action, openPullRequest, dismissError, openSettings }: {
+function PullRequestControl({ snapshot, upstream, pullRequest, error, action, offline, openPullRequest, dismissError, openSettings }: {
+  offline: boolean
   snapshot: CodingSnapshot
   upstream: Loadable<UpstreamView> | undefined
   pullRequest: PullRequest | null
@@ -171,7 +226,8 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, op
     kind={known?.state === 'open' ? 'update' : known?.state === 'closed' ? 'reopen' : 'open'}
     prefix={view.branchPrefix ?? view.defaultBranchPrefix} repository={repository} />
   if (!known) return <>
-    <button aria-haspopup="dialog" className="primary-button pr-open-button" onClick={() => setDialog(true)} type="button">
+    <button aria-haspopup="dialog" className="primary-button pr-open-button" disabled={offline} onClick={() => setDialog(true)}
+      title={offline ? 'Pushing needs the repository, which is on the offline share.' : undefined} type="button">
       <Icon name="pullRequest" /><span>Open pull request</span>
     </button>
     {pullRequest?.pushError && <span className="pr-error" title={pullRequest.pushError.message ?? pullRequest.pushError.code}>
@@ -213,9 +269,10 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, op
       <div className="pr-popover-actions">
         {known.url && <a className="button-link" href={known.url} rel="noopener noreferrer" target="_blank">
           <Icon name="external" />View on GitHub</a>}
-        {known.state === 'open' && <button className="secondary-button" disabled={action?.busy} onClick={() => setDialog(true)} type="button">
+        {known.state === 'open' && <button className="secondary-button" disabled={action?.busy || offline} onClick={() => setDialog(true)} type="button">
           Push latest turn</button>}
-        {known.state === 'closed' && <button className="secondary-button" onClick={() => setDialog(true)} type="button">Open a new pull request</button>}
+        {known.state === 'closed' && <button className="secondary-button" disabled={offline} onClick={() => setDialog(true)} type="button">
+          Open a new pull request</button>}
       </div>
     </div>}
     {dialog && confirm}

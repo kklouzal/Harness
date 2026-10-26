@@ -645,5 +645,5 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         new(name, NpgsqlDbType.TimestampTz) { Value = (object?)value?.UtcDateTime ?? DBNull.Value };
 
     internal static string? Bounded(string? text) =>
-        text is null ? null : text.Length <= MaximumErrorLength ? text : text[..(MaximumErrorLength - 1)] + "…";
+        text is null ? null : TextBounds.Ellipsize(text, MaximumErrorLength);
 }

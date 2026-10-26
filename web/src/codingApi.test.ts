@@ -3,7 +3,7 @@ import test from 'node:test'
 import {
   codingConversationBody, codingPaths, decodeCheckpointDiff, defaultBranchBody, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
   decodeCodingSnapshot, decodeCodingState, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProject, decodeProjectCreated,
-  decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageReport,
+  decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageLocation, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
   MAX_TERMINAL_INPUT_BYTES, runningJobsRefusal, terminalInputBody, upstreamDraft, upstreamRequestBody,
 } from './codingApi.ts'
@@ -13,7 +13,7 @@ const sha = (c: string) => c.repeat(40)
 const stamp = '2026-10-26T10:00:00.123456Z'
 const project = (overrides: Record<string, unknown> = {}) => ({
   id: id(1), name: 'Harness', defaultBranch: 'main', defaultAgentId: id(2), defaultProviderId: null, defaultModel: null,
-  storageKind: 'local', state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3, revision: 3,
+  storageKind: 'local', storage: null, state: 'ready', mainCommit: sha('a'), softQuotaBytes: 10 * 1024 ** 3, revision: 3,
   language: { packs: null, formatOnEdit: null }, createdAt: stamp, updatedAt: stamp, ...overrides,
 })
 const branch = (overrides: Record<string, unknown> = {}) => ({
@@ -49,6 +49,20 @@ test('projects decode with their invariants', () => {
     { language: { packs: Array.from({ length: 17 }, (_, index) => `p${index}`), formatOnEdit: null } }])
     assert.throws(() => decodeProject(project(change)), JSON.stringify(change))
   assert.deepEqual(decodeProject(project({ language: { packs: ['python'], formatOnEdit: true } })).language, { packs: ['python'], formatOnEdit: true })
+})
+
+const nfsSettings = { kind: 'nfs', server: 'nas.lan', export: '/srv/code', share: null, subdirectory: 'team', options: ['vers=4.1'] }
+const smbSettings = { kind: 'smb', server: 'files.lan', export: null, share: 'projects', subdirectory: null, options: [] }
+
+test('remote projects carry their share settings, consistent with their storage kind', () => {
+  assert.deepEqual(decodeProject(project({ storageKind: 'nfs', storage: nfsSettings })).storage, nfsSettings)
+  assert.equal(decodeProject(project({ storageKind: 'smb', storage: smbSettings })).storage?.share, 'projects')
+  assert.equal(decodeProject(project()).storage, null)
+  for (const change of [{ storage: undefined }, { storageKind: 'local', storage: nfsSettings }, { storageKind: 'nfs', storage: null },
+    { storageKind: 'nfs', storage: smbSettings }, { storageKind: 'nfs', storage: { ...nfsSettings, share: 'x' } },
+    { storageKind: 'smb', storage: { ...smbSettings, share: null } }, { storageKind: 'nfs', storage: { ...nfsSettings, options: [1] } },
+    { storageKind: 'nfs', storage: { ...nfsSettings, server: '' } }, { storageKind: 'cifs', storage: smbSettings }])
+    assert.throws(() => decodeProject(project(change)), JSON.stringify(change))
 })
 
 test('project creation reports the copy', () => {
@@ -219,13 +233,44 @@ test('file listings and contents', () => {
   assert.throws(() => decodeFileListing({ commit: sha('d'), path: '', truncated: false, entries: [] }, '', worktree))
 })
 
+const localLocation = { kind: 'local', state: 'online', reason: null, differences: [] }
+
 test('storage reports', () => {
-  const report = decodeStorageReport({ measurement: { historyBytes: 10, worktreeBytes: 20, dependencyBytes: 5, cacheBytes: 3, worktrees: 1,
+  const report = decodeStorageReport({ location: localLocation, measurement: { historyBytes: 10, worktreeBytes: 20, dependencyBytes: 5, cacheBytes: 3, worktrees: 1,
     truncated: false, measuredAt: stamp }, measuredAt: stamp, refreshRequested: false, snapshotCount: 4, softQuotaBytes: 100,
   disk: { totalBytes: 1000, freeBytes: 400 }, warnings: [diagnostic()] })
   assert.equal(report.warnings.length, 1)
-  assert.throws(() => decodeStorageReport({ measurement: null, measuredAt: null, refreshRequested: false, snapshotCount: 0,
+  assert.equal(report.location.kind, 'local')
+  assert.throws(() => decodeStorageReport({ location: localLocation, measurement: null, measuredAt: null, refreshRequested: false, snapshotCount: 0,
     softQuotaBytes: 100, disk: { totalBytes: 1, freeBytes: 2 }, warnings: [] }))
+  assert.throws(() => decodeStorageReport({ measurement: null, measuredAt: null, refreshRequested: false, snapshotCount: 0,
+    softQuotaBytes: 100, disk: null, warnings: [] }), /storage location/)
+})
+
+const smbLocation = (overrides: Record<string, unknown> = {}) => ({ kind: 'smb', state: 'offline', reason: 'The share did not answer a probe.',
+  checkedAt: '2026-10-26T10:00:05.1234567+00:00', probeMilliseconds: null, source: '//files.lan/projects', settings: smbSettings,
+  credential: { configured: true, username: 'coder', domain: 'LAN' }, gitConfig: { 'core.symlinks': 'true', 'core.filemode': 'false',
+    'core.ignorecase': 'true' }, differences: ['SMB stores symbolic links as mfsymlinks files.'], ...overrides })
+
+test('a remote location names its state, reason, credential view and probed git settings; the password never appears', () => {
+  const location = decodeStorageLocation(smbLocation())
+  assert.equal(location.state, 'offline')
+  assert.deepEqual(location.credential, { configured: true, username: 'coder', domain: 'LAN' })
+  assert.equal(location.gitConfig?.['core.filemode'], 'false')
+  assert.equal(Object.keys(location.credential!).includes('password'), false)
+  const online = decodeStorageLocation(smbLocation({ state: 'online', reason: null, probeMilliseconds: 12 }))
+  assert.equal(online.probeMilliseconds, 12)
+  const nfs = decodeStorageLocation({ ...smbLocation({ kind: 'nfs', settings: nfsSettings, credential: null, gitConfig: null }), state: 'unknown',
+    reason: 'Not checked since the server started.', checkedAt: null })
+  assert.equal(nfs.settings?.export, '/srv/code')
+  assert.deepEqual(decodeStorageLocation(localLocation).settings, null)
+  for (const change of [{ state: 'online' }, { state: 'offline', reason: null }, { state: 'broken' }, { kind: 'nfs' }, { credential: null },
+    { credential: { configured: false, username: 'coder', domain: null } }, { credential: { configured: true, username: null, domain: null } },
+    { gitConfig: { 'core.autocrlf': 'true' } }, { gitConfig: { 'core.symlinks': 'yes' } }, { differences: [''] }, { probeMilliseconds: -1 },
+    { checkedAt: 'soon' }, { settings: null }])
+    assert.throws(() => decodeStorageLocation(smbLocation(change)), JSON.stringify(change))
+  assert.throws(() => decodeStorageLocation({ ...localLocation, state: 'offline', reason: 'x' }))
+  assert.throws(() => decodeStorageLocation(smbLocation({ kind: 'nfs', settings: nfsSettings })), 'an NFS location has no credential')
 })
 
 const upstream = (overrides: Record<string, unknown> = {}) => ({

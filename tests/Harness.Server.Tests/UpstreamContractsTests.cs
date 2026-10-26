@@ -165,6 +165,10 @@ public sealed class UpstreamContractsTests
         Assert.DoesNotContain("@admin", title, StringComparison.Ordinal);
         Assert.Equal("Harness: fix-login", UpstreamService.Title(branch with { Title = "  " }));
         Assert.Equal(GitHubClient.MaximumTitleLength, UpstreamService.Title(branch with { Title = new string('t', 400) }).Length);
+        // A cut never splits a surrogate pair (GitHub would receive an unpaired surrogate).
+        var emoji = UpstreamService.Title(branch with { Title = new string('t', GitHubClient.MaximumTitleLength - 2) + "😀😀" });
+        Assert.True(TextBounds.IsPersistable(emoji));
+        Assert.Equal(new string('t', GitHubClient.MaximumTitleLength - 2) + "…", emoji);
 
         var body = UpstreamService.Body(branch, "https://harness.local/?conversation=1", null);
         Assert.StartsWith(UpstreamService.SummaryStart, body, StringComparison.Ordinal);

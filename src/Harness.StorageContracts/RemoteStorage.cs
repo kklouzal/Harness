@@ -36,8 +36,21 @@ public sealed record ValidatedRemoteStorage(
     string Server,
     string Source,
     IReadOnlyList<string> Options,
-    SmbCredential? Credential)
+    SmbCredential? Credential,
+    string MountPath = "")
 {
+    /// <summary>The server's address when <see cref="Server"/> is an IP literal; null for a hostname.</summary>
+    public IPAddress? ServerAddress => IPAddress.TryParse(Server, out var address) ? address : null;
+
+    /// <summary>
+    /// The mount source naming the server by a validated address (the helper resolves a hostname
+    /// once, checks every address, and mounts by the chosen one, so DNS cannot change it between
+    /// the check and the mount). SMB needs an IPv4 address (see <see cref="RemoteStorageValidation"/>).
+    /// </summary>
+    public string SourceFor(IPAddress address) => Kind == RemoteStorageKind.Nfs
+        ? (address.AddressFamily == AddressFamily.InterNetworkV6 ? $"[{address}]" : address.ToString()) + ":" + MountPath
+        : $"//{address}/{MountPath}";
+
     /// <summary>The kernel filesystem type the mount reports in mountinfo.</summary>
     public string FileSystemType => Kind == RemoteStorageKind.Smb ? "cifs"
         : Options.Contains("vers=3", StringComparer.Ordinal) ? "nfs" : "nfs4";
@@ -104,11 +117,20 @@ public static class RemoteStorageValidation
         _ => throw new RemoteStorageValidationException("kind", "Storage kind must be \"nfs\" or \"smb\".")
     };
 
-    public static ValidatedRemoteStorage Validate(RemoteStorageSettings? settings, SmbCredential? credential)
+    /// <summary>
+    /// Validates settings against the grammar and, for an IP-literal server, the address policy with
+    /// <paramref name="deniedNetworks"/> (default <see cref="RemoteStorageAddressPolicy.DefaultDeniedNetworks"/>).
+    /// A hostname is checked by the helper after it resolves it (<see cref="RemoteStorageAddressPolicy"/>).
+    /// </summary>
+    public static ValidatedRemoteStorage Validate(RemoteStorageSettings? settings, SmbCredential? credential,
+        IReadOnlyList<IPNetwork>? deniedNetworks = null)
     {
         if (settings is null) throw new RemoteStorageValidationException("settings", "Remote storage settings are required.");
         var kind = ParseKind(settings.Kind);
         var server = NormalizeServer(settings.Server, out var ipv6);
+        if (IPAddress.TryParse(server, out var literal)
+            && RemoteStorageAddressPolicy.Refusal(literal, deniedNetworks ?? RemoteStorageAddressPolicy.DefaultDeniedNetworks) is { } refused)
+            throw new RemoteStorageValidationException("server", refused);
         var subdirectory = settings.Subdirectory is null ? null : ValidateRelativePath(settings.Subdirectory, "subdirectory");
         var options = settings.Options ?? [];
         if (options.Count > MaximumOptions)
@@ -130,7 +152,7 @@ public static class RemoteStorageValidation
             var export = ValidateExport(settings.Export);
             var path = subdirectory is null ? export : export == "/" ? "/" + subdirectory : $"{export}/{subdirectory}";
             var host = ipv6 ? $"[{server}]" : server;
-            return new(kind, server, $"{host}:{path}", NfsOptions(parsed), null);
+            return new(kind, server, $"{host}:{path}", NfsOptions(parsed), null, path);
         }
 
         if (settings.Export is not null)
@@ -139,8 +161,8 @@ public static class RemoteStorageValidation
             throw new RemoteStorageValidationException("server", "Use a hostname or IPv4 address for an SMB server; IPv6 literals are not supported for SMB.");
         var share = ValidateShare(settings.Share);
         var validatedCredential = ValidateCredential(credential);
-        var source = subdirectory is null ? $"//{server}/{share}" : $"//{server}/{share}/{subdirectory}";
-        return new(kind, server, source, SmbOptions(parsed), validatedCredential);
+        var sharePath = subdirectory is null ? share : $"{share}/{subdirectory}";
+        return new(kind, server, $"//{server}/{sharePath}", SmbOptions(parsed), validatedCredential, sharePath);
     }
 
     public static SmbCredential ValidateCredential(SmbCredential? credential)
@@ -164,7 +186,10 @@ public static class RemoteStorageValidation
         return credential;
     }
 
-    /// <summary>A DNS hostname (lowercased), a dotted-quad IPv4 address, or an IPv6 literal (with or without brackets).</summary>
+    /// <summary>
+    /// A DNS hostname (lowercased), a dotted-quad IPv4 address, or an IPv6 literal (with or without
+    /// brackets). Grammar only: which addresses are allowed is <see cref="RemoteStorageAddressPolicy"/>.
+    /// </summary>
     public static string NormalizeServer(string? server, out bool ipv6)
     {
         ipv6 = false;
@@ -178,8 +203,6 @@ public static class RemoteStorageValidation
             if (literal.Contains('[') || literal.Contains(']') || !IPAddress.TryParse(literal, out var v6)
                 || v6.AddressFamily != AddressFamily.InterNetworkV6)
                 throw new RemoteStorageValidationException("server", message);
-            if (v6.Equals(IPAddress.IPv6Any) || v6.IsIPv6Multicast)
-                throw new RemoteStorageValidationException("server", "Server address must be a unicast host address.");
             ipv6 = true;
             return v6.ToString();
         }
@@ -193,10 +216,6 @@ public static class RemoteStorageValidation
             if (octets.Length != 4 || octets.Any(o => o.Length is < 1 or > 3 || o.Length > 1 && o[0] == '0'
                     || int.Parse(o, CultureInfo.InvariantCulture) > 255))
                 throw new RemoteStorageValidationException("server", message);
-            var v4 = IPAddress.Parse(server);
-            var first = v4.GetAddressBytes()[0];
-            if (v4.Equals(IPAddress.Any) || v4.Equals(IPAddress.Broadcast) || first is >= 224 and <= 239)
-                throw new RemoteStorageValidationException("server", "Server address must be a unicast host address.");
             return server;
         }
         var labels = server.ToLowerInvariant().Split('.');
@@ -343,4 +362,76 @@ public static class RemoteStorageValidation
     // Echo only printable ASCII of a rejected option; control or non-ASCII text is replaced.
     private static string Display(string option) =>
         new(option.Take(MaximumOptionLength).Select(c => c is >= ' ' and <= '~' ? c : '?').ToArray());
+}
+
+/// <summary>
+/// Which server addresses a project share may use (docs/remote-storage.md "Server addresses"). The
+/// helper mounts as root on the node's host network, so a share address could otherwise reach the
+/// node itself, link-local services or the cluster's pod and service networks, none of which a
+/// pod may reach directly. RFC 1918 LAN addresses (a NAS) stay allowed. The helper is
+/// authoritative: it resolves a hostname once, refuses the whole answer if any address is refused,
+/// and mounts by the chosen address literal.
+/// </summary>
+public static class RemoteStorageAddressPolicy
+{
+    /// <summary>
+    /// This cluster's pod network (kube-controller-manager <c>--cluster-cidr=172.16.64.0/18</c>; node
+    /// podCIDRs 172.16.64.0/24, .65.0/24, .67.0/24) and service network (kube-apiserver
+    /// <c>--service-cluster-ip-range=10.96.0.0/12</c>), read from the cluster on 2026-10-26.
+    /// Override with <c>ProjectStorage:DeniedNetworks</c> (server) and
+    /// <c>HARNESS_STORAGE_DENIED_NETWORKS</c> (helper); both must name the same list.
+    /// </summary>
+    public static readonly IReadOnlyList<IPNetwork> DefaultDeniedNetworks =
+        [IPNetwork.Parse("172.16.64.0/18"), IPNetwork.Parse("10.96.0.0/12")];
+
+    /// <summary>
+    /// A comma- or space-separated CIDR list; null or blank means <see cref="DefaultDeniedNetworks"/>,
+    /// <c>none</c> means no configured networks (the fixed refusals still apply).
+    /// </summary>
+    public static IReadOnlyList<IPNetwork> ParseNetworks(string? text, string setting)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return DefaultDeniedNetworks;
+        if (text.Trim() == "none") return [];
+        var networks = new List<IPNetwork>();
+        foreach (var item in text.Split([',', ' ', '\t', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!IPNetwork.TryParse(item, out var network) || network.ToString() != item)
+                throw new InvalidOperationException(
+                    $"{setting} must list canonical CIDR networks such as 10.96.0.0/12 (comma separated), or none; \"{item}\" is not one.");
+            networks.Add(network);
+        }
+        return networks;
+    }
+
+    /// <summary>Null when a share may use <paramref name="address"/>; otherwise the reason, safe to show.</summary>
+    public static string? Refusal(IPAddress address, IReadOnlyList<IPNetwork> deniedNetworks)
+    {
+        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        string? fixedClass = null;
+        if (address.AddressFamily == AddressFamily.InterNetwork)
+        {
+            var bytes = address.GetAddressBytes();
+            fixedClass = bytes[0] == 0 ? "an unspecified address"
+                : bytes[0] == 127 ? "a loopback address"
+                : bytes[0] == 169 && bytes[1] == 254 ? "a link-local address"
+                : bytes[0] is >= 224 and <= 239 ? "a multicast address"
+                : address.Equals(IPAddress.Broadcast) ? "the broadcast address"
+                : null;
+        }
+        else if (address.AddressFamily == AddressFamily.InterNetworkV6)
+        {
+            fixedClass = address.Equals(IPAddress.IPv6Any) ? "an unspecified address"
+                : address.Equals(IPAddress.IPv6Loopback) ? "a loopback address"
+                : address.IsIPv6LinkLocal ? "a link-local address"
+                : address.IsIPv6Multicast ? "a multicast address"
+                : null;
+        }
+        else return "Server address must be an IPv4 or IPv6 address.";
+        if (fixedClass is not null)
+            return $"Server address {address} is {fixedClass}; a project share must be on another host on the network.";
+        foreach (var network in deniedNetworks)
+            if (network.Contains(address))
+                return $"Server address {address} is inside {network}, a network Harness does not mount shares from (the cluster's pod or service network by default).";
+        return null;
+    }
 }

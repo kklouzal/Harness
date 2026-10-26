@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Npgsql;
@@ -312,23 +311,7 @@ internal static partial class CodingSchema
     /// </summary>
     internal static string BranchName(string title, Guid conversationId)
     {
-        var slug = new StringBuilder(40);
-        var hyphen = false;
-        foreach (var character in title.Normalize(NormalizationForm.FormKD).ToLowerInvariant())
-        {
-            if (slug.Length == 40) break;
-            if (character is >= 'a' and <= 'z' or >= '0' and <= '9')
-            {
-                if (hyphen && slug.Length > 0) slug.Append('-');
-                slug.Append(character);
-                hyphen = false;
-            }
-            else if (!char.IsAsciiLetterOrDigit(character) && char.GetUnicodeCategory(character)
-                         != System.Globalization.UnicodeCategory.NonSpacingMark)
-                hyphen = true;
-        }
-        var stem = slug.ToString().Trim('-');
-        if (stem.Length > 40) stem = stem[..40].TrimEnd('-');
+        var stem = UpstreamRefNames.Slug(title, 40);
         if (stem.Length == 0) stem = "conversation";
         return $"harness/{stem}-{conversationId.ToString("N")[..8]}";
     }
@@ -338,6 +321,14 @@ internal static partial class CodingSchema
 }
 
 internal enum CodingCheckpointKind { Base, Snapshot, Turn, Milestone, Sync }
+
+/// <summary>A coding mode's stored and wire name (<c>build</c>/<c>plan</c>, CHECK-constrained in the schema).</summary>
+internal static class CodingModes
+{
+    internal static string Name(CodingMode mode) => mode == CodingMode.Plan ? ExecRootDescriptor.PlanMode : ExecRootDescriptor.BuildMode;
+
+    internal static CodingMode Parse(string name) => name == ExecRootDescriptor.PlanMode ? CodingMode.Plan : CodingMode.Build;
+}
 
 internal sealed record CodingProject(
     Guid Id, Guid OwnerUserId, string Name, string DefaultBranch, Guid? DefaultAgentId, Guid? DefaultProviderId,
@@ -390,9 +381,6 @@ internal sealed record CodingCheckpoint(
         "sync" => CodingCheckpointKind.Sync,
         _ => throw new InvalidOperationException("Stored checkpoint kind is unknown.")
     };
-
-    /// <summary>A commit on the conversation branch (as opposed to a hidden snapshot ref).</summary>
-    internal bool IsBranchCommit => Kind is not CodingCheckpointKind.Snapshot;
 }
 
 internal sealed record CodingRewind(
@@ -451,7 +439,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         LEFT JOIN conversations c ON c.id = b.conversation_id
         """;
 
-    private const string CheckpointColumns = """
+    internal const string CheckpointColumns = """
         k.id, k.conversation_id, k.sequence, k.kind, k.run_id, k.run_sequence, k.ref_name, k.commit_sha, k.tree_sha,
         k.label, k.files_changed, k.insertions, k.deletions, k.omitted_files::text, k.created_at,
         k.ref_deleted_at IS NOT NULL
@@ -492,7 +480,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         command.Parameters.AddWithValue("conversation", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        var mode = !reader.IsDBNull(1) && reader.GetString(1) == "plan" ? CodingMode.Plan : CodingMode.Build;
+        var mode = reader.IsDBNull(1) ? CodingMode.Build : CodingModes.Parse(reader.GetString(1));
         return new(reader.GetGuid(0), conversationId, mode);
     }
 
@@ -617,8 +605,24 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         var projects = new List<RemoteProject>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            projects.Add(new(reader.GetGuid(0), JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(reader.GetString(1), StorageJson)!));
+            projects.Add(ReadRemoteProject(reader.GetGuid(0), reader.GetString(1)));
         return projects;
+    }
+
+    // One unreadable row is that project's problem only (ProjectStorage reports it offline with the
+    // reason); it must not fail the listing every other project's monitoring depends on.
+    private static RemoteProject ReadRemoteProject(Guid projectId, string settings)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(settings, StorageJson) is { } parsed
+                ? new(projectId, parsed)
+                : new(projectId, null, "the stored settings are empty");
+        }
+        catch (JsonException failure)
+        {
+            return new(projectId, null, TextBounds.BoundDiagnostic(failure.Message, 200));
+        }
     }
 
     public async Task<RemoteProject?> FindAsync(Guid projectId, CancellationToken cancellationToken)
@@ -628,16 +632,8 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             "SELECT storage_settings::text FROM projects WHERE id = @id AND storage_kind <> 'local';", connection);
         command.Parameters.AddWithValue("id", projectId);
         return await command.ExecuteScalarAsync(cancellationToken) is string settings
-            ? new(projectId, JsonSerializer.Deserialize<Harness.Storage.RemoteStorageSettings>(settings, StorageJson)!)
+            ? ReadRemoteProject(projectId, settings)
             : null;
-    }
-
-    internal async Task<long> CountConversationsAsync(Guid projectId, CancellationToken cancellationToken)
-    {
-        await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("SELECT count(*) FROM coding_conversations WHERE project_id = @id;", connection);
-        command.Parameters.AddWithValue("id", projectId);
-        return (long)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     internal async Task<IReadOnlyList<CodingProject>> ListProjectsAsync(Guid ownerUserId, CancellationToken cancellationToken)
@@ -946,12 +942,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     }
 
     /// <summary>
-    /// Changes the conversation's mode. Refused while a run is active; with unsettled background
-    /// jobs of the conversation the caller must have cancelled them first (the returned job IDs are
-    /// those still running when <paramref name="allowRunningJobs"/> is false).
-    /// </summary>
-    /// <summary>
-    /// Switches the mode under the conversation lock. Returns the unchanged mode with the running
+    /// Switches the mode under the conversation lock; refused while a turn is active or queued. Returns the unchanged mode with the running
     /// background jobs (unless <paramref name="allowRunningJobs"/>) and the open Build-mode
     /// terminals that block a switch to Plan; terminals always block, because their sandbox
     /// cannot be narrowed and closing them is the caller's confirmed step.
@@ -981,7 +972,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         }
         if (expectedRevision is { } expected && expected != revision)
             throw new CodingConflictException("The conversation's mode changed since it was read; reload and retry.");
-        var target = mode == CodingMode.Plan ? "plan" : "build";
+        var target = CodingModes.Name(mode);
         if (current == target) return (mode, revision, [], []);
         await using (var active = new NpgsqlCommand("""
             SELECT EXISTS(SELECT 1 FROM runs WHERE conversation_id = @id AND status IN ('queued', 'running'));
@@ -1004,7 +995,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
             var terminals = new List<Guid>();
             while (await reader.ReadAsync(cancellationToken)) terminals.Add(reader.GetGuid(0));
             if (mode == CodingMode.Plan && (jobs.Count > 0 && !allowRunningJobs || terminals.Count > 0))
-                return (current == "plan" ? CodingMode.Plan : CodingMode.Build, revision, allowRunningJobs ? [] : jobs, terminals);
+                return (CodingModes.Parse(current), revision, allowRunningJobs ? [] : jobs, terminals);
         }
         await using (var update = new NpgsqlCommand("""
             UPDATE coding_conversations SET mode = @mode, mode_revision = mode_revision + 1, mode_changed_at = clock_timestamp()
@@ -1567,7 +1558,7 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
         reader.GetString(offset + 7), reader.GetString(offset + 8),
         reader.IsDBNull(offset + 9) ? null : reader.GetString(offset + 9),
         reader.GetDateTime(offset + 10), reader.GetDateTime(offset + 11), reader.GetBoolean(offset + 12),
-        reader.GetString(offset + 13) == "plan" ? CodingMode.Plan : CodingMode.Build, reader.GetInt64(offset + 14),
+        CodingModes.Parse(reader.GetString(offset + 13)), reader.GetInt64(offset + 14),
         reader.IsDBNull(offset + 15) ? null : reader.GetString(offset + 15), reader.GetString(offset + 16),
         reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17));
 

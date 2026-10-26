@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { api, jsonRequest } from './appApi.ts'
+import { api, failureText, jsonRequest } from './appApi.ts'
 import {
   codingPaths, decodeCodingTerminal, decodeCodingTerminals, MAX_CODING_TERMINALS, terminalInputBody,
   type CodingMode, type CodingTerminal, type CodingTerminalEntry,
 } from './codingApi.ts'
-import { failureText } from './codingHooks.ts'
 import { MAX_TERMINAL_PENDING_BYTES, TerminalInputQueue, terminalStatusText, type TerminalStatus } from './codingTerminal.ts'
 import type { InteractiveTerminalEvent } from './interactiveTerminal.ts'
 import { TerminalSurface, type TerminalInput } from './InteractiveTerminalPanel.ts'
+import { PaneError } from './CodingBar.tsx'
 import { Icon } from './icons.tsx'
 
 type TerminalPaneProps = {
@@ -15,6 +15,10 @@ type TerminalPaneProps = {
   mode: CodingMode
   /** The snapshot's open terminals: the set changes when one opens or closes anywhere. */
   terminals: readonly CodingTerminalEntry[]
+  /** The project's share is offline: a new terminal would be refused. */
+  offline: boolean
+  /** Marks the project offline when a request was refused for its storage. */
+  reportStorageFailure: (failure: unknown) => boolean
 }
 
 type Ended = { terminal: CodingTerminal; final: InteractiveTerminalEvent | null }
@@ -24,7 +28,7 @@ type Ended = { terminal: CodingTerminal; final: InteractiveTerminalEvent | null 
  * sessions in the conversation's worktree, typed into here and reattached by output offset after
  * a reload. A terminal whose shell ended stays shown, with its output, until dismissed.
  */
-export function TerminalPane({ conversationId, mode, terminals }: TerminalPaneProps) {
+export function TerminalPane({ conversationId, mode, terminals, offline, reportStorageFailure }: TerminalPaneProps) {
   const [views, setViews] = useState<CodingTerminal[] | null>(null)
   const [ended, setEnded] = useState<Ended[]>([])
   const [selected, setSelected] = useState<string | null>(null)
@@ -58,6 +62,7 @@ export function TerminalPane({ conversationId, mode, terminals }: TerminalPanePr
       setViews(items => [...(items ?? []).filter(item => item.id !== view.id), view])
       setSelected(view.id)
     } catch (failure) {
+      reportStorageFailure(failure)
       setError(failureText(failure, 'The terminal could not be opened.'))
     } finally {
       setBusy(null)
@@ -95,16 +100,16 @@ export function TerminalPane({ conversationId, mode, terminals }: TerminalPanePr
           {ended.some(item => item.terminal.id === terminal.id) && <span className="coding-terminal-badge">Ended</span>}
         </button>)}
       </div>}
-      <button className="secondary-button" disabled={busy !== null || atLimit || views === null} onClick={() => { void open() }}
-        title={atLimit ? `A conversation has at most ${MAX_CODING_TERMINALS} open terminals` : undefined} type="button">
+      <button className="secondary-button" disabled={busy !== null || atLimit || views === null || offline} onClick={() => { void open() }}
+        title={offline ? 'The worktree is on the offline share.' : atLimit ? `A conversation has at most ${MAX_CODING_TERMINALS} open terminals` : undefined}
+        type="button">
         <Icon name="plus" />{busy === 'opening' ? 'Opening…' : 'New terminal'}
       </button>
       {current && <button className="secondary-button" disabled={busy !== null} onClick={() => { void close(current) }} type="button">
         <Icon name="close" />{endedCurrent && !(views ?? []).some(view => view.id === current.id) ? 'Dismiss' : 'Close'}
       </button>}
     </div>
-    {error && <div className="pane-error" role="alert"><p>{error}</p>
-      <button className="secondary-button" onClick={() => { setError(null); setAttempt(value => value + 1) }} type="button">Retry</button></div>}
+    {error && <PaneError message={error} retry={() => { setError(null); setAttempt(value => value + 1) }} />}
     {views === null && !error && <p className="muted pane-status" role="status">Reading terminals…</p>}
     {views !== null && shown.length === 0 && <div className="coding-terminal-empty">
       <p>No terminal is open. A terminal runs Bash in this conversation's worktree with the agent's command environment.</p>

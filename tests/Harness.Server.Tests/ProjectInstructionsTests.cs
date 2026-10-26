@@ -158,12 +158,29 @@ public sealed class ProjectInstructionsTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(_root, ".gitignore"), "/vendor/\nkeep/inner/\n");
         await File.WriteAllTextAsync(Path.Combine(_root, "src", ".gitignore"), "!node_modules/\n");
 
-        Assert.Equal(["src"], await Owned("src/node_modules/pkg/lib/x.js"));
-        Assert.Empty(await Owned("vendor/dep/x.c"));
-        Assert.Equal(["keep"], await Owned("keep/inner/x.txt"));
-        Assert.Equal(["keep"], await Owned("keep/x.txt"));
+        Assert.Equal(["src"], Owned("src/node_modules/pkg/lib/x.js"));
+        Assert.Empty(Owned("vendor/dep/x.c"));
+        Assert.Equal(["keep"], Owned("keep/inner/x.txt"));
+        Assert.Equal(["keep"], Owned("keep/x.txt"));
 
-        Task<IReadOnlyList<string>> Owned(string path) => ProjectInstructions.ProjectOwnedDirectoriesAsync(
+        IReadOnlyList<string> Owned(string path) => ProjectInstructions.ProjectOwnedDirectories(
+            _root, ProjectInstructions.NestedDirectories(_root, path, false), CancellationToken.None);
+    }
+
+    [Fact]
+    public void SubmodulesAndNestedRepositoriesAreNotTheUsersProject()
+    {
+        // A submodule checkout has a .git file; a nested clone has a .git directory.
+        Directory.CreateDirectory(Path.Combine(_root, "third_party", "lib", "src"));
+        File.WriteAllText(Path.Combine(_root, "third_party", "lib", ".git"), "gitdir: ../../.git/modules/lib\n");
+        Directory.CreateDirectory(Path.Combine(_root, "tools", "clone", ".git"));
+        Directory.CreateDirectory(Path.Combine(_root, "tools", "clone", "x"));
+
+        Assert.Equal(["third_party"], Owned("third_party/lib/src/a.c"));
+        Assert.Equal(["tools"], Owned("tools/clone/x/a.c"));
+        Assert.Equal(["third_party"], Owned("third_party/b.c"));
+
+        IReadOnlyList<string> Owned(string path) => ProjectInstructions.ProjectOwnedDirectories(
             _root, ProjectInstructions.NestedDirectories(_root, path, false), CancellationToken.None);
     }
 

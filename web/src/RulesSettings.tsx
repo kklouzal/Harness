@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { api, jsonRequest } from './appApi.ts'
+import { api, failureText, jsonRequest } from './appApi.ts'
 import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import {
@@ -8,8 +8,6 @@ import {
 } from './denyRules.ts'
 
 type AgentOption = { id: string; name: string }
-
-const message = (failure: unknown, fallback: string) => failure instanceof Error ? failure.message : fallback
 
 /** Settings → Rules: deny rules for tools, shell commands and paths, by scope. With `projectFilter`
  * (opened from a coding project's settings) only the global rules and that project's rules are listed. */
@@ -52,7 +50,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
         if (!signal.aborted) setData(next)
       })
     } catch (failure) {
-      if (!(failure instanceof DOMException && failure.name === 'AbortError')) setError(message(failure, 'Rules could not be loaded.'))
+      if (!(failure instanceof DOMException && failure.name === 'AbortError')) setError(failureText(failure, 'Rules could not be loaded.'))
     }
   }
 
@@ -78,7 +76,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
     try {
       body = ruleRequestBody(draft, editing === 'new' ? undefined : editing.revision)
     } catch (failure) {
-      setFormError(message(failure, 'Check the rule.'))
+      setFormError(failureText(failure, 'Check the rule.'))
       return
     }
     try {
@@ -90,7 +88,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
       })
       await load()
     } catch (failure) {
-      setFormError(message(failure, 'The rule was not saved.'))
+      setFormError(failureText(failure, 'The rule was not saved.'))
     }
   }
 
@@ -101,7 +99,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
       await run(signal => request<unknown>(`/api/rules/${rule.id}`, { ...jsonRequest(body, 'PUT'), signal }))
       await load()
     } catch (failure) {
-      setError(message(failure, 'The rule was not changed.') + ' Reload to see the saved state.')
+      setError(failureText(failure, 'The rule was not changed.') + ' Reload to see the saved state.')
     }
   }
 
@@ -113,7 +111,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
       setNotice(`Rule '${rule.pattern}' deleted.`)
       await load()
     } catch (failure) {
-      setError(message(failure, 'The rule was not deleted.') + ' Reload to see the saved state.')
+      setError(failureText(failure, 'The rule was not deleted.') + ' Reload to see the saved state.')
     }
   }
 
@@ -123,14 +121,14 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
     try {
       body = evaluationRequestBody(test)
     } catch (failure) {
-      setTestError(message(failure, 'Check the test input.'))
+      setTestError(failureText(failure, 'Check the test input.'))
       return
     }
     setTesting(true)
     try {
       setEvaluation(readRuleEvaluation(await request<unknown>('/api/rules/evaluate', jsonRequest(body))))
     } catch (failure) {
-      setTestError(message(failure, 'The rules could not be evaluated.'))
+      setTestError(failureText(failure, 'The rules could not be evaluated.'))
     } finally {
       setTesting(false)
     }

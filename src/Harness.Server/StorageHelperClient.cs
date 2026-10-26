@@ -1,7 +1,6 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
-using System.Net.Sockets;
 using System.Text.Json;
 using Harness.Storage;
 
@@ -40,7 +39,9 @@ internal sealed class StorageHelperClient : IStorageHelper, IDisposable
 {
     internal static readonly TimeSpan MountDeadline = TimeSpan.FromSeconds(75);
     internal static readonly TimeSpan StatusDeadline = TimeSpan.FromSeconds(20);
-    internal static readonly TimeSpan UnmountDeadline = TimeSpan.FromSeconds(45);
+    // The helper's worst unmount: a normal unmount and four forced detaches of stacked mounts,
+    // each a 10 s child plus its 2 s kill grace (60 s), so the server never abandons one mid-way.
+    internal static readonly TimeSpan UnmountDeadline = TimeSpan.FromSeconds(75);
     internal static readonly TimeSpan CompatibilityDeadline = TimeSpan.FromSeconds(50);
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     {
@@ -53,23 +54,7 @@ internal sealed class StorageHelperClient : IStorageHelper, IDisposable
     private string? _token;
 
     internal StorageHelperClient(ProjectStorageSettings settings)
-        : this(new HttpClient(new SocketsHttpHandler
-        {
-            ConnectCallback = async (_, cancellationToken) =>
-            {
-                var socket = new Socket(AddressFamily.Unix, SocketType.Stream, ProtocolType.Unspecified);
-                try
-                {
-                    await socket.ConnectAsync(new UnixDomainSocketEndPoint(settings.HelperSocketPath), cancellationToken);
-                    return new NetworkStream(socket, ownsSocket: true);
-                }
-                catch
-                {
-                    socket.Dispose();
-                    throw;
-                }
-            }
-        })
+        : this(new HttpClient(UnixSocketHttp.Handler(settings.HelperSocketPath))
         {
             BaseAddress = new Uri("http://harness-storage-helper/")
         }, settings.HelperTokenPath)

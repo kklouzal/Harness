@@ -119,8 +119,8 @@ internal sealed class LanguagePackProgress(string kind, string version, long byt
 }
 
 internal sealed record LanguagePackRow(
-    string PackId, string? ActiveVersion, string? ActiveManifestSha256, DateTimeOffset? InstalledAt,
-    string? Operation, Guid? OperationId, string? OperationVersion, DateTimeOffset? OperationStartedAt,
+    string PackId, string? ActiveVersion, DateTimeOffset? InstalledAt,
+    string? Operation, string? OperationVersion, DateTimeOffset? OperationStartedAt,
     string? LastError, DateTimeOffset? LastErrorAt);
 
 /// <summary>
@@ -184,18 +184,17 @@ internal sealed class LanguagePackStore(string connectionString)
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT pack_id,active_version,active_manifest_sha256,installed_at,operation,operation_id,operation_version,
-                   operation_started_at,last_error,last_error_at
+            SELECT pack_id,active_version,installed_at,operation,operation_version,operation_started_at,last_error,
+                   last_error_at
             FROM language_pack_installations ORDER BY pack_id
             """, connection);
         var rows = new List<LanguagePackRow>();
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            rows.Add(new LanguagePackRow(reader.GetString(0), Nullable<string>(reader, 1), Nullable<string>(reader, 2),
-                reader.IsDBNull(3) ? null : reader.GetFieldValue<DateTimeOffset>(3), Nullable<string>(reader, 4),
-                reader.IsDBNull(5) ? null : reader.GetGuid(5), Nullable<string>(reader, 6),
-                reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7), Nullable<string>(reader, 8),
-                reader.IsDBNull(9) ? null : reader.GetFieldValue<DateTimeOffset>(9)));
+            rows.Add(new LanguagePackRow(reader.GetString(0), Nullable<string>(reader, 1),
+                reader.IsDBNull(2) ? null : reader.GetFieldValue<DateTimeOffset>(2), Nullable<string>(reader, 3),
+                Nullable<string>(reader, 4), reader.IsDBNull(5) ? null : reader.GetFieldValue<DateTimeOffset>(5),
+                Nullable<string>(reader, 6), reader.IsDBNull(7) ? null : reader.GetFieldValue<DateTimeOffset>(7)));
         return rows;
     }
 
@@ -334,7 +333,10 @@ internal sealed class LanguagePackManager(
     private volatile IReadOnlyList<InstalledLanguagePack> _installed = [];
     private volatile string? _volumeError = "The tools volume has not been checked yet.";
 
-    private sealed record Operation(string PackId, string Kind, Guid Id, LanguagePackManifest? Manifest, byte[]? Bytes);
+    // Each operation owns its progress entry: a finishing operation removes only its own,
+    // never one a later request for the same pack published after the row was released.
+    private sealed record Operation(string PackId, string Kind, Guid Id, LanguagePackManifest? Manifest, byte[]? Bytes,
+        LanguagePackProgress Progress);
 
     internal LanguagePackCatalog Catalog => catalog;
     public IReadOnlyList<InstalledLanguagePack> Installed => _installed;
@@ -382,11 +384,12 @@ internal sealed class LanguagePackManager(
         if (catalog.Find(id) is not { } shipped) return "unknown_pack";
         if (_volumeError is not null) return "tools_volume_unavailable";
         if (_installed.Any(pack => pack.Id == id && pack.Manifest.Sha256 == shipped.Manifest.Sha256)) return "already_installed";
-        var operation = new Operation(id, "install", Guid.NewGuid(), shipped.Manifest, shipped.Bytes);
+        var operation = new Operation(id, "install", Guid.NewGuid(), shipped.Manifest, shipped.Bytes,
+            new LanguagePackProgress("install", shipped.Manifest.Version, shipped.Manifest.DownloadBytes,
+                timeProvider.GetUtcNow()));
         if (!await store.BeginAsync(id, "install", shipped.Manifest.Version, operation.Id, requestedBy, cancellationToken))
             return "operation_in_progress";
-        _progress[id] = new LanguagePackProgress("install", shipped.Manifest.Version, shipped.Manifest.DownloadBytes,
-            timeProvider.GetUtcNow());
+        _progress[id] = operation.Progress;
         _queue.Writer.TryWrite(operation);
         return "accepted";
     }
@@ -401,17 +404,18 @@ internal sealed class LanguagePackManager(
                                           or UnauthorizedAccessException)
         { return "tools_volume_unavailable"; }
         if (published is null) return "not_installed";
-        var operation = new Operation(id, "uninstall", Guid.NewGuid(), null, null);
+        var operation = new Operation(id, "uninstall", Guid.NewGuid(), null, null,
+            new LanguagePackProgress("uninstall", published.Version, 0, timeProvider.GetUtcNow()));
         if (!await store.BeginAsync(id, "uninstall", published.Version, operation.Id, requestedBy, cancellationToken))
             return "operation_in_progress";
-        _progress[id] = new LanguagePackProgress("uninstall", published.Version, 0, timeProvider.GetUtcNow());
+        _progress[id] = operation.Progress;
         _queue.Writer.TryWrite(operation);
         return "accepted";
     }
 
     private async Task RunAsync(Operation operation, CancellationToken stoppingToken)
     {
-        var progress = _progress[operation.PackId];
+        var progress = operation.Progress;
         try
         {
             try { installer.Files.DeleteExpiredRetirements(); }
@@ -456,7 +460,7 @@ internal sealed class LanguagePackManager(
         }
         finally
         {
-            _progress.TryRemove(operation.PackId, out _);
+            _progress.TryRemove(KeyValuePair.Create(operation.PackId, progress));
         }
     }
 }

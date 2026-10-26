@@ -9,10 +9,13 @@
 //   * '!' negates, '\!' and '\#' are literal, '\' escapes the next character;
 //   * a trailing '/' matches directories only; a '/' at the start or in the middle
 //     anchors the pattern to its directory, otherwise it matches a name at any depth;
-//   * '*' and '?' never match '/', '[...]' classes (ranges, '!' or '^' negation) never
-//     match '/' (an unescaped '/' always separates segments), and "**" is special only
-//     as "**/", "/**/", a trailing "/**" or the whole pattern; other runs are one '*';
+//   * '*' and '?' never match '/', '[...]' classes (ranges, '!' or '^' negation, POSIX
+//     [:name:] classes) never match '/' (an unescaped '/' always separates segments), and
+//     "**" is special only as "**/", "/**/", a trailing "/**" or the whole pattern; other
+//     runs are one '*'; a pattern ending in an unescaped '\' is invalid and never matches;
 //   * matching is case-sensitive (core.ignorecase=false).
+// At most MaxApplicablePatterns patterns apply to one path (its directory chain's files);
+// a file that would exceed that is not applied, like an oversized one.
 // Not read: .git/info/exclude, core.excludesFile, global git configuration, .ignore or
 // .rgignore files, and .gitignore files that are symbolic links (git does not follow
 // them either). A directory excluded by a pattern is never entered, so as in git a
@@ -21,7 +24,9 @@ internal sealed class GitIgnoreRules
 {
     internal const string FileName = ".gitignore";
     internal const int MaxFileBytes = 256 * 1_024;
+    internal const int MaxApplicablePatterns = 4_096;
 
+    private static readonly System.Text.UTF8Encoding StrictUtf8 = new(false, true);
     private readonly Pattern[] _patterns;
 
     private GitIgnoreRules(string baseDirectory, Pattern[] patterns)
@@ -32,6 +37,7 @@ internal sealed class GitIgnoreRules
 
     // Workspace-relative directory holding the file, "" for the workspace root.
     internal string BaseDirectory { get; }
+    internal int PatternCount => _patterns.Length;
 
     internal static GitIgnoreRules Parse(string content, string baseDirectory)
     {
@@ -43,6 +49,31 @@ internal sealed class GitIgnoreRules
             if (TryParsePattern(line) is { } pattern) patterns.Add(pattern);
         }
         return new GitIgnoreRules(baseDirectory, patterns.ToArray());
+    }
+
+    // One directory's file ("." for the workspace root) through the confined workspace reader,
+    // which refuses symbolic links. Null when it is absent, unreadable, larger than
+    // min(MaxFileBytes, maximumBytes) or not UTF-8: it then contributes no rules.
+    // bytesRead counts what was read, including a file that failed to decode.
+    internal static GitIgnoreRules? TryLoad(string workspace, string directory, long maximumBytes, out int bytesRead)
+    {
+        bytesRead = 0;
+        var baseDirectory = directory == "." ? "" : directory;
+        try
+        {
+            using var stream = WorkspaceFileSystem.OpenFileForRead(
+                baseDirectory.Length == 0 ? FileName : $"{baseDirectory}/{FileName}", workspace);
+            if (stream.Length > Math.Min(MaxFileBytes, maximumBytes)) return null;
+            var buffer = new byte[stream.Length];
+            stream.ReadExactly(buffer);
+            bytesRead = buffer.Length;
+            return Parse(StrictUtf8.GetString(buffer), baseDirectory);
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException
+                                              or System.Text.DecoderFallbackException)
+        {
+            return null;
+        }
     }
 
     // Null when no pattern of this file decides; true when ignored, false when re-included.
@@ -76,6 +107,8 @@ internal sealed class GitIgnoreRules
         if (line.Length == 0 || line[0] == '#') return null;
         line = TrimUnescapedTrailingSpaces(line);
         if (line.Length == 0) return null;
+        // git: a trailing unescaped backslash makes the pattern invalid; it never matches.
+        if (line[^1] == '\\' && !IsEscaped(line, line.Length - 1)) return null;
         var negated = false;
         if (line[0] == '!')
         {
@@ -208,7 +241,9 @@ internal sealed class GitIgnoreRules
         Class
     }
 
-    private readonly record struct Token(TokenKind Kind, char Character, (char Low, char High)[]? Ranges, bool Negated)
+    // Never: a class naming an unknown [:name:], which makes git's whole pattern fail to match.
+    private readonly record struct Token(TokenKind Kind, char Character, (char Low, char High)[]? Ranges, bool Negated,
+        Func<char, bool>[]? Classes = null, bool Never = false)
     {
         internal bool Matches(char value)
         {
@@ -217,13 +252,35 @@ internal sealed class GitIgnoreRules
                 case TokenKind.AnyCharacter: return true;
                 case TokenKind.Literal: return value == Character;
                 default:
+                    if (Never) return false;
                     var inside = false;
                     foreach (var (low, high) in Ranges!)
                         if (value >= low && value <= high) { inside = true; break; }
+                    if (!inside && Classes is not null)
+                        foreach (var member in Classes)
+                            if (member(value)) { inside = true; break; }
                     return inside != Negated;
             }
         }
     }
+
+    // git's wildmatch character classes (ASCII, as git's sane_ctype).
+    private static Func<char, bool>? CharacterClass(string name) => name switch
+    {
+        "alnum" => char.IsAsciiLetterOrDigit,
+        "alpha" => char.IsAsciiLetter,
+        "blank" => value => value is ' ' or '\t',
+        "cntrl" => value => value < 0x20 || value == 0x7f,
+        "digit" => char.IsAsciiDigit,
+        "graph" => value => value is > ' ' and < (char)0x7f,
+        "lower" => char.IsAsciiLetterLower,
+        "print" => value => value is >= ' ' and < (char)0x7f,
+        "punct" => value => value is > ' ' and < (char)0x7f && !char.IsAsciiLetterOrDigit(value),
+        "space" => value => value is ' ' or '\t' or '\n' or '\v' or '\f' or '\r',
+        "upper" => char.IsAsciiLetterUpper,
+        "xdigit" => char.IsAsciiHexDigit,
+        _ => null
+    };
 
     private sealed class Segment
     {
@@ -307,17 +364,29 @@ internal sealed class GitIgnoreRules
         }
 
         // A bracket expression ('!' or '^' negates, ']' first is literal, a backslash escapes, a-z
-        // ranges). An unterminated '[' is literal.
+        // ranges, [:name:] classes). An unterminated '[' is literal.
         private static bool TryClass(string text, int start, out Token token, out int next)
         {
             var index = start + 1;
             var negated = index < text.Length && text[index] is '!' or '^';
             if (negated) index++;
             var ranges = new List<(char, char)>();
+            var classes = new List<Func<char, bool>>();
+            var never = false;
             var first = true;
             while (index < text.Length && (text[index] != ']' || first))
             {
                 first = false;
+                // As git's wildmatch: "[:" up to the next ']' is a class when that ']' follows a ':';
+                // otherwise the '[' is an ordinary member.
+                if (text[index] == '[' && index + 1 < text.Length && text[index + 1] == ':'
+                    && text.IndexOf(']', index + 2) is var close and > 0 && close > index + 2 && text[close - 1] == ':')
+                {
+                    if (CharacterClass(text[(index + 2)..(close - 1)]) is { } member) classes.Add(member);
+                    else never = true;
+                    index = close + 1;
+                    continue;
+                }
                 var low = text[index];
                 if (low == '\\' && index + 1 < text.Length) low = text[++index];
                 index++;
@@ -336,7 +405,7 @@ internal sealed class GitIgnoreRules
                 next = start;
                 return false;
             }
-            token = new(TokenKind.Class, '[', ranges.ToArray(), negated);
+            token = new(TokenKind.Class, '[', ranges.ToArray(), negated, classes.Count == 0 ? null : classes.ToArray(), never);
             next = index + 1;
             return true;
         }

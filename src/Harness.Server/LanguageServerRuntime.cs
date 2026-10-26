@@ -38,7 +38,7 @@ internal sealed record LanguageRuntimeOptions
 internal sealed record LanguageRoot(string Key, string Directory, ExecSandboxPolicy? Policy = null);
 
 internal sealed record LanguageDiagnostic(
-    string Severity, int Line, int Column, int EndLine, int EndColumn, string Message, string? Source, string? Code);
+    string Severity, int Line, int Column, string Message, string? Source, string? Code);
 
 internal sealed record LanguageFileDiagnostics(string Path, IReadOnlyList<LanguageDiagnostic> Diagnostics, bool Complete);
 

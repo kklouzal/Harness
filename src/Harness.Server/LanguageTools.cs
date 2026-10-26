@@ -583,14 +583,14 @@ internal static class DiagnosticsDelta
             else added.Add(item);
         }
         var resolved = new List<LanguageDiagnostic>();
-        var unmatched = new Dictionary<string, int>(remaining, StringComparer.Ordinal);
+        // What is left of before's counts was not matched by after: resolved.
         foreach (var item in before)
         {
             var key = Key(item);
-            if (unmatched.TryGetValue(key, out var count) && count > 0)
+            if (remaining.TryGetValue(key, out var count) && count > 0)
             {
                 resolved.Add(item);
-                unmatched[key] = count - 1;
+                remaining[key] = count - 1;
             }
         }
         return (added, resolved);

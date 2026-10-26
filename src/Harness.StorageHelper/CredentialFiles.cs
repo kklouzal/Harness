@@ -41,10 +41,12 @@ internal sealed class CredentialFiles
         return text.ToString();
     }
 
-    /// <summary>Writes a fresh credential file and returns its path.</summary>
+    /// <summary>
+    /// Writes a fresh credential file and returns its path. The credential is the one
+    /// <see cref="RemoteStorageValidation.Validate"/> returned (no line breaks or NUL can add lines).
+    /// </summary>
     internal string Write(SmbCredential credential)
     {
-        RemoteStorageValidation.ValidateCredential(credential);
         var path = Path.Combine(Directory, $"{Guid.NewGuid():N}.credentials");
         var options = new FileStreamOptions
         {

@@ -11,8 +11,7 @@ using System.Text;
 // workspace root still serve every non-coding command.
 internal sealed class CodingCommands(IServiceProvider services) : ICommandModule
 {
-    private CodingService? _service;
-    private CodingService Service => _service ??= services.GetRequiredService<CodingService>();
+    private CodingService Service => services.GetRequiredService<CodingService>();
     private CodingStore Store => services.GetRequiredService<CodingStore>();
 
     private CommandAvailability CodingConversation => async (route, _, token) =>

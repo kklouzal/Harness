@@ -164,7 +164,7 @@ internal static class CodingEndpoints
         branch.ForkedFromCheckpointId,
         branch.Status,
         worktree = new { state = branch.WorktreeState, error = branch.WorktreeError },
-        mode = branch.Mode == CodingMode.Plan ? "plan" : "build",
+        mode = CodingModes.Name(branch.Mode),
         branch.ModeRevision,
         branch.SyncOperation,
         branch.LastActivityAt,
@@ -354,7 +354,7 @@ internal static class CodingEndpoints
                 branch.ForkedFromCheckpointId,
                 branch.Status,
                 worktree = new { state = branch.WorktreeState, error = branch.WorktreeError },
-                mode = branch.Mode == CodingMode.Plan ? "plan" : "build",
+                mode = CodingModes.Name(branch.Mode),
                 branch.ModeRevision,
                 branch.SyncOperation,
                 branch.LastActivityAt,
@@ -451,7 +451,7 @@ internal static class CodingEndpoints
         if (request.Revision is <= 0) return Invalid("revision must be positive when given.");
         var (current, revision) = await service.SetModeAsync(identity.User.Id, conversationId, mode.Value, request.Revision,
             request.CancelRunning == true, cancellationToken);
-        return Results.Ok(new { mode = current == CodingMode.Plan ? "plan" : "build", revision });
+        return Results.Ok(new { mode = CodingModes.Name(current), revision });
     });
 
     internal static object? PendingRewindResponse(CodingPendingRewind? rewind) => rewind is null ? null : new
@@ -569,20 +569,16 @@ internal static class CodingEndpoints
         IReadOnlyList<string>? paths = null;
         if (path is not null)
             paths = [GitTools.RelativePath(path, worktree.ServerPath) ?? throw new ArgumentException("path is outside the worktree.")];
-        var tree = await service.CaptureAsync(worktree, cancellationToken);
-        var fromTree = await engine.TreeOfAsync(worktree.Root, from, cancellationToken);
-        var stats = await engine.DiffStatsAsync(worktree.Root, fromTree, tree.TreeSha, cancellationToken);
-        var (text, truncated) = await engine.DiffAsync(worktree.Root, fromTree, tree.TreeSha, paths, statOnly == true, bound,
-            cancellationToken);
+        var diff = await service.WorktreeDiffAsync(worktree, from, paths, statOnly == true, bound, cancellationToken);
         return Results.Ok(new
         {
             from,
-            stats.FilesChanged,
-            stats.Insertions,
-            stats.Deletions,
-            diff = text,
-            truncated,
-            omittedFiles = tree.OmittedFiles.Take(GitEngine.MaximumOmittedReported)
+            diff.Stats.FilesChanged,
+            diff.Stats.Insertions,
+            diff.Stats.Deletions,
+            diff = diff.Text,
+            truncated = diff.Truncated,
+            omittedFiles = diff.OmittedFiles.Take(GitEngine.MaximumOmittedReported)
         });
     });
 
@@ -628,7 +624,7 @@ internal static class CodingEndpoints
         var root = CodingService.ProjectRoot(project);
         var name = reference?.Trim() is { Length: > 0 } text ? text : project.DefaultBranch;
         string revision;
-        if (name.Length == 40 && name.All(char.IsAsciiHexDigitLower)) revision = name + "^{commit}";
+        if (GitEngine.IsSha(name)) revision = name + "^{commit}";
         else if (name == project.DefaultBranch || name.StartsWith("harness/", StringComparison.Ordinal)
                  && name.Length <= 80 && name.All(character => char.IsAsciiLetterOrDigit(character) || character is '/' or '-'))
             revision = $"refs/heads/{name}";
@@ -958,8 +954,7 @@ internal static class CodingStateSnapshot
         }
         object? latest = null;
         await using (var command = new NpgsqlCommand($"""
-            SELECT k.id, k.conversation_id, k.sequence, k.kind, k.run_id, k.run_sequence, k.ref_name, k.commit_sha, k.tree_sha,
-                k.label, k.files_changed, k.insertions, k.deletions, k.omitted_files::text, k.created_at, k.ref_deleted_at IS NOT NULL
+            SELECT {CodingStore.CheckpointColumns}
             FROM coding_checkpoints k WHERE k.conversation_id = @conversation ORDER BY k.sequence DESC LIMIT 1;
             """, connection, transaction))
         {

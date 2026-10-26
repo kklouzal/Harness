@@ -31,7 +31,7 @@ internal sealed class LanguagePackFiles(string root, TimeProvider? timeProvider 
     internal const string DefaultServerRoot = "/var/lib/harness/tools";
     internal const string IndexSchema = "harness.language-pack-index/2";
     internal static readonly TimeSpan RetirementGrace = TimeSpan.FromMinutes(15);
-    private const int MaximumIndexBytes = 65_536;
+    internal const int MaximumIndexBytes = 65_536;
     private readonly TimeProvider _time = timeProvider ?? TimeProvider.System;
 
     internal string Root { get; } = Path.TrimEndingDirectorySeparator(Path.GetFullPath(root));
@@ -310,7 +310,7 @@ internal static class LanguagePackToolchainEnvironment
         try
         {
             var info = new FileInfo(files.IndexPath);
-            if (!info.Exists || info.LinkTarget is not null || info.Length > 65_536) return ([], []);
+            if (!info.Exists || info.LinkTarget is not null || info.Length > LanguagePackFiles.MaximumIndexBytes) return ([], []);
             // Keyed by content: a rewritten index of equal length and timestamp is still a change.
             indexSha = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(File.ReadAllBytes(files.IndexPath)));
         }
@@ -361,13 +361,14 @@ internal static class LanguagePackText
     /// Confined (openat2 beneath the root, no symbolic links), bounded, strict UTF-8 read of a
     /// root-relative file. A missing file is <c>(null, false, null)</c>; other failures name the problem.
     /// </summary>
-    internal static ConfinedText ReadConfined(string root, string path, int maximumBytes)
+    internal static ConfinedText ReadConfined(string root, string path, int maximumBytes,
+        string limitName = "language-server document")
     {
         try
         {
             using var stream = WorkspaceFileSystem.OpenFileForRead(path, root);
             if (stream.Length > maximumBytes)
-                return new(null, true, $"the file is larger than the {maximumBytes / 1024} KiB language-server document limit");
+                return new(null, true, $"the file is larger than the {maximumBytes / 1024} KiB {limitName} limit");
             var bytes = new byte[stream.Length];
             stream.ReadExactly(bytes);
             return new(StrictUtf8.GetString(bytes), true, null);

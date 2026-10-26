@@ -323,7 +323,7 @@ public sealed class WebFetchToolTests
         var result = Convert("<p>nul &#0; and lone &#xD800; and raw \0 here</p>");
         Assert.True(TextBounds.IsPersistable(result.Markdown));
         Assert.DoesNotContain('\0', result.Markdown);
-        Assert.Equal("x�y�", HtmlMarkdown.Sanitize("x\uD800y\0"));
+        Assert.Equal("x�y�", TextBounds.Repair("x\uD800y\0"));
     }
 
     [Theory]

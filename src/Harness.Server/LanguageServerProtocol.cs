@@ -328,7 +328,8 @@ internal sealed class LspConnection : IAsyncDisposable
         {
             if (message.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object)
             {
-                var code = error.TryGetProperty("code", out var codeElement) && codeElement.TryGetInt32(out var parsed) ? parsed : 0;
+                var code = error.TryGetProperty("code", out var codeElement) && codeElement.ValueKind == JsonValueKind.Number
+                           && codeElement.TryGetInt32(out var parsed) ? parsed : 0;
                 var text = error.TryGetProperty("message", out var messageElement) && messageElement.ValueKind == JsonValueKind.String
                     ? messageElement.GetString()! : "unknown error";
                 pending.TrySetException(new LspResponseException(code, TextBounds.BoundDiagnostic(text, 500)));

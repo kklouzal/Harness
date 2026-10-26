@@ -1,3 +1,5 @@
+import { isRecord } from './jsonValues.ts'
+
 /** One rendered row of a file tool's unified diff. Numbers are 1-based; null where a row has none. */
 export type FileDiffLine = {
   kind: 'hunk' | 'context' | 'add' | 'remove' | 'note'
@@ -21,10 +23,8 @@ export function fileToolDiff(toolName: string | null, resultJson: string): FileD
   if (toolName === null || !DIFF_TOOLS.has(toolName)) return null
   let value: unknown
   try { value = JSON.parse(resultJson) } catch { return null }
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return null
-  const diff = (value as Record<string, unknown>).diff
-  if (diff === null || typeof diff !== 'object' || Array.isArray(diff)) return null
-  const { unified, added, removed, truncated } = diff as Record<string, unknown>
+  if (!isRecord(value) || !isRecord(value.diff)) return null
+  const { unified, added, removed, truncated } = value.diff
   if (typeof unified !== 'string' || !Number.isInteger(added) || !Number.isInteger(removed)
     || typeof truncated !== 'boolean') return null
   return { lines: parseUnifiedHunks(unified), added: added as number, removed: removed as number, truncated }

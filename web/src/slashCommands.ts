@@ -1,6 +1,6 @@
 import { api as defaultApi } from './appApi.ts'
 import type { Conversation } from './appTypes.ts'
-import { hasServerText, isRecord } from './jsonValues.ts'
+import { hasServerText, isOneOf, isRecord } from './jsonValues.ts'
 import { decodeConversation } from './workspaceContracts.ts'
 
 // Slash commands (CommandRegistry): the conversation's command listing, its
@@ -59,12 +59,10 @@ export const commandExecutionPath = (conversationId: string) =>
   `/api/conversations/${encodeURIComponent(conversationId)}/commands`
 
 const nullableString = (value: unknown): value is string | null => value === null || typeof value === 'string'
-const source = (value: unknown): value is CommandSource =>
-  typeof value === 'string' && (commandSources as readonly string[]).includes(value)
 
 function decodeCommand(value: unknown): CommandSummary {
   if (!isRecord(value) || typeof value.name !== 'string' || !COMMAND_NAME_PATTERN.test(value.name)
-      || typeof value.description !== 'string' || !nullableString(value.argumentHint) || !source(value.source)
+      || typeof value.description !== 'string' || !nullableString(value.argumentHint) || !isOneOf(commandSources, value.source)
       || (value.kind !== 'control' && value.kind !== 'turn') || !Array.isArray(value.aliases)
       || !value.aliases.every((alias) => typeof alias === 'string' && COMMAND_NAME_PATTERN.test(alias))
       || !nullableString(value.path))
@@ -76,7 +74,7 @@ function decodeCommand(value: unknown): CommandSummary {
 }
 
 function decodeDiagnostic(value: unknown): CommandDiagnostic {
-  if (!isRecord(value) || !source(value.source) || !nullableString(value.path) || !nullableString(value.name)
+  if (!isRecord(value) || !isOneOf(commandSources, value.source) || !nullableString(value.path) || !nullableString(value.name)
       || (value.severity !== 'error' && value.severity !== 'warning')
       || typeof value.message !== 'string' || !hasServerText(value.message))
     throw new Error('Slash commands returned invalid data.')
@@ -99,7 +97,7 @@ export function decodeCommandResult(value: unknown): CommandResult {
   if (!isRecord(value) || typeof value.command !== 'string' || !COMMAND_NAME_PATTERN.test(value.command)
       || (value.outcome !== 'reply' && value.outcome !== 'turn' && value.outcome !== 'conversation')
       || typeof value.disposition !== 'string' || !hasServerText(value.disposition)
-      || typeof value.tone !== 'string' || !(commandTones as readonly string[]).includes(value.tone)
+      || !isOneOf(commandTones, value.tone)
       || !nullableString(value.message) || !(value.turn === null || isRecord(value.turn))
       || (value.outcome === 'reply' && (value.message === null || !hasServerText(value.message) || value.turn !== null))
       || (value.outcome === 'turn' && value.turn === null)
@@ -110,7 +108,7 @@ export function decodeCommandResult(value: unknown): CommandResult {
     try { conversation = decodeConversation(value.conversation) } catch { throw new Error('The command result is invalid.') }
   }
   return {
-    command: value.command, outcome: value.outcome, disposition: value.disposition, tone: value.tone as CommandTone,
+    command: value.command, outcome: value.outcome, disposition: value.disposition, tone: value.tone,
     message: value.message, conversation, turn: value.turn,
   }
 }
@@ -165,7 +163,7 @@ export const commandExecutionRequest = (invocation: SlashCommandInvocation, requ
 export type CommandNotice = { conversationId: string; tone: CommandTone; text: string; pending: boolean; sideQuestion?: string }
 
 /** The disposition of an answered side question (server SideQuestionCommands). */
-export const SIDE_ANSWER_DISPOSITION = 'side_answer'
+const SIDE_ANSWER_DISPOSITION = 'side_answer'
 
 /** The notice shown for a result's message; `turn` and `conversation` outcomes usually have none. */
 export function commandResultNotice(conversationId: string, result: CommandResult,

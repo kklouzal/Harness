@@ -31,6 +31,8 @@ public static class StorageHelperProtocol
     public const string OperationBlocked = "operation_blocked";
     public const string UnmountFailed = "unmount_failed";
     public const string ProbeFailed = "probe_failed";
+    /// <summary>The workspace root or projects directory lost its root ownership or mode 1770 (see the helper's WorkspaceLayout).</summary>
+    public const string WorkspaceUnsafe = "workspace_unsafe";
 }
 
 public sealed record StorageHelperHealth(int ProtocolVersion, string Status);
