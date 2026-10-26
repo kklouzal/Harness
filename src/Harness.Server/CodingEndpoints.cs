@@ -569,20 +569,16 @@ internal static class CodingEndpoints
         IReadOnlyList<string>? paths = null;
         if (path is not null)
             paths = [GitTools.RelativePath(path, worktree.ServerPath) ?? throw new ArgumentException("path is outside the worktree.")];
-        var tree = await service.CaptureAsync(worktree, cancellationToken);
-        var fromTree = await engine.TreeOfAsync(worktree.Root, from, cancellationToken);
-        var stats = await engine.DiffStatsAsync(worktree.Root, fromTree, tree.TreeSha, cancellationToken);
-        var (text, truncated) = await engine.DiffAsync(worktree.Root, fromTree, tree.TreeSha, paths, statOnly == true, bound,
-            cancellationToken);
+        var diff = await service.WorktreeDiffAsync(worktree, from, paths, statOnly == true, bound, cancellationToken);
         return Results.Ok(new
         {
             from,
-            stats.FilesChanged,
-            stats.Insertions,
-            stats.Deletions,
-            diff = text,
-            truncated,
-            omittedFiles = tree.OmittedFiles.Take(GitEngine.MaximumOmittedReported)
+            diff.Stats.FilesChanged,
+            diff.Stats.Insertions,
+            diff.Stats.Deletions,
+            diff = diff.Text,
+            truncated = diff.Truncated,
+            omittedFiles = diff.OmittedFiles.Take(GitEngine.MaximumOmittedReported)
         });
     });
 

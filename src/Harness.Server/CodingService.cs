@@ -10,6 +10,9 @@ internal sealed record CodingWorktree(CodingBranch Branch, string ServerPath, st
     internal Guid ConversationId => Branch.ConversationId;
 }
 
+/// <summary>The live worktree against a commit: stats, bounded patch text and the untracked files left out.</summary>
+internal sealed record CodingWorktreeDiff(GitDiffStats Stats, string Text, bool Truncated, IReadOnlyList<string> OmittedFiles);
+
 internal sealed record CodingRestoreOutcome(CodingRewind Rewind, CodingCheckpoint Checkpoint, int RestoredPaths, string? ResetTo);
 
 /// <summary>An edited turn was not admitted and the files it restored could not be put back.</summary>
@@ -1052,6 +1055,21 @@ internal sealed class CodingService(
     {
         using var lease = await gates.EnterAsync(worktree.ConversationId, cancellationToken);
         return await engine.CaptureTreeAsync(worktree.Root, worktree.ServerPath, cancellationToken);
+    }
+
+    /// <summary>
+    /// The live worktree (captured through the private index, serialized with the conversation's
+    /// other git work) against <paramref name="from"/>: change stats and the bounded patch text.
+    /// </summary>
+    internal async Task<CodingWorktreeDiff> WorktreeDiffAsync(CodingWorktree worktree, string from, IReadOnlyList<string>? paths,
+        bool statOnly, int maximumBytes, CancellationToken cancellationToken)
+    {
+        var tree = await CaptureAsync(worktree, cancellationToken);
+        var fromTree = await engine.TreeOfAsync(worktree.Root, from, cancellationToken);
+        var stats = await engine.DiffStatsAsync(worktree.Root, fromTree, tree.TreeSha, cancellationToken);
+        var (text, truncated) = await engine.DiffAsync(worktree.Root, fromTree, tree.TreeSha, paths, statOnly, maximumBytes,
+            cancellationToken);
+        return new(stats, text, truncated, tree.OmittedFiles);
     }
 
     internal async Task<string> MergeBaseAsync(CodingWorktree worktree, CancellationToken cancellationToken)

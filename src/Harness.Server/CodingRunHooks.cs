@@ -196,23 +196,19 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
                             .CommitSha,
                         _ => await service.MergeBaseAsync(Worktree, cancellationToken)
                     };
-                    var tree = await service.CaptureAsync(Worktree, cancellationToken);
-                    var paths = RelativePaths(arguments.Paths);
-                    var fromTree = await engine.TreeOfAsync(root, from, cancellationToken);
-                    var stats = await engine.DiffStatsAsync(root, fromTree, tree.TreeSha, cancellationToken);
-                    var (text, cut) = await engine.DiffAsync(root, fromTree, tree.TreeSha, paths, arguments.StatOnly, arguments.MaxBytes,
-                        cancellationToken);
+                    var diff = await service.WorktreeDiffAsync(Worktree, from, RelativePaths(arguments.Paths), arguments.StatOnly,
+                        arguments.MaxBytes, cancellationToken);
                     return ModelInputJson.Serialize(new
                     {
                         action = "diff",
                         against = arguments.Against,
                         from,
-                        files_changed = stats.FilesChanged,
-                        insertions = stats.Insertions,
-                        deletions = stats.Deletions,
-                        diff = text,
-                        truncated = cut,
-                        omitted_untracked_files = tree.OmittedFiles.Count == 0 ? null : tree.OmittedFiles.Take(20)
+                        files_changed = diff.Stats.FilesChanged,
+                        insertions = diff.Stats.Insertions,
+                        deletions = diff.Stats.Deletions,
+                        diff = diff.Text,
+                        truncated = diff.Truncated,
+                        omitted_untracked_files = diff.OmittedFiles.Count == 0 ? null : diff.OmittedFiles.Take(20)
                     });
                 }
             case "history":

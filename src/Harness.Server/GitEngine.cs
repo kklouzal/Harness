@@ -104,9 +104,8 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         var entries = gitIgnore is null ? []
             : Encoding.UTF8.GetBytes($"100644 blob {await TextAsync(project, ["hash-object", "-w", "--stdin"], null, gitIgnore, token)}\t.gitignore\n");
         var tree = await TextAsync(project, ["mktree"], null, entries, token);
-        var commit = await TextAsync(project, ["commit-tree", tree, "-F", "-"], HarnessIdentity(),
-            Encoding.UTF8.GetBytes(message + "\n"), token);
-        await RequireAsync(project, ["update-ref", $"refs/heads/{defaultBranch}", commit, ZeroSha], token: token);
+        var commit = await CommitTreeAsync(project, tree, [], message, HarnessIdentity(), token);
+        await CreateRefAsync(project, $"refs/heads/{defaultBranch}", commit, token);
         return commit;
     }
 
@@ -120,9 +119,8 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
         string serverWorktree, string defaultBranch, string message, CancellationToken token)
     {
         var tree = await CaptureTreeAsync(worktree, serverWorktree, token, readHead: false);
-        var commit = await TextAsync(worktree, ["commit-tree", tree.TreeSha, "-F", "-"], HarnessIdentity(),
-            Encoding.UTF8.GetBytes(message + "\n"), token);
-        await RequireAsync(worktree, ["update-ref", $"refs/heads/{defaultBranch}", commit, ZeroSha], token: token);
+        var commit = await CommitTreeAsync(worktree, tree.TreeSha, [], message, HarnessIdentity(), token);
+        await CreateRefAsync(worktree, $"refs/heads/{defaultBranch}", commit, token);
         return (commit, tree);
     }
 
@@ -558,30 +556,20 @@ internal sealed partial class GitEngine(GitRunnerClient git, TimeProvider timePr
     internal IReadOnlyDictionary<string, string> HarnessIdentity() => Identity(HarnessName, HarnessEmail);
 
     /// <summary>D1.6: author is the agent, committer is Harness.</summary>
-    internal IReadOnlyDictionary<string, string> AgentIdentity(string agentName, Guid agentId)
+    internal IReadOnlyDictionary<string, string> AgentIdentity(string agentName, Guid agentId) =>
+        Identity(IdentityName(agentName), $"agent-{agentId:D}@harness.local");
+
+    // The committer of every Harness-made commit is Harness.
+    private IReadOnlyDictionary<string, string> Identity(string authorName, string authorEmail)
     {
         var date = Date();
         return new Dictionary<string, string>(StringComparer.Ordinal)
         {
-            ["GIT_AUTHOR_NAME"] = IdentityName(agentName),
-            ["GIT_AUTHOR_EMAIL"] = $"agent-{agentId:D}@harness.local",
+            ["GIT_AUTHOR_NAME"] = authorName,
+            ["GIT_AUTHOR_EMAIL"] = authorEmail,
             ["GIT_AUTHOR_DATE"] = date,
             ["GIT_COMMITTER_NAME"] = HarnessName,
             ["GIT_COMMITTER_EMAIL"] = HarnessEmail,
-            ["GIT_COMMITTER_DATE"] = date
-        };
-    }
-
-    private IReadOnlyDictionary<string, string> Identity(string name, string email)
-    {
-        var date = Date();
-        return new Dictionary<string, string>(StringComparer.Ordinal)
-        {
-            ["GIT_AUTHOR_NAME"] = name,
-            ["GIT_AUTHOR_EMAIL"] = email,
-            ["GIT_AUTHOR_DATE"] = date,
-            ["GIT_COMMITTER_NAME"] = name,
-            ["GIT_COMMITTER_EMAIL"] = email,
             ["GIT_COMMITTER_DATE"] = date
         };
     }
