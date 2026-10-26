@@ -345,7 +345,7 @@ internal sealed class LanguageSession
                 ?? throw new LanguageOperationException(LanguageStatus.Starting, DescribeNotReady());
         if (request.Action != "symbols" || request.Query is null)
             await UpdateDocumentOnlyAsync(request.Path, text, cancellationToken);
-        var navigator = new LanguageNavigator(this, primary, Root, deadline, _time, _options);
+        var navigator = new LanguageNavigator(this, primary, Root, deadline, _options);
         return await navigator.RunAsync(request, text, cancellationToken);
     }
 
@@ -446,6 +446,13 @@ internal sealed class LanguageServerInstance
         {
             await instance.InitializeAsync();
             return instance;
+        }
+        catch (Exception exception) when (exception is IOException or TimeoutException or JsonException)
+        {
+            // The process's exit status and stderr tail are the actionable part of a failed start.
+            var description = await instance.DescribeExitAsync(TimeSpan.FromSeconds(1));
+            await instance.ShutdownAsync(TimeSpan.Zero);
+            throw new LanguageOperationException(LanguageStatus.Failed, $"{exception.Message} ({description})");
         }
         catch
         {
@@ -722,6 +729,18 @@ internal sealed class LanguageServerInstance
     {
         try { return _process.HasExited ? null : LanguageProcess.TreeResidentBytes(_process.Id); }
         catch (InvalidOperationException) { return null; }
+    }
+
+    internal async Task<string> DescribeExitAsync(TimeSpan wait)
+    {
+        try
+        {
+            using var exited = new CancellationTokenSource(wait);
+            await _process.WaitForExitAsync(exited.Token);
+            await Task.Delay(50, CancellationToken.None); // Let the stderr drain take the last bytes.
+        }
+        catch (OperationCanceledException) { }
+        return ExitDescription();
     }
 
     internal string ExitDescription()

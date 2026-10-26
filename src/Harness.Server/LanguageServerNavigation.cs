@@ -8,7 +8,7 @@ using System.Text.Json.Nodes;
 /// workspace edit to in-memory copies and returns per-file diffs: nothing is written.
 /// </summary>
 internal sealed class LanguageNavigator(LanguageSession session, LanguageServerInstance server, LanguageRoot root,
-    DateTimeOffset deadline, TimeProvider time, LanguageRuntimeOptions options)
+    DateTimeOffset deadline, LanguageRuntimeOptions options)
 {
     internal const int MaximumLocations = 100;
     internal const int MaximumSymbols = 200;
@@ -59,7 +59,7 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
 
     private Task<JsonElement> RequestAsync(string method, JsonNode parameters, CancellationToken cancellationToken)
     {
-        var remaining = deadline - time.GetUtcNow();
+        var remaining = deadline - DateTimeOffset.UtcNow;
         if (remaining <= TimeSpan.Zero) throw new LanguageOperationException(LanguageStatus.Timeout, "The navigation deadline passed.");
         return RequestCoreAsync(method, parameters, remaining, cancellationToken);
     }
@@ -203,7 +203,7 @@ internal sealed class LanguageNavigator(LanguageSession session, LanguageServerI
             && provider.TryGetProperty("prepareProvider", out var prepare) && prepare.ValueKind == JsonValueKind.True)
         {
             var prepared = await RequestAsync("textDocument/prepareRename",
-                new JsonObject { ["textDocument"] = document, ["position"] = position.DeepClone() }, cancellationToken);
+                new JsonObject { ["textDocument"] = document.DeepClone(), ["position"] = position.DeepClone() }, cancellationToken);
             if (prepared.ValueKind == JsonValueKind.Null)
                 throw new LanguageOperationException(LanguageStatus.Failed,
                     "The language server reports that the symbol at this position cannot be renamed.");

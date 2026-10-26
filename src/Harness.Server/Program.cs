@@ -210,7 +210,8 @@ builder.Services.AddSingleton(sp => new LanguagePackInstaller(
     new LanguagePackDownloader(LanguagePackDownloader.CreateTransport())));
 builder.Services.AddSingleton<LanguagePackManager>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<LanguagePackManager>());
-builder.Services.AddSingleton<LanguageToolService>();
+builder.Services.AddSingleton(sp => new LanguageToolService(sp.GetRequiredService<LanguagePackManager>(),
+    sp.GetRequiredService<IExecRuntime>()));
 builder.Services.AddHostedService<ExecJobWorker>();
 
 var app = builder.Build();

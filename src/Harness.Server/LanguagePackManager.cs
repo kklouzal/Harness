@@ -304,7 +304,7 @@ internal sealed class LanguagePackManager(
     LanguagePackStore store,
     DatabaseInitializationReadiness readiness,
     ILogger<LanguagePackManager> logger,
-    TimeProvider timeProvider) : BackgroundService
+    TimeProvider timeProvider) : BackgroundService, ILanguagePackSource
 {
     private readonly Channel<Operation> _queue = Channel.CreateBounded<Operation>(new BoundedChannelOptions(32)
         { SingleReader = true, FullMode = BoundedChannelFullMode.Wait });
@@ -316,7 +316,7 @@ internal sealed class LanguagePackManager(
     private sealed record Operation(string PackId, string Kind, Guid Id, LanguagePackManifest? Manifest, byte[]? Bytes);
 
     internal LanguagePackCatalog Catalog => catalog;
-    internal IReadOnlyList<InstalledLanguagePack> Installed => _installed;
+    public IReadOnlyList<InstalledLanguagePack> Installed => _installed;
     internal string? VolumeError => _volumeError;
     internal LanguagePackProgress? Progress(string id) => _progress.TryGetValue(id, out var progress) ? progress : null;
 

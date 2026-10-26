@@ -157,8 +157,7 @@ internal sealed class LspConnection : IAsyncDisposable
         try
         {
             if (Completion.IsCompleted) throw Closed();
-            await SendAsync(new JsonObject { ["jsonrpc"] = "2.0", ["id"] = id, ["method"] = method, ["params"] = parameters },
-                cancellationToken);
+            await SendAsync(Message(method, parameters, id), cancellationToken);
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closed.Token);
             deadline.CancelAfter(timeout);
             try
@@ -178,8 +177,18 @@ internal sealed class LspConnection : IAsyncDisposable
         }
     }
 
+    // A null parameters value is omitted, never sent as "params": null (some servers hang on it).
     internal Task NotifyAsync(string method, JsonNode? parameters, CancellationToken cancellationToken) =>
-        SendAsync(new JsonObject { ["jsonrpc"] = "2.0", ["method"] = method, ["params"] = parameters }, cancellationToken);
+        SendAsync(Message(method, parameters), cancellationToken);
+
+    private static JsonObject Message(string method, JsonNode? parameters, long? id = null)
+    {
+        var message = new JsonObject { ["jsonrpc"] = "2.0" };
+        if (id is { } value) message["id"] = value;
+        message["method"] = method;
+        if (parameters is not null) message["params"] = parameters;
+        return message;
+    }
 
     private async Task TryNotifyAsync(string method, JsonNode? parameters)
     {

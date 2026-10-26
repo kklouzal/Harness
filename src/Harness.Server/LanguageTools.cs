@@ -196,6 +196,12 @@ internal static class LanguageTools
     }
 }
 
+/// <summary>The currently published packs (the manager in production).</summary>
+internal interface ILanguagePackSource
+{
+    IReadOnlyList<InstalledLanguagePack> Installed { get; }
+}
+
 /// <summary>A file's state captured before a file tool changed it, for the diagnostics delta.</summary>
 internal sealed record LanguageEditBaseline(string Path, InstalledLanguagePack Pack, string? Text, bool Existed);
 
@@ -205,7 +211,7 @@ internal sealed record LanguageEditBaseline(string Path, InstalledLanguagePack P
 /// client of the sidecar's <c>/v1/language/*</c> endpoints. Nothing here fails or blocks an edit
 /// beyond its bounds: every problem becomes an explicit status in the result.
 /// </summary>
-internal sealed class LanguageToolService(LanguagePackManager packs, IExecRuntime runtime)
+internal sealed class LanguageToolService(ILanguagePackSource packs, IExecRuntime runtime)
 {
     internal static readonly TimeSpan EditDiagnosticsWait = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan ToolDiagnosticsWait = TimeSpan.FromSeconds(10);

@@ -135,7 +135,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             }
             if (baseline is null && baselineContent is not null)
             {
-                var half = _time.GetUtcNow() + (deadline - _time.GetUtcNow()) / 2;
+                var half = DateTimeOffset.UtcNow + (deadline - DateTimeOffset.UtcNow) / 2;
                 var before = await session.UpdateAndWaitAsync(path, baselineContent, half, cancellationToken);
                 baseline = before.Diagnostics;
                 baselineComplete = before.Complete;
@@ -303,11 +303,11 @@ internal sealed class LanguageServerManager : IAsyncDisposable
     // Evicts least recently used idle sessions until the session count and memory budget admit the new one.
     private async Task MakeRoomAsync(InstalledLanguagePack pack)
     {
-        var needed = (long)pack.Manifest.LanguageServer.MemoryLimitMiB << 20;
+        var needed = Budget(pack);
         while (true)
         {
             var sessions = _sessions.Values.ToArray();
-            var resident = sessions.Sum(session => session.ResidentBytes ?? (long)session.Pack.Manifest.LanguageServer.MemoryLimitMiB << 20);
+            var resident = sessions.Sum(session => session.ResidentBytes ?? Budget(session.Pack));
             if (sessions.Length < _options.MaximumSessions && resident + needed <= _options.MemoryBudgetBytes) return;
             var victim = sessions.Where(session => !session.InUse).OrderBy(session => session.LastUsed).FirstOrDefault();
             if (victim is null)
@@ -319,6 +319,10 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         }
     }
 
+    // A session's planning size until it is measured: its server's and linters' limits.
+    private static long Budget(InstalledLanguagePack pack) =>
+        ((long)pack.Manifest.LanguageServer.MemoryLimitMiB + pack.Manifest.Linters.Sum(linter => linter.MemoryLimitMiB)) << 20;
+
     private static void RequireTools(InstalledLanguagePack pack)
     {
         foreach (var requirement in pack.Manifest.Requires)
@@ -327,11 +331,13 @@ internal sealed class LanguageServerManager : IAsyncDisposable
                     $"Language pack {pack.Id} requires {requirement.Name} at {requirement.Path}, which this execution image does not provide.");
     }
 
-    private DateTimeOffset Deadline(TimeSpan wait) => _time.GetUtcNow() + wait;
+    // Request waits use the wall clock; the injected TimeProvider governs session lifecycle
+    // (idle, backoff, crash window) only.
+    private static DateTimeOffset Deadline(TimeSpan wait) => DateTimeOffset.UtcNow + wait;
 
-    private TimeSpan Remaining(DateTimeOffset deadline)
+    private static TimeSpan Remaining(DateTimeOffset deadline)
     {
-        var remaining = deadline - _time.GetUtcNow();
+        var remaining = deadline - DateTimeOffset.UtcNow;
         return remaining < TimeSpan.Zero ? TimeSpan.Zero : remaining;
     }
 
@@ -418,7 +424,9 @@ internal static class LanguageProcess
         var startInfo = ExecSandbox.BuildStartInfo(root.Directory, command, useTrustedLauncher);
         ExecTool.ApplyEnvironment(startInfo, root.Directory);
         // The pack's own toolchain applies even before it is visible through the published index.
-        var toolchainPath = pack.Manifest.Toolchain.Path.Select(entry => pack.Manifest.Expand(entry, pack.Directory)).ToArray();
+        var current = startInfo.Environment["PATH"]!.Split(':');
+        var toolchainPath = pack.Manifest.Toolchain.Path.Select(entry => pack.Manifest.Expand(entry, pack.Directory))
+            .Where(entry => !current.Contains(entry, StringComparer.Ordinal)).ToArray();
         if (toolchainPath.Length > 0)
             startInfo.Environment["PATH"] = string.Join(':', toolchainPath) + ":" + startInfo.Environment["PATH"];
         foreach (var (name, value) in pack.Manifest.Toolchain.Environment)
