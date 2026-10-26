@@ -530,9 +530,11 @@ function FilesPane({ projectId, conversationId, branch, base }: CodingInspectorP
   const key = sourceKey(source)
   const [generation, setGeneration] = useState(0)
   const [selected, setSelected] = useState<string | null>(null)
+  /** The file last viewed: All files puts focus back on it (or on its top folder) in the re-read tree. */
+  const [returnTo, setReturnTo] = useState<string | null>(null)
   return <div className="coding-pane-content files-pane">
     <div className="coding-pane-toolbar">
-      <SegmentedControl label="Files at" onChange={value => { setAt(value); setSelected(null) }} options={[
+      <SegmentedControl label="Files at" onChange={value => { setAt(value); setSelected(null); setReturnTo(null) }} options={[
         { value: 'worktree', label: 'Working tree', title: 'The files on disk now, including changes not yet committed' },
         { value: 'branch', label: 'This branch', title: `${branch} at its latest turn commit` },
         { value: 'base', label: base, title: `The project's ${base} branch` },
@@ -541,8 +543,9 @@ function FilesPane({ projectId, conversationId, branch, base }: CodingInspectorP
         <Icon name="refresh" /></button>
     </div>
     {selected === null
-      ? <FileTree branch={branch} key={`${key}:${generation}`} open={setSelected} projectId={projectId} source={source} />
-      : <FileViewer back={() => setSelected(null)} key={`${key}:${generation}:${selected}`} path={selected} projectId={projectId} source={source} />}
+      ? <FileTree branch={branch} focusPath={returnTo} key={`${key}:${generation}`} open={setSelected} projectId={projectId} source={source} />
+      : <FileViewer back={() => { setReturnTo(selected); setSelected(null) }} key={`${key}:${generation}:${selected}`} path={selected}
+        projectId={projectId} source={source} />}
   </div>
 }
 
@@ -564,11 +567,28 @@ function useListing(projectId: string, source: FileSource, path: string, enabled
   return { state, retry: () => setAttempt(value => value + 1) }
 }
 
-function FileTree({ projectId, source, branch, open }: { projectId: string; source: FileSource; branch: string; open: (path: string) => void }) {
+function FileTree({ projectId, source, branch, focusPath, open }: {
+  projectId: string
+  source: FileSource
+  branch: string
+  /** Focused once the root is listed: the entry for this path, or the top folder that holds it. */
+  focusPath: string | null
+  open: (path: string) => void
+}) {
   const { state, retry } = useListing(projectId, source, '', true)
+  const root = useRef<HTMLDivElement>(null)
+  const focused = useRef(false)
+  useEffect(() => {
+    if (state.status !== 'loaded' || focusPath === null || focused.current) return
+    focused.current = true
+    const top = focusPath.split('/')[0]!
+    const target = [...root.current?.querySelectorAll<HTMLElement>(':scope > .file-tree > li > [data-entry], :scope > .file-tree > li > details > [data-entry]') ?? []]
+      .find(element => element.dataset.entry === top)
+    target?.focus()
+  }, [focusPath, state.status])
   if (state.status === 'loading') return <p className="muted pane-status" role="status">Reading files…</p>
   if (state.status === 'failed') return <PaneError message={state.error} retry={retry} />
-  return <div className="file-tree-root">
+  return <div className="file-tree-root" ref={root}>
     <p className="file-tree-commit">{'worktree' in source || state.value.commit === null
       ? <>The working tree of <code>{branch}</code> as it is on disk now, including changes not yet committed.</>
       : <>At <code>{state.value.commit.slice(0, 10)}</code> on <code>{source.ref}</code>: committed files only;
@@ -585,7 +605,7 @@ function FileTreeEntries({ listing, directory, projectId, source, open }: {
     {orderEntries(listing.entries).map(entry => <li key={entry.name}>
       {entry.type === 'directory'
         ? <FileTreeDirectory entry={entry} open={open} path={joinPath(directory, entry.name)} projectId={projectId} source={source} />
-        : <button className="file-tree-file" disabled={entry.type === 'submodule'} onClick={() => open(joinPath(directory, entry.name))} type="button">
+        : <button className="file-tree-file" data-entry={entry.name} disabled={entry.type === 'submodule'} onClick={() => open(joinPath(directory, entry.name))} type="button">
           <Icon name="file" /><span>{entry.name}</span>
           <small>{entry.type === 'submodule' ? 'submodule' : entry.type === 'symlink' ? 'link' : entry.size === null ? '' : compactByteCount(entry.size)}</small>
         </button>}
@@ -600,7 +620,7 @@ function FileTreeDirectory({ entry, path, projectId, source, open }: {
   const [expanded, setExpanded] = useState(false)
   const { state, retry } = useListing(projectId, source, path, expanded)
   return <details className="file-tree-directory" onToggle={event => setExpanded(event.currentTarget.open)} open={expanded}>
-    <summary><Icon name="folder" /><span>{entry.name}</span></summary>
+    <summary data-entry={entry.name}><Icon name="folder" /><span>{entry.name}</span></summary>
     {expanded && (state.status === 'loading' ? <p className="muted file-tree-note" role="status">Reading…</p>
       : state.status === 'failed' ? <PaneError message={state.error} retry={retry} />
         : <FileTreeEntries directory={path} listing={state.value} open={open} projectId={projectId} source={source} />)}

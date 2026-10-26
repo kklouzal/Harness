@@ -176,16 +176,20 @@ export function useSlashCommandMenu({ catalog, conversationId, draft, enabled, c
   }
 }
 
-/** A command's reply near the composer; it cannot be dismissed while the request runs. */
+/**
+ * A command's reply near the composer; it cannot be dismissed while the request runs. Both forms
+ * share one root element, so the live region that announced "Running /btw…" stays in the document
+ * and announces the side answer that replaces it.
+ */
 export function SlashCommandNotice({ notice, dismiss }: { notice: CommandNotice; dismiss: () => void }) {
-  if (notice.sideQuestion !== undefined) return <section aria-label="Side answer" className="slash-command-notice side-answer">
+  if (notice.sideQuestion !== undefined) return <div aria-label="Side answer" className="slash-command-notice side-answer" role="status">
     <div className="side-answer-body">
       <p className="side-answer-label">Side answer · not added to the conversation</p>
       <p className="side-answer-question">{notice.sideQuestion}</p>
       <MessageBody content={notice.text} kind="assistant" />
     </div>
     <button aria-label="Dismiss side answer" onClick={dismiss} type="button">Dismiss</button>
-  </section>
+  </div>
   return <div className={`slash-command-notice ${notice.tone}`} role="status">
     <p>{notice.text}</p>
     {!notice.pending && <button aria-label="Dismiss command result" onClick={dismiss} type="button">Dismiss</button>}

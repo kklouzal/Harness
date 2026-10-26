@@ -1,4 +1,4 @@
-import { memo, useEffect, useId, useState, type ReactNode } from 'react'
+import { memo, useEffect, useId, useRef, useState, type ReactNode } from 'react'
 import { ApiError, api } from './appApi.ts'
 import {
   codingPaths, decodeFileContent, type CodingDiagnostic, type CodingMode, type CodingProject, type CodingSnapshot, type CodingState,
@@ -21,6 +21,9 @@ type CodingBarProps = {
   setMode: (target: CodingMode, cancelRunning?: boolean) => void
   dismissModeSwitch: () => void
   state: CodingState | null
+  /** The git view (GET .../coding) could not be read; `state` is then the last one read, if any. */
+  stateError: string | null
+  retryState: () => void
   project: CodingProject | null
   upstream: Loadable<UpstreamView> | undefined
   pullRequest: PullRequest | null
@@ -43,7 +46,7 @@ type CodingBarProps = {
  * is deliberately no merge action: merging happens on GitHub (GAP-REPORT §4.3).
  */
 export const CodingBar = memo(function CodingBar({
-  snapshot, mode, modeSwitch, setMode, dismissModeSwitch, state, project, upstream, pullRequest, pullRequestError, pullRequestAction,
+  snapshot, mode, modeSwitch, setMode, dismissModeSwitch, state, stateError, retryState, project, upstream, pullRequest, pullRequestError, pullRequestAction,
   openPullRequest, dismissPullRequestError, runActive, openSettings, storage, checkStorage,
 }: CodingBarProps) {
   const offline = storage?.state === 'offline'
@@ -54,7 +57,8 @@ export const CodingBar = memo(function CodingBar({
   const violations = git?.invariantViolations ?? []
   // While the share is offline the git view's error is that refusal, which the offline notice explains.
   const gitError = offline ? null : state?.gitError ?? null
-  const issueCount = violations.length + snapshot.diagnostics.length + (gitError ? 1 : 0)
+  const readError = offline ? null : stateError
+  const issueCount = violations.length + snapshot.diagnostics.length + (gitError ? 1 : 0) + (readError ? 1 : 0)
   const pending = modeSwitch.status === 'pending'
   const modeLabel = mode.mode === 'plan' ? 'Plan' : 'Build'
   return (
@@ -99,7 +103,8 @@ export const CodingBar = memo(function CodingBar({
       {offline && <StorageOfflineNotice check={checkStorage} storage={storage} />}
       <StorageAnnouncement storage={storage} />
       {issuesOpen && issueCount > 0 && <div className="coding-issues" id={issuesId}>
-        <CodingIssues diagnostics={snapshot.diagnostics} gitError={gitError} violations={violations} />
+        <CodingIssues diagnostics={snapshot.diagnostics} gitError={gitError} readError={readError} retryRead={retryState}
+          violations={violations} />
       </div>}
       {modeSwitch.status === 'jobs' && <div className="coding-notice attention" role="alert">
         <p>
@@ -119,7 +124,7 @@ export const CodingBar = memo(function CodingBar({
       </div>}
       {pending && <p className="visually-hidden" role="status">Switching to {modeSwitch.target === 'plan' ? 'Plan' : 'Build'} mode…</p>}
       {planOpen && project && <PlanDialog branch={snapshot.branch} close={() => setPlanOpen(false)} planPath={state?.planPath ?? null}
-        project={project} />}
+        project={project} readError={readError} retryRead={retryState} />}
     </section>
   )
 })
@@ -166,12 +171,18 @@ const diagnosticLabels: Record<CodingDiagnostic['kind'], string> = {
 }
 
 /** Live invariant violations and the open coding diagnostics, newest first. */
-export function CodingIssues({ violations, diagnostics, gitError }: {
+export function CodingIssues({ violations, diagnostics, gitError, readError = null, retryRead }: {
   violations: readonly InvariantViolation[]
   diagnostics: readonly CodingDiagnostic[]
   gitError: string | null
+  /** The git view itself could not be read: its violations and counts above may be missing or stale. */
+  readError?: string | null
+  retryRead?: () => void
 }) {
   return <ul className="coding-issue-list">
+    {readError && <li className="danger"><strong>Branch state could not be read</strong>
+      <p>{readError} Branch rule checks and ahead/behind counts are not current.</p>
+      {retryRead && <button className="secondary-button" onClick={retryRead} type="button">Retry</button>}</li>}
     {gitError && <li className="danger"><strong>Branch state unavailable</strong><p>{gitError}</p></li>}
     {violations.map(violation => <li className="danger" key={violation.code}>
       <strong>Branch rule broken · {violation.code.replaceAll('_', ' ')}</strong><p>{violation.message}</p>
@@ -199,6 +210,7 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   const [dialog, setDialog] = useState(false)
   const [detailsOpen, setDetailsOpen] = useState(false)
   const detailsId = useId()
+  const chip = useRef<HTMLButtonElement>(null)
   if (!upstream || upstream.status === 'loading') return null
   if (upstream.status === 'failed') return <button className="ghost-button" onClick={openSettings} title={upstream.error} type="button">
     <Icon name="warning" /><span>GitHub unavailable</span>
@@ -229,14 +241,19 @@ function PullRequestControl({ snapshot, upstream, pullRequest, error, action, of
   const checks = known.state === 'open' && known.checks ? checksPresentation(known.checks) : null
   return <div className="pr-control">
     <button aria-controls={detailsId} aria-expanded={detailsOpen} className={`pr-chip tone-${presentation.tone}`}
-      onClick={() => setDetailsOpen(open => !open)} type="button">
+      onClick={() => setDetailsOpen(open => !open)} ref={chip} type="button">
       <Icon name="pullRequest" /><span>PR {presentation.label}</span>
       {(known.pushError || known.pollError) && <Icon className="pr-chip-warning" name="warning" />}
     </button>
     {checks && <span className={`tone-badge tone-${checks.tone} pr-checks`} title={checks.detail}>
       {checks.label}<span className="visually-hidden">. {checks.detail}</span>
     </span>}
-    {detailsOpen && <div className="pr-popover" id={detailsId} onKeyDown={event => { if (event.key === 'Escape') setDetailsOpen(false) }}>
+    {/* Escape closes the details from inside them; focus goes back to the chip instead of the page. */}
+    {detailsOpen && <div className="pr-popover" id={detailsId} onKeyDown={event => {
+      if (event.key !== 'Escape') return
+      setDetailsOpen(false)
+      chip.current?.focus()
+    }}>
       <p className="pr-popover-title"><strong>Pull request #{known.number}</strong> · {repository}</p>
       <p>{presentation.detail}</p>
       <dl className="pr-facts">
@@ -304,7 +321,15 @@ function PullRequestDialog({ repository, base, branch, prefix, kind, action, ope
 }
 
 /** The conversation's plan file (.harness/plans/<conversation>.md) at the branch tip. */
-function PlanDialog({ project, branch, planPath, close }: { project: CodingProject; branch: string; planPath: string | null; close: () => void }) {
+function PlanDialog({ project, branch, planPath, readError, retryRead, close }: {
+  project: CodingProject
+  branch: string
+  /** From the git view; null until it is read. */
+  planPath: string | null
+  readError: string | null
+  retryRead: () => void
+  close: () => void
+}) {
   const [plan, setPlan] = useState<Loadable<FileContent | null>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
@@ -321,7 +346,9 @@ function PlanDialog({ project, branch, planPath, close }: { project: CodingProje
     return () => controller.abort()
   }, [attempt, branch, planPath, project.id])
   let body: ReactNode
-  if (!planPath || plan.status === 'loading') body = <p className="muted" role="status">Loading the plan…</p>
+  if (!planPath && readError) body = <div className="error" role="alert">{readError}
+    <button onClick={retryRead} type="button">Retry</button></div>
+  else if (!planPath || plan.status === 'loading') body = <p className="muted" role="status">Loading the plan…</p>
   else if (plan.status === 'failed') body = <div className="error" role="alert">{plan.error}
     <button onClick={() => setAttempt(value => value + 1)} type="button">Retry</button></div>
   else if (plan.value === null) body = <div className="workspace-empty plan-empty">

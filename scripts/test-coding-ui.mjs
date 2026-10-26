@@ -82,6 +82,12 @@ function fixture() {
     counts: { [c1]: { ahead: 3, behind: 1 }, [c2]: { ahead: 0, behind: 2 } },
     rewinds: {},
     buildRequests: {},
+    /** Project list reads fail (503) while set. */
+    projectsUnavailable: false,
+    /** Conversation -> how many coding-state reads fail (500) before they answer again. */
+    codingReadFailures: {},
+    /** Resolves the pending /btw answer (null: answer at once). */
+    commandGate: null,
     transcripts: {},
     pendingQuestions: [],
     terminals: {},
@@ -245,7 +251,10 @@ async function route(state, request) {
     languagePack('python', 'Python', { version: '2026.10.26', installedAt: stamp(0), current: true }), languagePack('c-cpp', 'C and C++', null)] })
 
   // Coding projects.
-  if (p === '/api/projects' && method === 'GET') return json(state.projects)
+  if (p === '/api/projects' && method === 'GET') {
+    if (state.projectsUnavailable) return json({ error: 'Projects are unavailable while the database restarts.' }, 503)
+    return json(state.projects)
+  }
   if (p === '/api/projects' && method === 'POST') {
     const request = body()
     if (state.projects.some(item => item.name.toLowerCase() === request.name.toLowerCase()))
@@ -343,10 +352,23 @@ async function route(state, request) {
     }
   }
 
+  // Slash commands (CommandRegistry): the listing and a /btw side answer whose markdown carries raw HTML.
+  if (p === '/api/commands') return json({ commands: [
+    { name: 'btw', description: 'Ask a side question without adding it to the conversation.', argumentHint: '<question>', source: 'builtin',
+      kind: 'control', aliases: [], path: null },
+    { name: 'undo', description: 'Undo the last turn’s file changes.', argumentHint: null, source: 'builtin', kind: 'control', aliases: [], path: null },
+  ], diagnostics: [] })
+
   // Coding conversations.
   const conversationMatch = /^\/api\/conversations\/([^/]+)\/(.+)$/.exec(p)
   if (conversationMatch) {
     const [, id, tail] = conversationMatch
+    if (tail === 'commands' && method === 'POST') {
+      body()
+      await state.commandGate
+      return json({ command: 'btw', outcome: 'reply', disposition: 'side_answer', tone: 'info', conversation: null, turn: null,
+        message: 'The rail lists **projects** first.\n\n<img src="x" onerror="window.__sideAnswerInjected = true">' })
+    }
     const entry = Object.values(state.projectConversations).flat().find(item => item.conversationId === id)
     const offline = entry && shareOffline(state, entry.projectId)
     if (offline && (['diff', 'rewind', 'rewind/redo'].includes(tail) || /^checkpoints\/[^/]+\/diff$/.test(tail)
@@ -356,6 +378,10 @@ async function route(state, request) {
     }
     if (tail === 'coding') {
       if (!entry) return json({ error: 'Not a coding conversation.' }, 404)
+      if (state.codingReadFailures[id] > 0) {
+        state.codingReadFailures[id] -= 1
+        return json({ error: 'The git view could not be read: git exited with code 128.' }, 500)
+      }
       const mode = state.modes[id] ?? { mode: entry.mode, revision: entry.modeRevision }
       // The git view of an offline project reports the refusal as gitError (CodingStateAsync).
       return json({ conversation: { ...entry, mode: mode.mode, modeRevision: mode.revision }, base: 'main', planPath: `.harness/plans/${id}.md`,
@@ -419,7 +445,7 @@ async function route(state, request) {
       state.rewindCount = (state.rewindCount ?? 0) + 1
       state.rewinds[id] = { rewindId: uuid(950 + state.rewindCount), scope: request.scope, checkpointId: item.id, sequence: item.sequence, restoredFileCount: 2,
         createdAt: stamp(45) }
-      return json({ rewindId: state.rewinds[id].rewindId, scope: request.scope, state: 'pending', checkpoint: item, restoredFiles: ['README.md', 'src/codingApi.ts'],
+      return json({ rewindId: state.rewinds[id].rewindId, scope: request.scope, state: 'pending', checkpoint: item, restoredFiles: 2,
         branchResetTo: item.kind === 'turn' ? item.commit : null, conversationHiddenAtNextMessage: request.scope === 'files_and_conversation' })
     }
     if (tail === 'rewind/redo') {
@@ -442,6 +468,12 @@ async function route(state, request) {
       role: 'user', content: 'Build the Coding mode UI.', createdAt: stamp(2) }])
     if (tail === 'runs') return json(state.transcripts[id]?.runs ?? [])
     if (tail === 'tool-executions') return json(state.transcripts[id]?.toolExecutions ?? [])
+    if (tail === 'edit-turn' && method === 'POST') {
+      const request = body()
+      return json({ message: { id: uuid(804), conversationId: id, runId: uuid(45), runSequence: 0, role: 'user', content: request.content,
+        createdAt: stamp(51) }, run: { ...state.transcripts[id].runs[0], id: uuid(45), status: 'queued', startedAt: null, completedAt: null,
+        createdAt: stamp(51) }, restoredFiles: 2, checkpointSequence: 4 }, 202)
+    }
     if (tail === 'turns' && method === 'POST') {
       const request = body()
       return json({ message: { id: uuid(803), conversationId: id, runId: uuid(44), runSequence: 0, role: 'user', content: request.content,
@@ -541,6 +573,9 @@ try {
       await shot('desktop-projects-rail')
       // The list read carries every row's details: no per-row coding or pull-request reads.
       assert.deepEqual(state.requests.filter(r => /^\/api\/conversations\/[^/]+\/(coding|pull-request)$/.test(r.path)), [])
+      // A list owns only its items (ARIA): status lines and the empty state sit outside it.
+      assert.deepEqual(await rail.getByRole('list', { name: 'Projects' }).evaluate(list => [...list.children].map(child => child.getAttribute('role'))),
+        state.projects.map(() => 'listitem'))
     })
     await check('a project is created from a copy of an agent workspace', async () => {
       await rail.getByRole('button', { name: /New project/ }).click()
@@ -689,12 +724,19 @@ try {
       await inspector.getByRole('button', { name: /notes\.txt/ }).click()
       await inspector.locator('.file-line', { hasText: 'not committed yet' }).waitFor()
       await inspector.getByRole('button', { name: 'All files' }).click()
+      // Leaving the viewer puts focus back on the file it showed, not on the page.
+      await page.waitForFunction(() => document.activeElement?.closest('.file-tree-file')?.textContent?.includes('notes.txt'))
       assert.ok(state.requests.some(r => r.path === `/api/projects/${p1}/file` && r.search.includes(`ref=worktree&conversationId=${c1}`)))
       await inspector.getByRole('button', { name: 'This branch' }).click()
       await inspector.getByText(/committed files only/).waitFor()
       assert.equal(await inspector.getByRole('button', { name: /notes\.txt/ }).count(), 0)
       await inspector.getByText('src', { exact: true }).click()
       await inspector.getByRole('button', { name: /codingApi\.ts/ }).waitFor()
+      await inspector.getByRole('button', { name: /codingApi\.ts/ }).click()
+      await inspector.locator('.file-viewer').waitFor()
+      await inspector.getByRole('button', { name: 'All files' }).click()
+      // A nested file's folder is collapsed in the re-read tree: focus goes to that top folder.
+      await page.waitForFunction(() => document.activeElement?.matches('summary[data-entry="src"]'))
       await inspector.getByRole('button', { name: /README\.md/ }).click()
       await inspector.locator('.file-line').first().waitFor()
       assert.equal(await inspector.locator('.file-line').count(), 64)
@@ -722,6 +764,11 @@ try {
       await bar.getByText('Updated after each turn', { exact: false }).waitFor()
       assert.equal(await bar.getByRole('link', { name: 'View on GitHub' }).getAttribute('href'), 'https://github.com/example/harness-web/pull/12')
       await shot('desktop-pr-chip')
+      // Escape inside the details closes them and returns focus to the chip.
+      await bar.getByRole('link', { name: 'View on GitHub' }).focus()
+      await page.keyboard.press('Escape')
+      await bar.locator('.pr-popover').waitFor({ state: 'detached' })
+      assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('pr-chip')), true, 'focus returns to the chip')
       assert.equal(await page.getByRole('button', { name: /^merge/i }).count() + await page.getByRole('link', { name: /^merge/i }).count(), 0)
       await page.locator('.project-rail .coding-row[aria-current="true"]').getByText('PR #12 open').waitFor()
     })
@@ -800,6 +847,105 @@ try {
       assert.match(turn?.content ?? '', /^Switched to Build mode/)
     })
     await check('no unexpected requests or page errors (reload)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 3b. A git view that cannot be read is an actionable issue, and a /btw side answer is announced and rendered safely.
+  {
+    const { context, page, state, emitState } = await open({ navigation: coding, setup: value => {
+      value.codingReadFailures[c1] = 1
+      // One settled turn, so its message can be edited and resent.
+      value.transcripts[c1] = { toolExecutions: [], messages: [{ id: uuid(805), conversationId: c1, runId: runA, runSequence: 0, role: 'user',
+        content: 'Add the coding rail.', createdAt: stamp(16) }], runs: [{ id: runA, ownerUserId: 'fixture-user', conversationId: c1,
+        status: 'succeeded', createdAt: stamp(16), startedAt: stamp(16), completedAt: stamp(20), error: null, promptTokens: null,
+        completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerId: 'provider-a',
+        providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }] }
+    } })
+    const bar = page.locator('.coding-bar')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    await check('a failed branch-state read is shown with Retry, and the plan dialog says so instead of loading forever', async () => {
+      await bar.getByRole('button', { name: /2 issues/ }).click()
+      await bar.getByText('Branch state could not be read').waitFor()
+      await bar.getByText(/git exited with code 128\. Branch rule checks and ahead\/behind counts are not current\./).waitFor()
+      assert.equal(await bar.locator('.ahead-behind').count(), 0)
+      await bar.getByRole('button', { name: 'Plan file' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Plan' })
+      await dialog.getByRole('alert').getByText(/git exited with code 128/).waitFor()
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'detached' })
+      await bar.locator('.coding-issue-list').getByRole('button', { name: 'Retry' }).click()
+      await bar.getByText('3 commits ahead of main, 1 behind').waitFor()
+      await bar.getByRole('button', { name: /^1 issue/ }).waitFor()
+      assert.equal(await bar.getByText('Branch state could not be read').count(), 0)
+    })
+    await check('/ opens the command listbox; /btw shows its side answer in the status region that announced it, without raw HTML', async () => {
+      let release
+      state.commandGate = new Promise(resolve => { release = resolve })
+      const composer = page.locator('#message')
+      await composer.click()
+      await composer.pressSequentially('/b')
+      const listbox = page.getByRole('listbox', { name: 'Slash commands' })
+      await listbox.getByRole('option', { name: /\/btw/ }).waitFor()
+      assert.equal(await composer.getAttribute('aria-expanded'), 'true')
+      assert.equal(await listbox.getByRole('option').count(), 1, 'the prefix filters the listing')
+      await page.keyboard.press('Enter')
+      assert.equal(await composer.inputValue(), '/btw ')
+      await composer.pressSequentially('what does the rail list first?')
+      await page.keyboard.press('Enter')
+      const pending = page.locator('.slash-command-notice')
+      await pending.getByText('Running /btw…').waitFor()
+      const region = await pending.elementHandle()
+      release()
+      const answer = page.getByRole('status', { name: 'Side answer' })
+      await answer.getByText('what does the rail list first?').waitFor()
+      assert.equal(await answer.locator('strong', { hasText: 'projects' }).count(), 1, 'markdown is rendered')
+      assert.equal(await answer.locator('img').count(), 0, 'raw HTML is not rendered')
+      assert.equal(await page.evaluate(() => window.__sideAnswerInjected ?? false), false)
+      assert.equal(await region.evaluate(element => element.isConnected && element.getAttribute('role')), 'status',
+        'the live region that announced the request stays and carries the answer')
+      assert.deepEqual(state.bodies.filter(item => item.path === `/api/conversations/${c1}/commands`).map(item => [item.body.name, item.body.arguments]),
+        [['btw', 'what does the rail list first?']])
+      assert.equal(state.bodies.some(item => item.path === `/api/conversations/${c1}/turns`), false, 'a side question is not a turn')
+      await answer.getByRole('button', { name: 'Dismiss side answer' }).click()
+      await answer.waitFor({ state: 'detached' })
+    })
+    await check('Edit on a sent message drafts it with the file-restore notice; sending posts edit-turn and restores the draft', async () => {
+      const composer = page.locator('#message')
+      await composer.fill('an unsent draft')
+      await page.locator('.messages article[data-role="user"]', { hasText: 'Add the coding rail.' }).getByRole('button', { name: 'Edit' }).click()
+      assert.equal(await composer.inputValue(), 'Add the coding rail.')
+      const banner = page.locator('.turn-edit-banner')
+      await banner.getByText(/This project's files are restored to how they were before this message\./).waitFor()
+      await composer.fill('Add the coding rail with counts.')
+      await page.keyboard.press('Enter')
+      await banner.waitFor({ state: 'detached' })
+      const edits = state.bodies.filter(item => item.path === `/api/conversations/${c1}/edit-turn`).map(item => item.body)
+      assert.equal(edits.length, 1)
+      assert.equal(edits[0].runId, runA)
+      assert.equal(edits[0].content, 'Add the coding rail with counts.')
+      assert.match(edits[0].requestId, /^[0-9a-f-]{36}$/)
+      assert.equal(await composer.inputValue(), 'an unsent draft', 'the draft the edit replaced comes back')
+      assert.equal(state.bodies.some(item => item.path === `/api/conversations/${c1}/turns`), false, 'an edit is not a plain turn')
+    })
+    await check('no unexpected requests or page errors (issues and side answers)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 3c. A failed project list read: the alert and Retry sit beside the Projects list, which owns only its items.
+  {
+    const { context, page, state } = await open({ navigation: coding, setup: value => { value.projectsUnavailable = true } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    const roles = () => rail.getByRole('list', { name: 'Projects' }).evaluate(list => [...list.children].map(child => child.getAttribute('role')))
+    await check('a failed project read alerts outside the Projects list, and Retry lists the projects', async () => {
+      await rail.getByRole('alert').getByText('Projects are unavailable while the database restarts.').waitFor()
+      assert.deepEqual(await roles(), [])
+      state.projectsUnavailable = false
+      await rail.getByRole('alert').getByRole('button', { name: 'Retry' }).click()
+      await rail.locator('.project-toggle', { hasText: 'Harness web' }).waitFor()
+      assert.deepEqual(await roles(), state.projects.map(() => 'listitem'))
+    })
+    await check('no unexpected requests or page errors (project read failure)', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
 
