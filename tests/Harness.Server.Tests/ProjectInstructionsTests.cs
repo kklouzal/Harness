@@ -158,12 +158,12 @@ public sealed class ProjectInstructionsTests : IDisposable
         await File.WriteAllTextAsync(Path.Combine(_root, ".gitignore"), "/vendor/\nkeep/inner/\n");
         await File.WriteAllTextAsync(Path.Combine(_root, "src", ".gitignore"), "!node_modules/\n");
 
-        Assert.Equal(["src"], await Owned("src/node_modules/pkg/lib/x.js"));
-        Assert.Empty(await Owned("vendor/dep/x.c"));
-        Assert.Equal(["keep"], await Owned("keep/inner/x.txt"));
-        Assert.Equal(["keep"], await Owned("keep/x.txt"));
+        Assert.Equal(["src"], Owned("src/node_modules/pkg/lib/x.js"));
+        Assert.Empty(Owned("vendor/dep/x.c"));
+        Assert.Equal(["keep"], Owned("keep/inner/x.txt"));
+        Assert.Equal(["keep"], Owned("keep/x.txt"));
 
-        Task<IReadOnlyList<string>> Owned(string path) => ProjectInstructions.ProjectOwnedDirectoriesAsync(
+        IReadOnlyList<string> Owned(string path) => ProjectInstructions.ProjectOwnedDirectories(
             _root, ProjectInstructions.NestedDirectories(_root, path, false), CancellationToken.None);
     }
 
