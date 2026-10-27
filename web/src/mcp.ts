@@ -1233,7 +1233,9 @@ export function mcpElicitationDraft(fields: readonly McpElicitationField[]): Mcp
       case 'boolean': return [field.name, value === true]
       case 'multi_enum': return [field.name, Array.isArray(value) ? value.filter(item => values.has(item)) : []]
       case 'enum': return [field.name, typeof value === 'string' && values.has(value) ? value : '']
-      case 'number': case 'integer': return [field.name, typeof value === 'number' ? String(value) : '']
+      // A whole default beyond 2^53 is shown in its exact digits, which the field takes back exactly.
+      case 'number': case 'integer': return [field.name, typeof value !== 'number' ? ''
+        : field.type === 'integer' && !Number.isSafeInteger(value) ? BigInt(value).toString() : String(value)]
       default: return [field.name, typeof value === 'string' ? value : '']
     }
   }))

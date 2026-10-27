@@ -816,6 +816,11 @@ test('whole numbers beyond 2^53 are taken only when typed exactly, never rounded
   assert.match(validateMcpElicitation(count, { count: '9007199254740993.5' }).count!, /whole number/)
   assert.match(validateMcpElicitation(count, { count: '1e400' }).count!, /whole number/)
   assert.equal(mcpElicitationContent(count, { count: '9007199254740992' }).count, 2 ** 53)
+  // A whole default the server accepted starts in exact digits and is valid as it stands.
+  const huge = [field({ name: 'count', type: 'integer', default: 1e300 })]
+  assert.deepEqual(validateMcpElicitation(huge, mcpElicitationDraft(huge)), {})
+  assert.equal(mcpElicitationContent(huge, mcpElicitationDraft(huge)).count, 1e300)
+  assert.equal(readMcpElicitation(formRequest({ fields: huge })).fields![0]!.default, 1e300, 'integer defaults are any whole number')
 })
 
 // The vectors the server's McpElicitationTests validates too (one contract, two implementations).
