@@ -414,7 +414,7 @@ for line in sys.stdin:
    (home/'initialization-received').write_text(str(os.getpid()))
    time.sleep(60)
    os._exit(0)
-  out({'type':'control_response','response':{'subtype':'success','request_id':x['request_id'],'response':{'claude_code_version':'2.1.296','models':[{'value':'probe-model','resolvedModel':'probe-model','displayName':'Fixture','description':'Synthetic known model'}]}}})
+  out({'type':'control_response','response':{'subtype':'success','request_id':x['request_id'],'response':{'claude_code_version':'2.1.311','models':[{'value':'probe-model','resolvedModel':'probe-model','displayName':'Fixture','description':'Synthetic known model'}]}}})
  elif x.get('type')=='user':
   if mode in ['partial_blocks','partial_success','durable_partial','durable_partial_success','active_partial_success','missing_delta_type','oversized_delta']:
    pieces=[('text','first'),('thinking','reason'),('text','last')] if mode in ['partial_blocks','partial_success'] else [('text','first'),('text','last')]

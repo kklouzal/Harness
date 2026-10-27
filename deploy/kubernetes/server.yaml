@@ -265,7 +265,7 @@ spec:
             - name: ClaudeCode__HomePath
               value: /var/lib/harness/claude
             - name: ClaudeCode__RequiredVersion
-              value: 2.1.296 (Claude Code)
+              value: 2.1.311 (Claude Code)
             - name: Channels__Cloak__StatePath
               value: /var/lib/harness/channels/cloak
             - name: Channels__Cloak__NodeExecutablePath

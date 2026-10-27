@@ -43,10 +43,11 @@ public sealed class ClaudeCodeProtocolTests
 
     [Theory]
     [InlineData("{\"claude_code_version\":\"2.1.295\",\"models\":[{}]}")]
-    [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[]}")]
-    [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true}]}")]
-    [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"high\",\"high\"]}]}")]
-    [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"off\"]}]}")]
+    [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\"}]}")]
+    [InlineData("{\"claude_code_version\":\"2.1.311\",\"models\":[]}")]
+    [InlineData("{\"claude_code_version\":\"2.1.311\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true}]}")]
+    [InlineData("{\"claude_code_version\":\"2.1.311\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"high\",\"high\"]}]}")]
+    [InlineData("{\"claude_code_version\":\"2.1.311\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"off\"]}]}")]
     public void MalformedNativeModelFactsFailClosed(string json) =>
         Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.Catalog(JsonSerializer.Deserialize<JsonElement>(json)));
 
@@ -189,5 +190,5 @@ public sealed class ClaudeCodeProtocolTests
     }
 
     private static ClaudeCodeCatalog Catalog(params object[] models) => ClaudeCodeProtocol.Catalog(
-        JsonSerializer.SerializeToElement(new { claude_code_version = "2.1.296", models }));
+        JsonSerializer.SerializeToElement(new { claude_code_version = "2.1.311", models }));
 }
