@@ -95,7 +95,9 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   const promptsGeneration = useRef(0)
   const busyRef = useRef(false)
 
-  async function loadServers(signal: AbortSignal, announce = false) {
+  // Reads default to the registry's lifetime; there is none while inactive or after unmount, and then nothing is read.
+  async function loadServers(signal = lifetime.current?.signal, announce = false) {
+    if (!signal) return
     const isCurrent = latestRequestGuard(listGeneration, signal)
     if (announce) setLoading(true)
     try {
@@ -109,7 +111,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     }
   }
 
-  async function loadTools(serverId: string, signal: AbortSignal) {
+  async function loadTools(serverId: string, signal = lifetime.current?.signal) {
+    if (!signal) return
     const isCurrent = latestRequestGuard(toolsGeneration, signal)
     setTools(current => ({ serverId, tools: current?.serverId === serverId ? current.tools : null, loading: true, error: null }))
     try {
@@ -121,7 +124,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     }
   }
 
-  async function loadPrompts(serverId: string, signal: AbortSignal) {
+  async function loadPrompts(serverId: string, signal = lifetime.current?.signal) {
+    if (!signal) return
     const isCurrent = latestRequestGuard(promptsGeneration, signal)
     setPrompts(current => ({ serverId, prompts: current?.serverId === serverId ? current.prompts : null, loading: true, error: null }))
     try {
@@ -145,10 +149,9 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
 
   const selectedId = selection.kind === 'server' ? selection.id : null
   useEffect(() => {
-    const signal = lifetime.current?.signal
-    if (!active || selectedId === null || !signal) return
-    void loadTools(selectedId, signal)
-    void loadPrompts(selectedId, signal)
+    if (!active || selectedId === null) return
+    void loadTools(selectedId)
+    void loadPrompts(selectedId)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, selectedId])
 
@@ -178,7 +181,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     if (flowServer === null) return
     if (flowServer.status === 'connected') {
       setNotice(`${flowServer.name}: signed in and connected.`); setError(null)
-      if (lifetime.current) void loadTools(flowServer.id, lifetime.current.signal)
+      void loadTools(flowServer.id)
     } else if (!flowServer.oauth?.signedIn) setError(`${flowServer.name}: sign-in did not finish${flowServer.lastError ? `: ${flowServer.lastError}` : '.'}`)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [flowSettled])
@@ -231,7 +234,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     if (result === null) throw rejection
     adoptServer(result)
     // Offering prompts decides their command names and errors.
-    if (saved && saved.offerPrompts !== result.offerPrompts && lifetime.current) void loadPrompts(result.id, lifetime.current.signal)
+    if (saved && saved.offerPrompts !== result.offerPrompts) void loadPrompts(result.id)
     if (!saved) setSelection({ kind: 'server', id: result.id })
     return result
   }
@@ -243,7 +246,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       listGeneration.current += 1
       setServers(current => current?.filter(item => item.id !== server.id) ?? null)
       setSelection({ kind: 'none' })
-    } else if (lifetime.current) void loadServers(lifetime.current.signal)
+    } else void loadServers()
   }
 
   async function connect(server: McpServer, kind: 'test' | 'refresh') {
@@ -252,16 +255,16 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     value => kind === 'test'
       ? value.server.status === 'connected' ? `${value.server.name}: connected, ${toolCount(listedMcpTools(value.tools).length)} listed.` : null
       : `${value.server.name}: tool list refreshed.`,
-    failure => `${failureText(failure, kind === 'test' ? 'The connection test failed.' : 'The tool list could not be refreshed.')}`)
+    failure => failureText(failure, kind === 'test' ? 'The connection test failed.' : 'The tool list could not be refreshed.'))
     if (result) {
       adoptServer(result.server)
       toolsGeneration.current += 1
       setTools({ serverId: server.id, tools: result.tools, loading: false, error: null })
       // The connection also re-listed the server's prompts.
-      if (lifetime.current) void loadPrompts(server.id, lifetime.current.signal)
-    } else if (lifetime.current) {
+      void loadPrompts(server.id)
+    } else {
       // The attempt may have changed the recorded status.
-      void loadServers(lifetime.current.signal)
+      void loadServers()
     }
   }
 
@@ -276,9 +279,9 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     if (started) {
       adoptServer(started.result.server)
       setFlow(started.flow)
-    } else if (lifetime.current) {
+    } else {
       // A refused or failed start may have changed the recorded status or revision.
-      void loadServers(lifetime.current.signal)
+      void loadServers()
     }
   }
 
@@ -288,7 +291,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     value => `${value.name}: signed out. Its tools cannot be used until you sign in again.`,
     failure => `${failureText(failure, 'Signing out failed.')} Reloading the server.`)
     if (result) { adoptServer(result); setFlow(null) }
-    else if (lifetime.current) void loadServers(lifetime.current.signal)
+    else void loadServers()
   }
 
   async function changeTool(server: McpServer, tool: McpTool, change: { defaultEnabled: boolean } | { readOnly: boolean }) {
@@ -296,7 +299,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       { ...jsonRequest(change, 'PUT'), signal })), () => null,
     failure => `${tool.name}: ${failureText(failure, 'the change was not saved.')}`)
     if (result) adoptTool(server.id, result)
-    else if (lifetime.current) void loadTools(server.id, lifetime.current.signal)
+    else void loadTools(server.id)
   }
 
   async function approveTool(server: McpServer, tool: McpTool) {
@@ -305,7 +308,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     () => `${tool.name}: the changed definition is approved; conversations that use it see it from their next turn.`,
     failure => `${tool.name}: ${failureText(failure, 'the definition was not approved.')} Reloading the tool list.`)
     if (result) adoptTool(server.id, result)
-    else if (lifetime.current) void loadTools(server.id, lifetime.current.signal)
+    else void loadTools(server.id)
   }
 
   const choose = (next: Selection) => {
@@ -345,7 +348,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     {loadError && servers !== null && <p className="error" role="alert">Servers could not be refreshed: {loadError}</p>}
     {messages}
     {selection.kind === 'none' && <McpIntroduction servers={servers} loading={loading} onAdd={() => choose({ kind: 'add' })}
-      onReload={() => { if (lifetime.current) void loadServers(lifetime.current.signal, true) }} />}
+      onReload={() => void loadServers(undefined, true)} />}
     {selection.kind === 'add' && <McpServerForm busy={busyAny} key="new" onCancel={() => choose({ kind: 'none' })}
       onSave={draft => saveServer(draft, null)} saved={null} />}
     {selected && <>
@@ -355,12 +358,12 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       {pasting === selected.id && <McpOAuthCallbackDialog onClose={() => setPasting(null)} request={request} server={selected}
         onCompleted={server => { adoptServer(server); setPasting(null) }} />}
       <McpToolList busy={busy} onApprove={tool => void approveTool(selected, tool)} onChange={(tool, change) => void changeTool(selected, tool, change)}
-        onReload={() => { if (lifetime.current) void loadTools(selected.id, lifetime.current.signal) }} server={selected}
+        onReload={() => void loadTools(selected.id)} server={selected}
         state={tools?.serverId === selected.id ? tools : null} />
-      <McpPromptList onReload={() => { if (lifetime.current) void loadPrompts(selected.id, lifetime.current.signal) }} server={selected}
+      <McpPromptList onReload={() => void loadPrompts(selected.id)} server={selected}
         state={prompts?.serverId === selected.id ? prompts : null} />
       <McpServerForm busy={busyAny} key={selected.id} onSave={draft => saveServer(draft, selected)} saved={selected}
-        onReload={() => { if (lifetime.current) void loadServers(lifetime.current.signal) }} />
+        onReload={() => void loadServers()} />
       <section aria-labelledby="mcp-server-delete-title" className={`${workspaceClasses.surface} mcp-danger`}>
         <WorkspaceSurfaceHeader title="Delete server" titleId="mcp-server-delete-title"
           description="Removes the server, its stored credential and its tools from every conversation." />
@@ -694,7 +697,6 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
   }
 
   const titleId = `${id}-title`
-  const headersLegendId = `${id}-headers`
   return <section aria-labelledby={titleId} className={workspaceClasses.surface}>
     <WorkspaceSurfaceHeader title={saved ? 'Server settings' : 'New MCP server'} titleId={titleId}
       description={saved ? `Revision ${saved.revision} · updated ${when(saved.updatedAt)}` : 'Remote servers only: Harness connects to an existing MCP server; it runs none itself.'} />
@@ -715,7 +717,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
             required spellCheck={false} type="url" value={draft.url} onChange={event => set({ url: event.target.value })} />}
         </Field>
         <div className="mcp-field">
-          <span id={`${id}-transport`}>Transport</span>
+          <span>Transport</span>
           <SegmentedControl className="mcp-transport" label="Transport" onChange={transport => set({ transport })} disabled={busy}
             options={mcpTransports.map(value => ({ value, label: mcpTransportLabels[value] }))} value={draft.transport} />
           {errors.transport && <span className="field-error">{errors.transport}</span>}
@@ -777,7 +779,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
           </Field>}
           {action === 'replace' && draft.authKind === 'headers' && <fieldset aria-describedby={[errors.credential ? `${field('credential')}-error` : null, `${id}-headers-help`].filter(Boolean).join(' ')}
             className="mcp-headers">
-            <legend id={headersLegendId}>{storedForKind ? 'New headers (replace all stored headers)' : 'Headers'}</legend>
+            <legend>{storedForKind ? 'New headers (replace all stored headers)' : 'Headers'}</legend>
             {draft.headers.map((header, index) => <div className="mcp-header-row" key={index}>
               <div className="mcp-field"><label htmlFor={index === 0 ? field('credential') : `${id}-header-${index}-name`}>Name</label>
                 <input aria-invalid={errors.credential ? true : undefined} autoCapitalize="none" autoComplete="off" id={index === 0 ? field('credential') : `${id}-header-${index}-name`}

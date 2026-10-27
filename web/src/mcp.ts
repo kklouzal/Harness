@@ -42,9 +42,9 @@ const MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS = 30
 const MCP_DEFAULT_CALL_TIMEOUT_SECONDS = 120
 export const MCP_MAX_CALL_TIMEOUT_SECONDS = 900
 // Server limits (McpEndpoints validation): connect 1-300 s, model-facing result 1 KiB-256 KiB.
-export const MCP_MAX_CONNECT_TIMEOUT_SECONDS = 300
-export const MCP_MIN_RESULT_MODEL_BYTES = 1_024
-export const MCP_MAX_RESULT_MODEL_BYTES = 262_144
+const MCP_MAX_CONNECT_TIMEOUT_SECONDS = 300
+const MCP_MIN_RESULT_MODEL_BYTES = 1_024
+const MCP_MAX_RESULT_MODEL_BYTES = 262_144
 const MCP_DEFAULT_RESULT_MODEL_BYTES = 32_768
 const MCP_MAX_TOOL_DESCRIPTION = 10_000
 const MCP_MAX_INSTRUCTIONS_BYTES = 2_048
@@ -544,7 +544,7 @@ export function readMcpConversationSelection(value: unknown): McpConversationSel
 
 /** Prompt arguments: declared order, unique names. A command's arguments match the `key=value` grammar; the
  * prompt list also shows prompts that cannot be offered, whose names may not (`loose`). */
-export function readMcpPromptArguments(value: unknown, path: string, loose = false): McpPromptArgument[] {
+function readMcpPromptArguments(value: unknown, path: string, loose = false): McpPromptArgument[] {
   const items = array(value, MAX_PROMPT_ARGUMENTS, path).map((item, index): McpPromptArgument => {
     const a = record(item, `${path}[${index}]`)
     return {
@@ -823,13 +823,18 @@ export function mcpServerDraftChanged(draft: McpServerDraft, saved: McpServer): 
     || mcpEffectiveCredentialAction(draft, saved) !== 'keep'
 }
 
+/** The `field` of a `400 { error, field }` refusal, or null for any other failure. */
+function badRequestField(failure: unknown): string | null {
+  return failure instanceof ApiError && failure.status === 400 && isRecord(failure.details) && typeof failure.details.field === 'string'
+    ? failure.details.field : null
+}
+
 const serverFields: readonly McpServerField[] = ['name', 'url', 'transport', 'authKind', 'credential', 'connectTimeoutSeconds',
   'callTimeoutSeconds', 'resultModelBytes', 'allowPrivateNetwork']
 /** The form field a `400 { error, field }` names (`credential.token` → credential), or null for a form-level error. */
 export function mcpServerErrorField(failure: unknown): McpServerField | null {
-  if (!(failure instanceof ApiError) || failure.status !== 400 || !isRecord(failure.details) || typeof failure.details.field !== 'string') return null
-  const field = failure.details.field.split('.')[0]!
-  return (serverFields as readonly string[]).includes(field) ? field as McpServerField : null
+  const field = badRequestField(failure)?.split('.')[0]
+  return field !== undefined && (serverFields as readonly string[]).includes(field) ? field as McpServerField : null
 }
 
 // ---- Presentation ----
@@ -1384,9 +1389,9 @@ export function mcpElicitationAnswerText(field: McpElicitationField, draft: McpE
 
 /** The field a `400 { error, field: "content.<name>" }` names, or null for a request-level refusal. */
 export function mcpElicitationErrorField(failure: unknown, fields: readonly McpElicitationField[] | null): string | null {
-  if (!(failure instanceof ApiError) || failure.status !== 400 || !isRecord(failure.details) || typeof failure.details.field !== 'string') return null
-  const name = failure.details.field.startsWith('content.') ? failure.details.field.slice('content.'.length) : null
-  return name !== null && fields?.some(field => field.name === name) ? name : null
+  const field = badRequestField(failure)
+  const name = field?.startsWith('content.') ? field.slice('content.'.length) : null
+  return name !== null && fields?.some(item => item.name === name) ? name : null
 }
 
 /** A URL split for display: the host emphasized, with what makes it risky to open. */

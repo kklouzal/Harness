@@ -4204,9 +4204,10 @@ async function handleQuestionRetire(command) {
       error.retryable = false
       throw error
     }
+    // A validated thread id resolves to 'thread' or 'post', or throws.
     const subconversationKind = command.conversationKind === 'group' && command.threadId != null
       ? await resolveSubconversationKind(command) : 'thread'
-    await retireQuestionCard(command, client, questionCardRuntime, subconversationKind ?? 'thread')
+    await retireQuestionCard(command, client, questionCardRuntime, subconversationKind)
     emit({ type: 'question_retire_result', operationId: command.operationId, succeeded: true, retryable: false })
   } catch (reason) {
     emit({ type: 'question_retire_result', operationId: safeCorrelationId(command?.operationId),
