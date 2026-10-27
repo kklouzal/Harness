@@ -121,6 +121,108 @@ internal static partial class McpWireContract
         Count(server, "revision", path);
         Timestamp(server, "createdAt", path);
         Timestamp(server, "updatedAt", path);
+        var oauth = Field(server, "oauth", path);
+        if (authKind != "oauth") Assert.True(oauth.ValueKind == JsonValueKind.Null, $"{path}.oauth must be null unless authKind is oauth");
+        else OAuth(oauth, path + ".oauth");
+    }
+
+    // McpServer.oauth (docs/api.md#mcp-servers): sign-in state; no secret is ever returned.
+    private static void OAuth(JsonElement oauth, string path)
+    {
+        Assert.Equal(new[] { "signedIn", "issuer", "scope", "expiresAt", "redirectUri", "unavailableReason", "pendingFlow", "stepUpScope" }.Order(),
+            oauth.EnumerateObject().Select(property => property.Name).Order());
+        var signedIn = Flag(oauth, "signedIn", path);
+        var issuer = Text(oauth, "issuer", path, 2048, nullable: true);
+        Text(oauth, "scope", path, 4096, nullable: true);
+        Timestamp(oauth, "expiresAt", path, nullable: true);
+        if (!signedIn) Assert.Null(issuer);
+        var redirect = Text(oauth, "redirectUri", path, 2048, nullable: true);
+        var unavailable = Text(oauth, "unavailableReason", path, 500, nullable: true);
+        Assert.True(redirect is null != (unavailable is null), $"{path}: exactly one of redirectUri and unavailableReason");
+        if (redirect is not null) Assert.True(Uri.TryCreate(redirect, UriKind.Absolute, out var parsed) && parsed.Scheme is "http" or "https");
+        var pending = Field(oauth, "pendingFlow", path);
+        if (pending.ValueKind != JsonValueKind.Null)
+        {
+            Match(pending, "flowId", path + ".pendingFlow", Uuid());
+            Timestamp(pending, "expiresAt", path + ".pendingFlow");
+        }
+        Text(oauth, "stepUpScope", path, 4096, nullable: true);
+    }
+
+    /// <summary>The result of <c>POST /api/mcp/servers/{id}/oauth/start</c>.</summary>
+    internal static void SignInStart(JsonElement body, Guid serverId)
+    {
+        var url = Text(body, "authorizationUrl", "body", 8192, nullable: true);
+        if (url is not null)
+        {
+            Assert.True(Uri.TryCreate(url, UriKind.Absolute, out var parsed)
+                && (parsed.Scheme == "https" || parsed.Scheme == "http" && parsed.IsLoopback), "authorizationUrl must be https or loopback http");
+            Match(body, "flowId", "body", Uuid());
+            Timestamp(body, "expiresAt", "body");
+        }
+        else
+        {
+            Assert.Equal(JsonValueKind.Null, Field(body, "flowId", "body").ValueKind);
+            Assert.Equal(JsonValueKind.Null, Field(body, "expiresAt", "body").ValueKind);
+        }
+        Server(Field(body, "server", "body"));
+        Assert.Equal(serverId, body.GetProperty("server").GetProperty("id").GetGuid());
+    }
+
+    private static readonly string[] FieldTypes = ["string", "number", "integer", "boolean", "enum", "multi_enum"];
+    private static readonly string[] Formats = ["email", "uri", "date", "date-time"];
+
+    /// <summary>One entry of the conversation snapshot's <c>mcpElicitations</c>.</summary>
+    internal static void Elicitation(JsonElement value, string path = "elicitation")
+    {
+        foreach (var name in new[] { "id", "serverId", "runId", "toolExecutionId" }) Match(value, name, path, Uuid());
+        Match(value, "serverName", path, ServerName());
+        Text(value, "toolName", path, 128, nullable: false);
+        var mode = Field(value, "mode", path).GetString();
+        Assert.Contains(mode, new[] { "form", "url" });
+        Text(value, "message", path, 4000, nullable: false);
+        Timestamp(value, "createdAt", path);
+        Timestamp(value, "expiresAt", path);
+        var url = Text(value, "url", path, 2048, nullable: true);
+        var fields = Field(value, "fields", path);
+        if (mode == "url")
+        {
+            Assert.True(url is not null && Uri.TryCreate(url, UriKind.Absolute, out var parsed)
+                && (parsed.Scheme == "https" || parsed.Scheme == "http" && parsed.IsLoopback), $"{path}.url");
+            Assert.Equal(JsonValueKind.Null, fields.ValueKind);
+            return;
+        }
+        Assert.Null(url);
+        var entries = fields.EnumerateArray().ToArray();
+        Assert.InRange(entries.Length, 1, 32);
+        for (var index = 0; index < entries.Length; index++)
+        {
+            var field = entries[index];
+            var fieldPath = $"{path}.fields[{index}]";
+            Text(field, "name", fieldPath, 64, nullable: false);
+            var type = Field(field, "type", fieldPath).GetString();
+            Assert.Contains(type, FieldTypes);
+            Text(field, "title", fieldPath, 200, nullable: true);
+            Text(field, "description", fieldPath, 1000, nullable: true);
+            Flag(field, "required", fieldPath);
+            var format = Field(field, "format", fieldPath);
+            Assert.True(format.ValueKind == JsonValueKind.Null || type == "string" && Formats.Contains(format.GetString()), $"{fieldPath}.format");
+            var options = Field(field, "options", fieldPath);
+            Assert.Equal(type is "enum" or "multi_enum", options.ValueKind == JsonValueKind.Array);
+            if (options.ValueKind == JsonValueKind.Array)
+            {
+                Assert.InRange(options.GetArrayLength(), 1, 100);
+                foreach (var option in options.EnumerateArray())
+                {
+                    Text(option, "value", fieldPath + ".options", 200, nullable: false);
+                    Text(option, "title", fieldPath + ".options", 200, nullable: false);
+                }
+            }
+            foreach (var bound in new[] { "minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems" })
+                Assert.True(Field(field, bound, fieldPath).ValueKind is JsonValueKind.Null or JsonValueKind.Number, $"{fieldPath}.{bound}");
+            Field(field, "default", fieldPath);
+            Assert.Equal(15, field.EnumerateObject().Count());
+        }
     }
 
     internal static void ServerList(JsonElement body)

@@ -922,8 +922,8 @@ const integerInput = /^-?\d+$/
 const numberInput = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
 const emailInput = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
 const dateInput = /^(\d{4})-(\d{2})-(\d{2})$/
-// RFC 3339 with an offset; seconds and up to seven fraction digits are optional, as the server parses it.
-const dateTimeInput = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d{1,7})?)?(?:Z|[+-]\d{2}:\d{2})$/
+// RFC 3339 with seconds and an offset; up to seven fraction digits, as the server parses it.
+const dateTimeInput = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$/
 
 function validCalendarDate(year: number, month: number, day: number) {
   const date = new Date(Date.UTC(year, month - 1, day))
@@ -937,7 +937,7 @@ function formatProblem(format: McpStringFormat, value: string): string | null {
   }
   const match = (format === 'date' ? dateInput : dateTimeInput).exec(value)
   const valid = match !== null && validCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))
-    && (format === 'date' || Number(match[4]) < 24 && Number(match[5]) < 60 && Number(match[6] ?? 0) < 60)
+    && (format === 'date' || Number(match[4]) < 24 && Number(match[5]) < 60 && Number(match[6]) < 60)
   return valid ? null : format === 'date' ? 'Enter a date as YYYY-MM-DD.' : 'Enter a date and time such as 2026-10-27T14:30:00Z.'
 }
 

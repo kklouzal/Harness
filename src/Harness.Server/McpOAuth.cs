@@ -272,6 +272,9 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
                 flow.Cancellation.Dispose();
             }
         }, CancellationToken.None);
+        // Its outcome is the server's status; a sign-in nobody completes ends without an observer.
+        _ = flow.Completion.ContinueWith(completed => _ = completed.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
         // The SDK reaches the browser step after discovery and registration, all within the connect timeout.
         var ready = await Task.WhenAny(flow.UrlReady.Task, flow.Completion,
             Task.Delay(TimeSpan.FromSeconds(server.ConnectTimeoutSeconds + 5), token));

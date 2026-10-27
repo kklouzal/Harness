@@ -182,17 +182,18 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         var tokens = new McpOAuthTokenCache(store, refreshGates, server.OwnerUserId, server.Id, forceAuthorization: false);
         entry.Tokens?.Dispose();
         entry.Tokens = tokens;
-        var established = false;
-        return new McpOAuthOptions(redirect, client, oauthSettings.ClientMetadataUrl, tokens,
-            async (request, cancellation) =>
-            {
-                await tokens.AuthorizationNeededAsync(cancellation);
-                var scope = System.Web.HttpUtility.ParseQueryString(request.AuthorizationUrl.Query)["scope"];
-                established = established || ReferenceEquals(entry.Tokens, tokens) && entry.Session is not null;
-                throw new McpSignInRequiredException(scope, established);
-            },
-            scopes => scopes);
+        return new McpOAuthOptions(redirect, client, oauthSettings.ClientMetadataUrl, tokens, NoBrowser(entry, tokens), scopes => scopes);
     }
+
+    // The browser step of a connection that must not open one: it reports the sign-in the server
+    // needs (a step-up once the connection is established) after invalidating unrefreshable tokens.
+    private static Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> NoBrowser(Entry entry,
+        McpOAuthTokenCache tokens) => async (request, cancellation) =>
+    {
+        var established = ReferenceEquals(entry.Tokens, tokens) && entry.Session is not null;
+        await tokens.AuthorizationNeededAsync(cancellation);
+        throw new McpSignInRequiredException(System.Web.HttpUtility.ParseQueryString(request.AuthorizationUrl.Query)["scope"], established);
+    };
 
     /// <summary>
     /// Runs a browser sign-in on a new connection (the SDK's authorization code flow, through
@@ -206,7 +207,10 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         var stored = (await store.ReadOAuthAsync(server.OwnerUserId, server.Id, token))?.Credential;
         var stepUp = entry.Revision == server.Revision ? entry.StepUpScope : null;
         var tokens = new McpOAuthTokenCache(store, refreshGates, server.OwnerUserId, server.Id, forceAuthorization: true);
-        var oauth = new McpOAuthOptions(redirect, stored?.Client, oauthSettings.ClientMetadataUrl, tokens, authorize,
+        // The browser step belongs to the sign-in; once installed, the connection never opens one.
+        Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>>? installed = null;
+        var oauth = new McpOAuthOptions(redirect, stored?.Client, oauthSettings.ClientMetadataUrl, tokens,
+            (request, cancellation) => (Volatile.Read(ref installed) ?? authorize)(request, cancellation),
             scopes => stepUp is null ? scopes
                 : (scopes ?? []).Union(stepUp.Split(' ', StringSplitOptions.RemoveEmptyEntries), StringComparer.Ordinal).ToArray());
         IMcpSession session;
@@ -250,6 +254,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             entry.Secrets = (await store.ReadOAuthAsync(server.OwnerUserId, server.Id, token))?.Credential.Secrets().ToArray() ?? [];
             entry.Tokens = tokens;
             entry.StepUpScope = null;
+            Volatile.Write(ref installed, NoBrowser(entry, tokens));
             try { await InstallAsync(server, entry, session, token); }
             catch (Exception failure) when (failure is not OperationCanceledException || !token.IsCancellationRequested)
             {

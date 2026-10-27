@@ -546,7 +546,7 @@ test('the form starts from fitting defaults and validates like the server', () =
   assert.ok(problems({ at: '2026-10-27T14:30:60Z' }).at)
   assert.ok(problems({ at: '2026-10-27t14:30:00z' }).at)
   assert.deepEqual(problems({ at: '2026-10-27T14:30:00+02:00' }), {})
-  assert.deepEqual(problems({ at: '2026-10-27T14:30Z' }), {}, 'seconds are optional')
+  assert.ok(problems({ at: '2026-10-27T14:30Z' }).at, 'RFC 3339 requires seconds')
   assert.deepEqual(problems({ at: '2026-10-27T14:30:00.1234567Z' }), {})
   assert.match(problems({ count: '2.5' }).count!, /whole number/)
   assert.match(problems({ count: '' }).count!, /required/)

@@ -248,8 +248,9 @@ internal static partial class McpElicitationForm
                         "email" when !Email().IsMatch(text) => "must be an email address.",
                         "uri" when !Uri.TryCreate(text, UriKind.Absolute, out _) => "must be an absolute URI.",
                         "date" when !DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _) => "must be a date (YYYY-MM-DD).",
-                        "date-time" when !DateTimeOffset.TryParseExact(text, ["yyyy-MM-dd'T'HH:mm:ssK", "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFK", "yyyy-MM-dd'T'HH:mmK"],
-                            CultureInfo.InvariantCulture, DateTimeStyles.None, out _) => "must be a date and time with a time zone (RFC 3339).",
+                        "date-time" when !DateTime3339().IsMatch(text)
+                            || !DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
+                            => "must be a date and time with a time zone (RFC 3339).",
                         _ => null
                     };
                 }
@@ -283,6 +284,10 @@ internal static partial class McpElicitationForm
 
     [GeneratedRegex(@"^[^@\s]+@[^@\s]+\.[^@\s]+$", RegexOptions.CultureInvariant)]
     private static partial Regex Email();
+
+    // RFC 3339 date-time: seconds and an offset are required.
+    [GeneratedRegex(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})$", RegexOptions.CultureInvariant)]
+    private static partial Regex DateTime3339();
 
     internal static JsonArray ToJson(IReadOnlyList<McpElicitationField> fields) => new(fields.Select(field => (JsonNode)new JsonObject
     {

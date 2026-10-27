@@ -145,12 +145,12 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
 
     private static HarnessToolResult Uncertain(McpToolBinding binding, string reason,
         IReadOnlyList<McpElicitationService.Outcome>? outcomes = null) => new(WithOutcomes(new JsonObject
-    {
-        ["status"] = "uncertain",
-        ["server"] = binding.ServerName,
-        ["tool"] = binding.ToolName,
-        ["error"] = reason + " " + UncertainOutcome(binding.ServerName)
-    }, outcomes), Success: false);
+        {
+            ["status"] = "uncertain",
+            ["server"] = binding.ServerName,
+            ["tool"] = binding.ToolName,
+            ["error"] = reason + " " + UncertainOutcome(binding.ServerName)
+        }, outcomes), Success: false);
 
     private static string WithOutcomes(JsonObject receipt, IReadOnlyList<McpElicitationService.Outcome>? outcomes)
     {
@@ -160,13 +160,13 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
 
     private static HarnessToolResult Failed(McpToolBinding binding, string code, string error,
         IReadOnlyList<McpElicitationService.Outcome>? outcomes = null) => new(WithOutcomes(new JsonObject
-    {
-        ["status"] = "failed",
-        ["code"] = code,
-        ["server"] = binding.ServerName,
-        ["tool"] = binding.ToolName,
-        ["error"] = TextBounds.BoundDiagnostic(error, 2000)
-    }, outcomes), Success: false);
+        {
+            ["status"] = "failed",
+            ["code"] = code,
+            ["server"] = binding.ServerName,
+            ["tool"] = binding.ToolName,
+            ["error"] = TextBounds.BoundDiagnostic(error, 2000)
+        }, outcomes), Success: false);
 
     internal static async Task<HarnessToolResult> MapAsync(Request request, McpServerConfig server, McpCallResult result, CancellationToken token,
         IReadOnlyList<McpElicitationService.Outcome>? outcomes = null)
