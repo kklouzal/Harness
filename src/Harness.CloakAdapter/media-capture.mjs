@@ -609,8 +609,8 @@ export async function loadNativeMediaReaders() {
   const [rtcPackage, ffiPackage] = await Promise.all([
     readFile(new URL('../package.json', rtcUrl), 'utf8'), readFile(new URL('./package.json', ffiUrl), 'utf8'),
   ])
-  if (JSON.parse(rtcPackage).version !== '1.1.0' || JSON.parse(ffiPackage).version !== '0.12.73')
-    throw new Error('Cloak media capture requires rtc-node 1.1.0 and rtc-ffi-bindings 0.12.73.')
+  if (JSON.parse(rtcPackage).version !== '1.2.1' || JSON.parse(ffiPackage).version !== '0.13.1')
+    throw new Error('Cloak media capture requires rtc-node 1.2.1 and rtc-ffi-bindings 0.13.1.')
   const [ffi, module] = await Promise.all([import('@livekit/rtc-ffi-bindings'), import(new URL('./ffi_client.cjs', rtcUrl).href)])
   return createNativeMediaReaders({ ffi, client: module.FfiClient.instance })
 }

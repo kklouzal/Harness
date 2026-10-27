@@ -203,7 +203,7 @@ test('activity and timestamps are copied at admission, with malformed boundaries
 })
 
 test('pinned SDK event/serialized-history integration keeps a roster refresh ahead of storm retries', async () => {
-  assert.equal(JSON.parse(await readFile(new URL('./node_modules/@cloak-software/bot-sdk/package.json', import.meta.url))).version, '0.6.1')
+  assert.equal(JSON.parse(await readFile(new URL('./node_modules/@cloak-software/bot-sdk/package.json', import.meta.url))).version, '0.7.1')
   const held = gate(), entered = gate(), sequence = [], errors = []
   let historyReads = 0, selectedThread = null, rosterPending = false, isClosed = false
   const sdk = new Client({ token: 'fixture.payload.signature', internals: {

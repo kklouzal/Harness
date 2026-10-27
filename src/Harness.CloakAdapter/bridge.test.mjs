@@ -1281,7 +1281,7 @@ test('disconnect recovery reports timestamp cursor ambiguity without claiming kn
 test('disconnect recovery accounts for timestamp pagination inside the pinned SDK', async () => {
   const target = { scopeId: 'server', conversationId: 'text', threadId: null,
     conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
-  // SDK 0.5.0 pages strictly after timestamps in 25-row wire batches. This
+  // SDK 0.7.1 pages strictly after timestamps in 25-row wire batches. This
   // response can hide a 26th tied row even though the requested limit is 100.
   const rows = Array.from({ length: 25 }, (_, index) => ({
     messageId: `boundary-${index}`, createdAt: new Date(1_500),
@@ -3954,7 +3954,7 @@ test('activity recovery uses exact message lookup when advertised and propagates
 test('container recovery preserves actionable parent-addressed history despite SDK point-read capability', async () => {
   const message = receiptFixture({ channelId: 'post', postId: 'post', forumChannelId: 'channel' })
   const client = { capabilities: () => ({ fetchMessage: true }),
-    async fetchMessage() { assert.fail('SDK 0.5 container point read has invalid parent routing') },
+    async fetchMessage() { assert.fail('SDK 0.7.1 container point read has invalid parent routing') },
     async fetchMessages(server, channel, options) {
       assert.deepEqual([server, channel, options.postId], ['server', 'channel', 'post'])
       return [message]

@@ -10,8 +10,8 @@
     "test": "node --test"
   },
   "dependencies": {
-    "@cloak-software/bot-sdk": "0.6.1",
-    "@livekit/rtc-ffi-bindings": "0.12.73",
-    "@livekit/rtc-node": "1.1.0"
+    "@cloak-software/bot-sdk": "0.7.1",
+    "@livekit/rtc-ffi-bindings": "0.13.1",
+    "@livekit/rtc-node": "1.2.1"
   }
 }

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 
-const RTC_VERSION = '1.1.0'
-const FFI_VERSION = '0.12.73'
+const RTC_VERSION = '1.2.1'
+const FFI_VERSION = '0.13.1'
 
 // Upstream's pinned setKey omits its required key argument. Use Cloak's engine
 // injection seam, never modify vendor files/prototypes. roomHandle is a known
@@ -87,8 +87,9 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
       return this.#disconnecting
     }
   }
-  // SDK 0.6.1 still swallows AudioSource.close failures during detach. Retain the
-  // actual injected native owner, not the SDK's already-detached boolean.
+  // SDK 0.7.1 still swallows AudioSource.close failures, both in detach and when
+  // the engine drops the room under a session. Retain the actual injected
+  // native owner, not the SDK's already-detached boolean.
   const AudioSource = typeof rtc.AudioSource === 'function' ? class extends rtc.AudioSource {
     #closing = null
     #closed = false
@@ -280,7 +281,7 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64, {
     readFromSource(sourceId, read) {
       if (requestingSource !== null) throw new Error('Cloak native source opening is unexpectedly reentrant.')
       requestingSource = sourceId
-      // SDK0.6.1 opens its injected AudioStream synchronously in tap.next/pull.
+      // SDK 0.7.1 opens its injected AudioStream synchronously in tap.next/pull.
       // This preparation binding ends before the asynchronous read settles.
       try { return read() }
       finally { requestingSource = null }
@@ -436,7 +437,7 @@ export async function loadHarnessVoiceEngine(options = {}) {
   ])
   if (JSON.parse(rtcPackage).version !== RTC_VERSION
       || JSON.parse(ffiPackage).version !== FFI_VERSION)
-    throw new Error('Cloak voice compatibility requires rtc-node 1.1.0 and rtc-ffi-bindings 0.12.73.')
+    throw new Error(`Cloak voice compatibility requires rtc-node ${RTC_VERSION} and rtc-ffi-bindings ${FFI_VERSION}.`)
   const [rtc, ffi, sourceModule] = await Promise.all([
     import('@livekit/rtc-node'), import('@livekit/rtc-ffi-bindings'),
     // The ESM entry re-exports index.cjs. Its source must use the same CJS

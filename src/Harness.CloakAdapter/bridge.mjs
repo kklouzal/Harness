@@ -53,7 +53,7 @@ const MAX_VOICE_TARGETS = 100
 const MAX_DISCONNECT_RECOVERY_MS = 60 * 60_000
 const MAX_DISCONNECT_RECOVERY_CALLS = 10
 const DISCONNECT_RECOVERY_PAGE_SIZE = 100
-// SDK 0.6.1 pageHistory still uses strictly-newer timestamp cursors, including for
+// SDK 0.7.1 pageHistory still uses strictly-newer timestamp cursors, including for
 // Message cursors, and internally advances after 25-row wire batches. Neither
 // a full SDK page nor a shorter internally-paged result proves tied rows were
 // exhausted. Keep this aligned with the pinned SDK when upgrading it.
@@ -1882,7 +1882,7 @@ function interruptVoicePlayback() {
 }
 
 async function attachVoiceMedia(connection) {
-  // SDK 0.6.1 may select a regional URL from the server's join reply. Apply the
+  // SDK 0.7.1 may select a regional URL from the server's join reply. Apply the
   // same transport policy as configured URLs before sending its media token.
   const url = validateVoiceEndpoint(connection.url, voiceAllowInsecure)
   await detachVoiceMedia()
@@ -3610,7 +3610,7 @@ export async function fetchQuestionCard(interaction, activeClient, limit = 100) 
   const botId = activeClient.user?.id
   if (!validString(botId)) return null
   let messages
-  // SDK 0.6.1 still decodes a container's parent as its own child ID in fetchMessage,
+  // SDK 0.7.1 still decodes a container's parent as its own child ID in fetchMessage,
   // breaking action closures. Parent-addressed history remains authoritative.
   if (activeClient.capabilities?.()?.fetchMessage === true
       && interaction.threadId == null && interaction.postId == null) {
@@ -3647,7 +3647,7 @@ export async function fetchQuestionCard(interaction, activeClient, limit = 100) 
 async function fetchPointMessage(activeClient, serverId, channelId, messageId, peerId) {
   try { return await activeClient.fetchMessage(serverId, channelId, messageId) }
   catch (reason) {
-    // SDK 0.5 does not seed its DM-peer map from an interaction after restart.
+    // SDK 0.7.1 still does not seed its DM-peer map from an interaction after restart.
     // Initialize that read-only session route through the public history API;
     // do not retry transport failures or definite server denials.
     if (serverId !== null || !validString(peerId)
@@ -3833,7 +3833,7 @@ export async function executeSend(command, activeClient, readAttachment = readOu
     if (attachments.length > 0) {
       const files = []
       for (const attachment of attachments) files.push(await readAttachment(attachment))
-      // SDK 0.5's signal bounds uploads, not the subsequent queued send. Keep
+      // SDK 0.7.1's signal still bounds uploads, not the subsequent queued send. Keep
       // time for its receipt; never race an un-cancellable send then retry it.
       const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now() - 15_000))
       remoteAttempted = true
@@ -4746,7 +4746,7 @@ export async function lookupCloakUser(activeClient, command, signal, getStreams 
         throw new Error('Cloak returned invalid member metadata: userId must be a nonempty bounded stable ID.')
       if (ids.has(normalizedCloakId(person.userId)))
         throw new Error('Cloak returned invalid member metadata: userId is duplicated.')
-      // SDK0.6.1 searchMembers normalizes absent/null wire profile columns to
+      // SDK 0.7.1 searchMembers normalizes absent/null wire profile columns to
       // empty strings. Preserve those strings; presentation is never identity.
       for (const field of profileFields) {
         const text = person[field]
@@ -4801,7 +4801,7 @@ export function handleMediaPermissionsUpdate(permissions, {
 }) {
   try {
     const envelope = permissionsEnvelope(permissions, observedAt)
-    // SDK 0.6.1 publishes its caches before permissionsUpdate. Notifications
+    // SDK 0.7.1 publishes its caches before permissionsUpdate. Notifications
     // include unchanged op-614 verdicts and op-22 selection responses. Read the
     // current authority rather than treating notification as a changed grant.
     const allowed = readMediaPermissionAccess(activeClient, bindings, permissions.serverId)
@@ -5205,7 +5205,7 @@ async function start(raw) {
   })
   activeClient.on('raw', (frame) => {
     if (Array.isArray(frame) && frame[0] === Op.SEND_VOICE_CHANNEL_DATA) {
-      // SDK 0.6.1 emits raw before mutating its roster cache. Observe the
+      // SDK 0.7.1 emits raw before mutating its roster cache. Observe the
       // completed synchronous decode, and never act on raw native columns.
       queueMicrotask(() => observeVoiceContext())
     }
