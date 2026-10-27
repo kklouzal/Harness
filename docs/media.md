@@ -6,6 +6,8 @@ Uploading or attaching a file, generating media, displaying its saved web previe
 
 `attach_file` snapshots one regular relative workspace file into the bounded attachment pipeline and associates it with the next assistant message. Generated images and `tts` use that delivery path automatically; do not attach their result a second time. User uploads remain staged until admitted with a turn. Ownership, aggregate limits, MIME/container validation and immutable hashes apply before use.
 
+Staging has one seam on the web, [`AttachmentStaging`](../src/Harness.Server/AttachmentStaging.cs): uploads, [attached MCP resources](mcp.md#resources) and the media an [MCP prompt](mcp.md#prompts) returns are staged there under the same per-turn limits (6 files, 25 MiB each, 150 MiB in all, counting everything staged in the conversation), the same MIME classification and the same managed-copy publication; an operation that fails after staging (a refused command admission, a partly staged resource) retires what it staged. On a channel, a prompt's media are staged under the inbound event like its downloaded files.
+
 Managed-copy publication distinguishes a failed database COMMIT from a missing
 acknowledgement. Harness checks the exact owned immutable attachment/source/tool
 receipt behind the publisher's existing row lock before deciding whether it
@@ -165,6 +167,6 @@ Use `npm --prefix web run test:media` with installed web/browser-runtime depende
 
 ## Implementation reference
 
-[`MediaViewTool.cs`](../src/Harness.Server/MediaViewTool.cs); [`ToolMediaPreviews.cs`](../src/Harness.Server/ToolMediaPreviews.cs); [`VideoMediaReader.cs`](../src/Harness.Server/VideoMediaReader.cs); [`AttachmentEndpoints.cs`](../src/Harness.Server/AttachmentEndpoints.cs); [`ManagedAttachmentRetirement.cs`](../src/Harness.Server/ManagedAttachmentRetirement.cs); [`Automatic1111ProviderAdapter.cs`](../src/Harness.Server/Automatic1111ProviderAdapter.cs); [`ProviderImageGeneration.cs`](../src/Harness.Server/ProviderImageGeneration.cs); [`OpenAiSpeechProviderAdapters.cs`](../src/Harness.Server/OpenAiSpeechProviderAdapters.cs).
+[`MediaViewTool.cs`](../src/Harness.Server/MediaViewTool.cs); [`ToolMediaPreviews.cs`](../src/Harness.Server/ToolMediaPreviews.cs); [`VideoMediaReader.cs`](../src/Harness.Server/VideoMediaReader.cs); [`AttachmentEndpoints.cs`](../src/Harness.Server/AttachmentEndpoints.cs); [`AttachmentStaging.cs`](../src/Harness.Server/AttachmentStaging.cs); [`ManagedAttachmentRetirement.cs`](../src/Harness.Server/ManagedAttachmentRetirement.cs); [`Automatic1111ProviderAdapter.cs`](../src/Harness.Server/Automatic1111ProviderAdapter.cs); [`ProviderImageGeneration.cs`](../src/Harness.Server/ProviderImageGeneration.cs); [`OpenAiSpeechProviderAdapters.cs`](../src/Harness.Server/OpenAiSpeechProviderAdapters.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)
