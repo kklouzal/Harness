@@ -1,6 +1,7 @@
 using System.Text.Json;
 using ModelContextProtocol.Protocol;
 using Xunit;
+using static Harness.Server.Tests.McpTestServices;
 
 namespace Harness.Server.Tests;
 
@@ -8,13 +9,6 @@ namespace Harness.Server.Tests;
 // both eras (docs/mcp.md#prompts, #resources).
 public sealed class McpPromptResourceIntegrationTests
 {
-    private static McpServerConfig Config(Uri url) =>
-        new(Guid.NewGuid(), Guid.NewGuid(), "ref", url, McpTransports.Auto, McpAuthKinds.None, true, false, false, 10, 120, 32_768, null, 1);
-
-    private static Task<IMcpSession> ConnectAsync(Uri url) =>
-        new McpSdkClientFactory(McpHttp.AddressPolicy.Production).ConnectAsync(
-            new(Config(url), null, null, () => ValueTask.CompletedTask), TestContext.Current.CancellationToken);
-
     [Theory]
     [InlineData(McpEra.July2026)]
     [InlineData(McpEra.November2025)]
@@ -36,7 +30,7 @@ public sealed class McpPromptResourceIntegrationTests
                     { Resource = new TextResourceContents { Uri = "file:///a.txt", Text = "inline", MimeType = "text/plain" } } }
             ]
         });
-        await using var session = await ConnectAsync(server.Url);
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
         Assert.Equal(new McpServerFeatures(true, false, false), session.Features);
 
         var first = await session.ListPromptsAsync(null, TestContext.Current.CancellationToken);
@@ -80,7 +74,7 @@ public sealed class McpPromptResourceIntegrationTests
                 ? [BlobResourceContents.FromBytes(new byte[] { 1, 2 }, uri, "application/octet-stream")]
                 : [new TextResourceContents { Uri = uri, Text = "# " + uri, MimeType = "text/markdown" }]
         });
-        await using var session = await ConnectAsync(server.Url);
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
         Assert.Equal(new McpServerFeatures(false, true, true), session.Features);
 
         var page = await session.ListResourcesAsync(null, TestContext.Current.CancellationToken);
@@ -110,7 +104,7 @@ public sealed class McpPromptResourceIntegrationTests
     public async Task AServerWithoutPromptsOrResourcesAdvertisesNoFeatures()
     {
         await using var server = await McpReferenceServer.StartAsync(McpEra.November2025);
-        await using var session = await ConnectAsync(server.Url);
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
         Assert.Equal(McpServerFeatures.None, session.Features);
     }
 
@@ -119,9 +113,8 @@ public sealed class McpPromptResourceIntegrationTests
     {
         await using var server = await McpReferenceServer.StartAsync(McpEra.November2025, prompts: true);
         var changed = 0;
-        await using var session = await new McpSdkClientFactory(McpHttp.AddressPolicy.Production).ConnectAsync(
-            new(Config(server.Url), null, null, () => { Interlocked.Increment(ref changed); return ValueTask.CompletedTask; }),
-            TestContext.Current.CancellationToken);
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url),
+            changed: () => { Interlocked.Increment(ref changed); return ValueTask.CompletedTask; });
         await session.ListPromptsAsync(null, TestContext.Current.CancellationToken);
         foreach (var connected in server.Sessions.Distinct())
             await connected.SendNotificationAsync(NotificationMethods.PromptListChangedNotification,

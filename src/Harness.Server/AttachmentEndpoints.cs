@@ -1,6 +1,5 @@
 using System.Data.Common;
 using System.Net.Http.Headers;
-using System.Security.Cryptography;
 using Npgsql;
 
 internal sealed record AttachmentMetadata(
@@ -193,17 +192,9 @@ internal static class AttachmentEndpoints
             bytes = buffer.ToArray();
         }
         if (bytes.LongLength != file.Length) return Invalid("Uploaded file length changed during transfer.");
-        return await StageAsync(staging, loggerFactory, identity.User.Id, conversationId, fileName, declaredMediaType, bytes,
-            cancellationToken);
-    }
-
-    /// <summary>Stages one file and answers as the upload endpoint does (201 with its metadata).</summary>
-    internal static async Task<IResult> StageAsync(AttachmentStaging staging, ILoggerFactory loggerFactory, Guid owner,
-        Guid conversationId, string fileName, string? declaredMediaType, byte[] bytes, CancellationToken cancellationToken)
-    {
         try
         {
-            var staged = await staging.StageAsync(owner, conversationId, fileName, declaredMediaType, bytes, cancellationToken);
+            var staged = await staging.StageAsync(identity.User.Id, conversationId, fileName, declaredMediaType, bytes, cancellationToken);
             return staged.Status switch
             {
                 AttachmentStaging.StageStatus.Staged => Results.Created(
@@ -212,7 +203,10 @@ internal static class AttachmentEndpoints
                 {
                     error = "The conversation's agent changed before the upload was admitted. Reload before uploading again."
                 }),
-                AttachmentStaging.StageStatus.TurnLimit => TurnLimit(),
+                AttachmentStaging.StageStatus.TurnLimit => Results.Json(new
+                {
+                    error = $"A turn may stage at most {AttachmentLimits.TurnLimitDescription}."
+                }, statusCode: StatusCodes.Status413PayloadTooLarge),
                 _ => Results.NotFound()
             };
         }
@@ -221,11 +215,6 @@ internal static class AttachmentEndpoints
             return PublicationUnconfirmed(loggerFactory, failure);
         }
     }
-
-    internal static IResult TurnLimit() => Results.Json(new
-    {
-        error = $"A turn may stage at most {AttachmentLimits.TurnLimitDescription}."
-    }, statusCode: StatusCodes.Status413PayloadTooLarge);
 
     internal static IResult PublicationUnconfirmed(ILoggerFactory loggerFactory, AttachmentPublicationUnconfirmedException failure)
     {

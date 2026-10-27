@@ -1,12 +1,11 @@
 using System.Net;
 using System.Net.Http.Json;
-using System.Security.Cryptography;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using ModelContextProtocol.Protocol;
 using Npgsql;
 using Xunit;
+using static Harness.Server.Tests.McpTestServices;
 
 namespace Harness.Server.Tests;
 
@@ -16,20 +15,6 @@ namespace Harness.Server.Tests;
 // staging and completion, each response checked against the web's wire contract (McpWireContract).
 public sealed class McpPromptResourcePostgreSqlTests
 {
-    private static DatabaseApplicationFactory Factory(string connectionString, CurrentUser owner, string root) =>
-        new(connectionString, owner, root, services =>
-        {
-            services.RemoveAll<CredentialProtector>();
-            services.AddSingleton(new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
-        });
-
-    private static async Task<JsonElement> JsonAsync(HttpResponseMessage response, HttpStatusCode expected)
-    {
-        var body = await response.Content.ReadAsStringAsync();
-        Assert.True(expected == response.StatusCode, $"{(int)response.StatusCode}: {body}");
-        return body.Length == 0 ? default : JsonDocument.Parse(body).RootElement.Clone();
-    }
-
     private static async Task<(CurrentUser Owner, string ConnectionString, string Root)> OwnerAsync(string name)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -109,7 +94,7 @@ public sealed class McpPromptResourcePostgreSqlTests
         });
         try
         {
-            await using var factory = Factory(connectionString, owner, root);
+            await using var factory = ApiFactory(connectionString, owner, root);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
             // "ref-c" + "d" and "ref" + "c-d" both become /ref-c-d: the first seen keeps it.
@@ -265,7 +250,7 @@ public sealed class McpPromptResourcePostgreSqlTests
         await using var plain = await McpReferenceServer.StartAsync(McpEra.November2025);
         try
         {
-            await using var factory = Factory(connectionString, owner, root);
+            await using var factory = ApiFactory(connectionString, owner, root);
             using var client = factory.CreateClient();
             var conversation = await PostgresTestSupport.CreateConversation(client);
             var id = await ServerAsync(client, "res", reference);

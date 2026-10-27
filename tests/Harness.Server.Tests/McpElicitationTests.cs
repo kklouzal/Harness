@@ -3,6 +3,7 @@ using System.Text.Json;
 using ModelContextProtocol.Protocol;
 using ModelContextProtocol.Server;
 using Xunit;
+using static Harness.Server.Tests.McpTestServices;
 
 namespace Harness.Server.Tests;
 
@@ -237,11 +238,6 @@ public sealed class McpElicitationTests
         };
     };
 
-    private static async Task<IMcpSession> ConnectAsync(McpReferenceServer server) =>
-        await new McpSdkClientFactory(McpHttp.AddressPolicy.Production).ConnectAsync(
-            new(new McpServerConfig(Guid.NewGuid(), Guid.NewGuid(), "ref", server.Url, McpTransports.Auto, McpAuthKinds.None, true, false,
-                false, 10, 120, 32_768, null, 1), null, null, () => ValueTask.CompletedTask), TestContext.Current.CancellationToken);
-
     private static async Task<JsonElement> CallAsync(IMcpSession session, IMcpElicitor? elicitor) =>
         Json((await session.CallToolAsync("ask", JsonSerializer.SerializeToElement(new { text = "x" }), null, elicitor,
             TestContext.Current.CancellationToken)).Content.Single().Text!);
@@ -255,7 +251,7 @@ public sealed class McpElicitationTests
         await using var server = await McpReferenceServer.StartAsync(era);
         server.Tools = [McpReferenceServer.Tool("ask")];
         server.Call = Eliciting(era, Form);
-        await using var session = await ConnectAsync(server);
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
         var elicitor = new Answering(_ => new("accept", new Dictionary<string, JsonElement>
         {
             ["branch"] = JsonSerializer.SerializeToElement("main"),
@@ -280,7 +276,7 @@ public sealed class McpElicitationTests
         await using var server = await McpReferenceServer.StartAsync(era);
         server.Tools = [McpReferenceServer.Tool("ask")];
         server.Call = Eliciting(era, Url);
-        await using var session = await ConnectAsync(server);
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
         var consenting = new Answering(_ => new("accept"));
         var received = await CallAsync(session, consenting);
         Assert.Equal("accept", received.GetProperty("action").GetString());
@@ -309,7 +305,7 @@ public sealed class McpElicitationTests
             if (Interlocked.Increment(ref arrived) == 2) both.TrySetResult();
             await both.Task.WaitAsync(TimeSpan.FromSeconds(10));
         });
-        await using var session = await ConnectAsync(server);
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
         var first = new Answering(_ => new("accept", new Dictionary<string, JsonElement> { ["branch"] = JsonSerializer.SerializeToElement("one") }));
         var second = new Answering(_ => new("accept", new Dictionary<string, JsonElement> { ["branch"] = JsonSerializer.SerializeToElement("two") }));
         var results = await Task.WhenAll(CallAsync(session, first), CallAsync(session, second));

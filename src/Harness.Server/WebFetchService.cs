@@ -12,8 +12,9 @@ internal sealed record WebFetchDocument(string RequestedUrl, string FinalUrl, in
 
 // Fetches one public http(s) resource for web_fetch. Destination safety is the shared
 // GuardedConnector with the public-address policy: every connection, including each
-// redirect hop, is checked on its resolved addresses, and proxies are disabled. Work is bounded by a deadline, a download cap, a converted-text cap,
-// concurrent and waiting admission limits and a small owner-scoped cache.
+// redirect hop, is checked on its resolved addresses, and proxies are disabled. Work is
+// bounded by a deadline, a download cap, a converted-text cap, concurrent and waiting
+// admission limits and a small owner-scoped cache.
 internal sealed class WebFetchService : IDisposable
 {
     internal const int MaximumDownloadBytes = 4 * 1024 * 1024;

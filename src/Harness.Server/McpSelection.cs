@@ -146,18 +146,11 @@ internal sealed class McpSelectionStore(McpStore store)
 
     internal sealed record ServerChange(Guid ServerId, bool? Enabled, IReadOnlyList<ToolChange>? Tools);
 
-    private async Task<NpgsqlConnection> OpenAsync(CancellationToken token)
-    {
-        var connection = new NpgsqlConnection(store.ConnectionString);
-        await connection.OpenAsync(token);
-        return connection;
-    }
-
     /// <returns>The view, or null when the conversation is not the owner's.</returns>
     internal async Task<View?> GetAsync(Guid owner, Guid conversationId, Func<McpServerConfig, (string Status, string? Error)> status,
         CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var connection = await store.OpenAsync(token);
         return await ReadAsync(connection, null, owner, conversationId, status, token);
     }
 
@@ -253,7 +246,7 @@ internal sealed class McpSelectionStore(McpStore store)
     internal async Task<View?> UpdateAsync(Guid owner, Guid conversationId, IReadOnlyList<ServerChange> changes,
         Func<McpServerConfig, (string Status, string? Error)> status, CancellationToken token)
     {
-        await using var connection = await OpenAsync(token);
+        await using var connection = await store.OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
         if (await ResolveAsync(connection, transaction, owner, conversationId, lockRow: true, token) is not { } target) return null;
         if (target.Effective != conversationId)

@@ -199,14 +199,14 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
     }
 
     internal static ResourceItem? Resource(McpResource resource) =>
-        ValidText(resource.Uri, MaxUriLength) && ValidText(resource.Name, 256)
+        McpText.IsName(resource.Uri, MaxUriLength) && McpText.IsName(resource.Name, 256)
             ? new(resource.Uri, resource.Name, Optional(resource.Title, 200), Optional(resource.Description, 2_000),
                 Optional(resource.MimeType, 200), resource.Size is >= 0 ? resource.Size : null)
             : null;
 
     internal static TemplateItem? Template(McpResourceTemplate template)
     {
-        if (!ValidText(template.UriTemplate, MaxUriLength) || !ValidText(template.Name, 256)) return null;
+        if (!McpText.IsName(template.UriTemplate, MaxUriLength) || !McpText.IsName(template.Name, 256)) return null;
         try
         {
             return new(template.UriTemplate, template.Name, Optional(template.Title, 200), Optional(template.Description, 2_000),
@@ -214,9 +214,6 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
         }
         catch (McpUriTemplate.InvalidTemplateException) { return null; }
     }
-
-    private static bool ValidText(string? value, int maximum) =>
-        value is { Length: > 0 } && value.Length <= maximum && TextBounds.IsPersistable(value) && !value.Any(char.IsControl);
 
     private static string? Optional(string? value, int maximum) =>
         string.IsNullOrWhiteSpace(value) ? null : TextBounds.Ellipsize(TextBounds.Repair(value.Trim()), maximum);

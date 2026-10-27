@@ -4,21 +4,13 @@ using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Http;
 using ModelContextProtocol.Protocol;
 using Xunit;
+using static Harness.Server.Tests.McpTestServices;
 
 namespace Harness.Server.Tests;
 
 // The SDK adapter against in-process reference servers of each era (docs/mcp.md#connections).
 public sealed class McpClientIntegrationTests
 {
-    private static McpServerConfig Config(Uri url, bool allowPrivate = true, string transport = McpTransports.Auto,
-        string auth = McpAuthKinds.None, int callTimeout = 120) =>
-        new(Guid.NewGuid(), Guid.NewGuid(), "ref", url, transport, auth, allowPrivate, false, false, 10, callTimeout, 32_768, null, 1);
-
-    private static Task<IMcpSession> ConnectAsync(McpServerConfig config, McpStaticCredential? credential = null,
-        McpHttp.AddressPolicy? policy = null, Func<ValueTask>? changed = null) =>
-        new McpSdkClientFactory(policy ?? McpHttp.AddressPolicy.Production).ConnectAsync(
-            new(config, credential, null, changed ?? (() => ValueTask.CompletedTask)), TestContext.Current.CancellationToken);
-
     private static JsonElement Arguments(object value) => JsonSerializer.SerializeToElement(value);
 
     [Theory]
@@ -29,7 +21,7 @@ public sealed class McpClientIntegrationTests
     {
         await using var server = await McpReferenceServer.StartAsync(era, instructions: "Use search before fetch.");
         server.Tools = Enumerable.Range(1, 5).Select(index => McpReferenceServer.Tool($"tool_{index}")).ToArray();
-        await using var session = await ConnectAsync(Config(server.Url));
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
 
         if (expectedVersion is not null) Assert.Equal(expectedVersion, session.ProtocolVersion);
         else Assert.NotEqual("2026-07-28", session.ProtocolVersion); // HTTP+SSE always uses the initialize handshake.
@@ -67,7 +59,7 @@ public sealed class McpClientIntegrationTests
             StructuredContent = JsonSerializer.SerializeToElement(new { count = 2 }),
             IsError = true
         });
-        await using var session = await ConnectAsync(Config(server.Url));
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
         var result = await session.CallToolAsync("everything", Arguments(new { text = "x" }), null, null, TestContext.Current.CancellationToken);
 
         Assert.True(result.IsError);
@@ -100,7 +92,7 @@ public sealed class McpClientIntegrationTests
             catch (OperationCanceledException) { cancelled.TrySetResult(); throw; }
             return new CallToolResult();
         };
-        await using var session = await ConnectAsync(Config(server.Url));
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
         var reports = new List<McpProgress>();
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         var call = session.CallToolAsync("slow", Arguments(new { text = "x" }), new SynchronousProgress(reports.Add), null, cancel.Token);
@@ -120,7 +112,7 @@ public sealed class McpClientIntegrationTests
         await using var server = await McpReferenceServer.StartAsync(McpEra.November2025);
         server.Tools = [McpReferenceServer.Tool("one")];
         var changed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        await using var session = await ConnectAsync(Config(server.Url), changed: () =>
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url), changed: () =>
         {
             changed.TrySetResult();
             return ValueTask.CompletedTask;
@@ -136,7 +128,7 @@ public sealed class McpClientIntegrationTests
         await using var server = await McpReferenceServer.StartAsync(McpEra.November2025);
         server.Tools = [McpReferenceServer.Tool("one")];
         var credential = new McpStaticCredential(new Dictionary<string, string> { ["X-Api-Key"] = "key-1234567" }, "secret-token-abc");
-        await using (var session = await ConnectAsync(Config(server.Url, auth: McpAuthKinds.Bearer), credential))
+        await using (var session = await ConnectAsync(ReferenceConfig(server.Url, auth: McpAuthKinds.Bearer), credential))
             await session.ListToolsAsync(TestContext.Current.CancellationToken);
         Assert.All(server.RequestHeaders.Where(headers => headers.ContainsKey("Mcp-Session-Id") || headers.ContainsKey("Content-Type")),
             headers =>
@@ -147,7 +139,8 @@ public sealed class McpClientIntegrationTests
         Assert.DoesNotContain(server.RequestHeaders, headers => headers.Values.Any(value => value.ToString().Contains("secret-token-abc"))
             && !headers.Authorization.ToString().Contains("secret-token-abc"));
         Assert.DoesNotContain("secret-token-abc", credential.ToString());
-        Assert.Equal("refused [redacted] and [redacted]", credential.Redact("refused secret-token-abc and key-1234567"));
+        Assert.Equal("refused [redacted] and [redacted]", McpConnectionManager.Describe(ReferenceConfig(server.Url, auth: McpAuthKinds.Bearer),
+            new HttpRequestException("refused secret-token-abc and key-1234567"), credential.Secrets().ToArray()));
     }
 
     [Fact]
@@ -156,13 +149,13 @@ public sealed class McpClientIntegrationTests
         await using var server = await McpReferenceServer.StartAsync(McpEra.November2025);
         // https is checked at connect, before any TLS handshake: loopback is not public.
         var https = new UriBuilder(server.Url) { Scheme = "https" }.Uri;
-        var refused = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(Config(https, allowPrivate: false)));
+        var refused = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(ReferenceConfig(https, allowPrivate: false)));
         Assert.Equal(GuardedConnectionFailure.BlockedDestination, GuardedConnectionException.Find(refused)!.Failure);
-        Assert.Contains("Allow private network address", McpConnectionManager.Describe(Config(https, allowPrivate: false), refused, []));
+        Assert.Contains("Allow private network address", McpConnectionManager.Describe(ReferenceConfig(https, allowPrivate: false), refused, []));
         // Plain http reaches only private addresses, and only with the allowance.
-        refused = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(Config(server.Url, allowPrivate: false)));
+        refused = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(ReferenceConfig(server.Url, allowPrivate: false)));
         Assert.Equal(GuardedConnectionFailure.BlockedDestination, GuardedConnectionException.Find(refused)!.Failure);
-        await using var allowed = await ConnectAsync(Config(server.Url));
+        await using var allowed = await ConnectAsync(ReferenceConfig(server.Url));
         Assert.Equal("2025-11-25", allowed.ProtocolVersion);
         Assert.False(WebFetchAddressPolicy.IsPrivateNetwork(IPAddress.Parse("169.254.169.254")));
         Assert.False(WebFetchAddressPolicy.IsPrivateNetwork(IPAddress.Parse("fe80::1")));
@@ -195,12 +188,12 @@ public sealed class McpClientIntegrationTests
                 await next(context);
             }), address: IPAddress.Any);
         server.Tools = [McpReferenceServer.Tool("one")];
-        var crossOrigin = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(Config(new Uri(server.BaseAddress, "elsewhere"))));
-        Assert.Contains("another origin", McpConnectionManager.Describe(Config(server.Url), crossOrigin, []));
+        var crossOrigin = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(ReferenceConfig(new Uri(server.BaseAddress, "elsewhere"))));
+        Assert.Contains("another origin", McpConnectionManager.Describe(ReferenceConfig(server.Url), crossOrigin, []));
         Assert.Empty(target.RequestHeaders);
 
         // The same-origin hop is followed through a new guarded connection.
-        await using (var followed = await ConnectAsync(Config(new Uri(server.BaseAddress, "moved"))))
+        await using (var followed = await ConnectAsync(ReferenceConfig(new Uri(server.BaseAddress, "moved"))))
             Assert.Single(await followed.ListToolsAsync(TestContext.Current.CancellationToken));
 
         // A name that rebinds to a refused address after the first connection: the hop is refused.
@@ -210,7 +203,7 @@ public sealed class McpClientIntegrationTests
             address => address.Equals(IPAddress.Loopback),
             (_, _) => Task.FromResult(new[] { Interlocked.Increment(ref answers) == 1 ? IPAddress.Loopback : IPAddress.Parse("127.0.0.2") }));
         var rebound = await Assert.ThrowsAnyAsync<Exception>(() =>
-            ConnectAsync(Config(new Uri($"http://rebind.test:{port}/moved")), policy: rebinding));
+            ConnectAsync(ReferenceConfig(new Uri($"http://rebind.test:{port}/moved")), policy: rebinding));
         Assert.Equal(GuardedConnectionFailure.BlockedDestination, GuardedConnectionException.Find(rebound)!.Failure);
         Assert.True(answers >= 2);
     }

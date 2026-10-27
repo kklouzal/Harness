@@ -99,11 +99,10 @@ internal static class McpSchemaNormalizer
                 ? ResolveMap(map, definitions, referenceStack, depth)
                 : SchemaKeywords.Contains(keyword, StringComparer.Ordinal) && value is JsonObject child
                     ? Resolve(child, definitions, referenceStack, depth + 1)
-                    : ArrayKeywords.Contains(keyword, StringComparer.Ordinal) && value is JsonArray children
+                    // "items" as an array is a draft-07 tuple: each entry is a schema.
+                    : (ArrayKeywords.Contains(keyword, StringComparer.Ordinal) || keyword == "items") && value is JsonArray children
                         ? new JsonArray(children.Select(item => Resolve(item, definitions, referenceStack, depth + 1)).ToArray())
-                        : keyword == "items" && value is JsonArray tuple
-                            ? new JsonArray(tuple.Select(item => Resolve(item, definitions, referenceStack, depth + 1)).ToArray())
-                            : value?.DeepClone();
+                        : value?.DeepClone();
         }
         return copy;
     }

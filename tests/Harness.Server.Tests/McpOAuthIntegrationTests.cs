@@ -2,6 +2,7 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text.Json;
 using Xunit;
+using static Harness.Server.Tests.McpTestServices;
 
 namespace Harness.Server.Tests;
 
@@ -40,8 +41,7 @@ public sealed class McpOAuthIntegrationTests
         }
     }
 
-    private static McpServerConfig Config(Uri url) =>
-        new(Guid.NewGuid(), Guid.NewGuid(), "ref", url, McpTransports.Auto, McpAuthKinds.OAuth, true, false, false, 10, 120, 32_768, null, 1);
+    private static McpServerConfig Config(Uri url) => ReferenceConfig(url, auth: McpAuthKinds.OAuth);
 
     // The owner's browser: follows the authorization URL to the redirect and hands its query back.
     private static Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> Browser(
@@ -60,8 +60,7 @@ public sealed class McpOAuthIntegrationTests
         };
 
     private static Task<IMcpSession> ConnectAsync(McpServerConfig server, McpOAuthOptions oauth, McpHttp.AddressPolicy? policy = null) =>
-        new McpSdkClientFactory(policy ?? McpHttp.AddressPolicy.Production).ConnectAsync(
-            new(server, null, null, () => ValueTask.CompletedTask, oauth, TimeSpan.FromSeconds(30)), TestContext.Current.CancellationToken);
+        McpTestServices.ConnectAsync(server, policy: policy, oauth: oauth, initializationTimeout: TimeSpan.FromSeconds(30));
 
     private static McpOAuthOptions Options(McpOAuthTokenCache tokens,
         Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> authorize, McpOAuthClient? client = null,

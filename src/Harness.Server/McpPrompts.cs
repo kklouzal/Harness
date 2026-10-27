@@ -23,8 +23,7 @@ internal static partial class McpPromptDefinitions
     [GeneratedRegex("^[A-Za-z0-9_.-]{1,64}$", RegexOptions.CultureInvariant)]
     private static partial Regex ArgumentNamePattern();
 
-    internal static bool ValidName(string? name) =>
-        name is { Length: >= 1 and <= MaxNameLength } && TextBounds.IsPersistable(name) && !name.Any(char.IsControl);
+    internal static bool ValidName(string? name) => McpText.IsName(name, MaxNameLength);
 
     internal static bool ValidArgumentName(string name) => ArgumentNamePattern().IsMatch(name);
 
@@ -65,15 +64,9 @@ internal static partial class McpPromptDefinitions
         return new(title, description, arguments, error is null ? CommandName(serverName, prompt.Name) : null, error);
     }
 
-    // One bounded line or paragraph of third-party text, free of NUL and control characters other than newlines and tabs.
-    private static string? Clean(string? text, int maximum)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return null;
-        var builder = new StringBuilder(Math.Min(text.Length, maximum));
-        foreach (var c in text) builder.Append(c is '\n' or '\t' || !char.IsControl(c) ? c : ' ');
-        var cleaned = TextBounds.Ellipsize(TextBounds.Repair(builder.ToString().Trim()), maximum);
-        return cleaned.Length == 0 ? null : cleaned;
-    }
+    // Third-party text as McpText.Paragraph bounds it; blank text is absent.
+    private static string? Clean(string? text, int maximum) =>
+        string.IsNullOrWhiteSpace(text) || McpText.Paragraph(text, maximum) is not { Length: > 0 } cleaned ? null : cleaned;
 
     internal static string WriteArguments(IReadOnlyList<McpPromptArgument> arguments) => JsonSerializer.Serialize(
         arguments.Select(argument => new { name = argument.Name, title = argument.Title, description = argument.Description, required = argument.Required }));

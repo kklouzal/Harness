@@ -34,7 +34,7 @@ public sealed class McpUnitTests
         // Sanitizing can make two names equal; the store refuses the second (McpPostgreSqlTests).
         Assert.Equal(McpToolNaming.HarnessName("srv", "a.b"), McpToolNaming.HarnessName("srv", "a_b"));
         // Server names cannot contain '_' and built-ins never contain '__': no MCP name equals a built-in.
-        Assert.All(HarnessToolCatalog.KnownTools, tool => Assert.False(McpToolNaming.IsMcpName(tool.Name), tool.Name));
+        Assert.All(HarnessToolCatalog.KnownTools, tool => Assert.DoesNotContain(McpToolNaming.Separator, tool.Name, StringComparison.Ordinal));
         Assert.True(McpToolNaming.ValidServerName("my-server-2"));
         foreach (var invalid in new[] { "", "My", "-a", "a_b", new string('a', 33), "a.b" })
             Assert.False(McpToolNaming.ValidServerName(invalid), invalid);

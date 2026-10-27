@@ -1,12 +1,10 @@
 using System.Net;
 using System.Net.Http.Json;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Microsoft.Extensions.DependencyInjection;
-using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using Xunit;
+using static Harness.Server.Tests.McpTestServices;
 
 namespace Harness.Server.Tests;
 
@@ -15,20 +13,6 @@ namespace Harness.Server.Tests;
 // checked against the web's wire contract (McpWireContract).
 public sealed class McpApiPostgreSqlTests
 {
-    private static DatabaseApplicationFactory Factory(string connectionString, CurrentUser owner) =>
-        new(connectionString, owner, configureServices: services =>
-        {
-            services.RemoveAll<CredentialProtector>();
-            services.AddSingleton(new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
-        });
-
-    private static async Task<JsonElement> JsonAsync(HttpResponseMessage response, HttpStatusCode expected)
-    {
-        var body = await response.Content.ReadAsStringAsync();
-        Assert.True(expected == response.StatusCode, $"{(int)response.StatusCode}: {body}");
-        return body.Length == 0 ? default : JsonDocument.Parse(body).RootElement.Clone();
-    }
-
     private static async Task<(CurrentUser Owner, string ConnectionString)> OwnerAsync(string name)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -55,7 +39,7 @@ public sealed class McpApiPostgreSqlTests
         const string token = "tok-secret-123456";
         try
         {
-            await using var factory = Factory(connectionString, owner);
+            await using var factory = ApiFactory(connectionString, owner);
             using var client = factory.CreateClient();
             var body = new
             {
@@ -216,7 +200,7 @@ public sealed class McpApiPostgreSqlTests
         reference.Tools = [McpReferenceServer.Tool("echo"), McpReferenceServer.Tool("other")];
         try
         {
-            await using var factory = Factory(connectionString, owner);
+            await using var factory = ApiFactory(connectionString, owner);
             using var client = factory.CreateClient();
             var existing = await PostgresTestSupport.CreateConversation(client);
             var server = await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", new

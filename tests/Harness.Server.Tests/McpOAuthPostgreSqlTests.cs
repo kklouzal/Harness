@@ -7,6 +7,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
 using Xunit;
+using static Harness.Server.Tests.McpTestServices;
 
 namespace Harness.Server.Tests;
 
@@ -18,20 +19,11 @@ public sealed class McpOAuthPostgreSqlTests
     private const string Redirect = "https://harness.test/api/mcp/oauth/callback";
 
     private static DatabaseApplicationFactory Factory(string connectionString, CurrentUser owner, string? root = null) =>
-        new(connectionString, owner, root, services =>
+        ApiFactory(connectionString, owner, root, services =>
         {
-            services.RemoveAll<CredentialProtector>();
-            services.AddSingleton(new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
             services.RemoveAll<McpOAuthSettings>();
-            services.AddSingleton(new McpOAuthSettings(McpTestServices.Configuration((McpOAuthSettings.RedirectUriSetting, Redirect))));
+            services.AddSingleton(new McpOAuthSettings(Configuration((McpOAuthSettings.RedirectUriSetting, Redirect))));
         });
-
-    private static async Task<JsonElement> JsonAsync(HttpResponseMessage response, HttpStatusCode expected)
-    {
-        var body = await response.Content.ReadAsStringAsync();
-        Assert.True(expected == response.StatusCode, $"{(int)response.StatusCode}: {body}");
-        return body.Length == 0 ? default : JsonDocument.Parse(body).RootElement.Clone();
-    }
 
     private static async Task<(CurrentUser Owner, string ConnectionString)> OwnerAsync(string name)
     {

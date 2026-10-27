@@ -136,15 +136,7 @@ internal static class McpEndpoints
                 var root = body.RootElement;
                 Fields(root, ["serverId", "uri", "template", "arguments"]);
                 var server = ServerId(root);
-                Dictionary<string, string>? arguments = null;
-                if (root.TryGetProperty("arguments", out var values) && values.ValueKind != JsonValueKind.Null)
-                {
-                    if (values.ValueKind != JsonValueKind.Object) throw Invalid("arguments", "arguments must be an object of strings.");
-                    arguments = new(StringComparer.Ordinal);
-                    foreach (var value in values.EnumerateObject())
-                        arguments[value.Name] = value.Value.ValueKind == JsonValueKind.String ? value.Value.GetString()!
-                            : throw Invalid("arguments", "arguments must be an object of strings.");
-                }
+                var arguments = StringMap(root, "arguments", "arguments", "arguments must be an object of strings.");
                 var attached = await resources.AttachAsync(identity.User.Id, id, server, NullableString(root, "uri"),
                     NullableString(root, "template"), arguments, token);
                 return Results.Json(new { attachments = attached.Attachments }, statusCode: StatusCodes.Status201Created);
@@ -173,16 +165,8 @@ internal static class McpEndpoints
                     ? named : throw Invalid("argument", "argument is the name of the argument or template variable to complete.");
                 var value = NullableString(root, "value") is { Length: <= 4_000 } typed
                     ? typed : throw Invalid("value", "value is the text typed so far (at most 4,000 characters).");
-                Dictionary<string, string>? arguments = null;
-                if (root.TryGetProperty("context", out var contextValue) && contextValue.ValueKind != JsonValueKind.Null)
-                {
-                    if (contextValue.ValueKind != JsonValueKind.Object) throw Invalid("context", "context must be an object of strings or null.");
-                    arguments = new(StringComparer.Ordinal);
-                    foreach (var item in contextValue.EnumerateObject())
-                        arguments[item.Name] = item.Value.ValueKind == JsonValueKind.String && item.Value.GetString()!.Length <= 4_000
-                            ? item.Value.GetString()! : throw Invalid("context", "context must be an object of strings or null.");
-                    if (arguments.Count > McpPromptDefinitions.MaxArguments) throw Invalid("context", "context has too many arguments.");
-                }
+                var arguments = StringMap(root, "context", "context", "context must be an object of strings or null.", 4_000);
+                if (arguments?.Count > McpPromptDefinitions.MaxArguments) throw Invalid("context", "context has too many arguments.");
                 var completion = await resources.CompleteAsync(identity.User.Id, id, server, target, argument, value, arguments, token);
                 return Results.Ok(new { values = completion.Values, total = completion.Total, hasMore = completion.HasMore });
             }));
@@ -549,15 +533,7 @@ internal static class McpEndpoints
             if (value.TryGetProperty("credential", out var credentialValue) && credentialValue.ValueKind != JsonValueKind.Null)
             {
                 Fields(credentialValue, ["action", "headers", "token", "clientId", "clientSecret"], "credential");
-                Dictionary<string, string>? headers = null;
-                if (credentialValue.TryGetProperty("headers", out var headerValue) && headerValue.ValueKind != JsonValueKind.Null)
-                {
-                    if (headerValue.ValueKind != JsonValueKind.Object) throw Invalid("credential.headers", "credential.headers must be an object of strings.");
-                    headers = new Dictionary<string, string>(StringComparer.Ordinal);
-                    foreach (var header in headerValue.EnumerateObject())
-                        headers[header.Name] = header.Value.ValueKind == JsonValueKind.String ? header.Value.GetString()!
-                            : throw Invalid("credential.headers", "credential.headers must be an object of strings.");
-                }
+                var headers = StringMap(credentialValue, "headers", "credential.headers", "credential.headers must be an object of strings.");
                 credential = new(NullableString(credentialValue, "action", "credential.action") ?? "keep", headers,
                     NullableString(credentialValue, "token", "credential.token"),
                     NullableString(credentialValue, "clientId", "credential.clientId"),
@@ -648,6 +624,19 @@ internal static class McpEndpoints
     private static string? NullableString(JsonElement value, string name, string? path = null) =>
         !value.TryGetProperty(name, out var field) || field.ValueKind == JsonValueKind.Null ? null
         : field.ValueKind == JsonValueKind.String ? field.GetString() : throw Invalid(path ?? name, $"{path ?? name} must be a string or null.");
+
+    // An optional object of strings (each at most maximumLength); a repeated name keeps the last value.
+    private static Dictionary<string, string>? StringMap(JsonElement value, string name, string path, string error,
+        int maximumLength = int.MaxValue)
+    {
+        if (!value.TryGetProperty(name, out var field) || field.ValueKind == JsonValueKind.Null) return null;
+        if (field.ValueKind != JsonValueKind.Object) throw Invalid(path, error);
+        var map = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var item in field.EnumerateObject())
+            map[item.Name] = item.Value.ValueKind == JsonValueKind.String && item.Value.GetString()!.Length <= maximumLength
+                ? item.Value.GetString()! : throw Invalid(path, error);
+        return map;
+    }
 
     private static bool? NullableBool(JsonElement value, string name, string? path = null) =>
         !value.TryGetProperty(name, out var field) || field.ValueKind == JsonValueKind.Null ? null

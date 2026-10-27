@@ -40,7 +40,6 @@ internal sealed record McpCompletionReference(string Type, string Value);
 
 internal sealed record McpCompletion(IReadOnlyList<string> Values, int? Total, bool HasMore);
 
-
 /// <param name="ListsChanged">Called when the server reports that its tool or prompt list changed.</param>
 /// <param name="OAuth">The OAuth hooks of an <c>oauth</c> server's connection, else null.</param>
 /// <param name="InitializationTimeout">The whole connect budget, including an interactive sign-in;
@@ -382,7 +381,6 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
         private async Task<McpCallResult> CallAsync(string name, JsonElement arguments, IProgress<McpProgress>? progress,
             CancellationToken token)
         {
-            var id = new RequestId("harness-" + Guid.NewGuid().ToString("N"));
             var progressToken = Guid.NewGuid().ToString("N");
             var parameters = new JsonObject { ["name"] = name, ["arguments"] = JsonNode.Parse(arguments.GetRawText()) };
             if (progress is not null) parameters["_meta"] = new JsonObject { ["progressToken"] = progressToken };
@@ -394,7 +392,7 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
                         progress.Report(new(update.Progress.Progress, update.Progress.Total, update.Progress.Message));
                     return default;
                 });
-            var result = await RequestAsync<CallToolResult>(id, RequestMethods.ToolsCall, parameters, token);
+            var result = await RequestAsync<CallToolResult>(RequestMethods.ToolsCall, parameters, token);
             return new(result.Content.Select(Map).ToArray(), result.StructuredContent, result.IsError == true);
         }
 
@@ -532,6 +530,5 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
                 http.Dispose();
             }
         }
-
     }
 }

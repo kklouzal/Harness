@@ -6,7 +6,7 @@ using System.Net;
 /// <c>allowPrivateNetwork</c> — private (loopback, RFC 1918, CGNAT, unique-local); plain http admits
 /// only private addresses. There is no proxy, HTTP/1.1 is pinned, redirects are followed here hop by
 /// hop (same origin only; each hop reconnects through the guard), and response bodies are bounded.
-/// The same client is the one later used for OAuth discovery and icons (M2).
+/// OAuth discovery uses the same client.
 /// </summary>
 internal static class McpHttp
 {

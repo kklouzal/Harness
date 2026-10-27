@@ -4,7 +4,7 @@ using System.Net.Sockets;
 // web_fetch runs inside Core, which can reach the database, cluster services and
 // the node network. Only globally routable unicast destinations are admitted. The
 // decision is made on resolved addresses, never on host names, and the HTTP handler
-// connects to exactly the address that passed (see WebFetchService.ConnectAsync).
+// connects to exactly the address that passed (see GuardedConnector).
 internal static class WebFetchAddressPolicy
 {
     private static readonly IPNetwork[] BlockedIPv4 =

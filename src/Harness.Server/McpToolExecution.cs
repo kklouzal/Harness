@@ -204,9 +204,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
             if (!double.IsFinite(value.Progress) || value.Total is { } total && !double.IsFinite(total)) return;
             var bounded = value with
             {
-                Message = value.Message is { Length: > 0 } message
-                    ? TextBounds.Ellipsize(new string(TextBounds.Repair(message).Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim(), MaxProgressMessageLength)
-                    : null
+                Message = value.Message is { Length: > 0 } message ? McpText.Line(message, MaxProgressMessageLength) : null
             };
             lock (sync)
             {

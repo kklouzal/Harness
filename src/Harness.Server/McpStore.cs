@@ -16,8 +16,6 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
 
-    internal string ConnectionString => connectionString;
-
     private const string ServerColumns = """
         s.id, s.owner_user_id, s.name, s.url, s.transport, s.auth_kind, s.allow_private_network, s.trust_annotations,
         s.default_enabled, s.connect_timeout_seconds, s.call_timeout_seconds, s.result_model_bytes, s.protocol_era, s.revision,
@@ -39,11 +37,20 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             ON c.server_id=s.id AND c.kind=CASE WHEN s.auth_kind='oauth' THEN 'oauth' ELSE 'static' END
         """;
 
-    private async Task<NpgsqlConnection> OpenAsync(CancellationToken token)
+    /// <summary>An open connection to the Harness database (the MCP services' own statements use it too).</summary>
+    internal async Task<NpgsqlConnection> OpenAsync(CancellationToken token)
     {
         var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        return connection;
+        try
+        {
+            await connection.OpenAsync(token);
+            return connection;
+        }
+        catch
+        {
+            await connection.DisposeAsync();
+            throw;
+        }
     }
 
     // --- Servers -------------------------------------------------------------------------
@@ -325,20 +332,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             if (input.Token is not null) throw McpException.InvalidField("credential.token", "Use authKind bearer for a token.");
             if (headers.Count == 0) throw McpException.InvalidField("credential.headers", "authKind headers needs at least one header.");
         }
-        if (!protector.Configured)
-            throw new McpException("credential_storage_unavailable",
-                $"MCP credentials cannot be saved: the operator has not provided the credential key file ({CredentialProtector.KeyPathSetting}); see docs/configuration.md.");
         var credential = new McpStaticCredential(new Dictionary<string, string>(headers, StringComparer.Ordinal), input.Token);
-        var plaintext = credential.Serialize();
-        byte[] ciphertext;
-        try
-        {
-            if (plaintext.Length > McpStaticCredential.MaxPlaintextBytes)
-                throw McpException.InvalidField("credential", "The credential is too large.");
-            ciphertext = protector.Protect(plaintext, CredentialData(serverId, "static"));
-        }
-        catch (CredentialProtectionException failure) { throw StorageUnavailable(failure); }
-        finally { CryptographicOperations.ZeroMemory(plaintext); }
+        var ciphertext = Encrypt(serverId, "static", credential.Serialize(),
+            () => McpException.InvalidField("credential", "The credential is too large."));
         await using var upsert = new NpgsqlCommand("""
             INSERT INTO mcp_credentials(server_id, owner_user_id, kind, ciphertext, header_names, has_token)
             VALUES(@server, @owner, 'static', @ciphertext, @names, @token)
@@ -394,19 +390,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             await DeleteCredentialAsync(connection, transaction, serverId, "oauth", token);
             return;
         }
-        if (!protector.Configured)
-            throw new McpException("credential_storage_unavailable",
-                $"MCP credentials cannot be saved: the operator has not provided the credential key file ({CredentialProtector.KeyPathSetting}); see docs/configuration.md.");
-        var plaintext = credential.Serialize();
-        byte[] ciphertext;
-        try
-        {
-            if (plaintext.Length > McpStaticCredential.MaxPlaintextBytes)
-                throw new McpException("invalid_credential", "The OAuth credential is too large to store.");
-            ciphertext = protector.Protect(plaintext, CredentialData(serverId, "oauth"));
-        }
-        catch (CredentialProtectionException failure) { throw StorageUnavailable(failure); }
-        finally { CryptographicOperations.ZeroMemory(plaintext); }
+        var ciphertext = Encrypt(serverId, "oauth", credential.Serialize(),
+            () => new McpException("invalid_credential", "The OAuth credential is too large to store."));
         await using var upsert = new NpgsqlCommand("""
             INSERT INTO mcp_credentials(server_id, owner_user_id, kind, ciphertext, has_token, oauth_client, oauth_issuer, oauth_scope,
                 oauth_expires_at)
@@ -442,18 +427,36 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         return await command.ExecuteScalarAsync(token) is byte[] ciphertext ? new(DecryptOAuth(serverId, ciphertext), ciphertext) : null;
     }
 
-    private McpOAuthCredential DecryptOAuth(Guid serverId, byte[] ciphertext)
+    private McpOAuthCredential DecryptOAuth(Guid serverId, byte[] ciphertext) => Decrypt(serverId, "oauth", ciphertext,
+        "The saved OAuth credential was encrypted with a different credential key. Sign in again (and re-enter a pre-registered client) in Settings → MCP servers.",
+        "The saved OAuth credential could not be decrypted. Sign in again in Settings → MCP servers.", McpOAuthCredential.Deserialize);
+
+    // The plaintext is zeroed once encrypted; a credential over the stored bound is refused with tooLarge.
+    private byte[] Encrypt(Guid serverId, string kind, byte[] plaintext, Func<McpException> tooLarge)
     {
-        byte[] plaintext;
-        try { plaintext = protector.Unprotect(ciphertext, CredentialData(serverId, "oauth"), McpStaticCredential.MaxPlaintextBytes); }
-        catch (CredentialProtectionException failure) when (failure.Failure != CredentialProtectionFailure.Unavailable)
+        try
         {
-            throw new McpException("invalid_credential", failure.Failure == CredentialProtectionFailure.KeyChanged
-                ? "The saved OAuth credential was encrypted with a different credential key. Sign in again (and re-enter a pre-registered client) in Settings → MCP servers."
-                : "The saved OAuth credential could not be decrypted. Sign in again in Settings → MCP servers.");
+            if (!protector.Configured)
+                throw new McpException("credential_storage_unavailable",
+                    $"MCP credentials cannot be saved: the operator has not provided the credential key file ({CredentialProtector.KeyPathSetting}); see docs/configuration.md.");
+            if (plaintext.Length > McpStaticCredential.MaxPlaintextBytes) throw tooLarge();
+            return protector.Protect(plaintext, CredentialData(serverId, kind));
         }
         catch (CredentialProtectionException failure) { throw StorageUnavailable(failure); }
-        try { return McpOAuthCredential.Deserialize(plaintext); }
+        finally { CryptographicOperations.ZeroMemory(plaintext); }
+    }
+
+    // A key change or damaged ciphertext is an invalid credential the owner re-enters; the plaintext is zeroed after reading.
+    private T Decrypt<T>(Guid serverId, string kind, byte[] ciphertext, string keyChanged, string unreadable, Func<byte[], T> read)
+    {
+        byte[] plaintext;
+        try { plaintext = protector.Unprotect(ciphertext, CredentialData(serverId, kind), McpStaticCredential.MaxPlaintextBytes); }
+        catch (CredentialProtectionException failure) when (failure.Failure != CredentialProtectionFailure.Unavailable)
+        {
+            throw new McpException("invalid_credential", failure.Failure == CredentialProtectionFailure.KeyChanged ? keyChanged : unreadable);
+        }
+        catch (CredentialProtectionException failure) { throw StorageUnavailable(failure); }
+        try { return read(plaintext); }
         finally { CryptographicOperations.ZeroMemory(plaintext); }
     }
 
@@ -507,18 +510,11 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             "SELECT ciphertext FROM mcp_credentials WHERE server_id=@server AND owner_user_id=@owner AND kind='static'", connection);
         command.Parameters.AddWithValue("server", serverId);
         command.Parameters.AddWithValue("owner", owner);
-        if (await command.ExecuteScalarAsync(token) is not byte[] ciphertext) return null;
-        byte[] plaintext;
-        try { plaintext = protector.Unprotect(ciphertext, CredentialData(serverId, "static"), McpStaticCredential.MaxPlaintextBytes); }
-        catch (CredentialProtectionException failure) when (failure.Failure != CredentialProtectionFailure.Unavailable)
-        {
-            throw new McpException("invalid_credential", failure.Failure == CredentialProtectionFailure.KeyChanged
-                ? "The saved MCP credential was encrypted with a different credential key. Enter it again in Settings → MCP servers."
-                : "The saved MCP credential could not be decrypted. Enter it again in Settings → MCP servers.");
-        }
-        catch (CredentialProtectionException failure) { throw StorageUnavailable(failure); }
-        try { return McpStaticCredential.Deserialize(plaintext); }
-        finally { CryptographicOperations.ZeroMemory(plaintext); }
+        return await command.ExecuteScalarAsync(token) is byte[] ciphertext
+            ? Decrypt(serverId, "static", ciphertext,
+                "The saved MCP credential was encrypted with a different credential key. Enter it again in Settings → MCP servers.",
+                "The saved MCP credential could not be decrypted. Enter it again in Settings → MCP servers.", McpStaticCredential.Deserialize)
+            : null;
     }
 
     private static McpException StorageUnavailable(CredentialProtectionException failure) => new("credential_storage_unavailable",

@@ -123,13 +123,9 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
                 cancellationToken);
             return new(StageStatus.Staged, metadata);
         }
-        catch (AttachmentPublicationUnconfirmedException failure)
-        {
-            createdFile.Rollback(failure); // Retained by the unconfirmed publication owner.
-            throw;
-        }
         catch (Exception failure)
         {
+            // An unconfirmed publication's copy is retained by its owner (Rollback keeps it).
             createdFile.Rollback(failure);
             throw;
         }

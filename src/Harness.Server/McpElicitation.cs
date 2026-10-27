@@ -466,8 +466,7 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             if (System.Text.Encoding.UTF8.GetByteCount(McpElicitationForm.ToJson(fields).ToJsonString()) > McpElicitationForm.MaxSerializedBytes)
                 return (McpElicitationResponse.Decline, Result("declined", "The form is too large to show."));
         }
-        await using var connection = new NpgsqlConnection(store.ConnectionString);
-        await connection.OpenAsync(token);
+        await using var connection = await store.OpenAsync(token);
         if (await UnattendedAsync(connection, context, token))
             return (McpElicitationResponse.Decline, Result("declined", "Nobody attends this run (a scheduled run or a subagent), so the request was declined."));
         var id = Guid.NewGuid();
@@ -512,7 +511,7 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
                 }
             }
             var response = await waiter.Answer.Task.WaitAsync(Timeout, token);
-            return (response, Result(response.Action switch { "accept" => "accepted", "decline" => "declined", _ => "cancelled" }, null));
+            return (response, Result(StatusOf(response.Action), null));
         }
         catch (TimeoutException)
         {
@@ -521,7 +520,7 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
                 try
                 {
                     var response = await waiter.Answer.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
-                    return (response, Result(response.Action switch { "accept" => "accepted", "decline" => "declined", _ => "cancelled" }, null));
+                    return (response, Result(StatusOf(response.Action), null));
                 }
                 catch (TimeoutException) { }
             return (McpElicitationResponse.Decline, Result("expired", $"Not answered within {Timeout.TotalMinutes:0.#} minutes; declined."));
@@ -537,6 +536,9 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             broadcaster.NotifyDurableStateChanged(context.OwnerUserId, context.ConversationId);
         }
     }
+
+    // The recorded status of an answer's action (accept, decline or cancel).
+    private static string StatusOf(string action) => action switch { "accept" => "accepted", "decline" => "declined", _ => "cancelled" };
 
     private static async Task<bool> UnattendedAsync(NpgsqlConnection connection, CallContext context, CancellationToken token)
     {
@@ -556,8 +558,7 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
         try
         {
             using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-            await using var connection = new NpgsqlConnection(store.ConnectionString);
-            await connection.OpenAsync(timeout.Token);
+            await using var connection = await store.OpenAsync(timeout.Token);
             await using var command = new NpgsqlCommand("""
                 UPDATE mcp_elicitations SET status=@status, resolution=@resolution, resolved_at=clock_timestamp()
                 WHERE id=@id AND status='pending'
@@ -614,8 +615,7 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             throw McpException.InvalidField("action", "action must be accept, decline or cancel.");
         if (action != "accept" && content is not null)
             throw McpException.InvalidField("content", "content is sent only with accept.");
-        await using var connection = new NpgsqlConnection(store.ConnectionString);
-        await connection.OpenAsync(token);
+        await using var connection = await store.OpenAsync(token);
         string mode;
         JsonElement? stored;
         await using (var read = new NpgsqlCommand("""
@@ -647,7 +647,7 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             await CloseAsync(owner, conversationId, id, "cancelled", "The tool call that asked is no longer running.");
             throw new McpException("elicitation_closed", "This request for input is no longer active (its tool call ended or Harness restarted).");
         }
-        var status = action switch { "accept" => "accepted", "decline" => "declined", _ => "cancelled" };
+        var status = StatusOf(action);
         await using (var transaction = await connection.BeginTransactionAsync(token))
         {
             if (record is not null && !await record(connection, transaction, status, token))
@@ -701,9 +701,8 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
     public async Task StartAsync(CancellationToken token)
     {
         var closed = new List<Resolved>();
-        await using (var connection = new NpgsqlConnection(store.ConnectionString))
+        await using (var connection = await store.OpenAsync(token))
         {
-            await connection.OpenAsync(token);
             await using var command = new NpgsqlCommand("""
                 UPDATE mcp_elicitations SET status='cancelled', resolution='Harness restarted before an answer.', resolved_at=clock_timestamp()
                 WHERE status='pending'

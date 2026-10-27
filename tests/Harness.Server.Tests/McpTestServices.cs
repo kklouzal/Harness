@@ -1,5 +1,11 @@
+using System.Net;
+using System.Security.Cryptography;
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
 
 namespace Harness.Server.Tests;
 
@@ -22,4 +28,35 @@ internal static class McpTestServices
 
     internal static McpToolExecutor Executor(McpStore store, McpConnectionManager connections, McpElicitationService? elicitations = null) =>
         new(store, connections, elicitations ?? Elicitations(store));
+
+    /// <summary>An in-process reference server's configuration for adapter tests (its ids are never read).</summary>
+    internal static McpServerConfig ReferenceConfig(Uri url, bool allowPrivate = true, string transport = McpTransports.Auto,
+        string auth = McpAuthKinds.None, int callTimeout = 120) =>
+        new(Guid.NewGuid(), Guid.NewGuid(), "ref", url, transport, auth, allowPrivate, false, false, 10, callTimeout, 32_768, null, 1);
+
+    /// <summary>A connection through the production SDK adapter.</summary>
+    internal static Task<IMcpSession> ConnectAsync(McpServerConfig config, McpStaticCredential? credential = null,
+        McpHttp.AddressPolicy? policy = null, Func<ValueTask>? changed = null, McpOAuthOptions? oauth = null,
+        TimeSpan? initializationTimeout = null) =>
+        new McpSdkClientFactory(policy ?? McpHttp.AddressPolicy.Production).ConnectAsync(
+            new(config, credential, null, changed ?? (() => ValueTask.CompletedTask), oauth, initializationTimeout),
+            TestContext.Current.CancellationToken);
+
+    /// <summary>The application with a test credential key (MCP credentials are always stored encrypted).</summary>
+    internal static DatabaseApplicationFactory ApiFactory(string connectionString, CurrentUser owner, string? root = null,
+        Action<IServiceCollection>? configureServices = null) =>
+        new(connectionString, owner, root, services =>
+        {
+            services.RemoveAll<CredentialProtector>();
+            services.AddSingleton(new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
+            configureServices?.Invoke(services);
+        });
+
+    /// <summary>The response body as JSON (default when empty), after asserting its status.</summary>
+    internal static async Task<JsonElement> JsonAsync(HttpResponseMessage response, HttpStatusCode expected)
+    {
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(expected == response.StatusCode, $"{(int)response.StatusCode}: {body}");
+        return body.Length == 0 ? default : JsonDocument.Parse(body).RootElement.Clone();
+    }
 }

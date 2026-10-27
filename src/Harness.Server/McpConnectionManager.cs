@@ -370,7 +370,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         };
         foreach (var secret in secrets.OrderByDescending(value => value.Length))
             text = text.Replace(secret, "[redacted]", StringComparison.Ordinal);
-        return TextBounds.Ellipsize(new string(TextBounds.Repair(text).Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim(), 500);
+        return McpText.Line(text, 500);
     }
 
     private static string Guarded(McpServerConfig server, GuardedConnectionException failure) => failure.Failure switch

@@ -13,7 +13,6 @@ using System.Text.RegularExpressions;
 internal static partial class McpToolNaming
 {
     internal const int MaxHarnessNameLength = 50;
-    internal const int MaxServerNameLength = 32;
     // MCP allows 1-128 characters; longer advertised names are not stored.
     internal const int MaxToolNameLength = 128;
     internal const string Separator = "__";
@@ -30,8 +29,7 @@ internal static partial class McpToolNaming
 
     internal static bool ValidServerName(string? name) => name is not null && ServerNamePattern().IsMatch(name);
 
-    internal static bool ValidToolName(string? name) =>
-        name is { Length: >= 1 and <= MaxToolNameLength } && TextBounds.IsPersistable(name) && !name.Any(char.IsControl);
+    internal static bool ValidToolName(string? name) => McpText.IsName(name, MaxToolNameLength);
 
     internal static string Sanitize(string value)
     {
@@ -49,9 +47,6 @@ internal static partial class McpToolNaming
         var hash = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(toolName)))[..HashCharacters];
         return name[..(MaxHarnessNameLength - HashCharacters - 1)] + "_" + hash;
     }
-
-    /// <summary>Whether a name has the MCP form; built-in tools never contain the separator.</summary>
-    internal static bool IsMcpName(string name) => name.Contains(Separator, StringComparison.Ordinal);
 
     internal static bool ValidRulePattern(string pattern) =>
         pattern.Length <= MaxRulePatternLength && RulePattern().IsMatch(pattern);

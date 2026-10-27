@@ -110,14 +110,6 @@ internal sealed record McpStaticCredential(IReadOnlyDictionary<string, string> H
 
     internal IEnumerable<string> Secrets() => Headers.Values.Concat(Token is null ? [] : [Token]).Where(value => value.Length >= 4);
 
-    /// <summary>Removes every credential value from diagnostic text taken from a foreign failure.</summary>
-    internal string Redact(string text)
-    {
-        foreach (var secret in Secrets().OrderByDescending(value => value.Length))
-            text = text.Replace(secret, "[redacted]", StringComparison.Ordinal);
-        return text;
-    }
-
     internal static string? ValidateHeaders(IReadOnlyDictionary<string, string> headers)
     {
         if (headers.Count > MaxHeaders) return $"At most {MaxHeaders} static headers are allowed.";
@@ -134,8 +126,7 @@ internal sealed record McpStaticCredential(IReadOnlyDictionary<string, string> H
             ? "Header names must be unique (case-insensitively)." : null;
     }
 
-    internal static bool ValidToken(string? token) =>
-        token is { Length: >= 1 and <= MaxTokenLength } && token.All(c => c is >= '!' and <= '~');
+    internal static bool ValidToken(string? token) => McpText.IsVisibleAscii(token, MaxTokenLength);
 
     private static bool IsTokenCharacter(char c) => char.IsAsciiLetterOrDigit(c) || "!#$%&'*+-.^_`|~".Contains(c);
 
@@ -160,9 +151,8 @@ internal sealed record McpOAuthClient(string ClientId, string? ClientSecret)
     internal const int MaxClientIdLength = 512;
     internal const int MaxClientSecretLength = 4096;
 
-    internal static bool ValidClientId(string? value) => value is { Length: >= 1 and <= MaxClientIdLength } && value.All(c => c is >= '!' and <= '~');
-    internal static bool ValidClientSecret(string? value) =>
-        value is { Length: >= 1 and <= MaxClientSecretLength } && value.All(c => c is >= '!' and <= '~');
+    internal static bool ValidClientId(string? value) => McpText.IsVisibleAscii(value, MaxClientIdLength);
+    internal static bool ValidClientSecret(string? value) => McpText.IsVisibleAscii(value, MaxClientSecretLength);
 
     public override string ToString() => "McpOAuthClient [redacted]";
 }
@@ -282,26 +272,19 @@ internal sealed record McpAdvertisedDefinition(string HarnessName, string? Title
     internal static McpAdvertisedDefinition Derive(string serverName, McpAdvertisedTool tool)
     {
         var harnessName = McpToolNaming.HarnessName(serverName, tool.Name);
-        var title = tool.Title is null ? null : Clean(tool.Title, MaxTitleCharacters);
+        var title = tool.Title is null ? null : McpText.Paragraph(tool.Title, MaxTitleCharacters);
         // Labelled third-party text: the model sees where the description came from.
         var label = $"[MCP server '{serverName}'; third-party description] ";
-        var body = Clean(tool.Description ?? title ?? tool.Name, MaxDescriptionCharacters - label.Length);
+        var body = McpText.Paragraph(tool.Description ?? title ?? tool.Name, MaxDescriptionCharacters - label.Length);
         var description = label + body;
         var normalized = McpSchemaNormalizer.Normalize(tool.InputSchema);
-        int? estimate = normalized.Schema is { } schema
-            ? (int)Math.Ceiling(Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new { name = harnessName, description, parameters = schema })) / 4.0)
-            : null;
+        int? estimate = normalized.Schema is { } schema ? EstimateTokens(harnessName, description, schema) : null;
         return new(harnessName, title is { Length: > 0 } ? title : null, description, normalized.Schema, normalized.Error, estimate);
     }
 
-    // One line for titles, bounded and free of NUL/control characters other than newlines and tabs.
-    private static string Clean(string text, int maximum)
-    {
-        var builder = new StringBuilder(Math.Min(text.Length, maximum));
-        foreach (var c in text)
-            builder.Append(c is '\n' or '\t' || !char.IsControl(c) ? c : ' ');
-        return TextBounds.Ellipsize(TextBounds.Repair(builder.ToString().Trim()), maximum);
-    }
+    /// <summary>The advertised definition's size in tokens, estimated as a quarter of its serialized bytes.</summary>
+    internal static int EstimateTokens(string harnessName, string description, JsonElement schema) =>
+        (int)Math.Ceiling(Encoding.UTF8.GetByteCount(JsonSerializer.Serialize(new { name = harnessName, description, parameters = schema })) / 4.0);
 }
 
 internal static class McpCanonicalJson
@@ -348,6 +331,30 @@ internal sealed class McpException(string code, string message, Exception? cause
     // Foreign text may follow the message; never interpolate causes into logs.
     public override string ToString() => GetType().FullName + ": [" + Code + "] " + Message
         + (StackTrace is { Length: > 0 } stack ? Environment.NewLine + stack : string.Empty);
+}
+
+/// <summary>Shared bounds of foreign (server or SDK) text that Harness stores, shows or quotes.</summary>
+internal static class McpText
+{
+    /// <summary>A name or identifier: 1 to <paramref name="maximum"/> characters of valid text without control characters.</summary>
+    internal static bool IsName(string? value, int maximum) =>
+        value is { Length: >= 1 } && value.Length <= maximum && TextBounds.IsPersistable(value) && !value.Any(char.IsControl);
+
+    /// <summary>A credential-like value: 1 to <paramref name="maximum"/> visible ASCII characters (no spaces).</summary>
+    internal static bool IsVisibleAscii(string? value, int maximum) =>
+        value is { Length: >= 1 } && value.Length <= maximum && value.All(c => c is >= '!' and <= '~');
+
+    /// <summary>Diagnostic text quoted from a foreign failure: one line, trimmed and bounded.</summary>
+    internal static string Line(string text, int maximum) =>
+        TextBounds.Ellipsize(new string(TextBounds.Repair(text).Select(c => char.IsControl(c) ? ' ' : c).ToArray()).Trim(), maximum);
+
+    /// <summary>A title or description: bounded, free of NUL and of control characters other than newlines and tabs.</summary>
+    internal static string Paragraph(string text, int maximum)
+    {
+        var builder = new StringBuilder(Math.Min(text.Length, maximum));
+        foreach (var c in text) builder.Append(c is '\n' or '\t' || !char.IsControl(c) ? c : ' ');
+        return TextBounds.Ellipsize(TextBounds.Repair(builder.ToString().Trim()), maximum);
+    }
 }
 
 /// <summary>Bounds of third-party definition text in API views (the pinned copy keeps the full text).</summary>

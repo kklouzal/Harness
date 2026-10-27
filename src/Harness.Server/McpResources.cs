@@ -62,9 +62,7 @@ internal static class McpResourceTools
         var normalized = McpSchemaNormalizer.Normalize(tool.InputSchema);
         var schema = normalized.Schema ?? throw new InvalidOperationException("A Harness resource tool schema must normalize.");
         var description = tool.Description!;
-        var estimate = (int)Math.Ceiling(Encoding.UTF8.GetByteCount(
-            JsonSerializer.Serialize(new { name = harnessName, description, parameters = schema })) / 4.0);
-        return new(harnessName, tool.Title, description, schema, null, estimate);
+        return new(harnessName, tool.Title, description, schema, null, McpAdvertisedDefinition.EstimateTokens(harnessName, description, schema));
     }
 }
 
