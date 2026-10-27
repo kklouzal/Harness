@@ -352,6 +352,74 @@ public sealed class DeploymentConfigurationTests
     }
 
     [Fact]
+    public void CloakPackagePinsMatchTheLockfileAndTheVoiceEngineGuard()
+    {
+        string Read(string file) => File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.CloakAdapter", file));
+        using var package = JsonDocument.Parse(Read("package.json"));
+        using var locked = JsonDocument.Parse(Read("package-lock.json"));
+        var engine = Read("voice-engine.mjs");
+        var packages = locked.RootElement.GetProperty("packages");
+        var pins = package.RootElement.GetProperty("dependencies").EnumerateObject()
+            .Select(pin => (pin.Name, Version: pin.Value.GetString()!)).ToArray();
+        string Guard(string name) => Assert.Single(Regex.Matches(
+            engine, $@"(?m)^const {name} = '([^']+)'$")).Groups[1].Value;
+
+        Assert.Equal(pins, packages.GetProperty("").GetProperty("dependencies").EnumerateObject()
+            .Select(pin => (pin.Name, Version: pin.Value.GetString()!)));
+        foreach (var (name, version) in pins)
+        {
+            Assert.Matches(@"^\d+\.\d+\.\d+$", version);
+            Assert.Equal(version, packages.GetProperty("node_modules/" + name)
+                .GetProperty("version").GetString());
+        }
+        // voice-engine.mjs resolvePinnedRtc guards the exact vendor layouts that the
+        // voice engine and media capture reach into.
+        var rtc = Guard("RTC_VERSION");
+        var ffi = Guard("FFI_VERSION");
+        Assert.Contains(("@livekit/rtc-node", rtc), pins);
+        Assert.Contains(("@livekit/rtc-ffi-bindings", ffi), pins);
+        // rtc-node requires exactly this FFI build; independent FFI releases do not mix.
+        Assert.Equal(ffi, packages.GetProperty("node_modules/@livekit/rtc-node")
+            .GetProperty("dependencies").GetProperty("@livekit/rtc-ffi-bindings").GetString());
+    }
+
+    [Fact]
+    public void NativeProviderImagePinsMatchTheAdmittedVersions()
+    {
+        var dockerfile = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
+        var kubernetes = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "deploy/kubernetes/server.yaml"));
+        string Argument(string name) => Assert.Single(Regex.Matches(
+            dockerfile, $@"(?m)^ARG {name}=(\S+)$")).Groups[1].Value;
+        string ComposeValue(string name) => Assert.Single(Regex.Matches(
+            compose, $@"(?m)^\s+{name}: (.+)$")).Groups[1].Value.TrimEnd();
+        string KubernetesValue(string name) => Assert.Single(Regex.Matches(
+            kubernetes, $@"(?m)^\s+- name: {name}\r?\n\s+value: (.+)$")).Groups[1].Value.TrimEnd();
+
+        // The image build checks each binary's --version output in these exact forms.
+        Assert.Contains("--version)\" = \"codex-cli ${CODEX_VERSION}\"", dockerfile,
+            StringComparison.Ordinal);
+        Assert.Contains("--version)\" = \"${CLAUDE_CODE_VERSION} (Claude Code)\"", dockerfile,
+            StringComparison.Ordinal);
+        Assert.Equal(CodexSettings.DefaultRequiredVersion, "codex-cli " + Argument("CODEX_VERSION"));
+        Assert.Equal(ClaudeCodeSettings.NativeVersion, Argument("CLAUDE_CODE_VERSION"));
+        Assert.Equal(ClaudeCodeSettings.NativeVersion + " (Claude Code)",
+            ClaudeCodeSettings.DefaultRequiredVersion);
+        foreach (var (name, admitted) in new[]
+        {
+            ("Codex__RequiredVersion", CodexSettings.DefaultRequiredVersion),
+            ("ClaudeCode__RequiredVersion", ClaudeCodeSettings.DefaultRequiredVersion),
+        })
+        {
+            Assert.Equal(admitted, ComposeValue(name));
+            Assert.Equal(admitted, KubernetesValue(name));
+        }
+    }
+
+    [Fact]
     public void RemoteProjectStorageConfinesPrivilegeToTheHelperAndPropagatesMountsToBothContainers()
     {
         string Read(string file) => File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes", file));
