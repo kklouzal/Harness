@@ -1819,7 +1819,7 @@ public sealed class ProviderRegistryTests
                 conversationId = Guid.NewGuid();
                 runId = Guid.NewGuid();
                 compactionId = Guid.NewGuid();
-                await using var command = new NpgsqlCommand("""
+                await using (var seed = new NpgsqlCommand("""
                     INSERT INTO agents (id, owner_user_id, name, system_prompt)
                     VALUES (@agent, @owner, 'Legacy agent', '');
                     INSERT INTO conversations (id, owner_user_id, agent_id, title)
@@ -1832,7 +1832,18 @@ public sealed class ProviderRegistryTests
                     VALUES (
                         @compaction, @owner, @conversation, 'pending', 'ordinary_turn', gen_random_uuid(),
                         clock_timestamp(), 1, 2, repeat('a', 64), 'legacy-compaction-model');
-
+                    """, connection))
+                {
+                    seed.Parameters.AddWithValue("agent", agentId);
+                    seed.Parameters.AddWithValue("owner", owner.Id);
+                    seed.Parameters.AddWithValue("conversation", conversationId);
+                    seed.Parameters.AddWithValue("run", runId);
+                    seed.Parameters.AddWithValue("compaction", compactionId);
+                    // Committed before the legacy schema is simulated: deferred conversation
+                    // triggers (MCP selection) must not be pending when the tables are altered.
+                    await seed.ExecuteNonQueryAsync();
+                }
+                await using var command = new NpgsqlCommand("""
                     DROP TRIGGER conversation_compactions_success_immutable ON conversation_compactions;
                     ALTER TABLE conversations ALTER COLUMN provider_id DROP NOT NULL;
                     ALTER TABLE runs ALTER COLUMN provider_id DROP NOT NULL;
