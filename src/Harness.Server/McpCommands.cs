@@ -1,0 +1,152 @@
+using System.Text;
+
+/// <summary>
+/// <c>/mcp</c> on every surface (web composer and Cloak, one native command): lists this
+/// conversation's MCP servers and switches servers and tools on or off with the same rules as the
+/// API (refused while work is queued or running; a subagent child follows its parent), and
+/// reconnects a server. Dependencies are resolved on first use: the registry is built at startup.
+/// </summary>
+internal sealed class McpCommands(IServiceProvider services) : ICommandModule
+{
+    // Below the channel inbox lease, like the other long-running control commands.
+    private static readonly TimeSpan ReconnectDeadline = TimeSpan.FromSeconds(90);
+    private const int MaximumListedTools = 60;
+
+    private McpStore Store => services.GetRequiredService<McpStore>();
+    private McpSelectionStore Selections => services.GetRequiredService<McpSelectionStore>();
+    private McpConnectionManager Connections => services.GetRequiredService<McpConnectionManager>();
+
+    public IEnumerable<CommandDefinition> Commands =>
+    [
+        new("mcp", "List or switch this conversation's MCP servers and tools", CommandKind.Control, RunAsync,
+            new("action", "on, off, tools, tool, status or reconnect, then the server (and tool, on or off)",
+                "[on|off|tools|tool|status|reconnect] [server] [tool] [on|off]"),
+            HelpSummary: "list or switch MCP servers and tools", LongRunning: true),
+    ];
+
+    internal async Task<CommandResult> RunAsync(CommandInvocation invocation, CancellationToken cancellationToken)
+    {
+        var route = invocation.RequiredRoute;
+        var words = (invocation.Arguments ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        try
+        {
+            return words switch
+            {
+                [] => await ListAsync(route, cancellationToken),
+                ["on" or "off", var server] => await SwitchServerAsync(route, server, words[0] == "on", cancellationToken),
+                ["tools", var server] => await ToolsAsync(route, server, cancellationToken),
+                ["tool", var server, var tool, "on" or "off"] => await SwitchToolAsync(route, server, tool, words[3] == "on", cancellationToken),
+                ["status", var server] => await StatusAsync(route, server, cancellationToken),
+                ["reconnect", var server] => await ReconnectAsync(route, server, cancellationToken),
+                _ => CommandResult.Failed("mcp_usage",
+                    "Use /mcp, /mcp on|off <server>, /mcp tools <server>, /mcp tool <server> <tool> on|off, /mcp status <server> or /mcp reconnect <server>.")
+            };
+        }
+        catch (McpException failure)
+        {
+            return CommandResult.Failed("mcp_" + failure.Code, failure.Message);
+        }
+    }
+
+    private async Task<McpSelectionStore.View> ViewAsync(CommandRoute route, CancellationToken token) =>
+        await Selections.GetAsync(route.OwnerUserId, route.ConversationId,
+            await McpEndpoints.StatusLookupAsync(Store, Connections, route.OwnerUserId, token), token)
+        ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
+
+    private async Task<CommandResult> ListAsync(CommandRoute route, CancellationToken token)
+    {
+        var view = await ViewAsync(route, token);
+        if (view.Servers.Count == 0)
+            return CommandResult.Completed("mcp_servers", "No MCP servers are configured. Add one in Settings → MCP servers.");
+        var text = new StringBuilder(view.ReadOnly ? "MCP servers (this subagent follows its parent's selection):\n" : "MCP servers in this conversation:\n");
+        foreach (var server in view.Servers)
+            text.Append(server.Enabled ? "● " : "○ ").Append(server.Name).Append(" — ").Append(server.Enabled ? "on" : "off")
+                .Append(", ").Append(Label(server.Status)).Append($", {server.Tools.Count(tool => tool.Enabled)}/{server.Tools.Count} tools on")
+                .Append(server.Tools.Any(tool => tool.Pending) ? ", changes awaiting review in Settings" : "")
+                .Append(server.TokenEstimate > 0 ? $", ~{server.TokenEstimate} tokens" : "").Append('\n');
+        if (view.Locked) text.Append("Changes wait until the current work finishes.\n");
+        return CommandResult.Completed("mcp_servers", text.ToString().TrimEnd());
+    }
+
+    private async Task<CommandResult> ToolsAsync(CommandRoute route, string serverName, CancellationToken token)
+    {
+        var server = Find(await ViewAsync(route, token), serverName);
+        if (server.Tools.Count == 0)
+            return CommandResult.Completed("mcp_tools", $"MCP server '{server.Name}' has no known tools yet. Use /mcp reconnect {server.Name} to list them.");
+        var text = new StringBuilder($"Tools of {server.Name} ({(server.Enabled ? "server on" : "server off")}):\n");
+        foreach (var tool in server.Tools.Take(MaximumListedTools))
+            text.Append(tool.Enabled ? "● " : "○ ").Append(tool.Name).Append(tool.ReadOnly ? " (read-only)" : "")
+                .Append(tool.Pending ? " (changed, awaiting review)" : "")
+                .Append(tool.UnavailableReason is { } reason ? $" — unavailable: {TextBounds.BoundDiagnostic(reason, 160)}" : "").Append('\n');
+        if (server.Tools.Count > MaximumListedTools) text.Append($"… and {server.Tools.Count - MaximumListedTools} more (see the MCP panel).\n");
+        return CommandResult.Completed("mcp_tools", text.ToString().TrimEnd());
+    }
+
+    private async Task<CommandResult> SwitchServerAsync(CommandRoute route, string serverName, bool enabled, CancellationToken token)
+    {
+        var server = Find(await ViewAsync(route, token), serverName);
+        await UpdateAsync(route, [new(server.ServerId, enabled, null)], token);
+        return CommandResult.Completed("mcp_server_switched",
+            $"MCP server '{server.Name}' is {(enabled ? "on" : "off")} in this conversation from the next turn"
+            + (enabled && !server.Tools.Any(tool => tool.Enabled) ? $"; no tools are on yet (/mcp tools {server.Name})." : "."),
+            conversationChanged: true);
+    }
+
+    private async Task<CommandResult> SwitchToolAsync(CommandRoute route, string serverName, string toolName, bool enabled,
+        CancellationToken token)
+    {
+        var server = Find(await ViewAsync(route, token), serverName);
+        var tool = server.Tools.FirstOrDefault(candidate => candidate.Name == toolName || candidate.HarnessName == toolName)
+            ?? throw new McpException("tool_not_found", $"MCP server '{server.Name}' has no tool '{TextBounds.BoundDiagnostic(toolName, 80)}'. Use /mcp tools {server.Name}.");
+        await UpdateAsync(route, [new(server.ServerId, enabled && !server.Enabled ? true : null, [new(tool.Name, enabled)])], token);
+        return CommandResult.Completed("mcp_tool_switched",
+            $"{tool.Name} on {server.Name} is {(enabled ? "on" : "off")} in this conversation from the next turn."
+            + (tool.UnavailableReason is { } reason ? $" It is not advertised: {TextBounds.BoundDiagnostic(reason, 200)}" : ""),
+            conversationChanged: true);
+    }
+
+    private async Task UpdateAsync(CommandRoute route, IReadOnlyList<McpSelectionStore.ServerChange> changes, CancellationToken token) =>
+        _ = await Selections.UpdateAsync(route.OwnerUserId, route.ConversationId, changes,
+                await McpEndpoints.StatusLookupAsync(Store, Connections, route.OwnerUserId, token), token)
+            ?? throw new McpException("conversation_not_found", "This conversation changed; run the command again.");
+
+    private async Task<CommandResult> StatusAsync(CommandRoute route, string serverName, CancellationToken token)
+    {
+        var server = Find(await ViewAsync(route, token), serverName);
+        var row = await Store.GetServerAsync(route.OwnerUserId, server.ServerId, token)
+            ?? throw new McpException("server_not_found", $"MCP server '{serverName}' was removed.");
+        return CommandResult.Completed("mcp_status",
+            $"{server.Name}: {Label(server.Status)}{(server.LastError is { } error ? $" — {TextBounds.BoundDiagnostic(error, 400)}" : "")}\n" +
+            $"{row.ToolCount} tools known, {server.Tools.Count(tool => tool.Enabled)} on here, {row.PendingCount} awaiting review" +
+            (row.Config.ProtocolEra is { } era ? $", protocol {era}" : "") + ".");
+    }
+
+    private async Task<CommandResult> ReconnectAsync(CommandRoute route, string serverName, CancellationToken token)
+    {
+        var config = await Store.FindConfigByNameAsync(route.OwnerUserId, serverName, token)
+            ?? throw new McpException("server_not_found", $"No MCP server is named '{TextBounds.BoundDiagnostic(serverName, 40)}'. Use /mcp to list them.");
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+        deadline.CancelAfter(ReconnectDeadline);
+        try { await Connections.ReconnectAsync(config, deadline.Token); }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            return CommandResult.Failed("mcp_connect_failed", $"MCP server '{config.Name}' did not connect within {ReconnectDeadline.TotalSeconds:0} s.");
+        }
+        var row = await Store.GetServerAsync(route.OwnerUserId, config.Id, token);
+        return CommandResult.Completed("mcp_reconnected",
+            $"MCP server '{config.Name}' is connected{(row is null ? "" : $" with {row.ToolCount} tools ({row.PendingCount} awaiting review)")}.",
+            conversationChanged: true);
+    }
+
+    // The API's status words (failed covers a retrying server), so /mcp and the panel agree.
+    private static string Label(string status) => McpStatus.Wire(status) switch
+    {
+        null => "not checked",
+        "sign_in_required" => "sign-in required",
+        var wire => wire
+    };
+
+    private static McpSelectionStore.ServerView Find(McpSelectionStore.View view, string name) =>
+        view.Servers.FirstOrDefault(server => server.Name == name.ToLowerInvariant())
+        ?? throw new McpException("server_not_found", $"No MCP server is named '{TextBounds.BoundDiagnostic(name, 40)}'. Use /mcp to list them.");
+}

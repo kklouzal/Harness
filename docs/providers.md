@@ -329,7 +329,7 @@ choice, not a measured throughput limit; the reading it acts on can be up to 2 s
 
 ## Native Codex
 
-The shipped image pins `codex-cli 0.162.1`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
+The shipped image pins `codex-cli 0.162.1`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools (including a run's selected [MCP tools](mcp.md#native-providers), whose changed snapshot starts a new thread) and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
 
 Provider settings offers sign-in even when Codex is already authenticated. The native
 device-code flow can replace expired access or choose another account without deleting
@@ -559,8 +559,9 @@ choices. Different models can expose different lists or no selectable effort;
 not establish effort or image support. Catalog visibility does not prove the signed-in
 account has model entitlement. Native failures remain visible.
 
-Harness advertises only the selected Harness tool schemas through an SDK MCP server.
-Native builtin tools, local hooks/plugins/skills, automatic memory and project
+Harness advertises only the selected Harness tool schemas through an SDK MCP server,
+including a run's selected [MCP tools](mcp.md#native-providers) (as `mcp__harness__<server>__<tool>`; Claude Code's
+own MCP client stays disabled, so remote servers are reached only through Harness). Native builtin tools, local hooks/plugins/skills, automatic memory and project
 instruction discovery are disabled. Inputs are marked client-composed so native
 slash-command and file-mention expansion cannot reinterpret Harness messages. Tool
 calls preserve the native tool-use ID and execute through Harness's authorized

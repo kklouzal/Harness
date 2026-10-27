@@ -14,6 +14,7 @@ Harness has one server-side command registry for the web composer and channel ad
 | `/help` | control | The commands available in this conversation, including its templates. |
 | `/compact` | control | Starts the same manual compaction as the Compact button (idle conversations only). |
 | `/btw <question>` | control | Answers a side question from the conversation's current context without adding anything to it ([below](#side-questions)). |
+| `/mcp [on\|off\|tools\|tool\|status\|reconnect …]` | control | Lists this conversation's [MCP servers](mcp.md#the-mcp-command) and switches servers or single tools on and off from the next turn (refused while work is queued or running; a subagent follows its parent), or reconnects a server. |
 | `/init [focus]` | turn | Asks the agent to inspect the workspace and create or improve the root `AGENTS.md` (build/test commands, layout, conventions, gotchas), using only facts it verified. The prompt matches how [project instructions](context.md#project-instructions) are delivered. |
 
 In a coding conversation (not its subagent transcripts), including one created by a [coding binding](channels.md#coding-bindings) on Cloak, the coding module adds these control commands ([Coding projects](coding.md)):
@@ -140,6 +141,6 @@ builder.Services.AddSingleton<ICommandModule, PlanCommands>();
 - The handler receives a `CommandInvocation`: the authorized `CommandRoute` (owner, conversation, agent, provider and selection, label), the arguments, the surface's `ICommandRouteAuthority` (re-read it with `lockRows: true` inside a mutating transaction and compare it with the planned route), the channel origin and the request key. It returns a `CommandResult`: a reply (`Completed`/`Failed` with a stable disposition and message), `TurnRequested(CommandTurn)` for a turn the surface admits with its own provenance, or `Denied`. Tones derive from the disposition (`*_unavailable`/`*failed*` error; `*rejected*`/`*busy*`/`*changed*` warning).
 - Built-ins are registered natively on Cloak (at most 40 names and aliases in total, within Cloak's 50-command cap).
 
-Feature modules register their own commands: `/btw` is registered by `SideQuestionCommands`; `/pr` (open or update this coding conversation's pull request; available when its project has a GitHub upstream, see [GitHub upstream](upstream.md#pull-requests)) is registered by `UpstreamCommands`, and the coding commands above by `CodingCommands`. `/review` is registered by its feature's module.
+Feature modules register their own commands: `/btw` is registered by `SideQuestionCommands`; `/pr` (open or update this coding conversation's pull request; available when its project has a GitHub upstream, see [GitHub upstream](upstream.md#pull-requests)) is registered by `UpstreamCommands`, and the coding commands above by `CodingCommands`. `/review` is registered by its feature's module. `/mcp` is registered by `McpCommands`.
 
 [Documentation index](README.md)

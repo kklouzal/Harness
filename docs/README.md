@@ -16,6 +16,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Goals and Skill Library](goals-and-skills.md) | Incremental hierarchical intent, observer controls, procedural mining, delivery, and inactivity retention. |
 | [Memory and attachments](memory.md) | Explicit memory, Wiki, indexing, dreaming, consolidation, and source retention. |
 | [GitHub upstream and pull requests](upstream.md) | Optional per-project GitHub upstream, write-only tokens, confined server-side network git, pull requests, fast-forward-only sync and clone. |
+| [MCP servers](mcp.md) | Remote MCP servers: registry, write-only credentials, the network guard, pinning and review, naming and schemas, per-conversation selection, run snapshots, execution, results and policies. |
 | [Commands and templates](commands.md) | Slash commands for web and channels, templates, argument expansion, sandboxed shell interpolation, and the registry extension API. |
 | [Channels](channels.md) | Provider-neutral authorization/delivery contracts, Cloak operations, commands, and voice. |
 | [Browser automation](browser.md) | Native Playwright actions, sessions, local pages, lifecycle, and security. |

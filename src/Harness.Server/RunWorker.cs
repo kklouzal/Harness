@@ -46,7 +46,8 @@ internal sealed class RunWorker(
     UserNotificationBroadcaster? notificationBroadcaster = null,
     ToolCallPolicyChain? toolPolicy = null,
     CodingRunHooks? coding = null,
-    LanguageToolService? languageTools = null) : BackgroundService
+    LanguageToolService? languageTools = null,
+    McpToolExecutor? mcpTools = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -193,7 +194,7 @@ internal sealed class RunWorker(
                     contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
                     voiceOutboxWakeSignal: voiceWakeSignal, webFetch: webFetch, executionRoots: executionRoots,
                     notificationBroadcaster: notificationBroadcaster, toolPolicy: toolPolicy, coding: coding,
-                    languageTools: languageTools);
+                    languageTools: languageTools, mcpTools: mcpTools);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -323,14 +324,17 @@ internal sealed class RunWorker(
             UPDATE tool_executions
             SET status = 'execution_failed',
                 completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, requested_at)),
-                error = CASE status
-                    WHEN 'pending' THEN 'Server restarted before this tool began.'
+                error = CASE
+                    WHEN status = 'pending' THEN 'Server restarted before this tool began.'
+                    -- MCP names contain '__'; built-in names never do (McpToolNaming).
+                    WHEN position('__' in COALESCE(provider_tool_name, '')) > 0 THEN @mcp_restart
                     ELSE 'Server restarted while this tool was executing.'
                 END,
                 provider_result_content = CASE
                     WHEN provider_turn_id IS NULL THEN provider_result_content
-                    ELSE jsonb_build_object('error', CASE status
-                        WHEN 'pending' THEN 'Server restarted before this tool began.'
+                    ELSE jsonb_build_object('error', CASE
+                        WHEN status = 'pending' THEN 'Server restarted before this tool began.'
+                        WHEN position('__' in COALESCE(provider_tool_name, '')) > 0 THEN @mcp_restart
                         ELSE 'Server restarted while this tool was executing.'
                     END)::text
                 END
@@ -393,6 +397,8 @@ internal sealed class RunWorker(
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("recovery_notice", InterruptedRunRecoveryNotice);
+        command.Parameters.AddWithValue("mcp_restart", "Server restarted while this MCP tool was executing. "
+            + McpToolExecutor.UncertainOutcome(null));
         var changed = new List<(Guid OwnerUserId, Guid ConversationId)>();
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
@@ -447,7 +453,10 @@ internal sealed class RunWorker(
                 LIMIT 1
             )
             UPDATE runs AS r
-            SET status = 'running', started_at = clock_timestamp()
+            SET status = 'running', started_at = clock_timestamp(),
+                -- The run's MCP catalogue (docs/mcp.md#run-snapshot); a recovered or resumed run keeps its own.
+                mcp_tools = COALESCE(r.mcp_tools, harness_mcp_run_tools(r.owner_user_id, r.conversation_id)),
+                mcp_instructions = COALESCE(r.mcp_instructions, harness_mcp_run_instructions(r.owner_user_id, r.conversation_id))
             FROM candidate
             WHERE r.id = candidate.id
             RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,
@@ -559,18 +568,29 @@ internal sealed class RunWorker(
         UserNotificationBroadcaster? notificationBroadcaster = null,
         ToolCallPolicyChain? toolPolicy = null,
         CodingRunHooks? coding = null,
-        LanguageToolService? languageTools = null)
+        LanguageToolService? languageTools = null,
+        McpToolExecutor? mcpTools = null)
     {
+        // The run's MCP tools are fixed at claim (runs.mcp_tools); selection changes apply from the next run.
+        McpRunCatalog mcpCatalog;
+        await using (var mcpConnection = new NpgsqlConnection(connectionString))
+        {
+            await mcpConnection.OpenAsync(cancellationToken);
+            mcpCatalog = await McpRunCatalog.LoadAsync(mcpConnection, null, claim.OwnerUserId, claim.ConversationId, claim.Id,
+                cancellationToken);
+        }
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId,
-            languageTools is null ? null : token => LanguagePackStore.AnyInstalledAsync(connectionString, token));
+            languageTools is null ? null : token => LanguagePackStore.AnyInstalledAsync(connectionString, token), mcpCatalog);
         await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
         {
             goalLedgerObserver = null; // Delegated instructions already define the bounded task.
         }
-        if (providerPromptMetrics is not null && (claim.IsSubagent || cloakTools is not null || coding is not null || languageTools is not null))
+        var dynamicCatalog = claim.IsSubagent || cloakTools is not null || coding is not null || languageTools is not null
+            || mcpCatalog.Tools.Count > 0;
+        if (providerPromptMetrics is not null && dynamicCatalog)
             providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
-        if (providerRuntimeSystemMessage is not null && (claim.IsSubagent || cloakTools is not null || coding is not null || languageTools is not null))
+        if (providerRuntimeSystemMessage is not null && dynamicCatalog)
             providerRuntimeSystemMessage = new ConversationRuntimeSystemMessage(providerRuntimeSystemMessage, () => toolCatalog.Tools);
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -719,7 +739,7 @@ internal sealed class RunWorker(
                 ledgerRefresh,
                 contextTools,
                 conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
-                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools);
+                voiceOutboxWakeSignal, webFetch, toolPolicy, languageTools, mcpTools);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -1270,7 +1290,7 @@ internal sealed class RunWorker(
                 assistantAttachments,
                 contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
                 PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, ToolPolicy: toolPolicy,
-                Coding: contextTools.Coding, LanguageTools: languageTools);
+                Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1474,7 +1494,7 @@ internal sealed class RunWorker(
         SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch,
         ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal, WebFetchService? webFetch, ToolCallPolicyChain? toolPolicy,
-        LanguageToolService? languageTools)
+        LanguageToolService? languageTools, McpToolExecutor? mcpTools)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -1579,7 +1599,7 @@ internal sealed class RunWorker(
             assistantAttachments,
             contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, WebFetch: webFetch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
             PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation,
-            ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools);
+            ToolPolicy: toolPolicy, Coding: contextTools.Coding, LanguageTools: languageTools, Mcp: mcpTools);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -2288,10 +2308,16 @@ internal sealed class RunWorker(
             return new(received, null, null, null, null, null, null,
                 ArgumentError: ToolCallNormalizer.UnknownToolError(providerLabel, call.Name, resolution));
 
-        var schema = ToolCallNormalizer.ForegroundSchema(tool.Name);
+        // MCP tools are admitted against their compiled advertised schema (docs/mcp.md#admission).
+        var schema = tool.Mcp is null ? ToolCallNormalizer.ForegroundSchema(tool.Name) : ToolCallNormalizer.Compile(tool.InputSchema);
         var arguments = ToolCallNormalizer.NormalizeArguments(tool.Name, schema, call.ArgumentsJson);
         var parsed = arguments.Error is null
-            ? ParseKnownToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), providerLabel)
+            ? tool.Mcp is { } mcp
+                ? McpArguments.TryValidate(tool, schema, arguments.ArgumentsJson, out var mcpError)
+                    ? new ParsedToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), null, null, null, null, null, null, Mcp: mcp)
+                    : new ParsedToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), null, null, null, null, null, null,
+                        ArgumentError: mcpError)
+                : ParseKnownToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), providerLabel)
             : null;
         var error = arguments.Error
             ?? (parsed!.ArgumentError is { } parserError
@@ -2882,13 +2908,19 @@ internal sealed class RunWorker(
             Guid? observedExecJobId = null;
             (string Path, bool Directory)? instructionTarget = null;
 
+            // An MCP call's live target supplies the read-only flag Plan mode checks.
+            McpStore.CallTarget? mcpTarget = null;
+            if (call.Mcp is { } mcpBinding)
+                mcpTarget = await (context.Mcp ?? throw new InvalidOperationException(
+                    "MCP tools are unavailable for this run; nothing was sent.")).TargetAsync(context.Claim.OwnerUserId, mcpBinding, cancellationToken);
+
             // Dispatch policies (deny rules) decide before anything executes.
             Func<string, bool>? hiddenPath = null;
             if (context.ToolPolicy is { } policy)
             {
                 var decision = await policy.EvaluateAsync(new(context.Claim.OwnerUserId, context.AgentId,
                     context.Claim.ConversationId, context.Workspace, context.Root.ProjectId, context.Root.Mode),
-                    PolicyOperation(call), cancellationToken);
+                    PolicyOperation(call, mcpTarget), cancellationToken);
                 if (decision.Refusal is { } refusal)
                 {
                     await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
@@ -2903,6 +2935,21 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("Subagents cannot invoke subagent controls or create nested subagents.");
             if (context.Claim.IsSubagent && call.YieldUntil is not null)
                 throw new InvalidOperationException("A subagent cannot schedule its own continuation. Finish the assigned work or return a final summary explaining what is blocked.");
+            if (call.Mcp is { } binding)
+            {
+                var called = await context.Mcp!.ExecuteAsync(new(context.Claim.OwnerUserId, call.ExecutionId, context.Workspace,
+                    binding, call.Call.ArgumentsJson, context.SupportsImageToolResults, context.SupportsAudioToolResults),
+                    mcpTarget, cancellationToken);
+                if (called.Image is not null || called.Audio is not null)
+                    called = await AdmitMediaResultAsync(context, call, called, retainCapture: true, cancellationToken);
+                EnsureProviderToolResultBound(called.Content);
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                    call.ExecutionId, called.Content, called.Success ? "succeeded" : "execution_failed",
+                    called.Success ? null : $"MCP tool {binding.ServerName}/{TextBounds.BoundDiagnostic(binding.ToolName, 100)} failed or has an uncertain outcome; see the tool receipt.",
+                    cancellationToken, mediaPreview: called.MediaPreview);
+                NotifyChanged();
+                return new(called.Content, called.Success, Image: called.Image, Audio: called.Audio);
+            }
             if (call.Cloak is not null)
             {
                 var service = context.CloakTools ?? throw new InvalidOperationException("Cloak tools are unavailable for this conversation.");
@@ -3648,7 +3695,9 @@ internal sealed class RunWorker(
         }
         catch (OperationCanceledException exception)
         {
-            const string cancelled = "Tool execution was cancelled.";
+            var cancelled = call.Mcp is { } cancelledMcp
+                ? "Tool execution was cancelled. " + McpToolExecutor.UncertainOutcome(cancelledMcp.ServerName)
+                : "Tool execution was cancelled.";
             var cleanup = call.MediaViewPath is not null || call.Cloak is not null
                 ? MediaPreparationFailure.ReadCleanup(exception) : null;
             var error = cleanup is null ? cancelled : MediaPreparationFailure.WithCleanup(exception, cancelled);
@@ -3766,7 +3815,7 @@ internal sealed class RunWorker(
     }
 
     /// <summary>What a parsed call would run or touch, for dispatch policies.</summary>
-    private static ToolPolicyOperation PolicyOperation(ParsedToolCall call)
+    private static ToolPolicyOperation PolicyOperation(ParsedToolCall call, McpStore.CallTarget? mcpTarget = null)
     {
         var paths = new List<ToolPathAccess>();
         if (call.ReadFile is not null) paths.Add(new(call.ReadFile.Path, PathAccess.Read));
@@ -3780,7 +3829,8 @@ internal sealed class RunWorker(
         if (call.MediaViewPath is not null) paths.Add(new(call.MediaViewPath, PathAccess.Read));
         // Interactive input after the start command is keystrokes, not analysable shell text.
         var shell = call.Command ?? (call.Interactive is { Action: "start" } ? call.Interactive.Command : null);
-        return new(call.Call.Name, shell, paths);
+        return new(call.Call.Name, shell, paths,
+            call.Mcp is { } mcp ? new McpToolPolicyFacts(mcp.ServerName, mcp.ToolName, mcpTarget?.ReadOnly ?? false) : null);
     }
 
     private static string CronListProviderContent(
@@ -4072,6 +4122,8 @@ internal sealed class RunWorker(
         if (continuationId is not null)
         {
             var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, claim.ConversationId, cancellationToken);
+            var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, claim.OwnerUserId,
+                claim.ConversationId, claim.Id, cancellationToken);
             await using var command = new NpgsqlCommand("""
             SELECT scope.provider_continuation_id, a.system_prompt
             FROM runs r
@@ -4096,7 +4148,7 @@ internal sealed class RunWorker(
                     "Provider continuation ID did not match the conversation's durable state.");
             if (!string.Equals(
                     HarnessTranscript.WithCompactionAwareness(
-                        CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay)),
+                        CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions)),
                     expectedSystemPrompt,
                     StringComparison.Ordinal))
                 throw new InvalidOperationException(
@@ -4707,14 +4759,16 @@ internal sealed class RunWorker(
             UPDATE tool_executions
             SET status = 'execution_failed',
                 completed_at = GREATEST(clock_timestamp(), COALESCE(started_at, requested_at)),
-                error = CASE status
-                    WHEN 'pending' THEN 'Run failed before this tool began.'
+                error = CASE
+                    WHEN status = 'pending' THEN 'Run failed before this tool began.'
+                    WHEN position('__' in COALESCE(provider_tool_name, '')) > 0 THEN @mcp_failed
                     ELSE 'Run failed while this tool was executing.'
                 END,
                 provider_result_content = CASE
                     WHEN provider_turn_id IS NULL THEN provider_result_content
-                    ELSE jsonb_build_object('error', CASE status
-                        WHEN 'pending' THEN 'Run failed before this tool began.'
+                    ELSE jsonb_build_object('error', CASE
+                        WHEN status = 'pending' THEN 'Run failed before this tool began.'
+                        WHEN position('__' in COALESCE(provider_tool_name, '')) > 0 THEN @mcp_failed
                         ELSE 'Run failed while this tool was executing.'
                     END)::text
                 END
@@ -4762,6 +4816,8 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("error", Bound(error, MaxErrorLength));
         command.Parameters.AddWithValue("resume", resumeAfterInterruption);
         command.Parameters.AddWithValue("recovery_notice", InterruptedRunRecoveryNotice);
+        command.Parameters.AddWithValue("mcp_failed", "Run failed while this MCP tool was executing. "
+            + McpToolExecutor.UncertainOutcome(null));
         Guid? ownerUserId = null;
         Guid? conversationId = null;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -4895,6 +4951,8 @@ internal sealed class RunWorker(
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         var codingOverlay = await CodingOverlay.LoadAsync(connection, null, claim.ConversationId, cancellationToken);
+        var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, null, claim.OwnerUserId, claim.ConversationId,
+            claim.Id, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
@@ -4908,7 +4966,7 @@ internal sealed class RunWorker(
         }
 
         var agentId = reader.GetGuid(0);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay);
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);
@@ -6211,7 +6269,8 @@ internal sealed class RunWorker(
         ToolCallCorrection? Correction = null,
         GitTools.Arguments? Git = null,
         LanguageTools.DiagnosticsArguments? Diagnostics = null,
-        LanguageTools.NavigateArguments? Navigate = null);
+        LanguageTools.NavigateArguments? Navigate = null,
+        McpToolBinding? Mcp = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
@@ -6259,7 +6318,8 @@ internal sealed class RunWorker(
         bool NativeContinuation = false,
         ToolCallPolicyChain? ToolPolicy = null,
         CodingRunSession? Coding = null,
-        LanguageToolService? LanguageTools = null)
+        LanguageToolService? LanguageTools = null,
+        McpToolExecutor? Mcp = null)
     {
         internal string Workspace => Root.ServerPath;
     }

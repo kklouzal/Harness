@@ -18,7 +18,11 @@ internal sealed record ToolPathAccess(string Path, PathAccess Access);
 
 /// <summary>What an accepted tool call would do, described for policies before it executes.</summary>
 /// <param name="ShellCommand">Shell text the call runs: <c>exec</c> commands and <c>exec_interactive</c> start commands.</param>
-internal sealed record ToolPolicyOperation(string ToolName, string? ShellCommand, IReadOnlyList<ToolPathAccess> Paths);
+internal sealed record ToolPolicyOperation(string ToolName, string? ShellCommand, IReadOnlyList<ToolPathAccess> Paths,
+    McpToolPolicyFacts? Mcp = null);
+
+/// <summary>An MCP call's identity and its owner-set read-only flag (docs/mcp.md#policies).</summary>
+internal sealed record McpToolPolicyFacts(string ServerName, string ToolName, bool ReadOnly);
 
 /// <summary>A refused call: <paramref name="Error"/> is the bounded audit error, <paramref name="Content"/> the model-facing receipt.</summary>
 internal sealed record ToolPolicyRefusal(string Policy, string Error, string Content);

@@ -1,0 +1,53 @@
+using System.Security.Cryptography;
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed partial class SubagentStoreTests
+{
+    // A child created through the real delegation path gets no selection rows of its own, even with
+    // defaults on; it resolves to its parent's selection, read-only, and its runs snapshot that.
+    [PostgreSqlFact]
+    public async Task SubagentChildrenUseTheParentsMcpSelectionReadOnly()
+    {
+        await WithStore(async f =>
+        {
+            var owner = f.Parent.OwnerUserId;
+            var store = new McpStore(PostgresTestSupport.Configuration(f.ConnectionString, "unused", "unused"),
+                new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
+            var server = await store.CreateServerAsync(owner, new("ref", "https://mcp.example/mcp", null, null, null, null, true,
+                null, null, null, null), f.Token);
+            var id = server.Config.Id;
+            await store.ReconcileToolsAsync(owner, id, server.Config.Revision, [new McpAdvertisedTool("echo", null, "Echo.",
+                JsonSerializer.SerializeToElement(new { type = "object", properties = new { text = new { type = "string" } } }), null, null)], f.Token);
+            await store.UpdateToolAsync(owner, id, "echo", true, null, f.Token);
+            // The parent predates the server; give it a selection directly (its run is active).
+            await f.Execute("""
+                INSERT INTO mcp_conversation_servers(conversation_id, owner_user_id, server_id, enabled) VALUES(@conversation, @owner, @server, TRUE);
+                INSERT INTO mcp_conversation_tools(conversation_id, owner_user_id, server_id, tool_name, enabled)
+                    VALUES(@conversation, @owner, @server, 'echo', TRUE);
+                """, ("server", id));
+
+            var child = await f.Create();
+            Assert.Equal(0L, await f.Scalar("""
+                SELECT (SELECT count(*) FROM mcp_conversation_servers WHERE conversation_id=@child)
+                     + (SELECT count(*) FROM mcp_conversation_tools WHERE conversation_id=@child)
+                """, ("child", child.Conversation)));
+            var selections = new McpSelectionStore(store);
+            var view = (await selections.GetAsync(owner, child.Conversation, _ => (McpStatus.Unknown, null), f.Token))!;
+            Assert.True(view.ReadOnly);
+            Assert.Equal(f.Parent.ConversationId, view.InheritedFrom);
+            var entry = Assert.Single(view.Servers);
+            Assert.True(entry.Enabled);
+            Assert.True(Assert.Single(entry.Tools).Enabled);
+            Assert.Equal("inherited_selection", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(owner,
+                child.Conversation, [new(id, false, null)], _ => (McpStatus.Unknown, null), f.Token))).Code);
+            // The parent is locked while it or its child has work.
+            Assert.Equal("conversation_busy", (await Assert.ThrowsAsync<McpException>(() => selections.UpdateAsync(owner,
+                f.Parent.ConversationId, [new(id, false, null)], _ => (McpStatus.Unknown, null), f.Token))).Code);
+            var snapshot = (string)(await f.Scalar("SELECT harness_mcp_run_tools(@owner, @child)::text", ("child", child.Conversation)))!;
+            Assert.Equal("ref__echo", JsonDocument.Parse(snapshot).RootElement[0].GetProperty("harness_name").GetString());
+        });
+    }
+}

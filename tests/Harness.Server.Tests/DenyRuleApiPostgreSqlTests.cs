@@ -104,7 +104,7 @@ public sealed class DenyRuleApiPostgreSqlTests
                          (new { scope = "global", kind = "network", effect = "deny", pattern = "example.com" }, "reserved"),
                          (new { scope = "global", kind = "shell", effect = "deny", pattern = "git [push" }, "unterminated"),
                          (new { scope = "global", kind = "path", effect = "deny", pattern = ".env" }, "access"),
-                         (new { scope = "global", kind = "tool", effect = "deny", pattern = "rm" }, "not a Harness tool"),
+                         (new { scope = "global", kind = "tool", effect = "deny", pattern = "rm" }, "is neither"),
                          (new { scope = "agent", kind = "tool", effect = "deny", pattern = "exec" }, "agentId"),
                          (new { scope = "project", kind = "tool", effect = "deny", pattern = "exec" }, "projectId"),
                          (new { scope = "global", agentId, kind = "tool", effect = "deny", pattern = "exec" }, "neither"),

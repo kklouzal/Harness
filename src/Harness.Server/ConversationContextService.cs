@@ -76,7 +76,7 @@ internal sealed class ConversationContextService(
                 "The selected provider does not expose exact prompt counting.");
         }
         var effectiveTools = await ConversationToolCatalog.ResolveAsync(loaded.IsSubagent, configuration.GetConnectionString("Postgres")!,
-            ownerUserId, conversationId, cancellationToken);
+            ownerUserId, conversationId, cancellationToken, resumeRunId);
         var capability = ProviderResultContract.Validate(
             await adapter!.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
         if (capability.ContextMaximum is not int contextMaximum)
@@ -216,6 +216,8 @@ internal sealed class ConversationContextService(
         if (await selectScope.ExecuteScalarAsync(cancellationToken) is not Guid scopeId)
             return null;
         var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
+        var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, ownerUserId, conversationId,
+            resumeRunId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -231,7 +233,7 @@ internal sealed class ConversationContextService(
         }
 
         var isSubagent = reader.GetBoolean(27);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay);
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
         GoalLedgerProjection? goalLedger = null;

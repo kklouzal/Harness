@@ -272,6 +272,27 @@ The `conversation-state` SSE snapshot of a coding conversation adds `coding: { p
 
 Rule semantics, defaults and `.harness/rules` are described in [Execution](execution.md#deny-rules).
 
+### MCP servers
+
+Owner-scoped; behavior in [MCP servers](mcp.md). Bodies are strict JSON objects (64 KiB); unknown fields are refused. Errors are `400 {error, field}` (`field` is the dotted request path at fault, such as `credential.token` or `servers[0].serverId`, or null), `404 {error}`, `409 {error}` (revision conflicts, name conflicts, a changed pending definition, a locked selection) or `503 {error}` (credential storage unavailable).
+
+A **server** is `{id, name, url, transport (auto|streamable_http|sse), authKind (none|headers|bearer|oauth), credential {configured, headerNames}, allowPrivateNetwork, trustAnnotations, defaultEnabled, connectTimeoutSeconds, callTimeoutSeconds, resultModelBytes, status (connected|connecting|failed|sign_in_required|disabled|null), lastError, lastCheckedAt, protocolEra, serverInfo {name, version, title?}|null, instructions, revision, createdAt, updatedAt}`; `headerNames` is filled only for a stored headers credential and `status` is null before first contact (`disabled` is reserved). A **tool** is `{name, harnessName, title, description, inputSchema, outputSchema, annotations, definitionSha256, pendingDefinition {title, description, inputSchema, outputSchema, annotations}|null, pendingSha256, defaultEnabled, readOnly, schemaError, tokenEstimate, firstSeenAt, lastSeenAt, removedAt}`; the definition fields are the pinned definition as the server advertised it, `harnessName`, `schemaError` and `tokenEstimate` describe what Harness advertises from it.
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/mcp/servers` | — | `{servers}` ordered by name. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `POST /api/mcp/servers` | `{name, url, transport?, authKind?, allowPrivateNetwork?, trustAnnotations?, defaultEnabled?, connectTimeoutSeconds?, callTimeoutSeconds?, resultModelBytes?, credential?: {action: "replace", token? \| headers?}}` | `201` server. `409` for a used name; at most 64 servers. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `GET /api/mcp/servers/{id}` | — | The server. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `PUT /api/mcp/servers/{id}` | The same fields (omitted ones unchanged; `name` cannot change), required `expectedRevision` and `credential: {action: keep\|replace\|remove, token?, headers?}` | The server, its revision incremented; the open connection is closed. `none`/`oauth` remove a stored credential. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `DELETE /api/mcp/servers/{id}` | `expectedRevision?` (query) | `204`; `409` for a stale revision. Its tools, selections and credentials are deleted. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `POST /api/mcp/servers/{id}/test` | `{expectedRevision}` | Connects now (ignoring backoff and the failed state), lists and reconciles the tools; `{server, tools}` with the resulting status, also when the connection fails. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `POST /api/mcp/servers/{id}/refresh` | `{expectedRevision}` | Re-lists the tools: new tools are pinned (off by default), changed definitions become pending, missing tools get `removedAt`. `{server, tools}`. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `GET /api/mcp/servers/{id}/tools` | — | `{tools}`, removed tools included. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `PUT /api/mcp/servers/{id}/tools/{name}` | `{defaultEnabled?, readOnly?}` (name URL-encoded) | The tool. Defaults apply to conversations created later. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `POST /api/mcp/servers/{id}/tools/{name}/approve` | `{pendingSha256}` | Pins the reviewed pending definition; `409` when there is none or it changed since review. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `GET /api/conversations/{id}/mcp` | — | `{readOnly, servers [{serverId, name, status, lastError, enabled, tools [{name, harnessName, title, description, enabled, readOnly, tokenEstimate, pending, unavailableReason}]}], totals {enabledTools, tokenEstimate}}`. `totals` count a tool when its server is on, it is on and `unavailableReason` is null. A subagent child shows its parent's selection with `readOnly: true`. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+| `PUT /api/conversations/{id}/mcp` | `{servers: [{serverId, enabled?, tools?: [{name, enabled}]}]}` (changes only) | The same view. `409` while the conversation or a subagent child using its selection has queued or running work, and for a subagent child; at most 256 tools on. | [handler](../src/Harness.Server/McpEndpoints.cs) |
+
 ### Schedules and background jobs
 
 | Method and path | Input | Behavior | Source |

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Npgsql;
 
 internal sealed record CloakToolArguments(
     Guid? BindingId = null,
@@ -177,10 +178,14 @@ internal static class CloakTools
 }
 
 // A boundary snapshot of the actual conversation's binding. Children use their
-// own conversation ID; a parent's channel is never inherited implicitly.
+// own conversation ID; a parent's channel is never inherited implicitly. The run's
+// MCP tools (its claim-time snapshot, docs/mcp.md) follow the built-in tools.
 internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService? cloak,
-    Guid ownerUserId, Guid conversationId, Func<CancellationToken, Task<bool>>? languagePacksInstalled = null)
+    Guid ownerUserId, Guid conversationId, Func<CancellationToken, Task<bool>>? languagePacksInstalled = null,
+    McpRunCatalog? mcp = null)
 {
+    private readonly McpRunCatalog mcp = mcp ?? McpRunCatalog.Empty;
+
     internal IReadOnlyList<HarnessToolDefinition> Tools { get; private set; } = HarnessToolCatalog.ForConversation(isSubagent, false);
 
     // Set once the run resolved a coding worktree root (it does not change during a run).
@@ -190,21 +195,33 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
     {
         var bound = cloak is not null && await cloak.IsBoundAsync(ownerUserId, conversationId, cancellationToken);
         var language = languagePacksInstalled is not null && await languagePacksInstalled(cancellationToken);
-        var next = HarnessToolCatalog.ForConversation(isSubagent, bound, Coding, language);
-        var changed = !ReferenceEquals(Tools, next);
-        Tools = next;
+        var next = WithMcp(HarnessToolCatalog.ForConversation(isSubagent, bound, Coding, language), mcp);
+        var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
+        if (changed) Tools = next;
         return changed;
     }
 
+    internal static IReadOnlyList<HarnessToolDefinition> WithMcp(IReadOnlyList<HarnessToolDefinition> tools, McpRunCatalog mcp) =>
+        mcp.Tools.Count == 0 ? tools : Array.AsReadOnly(tools.Concat(mcp.Tools).ToArray());
+
     // Counting has no transport lifecycle dependency. Use the execution
     // service's authoritative database predicate without constructing a channel
-    // runtime (whose outbox itself needs context counting).
+    // runtime (whose outbox itself needs context counting). MCP tools come from
+    // runId's snapshot, or the conversation's latest claimed run.
     internal static async Task<IReadOnlyList<HarnessToolDefinition>> ResolveAsync(bool isSubagent, string connectionString,
-        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
-        HarnessToolCatalog.ForConversation(isSubagent,
+        Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken, Guid? runId = null)
+    {
+        McpRunCatalog mcp;
+        await using (var connection = new NpgsqlConnection(connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            mcp = await McpRunCatalog.LoadAsync(connection, null, ownerUserId, conversationId, runId, cancellationToken);
+        }
+        return WithMcp(HarnessToolCatalog.ForConversation(isSubagent,
             (await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken)).Count > 0,
             await CodingStore.IsCodingConversationAsync(connectionString, conversationId, cancellationToken),
-            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken));
+            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken)), mcp);
+    }
 }
 
 internal sealed class ConversationRuntimeSystemMessage(IProviderRuntimeSystemMessageCapability inner,

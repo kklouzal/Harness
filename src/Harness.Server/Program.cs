@@ -270,13 +270,21 @@ builder.Services.AddHostedService<ExecJobWorker>();
 // GitHub upstream and pull requests. The projects module replaces the directory default.
 builder.Services.AddSingleton<IUpstreamProjectDirectory, CodingUpstreamDirectory>();
 builder.Services.AddSingleton(UpstreamEndpoints.GitHub);
-builder.Services.AddSingleton<UpstreamCredentialProtector>();
+builder.Services.AddSingleton<CredentialProtector>();
+builder.Services.AddSingleton(sp => new UpstreamCredentialProtector(sp.GetRequiredService<CredentialProtector>()));
 builder.Services.AddSingleton<UpstreamStore>();
 builder.Services.AddSingleton<UpstreamGitRunner>();
 builder.Services.AddSingleton<GitHubClient>();
 builder.Services.AddSingleton<UpstreamWakeSignal>();
 builder.Services.AddSingleton<UpstreamService>();
 builder.Services.AddSingleton<ICommandModule, UpstreamCommands>();
+// MCP client (docs/mcp.md): remote servers only, connections held by this process.
+builder.Services.AddSingleton<McpStore>();
+builder.Services.AddSingleton<McpSelectionStore>();
+builder.Services.AddSingleton<IMcpClientFactory>(_ => new McpSdkClientFactory(McpHttp.AddressPolicy.Production));
+builder.Services.AddSingleton<McpConnectionManager>();
+builder.Services.AddSingleton<McpToolExecutor>();
+builder.Services.AddSingleton<ICommandModule, McpCommands>();
 builder.Services.AddHostedService<UpstreamWorker>();
 
 var app = builder.Build();
@@ -563,6 +571,7 @@ app.MapChannelManagement();
 app.MapUserNotifications();
 app.MapHttpsAutomation();
 app.MapLanguagePacks();
+app.MapMcp();
 
 await app.RunAsync();
 

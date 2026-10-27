@@ -77,9 +77,9 @@ internal static class CompactionPublicationGuard
 
     // Database-only configuration fence. Name/order/timestamps/transport timing
     // are excluded: they are not part of the counted prompt or summary policy.
-    internal static async Task<(string Fingerprint, bool CloakBound, bool LanguageTools)> ConfigurationAsync(string connectionString,
-        Guid owner, Guid conversation, Guid contextProvider, CancellationToken token,
-        NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null)
+    internal static async Task<(string Fingerprint, bool CloakBound, bool LanguageTools, McpRunCatalog Mcp)> ConfigurationAsync(
+        string connectionString, Guid owner, Guid conversation, Guid contextProvider, CancellationToken token,
+        NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null, Guid? runId = null)
     {
         await using var owned = existing is null ? new NpgsqlConnection(connectionString) : null;
         var connection = existing ?? owned!;
@@ -123,8 +123,11 @@ internal static class CompactionPublicationGuard
         parts.Add(JsonSerializer.Serialize(bindings));
         var languageTools = await LanguagePackStore.AnyInstalledAsync(connectionString, token, connection, current);
         if (languageTools) parts.Add("language-tools"); // Unchanged fingerprints while no pack is installed.
+        // The run snapshot's MCP tools and instructions; unchanged fingerprints without MCP.
+        var mcp = await McpRunCatalog.LoadAsync(connection, current, owner, conversation, runId, token);
+        if (mcp.Fingerprint is { } mcpFingerprint) parts.Add("mcp:" + mcpFingerprint);
         if (snapshot is not null) await snapshot.CommitAsync(token);
-        return (Hash(parts), bindings.Count > 0, languageTools);
+        return (Hash(parts), bindings.Count > 0, languageTools, mcp);
     }
 
     private static string Hash<T>(T value) => Convert.ToHexString(
