@@ -26,6 +26,7 @@ import {
   type McpSelectionDraft,
 } from './mcp.ts'
 import { conversationSelectionLockedNote } from './providerSelection.ts'
+import { McpOAuthCallbackDialog, McpSignInWaiting, useMcpHeaderSignIn } from './McpOAuthSignIn.tsx'
 
 type Loaded = { conversationId: string; selection: McpConversationSelection | null; loading: boolean; error: string | null }
 
@@ -77,23 +78,27 @@ export function McpConversationControl({ conversationId, locked, subagent, refre
 
   const selection = current.selection
   const attention = selection?.servers.some(mcpServerNeedsAttention) ?? false
+  // Sign-in is the one attention state the user can fix from here, so the control names it.
+  const signIn = selection?.servers.some(server => server.enabled && server.status === 'sign_in_required') ?? false
   const summary = selection ? mcpHeaderSummary(selection) : current.error ? 'Unavailable' : 'Loading…'
   return <>
     <button aria-haspopup="dialog" className="conversation-mcp-button" data-attention={attention ? 'true' : undefined}
-      onClick={() => { setOpen(true); setOpenings(count => count + 1) }} title={attention ? 'An enabled MCP server needs attention' : undefined} type="button">
+      onClick={() => { setOpen(true); setOpenings(count => count + 1) }} type="button"
+      title={signIn ? 'An enabled MCP server needs sign-in' : attention ? 'An enabled MCP server needs attention' : undefined}>
       <span className="conversation-mcp-label">MCP</span>{' '}
       <span className="conversation-mcp-value">{summary}</span>
-      {attention && <span className="visually-hidden">, an enabled server needs attention</span>}
+      {signIn && <span className="conversation-mcp-signin"> · Sign-in required</span>}
+      {attention && !signIn && <span className="visually-hidden">, an enabled server needs attention</span>}
     </button>
     {open && <McpSelectionDialog conversationId={conversationId} loaded={current} locked={locked} onAdopt={next => {
       // A saved selection supersedes any read still in flight.
       generation.current += 1
       setLoaded({ conversationId, selection: next, loading: false, error: null })
-    }} onClose={() => setOpen(false)} request={request} subagent={subagent} />}
+    }} onClose={() => setOpen(false)} onRefresh={() => setOpenings(count => count + 1)} request={request} subagent={subagent} />}
   </>
 }
 
-function McpSelectionDialog({ conversationId, loaded, locked, subagent, request, onAdopt, onClose }: {
+function McpSelectionDialog({ conversationId, loaded, locked, subagent, request, onAdopt, onClose, onRefresh }: {
   conversationId: string
   loaded: Loaded
   locked: boolean
@@ -101,6 +106,8 @@ function McpSelectionDialog({ conversationId, loaded, locked, subagent, request,
   request: typeof api
   onAdopt: (selection: McpConversationSelection) => void
   onClose: () => void
+  /** Re-reads the selection (a sign-in finished). */
+  onRefresh: () => void
 }) {
   const selection = loaded.selection
   const [draft, setDraft] = useState<McpSelectionDraft>({})
@@ -114,7 +121,7 @@ function McpSelectionDialog({ conversationId, loaded, locked, subagent, request,
     lifetime.current = controller
     return () => controller.abort()
   }, [])
-  // The first read starts the draft; a later read (an /mcp reply elsewhere) replaces an unchanged draft only.
+  // The first read starts the draft; a later read (an /mcp reply elsewhere or a finished sign-in) replaces an unchanged draft only.
   if (selection !== null && selection !== base && (base === null || mcpSelectionChanges(base, draft) === null)) {
     setBase(selection); setDraft(mcpSelectionDraft(selection))
     if (base === null && selection.servers.length === 1) setExpanded(new Set([selection.servers[0]!.serverId]))
@@ -124,6 +131,9 @@ function McpSelectionDialog({ conversationId, loaded, locked, subagent, request,
   const editable = !readOnly && !locked && !saving
   const changes = view ? mcpSelectionChanges(view, draft) : null
   const totals = view ? mcpSelectionTotals(draft, view) : null
+  // Signing in changes the registry, not this conversation's selection, so it is offered even while the selection is locked.
+  const signIn = useMcpHeaderSignIn(request, onRefresh)
+  const waiting = signIn.state?.phase === 'waiting' ? signIn.state : null
 
   async function save() {
     const signal = lifetime.current?.signal
@@ -167,23 +177,34 @@ function McpSelectionDialog({ conversationId, loaded, locked, subagent, request,
       appears here for every conversation.</p>}
     {view && view.servers.length > 0 && <ul className="mcp-panel-servers" aria-label="MCP servers">
       {view.servers.map(server => <McpPanelServer disabled={!editable} draft={draft} expanded={expanded.has(server.serverId)} key={server.serverId}
-        onChange={setDraft} onToggle={() => toggleExpanded(server.serverId)} server={server} />)}
+        onChange={setDraft} onToggle={() => toggleExpanded(server.serverId)} server={server} signIn={signIn.state?.serverId === server.serverId ? signIn.state : null}
+        signInBusy={signIn.state?.phase === 'starting' || signIn.state?.phase === 'waiting'} onSignIn={() => void signIn.start(server.serverId)}
+        onPaste={() => signIn.setPasting(true)} />)}
     </ul>}
+    {waiting && signIn.pasting && <McpOAuthCallbackDialog onClose={() => signIn.setPasting(false)} onCompleted={signIn.finish} request={request}
+      server={waiting.server} />}
   </Dialog>
 }
 
-function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle }: {
+function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle, signIn, signInBusy, onSignIn, onPaste }: {
   server: McpConversationServer
   draft: McpSelectionDraft
   disabled: boolean
   expanded: boolean
   onChange: (draft: McpSelectionDraft) => void
   onToggle: () => void
+  /** This server's sign-in from the header, when one was started here. */
+  signIn: ReturnType<typeof useMcpHeaderSignIn>['state']
+  /** A sign-in (of any server) is starting or waiting. */
+  signInBusy: boolean
+  onSignIn: () => void
+  onPaste: () => void
 }) {
   const id = useId()
   const enabled = mcpDraftServerEnabled(draft, server)
   const totals = mcpServerTotals(draft, server)
-  const attention = enabled && (server.status === 'failed' || server.status === 'sign_in_required')
+  const attention = enabled && server.status === 'failed'
+  const signInRequired = server.status === 'sign_in_required'
   return <li className={`mcp-panel-server${enabled ? '' : ' off'}`} aria-labelledby={`${id}-name`}>
     <div className="mcp-panel-server-heading">
       <label className="checkbox-label mcp-server-switch">
@@ -198,8 +219,16 @@ function McpPanelServer({ server, draft, disabled, expanded, onChange, onToggle 
       <button aria-controls={`${id}-tools`} aria-expanded={expanded} aria-label={`${expanded ? 'Hide' : 'Show'} ${server.name} tools`}
         className="secondary-button mcp-expand" onClick={onToggle} type="button">{expanded ? 'Hide tools' : 'Tools'}</button>
     </div>
-    {attention && <p className="mcp-panel-warning">{server.status === 'failed' ? `The server is failing${server.lastError ? `: ${server.lastError}` : '.'}`
-      : 'The server needs sign-in.'} Its tools cannot be called until it is reachable.</p>}
+    {attention && <p className="mcp-panel-warning">The server is failing{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until it is reachable.</p>}
+    {(signInRequired || signIn !== null) && <div className="mcp-panel-signin">
+      {signInRequired && signIn?.phase !== 'waiting' && <>
+        <p className="mcp-panel-warning">Sign-in required{server.lastError ? `: ${server.lastError}` : '.'} Its tools cannot be called until you sign in.</p>
+        <button className="secondary-button" disabled={signInBusy} type="button" aria-label={`Sign in to ${server.name}`} onClick={onSignIn}>
+          {signIn?.phase === 'starting' ? 'Starting sign-in…' : 'Sign in'}</button>
+      </>}
+      {signIn?.phase === 'waiting' && <McpSignInWaiting disabled={false} flow={signIn.flow} onPaste={onPaste} server={signIn.server} />}
+      {signIn?.phase === 'done' && <p className={signIn.tone === 'success' ? 'workspace-success' : 'error'} role={signIn.tone === 'success' ? 'status' : 'alert'}>{signIn.text}</p>}
+    </div>}
     <div hidden={!expanded} id={`${id}-tools`}>
       {server.tools.length === 0 ? <p className="muted mcp-panel-empty">This server lists no tools yet. Test it in Settings → MCP servers.</p> : <>
         <div className="mcp-panel-shortcuts" role="group" aria-label={`${server.name} shortcuts`}>

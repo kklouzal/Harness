@@ -121,6 +121,8 @@ import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest,
 import { SegmentedControl, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
+import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
+import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 import type {
   Agent,
   Attachment,
@@ -190,6 +192,7 @@ const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 const EMPTY_ATTACHMENTS: Attachment[] = []
 const EMPTY_VIOLATIONS: InvariantViolation[] = []
 const EMPTY_SUBAGENTS: Subagent[] = []
+const EMPTY_MCP_ELICITATIONS: McpElicitation[] = []
 const ChatRuntimeInspector = memo(RuntimeInspector)
 // Coding mode's views are one lazily loaded chunk (CodingViews.tsx).
 const codingViews = () => import('./CodingViews.tsx')
@@ -361,6 +364,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [goalLedger, setGoalLedger] = useState<ConversationGoalLedger | null>(null)
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
+  // MCP tool progress (events) and pending elicitations (snapshots) of the shown conversation; rows read them per tool.
+  const [mcpLive] = useState(createMcpLiveStore)
+  const [mcpElicitations, setMcpElicitations] = useState<{ conversationId: string; value: McpElicitation[] } | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [expandReasoningBlocks, setExpandReasoningBlocks] = useState(false)
@@ -773,6 +779,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     },
     retainedQuestionRowKey,
   )
+  const shownMcpElicitations = mcpElicitations !== null && mcpElicitations.conversationId === selectedConversationId && shownSubagent === null
+    ? mcpElicitations.value : EMPTY_MCP_ELICITATIONS
+  const mcpHostedTools = useMemo(() => hostedToolExecutionIds(chatHistory.rows), [chatHistory.rows])
+  // One commit places each request beside its tool call or at the end of the live tail.
+  useLayoutEffect(() => {
+    mcpLive.setElicitations(selectedConversationId, shownMcpElicitations, mcpHostedTools)
+  }, [mcpHostedTools, mcpLive, selectedConversationId, shownMcpElicitations])
   const forceMessagesScrollToBottom = chatHistory.forceBottom
 
   const tryAcquireConversationMutation = (conversationId: string) => {
@@ -910,6 +923,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setGoalLedger(null)
     setToolCallStarts([])
     setProviderProgress(null)
+    mcpLive.clearProgress()
+    setMcpElicitations(null)
     setExecJobs([])
     setInteractiveSessions([])
     setExecJobsConversationId(null)
@@ -1017,6 +1032,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setExecJobsConversationId(conversationId)
       setCodingSnapshot(snapshot.coding ? { conversationId, value: decodeCodingSnapshot(snapshot.coding) } : null)
       setSubagentSnapshot(snapshot.subagents ? { conversationId, value: snapshot.subagents } : null)
+      setMcpElicitations(snapshot.mcpElicitations ? { conversationId, value: snapshot.mcpElicitations } : null)
+      mcpLive.retainProgress(snapshot.toolExecutions, snapshot.runs)
       setSettledConversationId(conversationId)
       if (membershipNeedsRead) requestHistoryReconciliation()
     }
@@ -1149,6 +1166,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       // ordered, so the most recently received valid report is authoritative.
       setProviderProgress(parsed)
     }
+    const consumeToolProgress = (event: Event) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse((event as MessageEvent).data)
+      } catch {
+        return
+      }
+      if (!isCurrentLifecycle() || !isMcpToolProgress(parsed, conversationId)) return
+      mcpLive.applyProgress(parsed)
+    }
 
     const openEvents = () => { stopEvents = openReconnectingEventSource(
       // Older succeeded tool rows arrive with output sizes; their output is read on demand.
@@ -1185,6 +1212,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           consumeDelta(event as MessageEvent, true))
         events.addEventListener('tool-call-started', consumeToolCallStart)
         events.addEventListener('provider-progress', consumeProviderProgress)
+        events.addEventListener('tool-progress', consumeToolProgress)
       },
       () => {
         liveConnected = true
@@ -1196,6 +1224,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         if (isCurrentLifecycle()) {
           setToolCallStarts([])
           setProviderProgress(null)
+          mcpLive.clearProgress()
         }
       },
       () => {
@@ -1667,7 +1696,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
         setSelectedConversationId(adjacentConversationId)
         setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([])
-        setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null)
+        setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null); mcpLive.clearProgress(); setMcpElicitations(null)
       }
     } catch (reason) {
       if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)
@@ -2735,6 +2764,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setGoalLedger(null)
     setToolCallStarts([])
     setProviderProgress(null)
+    mcpLive.clearProgress()
+    setMcpElicitations(null)
     setExecJobs([])
     setInteractiveSessions([])
     setExecJobsConversationId(null)
@@ -3150,7 +3181,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
           expandReasoningBlocks={expandReasoningBlocks} key={shownSubagent.conversationId} />
-        : <div
+        : <McpLiveContext.Provider value={mcpLive}><div
           className="messages"
           onScroll={chatHistory.onScroll}
           onWheel={chatHistory.onWheel}
@@ -3208,7 +3239,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               toolCallStarts={visibleToolCallStarts}
             />
           </div>
-        </div>}
+        </div></McpLiveContext.Provider>}
         {!shownSubagent && <>
         {selectedConversation && !currentExecutionScopes && !currentExecutionScopeRead?.error && <p role="status">Loading conversation contexts…</p>}
         {selectedConversation && currentExecutionScopeRead?.error && <p role="status">

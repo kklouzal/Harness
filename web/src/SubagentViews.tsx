@@ -28,6 +28,8 @@ import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutp
 import { hasRunDiagnostic } from './transcript.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { useChatHistory } from './useChatHistory.ts'
+import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
+import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 
 type ListEntry = { key: string; title: string; status: MainStatus; rate: number | null; main: boolean }
 
@@ -134,6 +136,7 @@ const emptyChild: ChildState = { messages: [], reasoningMessages: [], runs: [], 
 const NO_IDS: ReadonlySet<string> = new Set()
 const answerNothing = () => false
 const ignore = () => {}
+const NO_ELICITATIONS: McpElicitation[] = []
 
 /**
  * A child conversation's transcript and live tail, as the main view renders them, without its controls. Its live
@@ -161,10 +164,14 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   const [view, setView] = useState<{ loading: boolean; problem: string | null }>({ loading: true, problem: null })
   const [attempt, setAttempt] = useState(0)
+  // The child's own MCP activity: its tool calls' progress and the requests for input they make (answered here).
+  const [mcpLive] = useState(createMcpLiveStore)
+  const [mcpElicitations, setMcpElicitations] = useState<McpElicitation[]>(NO_ELICITATIONS)
 
   useEffect(() => {
     setChild(emptyChild)
     setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null)
+    mcpLive.clearProgress(); setMcpElicitations(NO_ELICITATIONS)
     setView({ loading: true, problem: null })
     const controller = new AbortController()
     const reasoning = createContentLoader({
@@ -250,6 +257,8 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
           setToolCallStarts(current => reconcileToolCallStarts(current, snapshot.toolExecutions, snapshot.runs))
           setProviderProgress(current => current && snapshot.runs.some(run => run.id === current.runId
             && (run.status === 'queued' || run.status === 'running')) ? current : null)
+          setMcpElicitations(snapshot.mcpElicitations ?? NO_ELICITATIONS)
+          mcpLive.retainProgress(snapshot.toolExecutions, snapshot.runs)
           const first = !receivedSnapshot
           receivedSnapshot = true
           if (snapshot.coverage?.historyComplete === false && first || membershipChanged) void readHistory()
@@ -278,9 +287,14 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
           if (parsed.reset) setProviderProgress(current => current?.runId === parsed.runId ? null : current)
           else setProviderProgress(parsed)
         })
+        events.addEventListener('tool-progress', (event) => {
+          const parsed = parse(event)
+          if (stopped || !isMcpToolProgress(parsed, conversationId)) return
+          mcpLive.applyProgress(parsed)
+        })
       },
       () => {
-        setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null)
+        setPartialAssistant(null); setPartialReasoning(null); setToolCallStarts([]); setProviderProgress(null); mcpLive.clearProgress()
         setView(current => current.problem?.startsWith('Live updates disconnected') ? { ...current, problem: null } : current)
         // A reconnect may have missed any number of changes.
         if (receivedSnapshot) void readHistory()
@@ -298,13 +312,16 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
       reasoning.dispose()
       output.dispose()
     }
-  }, [conversationId, attempt])
+  }, [conversationId, attempt, mcpLive])
 
   const { messages, reasoningMessages, runs, toolExecutions, compactions, maintenanceFailures } = child
   const successfulCompactions = useMemo(() => compactions.filter(row => row.status === 'succeeded'), [compactions])
   const rows = useMemo(() => prepareTranscript(messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic),
     successfulCompactions), [messages, reasoningMessages, runs, successfulCompactions, toolExecutions])
   const history = useChatHistory(rows, `subagent:${conversationId}:${attempt}`, active, false, async () => {})
+  const mcpHostedTools = useMemo(() => hostedToolExecutionIds(history.rows), [history.rows])
+  useLayoutEffect(() => { mcpLive.setElicitations(conversationId, mcpElicitations, mcpHostedTools) },
+    [conversationId, mcpElicitations, mcpHostedTools, mcpLive])
   const presentedQuestionIds = useMemo(() => projectedQuestionExecutionIds(toolExecutions, runs), [runs, toolExecutions])
   const { questionByTerminalMessageId, deferredQuestionIds } = useMemo(() => questionCards(toolExecutions,
     questionTerminalMessageIds(toolExecutions, presentedQuestionIds, messages)), [messages, presentedQuestionIds, toolExecutions])
@@ -329,7 +346,7 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
       <p>{view.problem}</p>
       {!view.problem.startsWith('Live updates disconnected') && <button className="secondary-button" onClick={() => setAttempt(value => value + 1)} type="button">Retry</button>}
     </div>}
-    <div
+    <McpLiveContext.Provider value={mcpLive}><div
       aria-label="Subagent transcript"
       className="messages subagent-messages"
       onScroll={history.onScroll}
@@ -377,6 +394,6 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
           toolCallStarts={visibleToolCallStarts}
         />
       </div>
-    </div>
+    </div></McpLiveContext.Provider>
   </>
 }
