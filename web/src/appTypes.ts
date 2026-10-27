@@ -1,5 +1,6 @@
 import type { CodingSnapshot } from './codingApi.ts'
 import type { SubagentList } from './subagents.ts'
+import type { McpElicitation } from './mcp.ts'
 import type { CurationFailureCount } from './curationRecovery.ts'
 import type { ProviderMetrics } from './providerTelemetry.ts'
 
@@ -556,4 +557,6 @@ export type ConversationState = {
   coding?: CodingSnapshot
   /** The conversation's listed subagents (subagents.ts); absent when none is listed. */
   subagents?: SubagentList
+  /** Pending MCP elicitations (mcp.ts readMcpElicitations); absent when none is pending. */
+  mcpElicitations?: McpElicitation[]
 }
