@@ -52,7 +52,27 @@ internal sealed record McpCredentialSummary(bool Configured, IReadOnlyList<strin
 
 internal sealed record McpServerRow(McpServerConfig Config, JsonElement? ServerInfo, string? Instructions, string LastStatus,
     string? LastError, DateTime? LastCheckedAt, DateTime CreatedAt, DateTime UpdatedAt, McpCredentialSummary Credential,
-    int ToolCount, int PendingCount, int DefaultEnabledToolCount);
+    int ToolCount, int PendingCount, int DefaultEnabledToolCount, bool OfferPrompts, McpServerFeatures? Capabilities,
+    int PromptCount, McpResourceCounts? ResourceCounts);
+
+/// <summary>What a server advertised in its capabilities at the last connection (docs/mcp.md#prompts, #resources).</summary>
+internal sealed record McpServerFeatures(bool Prompts, bool Resources, bool Completions)
+{
+    internal static readonly McpServerFeatures None = new(false, false, false);
+
+    internal string ToJson() => JsonSerializer.Serialize(new { prompts = Prompts, resources = Resources, completions = Completions });
+
+    internal static McpServerFeatures? FromJson(string? json)
+    {
+        if (json is null) return null;
+        using var document = JsonDocument.Parse(json);
+        bool Flag(string name) => document.RootElement.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.True;
+        return new(Flag("prompts"), Flag("resources"), Flag("completions"));
+    }
+}
+
+/// <summary>Resources and resource templates counted at the last listing; <see cref="Complete"/> is false when listing stopped at its bound.</summary>
+internal sealed record McpResourceCounts(int Resources, int Templates, bool Complete);
 
 /// <summary>A write-only credential change: <c>keep</c>, <c>replace</c> (with headers and/or token) or <c>remove</c>.</summary>
 internal sealed record McpCredentialInput(string Action, IReadOnlyDictionary<string, string>? Headers, string? Token)
@@ -62,7 +82,7 @@ internal sealed record McpCredentialInput(string Action, IReadOnlyDictionary<str
 
 internal sealed record McpServerInput(string? Name, string? Url, string? Transport, string? AuthKind, bool? AllowPrivateNetwork,
     bool? TrustAnnotations, bool? DefaultEnabled, int? ConnectTimeoutSeconds, int? CallTimeoutSeconds, int? ResultModelBytes,
-    McpCredentialInput? Credential);
+    McpCredentialInput? Credential, bool? OfferPrompts = null);
 
 /// <summary>Decrypted static credentials. Never logged, placed in URLs or arguments, or sent to a sandbox.</summary>
 internal sealed record McpStaticCredential(IReadOnlyDictionary<string, string> Headers, string? Token)
@@ -222,9 +242,11 @@ internal sealed class McpException(string code, string message, Exception? cause
         "server_not_found" or "tool_not_found" or "conversation_not_found" => 404,
         "invalid_request" or "invalid_server" or "invalid_credential" or "invalid_selection" => 400,
         "revision_conflict" or "name_conflict" or "no_pending_change" or "pending_changed" or "conversation_busy"
-            or "inherited_selection" => 409,
+            or "inherited_selection" or "server_off" or "resources_unsupported" or "completions_unsupported" => 409,
+        "attachment_limit" => 413,
         "credential_storage_unavailable" => 503,
-        "connect_failed" or "server_failed" or "needs_auth" or "protocol_error" or "list_failed" => 502,
+        "connect_failed" or "server_failed" or "needs_auth" or "protocol_error" or "list_failed" or "request_failed"
+            or "server_error" => 502,
         _ => 422
     };
 

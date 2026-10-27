@@ -25,7 +25,10 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         c.server_id IS NOT NULL, COALESCE(c.header_names, '{}'), COALESCE(c.has_token, false),
         (SELECT count(*)::int FROM mcp_server_tools t WHERE t.server_id=s.id AND t.removed_at IS NULL),
         (SELECT count(*)::int FROM mcp_server_tools t WHERE t.server_id=s.id AND t.removed_at IS NULL AND t.pending_sha256 IS NOT NULL),
-        (SELECT count(*)::int FROM mcp_server_tools t WHERE t.server_id=s.id AND t.removed_at IS NULL AND t.default_enabled)
+        (SELECT count(*)::int FROM mcp_server_tools t WHERE t.server_id=s.id AND t.removed_at IS NULL AND t.default_enabled),
+        s.offer_prompts, s.capabilities::text,
+        (SELECT count(*)::int FROM mcp_server_prompts p WHERE p.server_id=s.id AND p.removed_at IS NULL),
+        s.resource_count, s.resource_template_count, s.resource_counts_complete
         """;
 
     private const string ServerFrom = "FROM mcp_servers s LEFT JOIN mcp_credentials c ON c.server_id=s.id AND c.kind='static'";
@@ -97,7 +100,9 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             reader.IsDBNull(17) ? null : reader.GetString(17), reader.IsDBNull(18) ? null : reader.GetDateTime(18),
             reader.GetDateTime(19), reader.GetDateTime(20),
             new(reader.GetBoolean(21), reader.GetFieldValue<string[]>(22), reader.GetBoolean(23)),
-            reader.GetInt32(24), reader.GetInt32(25), reader.GetInt32(26));
+            reader.GetInt32(24), reader.GetInt32(25), reader.GetInt32(26), reader.GetBoolean(27),
+            McpServerFeatures.FromJson(reader.IsDBNull(28) ? null : reader.GetString(28)), reader.GetInt32(29),
+            reader.IsDBNull(30) ? null : new(reader.GetInt32(30), reader.GetInt32(31), reader.GetBoolean(32)));
     }
 
     internal async Task<McpServerRow> CreateServerAsync(Guid owner, McpServerInput input, CancellationToken token)
@@ -116,8 +121,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         }
         await using (var insert = new NpgsqlCommand("""
             INSERT INTO mcp_servers(id, owner_user_id, name, url, transport, auth_kind, allow_private_network, trust_annotations,
-                default_enabled, connect_timeout_seconds, call_timeout_seconds, result_model_bytes)
-            VALUES(@id, @owner, @name, @url, @transport, @auth, @private, @trust, @default, @connect, @call, @result)
+                default_enabled, connect_timeout_seconds, call_timeout_seconds, result_model_bytes, offer_prompts)
+            VALUES(@id, @owner, @name, @url, @transport, @auth, @private, @trust, @default, @connect, @call, @result, @prompts)
             ON CONFLICT (owner_user_id, name) DO NOTHING
             """, connection, transaction))
         {
@@ -152,11 +157,12 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         if (input.Name is not null && input.Name != current.Config.Name)
             throw McpException.InvalidField("name",
                 "A server's name is its tool prefix and cannot change. Add a new server with the new name and delete this one.");
-        var settings = Validate(input, current.Config);
+        var settings = Validate(input, current);
         await using (var update = new NpgsqlCommand("""
             UPDATE mcp_servers SET url=@url, transport=@transport, auth_kind=@auth, allow_private_network=@private,
                 trust_annotations=@trust, default_enabled=@default, connect_timeout_seconds=@connect,
-                call_timeout_seconds=@call, result_model_bytes=@result, revision=revision+1, updated_at=clock_timestamp(),
+                call_timeout_seconds=@call, result_model_bytes=@result, offer_prompts=@prompts, revision=revision+1,
+                updated_at=clock_timestamp(),
                 last_status=CASE WHEN url<>@url OR auth_kind<>@auth OR transport<>@transport THEN 'unknown' ELSE last_status END,
                 protocol_era=CASE WHEN url<>@url OR transport<>@transport THEN NULL ELSE protocol_era END
             WHERE id=@id AND owner_user_id=@owner
@@ -192,10 +198,12 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     }
 
     private sealed record ServerSettings(string Name, Uri Url, string Transport, string AuthKind, bool AllowPrivateNetwork,
-        bool TrustAnnotations, bool DefaultEnabled, int ConnectTimeoutSeconds, int CallTimeoutSeconds, int ResultModelBytes);
+        bool TrustAnnotations, bool DefaultEnabled, int ConnectTimeoutSeconds, int CallTimeoutSeconds, int ResultModelBytes,
+        bool OfferPrompts);
 
-    private static ServerSettings Validate(McpServerInput input, McpServerConfig? current)
+    private static ServerSettings Validate(McpServerInput input, McpServerRow? currentRow)
     {
+        var current = currentRow?.Config;
         var name = input.Name ?? current!.Name;
         if (!McpToolNaming.ValidServerName(name))
             throw Invalid("name", "name must be 1-32 characters of lowercase letters, digits and '-', starting with a letter or digit.");
@@ -213,7 +221,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         if (call is < 1 or > 900) throw Invalid("callTimeoutSeconds", "callTimeoutSeconds must be 1-900.");
         if (result is < 1024 or > 262_144) throw Invalid("resultModelBytes", "resultModelBytes must be 1024-262144.");
         return new(name, url, transport, auth, allowPrivate, input.TrustAnnotations ?? current?.TrustAnnotations ?? false,
-            input.DefaultEnabled ?? current?.DefaultEnabled ?? false, connect, call, result);
+            input.DefaultEnabled ?? current?.DefaultEnabled ?? false, connect, call, result,
+            input.OfferPrompts ?? currentRow?.OfferPrompts ?? true);
     }
 
     /// <summary>https anywhere; plain http only with the private-network allowance (the guard then admits only private addresses).</summary>
@@ -240,6 +249,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         command.Parameters.AddWithValue("connect", settings.ConnectTimeoutSeconds);
         command.Parameters.AddWithValue("call", settings.CallTimeoutSeconds);
         command.Parameters.AddWithValue("result", settings.ResultModelBytes);
+        command.Parameters.AddWithValue("prompts", settings.OfferPrompts);
     }
 
     private static async Task LockOwnerAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
@@ -358,12 +368,13 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     // --- Connection state ----------------------------------------------------------------
 
     internal async Task RecordConnectionAsync(Guid owner, Guid serverId, long revision, string status, string? error,
-        string? protocolEra, JsonElement? serverInfo, string? instructions, bool discovery, CancellationToken token)
+        string? protocolEra, JsonElement? serverInfo, string? instructions, bool discovery, CancellationToken token,
+        McpServerFeatures? capabilities = null)
     {
         await using var connection = await OpenAsync(token);
         await using var command = new NpgsqlCommand($"""
             UPDATE mcp_servers SET last_status=@status, last_error=@error, last_checked_at=clock_timestamp()
-                {(discovery ? ", protocol_era=@era, server_info=@info, instructions=@instructions" : "")}
+                {(discovery ? ", protocol_era=@era, server_info=@info, instructions=@instructions, capabilities=@capabilities" : "")}
             WHERE id=@server AND owner_user_id=@owner AND revision=@revision
             """, connection);
         command.Parameters.AddWithValue("server", serverId);
@@ -376,6 +387,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             command.Parameters.Add("era", NpgsqlDbType.Text).Value = (object?)protocolEra ?? DBNull.Value;
             command.Parameters.Add("info", NpgsqlDbType.Jsonb).Value = serverInfo is { } info ? info.GetRawText() : DBNull.Value;
             command.Parameters.Add("instructions", NpgsqlDbType.Text).Value = BoundInstructions(instructions) is { } bounded ? bounded : DBNull.Value;
+            command.Parameters.Add("capabilities", NpgsqlDbType.Jsonb).Value = (object?)capabilities?.ToJson() ?? DBNull.Value;
         }
         await command.ExecuteNonQueryAsync(token);
     }
@@ -399,10 +411,12 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// <summary>
     /// Records a complete tool listing: new tools are pinned (off by default), a changed definition
     /// is held as pending while the pinned one stays active, tools absent from the listing are marked
-    /// removed, and model-facing name collisions are refused with a diagnostic.
+    /// removed, and model-facing name collisions are refused with a diagnostic. With the server's
+    /// <paramref name="features"/>, Harness's resource tools are kept present exactly while it
+    /// advertises resources (re-pinned directly when Harness's own definition changes).
     /// </summary>
     internal async Task<ReconcileOutcome> ReconcileToolsAsync(Guid owner, Guid serverId, long revision,
-        IReadOnlyList<McpAdvertisedTool> tools, CancellationToken token)
+        IReadOnlyList<McpAdvertisedTool> tools, CancellationToken token, McpServerFeatures? features = null)
     {
         await using var connection = await OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
@@ -421,14 +435,18 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             (serverName, trust) = (reader.GetString(0), reader.GetBoolean(1));
         }
         var existing = new Dictionary<string, (string Pinned, string? Pending, bool Removed)>(StringComparer.Ordinal);
+        var resourceTools = new Dictionary<string, (string Pinned, bool Removed)>(StringComparer.Ordinal);
         await using (var select = new NpgsqlCommand(
-            "SELECT tool_name, definition_sha256, pending_sha256, removed_at IS NOT NULL FROM mcp_server_tools WHERE server_id=@server",
+            "SELECT tool_name, definition_sha256, pending_sha256, removed_at IS NOT NULL, kind FROM mcp_server_tools WHERE server_id=@server",
             connection, transaction))
         {
             select.Parameters.AddWithValue("server", serverId);
             await using var reader = await select.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
-                existing[reader.GetString(0)] = (reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetBoolean(3));
+            {
+                if (reader.GetString(4) != "tool") resourceTools[reader.GetString(0)] = (reader.GetString(1), reader.GetBoolean(3));
+                else existing[reader.GetString(0)] = (reader.GetString(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetBoolean(3));
+            }
         }
         var diagnostics = new List<string>();
         var seen = new HashSet<string>(StringComparer.Ordinal);
@@ -438,6 +456,11 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             if (!McpToolNaming.ValidToolName(tool.Name))
             {
                 diagnostics.Add($"Skipped a tool with an invalid name ('{TextBounds.BoundDiagnostic(tool.Name, 60)}').");
+                continue;
+            }
+            if (McpResourceTools.IsReserved(tool.Name))
+            {
+                diagnostics.Add($"Skipped the tool '{tool.Name}': the name is reserved for Harness's resource tools.");
                 continue;
             }
             if (!seen.Add(tool.Name))
@@ -486,24 +509,62 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             remove.Parameters.AddWithValue("tools", missing);
             removed = await remove.ExecuteNonQueryAsync(token);
         }
+        if (features is not null)
+            await SyncResourceToolsAsync(connection, transaction, owner, serverId, serverName, features.Resources, resourceTools, token);
         await ResolveCollisionsAsync(connection, transaction, owner, token);
         await transaction.CommitAsync(token);
         return new(added, changed, removed, diagnostics);
+    }
+
+    // Harness owns these definitions, so a changed one is re-pinned directly: the owner reviews
+    // third-party definitions only. A server that stops advertising resources loses them.
+    private static async Task SyncResourceToolsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner,
+        Guid serverId, string serverName, bool advertised, Dictionary<string, (string Pinned, bool Removed)> current,
+        CancellationToken token)
+    {
+        if (!advertised)
+        {
+            await using var remove = new NpgsqlCommand(
+                "UPDATE mcp_server_tools SET removed_at=clock_timestamp() WHERE server_id=@server AND kind<>'tool' AND removed_at IS NULL",
+                connection, transaction);
+            remove.Parameters.AddWithValue("server", serverId);
+            await remove.ExecuteNonQueryAsync(token);
+            return;
+        }
+        foreach (var tool in McpResourceTools.Definitions(serverName))
+        {
+            var definition = tool.Definition();
+            var sha = McpCanonicalJson.Sha256(definition);
+            var exists = current.TryGetValue(tool.Name, out var row);
+            if (!exists || row.Pinned != sha)
+                await PinAsync(connection, transaction, owner, serverId, serverName, tool, definition, sha, insert: !exists,
+                    readOnly: true, token, McpResourceTools.Advertise(serverName, tool), McpResourceTools.KindOf(tool.Name));
+            // A tool that returns claims its name again through the collision check.
+            await using var present = new NpgsqlCommand("""
+                UPDATE mcp_server_tools SET last_seen_at=clock_timestamp(), removed_at=NULL,
+                    schema_error=CASE WHEN removed_at IS NOT NULL THEN COALESCE(schema_error, @marker) ELSE schema_error END
+                WHERE server_id=@server AND tool_name=@tool
+                """, connection, transaction);
+            present.Parameters.AddWithValue("server", serverId);
+            present.Parameters.AddWithValue("tool", tool.Name);
+            present.Parameters.AddWithValue("marker", CollisionPending);
+            await present.ExecuteNonQueryAsync(token);
+        }
     }
 
     // Writes the pinned columns from a definition (a new tool, or an approved pending change)
     // and records its advertised form for run snapshots.
     private static async Task PinAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid serverId,
         string serverName, McpAdvertisedTool tool, JsonObject definition, string sha, bool insert, bool readOnly,
-        CancellationToken token)
+        CancellationToken token, McpAdvertisedDefinition? derived = null, string kind = "tool")
     {
-        var advertised = McpAdvertisedDefinition.Derive(serverName, tool);
+        var advertised = derived ?? McpAdvertisedDefinition.Derive(serverName, tool);
         var sql = insert
             ? """
               INSERT INTO mcp_server_tools(server_id, owner_user_id, tool_name, harness_name, title, description, input_schema,
-                  output_schema, annotations, definition_sha256, pinned_definition, read_only, schema_error, token_estimate)
+                  output_schema, annotations, definition_sha256, pinned_definition, read_only, schema_error, token_estimate, kind)
               VALUES(@server, @owner, @tool, @harness, @title, @description, @input, @output, @annotations, @sha, @pinned,
-                  @read_only, @error, @estimate)
+                  @read_only, @error, @estimate, @kind)
               """
             : """
               UPDATE mcp_server_tools SET title=@title, description=@description, input_schema=@input, output_schema=@output,
@@ -529,6 +590,7 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             // An advertisable pin first claims its name provisionally; ResolveCollisionsAsync decides.
             command.Parameters.AddWithValue("error", advertised.SchemaError ?? CollisionPending);
             command.Parameters.Add("estimate", NpgsqlDbType.Integer).Value = (object?)advertised.TokenEstimate ?? DBNull.Value;
+            command.Parameters.AddWithValue("kind", kind);
             await command.ExecuteNonQueryAsync(token);
         }
         if (advertised.InputSchema is not { } schema) return;
@@ -574,15 +636,16 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     }
 
     /// <param name="Pinned">The pinned definition as advertised; the other definition fields are what Harness derived.</param>
+    /// <param name="Kind"><c>tool</c>, or Harness's <c>resource_read</c>/<c>resource_list</c> (docs/mcp.md#resources).</param>
     internal sealed record ToolRow(string Name, string HarnessName, string? Title, string Description, JsonElement? InputSchema,
         JsonElement? OutputSchema, JsonElement? Annotations, string DefinitionSha256, JsonElement? PendingDefinition,
         string? PendingSha256, bool DefaultEnabled, bool ReadOnly, string? SchemaError, int? TokenEstimate,
-        DateTime FirstSeenAt, DateTime LastSeenAt, DateTime? RemovedAt, JsonElement Pinned);
+        DateTime FirstSeenAt, DateTime LastSeenAt, DateTime? RemovedAt, JsonElement Pinned, string Kind);
 
     internal const string ToolColumns = """
         tool_name, harness_name, title, description, input_schema::text, output_schema::text, annotations::text, definition_sha256,
         pending_definition::text, pending_sha256, default_enabled, read_only, schema_error, token_estimate, first_seen_at,
-        last_seen_at, removed_at, pinned_definition::text
+        last_seen_at, removed_at, pinned_definition::text, kind
         """;
 
     internal static ToolRow ReadTool(NpgsqlDataReader reader, int offset = 0)
@@ -592,7 +655,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         return new(reader.GetString(offset), reader.GetString(offset + 1), Text(2), reader.GetString(offset + 3), Json(4), Json(5),
             Json(6), reader.GetString(offset + 7), Json(8), Text(9), reader.GetBoolean(offset + 10), reader.GetBoolean(offset + 11),
             Text(12), reader.IsDBNull(offset + 13) ? null : reader.GetInt32(offset + 13), reader.GetDateTime(offset + 14),
-            reader.GetDateTime(offset + 15), reader.IsDBNull(offset + 16) ? null : reader.GetDateTime(offset + 16), Json(17)!.Value);
+            reader.GetDateTime(offset + 15), reader.IsDBNull(offset + 16) ? null : reader.GetDateTime(offset + 16), Json(17)!.Value,
+            reader.GetString(offset + 18));
     }
 
     /// <returns>The server's tools (present first, then removed), or null when the server does not exist.</returns>
@@ -618,6 +682,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     internal async Task<ToolRow?> UpdateToolAsync(Guid owner, Guid serverId, string toolName, bool? defaultEnabled, bool? readOnly,
         CancellationToken token)
     {
+        if (readOnly is not null && McpResourceTools.IsReserved(toolName))
+            throw McpException.InvalidField("readOnly", "Harness's resource tools only read; they are always read-only.");
         await using var connection = await OpenAsync(token);
         await using var command = new NpgsqlCommand($"""
             UPDATE mcp_server_tools SET default_enabled=COALESCE(@default, default_enabled), read_only=COALESCE(@read_only, read_only)
@@ -680,10 +746,216 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         return row;
     }
 
+    // --- Prompts and resource counts ----------------------------------------------------------
+
+    internal const int MaxPromptsPerServer = 200;
+
+    /// <param name="CommandName">The slash command (<c>/&lt;server&gt;-&lt;prompt&gt;</c>), or null when the prompt cannot be offered.</param>
+    /// <param name="CommandError">Why the prompt is not offered (an unusable definition or a command-name collision).</param>
+    internal sealed record PromptRow(Guid ServerId, string ServerName, string Name, string? Title, string? Description,
+        IReadOnlyList<McpPromptArgument> Arguments, string? CommandName, string? CommandError, DateTime FirstSeenAt,
+        DateTime LastSeenAt, DateTime? RemovedAt);
+
+    private const string PromptColumns = """
+        p.server_id, s.name, p.prompt_name, p.title, p.description, p.arguments::text, p.command_name, p.command_error,
+        p.first_seen_at, p.last_seen_at, p.removed_at
+        """;
+
+    private static PromptRow ReadPrompt(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+        reader.IsDBNull(3) ? null : reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+        McpPromptDefinitions.ReadArguments(reader.GetString(5)), reader.IsDBNull(6) ? null : reader.GetString(6),
+        reader.IsDBNull(7) ? null : reader.GetString(7), reader.GetDateTime(8), reader.GetDateTime(9),
+        reader.IsDBNull(10) ? null : reader.GetDateTime(10));
+
+    /// <summary>
+    /// Records a complete prompt listing (or, with null, that the server offers no prompts): listed
+    /// prompts are present, others removed, and each gets its command name; two prompts of one owner
+    /// whose names map to the same command keep it for the first seen, the other gets a diagnostic.
+    /// Prompts are not pinned: their text is fetched at every use (docs/mcp.md#prompts).
+    /// </summary>
+    internal async Task<IReadOnlyList<string>> ReconcilePromptsAsync(Guid owner, Guid serverId, long revision,
+        IReadOnlyList<McpAdvertisedPrompt>? prompts, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        string serverName;
+        await using (var lockServer = new NpgsqlCommand(
+            "SELECT name FROM mcp_servers WHERE id=@server AND owner_user_id=@owner AND revision=@revision FOR UPDATE",
+            connection, transaction))
+        {
+            lockServer.Parameters.AddWithValue("server", serverId);
+            lockServer.Parameters.AddWithValue("owner", owner);
+            lockServer.Parameters.AddWithValue("revision", revision);
+            serverName = await lockServer.ExecuteScalarAsync(token) as string
+                ?? throw new McpException("revision_conflict", "The MCP server changed while its prompts were listed; list them again.");
+        }
+        var diagnostics = new List<string>();
+        var seen = new List<string>();
+        foreach (var prompt in prompts ?? [])
+        {
+            if (!McpPromptDefinitions.ValidName(prompt.Name))
+            {
+                diagnostics.Add($"Skipped a prompt with an invalid name ('{TextBounds.BoundDiagnostic(prompt.Name, 60)}').");
+                continue;
+            }
+            if (seen.Contains(prompt.Name, StringComparer.Ordinal))
+            {
+                diagnostics.Add($"The server listed the prompt '{TextBounds.BoundDiagnostic(prompt.Name, 60)}' more than once; the first is used.");
+                continue;
+            }
+            if (seen.Count >= MaxPromptsPerServer)
+            {
+                diagnostics.Add($"Only the first {MaxPromptsPerServer} prompts are recorded.");
+                break;
+            }
+            seen.Add(prompt.Name);
+            var prepared = McpPromptDefinitions.Prepare(serverName, prompt);
+            await using var upsert = new NpgsqlCommand("""
+                INSERT INTO mcp_server_prompts(server_id, owner_user_id, prompt_name, title, description, arguments, command_name, command_error)
+                VALUES(@server, @owner, @prompt, @title, @description, @arguments, @command, @error)
+                ON CONFLICT (server_id, prompt_name) DO UPDATE SET title=EXCLUDED.title, description=EXCLUDED.description,
+                    arguments=EXCLUDED.arguments, command_name=EXCLUDED.command_name, command_error=EXCLUDED.command_error,
+                    last_seen_at=clock_timestamp(), removed_at=NULL
+                """, connection, transaction);
+            upsert.Parameters.AddWithValue("server", serverId);
+            upsert.Parameters.AddWithValue("owner", owner);
+            upsert.Parameters.AddWithValue("prompt", prompt.Name);
+            upsert.Parameters.Add("title", NpgsqlDbType.Text).Value = (object?)prepared.Title ?? DBNull.Value;
+            upsert.Parameters.Add("description", NpgsqlDbType.Text).Value = (object?)prepared.Description ?? DBNull.Value;
+            upsert.Parameters.Add("arguments", NpgsqlDbType.Jsonb).Value = McpPromptDefinitions.WriteArguments(prepared.Arguments);
+            upsert.Parameters.Add("command", NpgsqlDbType.Text).Value = (object?)prepared.CommandName ?? DBNull.Value;
+            // An offerable prompt first claims its command name provisionally; the collision pass decides.
+            upsert.Parameters.AddWithValue("error", prepared.Error ?? CollisionPending);
+            await upsert.ExecuteNonQueryAsync(token);
+        }
+        await using (var remove = new NpgsqlCommand("""
+            UPDATE mcp_server_prompts SET removed_at=clock_timestamp()
+            WHERE server_id=@server AND removed_at IS NULL AND NOT (prompt_name = ANY(@seen))
+            """, connection, transaction))
+        {
+            remove.Parameters.AddWithValue("server", serverId);
+            remove.Parameters.AddWithValue("seen", seen.ToArray());
+            await remove.ExecuteNonQueryAsync(token);
+        }
+        // Losers are marked before winners are cleared so the command-name index holds throughout.
+        await using (var collisions = new NpgsqlCommand("""
+            WITH ranked AS (
+                SELECT server_id, prompt_name, command_name,
+                    row_number() OVER (PARTITION BY command_name ORDER BY first_seen_at, server_id, prompt_name) AS rank
+                FROM mcp_server_prompts WHERE owner_user_id=@owner AND removed_at IS NULL AND command_name IS NOT NULL)
+            UPDATE mcp_server_prompts p SET command_error=left('Command name collision: /' || r.command_name
+                || ' is already the command of another MCP prompt; this prompt is not offered.', 1000)
+            FROM ranked r WHERE p.server_id=r.server_id AND p.prompt_name=r.prompt_name AND r.rank>1;
+            WITH ranked AS (
+                SELECT server_id, prompt_name,
+                    row_number() OVER (PARTITION BY command_name ORDER BY first_seen_at, server_id, prompt_name) AS rank
+                FROM mcp_server_prompts WHERE owner_user_id=@owner AND removed_at IS NULL AND command_name IS NOT NULL)
+            UPDATE mcp_server_prompts p SET command_error=NULL
+            FROM ranked r WHERE p.server_id=r.server_id AND p.prompt_name=r.prompt_name AND r.rank=1 AND p.command_error IS NOT NULL;
+            """, connection, transaction))
+        {
+            collisions.Parameters.AddWithValue("owner", owner);
+            await collisions.ExecuteNonQueryAsync(token);
+        }
+        await transaction.CommitAsync(token);
+        return diagnostics;
+    }
+
+    /// <returns>The server's prompts (present first, then removed), or null when the server does not exist.</returns>
+    internal async Task<IReadOnlyList<PromptRow>?> ListPromptsAsync(Guid owner, Guid serverId, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {PromptColumns} FROM mcp_servers s LEFT JOIN mcp_server_prompts p ON p.server_id=s.id
+            WHERE s.id=@server AND s.owner_user_id=@owner
+            ORDER BY p.removed_at IS NOT NULL, p.command_name NULLS LAST, p.prompt_name
+            """, connection);
+        command.Parameters.AddWithValue("server", serverId);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token)) return null;
+        var prompts = new List<PromptRow>();
+        do
+        {
+            if (!reader.IsDBNull(2)) prompts.Add(ReadPrompt(reader));
+        } while (await reader.ReadAsync(token));
+        return prompts;
+    }
+
+    /// <summary>
+    /// The prompts a conversation offers as commands: listed prompts of the servers that are on in
+    /// its MCP selection (a subagent child's parent's), that advertise prompts and whose owner left
+    /// <c>offer_prompts</c> on. Rows with a <see cref="PromptRow.CommandError"/> are diagnostics.
+    /// </summary>
+    internal async Task<IReadOnlyList<(PromptRow Prompt, bool Completions)>> ListConversationPromptsAsync(Guid owner,
+        Guid conversationId, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand($"""
+            SELECT {PromptColumns}, COALESCE((s.capabilities->>'completions')::boolean, false)
+            FROM mcp_conversation_servers cs
+            JOIN mcp_servers s ON s.id=cs.server_id AND s.owner_user_id=cs.owner_user_id
+            JOIN mcp_server_prompts p ON p.server_id=s.id AND p.removed_at IS NULL
+            WHERE cs.conversation_id=harness_mcp_selection_conversation(@conversation) AND cs.owner_user_id=@owner AND cs.enabled
+              AND s.offer_prompts AND COALESCE((s.capabilities->>'prompts')::boolean, false)
+            ORDER BY p.command_name NULLS LAST, s.name, p.prompt_name
+            """, connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        var prompts = new List<(PromptRow, bool)>();
+        while (await reader.ReadAsync(token)) prompts.Add((ReadPrompt(reader), reader.GetBoolean(11)));
+        return prompts;
+    }
+
+    internal async Task RecordResourceCountsAsync(Guid owner, Guid serverId, long revision, McpResourceCounts? counts,
+        CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE mcp_servers SET resource_count=@resources, resource_template_count=@templates, resource_counts_complete=@complete
+            WHERE id=@server AND owner_user_id=@owner AND revision=@revision
+            """, connection);
+        command.Parameters.AddWithValue("server", serverId);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("revision", revision);
+        command.Parameters.Add("resources", NpgsqlDbType.Integer).Value = (object?)counts?.Resources ?? DBNull.Value;
+        command.Parameters.Add("templates", NpgsqlDbType.Integer).Value = (object?)counts?.Templates ?? DBNull.Value;
+        command.Parameters.AddWithValue("complete", counts?.Complete ?? false);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    /// <summary>
+    /// The server when it is on in the conversation's MCP selection (a subagent child's parent's);
+    /// <c>Found</c> is false when the conversation is not the owner's.
+    /// </summary>
+    internal async Task<(bool Found, McpServerRow? Server)> GetEnabledServerAsync(Guid owner, Guid conversationId, Guid serverId,
+        CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using (var command = new NpgsqlCommand("""
+            SELECT EXISTS(SELECT 1 FROM mcp_conversation_servers cs
+                WHERE cs.conversation_id=harness_mcp_selection_conversation(c.id) AND cs.owner_user_id=c.owner_user_id
+                  AND cs.server_id=@server AND cs.enabled)
+            FROM conversations c WHERE c.id=@conversation AND c.owner_user_id=@owner
+            """, connection))
+        {
+            command.Parameters.AddWithValue("conversation", conversationId);
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("server", serverId);
+            switch (await command.ExecuteScalarAsync(token))
+            {
+                case null: return (false, null);
+                case false: return (true, null);
+            }
+        }
+        return (true, await GetServerAsync(connection, null, owner, serverId, token));
+    }
+
     // --- Execution ---------------------------------------------------------------------------
 
     /// <summary>What a call needs at dispatch: the live server configuration and the tool's current flags.</summary>
-    internal sealed record CallTarget(McpServerConfig Server, string ToolName, bool ReadOnly, bool Present);
+    internal sealed record CallTarget(McpServerConfig Server, string ToolName, bool ReadOnly, bool Present, string Kind = "tool");
 
     internal async Task<CallTarget?> GetCallTargetAsync(Guid owner, Guid serverId, string toolName, CancellationToken token)
     {
@@ -691,10 +963,11 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         var server = await GetServerAsync(connection, null, owner, serverId, token);
         if (server is null) return null;
         await using var command = new NpgsqlCommand(
-            "SELECT read_only, removed_at IS NULL FROM mcp_server_tools WHERE server_id=@server AND tool_name=@tool", connection);
+            "SELECT read_only, removed_at IS NULL, kind FROM mcp_server_tools WHERE server_id=@server AND tool_name=@tool", connection);
         command.Parameters.AddWithValue("server", serverId);
         command.Parameters.AddWithValue("tool", toolName);
         await using var reader = await command.ExecuteReaderAsync(token);
-        return await reader.ReadAsync(token) ? new(server.Config, toolName, reader.GetBoolean(0), reader.GetBoolean(1)) : null;
+        return await reader.ReadAsync(token)
+            ? new(server.Config, toolName, reader.GetBoolean(0), reader.GetBoolean(1), reader.GetString(2)) : null;
     }
 }

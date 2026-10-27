@@ -87,6 +87,88 @@ internal static class McpEndpoints
                 return await store.ApproveToolAsync(identity.User.Id, id, toolName, expected, token) is { } tool
                     ? Results.Ok(ToolJson(tool)) : ToolNotFound();
             }));
+        app.MapGet("/api/mcp/servers/{id:guid}/prompts", async (Guid id, HttpContext context, CurrentIdentity identity, McpStore store,
+            CancellationToken token) => await HandleAsync(context, async () =>
+                await store.ListPromptsAsync(identity.User.Id, id, token) is { } prompts
+                    ? Results.Ok(new { prompts = prompts.Select(PromptJson) }) : ServerNotFound()));
+        app.MapGet("/api/conversations/{id:guid}/mcp/resources", async (Guid id, string? serverId, string? cursor, HttpContext context,
+            CurrentIdentity identity, McpResourceService resources, CancellationToken token) => await HandleAsync(context, async () =>
+            {
+                var server = Guid.TryParse(serverId, out var parsed) ? parsed : throw Invalid("serverId", "serverId must be an MCP server id.");
+                var page = await resources.ListAsync(identity.User.Id, id, server, cursor, token);
+                return Results.Ok(new
+                {
+                    serverId = page.ServerId,
+                    resources = page.Resources.Select(item => new
+                    {
+                        uri = item.Uri, name = item.Name, title = item.Title, description = item.Description,
+                        mimeType = item.MimeType, size = item.Size
+                    }),
+                    templates = page.Templates.Select(item => new
+                    {
+                        uriTemplate = item.UriTemplate, name = item.Name, title = item.Title, description = item.Description,
+                        mimeType = item.MimeType, variables = item.Variables
+                    }),
+                    nextCursor = page.NextCursor
+                });
+            }));
+        app.MapPost("/api/conversations/{id:guid}/mcp/resources/attach", async (Guid id, HttpContext context, CurrentIdentity identity,
+            McpResourceService resources, CancellationToken token) => await HandleAsync(context, async () =>
+            {
+                using var body = await ReadBodyAsync(context, token);
+                var root = body.RootElement;
+                Fields(root, ["serverId", "uri", "template", "arguments"]);
+                var server = ServerId(root);
+                Dictionary<string, string>? arguments = null;
+                if (root.TryGetProperty("arguments", out var values) && values.ValueKind != JsonValueKind.Null)
+                {
+                    if (values.ValueKind != JsonValueKind.Object) throw Invalid("arguments", "arguments must be an object of strings.");
+                    arguments = new(StringComparer.Ordinal);
+                    foreach (var value in values.EnumerateObject())
+                        arguments[value.Name] = value.Value.ValueKind == JsonValueKind.String ? value.Value.GetString()!
+                            : throw Invalid("arguments", "arguments must be an object of strings.");
+                }
+                var attached = await resources.AttachAsync(identity.User.Id, id, server, NullableString(root, "uri"),
+                    NullableString(root, "template"), arguments, token);
+                return Results.Json(new { attachments = attached.Attachments }, statusCode: StatusCodes.Status201Created);
+            }));
+        app.MapPost("/api/conversations/{id:guid}/mcp/complete", async (Guid id, HttpContext context, CurrentIdentity identity,
+            McpResourceService resources, CancellationToken token) => await HandleAsync(context, async () =>
+            {
+                using var body = await ReadBodyAsync(context, token);
+                var root = body.RootElement;
+                Fields(root, ["serverId", "ref", "argument", "value", "context"]);
+                var server = ServerId(root);
+                if (!root.TryGetProperty("ref", out var reference) || reference.ValueKind != JsonValueKind.Object)
+                    throw Invalid("ref", "ref must be {type: 'prompt', name} or {type: 'resource_template', uri}.");
+                var type = NullableString(reference, "type", "ref.type");
+                var key = type switch
+                {
+                    "prompt" => "name",
+                    "resource_template" => "uri",
+                    _ => throw Invalid("ref.type", "ref.type must be prompt or resource_template.")
+                };
+                Fields(reference, ["type", key], "ref");
+                var target = NullableString(reference, key, "ref." + key) is { Length: > 0 and <= McpResourceService.MaxUriLength } referenced
+                    ? new McpCompletionReference(type!, referenced)
+                    : throw Invalid("ref." + key, $"ref.{key} names the {(key == "name" ? "prompt" : "resource template")} to complete.");
+                var argument = NullableString(root, "argument") is { Length: > 0 and <= 256 } named
+                    ? named : throw Invalid("argument", "argument is the name of the argument or template variable to complete.");
+                var value = NullableString(root, "value") is { Length: <= 4_000 } typed
+                    ? typed : throw Invalid("value", "value is the text typed so far (at most 4,000 characters).");
+                Dictionary<string, string>? arguments = null;
+                if (root.TryGetProperty("context", out var contextValue) && contextValue.ValueKind != JsonValueKind.Null)
+                {
+                    if (contextValue.ValueKind != JsonValueKind.Object) throw Invalid("context", "context must be an object of strings or null.");
+                    arguments = new(StringComparer.Ordinal);
+                    foreach (var item in contextValue.EnumerateObject())
+                        arguments[item.Name] = item.Value.ValueKind == JsonValueKind.String && item.Value.GetString()!.Length <= 4_000
+                            ? item.Value.GetString()! : throw Invalid("context", "context must be an object of strings or null.");
+                    if (arguments.Count > McpPromptDefinitions.MaxArguments) throw Invalid("context", "context has too many arguments.");
+                }
+                var completion = await resources.CompleteAsync(identity.User.Id, id, server, target, argument, value, arguments, token);
+                return Results.Ok(new { values = completion.Values, total = completion.Total, hasMore = completion.HasMore });
+            }));
         app.MapGet("/api/conversations/{id:guid}/mcp", async (Guid id, HttpContext context, CurrentIdentity identity,
             McpSelectionStore selections, McpConnectionManager connections, McpStore store, CancellationToken token) =>
             await HandleAsync(context, async () =>
@@ -167,11 +249,19 @@ internal static class McpEndpoints
             protocolEra = server.Config.ProtocolEra,
             serverInfo = ServerInfoJson(server.ServerInfo),
             instructions = server.Instructions,
+            offerPrompts = server.OfferPrompts,
+            capabilities = CapabilitiesJson(server.Capabilities),
+            promptCount = server.PromptCount,
+            resources = server.ResourceCounts is { } counts
+                ? new { count = counts.Resources, templateCount = counts.Templates, complete = counts.Complete } : null,
             revision = server.Config.Revision,
             createdAt = server.CreatedAt,
             updatedAt = server.UpdatedAt
         };
     }
+
+    private static object? CapabilitiesJson(McpServerFeatures? features) => features is null ? null
+        : new { prompts = features.Prompts, resources = features.Resources, completions = features.Completions };
 
     // MCP Implementation: name and version required, title optional; bounded for display.
     private static object? ServerInfoJson(JsonElement? info)
@@ -209,9 +299,30 @@ internal static class McpEndpoints
             tokenEstimate = tool.TokenEstimate ?? 0,
             firstSeenAt = tool.FirstSeenAt,
             lastSeenAt = tool.LastSeenAt,
-            removedAt = tool.RemovedAt
+            removedAt = tool.RemovedAt,
+            kind = tool.Kind
         };
     }
+
+    private static object PromptJson(McpStore.PromptRow prompt) => new
+    {
+        name = prompt.Name,
+        title = prompt.Title,
+        description = prompt.Description,
+        arguments = prompt.Arguments.Select(argument => new
+        {
+            name = argument.Name, title = argument.Title, description = argument.Description, required = argument.Required
+        }),
+        commandName = prompt.CommandName,
+        commandError = prompt.CommandError,
+        firstSeenAt = prompt.FirstSeenAt,
+        lastSeenAt = prompt.LastSeenAt,
+        removedAt = prompt.RemovedAt
+    };
+
+    private static Guid ServerId(JsonElement body) =>
+        body.TryGetProperty("serverId", out var value) && value.ValueKind == JsonValueKind.String && Guid.TryParse(value.GetString(), out var id)
+            ? id : throw Invalid("serverId", "serverId must be an MCP server id.");
 
     private static object DefinitionJson(McpAdvertisedTool tool) => new
     {
@@ -237,6 +348,8 @@ internal static class McpEndpoints
             status = McpStatus.Wire(server.Status),
             lastError = server.LastError,
             enabled = server.Enabled,
+            capabilities = CapabilitiesJson(server.Capabilities),
+            offerPrompts = server.OfferPrompts,
             tools = server.Tools.Select(tool => new
             {
                 name = tool.Name,
@@ -247,7 +360,8 @@ internal static class McpEndpoints
                 readOnly = tool.ReadOnly,
                 tokenEstimate = tool.TokenEstimate,
                 pending = tool.Pending,
-                unavailableReason = tool.UnavailableReason
+                unavailableReason = tool.UnavailableReason,
+                kind = tool.Kind
             })
         }),
         totals = new { enabledTools = view.EnabledToolCount, tokenEstimate = view.TokenEstimate }
@@ -258,7 +372,8 @@ internal static class McpEndpoints
         try
         {
             var fields = Fields(value, ["expectedRevision", "name", "url", "transport", "authKind", "allowPrivateNetwork",
-                "trustAnnotations", "defaultEnabled", "connectTimeoutSeconds", "callTimeoutSeconds", "resultModelBytes", "credential"]);
+                "trustAnnotations", "defaultEnabled", "connectTimeoutSeconds", "callTimeoutSeconds", "resultModelBytes", "credential",
+                "offerPrompts"]);
             long? revision = null;
             if (update)
             {
@@ -288,7 +403,7 @@ internal static class McpEndpoints
             return (revision, new(NullableString(value, "name"), NullableString(value, "url"), NullableString(value, "transport"),
                 NullableString(value, "authKind"), NullableBool(value, "allowPrivateNetwork"), NullableBool(value, "trustAnnotations"),
                 NullableBool(value, "defaultEnabled"), NullableInt(value, "connectTimeoutSeconds"), NullableInt(value, "callTimeoutSeconds"),
-                NullableInt(value, "resultModelBytes"), credential));
+                NullableInt(value, "resultModelBytes"), credential, NullableBool(value, "offerPrompts")));
         }
         catch (Exception failure) when (failure is InvalidOperationException or FormatException)
         {

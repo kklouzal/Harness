@@ -4,12 +4,13 @@ using Npgsql;
 
 // Markdown command templates: optional frontmatter, then the prompt body.
 // Sources and precedence (highest first): built-ins (never shadowed), the owner's
-// global templates (Settings, command_templates), the execution root's
-// .harness/commands, then read-only imports of .opencode/command and
-// .claude/commands. Owner-authored definitions outrank files in the agent-writable
-// root, so a repository cannot silently replace a command the owner relies on; a
-// root that wants different behaviour uses a different name. Every shadowed,
-// invalid or ignored file is reported as a diagnostic.
+// global templates (Settings, command_templates), the prompts of MCP servers that are on
+// in the conversation (McpPromptCatalog), the execution root's .harness/commands, then
+// read-only imports of .opencode/command and .claude/commands. Owner-authored and
+// owner-configured definitions outrank files in the agent-writable root, so a repository
+// cannot silently replace a command the owner relies on; a root that wants different
+// behaviour uses a different name. Every shadowed, invalid or ignored entry is reported
+// as a diagnostic. An MCP prompt has an empty Body and its prompt in Mcp.
 internal sealed record CommandTemplate(
     string Name,
     string Source,
@@ -20,7 +21,8 @@ internal sealed record CommandTemplate(
     string? Agent,
     string? Model,
     bool Subagent,
-    string Body);
+    string Body,
+    McpPromptCommand? Mcp = null);
 
 internal sealed record CommandDiagnostic(
     string Source,
@@ -411,7 +413,8 @@ internal sealed class CommandExecutionRoots(Lazy<ExecutionRootResolver> roots, L
 internal sealed class CommandTemplateSet(
     IReadOnlyList<CommandTemplate> templates,
     IReadOnlyList<CommandDiagnostic> diagnostics,
-    CommandTemplateExpander expander)
+    CommandTemplateExpander expander,
+    McpPromptCatalog? mcpPrompts = null)
 {
     internal IReadOnlyList<CommandTemplate> Templates { get; } = templates;
     internal IReadOnlyList<CommandDiagnostic> Diagnostics { get; } = diagnostics;
@@ -420,15 +423,19 @@ internal sealed class CommandTemplateSet(
         template.Name,
         template.Description ?? (template.Path is null ? "Global command template" : $"Template from {template.Path}"),
         CommandKind.Turn,
-        (invocation, cancellationToken) => expander.ExpandAsync(template, invocation, cancellationToken),
-        template.ArgumentHint is null ? null : new("arguments", "Template arguments", template.ArgumentHint),
+        template.Mcp is null
+            ? (invocation, cancellationToken) => expander.ExpandAsync(template, invocation, cancellationToken)
+            : (invocation, cancellationToken) => mcpPrompts!.ExpandAsync(template, invocation, cancellationToken),
+        template.ArgumentHint is null ? null : new("arguments", template.Mcp is null ? "Template arguments" : "Prompt arguments",
+            template.ArgumentHint),
         Template: template);
 }
 
 internal sealed class CommandTemplateCatalog(
     CommandTemplateStore store,
     CommandExecutionRoots roots,
-    CommandTemplateExpander expander)
+    CommandTemplateExpander expander,
+    McpPromptCatalog? mcpPrompts = null)
 {
     internal const int MaximumDirectoryEntries = 100;
 
@@ -468,7 +475,8 @@ internal sealed class CommandTemplateCatalog(
                     $"Shadowed by the built-in /{template.Name}; built-in commands cannot be replaced."));
             else if (effective.TryGetValue(template.Name, out var winner))
                 diagnostics.Add(CommandDiagnostic.Warning(source, path, name,
-                    $"Shadowed by /{template.Name} from {winner.Path ?? "the global templates"}."));
+                    $"Shadowed by /{template.Name} from {winner.Path ?? (winner.Mcp is { } mcp
+                        ? $"MCP server '{mcp.ServerName}'" : "the global templates")}."));
             else
                 effective.Add(template.Name, template);
         }
@@ -477,6 +485,14 @@ internal sealed class CommandTemplateCatalog(
             Offer(CommandTemplateParser.Parse(stored.Name, CommandSources.Global, null, stored.Id, stored.Content),
                 CommandSources.Global, null, stored.Name);
 
+        if (mcpPrompts is not null)
+        {
+            var (prompts, problems) = await mcpPrompts.LoadAsync(route, cancellationToken);
+            diagnostics.AddRange(problems);
+            foreach (var prompt in prompts)
+                Offer(new(prompt, [], []), CommandSources.Mcp, null, prompt.Name);
+        }
+
         var root = await roots.ResolveAsync(route, cancellationToken);
         foreach (var (source, directory) in FileSources)
             foreach (var file in ReadDirectory(root.ServerPath, source, directory, diagnostics, cancellationToken))
@@ -484,7 +500,7 @@ internal sealed class CommandTemplateCatalog(
                     source, file.Path, file.Name);
 
         return new(effective.Values.OrderBy(template => template.Name, StringComparer.Ordinal).ToArray(),
-            diagnostics, expander);
+            diagnostics, expander, mcpPrompts);
     }
 
     internal sealed record TemplateFile(string Name, string Path, string Content);

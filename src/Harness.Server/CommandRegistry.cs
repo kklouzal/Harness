@@ -120,11 +120,17 @@ internal sealed record CommandInvocation(
 
 // A user turn a command asks its surface to admit. Model applies the template's model
 // in the admission transaction; SeparateAgentId runs it in a new conversation of that agent.
+// Media are files the turn carries (an MCP prompt's images and audio): the surface stages
+// them through its attachment seam, under the per-turn limits, and admits them with the turn.
 internal sealed record CommandTurn(
     string Content,
     CommandModelSelection? Model = null,
     Guid? SeparateAgentId = null,
-    string? SeparateTitle = null);
+    string? SeparateTitle = null,
+    IReadOnlyList<CommandTurnMedia>? Media = null);
+
+// FileName is a valid attachment file name; Data is at most AttachmentLimits.MaxFileBytes.
+internal sealed record CommandTurnMedia(string FileName, string? MediaType, byte[] Data);
 
 // Expected* are the selection the catalog check planned against; a concurrent change
 // makes the admission refuse instead of switching from an unseen selection.
@@ -181,6 +187,7 @@ internal static class CommandSources
     internal const string Workspace = "workspace";
     internal const string OpenCode = "opencode";
     internal const string Claude = "claude";
+    internal const string Mcp = "mcp";
 }
 
 internal static partial class CommandNames
