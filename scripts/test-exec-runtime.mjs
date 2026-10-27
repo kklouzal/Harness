@@ -178,8 +178,10 @@ function settled(result, status) {
       assert.equal(sent.value.status, 'running');
       assert.equal(sent.value.output, '', 'window control replies carry no output copy');
     };
-    terminal.until = async (pattern, attempts = 30) => {
-      for (let attempt = 0; attempt < attempts && !pattern.test(terminal.text); attempt++) {
+    // Reads return as soon as output is available, so a large output is bounded by time, not reads.
+    terminal.until = async (pattern, attempts = 30, seconds = 0) => {
+      const deadline = Date.now() + seconds * 1000;
+      for (let attempt = 0; (attempt < attempts || Date.now() < deadline) && !pattern.test(terminal.text); attempt++) {
         const read = await request('/v1/interactive', { action: 'read', agentId: agent, runId: scope,
           sessionId: terminal.sessionId, offset: terminal.offset, waitSeconds: 1 });
         assert.equal(read.status, 200, JSON.stringify(read.value));
@@ -199,7 +201,7 @@ function settled(result, status) {
   assert.equal(await readFile(path.join(hostWorktree, 'user-made.txt'), 'utf8'), 'user-made');
   // More than the retained window: the shell keeps running and readers skip the dropped prefix.
   await buildShell.type("head -c 3000000 /dev/zero | tr '\\0' x; echo; echo window-done\r");
-  await buildShell.until(/window-done\r\n(?:\x1b\[\?2004h)?\.\/\.harness \$ $/, 200);
+  await buildShell.until(/window-done\r\n(?:\x1b\[\?2004h)?\.\/\.harness \$ $/, 200, 120);
   const windowList = await request('/v1/interactive', { action: 'list', agentId: agent, runId: buildShell.scope });
   assert.equal(windowList.value[0].status, 'running');
   assert.ok(windowList.value[0].outputBytes > 3000000, JSON.stringify(windowList.value[0]));
