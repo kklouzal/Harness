@@ -21,17 +21,25 @@ export const NAME_FAILURE_BACKOFF_MS = 60_000
 // often per server. SDK 0.7.1 documents it as unanswered by current backends.
 export const MEMBER_ENUMERATION_INTERVAL_MS = 15 * 60_000
 export const MAX_ENUMERATED_SCOPES = 256
-// The ordered emitter stops starting lookups for new events while this many wait.
+// The named lane stops starting lookups for new events while this many wait.
 export const MAX_NAME_LANE_PENDING = 1_000
 const MAX_NAME_CHARS = 500
 const MEMBER_SEARCH_LIMIT = 25
 
 const sameId = value => String(value).replaceAll('-', '').toLowerCase()
 const isPromise = value => typeof value?.then === 'function'
+// Durations (TTL, backoff, refill, enumeration interval) are measured on the monotonic
+// clock: the cache lives only as long as this process, and a wall-clock step must not
+// stall lookups or keep a stale name fresh.
+const monotonicNow = () => performance.now()
+// Harness reads a name as blank when .NET's char.IsWhiteSpace holds for all of it, which
+// adds U+0085 (next line) to JavaScript's \s; trim both, so no name sent here is rejected
+// there as blank (which would fail the whole inbound event).
+const EDGE_SPACE = /^[\s\u0085]+|[\s\u0085]+$/g
 
 export function cleanName(value) {
   if (typeof value !== 'string' || !value.isWellFormed() || value.includes('\0')) return null
-  const name = value.trim()
+  const name = value.replace(EDGE_SPACE, '')
   return name.length > 0 && name.length <= MAX_NAME_CHARS ? name : null
 }
 
@@ -49,7 +57,7 @@ export class VisibleNameCache {
   #ttlMs
   #now
 
-  constructor({ capacity = NAME_CACHE_CAPACITY, ttlMs = NAME_TTL_MS, now = Date.now } = {}) {
+  constructor({ capacity = NAME_CACHE_CAPACITY, ttlMs = NAME_TTL_MS, now = monotonicNow } = {}) {
     if (!Number.isSafeInteger(capacity) || capacity < 1 || !Number.isSafeInteger(ttlMs) || ttlMs < 1)
       throw new Error('Invalid Cloak name cache bounds.')
     this.#capacity = capacity
@@ -131,18 +139,17 @@ export class VisibleNameCache {
   }
 }
 
+// The lookup settles at its timeout or when it is aborted (close()), whichever comes first,
+// even if the SDK call ignores the signal (fetchMembers takes none).
 function bounded(work, timeoutMs, timers) {
   const controller = new AbortController()
   let timer
-  const expired = new Promise((_, reject) => {
-    timer = timers.setTimeout(() => {
-      const reason = new Error('Cloak name lookup timed out.')
-      controller.abort(reason)
-      reject(reason)
-    }, timeoutMs)
+  const stopped = new Promise((_, reject) => {
+    controller.signal.addEventListener('abort', () => reject(controller.signal.reason), { once: true })
+    timer = timers.setTimeout(() => controller.abort(new Error('Cloak name lookup timed out.')), timeoutMs)
     timer?.unref?.()
   })
-  return { controller, task: Promise.race([Promise.resolve().then(() => work(controller.signal)), expired])
+  return { controller, task: Promise.race([Promise.resolve().then(() => work(controller.signal)), stopped])
     .finally(() => timers.clearTimeout(timer)) }
 }
 
@@ -150,7 +157,7 @@ function bounded(work, timeoutMs, timers) {
 // profile (and always in a DM, where no lookup exists); otherwise starts one bounded,
 // deduplicated, rate-limited lookup and waits at most `waitMs` for it. Never rejects.
 export function createVisibleNameResolver({
-  client, cache, now = Date.now, timers = globalThis,
+  client, cache, now = monotonicNow, timers = globalThis,
   waitMs = NAME_WAIT_MS, lookupTimeoutMs = NAME_LOOKUP_TIMEOUT_MS,
   maxInFlight = NAME_LOOKUPS_IN_FLIGHT, burst = NAME_LOOKUP_BURST, refillMs = NAME_LOOKUP_REFILL_MS,
   failureBackoffMs = NAME_FAILURE_BACKOFF_MS, enumerationIntervalMs = MEMBER_ENUMERATION_INTERVAL_MS,
@@ -177,6 +184,8 @@ export function createVisibleNameResolver({
   }
 
   const run = (work) => {
+    // A lookup in flight at close() never starts its next SDK call.
+    if (closed) return Promise.reject(new Error('Cloak name lookup was stopped.'))
     const { controller, task } = bounded(work, lookupTimeoutMs, timers)
     controllers.add(controller)
     return task.finally(() => controllers.delete(controller))
@@ -276,12 +285,14 @@ export function createVisibleNameResolver({
   }
 }
 
+// A name the cache does not know falls back to the one the envelope carried, cleaned like
+// every cached name.
 export function withVisibleNames(envelope, author, repliedTo) {
   return {
     ...envelope,
-    userDisplayName: author ?? envelope.userDisplayName ?? null,
+    userDisplayName: author ?? cleanName(envelope.userDisplayName),
     repliedTo: envelope.repliedTo == null ? null
-      : { ...envelope.repliedTo, userDisplayName: repliedTo ?? envelope.repliedTo.userDisplayName ?? null },
+      : { ...envelope.repliedTo, userDisplayName: repliedTo ?? cleanName(envelope.repliedTo.userDisplayName) },
   }
 }
 
@@ -314,5 +325,18 @@ export function createOrderedEmitter(emit, onError = () => {}) {
     },
     get pending() { return pending },
     settled() { return tail ?? Promise.resolve() },
+  }
+}
+
+// The bridge's lane for message-ordered events. `pushNamed` adds the author's and the
+// replied-to author's visible names first; while `maxPending` events wait, new envelopes
+// take their names from the cache only, so a backlog adds no lookups.
+export function createNamedLane({ emit, onError, resolver, self = () => null, maxPending = MAX_NAME_LANE_PENDING }) {
+  const lane = createOrderedEmitter(emit, onError)
+  return {
+    push: value => lane.push(value),
+    pushNamed: (envelope, authorHint = null) => lane.push(envelopeWithVisibleNames(resolver, envelope,
+      { authorHint, self: self(), allowLookup: lane.pending < maxPending })),
+    settled: () => lane.settled(),
   }
 }

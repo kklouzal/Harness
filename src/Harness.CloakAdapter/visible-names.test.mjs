@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  VisibleNameCache, cleanName, createOrderedEmitter, createVisibleNameResolver,
+  VisibleNameCache, cleanName, createNamedLane, createOrderedEmitter, createVisibleNameResolver,
   envelopeWithVisibleNames, visibleName, withVisibleNames,
 } from './visible-names.mjs'
 import {
@@ -51,6 +51,10 @@ test('visible name is the trimmed nickname, else display name, else username; a 
   assert.equal(cleanName('x'.repeat(501)), null)
   assert.equal(cleanName('bad\0name'), null)
   assert.equal(cleanName('\uD800'), null)
+  // Harness (.NET char.IsWhiteSpace) also reads U+0085 as blank and rejects a blank name.
+  assert.equal(cleanName('\u0085'), null)
+  assert.equal(cleanName('\u0085 Ann\u0085'), 'Ann')
+  assert.equal(visibleName({ username: 'ann', displayName: 'Ann B', nickname: '\u0085' }), 'Ann B')
 })
 
 test('the cache merges complete profiles, usernames and observed names by source authority', () => {
@@ -281,6 +285,9 @@ test('message envelopes carry the author and replied-to author visible names', a
   assert.deepEqual(withVisibleNames({ userDisplayName: 'ann', repliedTo: { userId: 'x', userDisplayName: null } }, null, null),
     { userDisplayName: 'ann', repliedTo: { userId: 'x', userDisplayName: null } })
   assert.equal(withVisibleNames({ userDisplayName: null, repliedTo: null }, null, 'ignored').repliedTo, null)
+  // The carried fallback is cleaned like cached names: a blank one is no name.
+  assert.deepEqual(withVisibleNames({ userDisplayName: ' \u0085 ', repliedTo: { userId: 'x', userDisplayName: ' Bo ' } }, null, null),
+    { userDisplayName: null, repliedTo: { userId: 'x', userDisplayName: 'Bo' } })
 })
 
 test('the ordered emitter keeps push order while an envelope waits for its names', async () => {
@@ -305,4 +312,54 @@ test('the ordered emitter keeps push order while an envelope waits for its names
   failing.push('after')
   await failing.settled()
   assert.deepEqual([failures, emitted.at(-1)], [['boom'], 'after'])
+})
+
+test('close() ends lookups in flight at once and starts no further SDK call', async () => {
+  const cache = new VisibleNameCache()
+  const members = deferred()
+  const calls = []
+  const client = {
+    // Like SDK 0.7.1's fetchMembers: no abort signal.
+    fetchMembers: (scopeId) => { calls.push(['members', scopeId]); return members.promise },
+    searchMembers: (scopeId, query) => { calls.push(['search', scopeId, query]); return Promise.resolve([]) },
+  }
+  const resolver = createVisibleNameResolver({ client: () => client, cache, waitMs: 10_000, lookupTimeoutMs: 10_000 })
+  const waiting = resolver.resolve('server', 'u-1')
+  assert.ok(waiting instanceof Promise)
+  await new Promise(resolve => setImmediate(resolve))
+  const started = performance.now()
+  resolver.close()
+  assert.equal(await waiting, null)
+  assert.ok(performance.now() - started < 1_000, 'the wait ends at close(), not at its bound')
+  // The member list answering after close() starts no search.
+  members.resolve([{ userId: 'u-1', username: 'ann' }])
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(calls, [['members', 'server']])
+  assert.equal(resolver.pending, 0)
+  assert.equal(resolver.resolve('server', 'u-2', 'bob'), null, 'after close() only the cache answers')
+})
+
+test('the named lane keeps push order and, with a backlog, names new envelopes from the cache only', async () => {
+  const cache = new VisibleNameCache()
+  cache.username('server', 'u-1', 'ann')
+  cache.username('server', 'u-2', 'bob')
+  const pending = deferred()
+  const fake = fakeClient({ search: () => pending.promise })
+  const resolver = resolverFor(fake, cache, { waitMs: 10_000, lookupTimeoutMs: 10_000 })
+  const emitted = []
+  const lane = createNamedLane({ emit: value => emitted.push(value), resolver,
+    self: () => ({ id: 'bot', username: 'harness' }), maxPending: 1 })
+  const envelope = (messageId, userId) => ({ type: 'inbound', messageId, userId, scopeId: 'server',
+    conversationKind: 'group', userDisplayName: null, repliedTo: null })
+  lane.pushNamed(envelope('m1', 'u-1'), 'ann')
+  // One event waits: the next envelope takes the cached username without a lookup.
+  lane.pushNamed(envelope('m2', 'u-2'), 'bob')
+  lane.push({ type: 'message_mutation', messageId: 'm1' })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(fake.calls, [['search', 'server', 'ann', 25]])
+  assert.deepEqual(emitted, [])
+  pending.resolve([hit('u-1', 'ann', 'Ann B', 'Annie')])
+  await lane.settled()
+  assert.deepEqual(emitted.map(value => [value.messageId, value.userDisplayName ?? value.type]),
+    [['m1', 'Annie'], ['m2', 'bob'], ['m1', 'message_mutation']])
 })

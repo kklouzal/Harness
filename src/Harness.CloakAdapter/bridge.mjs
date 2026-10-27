@@ -10,10 +10,7 @@ import { createMediaCaptureRuntime, loadNativeMediaReaders } from './media-captu
 import { createVoiceContextPublisher, voiceTrackIdentity } from './voice-context.mjs'
 import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
 import { createThreadRecoveryRuntime } from './thread-recovery.mjs'
-import {
-  MAX_NAME_LANE_PENDING, VisibleNameCache, createOrderedEmitter, createVisibleNameResolver,
-  envelopeWithVisibleNames, visibleName,
-} from './visible-names.mjs'
+import { VisibleNameCache, createNamedLane, createVisibleNameResolver, visibleName } from './visible-names.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
@@ -133,7 +130,6 @@ let voiceSpeakerInvalidation = null
 let forumRuntime = null
 // Visible names (visible-names.mjs) and the lane that keeps message-ordered events in
 // order while an envelope waits for a name.
-let nameCache = null
 let nameResolver = null
 let inboundLane = null
 let activityReactionIds = null
@@ -5129,7 +5125,6 @@ function quiesce() {
     voiceContext = null
     forumRuntime = null
     nameResolver = null
-    nameCache = null
     inboundLane = null
     configureForumTargets = null
     forumParentKeys.clear()
@@ -5148,7 +5143,6 @@ async function start(raw) {
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
   const names = new VisibleNameCache()
-  nameCache = names
   mediaCommandRuntime = createMediaCommandRuntime({
     getRuntime: ensureMediaCaptureRuntime,
     getSession: currentCaptureSession,
@@ -5203,14 +5197,11 @@ async function start(raw) {
   })
   nameResolver = createVisibleNameResolver({ client: () => activeClient, cache: names })
   const resolver = nameResolver
-  const lane = createOrderedEmitter(emit, reason => emit({ type: 'error', error: safeError(reason) }))
-  inboundLane = lane
   // Message-ordered events (messages, commands, answers, edits, deletes) leave through
   // one lane, so an envelope waiting for a name never lets a later event overtake it.
-  const pushNamed = (envelope, msg) => lane.push(envelopeWithVisibleNames(resolver, envelope, {
-    authorHint: msg?.authorName ?? null, self: activeClient.user,
-    allowLookup: lane.pending < MAX_NAME_LANE_PENDING,
-  }))
+  const lane = createNamedLane({ emit, onError: reason => emit({ type: 'error', error: safeError(reason) }),
+    resolver, self: () => activeClient.user })
+  inboundLane = lane
   bindingRuntime = createBindingRuntime(activeClient, {
     ingest: (message, recovered) => {
       if (recentMessages.has(message?.messageId)) return false
@@ -5248,7 +5239,7 @@ async function start(raw) {
       const envelope = commandEnvelope(
         msg, activeClient.messageLocation(msg.messageId)?.groupId, command, argument)
       rememberMessage(msg)
-      pushNamed(envelope, msg)
+      lane.pushNamed(envelope, msg.authorName)
     } catch (reason) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
@@ -5641,7 +5632,7 @@ async function start(raw) {
     try {
       const envelope = inboundEnvelope(msg, groupId)
       rememberMessage(msg, recovered)
-      pushNamed(envelope, msg)
+      lane.pushNamed(envelope, msg.authorName)
       return true
     } catch (reason) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',

@@ -292,7 +292,7 @@ internal static class RunSteeringStore
             mark.Parameters.AddWithValue("id", request.Web ?? request.Channel!.Value);
             mark.Parameters.AddWithValue("binding", request.BindingId);
             mark.Parameters.AddWithValue("sender_label", request.Label);
-            mark.Parameters.Add("reply_label", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)request.ReplyLabel ?? DBNull.Value;
+            ChannelInboxStore.AddNullableText(mark, "reply_label", request.ReplyLabel);
             mark.Parameters.AddWithValue("conversation", claim.ConversationId);
             if (await mark.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("A pending steering request changed during boundary delivery.");
