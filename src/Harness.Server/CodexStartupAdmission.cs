@@ -5,7 +5,7 @@ internal sealed record CodexSettings(string ExecutablePath, string HomePath, str
 {
     internal const string DefaultExecutablePath = "/usr/local/bin/codex";
     internal const string DefaultHomePath = "/var/lib/harness/codex";
-    internal const string DefaultRequiredVersion = "codex-cli 0.162.1";
+    internal const string DefaultRequiredVersion = "codex-cli 0.164.0";
 
     internal static CodexSettings FromConfiguration(IConfiguration configuration) =>
         new(

@@ -17,15 +17,15 @@ public sealed class CodexNativeReleaseTests
         try
         {
             var directory = Path.GetDirectoryName(fixture.Executable)!;
-            Assert.Equal("628e35487d888a28f0427fc37501da529dd3d81fcbad7a2c3421c1e8670d92e1",
+            Assert.Equal("b93f6811d3f653f0fb83be4050d857fb9abbb111dfa2ce160563327daff7f306",
                 await HashAsync(fixture.Executable));
-            Assert.Equal("ec71830690a7c0024916ee0c99fbdc635bc6e747ff665ea4f03a8389bbcb6b30",
+            Assert.Equal("8ee4f472e92ac226a189e98998633b2d07f989f208515750764db660369f2926",
                 await HashAsync(Path.Combine(directory, "codex-code-mode-host")));
-            Assert.Equal("01fb705f067bd5365b63d8ad2323a61c8d007733ca5e649437e086f3fb9935d8",
+            Assert.Equal("3a81c19ad10a70436529c58e77898e2a447abe80167f813fc20ec34bd9eafdeb",
                 await HashAsync(Path.Combine(directory, "codex-resources", "bwrap")));
             var identity = await RunMetadataCommandAsync(fixture, fixture.Options(["--version"]));
             Assert.Equal(0, identity.Exit);
-            Assert.Equal("codex-cli 0.162.1", identity.Output.Trim());
+            Assert.Equal("codex-cli 0.164.0", identity.Output.Trim());
             var host = await RunMetadataCommandAsync(fixture, fixture.Options(["--help"]) with
             { FileName = Path.Combine(directory, "codex-code-mode-host") });
             Assert.Equal(0, host.Exit);
@@ -61,7 +61,7 @@ public sealed class CodexNativeReleaseTests
             // Independently make the native controls true in persisted policy.
             // The production thread override must take precedence.
             await File.WriteAllTextAsync(Path.Combine(fixture.Home, "config.toml"),
-                "[features]\nstable_environment_tools = true\ndeferred_executor = true\n");
+                "[features]\nrequest_permissions_tool = true\ndeferred_executor = true\n");
             connection = client.CreateConnection(fixture.Options(["app-server", "--stdio"]));
             Assert.True(processFactory.Process!.MayPersistCredentials);
             Assert.True(connection.HasUnsettledCredentialWriter);
@@ -87,11 +87,11 @@ public sealed class CodexNativeReleaseTests
             var config = await connection.RequestAsync<JsonElement>(CodexAppServerProtocol.ConfigReadMethod,
                 new CodexAppServerProtocol.ConfigReadParams(fixture.Home));
             var seededFeatures = config.GetProperty("config").GetProperty("features");
-            Assert.True(seededFeatures.GetProperty("stable_environment_tools").GetBoolean());
+            Assert.True(seededFeatures.GetProperty("request_permissions_tool").GetBoolean());
             Assert.True(seededFeatures.GetProperty("deferred_executor").GetBoolean());
             var policy = (IReadOnlyDictionary<string, JsonElement>)typeof(CodexAppServerRuntime)
                 .GetField("IsolatedThreadConfig", BindingFlags.Static | BindingFlags.NonPublic)!.GetValue(null)!;
-            Assert.False(policy["features.stable_environment_tools"].GetBoolean());
+            Assert.False(policy["features.request_permissions_tool"].GetBoolean());
             Assert.False(policy["features.deferred_executor"].GetBoolean());
             using var schema = JsonDocument.Parse("{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}");
             var thread = await connection.RequestAsync<CodexAppServerProtocol.ThreadStartResponse>(

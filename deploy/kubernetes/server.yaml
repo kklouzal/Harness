@@ -259,7 +259,7 @@ spec:
             - name: Codex__HomePath
               value: /var/lib/harness/codex
             - name: Codex__RequiredVersion
-              value: codex-cli 0.162.1
+              value: codex-cli 0.164.0
             - name: ClaudeCode__ExecutablePath
               value: /usr/local/bin/claude
             - name: ClaudeCode__HomePath

@@ -20,7 +20,7 @@ public sealed partial class CodexAppServerClientTests
         var scope = new TestCodexAuthenticationScopeStore();
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, scope,
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         try
         {
             var operation = service.RunAsync();
@@ -59,7 +59,7 @@ public sealed partial class CodexAppServerClientTests
             ? new ObjectDisposedException("private-stderr-marker") : new IOException("private-stderr-marker"));
         var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         var service = new CodexAuthenticationDiagnosticService(host, new TestCodexAuthenticationScopeStore(),
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         try
         {
             var operation = service.RunAsync();
@@ -185,7 +185,7 @@ public sealed partial class CodexAppServerClientTests
         factory.ReleaseWriter.TrySetResult();
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, new TestCodexAuthenticationScopeStore(),
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         var operation = service.RunAsync();
         await clock.Created.Task.WaitAsync(TimeSpan.FromSeconds(5));
         clock.AdvanceToExpiry();
@@ -227,7 +227,7 @@ public sealed partial class CodexAppServerClientTests
         }));
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, scope,
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         try
         {
             var operation = service.RunAsync();
@@ -274,7 +274,7 @@ public sealed partial class CodexAppServerClientTests
         var factory = new PossibleWriterFixtureFactory(InitializedFactory(process => process.ServerLifetime));
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, scope,
-            new("/unused", "/unused", "codex-cli 0.162.1"), new ManualLoginClock());
+            new("/unused", "/unused", "codex-cli 0.164.0"), new ManualLoginClock());
         CodexAuthenticationAttempt? attempt = null;
         CodexAuthenticationUseLease? use = null;
         try
@@ -300,7 +300,7 @@ public sealed partial class CodexAppServerClientTests
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var accepted = await host.AcquireAsync(CodexAppServerLaunchOptions.Default, ClientInfo);
         await using var service = new CodexAuthenticationDiagnosticService(host, new TestCodexAuthenticationScopeStore(),
-            new("/unused", "/unused", "codex-cli 0.162.1"), new ManualLoginClock());
+            new("/unused", "/unused", "codex-cli 0.164.0"), new ManualLoginClock());
         await Assert.ThrowsAsync<CodexDiagnosticCapacityException>(() => service.RunAsync());
         Assert.Equal(1, factory.StartCount);
         Assert.False(factory.Process!.KillCalled);
@@ -316,7 +316,7 @@ public sealed partial class CodexAppServerClientTests
         factory.ReleaseWriter.TrySetResult();
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, scope,
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         using var caller = new CancellationTokenSource();
         var wait = service.RunAsync(caller.Token);
         await clock.Created.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -350,7 +350,7 @@ public sealed partial class CodexAppServerClientTests
         factory.ReleaseWriter.TrySetResult();
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, new TestCodexAuthenticationScopeStore(),
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         try
         {
             var operation = service.RunAsync();
@@ -385,7 +385,7 @@ public sealed partial class CodexAppServerClientTests
         var factory = DiagnosticFalseAccountFactory();
         var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, scope,
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         try
         {
             var operation = service.RunAsync();
@@ -430,7 +430,7 @@ public sealed partial class CodexAppServerClientTests
         var scope = new TestCodexAuthenticationScopeStore();
         var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         var service = new CodexAuthenticationDiagnosticService(host, scope,
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         try
         {
             var operation = service.RunAsync();
@@ -460,7 +460,7 @@ public sealed partial class CodexAppServerClientTests
         var scope = new TestCodexAuthenticationScopeStore();
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory), new DiagnosticRejectedStartupAdmission());
         await using var service = new CodexAuthenticationDiagnosticService(host, scope,
-            new("/unused", "/unused", "codex-cli 0.162.1"), new ManualLoginClock());
+            new("/unused", "/unused", "codex-cli 0.164.0"), new ManualLoginClock());
         await using var app = new DiagnosticEndpointFactory(service);
         using var client = app.CreateClient();
         using var response = await client.GetAsync("/api/provider-plugins/codex/authentication/diagnostics");
@@ -492,7 +492,7 @@ public sealed partial class CodexAppServerClientTests
         factory.ReleaseWriter.TrySetResult();
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, new TestCodexAuthenticationScopeStore(),
-            new("/unused", "/unused", "codex-cli 0.162.1"), new ManualLoginClock());
+            new("/unused", "/unused", "codex-cli 0.164.0"), new ManualLoginClock());
         await using var app = new DiagnosticEndpointFactory(service);
         using var client = app.CreateClient();
         using var response = await client.GetAsync("/api/provider-plugins/codex/authentication/diagnostics");
@@ -525,7 +525,7 @@ public sealed partial class CodexAppServerClientTests
         factory.ReleaseWriter.TrySetResult();
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, new TestCodexAuthenticationScopeStore(),
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         var operation = service.RunAsync();
         await clock.Created.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.False(factory.InputClosed.Task.IsCompleted);
@@ -557,7 +557,7 @@ public sealed partial class CodexAppServerClientTests
         factory.ReleaseWriter.TrySetResult();
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAuthenticationDiagnosticService(host, new TestCodexAuthenticationScopeStore(),
-            new("/unused", "/unused", "codex-cli 0.162.1"), clock);
+            new("/unused", "/unused", "codex-cli 0.164.0"), clock);
         await using var app = new DiagnosticEndpointFactory(service);
         using var client = app.CreateClient();
         var request = client.GetAsync("/api/provider-plugins/codex/authentication/diagnostics");
