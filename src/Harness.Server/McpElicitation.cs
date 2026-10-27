@@ -366,6 +366,13 @@ internal static partial class McpElicitationForm
 internal interface IMcpElicitationObserver
 {
     Task CreatedAsync(McpElicitationService.Created request, CancellationToken token);
+
+    /// <summary>
+    /// A request stopped being pending: answered (anywhere), closed when its call ended or
+    /// expired, or closed at startup. Best effort and after the row changed, so a surface that
+    /// must not miss one converges on the durable <c>mcp_elicitations</c> row, not this call.
+    /// </summary>
+    Task ResolvedAsync(McpElicitationService.Resolved request, CancellationToken token);
 }
 
 /// <summary>
@@ -400,6 +407,17 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
     /// <summary>A pending request as created, for observers that present it elsewhere.</summary>
     internal sealed record Created(Guid Id, CallContext Context, string Mode, string Message, IReadOnlyList<McpElicitationField>? Fields,
         string? Url, DateTimeOffset ExpiresAt);
+
+    /// <summary>A request that is no longer pending, with its final status.</summary>
+    internal sealed record Resolved(Guid Id, Guid OwnerUserId, Guid ConversationId, string Status);
+
+    /// <summary>
+    /// Records an answer's other effects in the transaction that settles the request (a channel
+    /// answer finishes its inbound event and enqueues its confirmation there). False when they do
+    /// not apply: the transaction then commits what the recorder changed and nothing is answered.
+    /// </summary>
+    internal delegate Task<bool> AnswerRecorder(NpgsqlConnection connection, NpgsqlTransaction transaction, string status,
+        CancellationToken token);
 
     /// <summary>What happened to one request, for the tool receipt.</summary>
     internal sealed record Outcome(string Mode, string Message, string Status, string? Reason);
@@ -498,12 +516,19 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
         }
         catch (TimeoutException)
         {
-            await CloseAsync(id, "expired", $"Not answered within {Timeout.TotalMinutes:0.#} minutes.");
+            // The row decides: an answer committed just before the timer fired is delivered, as recorded.
+            if (!await CloseAsync(context.OwnerUserId, context.ConversationId, id, "expired", $"Not answered within {Timeout.TotalMinutes:0.#} minutes."))
+                try
+                {
+                    var response = await waiter.Answer.Task.WaitAsync(TimeSpan.FromSeconds(5), CancellationToken.None);
+                    return (response, Result(response.Action switch { "accept" => "accepted", "decline" => "declined", _ => "cancelled" }, null));
+                }
+                catch (TimeoutException) { }
             return (McpElicitationResponse.Decline, Result("expired", $"Not answered within {Timeout.TotalMinutes:0.#} minutes; declined."));
         }
         catch (OperationCanceledException)
         {
-            await CloseAsync(id, "cancelled", "The tool call ended before an answer.");
+            await CloseAsync(context.OwnerUserId, context.ConversationId, id, "cancelled", "The tool call ended before an answer.");
             throw;
         }
         finally
@@ -525,7 +550,8 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
     }
 
     // Best effort and bounded: a row left pending expires on its own and the snapshot hides it.
-    private async Task CloseAsync(Guid id, string status, string resolution)
+    // True when this closed the row (it was still pending).
+    private async Task<bool> CloseAsync(Guid owner, Guid conversationId, Guid id, string status, string resolution)
     {
         try
         {
@@ -539,13 +565,33 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             command.Parameters.AddWithValue("id", id);
             command.Parameters.AddWithValue("status", status);
             command.Parameters.AddWithValue("resolution", resolution);
-            await command.ExecuteNonQueryAsync(timeout.Token);
+            if (await command.ExecuteNonQueryAsync(timeout.Token) == 0) return false;
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning("Closing MCP elicitation {ElicitationId} failed ({ErrorType})", id, exception.GetType().Name);
+            return false;
         }
+        await NotifyResolvedAsync(new(id, owner, conversationId, status));
+        return true;
+    }
+
+    // Other surfaces are best effort, as for creation; each observer is bounded.
+    private async Task NotifyResolvedAsync(Resolved resolved)
+    {
+        foreach (var observer in observers)
+            try
+            {
+                using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+                await observer.ResolvedAsync(resolved, timeout.Token);
+            }
+            catch (Exception exception) when (exception is not OutOfMemoryException)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning("Reporting the resolution of MCP elicitation {ElicitationId} failed ({ErrorType})", resolved.Id,
+                        exception.GetType().Name);
+            }
     }
 
     /// <summary>
@@ -553,7 +599,16 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
     /// <c>decline</c> or <c>cancel</c>. Returns the resulting status.
     /// </summary>
     internal async Task<string> AnswerAsync(Guid owner, Guid conversationId, Guid id, string? action, JsonElement? content,
-        CancellationToken token)
+        CancellationToken token) =>
+        (await AnswerAsync(owner, conversationId, id, action, content, null, token))!;
+
+    /// <summary>
+    /// An answer whose other effects <paramref name="record"/> writes in the same transaction as the
+    /// request's status, so neither commits without the other; the server receives the answer only
+    /// after that commit. Null when the recorder did not apply (nothing was answered).
+    /// </summary>
+    internal async Task<string?> AnswerAsync(Guid owner, Guid conversationId, Guid id, string? action, JsonElement? content,
+        AnswerRecorder? record, CancellationToken token)
     {
         if (action is not ("accept" or "decline" or "cancel"))
             throw McpException.InvalidField("action", "action must be accept, decline or cancel.");
@@ -589,21 +644,29 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             throw McpException.InvalidField("content", "A URL request takes no content; accept means you consent to open it.");
         if (!waiters.TryGetValue(id, out var waiter) || waiter.Context.OwnerUserId != owner)
         {
-            await CloseAsync(id, "cancelled", "The tool call that asked is no longer running.");
+            await CloseAsync(owner, conversationId, id, "cancelled", "The tool call that asked is no longer running.");
             throw new McpException("elicitation_closed", "This request for input is no longer active (its tool call ended or Harness restarted).");
         }
         var status = action switch { "accept" => "accepted", "decline" => "declined", _ => "cancelled" };
-        await using (var update = new NpgsqlCommand("""
-            UPDATE mcp_elicitations SET status=@status, resolution='Answered by the owner.', resolved_at=clock_timestamp()
-            WHERE id=@id AND status='pending'
-            """, connection))
+        await using (var transaction = await connection.BeginTransactionAsync(token))
         {
+            if (record is not null && !await record(connection, transaction, status, token))
+            {
+                await transaction.CommitAsync(token);
+                return null;
+            }
+            await using var update = new NpgsqlCommand("""
+                UPDATE mcp_elicitations SET status=@status, resolution='Answered by the owner.', resolved_at=clock_timestamp()
+                WHERE id=@id AND status='pending' AND expires_at > clock_timestamp()
+                """, connection, transaction);
             update.Parameters.AddWithValue("id", id);
             update.Parameters.AddWithValue("status", status);
             if (await update.ExecuteNonQueryAsync(token) == 0)
                 throw new McpException("elicitation_closed", "This request for input is no longer pending.");
+            await transaction.CommitAsync(token);
         }
         waiter.Answer.TrySetResult(new McpElicitationResponse(action, answer));
+        await NotifyResolvedAsync(new(id, owner, conversationId, status));
         return status;
     }
 
@@ -637,13 +700,19 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
     // Requests live in this process: rows a previous process left pending are closed at startup.
     public async Task StartAsync(CancellationToken token)
     {
-        await using var connection = new NpgsqlConnection(store.ConnectionString);
-        await connection.OpenAsync(token);
-        await using var command = new NpgsqlCommand("""
-            UPDATE mcp_elicitations SET status='cancelled', resolution='Harness restarted before an answer.', resolved_at=clock_timestamp()
-            WHERE status='pending'
-            """, connection);
-        await command.ExecuteNonQueryAsync(token);
+        var closed = new List<Resolved>();
+        await using (var connection = new NpgsqlConnection(store.ConnectionString))
+        {
+            await connection.OpenAsync(token);
+            await using var command = new NpgsqlCommand("""
+                UPDATE mcp_elicitations SET status='cancelled', resolution='Harness restarted before an answer.', resolved_at=clock_timestamp()
+                WHERE status='pending'
+                RETURNING id, owner_user_id, conversation_id
+                """, connection);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token)) closed.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), "cancelled"));
+        }
+        foreach (var resolved in closed) await NotifyResolvedAsync(resolved);
     }
 
     public Task StopAsync(CancellationToken token)

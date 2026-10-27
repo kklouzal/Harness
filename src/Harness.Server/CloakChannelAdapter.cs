@@ -477,6 +477,7 @@ internal sealed class CloakChannelAdapter(
       IChannelInboundMessageEditsCapability,
       IChannelInboundMessageDeletesCapability,
       IChannelOutboundReactionsCapability,
+      IChannelQuestionRetirementCapability,
       IChannelOutboundTypingIndicatorsCapability,
       IChannelOutboundPresenceCapability,
       IChannelVoiceControlCapability,
@@ -699,6 +700,12 @@ internal sealed class CloakChannelAdapter(
                 "Channel activity returned a negative subagent count.");
         return runtime.SetActivityAsync(account.Id, target, activity, cancellationToken);
     }
+
+    public Task RetireQuestionAsync(
+        ChannelAccountContext account,
+        ChannelQuestionRetirement retirement,
+        CancellationToken cancellationToken) =>
+        runtime.RetireQuestionAsync(account.Id, retirement, cancellationToken);
 
     public Task DownloadAsync(
         ChannelAccountContext account,
@@ -1116,6 +1123,9 @@ internal sealed partial class CloakBridgeProcess(
     private readonly Dictionary<Guid,
         TaskCompletionSource<(bool Succeeded, bool Retryable, string? Error)>>
         _pendingActivity = [];
+    private readonly Dictionary<Guid,
+        TaskCompletionSource<(bool Succeeded, bool Retryable, string? Error)>>
+        _pendingQuestionRetirements = [];
     private readonly Dictionary<Guid, TaskCompletionSource<VoiceOperationResult>>
         _pendingVoice = [];
     private readonly Dictionary<Guid, TaskCompletionSource<CloakChannelResolutionResult>>
@@ -1192,7 +1202,7 @@ internal sealed partial class CloakBridgeProcess(
         // Called under _gate. The corresponding Node queues are also bounded;
         // timeout of a caller is not an assertion that SDK work was canceled.
         if (_disposed || process.HasExited || _pending.Count + _pendingVoice.Count
-            + _pendingTyping.Count + _pendingActivity.Count
+            + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count
             + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
             throw new ChannelAuthenticationUnavailableException("Cloak unresolved-operation admission is closed or exhausted; this operation was not dispatched.");
     }
@@ -1213,7 +1223,7 @@ internal sealed partial class CloakBridgeProcess(
                 return new(ChannelSendOutcome.Retryable,
                     "The Cloak bridge stopped before dispatch.");
             if (_pending.Count >= MaxPendingSends || _pending.Count + _pendingVoice.Count
-                + _pendingTyping.Count + _pendingActivity.Count
+                + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count
                 + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
                 return new(ChannelSendOutcome.Retryable,
                     "Cloak has too many unresolved sends; this delivery was not dispatched.");
@@ -1651,6 +1661,58 @@ internal sealed partial class CloakBridgeProcess(
         }
     }
 
+    // Reuses the bridge's retirement of a used question card (its controls removed in one card
+    // edit), with the outcome shown; the bridge finds the card again after a restart.
+    internal async Task RetireQuestionAsync(
+        ChannelQuestionRetirement retirement,
+        CancellationToken cancellationToken)
+    {
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
+        if (retirement.ConversationKind is not ("direct" or "group")
+            || retirement.ConversationKind == "group" && (retirement.Address.ScopeId is null || retirement.NativeTargetUserId is not null)
+            || retirement.ConversationKind == "direct"
+                && (retirement.Address.ScopeId is not null || retirement.Address.ThreadId is not null
+                    || retirement.NativeGroupId is not null || retirement.NativeTargetUserId is null))
+            throw new ChannelQuestionRetirementNotRecoverableException("Cloak question card target is invalid.");
+        var completion = new TaskCompletionSource<
+            (bool Succeeded, bool Retryable, string? Error)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var operationId = Guid.NewGuid();
+        lock (_gate) { CheckPendingAdmission(); _pendingQuestionRetirements.Add(operationId, completion); }
+        try
+        {
+            await WriteAsync(new
+            {
+                type = "question_retire",
+                operationId,
+                conversationKind = retirement.ConversationKind,
+                scopeId = retirement.Address.ScopeId,
+                conversationId = retirement.Address.ConversationId,
+                threadId = retirement.Address.ThreadId,
+                groupId = retirement.NativeGroupId,
+                targetUserId = retirement.NativeTargetUserId,
+                messageId = retirement.NativeMessageId,
+                sentAt = retirement.SentAt,
+                questionId = retirement.QuestionId,
+                outcome = retirement.Outcome
+            }, cancellationToken);
+            var result = await completion.Task.WaitAsync(TimeSpan.FromMinutes(1), cancellationToken);
+            if (!result.Succeeded)
+                throw result.Retryable
+                    ? new ChannelProtocolException(result.Error ?? "Cloak could not retire the question card.")
+                    : new ChannelQuestionRetirementNotRecoverableException(result.Error ?? "Cloak cannot retire this question card.");
+        }
+        catch (TimeoutException exception)
+        {
+            throw new ChannelProtocolException("Cloak did not report a question-card outcome before the timeout.", exception);
+        }
+        finally
+        {
+            lock (_gate) _pendingQuestionRetirements.Remove(operationId);
+        }
+    }
+
     internal async Task<CloakChannelResolution> ResolveChannelAsync(
         ChannelNativeAddress address,
         CancellationToken cancellationToken)
@@ -2073,6 +2135,15 @@ internal sealed partial class CloakBridgeProcess(
                     lock (_gate) _pendingActivity.TryGetValue(activityId, out completion);
                     completion?.TrySetResult(activityResult);
                 }
+                else if (type == "question_retire_result"
+                         && TryReadActivityResult(value, out var retirementId,
+                             out var retirementResult, "operationId"))
+                {
+                    TaskCompletionSource<
+                        (bool Succeeded, bool Retryable, string? Error)>? completion;
+                    lock (_gate) _pendingQuestionRetirements.TryGetValue(retirementId, out completion);
+                    completion?.TrySetResult(retirementResult);
+                }
                 else if (type == "voice_result"
                          && TryReadVoiceResult(value, out var voiceOperationId,
                              out var voiceResult))
@@ -2194,6 +2265,9 @@ internal sealed partial class CloakBridgeProcess(
                 foreach (var completion in _pendingActivity.Values)
                     completion.TrySetResult((false, true,
                         "The Cloak bridge stopped before updating its activity reactions."));
+                foreach (var completion in _pendingQuestionRetirements.Values)
+                    completion.TrySetResult((false, true,
+                        "The Cloak bridge stopped before retiring the question card."));
                 foreach (var completion in _pendingVoice.Values)
                     completion.TrySetResult(new(false, null,
                         "The Cloak bridge stopped before updating its voice session."));
@@ -2384,14 +2458,16 @@ internal sealed partial class CloakBridgeProcess(
         return true;
     }
 
+    // An activity_result (activityId), or a question_retire_result of the same shape (operationId).
     internal static bool TryReadActivityResult(
         JsonElement value,
         out Guid activityId,
-        out (bool Succeeded, bool Retryable, string? Error) result)
+        out (bool Succeeded, bool Retryable, string? Error) result,
+        string idProperty = "activityId")
     {
         activityId = Guid.Empty;
         result = default;
-        if (!value.TryGetProperty("activityId", out var id)
+        if (!value.TryGetProperty(idProperty, out var id)
             || !Guid.TryParse(id.GetString(), out activityId)
             || !value.TryGetProperty("succeeded", out var succeeded)
             || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False)

@@ -249,6 +249,30 @@ internal interface IChannelOutboundReactionsCapability
         ChannelTurnActivity activity,
         CancellationToken cancellationToken);
 }
+// A question card Harness posted whose question is no longer open: the adapter removes its
+// controls and shows the outcome, as it does on its own when one of the controls is used. Not a
+// general outbound edit (OutboundMessageEdits); a channel without it leaves the card as posted.
+internal sealed record ChannelQuestionRetirement(
+    string ConversationKind,
+    ChannelNativeAddress Address,
+    string? NativeTargetUserId,
+    string? NativeGroupId,
+    string NativeMessageId,
+    DateTime? SentAt,
+    string QuestionId,
+    string Outcome);
+
+internal interface IChannelQuestionRetirementCapability
+{
+    /// <summary>
+    /// Idempotent. Throws <see cref="ChannelQuestionRetirementNotRecoverableException"/> when the
+    /// card can never be retired (gone, or not a card), any other exception when a retry may succeed.
+    /// </summary>
+    Task RetireQuestionAsync(
+        ChannelAccountContext account,
+        ChannelQuestionRetirement retirement,
+        CancellationToken cancellationToken);
+}
 internal interface IChannelInboundMessageEditsCapability;
 internal interface IChannelOutboundMessageEditsCapability;
 internal interface IChannelInboundMessageDeletesCapability;

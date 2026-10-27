@@ -210,6 +210,13 @@ internal sealed class CloakRuntimeControl(
         services.GetRequiredService<CloakRuntimeHost>()
             .SetActivityAsync(accountId, target, activity, cancellationToken);
 
+    internal Task RetireQuestionAsync(
+        Guid accountId,
+        ChannelQuestionRetirement retirement,
+        CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>()
+            .RetireQuestionAsync(accountId, retirement, cancellationToken);
+
     internal Task DownloadAttachmentAsync(
         Guid accountId,
         ChannelAttachmentReference attachment,
@@ -717,6 +724,18 @@ internal sealed class CloakRuntimeHost(
             throw new ChannelAuthenticationUnavailableException(
                 "The Cloak account is not connected.");
         await process.SetActivityAsync(target, activity, cancellationToken);
+    }
+
+    internal async Task RetireQuestionAsync(
+        Guid accountId,
+        ChannelQuestionRetirement retirement,
+        CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken);
+        if (process is null)
+            throw new ChannelAuthenticationUnavailableException(
+                "The Cloak account is not connected.");
+        await process.RetireQuestionAsync(retirement, cancellationToken);
     }
 
     internal async Task DownloadAttachmentAsync(

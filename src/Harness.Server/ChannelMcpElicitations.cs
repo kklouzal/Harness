@@ -167,11 +167,15 @@ internal static partial class ChannelMcpElicitations
           AND request.status='pending' AND request.expires_at > clock_timestamp()
         """;
 
-    internal enum AnswerOutcome { NotAnAnswer, Requeue, Reply }
+    internal enum AnswerOutcome { NotAnAnswer, Requeue, Reply, Finished }
 
-    /// <summary>What to do with an inbound message: nothing (not an answer), requeue it, or finish it with a reply.</summary>
+    /// <summary>
+    /// What to do with an inbound message: nothing (not an answer), requeue it, finish it with a
+    /// reply, or nothing more because the answer already finished it (<see cref="Finished"/> is
+    /// the inbox's finish result, for its wake-ups).
+    /// </summary>
     internal sealed record Answer(AnswerOutcome Outcome, string? Status = null, string? Disposition = null,
-        string? Content = null, ChannelMessagePresentation? Presentation = null)
+        string? Content = null, ChannelMessagePresentation? Presentation = null, bool? Finished = null)
     {
         internal static readonly Answer None = new(AnswerOutcome.NotAnAnswer);
     }
@@ -180,11 +184,13 @@ internal static partial class ChannelMcpElicitations
     /// Resolves an inbound text message of an authorized route (its conversation) that answers a
     /// request presented in this channel: a control of the request's question, or a typed number
     /// or label while exactly one presented question is pending at the address. The answer is sent
-    /// through <paramref name="service"/>; the reply confirms it or says the request is no longer
-    /// pending. Anything else is not an answer and continues as an ordinary message.
+    /// through <paramref name="service"/> in one transaction with the event's finish and its
+    /// confirming reply (<see cref="AnswerOutcome.Finished"/>), after
+    /// <paramref name="discardAttachments"/>; a reply says the request is no longer pending.
+    /// Anything else is not an answer and continues as an ordinary message.
     /// </summary>
     internal static async Task<Answer> ResolveAsync(string connectionString, McpElicitationService service,
-        ChannelInboundReceipt receipt, Guid conversationId, CancellationToken token)
+        ChannelInboundReceipt receipt, Guid conversationId, Func<Task> discardAttachments, CancellationToken token)
     {
         if (receipt.Kind != "message" || receipt.ChannelMode != "text"
             || receipt.QuestionId is null && (receipt.Attachments.Count > 0 || string.IsNullOrWhiteSpace(receipt.Content)))
@@ -248,11 +254,21 @@ internal static partial class ChannelMcpElicitations
             return Reply("failed", "invalid_mcp_elicitation_answer",
                 $"Harness could not match that answer to the choices of MCP server '{server}'. Answer the request in the Harness web UI.",
                 ChannelPresentationTone.Error, "MCP request for input");
-        string status;
+        bool? finished = null;
         try
         {
-            status = await service.AnswerAsync(receipt.OwnerUserId, conversationId, target.Id, choice.Action,
+            await discardAttachments();
+            // The confirmation commits with the answer, so a crash or failure leaves both or neither:
+            // a retried event either answers again or finds the request answered by itself.
+            await service.AnswerAsync(receipt.OwnerUserId, conversationId, target.Id, choice.Action,
                 choice.Value is { } value ? JsonSerializer.SerializeToElement(new Dictionary<string, JsonElement> { [question.Field.Name] = value }) : null,
+                async (connection, transaction, status, recordToken) =>
+                {
+                    var reply = Confirmation(status, choice.Label, server);
+                    finished = await ChannelInboxStore.FinishWithResponseAsync(connection, transaction, receipt, reply.Status!,
+                        reply.Disposition!, reply.Content!, reply.Presentation, recordToken);
+                    return finished is true;
+                },
                 token);
         }
         catch (McpException exception) when (exception.Code is "elicitation_not_found" or "elicitation_closed")
@@ -265,16 +281,17 @@ internal static partial class ChannelMcpElicitations
                 $"Harness could not send that answer to MCP server '{server}': {TextBounds.BoundDiagnostic(exception.Message, 500)}",
                 ChannelPresentationTone.Error, $"Request from MCP server '{server}'");
         }
-        return status switch
+        return new(AnswerOutcome.Finished, Finished: finished);
+
+        static Answer Confirmation(string status, string label, string server) => status switch
         {
-            "accepted" => Reply("admitted", "mcp_elicitation_answered", $"Sent “{choice.Label}” to MCP server '{server}'.",
+            "accepted" => Reply("admitted", "mcp_elicitation_answered", $"Sent “{label}” to MCP server '{server}'.",
                 ChannelPresentationTone.Success, $"Request from MCP server '{server}'"),
             "declined" => Reply("admitted", "mcp_elicitation_answered", $"Declined the request from MCP server '{server}'.",
                 ChannelPresentationTone.Informational, $"Request from MCP server '{server}'"),
             _ => Reply("admitted", "mcp_elicitation_answered", $"Cancelled the request from MCP server '{server}'.",
                 ChannelPresentationTone.Informational, $"Request from MCP server '{server}'")
         };
-
         static IReadOnlyList<McpElicitationField>? Fields(McpElicitationService.View view) =>
             view.Fields is { } fields ? McpElicitationForm.FromJson(fields) : null;
         static Answer Stale() => Reply("ignored", "stale_mcp_elicitation",
@@ -296,8 +313,11 @@ internal static partial class ChannelMcpElicitations
 /// Presents each new MCP request for input in the text channel its run's turn came from (the
 /// run's channel origin, as its replies are), as one outbound message keyed by the request.
 /// Runs started elsewhere (Web, schedules) and voice turns enqueue nothing: the web card stays.
+/// A request that is no longer pending wakes <see cref="ChannelMcpElicitationCardWorker"/>,
+/// which retires its question card.
 /// </summary>
-internal sealed class ChannelMcpElicitationPresenter(IConfiguration configuration, ChannelTransportWakeSignal outboxWakeSignal)
+internal sealed class ChannelMcpElicitationPresenter(IConfiguration configuration, ChannelTransportWakeSignal outboxWakeSignal,
+    ChannelMcpElicitationCardWakeSignal cardWakeSignal)
     : IMcpElicitationObserver
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -331,5 +351,192 @@ internal sealed class ChannelMcpElicitationPresenter(IConfiguration configuratio
         command.Parameters.AddWithValue("content", projection.Content);
         command.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value = ChannelOutboxStore.SerializePresentation(projection.Presentation!);
         if (await command.ExecuteNonQueryAsync(token) == 1) outboxWakeSignal.Signal();
+    }
+
+    public Task ResolvedAsync(McpElicitationService.Resolved request, CancellationToken token)
+    {
+        cardWakeSignal.Signal();
+        return Task.CompletedTask;
+    }
+}
+
+internal sealed class ChannelMcpElicitationCardWakeSignal : CoalescingWakeSignal;
+
+/// <summary>
+/// Retires the question card of each presented MCP request that is no longer pending (answered
+/// here or in the web UI, declined, cancelled, expired, or closed at startup): the channel's
+/// <see cref="IChannelQuestionRetirementCapability"/> removes its controls and shows the outcome,
+/// as Cloak does by itself when a control is used. Driven by the durable rows, so it is idempotent
+/// and resumes after a restart; resolutions wake it and it also polls (a request can expire with
+/// nobody closing its row, and a card can be sent after its request was resolved). A card is
+/// settled once retired, when it can never be retired, or after <see cref="MaxAttempts"/> failures;
+/// retirement is presentation only and never changes the request or the reply.
+/// </summary>
+internal sealed class ChannelMcpElicitationCardWorker(
+    IConfiguration configuration,
+    ChannelAdapterCatalog adapters,
+    ChannelMcpElicitationCardWakeSignal wakeSignal,
+    DatabaseInitializationReadiness readiness,
+    TimeProvider timeProvider,
+    ILogger<ChannelMcpElicitationCardWorker> logger) : BackgroundService
+{
+    internal const int MaxAttempts = 8;
+    private const int BatchSize = 64;
+    private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(15);
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly Dictionary<Guid, DateTimeOffset> _retryAt = [];
+
+    private sealed record Card(Guid Id, ChannelAccountContext Account, ChannelQuestionRetirement? Retirement);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await readiness.WaitAsync(stoppingToken);
+        try
+        {
+            while (!stoppingToken.IsCancellationRequested)
+            {
+                try { await ReconcileOnceAsync(stoppingToken); }
+                catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception, "MCP question card retirement storage failed; retrying");
+                }
+                await wakeSignal.WaitAsync(RefreshInterval, stoppingToken);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+    }
+
+    internal async Task ReconcileOnceAsync(CancellationToken token)
+    {
+        var cards = await ReadAsync(token);
+        var current = cards.Select(card => card.Id).ToHashSet();
+        foreach (var stale in _retryAt.Keys.Where(id => !current.Contains(id)).ToArray()) _retryAt.Remove(stale);
+        foreach (var card in cards)
+        {
+            if (_retryAt.TryGetValue(card.Id, out var retryAt) && retryAt > timeProvider.GetUtcNow()) continue;
+            if (card.Retirement is null)
+            {
+                await SettleAsync(card.Id, "The channel reported no message id for the card.", token);
+                continue;
+            }
+            // A channel without question retirement keeps the card as posted; its controls are revalidated.
+            if (!adapters.TryResolveCapability<IChannelQuestionRetirementCapability>(card.Account.Type, out var capability) || capability is null)
+            {
+                await SettleAsync(card.Id, null, token);
+                continue;
+            }
+            try
+            {
+                await capability.RetireQuestionAsync(card.Account, card.Retirement, token);
+                _retryAt.Remove(card.Id);
+                await SettleAsync(card.Id, null, token);
+            }
+            catch (ChannelQuestionRetirementNotRecoverableException exception)
+            {
+                _retryAt.Remove(card.Id);
+                await SettleAsync(card.Id, exception.Message, token);
+            }
+            catch (ChannelAuthenticationUnavailableException)
+            {
+                // The account is not connected: not an attempt; retried once it is.
+                _retryAt[card.Id] = timeProvider.GetUtcNow() + TimeSpan.FromSeconds(60);
+            }
+            catch (Exception exception) when (!token.IsCancellationRequested && exception is not (NpgsqlException or TimeoutException))
+            {
+                var attempts = await FailAsync(card.Id, exception.Message, token);
+                _retryAt[card.Id] = timeProvider.GetUtcNow() + TimeSpan.FromSeconds(Math.Min(300, 5 << Math.Min(attempts - 1, 6)));
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning("Retiring the MCP question card of outbox message {OutboxId} failed (attempt {Attempt} of {MaxAttempts}, {ErrorType})",
+                        card.Id, attempts, MaxAttempts, exception.GetType().Name);
+            }
+        }
+    }
+
+    /// <summary>What the retired card says about its request.</summary>
+    internal static string Outcome(string? status, string? resolution)
+    {
+        var detail = resolution is null or "Answered by the owner." ? null : TextBounds.Ellipsize(resolution, 200);
+        var label = status switch
+        {
+            "accepted" => "Request answered",
+            "declined" => "Request declined",
+            "cancelled" => "Request cancelled",
+            "expired" or "pending" => "Request expired",
+            _ => "Request closed"
+        };
+        return detail is null ? label : $"{label}: {detail}";
+    }
+
+    private async Task<IReadOnlyList<Card>> ReadAsync(CancellationToken token)
+    {
+        // A pending request past its expiry can no longer be answered (an answer requires
+        // expires_at in the future), so its card is retired as expired.
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT o.id, a.id, a.owner_user_id, a.type, a.configuration::text,
+                   o.conversation_kind, o.native_scope_id, o.native_conversation_id, o.native_thread_id,
+                   o.native_target_user_id, o.native_group_id, o.external_message_id, o.source_elicitation_id,
+                   COALESCE(e.status, 'closed'), e.resolution, o.dispatched_at
+            FROM channel_outbox o
+            INNER JOIN channel_accounts a ON a.id=o.account_id AND a.owner_user_id=o.owner_user_id
+            LEFT JOIN mcp_elicitations e ON e.id=o.source_elicitation_id AND e.owner_user_id=o.owner_user_id
+            WHERE o.source_elicitation_id IS NOT NULL AND o.elicitation_retired_at IS NULL AND o.status='sent'
+              AND o.presentation->>'kind'='question'
+              AND (e.id IS NULL OR e.status<>'pending' OR e.expires_at <= clock_timestamp())
+              AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
+            ORDER BY o.created_at, o.id
+            LIMIT @limit;
+            """, connection);
+        command.Parameters.AddWithValue("limit", BatchSize);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        var cards = new List<Card>();
+        while (await reader.ReadAsync(token))
+        {
+            string? Text(int ordinal) => reader.IsDBNull(ordinal) ? null : reader.GetString(ordinal);
+            var account = new ChannelAccountContext(reader.GetGuid(1), reader.GetGuid(2), reader.GetString(3),
+                ChannelConfiguration.Parse(reader.GetString(4)));
+            cards.Add(new(reader.GetGuid(0), account, Text(11) is { } messageId
+                ? new(reader.GetString(5), new(Text(6), reader.GetString(7), Text(8)), Text(9), Text(10), messageId,
+                    reader.IsDBNull(15) ? null : reader.GetDateTime(15), reader.GetGuid(12).ToString("D"),
+                    Outcome(reader.GetString(13), Text(14)))
+                : null));
+        }
+        return cards;
+    }
+
+    private async Task SettleAsync(Guid id, string? error, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE channel_outbox
+            SET elicitation_retired_at=clock_timestamp(), elicitation_retirement_error=@error, updated_at=clock_timestamp()
+            WHERE id=@id AND elicitation_retired_at IS NULL;
+            """, connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.Add("error", NpgsqlDbType.Text).Value = error is null ? DBNull.Value : TextBounds.BoundDiagnostic(error, 1_000);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    private async Task<int> FailAsync(Guid id, string error, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE channel_outbox
+            SET elicitation_retirement_attempts=elicitation_retirement_attempts + 1,
+                elicitation_retirement_error=@error,
+                elicitation_retired_at=CASE WHEN elicitation_retirement_attempts + 1 >= @max THEN clock_timestamp() END,
+                updated_at=clock_timestamp()
+            WHERE id=@id AND elicitation_retired_at IS NULL
+            RETURNING elicitation_retirement_attempts;
+            """, connection);
+        command.Parameters.AddWithValue("id", id);
+        command.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic(error, 1_000));
+        command.Parameters.AddWithValue("max", MaxAttempts);
+        return await command.ExecuteScalarAsync(token) is int attempts ? attempts : MaxAttempts;
     }
 }

@@ -156,6 +156,7 @@ builder.Services.AddSingleton<ChannelInboxWakeSignal>();
 builder.Services.AddSingleton<ChannelVoiceOutboxWakeSignal>();
 builder.Services.AddSingleton<ChannelTypingWakeSignal>();
 builder.Services.AddSingleton<ChannelActivityWakeSignal>();
+builder.Services.AddSingleton<ChannelMcpElicitationCardWakeSignal>();
 builder.Services.AddSingleton<ChannelTopologyWakeSignal>();
 builder.Services.AddSingleton<RunActivityTracker>();
 builder.Services.AddSingleton<ChannelInboxStore>();
@@ -198,6 +199,7 @@ builder.Services.AddHostedService(sp => sp.GetRequiredService<CloakRuntimeHost>(
 builder.Services.AddHostedService<ChannelInboxWorker>();
 builder.Services.AddHostedService<ChannelTypingWorker>();
 builder.Services.AddHostedService<ChannelActivityWorker>();
+builder.Services.AddHostedService<ChannelMcpElicitationCardWorker>();
 builder.Services.AddHostedService<ChannelOutboxWorker>();
 builder.Services.AddHostedService<ChannelTopologyWorker>();
 builder.Services.AddHostedService<ChannelVoiceOutboxWorker>();

@@ -4962,6 +4962,18 @@ internal sealed class DatabaseInitializer(
                 CHECK (source_elicitation_id IS NULL
                     OR (source_run_id IS NULL AND presentation IS NOT NULL AND NOT presentation_pending));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        -- Retirement of a presented question card once its request is no longer pending
+        -- (ChannelMcpElicitationCardWorker): settled when retired, unrecoverable or out of attempts.
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS elicitation_retired_at timestamp with time zone;
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS elicitation_retirement_attempts integer NOT NULL DEFAULT 0;
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS elicitation_retirement_error text;
+        DO $$ BEGIN
+            ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_elicitation_retirement_check
+                CHECK (elicitation_retirement_attempts >= 0
+                    AND (elicitation_retirement_error IS NULL OR char_length(elicitation_retirement_error) <= 1000)
+                    AND (source_elicitation_id IS NOT NULL OR (elicitation_retired_at IS NULL
+                        AND elicitation_retirement_attempts = 0 AND elicitation_retirement_error IS NULL)));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         DO $$ BEGIN
             ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_generated_file_check
                 CHECK ((generated_file_name IS NULL) = (generated_file IS NULL)
@@ -5033,6 +5045,10 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_outbox_elicitation_address_idx
             ON channel_outbox (owner_user_id, account_id, native_conversation_id)
             WHERE source_elicitation_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS channel_outbox_elicitation_retirement_idx
+            ON channel_outbox (created_at, id)
+            WHERE source_elicitation_id IS NOT NULL AND elicitation_retired_at IS NULL AND status = 'sent'
+              AND presentation->>'kind' = 'question';
         DROP INDEX IF EXISTS channel_outbox_source_run_idx;
         CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_run_sequence_idx
             ON channel_outbox (source_run_id, source_run_sequence)

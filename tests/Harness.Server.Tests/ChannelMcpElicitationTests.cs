@@ -115,4 +115,18 @@ public sealed class ChannelMcpElicitationTests
         Assert.Contains("The link is shown only in the Harness web UI", link.Content, StringComparison.Ordinal);
         Assert.Contains($"Open {ChannelMcpElicitations.WebLink} or {ChannelMcpElicitations.WebLink}", link.Content, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public void ARetiredQuestionCardNamesItsOutcomeAndWhyWhenItWasNotTheOwner()
+    {
+        Assert.Equal("Request answered", ChannelMcpElicitationCardWorker.Outcome("accepted", "Answered by the owner."));
+        Assert.Equal("Request declined", ChannelMcpElicitationCardWorker.Outcome("declined", "Answered by the owner."));
+        Assert.Equal("Request cancelled: The tool call ended before an answer.",
+            ChannelMcpElicitationCardWorker.Outcome("cancelled", "The tool call ended before an answer."));
+        Assert.Equal("Request expired: Not answered within 10 minutes.", ChannelMcpElicitationCardWorker.Outcome("expired", "Not answered within 10 minutes."));
+        // Pending past its expiry (nobody closed it), or a request whose row is gone.
+        Assert.Equal("Request expired", ChannelMcpElicitationCardWorker.Outcome("pending", null));
+        Assert.Equal("Request closed", ChannelMcpElicitationCardWorker.Outcome("closed", null));
+        Assert.True(ChannelMcpElicitationCardWorker.Outcome("cancelled", new string('x', 500)).Length <= 220);
+    }
 }

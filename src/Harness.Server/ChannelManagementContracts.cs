@@ -128,6 +128,9 @@ internal sealed class ChannelAuthenticationUnavailableException(
 internal sealed class ChannelActivityNotRecoverableException(string message)
     : Exception(message);
 
+internal sealed class ChannelQuestionRetirementNotRecoverableException(string message)
+    : Exception(message);
+
 internal sealed class ChannelAttachmentUnavailableException(
     string message,
     bool retryable,

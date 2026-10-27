@@ -38,6 +38,10 @@ import {
   createOwnedFfmpegResource,
   enqueueVoiceStatus,
   fetchActivityMessages,
+  questionCardRetired,
+  retireQuestionCard,
+  retiredQuestionCard,
+  validQuestionRetireCommand,
   findForumPost,
   findThread,
   forumRecoveryBatch,
@@ -4616,4 +4620,94 @@ test('transport failures after dispatch are indeterminate, not replayable retry 
     assert.equal(classifySendError({ status, message: 'transport failure' }, true).outcome, 'indeterminate')
     assert.equal(classifySendError({ status, message: 'transport failure' }, false).outcome, 'retryable')
   }
+})
+
+// Core retires a question card whose MCP request is no longer pending, by the same edit as a used card.
+const questionCard = (overrides = {}) => {
+  const edits = []
+  const message = {
+    messageId: 'card', authorId: 'bot', serverId: 'server', channelId: 'channel', isDM: false,
+    createdAt: new Date('2026-10-27T10:00:00Z'), content: 'MCP server asks: Which?\n\n1. A\n2. B',
+    card: { embeds: [{ title: 'Request', description: 'Which?', footer: { text: 'Declined if not answered by 10:10 UTC' } }],
+      components: [{ type: 'row', components: [{ type: 'select', customId: 'harness:q:one:question-1' }] }] },
+    async editCard(edit) { edits.push(['card', edit]) },
+    async edit(content) { edits.push(['text', content]) },
+    ...overrides,
+  }
+  return { message, edits }
+}
+const retireCommand = (overrides = {}) => ({
+  type: 'question_retire', operationId: 'op-1', conversationKind: 'group', scopeId: 'server', conversationId: 'channel',
+  threadId: null, groupId: null, targetUserId: null, messageId: 'card', sentAt: '2026-10-27T10:00:00.000Z',
+  questionId: 'question-1', outcome: 'Request answered', ...overrides,
+})
+
+test('a used question card and a retired one share one edit; the retirement shows its outcome once', () => {
+  const { message } = questionCard()
+  assert.deepEqual(retiredQuestionCard(message), { content: message.content, embed: message.card.embeds[0], components: [] })
+  const retired = retiredQuestionCard(message, 'Request cancelled: Harness restarted before an answer.')
+  assert.deepEqual(retired.components, [])
+  assert.equal(retired.embed.footer.text, 'Request cancelled: Harness restarted before an answer.')
+  assert.equal(retired.embed.title, 'Request')
+  assert.equal(retired.content, `${message.content}\n\nRequest cancelled: Harness restarted before an answer.`)
+  // Re-retiring an edited card leaves its text as it is.
+  const edited = { ...message, content: retired.content, card: { embeds: [retired.embed], components: [] } }
+  assert.equal(retiredQuestionCard(edited, 'Request cancelled: Harness restarted before an answer.').content, retired.content)
+  assert.equal(questionCardRetired(edited, 'Request cancelled: Harness restarted before an answer.'), true)
+  assert.equal(questionCardRetired(edited, 'Request answered'), false)
+  assert.equal(questionCardRetired(message, 'Request answered'), false, 'controls remain')
+  assert.equal(retiredQuestionCard(message, 'x'.repeat(300)).embed.footer.text.length, 256)
+})
+
+test('question retirement commands are validated by conversation kind', () => {
+  assert.equal(validQuestionRetireCommand(retireCommand()), true)
+  assert.equal(validQuestionRetireCommand(retireCommand({ threadId: 'thread' })), true)
+  assert.equal(validQuestionRetireCommand(retireCommand({ conversationKind: 'direct', scopeId: null, targetUserId: 'peer' })), true)
+  for (const invalid of [{ conversationKind: 'voice' }, { scopeId: null }, { targetUserId: 'peer' }, { messageId: '' }, { questionId: '' },
+    { outcome: '' }, { operationId: null }, { sentAt: 'soon' }])
+    assert.equal(validQuestionRetireCommand(retireCommand(invalid)), false, JSON.stringify(invalid))
+  assert.equal(validQuestionRetireCommand(retireCommand({ conversationKind: 'direct', scopeId: null })), false, 'a DM names its peer')
+  assert.equal(validQuestionRetireCommand(retireCommand({ conversationKind: 'direct', scopeId: null, targetUserId: 'peer', threadId: 't' })), false)
+})
+
+test('a question card is retired from the cache or found again in history, idempotently and only its own', async () => {
+  const cached = questionCard()
+  const state = { cards: new Map([['card', cached.message]]), echoes: new Map() }
+  const client = { user: { id: 'bot' }, capabilities: () => ({}), async fetchMessages() { assert.fail('the cached card is used') } }
+  await retireQuestionCard(retireCommand(), client, state)
+  assert.equal(cached.edits.length, 1)
+  assert.deepEqual(cached.edits[0][1].components, [])
+  assert.equal(cached.edits[0][1].embed.footer.text, 'Request answered')
+  assert.equal(state.cards.has('card'), false)
+
+  // After a restart: found in the conversation's history (around its send time); already retired means no edit.
+  const fetched = questionCard()
+  const history = { user: { id: 'bot' }, capabilities: () => ({}), async fetchMessages(server, channel, options) {
+    assert.deepEqual([server, channel, options.around?.toISOString(), options.threadId], ['server', 'channel', '2026-10-27T10:00:00.000Z', 'thread'])
+    return [{ ...fetched.message, messageId: 'other' }, fetched.message]
+  } }
+  await retireQuestionCard(retireCommand({ threadId: 'thread', outcome: 'Request expired' }), history, null, 'thread')
+  assert.equal(fetched.edits.length, 1)
+  const done = { ...fetched.message, card: { embeds: [{ ...fetched.message.card.embeds[0], footer: { text: 'Request expired' } }], components: [] } }
+  const again = { ...history, async fetchMessages() { return [done] } }
+  await retireQuestionCard(retireCommand({ threadId: 'thread', outcome: 'Request expired' }), again, null, 'thread')
+  assert.equal(fetched.edits.length, 1, 'an already retired card is not edited again')
+
+  // A numbered question sent as plain text gets the outcome as its last paragraph.
+  const text = questionCard({ card: undefined })
+  await retireQuestionCard(retireCommand(), { ...client, async fetchMessages() { return [text.message] } }, null)
+  assert.deepEqual(text.edits, [['text', `${text.message.content}\n\nRequest answered`]])
+
+  // DMs are read through their peer.
+  const dm = questionCard({ serverId: null, isDM: true })
+  await retireQuestionCard(retireCommand({ conversationKind: 'direct', scopeId: null, targetUserId: 'peer' }),
+    { user: { id: 'bot' }, capabilities: () => ({}), async fetchDmMessages(peer) { assert.equal(peer, 'peer'); return [dm.message] } }, null)
+  assert.equal(dm.edits.length, 1)
+
+  // Gone, another author's message, or a card of another question: not retryable.
+  for (const messages of [[], [{ ...questionCard().message, authorId: 'someone' }],
+    [questionCard({ card: { embeds: [], components: [{ type: 'row', components: [{ customId: 'harness:q:one:question-2' }] }] } }).message]])
+    await assert.rejects(retireQuestionCard(retireCommand(), { ...client, async fetchMessages() { return messages } }, null),
+      (error) => error.retryable === false)
+  await assert.rejects(retireQuestionCard(retireCommand(), { capabilities: () => ({}) }, null), /not ready/)
 })

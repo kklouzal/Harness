@@ -993,6 +993,28 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void BridgeQuestionRetirementResultsAreReadByTheirOperationIdentity()
+    {
+        var id = Guid.NewGuid();
+        Assert.True(CloakBridgeProcess.TryReadActivityResult(
+            JsonSerializer.SerializeToElement(new
+            {
+                type = "question_retire_result",
+                operationId = id,
+                succeeded = false,
+                retryable = false,
+                error = "Cloak could not find the question card in its conversation."
+            }), out var parsedId, out var result, "operationId"));
+        Assert.Equal(id, parsedId);
+        Assert.Equal((false, false, "Cloak could not find the question card in its conversation."), result);
+        // An activity identity is not an operation identity.
+        Assert.False(CloakBridgeProcess.TryReadActivityResult(
+            JsonSerializer.SerializeToElement(new { activityId = id, succeeded = true, retryable = false }),
+            out _, out _, "operationId"));
+        Assert.True(typeof(IChannelQuestionRetirementCapability).IsAssignableFrom(typeof(CloakChannelAdapter)));
+    }
+
+    [Fact]
     public void BridgeChannelResultsPreserveAuthoritativeTypeAndRejectMalformedTopology()
     {
         var id = Guid.NewGuid();

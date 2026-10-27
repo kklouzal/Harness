@@ -126,6 +126,8 @@ let voiceContextEpoch = {}
 let voiceSpeakerInvalidation = null
 let forumRuntime = null
 let activityReactionIds = null
+// The current client's caches of its own question cards (set by start()).
+let questionCardRuntime = null
 const forumParentKeys = new Set()
 const recentMessages = new Map()
 let topologySequence = 0
@@ -3517,6 +3519,86 @@ function isHarnessQuestionCard(message, botId = null) {
         && component.customId.startsWith('harness:q:'))) === true
 }
 
+/**
+ * The edit that retires a Harness question card: its text and embed without the controls (Cloak
+ * removes a used card's controls this way). With an outcome from Core, the outcome also becomes
+ * the embed's footer and the text's last paragraph, so the card says what became of its question.
+ */
+export function retiredQuestionCard(message, outcome = null) {
+  const embed = message?.card?.embeds?.[0]
+  const content = typeof message?.content === 'string' ? message.content : ''
+  if (outcome == null) return { content, ...(embed ? { embed } : {}), components: [] }
+  const line = withEllipsis(outcome, 256)
+  return {
+    content: content.endsWith(`\n\n${line}`) || content === line ? content : content ? `${content}\n\n${line}` : line,
+    ...(embed ? { embed: { ...embed, footer: { text: line } } } : {}),
+    components: [],
+  }
+}
+
+/** Whether a card already shows this retirement (no Harness controls, the outcome as its footer or last paragraph). */
+export function questionCardRetired(message, outcome) {
+  if (isHarnessQuestionCard(message)) return false
+  const line = withEllipsis(outcome, 256)
+  const embed = message?.card?.embeds?.[0]
+  return embed ? embed.footer?.text === line : typeof message?.content === 'string' && message.content.endsWith(line)
+}
+
+export function validQuestionRetireCommand(command) {
+  const direct = command?.conversationKind === 'direct'
+  return command != null && validString(command.operationId, 100)
+    && (direct || command.conversationKind === 'group')
+    && validString(command.messageId) && validString(command.conversationId)
+    && validString(command.questionId, 50) && validString(command.outcome, 1_000)
+    && (direct ? command.scopeId == null && command.threadId == null && command.groupId == null && validString(command.targetUserId)
+      : validString(command.scopeId) && command.targetUserId == null
+        && (command.threadId == null || validString(command.threadId))
+        && (command.groupId == null || validString(command.groupId)))
+    && (command.sentAt == null || validString(command.sentAt, 100) && Number.isFinite(Date.parse(command.sentAt)))
+}
+
+/**
+ * Retires one of this bot's question cards for Core (a question that is no longer open), by the
+ * same edit as a used card: cached, or found again in the conversation's history after a restart.
+ * Idempotent; a card that is gone, or never was a card of this bot, cannot be retired (not retryable).
+ */
+export async function retireQuestionCard(command, activeClient, state = null, subconversationKind = 'thread') {
+  const botId = activeClient?.user?.id
+  if (!validString(botId)) throw new Error('Cloak client is not ready.')
+  let message = state?.cards.get(command.messageId) ?? state?.echoes.get(command.messageId) ?? null
+  if (!message) {
+    const messages = await fetchActivityMessages({
+      conversationKind: command.conversationKind, scopeId: command.scopeId ?? null,
+      conversationId: command.conversationId, threadId: command.threadId ?? null,
+      groupId: command.groupId ?? null, messageId: command.messageId,
+      userId: command.targetUserId ?? botId, occurredAt: command.sentAt ?? null,
+    }, activeClient, subconversationKind)
+    message = Array.isArray(messages)
+      ? messages.find((candidate) => candidate?.messageId === command.messageId && candidate.authorId === botId) ?? null
+      : null
+  }
+  if (!message || message.authorId !== botId) {
+    const error = new Error('Cloak could not find the question card in its conversation.')
+    error.retryable = false
+    throw error
+  }
+  // A card's controls name its question; a card of another question is never edited.
+  const named = message.card?.components?.flatMap((row) => row.components ?? [])
+    .map((component) => component.customId).filter((id) => typeof id === 'string' && id.startsWith('harness:q:')) ?? []
+  if (named.some((id) => !id.endsWith(`:${command.questionId}`))) {
+    const error = new Error('The Cloak message is a card of another question.')
+    error.retryable = false
+    throw error
+  }
+  if (!questionCardRetired(message, command.outcome)) {
+    const edit = retiredQuestionCard(message, command.outcome)
+    if (message.card) await message.editCard(edit)
+    else await message.edit(edit.content)
+  }
+  state?.cards.delete(command.messageId)
+  state?.echoes.delete(command.messageId)
+}
+
 export async function fetchQuestionCard(interaction, activeClient, limit = 100) {
   if (!interaction || !activeClient || !validString(interaction.messageId)
       || !validString(interaction.userId) || !validString(interaction.channelId)
@@ -4113,6 +4195,23 @@ export async function reconcileActivityReactions(
   }
   if (terminal) state.recovered = false
   return state
+}
+
+async function handleQuestionRetire(command) {
+  try {
+    if (!validQuestionRetireCommand(command)) {
+      const error = new Error('Invalid Cloak question retirement.')
+      error.retryable = false
+      throw error
+    }
+    const subconversationKind = command.conversationKind === 'group' && command.threadId != null
+      ? await resolveSubconversationKind(command) : 'thread'
+    await retireQuestionCard(command, client, questionCardRuntime, subconversationKind ?? 'thread')
+    emit({ type: 'question_retire_result', operationId: command.operationId, succeeded: true, retryable: false })
+  } catch (reason) {
+    emit({ type: 'question_retire_result', operationId: safeCorrelationId(command?.operationId),
+      succeeded: false, retryable: reason?.retryable !== false, error: safeError(reason) })
+  }
 }
 
 async function handleActivity(command) {
@@ -5250,6 +5349,7 @@ async function start(raw) {
   }
   const recoverQuestionCard = (interaction) =>
     recoverQuestionCardWithCache(interaction, activeClient, questionRecoveryState)
+  questionCardRuntime = { cards: ownQuestionCards, echoes: ownMessageEchoes }
   activeClient.on('sendRejected', (rejection) => emit({
     // The ACK promise owns exact delivery correlation. Route hints cannot
     // identify one Harness delivery when several share a conversation.
@@ -5359,12 +5459,7 @@ async function start(raw) {
         ownQuestionCards.delete(interaction.messageId)
         ownMessageEchoes.delete(interaction.messageId)
         try {
-          const embed = ownCard.card?.embeds?.[0]
-          await ownCard.editCard({
-            content: ownCard.content,
-            ...(embed ? { embed } : {}),
-            components: [],
-          })
+          await ownCard.editCard(retiredQuestionCard(ownCard))
         } catch (reason) {
           emit({ type: 'error', error: `Cloak question controls could not be retired: ${safeError(reason)}` })
         }
@@ -5681,6 +5776,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         succeeded: false, nativeSettled: true, error: 'Cloak media tools are unavailable until the account is ready.' })
     } else if (value?.type === 'media_cancel') {
       if (validString(value.operationId, 100)) mediaCommandRuntime?.cancel(value.operationId)
+    } else if (value?.type === 'question_retire') {
+      void sendQueue.run(() => handleQuestionRetire(value)).catch((reason) => emit({
+        type: 'question_retire_result', operationId: safeCorrelationId(value?.operationId),
+        succeeded: false, retryable: true, error: safeError(reason),
+      }))
     } else if (value?.type === 'activity') {
       void sendQueue.run(() => handleActivity(value)).catch((reason) => emit({
         type: 'activity_result', activityId: safeCorrelationId(value?.activityId),

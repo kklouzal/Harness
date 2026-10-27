@@ -236,6 +236,29 @@ internal sealed class ChannelInboxStore(
         CancellationToken cancellationToken,
         ChannelMessagePresentation? presentation = null)
     {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        var applied = await FinishWithResponseAsync(connection, null, receipt, status, disposition, content, presentation, cancellationToken);
+        SignalFinished(applied);
+        return applied is true;
+    }
+
+    /// <summary>
+    /// <see cref="FinishWithResponseAsync(ChannelInboundReceipt, string, string, string, CancellationToken, ChannelMessagePresentation?)"/>
+    /// in the caller's transaction, without the wake-ups (<see cref="SignalFinished"/> after its
+    /// commit). True: finished with the reply enqueued; false: the source changed meanwhile, so the
+    /// event was requeued instead; null: this claim no longer holds the event.
+    /// </summary>
+    internal static async Task<bool?> FinishWithResponseAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction? transaction,
+        ChannelInboundReceipt receipt,
+        string status,
+        string disposition,
+        string content,
+        ChannelMessagePresentation? presentation,
+        CancellationToken cancellationToken)
+    {
         // Without a presentation the outbox projects one before sending.
         const string sql = """
             WITH finished AS (
@@ -269,19 +292,20 @@ internal sealed class ChannelInboxStore(
             )
             SELECT status=@status FROM finished;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         AddReceiptParameters(command, receipt);
         command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("disposition", disposition);
         command.Parameters.AddWithValue("content", content);
         command.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value = presentation is null
             ? DBNull.Value : ChannelOutboxStore.SerializePresentation(presentation);
-        var applied = await command.ExecuteScalarAsync(cancellationToken);
+        return await command.ExecuteScalarAsync(cancellationToken) as bool?;
+    }
+
+    internal void SignalFinished(bool? applied)
+    {
         if (applied is not null) wakeSignal.Signal();
         if (applied is true) outboxWakeSignal.Signal();
-        return applied is true;
     }
 
     // steering: the active run that may take this waiting message at a tool-group
@@ -593,10 +617,16 @@ internal sealed class ChannelInboxWorker(
         if (mcpElicitations is not null)
         {
             var answer = await ChannelMcpElicitations.ResolveAsync(store.ConnectionString, mcpElicitations,
-                receipt, prepared.ConversationId!.Value, cancellationToken);
+                receipt, prepared.ConversationId!.Value, () => DiscardAttachmentsAsync(receipt, cancellationToken), cancellationToken);
             if (answer.Outcome == ChannelMcpElicitations.AnswerOutcome.Requeue)
             {
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(2), "waiting_for_earlier_message", cancellationToken);
+                return;
+            }
+            // Answered: the event was finished (or requeued) in the transaction that settled the request.
+            if (answer.Outcome == ChannelMcpElicitations.AnswerOutcome.Finished)
+            {
+                store.SignalFinished(answer.Finished);
                 return;
             }
             if (answer.Outcome == ChannelMcpElicitations.AnswerOutcome.Reply)
