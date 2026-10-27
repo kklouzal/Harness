@@ -223,6 +223,54 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task LegacyElicitationsEndWithTheirCallAndOnlyLiveRequestsCountTowardTheLimit()
+    {
+        var fixture = await CreateFixture();
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025);
+        reference.Tools = [McpReferenceServer.Tool("ask")];
+        reference.Call = McpElicitationTests.Eliciting(McpEra.November2025, new ElicitRequestParams
+        {
+            Message = "Proceed?",
+            RequestedSchema = new() { Properties = new Dictionary<string, ElicitRequestParams.PrimitiveSchemaDefinition> { ["ok"] = new ElicitRequestParams.BooleanSchema() } }
+        });
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (store, connections, server) = await McpServerAsync(fixture, reference);
+            var executor = McpTestServices.Executor(store, connections, McpTestServices.Elicitations(store, timeout: TimeSpan.FromMinutes(5)));
+            var target = await executor.TargetAsync(fixture.UserId, new(server.Id, server.Name, "ask", ""), token);
+            // Eight requests left pending past their expiry (closing them is best effort) do not use up the conversation's eight.
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var stale = new NpgsqlCommand("""
+                    INSERT INTO mcp_elicitations(id, owner_user_id, conversation_id, run_id, tool_execution_id, server_id, tool_name, mode,
+                        message, fields, expires_at)
+                    SELECT gen_random_uuid(), @owner, @conversation, @run, gen_random_uuid(), @server, 'ask', 'form', 'Old', '[]'::jsonb,
+                        clock_timestamp() - interval '1 minute'
+                    FROM generate_series(1, @count)
+                    """, connection);
+                stale.Parameters.AddWithValue("owner", fixture.UserId);
+                stale.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                stale.Parameters.AddWithValue("run", fixture.RunId);
+                stale.Parameters.AddWithValue("server", server.Id);
+                stale.Parameters.AddWithValue("count", McpElicitationService.MaxPendingPerConversation);
+                await stale.ExecuteNonQueryAsync(token);
+            }
+            using var run = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var call = executor.ExecuteAsync(ElicitingRequest(fixture, server, Guid.NewGuid()), target, run.Token);
+            var pending = await PendingAsync(fixture);
+            // The run is cancelled while the server's elicitation/create waits: a legacy request names no
+            // call, but it still ends with the call it was attributed to, not at its five-minute timeout.
+            await run.CancelAsync();
+            try { await call; }
+            catch (OperationCanceledException) { }
+            await TestWait.UntilAsync(async () => await StatusAsync(fixture, pending.Id) == "cancelled");
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
     public async Task McpProgressReachesTheLiveTailBoundedAndRateLimited()
     {
         var fixture = await CreateFixture();

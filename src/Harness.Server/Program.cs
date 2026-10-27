@@ -246,6 +246,9 @@ builder.Services.AddSingleton<DenyRuleToolPolicy>();
 builder.Services.AddSingleton<IToolCallPolicy>(sp => sp.GetRequiredService<DenyRuleToolPolicy>());
 builder.Services.AddSingleton<ToolCallPolicyChain>();
 builder.Services.AddSingleton<SubagentStore>();
+// Before the run worker: MCP elicitations a previous process left pending are closed before any run
+// can create new ones (hosted services start in registration order).
+builder.Services.AddHostedService(sp => sp.GetRequiredService<McpElicitationService>());
 builder.Services.AddHostedService<RunWorker>();
 builder.Services.AddHostedService<SubagentWorker>();
 builder.Services.AddHostedService<GoalLedgerPendingWorker>();
@@ -292,7 +295,6 @@ builder.Services.AddSingleton<McpConnectionManager>();
 builder.Services.AddSingleton<McpOAuthService>();
 builder.Services.AddSingleton<McpServerViews>();
 builder.Services.AddSingleton<McpElicitationService>();
-builder.Services.AddHostedService(sp => sp.GetRequiredService<McpElicitationService>());
 builder.Services.AddSingleton<McpToolExecutor>();
 builder.Services.AddSingleton<McpPromptCatalog>();
 builder.Services.AddSingleton<McpResourceService>();
