@@ -5,16 +5,17 @@ namespace Harness.Server.Tests;
 public sealed class ChannelMultiUserTests
 {
     [Fact]
-    public void LabelIsTheFirstUsableNameAndNeverEmpty()
+    public void LabelIsTheFirstUsableNameAndNeverAnId()
     {
-        Assert.Equal(ChannelSenderLabel.Unlabelled, ChannelSenderLabel.Decide(false, "james", "James B", "id-1"));
-        Assert.Equal("james", ChannelSenderLabel.Decide(true, "james", "James B", "id-1"));
-        Assert.Equal("James B", ChannelSenderLabel.Decide(true, null, "James B", "id-1"));
+        Assert.Equal(ChannelSenderLabel.Unlabelled, ChannelSenderLabel.Decide(false, "james", "James B"));
+        Assert.Equal("james", ChannelSenderLabel.Decide(true, "james", "James B"));
+        Assert.Equal("James B", ChannelSenderLabel.Decide(true, null, "James B"));
         // A name that sanitizes to nothing falls through to the next source.
-        Assert.Equal("James B", ChannelSenderLabel.Decide(true, " [] \n:", "James B", "id-1"));
-        Assert.Equal("user-0123abcd", ChannelSenderLabel.Decide(true, null, null, "0123abcdef0123456789"));
-        Assert.Equal("user-short", ChannelSenderLabel.Decide(true, null, "[]", "short"));
-        Assert.Equal("user-unknown", ChannelSenderLabel.Decide(true, null, null, "[]"));
+        Assert.Equal("James B", ChannelSenderLabel.Decide(true, " [] \n:", "James B"));
+        // Without any name the label is neutral; the stable native ID is never shown.
+        Assert.Equal(ChannelSenderLabel.UnknownSender, ChannelSenderLabel.Decide(true, null, null));
+        Assert.Equal("unknown user", ChannelSenderLabel.Decide(true, null, "[]"));
+        Assert.Equal("unknown user", ChannelSenderLabel.Decide(true, "::", null));
     }
 
     [Theory]
@@ -65,13 +66,13 @@ public sealed class ChannelMultiUserTests
     [Fact]
     public void ProjectionPutsTheLabelFirstAndOmitsAnUndecidedOrEmptyLabel()
     {
-        Assert.Equal("[user: james]: hello there!", ChannelInboundContent.Project("hello there!", "james", null, null, null));
-        Assert.Equal("hello there!", ChannelInboundContent.Project("hello there!", ChannelSenderLabel.Unlabelled, null, null, null));
-        Assert.Equal("hello there!", ChannelInboundContent.Project("hello there!", null, null, null, null));
-        Assert.Equal("[user: james]: [Native reply to message m1 from user u1]\nquoted\n\nreply",
-            ChannelInboundContent.Project("reply", "james", "m1", "u1", "quoted"));
-        Assert.Equal("[user: james]: [Native reply to message m1 from user u1; quoted content unavailable]\n\nreply",
-            ChannelInboundContent.Project("reply", "james", "m1", "u1", null));
+        Assert.Equal("[user: james]: hello there!", ChannelInboundContent.Project("hello there!", "james", null, null, null, null));
+        Assert.Equal("hello there!", ChannelInboundContent.Project("hello there!", ChannelSenderLabel.Unlabelled, null, null, null, null));
+        Assert.Equal("hello there!", ChannelInboundContent.Project("hello there!", null, null, null, null, null));
+        Assert.Equal("[user: james]: [Reply to a message from Ann]\nquoted\n\nreply",
+            ChannelInboundContent.Project("reply", "james", "m1", "u1", "quoted", "Ann"));
+        Assert.Equal("[user: james]: [Reply to a message from Ann; quoted content unavailable]\n\nreply",
+            ChannelInboundContent.Project("reply", "james", "m1", "u1", null, "Ann"));
     }
 
     [Fact]

@@ -66,13 +66,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT content FROM channel_inbound_events WHERE id=@id", named.Id));
             var namedRun = await CompleteAsync(named);
 
-            // The prefix comes before a native reply's quoted context.
+            // The prefix comes before a native reply's quoted context, whose author is named by
+            // the owner's allowed-user label when the channel sent no name for them.
             var reply = await AdmitAsync(Envelope("reply", "allowed", "sounds good") with
             {
                 NativeUserDisplayName = "james",
                 RepliedTo = new("named", "allowed", DateTime.UtcNow, "hello there!")
             });
-            Assert.Equal("[user: james]: [Native reply to message named from user allowed]\nhello there!\n\nsounds good",
+            Assert.Equal("[user: james]: [Reply to a message from Allowed]\nhello there!\n\nsounds good",
                 await ScalarAsync<string>(connectionString, UserTurnSql, reply.Id));
             await CompleteAsync(reply);
 
@@ -98,11 +99,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("Allowed", await SenderLabelAsync(connectionString, answer.Id));
             await CompleteAsync(answer);
 
-            // Without either name, a short form of the stable native ID.
+            // Without either name, a neutral label: the native ID is never shown.
             await ExecuteAsync(connectionString,
                 "UPDATE channel_allowed_users SET display_name=NULL WHERE binding_id=@id", bindingId);
             var anonymous = await AdmitAsync(Envelope("anonymous", "allowed", "no names here") with { NativeUserDisplayName = null });
-            Assert.Equal("[user: user-allowed]: no names here", await ScalarAsync<string>(connectionString, UserTurnSql, anonymous.Id));
+            Assert.Equal("[user: unknown user]: no names here", await ScalarAsync<string>(connectionString, UserTurnSql, anonymous.Id));
             await CompleteAsync(anonymous);
 
             // Command detection reads the raw text; the expanded turn is labelled.
@@ -333,7 +334,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await ExecuteAsync(cs, "UPDATE channel_bindings SET multi_user=TRUE WHERE id=@id", bindingId);
 
             // A steering follow-up from another person is labelled at its delivery; without an
-            // inbound name or allowed-user label, by the short native ID.
+            // inbound name or allowed-user label, as an unknown user.
             await ExecuteAsync(cs, "UPDATE runs SET status='running', started_at=clock_timestamp() WHERE id=@id", run, owner.Id);
             var claim = new RunWorker.RunClaim(run, owner.Id, conversation.Id, Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
                 null, "model", null, TimeSpan.FromSeconds(30));
@@ -353,10 +354,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("[User steering follow-up]\n[user: bob]: Keep the API stable", secondDelivered);
             var (third, thirdDelivered) = await SteerAsync(Envelope("third", "bob-id", "And document it") with
             { NativeUserDisplayName = null });
-            Assert.Equal("[User steering follow-up]\n[user: user-bob-id]: And document it", thirdDelivered);
+            Assert.Equal("[User steering follow-up]\n[user: unknown user]: And document it", thirdDelivered);
             Assert.Equal("[user: james]: Refactor the tokenizer\n\n[User steering follow-up]\n[user: bob]: Keep the API stable" +
-                "\n\n[User steering follow-up]\n[user: user-bob-id]: And document it", await RunInputAsync());
-            Assert.Equal(("bob", "user-bob-id"),
+                "\n\n[User steering follow-up]\n[user: unknown user]: And document it", await RunInputAsync());
+            Assert.Equal(("bob", "unknown user"),
                 (await SenderLabelAsync(cs, second.Id), await SenderLabelAsync(cs, third.Id)));
 
             // Retention removes the label with the rest of the duplicated payload.

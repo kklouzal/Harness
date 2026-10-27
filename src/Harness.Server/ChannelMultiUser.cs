@@ -17,19 +17,18 @@ internal static class ChannelSenderLabel
     /// <summary>The stored decision of an event projected without a label.</summary>
     internal const string Unlabelled = "";
 
-    private const int ShortIdLength = 8;
+    /// <summary>The label of a sender whose name is unknown. A native ID is never a name.</summary>
+    internal const string UnknownSender = "unknown user";
 
     /// <summary>
-    /// The label for a newly projected event: the inbound name the channel sent, else the
-    /// owner's label for the allowed user, else a short form of the stable native user ID.
+    /// The label for a newly projected event: the visible name the channel sent (for Cloak
+    /// the server nickname, display name or username), else the owner's label for the
+    /// allowed user, else <see cref="UnknownSender"/>.
     /// </summary>
-    internal static string Decide(bool multiUser, string? inboundName, string? allowedUserName, string nativeUserId)
+    internal static string Decide(bool multiUser, string? inboundName, string? allowedUserName)
     {
         if (!multiUser) return Unlabelled;
-        if (Sanitize(inboundName) is { } inbound) return inbound;
-        if (Sanitize(allowedUserName) is { } allowed) return allowed;
-        var id = Sanitize(nativeUserId) ?? "unknown";
-        return "user-" + (id.Length <= ShortIdLength ? id : Truncate(id, ShortIdLength));
+        return Sanitize(inboundName) ?? Sanitize(allowedUserName) ?? UnknownSender;
     }
 
     /// <summary>
@@ -71,6 +70,32 @@ internal static class ChannelSenderLabel
     // Never split a surrogate pair.
     private static string Truncate(string text, int length) =>
         text[..(char.IsHighSurrogate(text[length - 1]) ? length - 1 : length)];
+}
+
+/// <summary>
+/// The replied-to author named in a native reply's quoted context
+/// (docs/channels.md#replies-to-earlier-messages). Like the sender label it is decided once
+/// per inbound event, when the event is first projected, and stored in
+/// <c>channel_inbound_events.reply_label</c>: the sanitized visible name the channel sent for
+/// that author, else the owner's label for that allowed user, else <see cref="Unknown"/>.
+/// NULL on an event with a reply means it was projected before reply names existed; its
+/// projection keeps the earlier ID-based header so native edits still match it.
+/// </summary>
+internal static class ChannelReplyLabel
+{
+    /// <summary>The stored decision for a replied-to author whose name is unknown.</summary>
+    internal const string Unknown = "";
+
+    internal static string Decide(string? inboundName, string? allowedUserName) =>
+        ChannelSenderLabel.Sanitize(inboundName) ?? ChannelSenderLabel.Sanitize(allowedUserName) ?? Unknown;
+
+    /// <summary>The bracketed header text; <paramref name="label"/> null is the pre-name form.</summary>
+    internal static string Header(string? label, string replyMessageId, string? replyUserId) => label switch
+    {
+        null => $"Native reply to message {replyMessageId} from user {replyUserId}",
+        Unknown => "Reply to a message from an unknown user",
+        _ => $"Reply to a message from {label}"
+    };
 }
 
 /// <summary>

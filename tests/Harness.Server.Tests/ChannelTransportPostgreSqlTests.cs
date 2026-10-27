@@ -1894,7 +1894,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var firstRun = await ScalarAsync<Guid>(connectionString,
                 "SELECT run_id FROM channel_inbound_events WHERE id=@id", firstReceipt.Id);
             Assert.Equal(
-                "[Native reply to message prior from user reply-user; quoted content unavailable]\n\nfirst message",
+                "[Reply to a message from an unknown user; quoted content unavailable]\n\nfirst message",
                 await ScalarAsync<string>(connectionString,
                 "SELECT content FROM messages WHERE run_id=@id AND role='user'", firstRun));
 

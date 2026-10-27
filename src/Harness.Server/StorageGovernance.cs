@@ -425,6 +425,7 @@ internal sealed class StorageGovernanceStore
             SET content=NULL, native_user_display_name=NULL, sender_label=NULL, error=NULL,
                 native_reply_message_id=NULL, native_reply_user_id=NULL,
                 native_reply_occurred_at=NULL, native_reply_content=NULL,
+                native_reply_user_display_name=NULL, reply_label=NULL,
                 native_mentions='[]'::jsonb, native_attachments='[]'::jsonb,
                 payload_pruned_at=clock_timestamp(), updated_at=clock_timestamp()
             FROM candidates

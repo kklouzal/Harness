@@ -35,20 +35,23 @@ internal sealed record ChannelInboundReceipt(
     string? CommandName = null);
 
 // The canonical user text of an inbound channel message: the sender prefix of a
-// multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target.
-// Turn admission, edits and boundary steering share it; senderLabel is the event's stored
-// decision (null for an event projected before labels existed, which has none).
+// multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
+// naming its author (ChannelReplyLabel). Turn admission, edits and boundary steering share
+// it. senderLabel and replyLabel are the event's stored decisions: senderLabel null means
+// projected before labels existed (no prefix); replyLabel null on a reply means projected
+// before reply names existed (the earlier header), so admission and steering decide both
+// before projecting a new event.
 internal static class ChannelInboundContent
 {
     internal static string Project(string content, string? senderLabel, string? replyMessageId, string? replyUserId,
-        string? replyContent)
+        string? replyContent, string? replyLabel)
     {
         var prefix = string.IsNullOrEmpty(senderLabel) ? "" : ChannelSenderLabel.Prefix(senderLabel);
         if (replyMessageId is null) return prefix + content;
-        var identity = $"Native reply to message {replyMessageId} from user {replyUserId}";
+        var header = ChannelReplyLabel.Header(replyLabel, replyMessageId, replyUserId);
         return replyContent is { } repliedContent
-            ? $"{prefix}[{identity}]\n{repliedContent}\n\n{content}"
-            : $"{prefix}[{identity}; quoted content unavailable]\n\n{content}";
+            ? $"{prefix}[{header}]\n{repliedContent}\n\n{content}"
+            : $"{prefix}[{header}; quoted content unavailable]\n\n{content}";
     }
 }
 
@@ -76,15 +79,15 @@ internal sealed class ChannelInboxStore(
                 native_user_id, native_user_display_name, native_message_id,
                 native_group_id, content, occurred_at, channel_mode,
                 native_reply_message_id, native_reply_user_id,
-                native_reply_occurred_at, native_reply_content,
+                native_reply_occurred_at, native_reply_content, native_reply_user_display_name,
                 native_mentions, native_attachments, question_id, command_name)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
                 @user_id, @user_display_name, @message_id, @group_id, @content,
                 @occurred_at, @channel_mode, @reply_message_id, @reply_user_id,
-                @reply_occurred_at, @reply_content, @mentions, @attachments, @question_id,
-                @command_name)
+                @reply_occurred_at, @reply_content, @reply_user_display_name, @mentions, @attachments,
+                @question_id, @command_name)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -114,6 +117,7 @@ internal sealed class ChannelInboxStore(
         command.Parameters.Add("reply_occurred_at", NpgsqlDbType.TimestampTz).Value =
             (object?)input.RepliedTo?.OccurredAt ?? DBNull.Value;
         AddNullableText(command, "reply_content", input.RepliedTo?.Content);
+        AddNullableText(command, "reply_user_display_name", input.RepliedTo?.NativeUserDisplayName);
         command.Parameters.Add("mentions", NpgsqlDbType.Jsonb).Value =
             JsonSerializer.Serialize(input.Mentions);
         command.Parameters.Add("attachments", NpgsqlDbType.Jsonb).Value =
@@ -171,7 +175,7 @@ internal sealed class ChannelInboxStore(
                       e.native_reply_occurred_at, e.native_reply_content,
                       e.native_mentions::text, e.native_attachments::text,
                       e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
-                      e.command_name;
+                      e.command_name, e.native_reply_user_display_name;
             """;
 
     internal async Task<ChannelInboundReceipt?> ClaimAsync(CancellationToken cancellationToken)
@@ -193,7 +197,8 @@ internal sealed class ChannelInboxStore(
             reader.IsDBNull(16) ? null : new ChannelNativeReply(
                 reader.GetString(16), reader.GetString(17),
                 reader.IsDBNull(18) ? null : reader.GetDateTime(18),
-                reader.IsDBNull(19) ? null : reader.GetString(19)),
+                reader.IsDBNull(19) ? null : reader.GetString(19),
+                reader.IsDBNull(28) ? null : reader.GetString(28)),
             DeserializeList<ChannelMentionTarget>(reader.GetString(20)),
             DeserializeList<ChannelAttachmentReference>(reader.GetString(21)),
             reader.GetInt32(22), reader.GetInt32(23), reader.IsDBNull(24) ? null : reader.GetGuid(24),
@@ -777,12 +782,15 @@ internal sealed class ChannelInboxWorker(
     {
         const string routeSql = """
             SELECT b.id, COALESCE(sc.conversation_id, b.conversation_id),
-                   b.require_agent_name, b.agent_id, b.multi_user, u.display_name
+                   b.require_agent_name, b.agent_id, b.multi_user, u.display_name, ru.display_name
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
             INNER JOIN channel_allowed_users u
               ON u.binding_id = b.id AND u.owner_user_id = b.owner_user_id
+            LEFT JOIN channel_allowed_users ru
+              ON ru.binding_id = b.id AND ru.owner_user_id = b.owner_user_id
+             AND ru.native_user_id = @reply_user_id
             LEFT JOIN channel_binding_subconversations sc
               ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
              AND sc.native_subconversation_id=@thread_id
@@ -809,7 +817,8 @@ internal sealed class ChannelInboxWorker(
                 UPDATE channel_inbound_events
                 SET status='admitted', disposition='turn_admitted',
                     binding_id=@binding_id, conversation_id=@conversation_id,
-                    run_id=@run_id, sender_label=@sender_label, lease_until=NULL, error=NULL,
+                    run_id=@run_id, sender_label=@sender_label, reply_label=@reply_label,
+                    lease_until=NULL, error=NULL,
                     updated_at=clock_timestamp()
                 WHERE id=@id AND status='processing'
                 RETURNING id, owner_user_id
@@ -834,13 +843,15 @@ internal sealed class ChannelInboxWorker(
             await ownerLock.ExecuteScalarAsync(cancellationToken);
         }
         const string sourceSql = """
-            SELECT status, content, turn_revision, source_mutation_revision, attempt_count, sender_label
+            SELECT status, content, turn_revision, source_mutation_revision, attempt_count, sender_label,
+                   reply_label
             FROM channel_inbound_events
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
             """;
         var turnRevision = 0;
         string? senderLabel;
+        string? replyLabel;
         await using (var source = new NpgsqlCommand(sourceSql, connection, transaction))
         {
             source.Parameters.AddWithValue("id", receipt.Id);
@@ -870,6 +881,7 @@ internal sealed class ChannelInboxWorker(
             }
             receipt = receipt with { Content = reader.GetString(1) };
             senderLabel = reader.IsDBNull(5) ? null : reader.GetString(5);
+            replyLabel = reader.IsDBNull(6) ? null : reader.GetString(6);
         }
         Guid bindingId;
         Guid conversationId;
@@ -885,6 +897,7 @@ internal sealed class ChannelInboxWorker(
             ChannelInboxStore.AddNullableText(route, "thread_id", receipt.Address.ThreadId);
             route.Parameters.AddWithValue("user_id", receipt.NativeUserId);
             route.Parameters.AddWithValue("channel_mode", receipt.ChannelMode);
+            ChannelInboxStore.AddNullableText(route, "reply_user_id", receipt.RepliedTo?.NativeUserId);
             await using var reader = await route.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
                 return new(ConversationTurnAdmissionStatus.NotFound);
@@ -893,9 +906,12 @@ internal sealed class ChannelInboxWorker(
             requireAgentName = reader.GetBoolean(2);
             agentId = reader.GetGuid(3);
             // Decided on first projection and stored with the admitted turn below, so a
-            // replay, a later steering or edit, and a binding toggle all keep this label.
+            // replay, a later steering or edit, and a binding toggle all keep these labels.
             senderLabel ??= ChannelSenderLabel.Decide(reader.GetBoolean(4), receipt.NativeUserDisplayName,
-                reader.IsDBNull(5) ? null : reader.GetString(5), receipt.NativeUserId);
+                reader.IsDBNull(5) ? null : reader.GetString(5));
+            if (receipt.RepliedTo is { } reply)
+                replyLabel ??= ChannelReplyLabel.Decide(reply.NativeUserDisplayName,
+                    reader.IsDBNull(6) ? null : reader.GetString(6));
         }
         if (receipt.ChannelMode == "voice" && requireAgentName)
         {
@@ -917,7 +933,8 @@ internal sealed class ChannelInboxWorker(
         }
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId,
-            ProjectContent(commandTurn is null ? receipt : receipt with { Content = commandTurn.Content }, senderLabel),
+            ProjectContent(commandTurn is null ? receipt : receipt with { Content = commandTurn.Content }, senderLabel,
+                replyLabel),
             $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
             cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model);
         if (outcome.Status == ConversationTurnAdmissionStatus.Busy && commandTurn is null
@@ -937,6 +954,7 @@ internal sealed class ChannelInboxWorker(
             admit.Parameters.AddWithValue("run_id", outcome.RunId!.Value);
             admit.Parameters.AddWithValue("id", receipt.Id);
             admit.Parameters.AddWithValue("sender_label", senderLabel);
+            ChannelInboxStore.AddNullableText(admit, "reply_label", replyLabel);
             if (await admit.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Channel event was no longer leased while admitting it.");
         }
@@ -1095,9 +1113,9 @@ internal sealed class ChannelInboxWorker(
         }
     }
 
-    private static string ProjectContent(ChannelInboundReceipt receipt, string senderLabel) =>
+    private static string ProjectContent(ChannelInboundReceipt receipt, string senderLabel, string? replyLabel) =>
         ChannelInboundContent.Project(receipt.Content!, senderLabel, receipt.RepliedTo?.NativeMessageId,
-            receipt.RepliedTo?.NativeUserId, receipt.RepliedTo?.Content);
+            receipt.RepliedTo?.NativeUserId, receipt.RepliedTo?.Content, replyLabel);
 }
 
 internal sealed record ChannelTypingTarget(

@@ -175,11 +175,13 @@ internal interface IChannelOutboundMentionsCapability;
 // This marker promises only presentation, not buttons, forms, or interactions.
 internal interface IChannelOutboundRichMessagesCapability;
 
+// NativeUserDisplayName is the replied-to author's visible name, when the adapter knows it.
 internal sealed record ChannelNativeReply(
     string NativeMessageId,
     string NativeUserId,
     DateTime? OccurredAt,
-    string? Content = null);
+    string? Content = null,
+    string? NativeUserDisplayName = null);
 
 internal sealed record ChannelMentionTarget(
     string Kind,
@@ -590,7 +592,9 @@ internal static class ChannelInboundContract
                         "Channel adapter returned an ambiguous reply timestamp.")
                     : reply.OccurredAt?.ToUniversalTime(),
                 ChannelManagementValidation.ValidateOptionalText(
-                    reply.Content, "Native reply content", 4_000));
+                    reply.Content, "Native reply content", 4_000),
+                ChannelManagementValidation.ValidateOptionalText(
+                    reply.NativeUserDisplayName, "Native reply user display name", 500));
         }
         var mentions = ValidateMentions(input.Mentions, input.Kind);
         var attachments = ValidateAttachments(input.Attachments, input.Kind, address);

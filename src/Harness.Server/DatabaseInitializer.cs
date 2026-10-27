@@ -4752,6 +4752,23 @@ internal sealed class DatabaseInitializer(
                 ADD CONSTRAINT channel_inbound_events_sender_label_check CHECK (
                     sender_label IS NULL OR char_length(sender_label) <= 64);
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        -- A native reply's author by visible name (docs/channels.md#replies-to-earlier-messages):
+        -- the name the adapter sent, and the decision made when the event was first projected
+        -- (ChannelReplyLabel): NULL is not yet projected, or projected before reply names
+        -- existed (the earlier ID-based header); '' is an unknown author; otherwise the name.
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_reply_user_display_name text;
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS reply_label text;
+        DO $$ BEGIN
+            ALTER TABLE channel_inbound_events
+                ADD CONSTRAINT channel_inbound_events_reply_names_check CHECK (
+                    (native_reply_user_display_name IS NULL
+                     OR native_reply_message_id IS NOT NULL
+                        AND char_length(native_reply_user_display_name) BETWEEN 1 AND 500)
+                    AND (reply_label IS NULL
+                         OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= 64));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_inbound_events
             DROP CONSTRAINT IF EXISTS channel_inbound_events_native_metadata_check;
         ALTER TABLE channel_inbound_events

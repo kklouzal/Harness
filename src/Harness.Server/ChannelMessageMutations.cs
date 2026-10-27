@@ -358,7 +358,7 @@ internal sealed class ChannelMessageMutationService(
                    e.native_reply_content, e.conversation_id,
                    e.native_scope_id, e.native_conversation_id,
                    e.native_thread_id, e.native_attachments::text, e.source_mutation_revision,
-                   e.sender_label
+                   e.sender_label, e.reply_label
             FROM channel_inbound_events e
             WHERE e.owner_user_id=@owner AND e.account_id=@account
               AND e.kind='message' AND e.native_message_id=@message_id
@@ -391,7 +391,8 @@ internal sealed class ChannelMessageMutationService(
                 reader.IsDBNull(10) ? null : reader.GetString(10),
                 reader.GetString(11),
                 null, null, reader.GetInt64(12),
-                reader.IsDBNull(13) ? null : reader.GetString(13)));
+                reader.IsDBNull(13) ? null : reader.GetString(13),
+                reader.IsDBNull(14) ? null : reader.GetString(14)));
         return result;
     }
 
@@ -628,10 +629,12 @@ internal sealed class ChannelMessageMutationService(
             ? newPrefix + budget.Content[oldPrefix.Length..] : null;
     }
 
-    // An admitted source keeps the sender label decided at its admission (ChannelSenderLabel).
+    // An admitted source keeps the sender and reply labels decided at its admission
+    // (ChannelSenderLabel, ChannelReplyLabel); one admitted before reply names existed has no
+    // reply label and keeps its earlier reply header, which its stored turn starts with.
     private static string ProjectContent(string content, SourceMessage source) =>
         ChannelInboundContent.Project(content, source.SenderLabel, source.ReplyMessageId, source.ReplyUserId,
-            source.ReplyContent);
+            source.ReplyContent, source.ReplyLabel);
 
     private static IReadOnlyList<ChannelAttachmentReference> ProjectAttachments(
         ChannelMessageMutationEnvelope input,
@@ -720,7 +723,8 @@ internal sealed class ChannelMessageMutationService(
         string? RunStatus,
         string? ProviderType,
         long MutationRevision,
-        string? SenderLabel);
+        string? SenderLabel,
+        string? ReplyLabel);
 
     private async Task<bool> IsCurrentGenerationAsync(ChannelSourceGeneration generation, CancellationToken token)
     {

@@ -10,6 +10,10 @@ import { createMediaCaptureRuntime, loadNativeMediaReaders } from './media-captu
 import { createVoiceContextPublisher, voiceTrackIdentity } from './voice-context.mjs'
 import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
 import { createThreadRecoveryRuntime } from './thread-recovery.mjs'
+import {
+  MAX_NAME_LANE_PENDING, VisibleNameCache, createOrderedEmitter, createVisibleNameResolver,
+  envelopeWithVisibleNames, visibleName,
+} from './visible-names.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
@@ -127,6 +131,11 @@ let voiceContextReceiving = false
 let voiceContextEpoch = {}
 let voiceSpeakerInvalidation = null
 let forumRuntime = null
+// Visible names (visible-names.mjs) and the lane that keeps message-ordered events in
+// order while an envelope waits for a name.
+let nameCache = null
+let nameResolver = null
+let inboundLane = null
 let activityReactionIds = null
 // The current client's caches of its own question cards (set by start()).
 let questionCardRuntime = null
@@ -2737,6 +2746,9 @@ export async function prepareVoiceUtteranceSpool(path, pcm, bufferBudget, readFe
 
 async function spoolVoiceUtterance(session, connection, identity, pcm, bufferBudget, timing) {
   if (!pcm) return
+  // Emission never waits for a name (it directly follows the final membership check):
+  // the utterance carries the cached name, and a miss starts a lookup for later ones.
+  nameResolver?.prefetch(connection.serverId, identity)
   const id = randomUUID()
   // Preserve the actual container in the multipart filename. Some otherwise
   // OpenAI-compatible transcription endpoints use the extension as part of
@@ -2751,6 +2763,7 @@ async function spoolVoiceUtterance(session, connection, identity, pcm, bufferBud
     scopeId: connection.serverId,
     conversationId: connection.channelId,
     userId: identity,
+    userDisplayName: nameResolver?.known(connection.serverId, identity) ?? null,
     sessionId,
     audioPath: path,
     mediaType: 'audio/wav',
@@ -2876,6 +2889,40 @@ export function inboundEnvelope(msg, groupId) {
   }
 }
 
+// What a message tells about its author's names (docs/channels.md#cloak-user-names).
+// Live server messages carry the username; a forum starter carries the display name or
+// the username; a DM carries one of them; history pages carry none.
+export function observeMessageAuthor(cache, msg) {
+  if (!cache || !validString(msg?.authorId) || !validString(msg?.authorName)) return
+  if (msg.isDM === true) cache.observedName(null, msg.authorId, msg.authorName)
+  else if (!validString(msg.serverId)) return
+  else if (msg.starter === true) cache.observedName(msg.serverId, msg.authorId, msg.authorName)
+  else cache.username(msg.serverId, msg.authorId, msg.authorName)
+}
+
+// The clicker's names as the server read them at push time. An older backend sends
+// null names, as does an unset name, so only a reply carrying the username counts as
+// the complete profile.
+export function observeInteractionUser(cache, interaction) {
+  const user = interaction?.user
+  if (!cache || !user || !validString(user.id) || !validString(interaction.userId)
+      || normalizedCloakId(user.id) !== normalizedCloakId(interaction.userId)) return
+  cache.profile(validString(interaction.serverId) ? interaction.serverId : null,
+    interaction.userId, user, user.username != null)
+}
+
+// The SDK voice roster has user IDs only; look up names of the current room's
+// participants ahead of their utterances (deduplicated and rate-limited by the resolver).
+export function prefetchVoiceNames(activeClient, resolver) {
+  const connection = activeClient?.voiceConnection?.()
+  if (!resolver || !validString(connection?.serverId) || !validString(connection.channelId)) return
+  const roster = activeClient.voiceRoster(connection.channelId)
+  if (!Array.isArray(roster)) return
+  for (const person of roster.slice(0, MAX_VOICE_PARTICIPANTS))
+    if (validString(person?.userId) && person.userId !== activeClient.user?.id)
+      resolver.prefetch(connection.serverId, person.userId)
+}
+
 export function inboundReply(reply) {
   if (reply == null) return null
   if (!validString(reply.messageId) || !validString(reply.authorId)
@@ -2887,6 +2934,8 @@ export function inboundReply(reply) {
     userId: reply.authorId,
     occurredAt: reply.createdAt instanceof Date ? reply.createdAt.toISOString() : null,
     content: validString(reply.content, 4_000) ? reply.content : null,
+    // The replied-to author's visible name, filled by envelopeWithVisibleNames.
+    userDisplayName: null,
   }
 }
 
@@ -3493,7 +3542,10 @@ export function interactionInboundEnvelope(interaction, content, activeClient) {
     threadId: childId,
     conversationKind: direct ? 'direct' : 'group',
     userId: interaction.userId,
-    userDisplayName: null,
+    // The clicker's names as the server read them at push time (nickname is null in a DM).
+    userDisplayName: interaction.user != null && validString(interaction.user.id)
+      && normalizedCloakId(interaction.user.id) === normalizedCloakId(interaction.userId)
+      ? visibleName(interaction.user, direct) : null,
     content,
     occurredAt: interaction.createdAt instanceof Date
       ? interaction.createdAt.toISOString() : null,
@@ -5038,6 +5090,7 @@ function quiesce() {
   if (quiescing) return quiescing
   directoryEpoch = { ready: false }
   directoryRuntime?.close()
+  nameResolver?.close()
   const runtimes = [bindingRuntime, threadRecoveryRuntime, voiceRuntime, forumRuntime].filter(Boolean)
   for (const runtime of runtimes) runtime.stop()
   for (const queue of [sendQueue, directoryQueue, voiceQueue, voiceStatusQueue, playbackStatusQueue]) queue.close()
@@ -5052,7 +5105,7 @@ function quiesce() {
     const joined = await Promise.allSettled([
       ...runtimes.map(runtime => runtime.settled()),
       sendQueue.settled(), directoryQueue.settled(), directoryRuntime?.settled(), voiceQueue.settled(), voiceStatusQueue.settled(), playbackStatusQueue.settled(),
-      mediaCommandRuntime?.settled(),
+      mediaCommandRuntime?.settled(), inboundLane?.settled(),
     ])
     for (const result of joined) if (result.status === 'rejected') failures.push(result.reason)
     try { await mediaCaptureLoading; await mediaCaptureRuntime?.cleanup() }
@@ -5070,6 +5123,9 @@ function quiesce() {
     directoryRuntime = null
     voiceContext = null
     forumRuntime = null
+    nameResolver = null
+    nameCache = null
+    inboundLane = null
     configureForumTargets = null
     forumParentKeys.clear()
     client = null
@@ -5086,6 +5142,8 @@ async function start(raw) {
   seedNativeObservedAt(config.nativeObservedAtFloor)
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
+  const names = new VisibleNameCache()
+  nameCache = names
   mediaCommandRuntime = createMediaCommandRuntime({
     getRuntime: ensureMediaCaptureRuntime,
     getSession: currentCaptureSession,
@@ -5095,6 +5153,10 @@ async function start(raw) {
       if (!session || session.scopeId !== command.scopeId || session.conversationId !== command.conversationId) return []
       return (await ensureMediaCaptureRuntime()).streams({ type: 'media_streams',
         operationId: command.operationId, scopeId: command.scopeId, conversationId: command.conversationId }).streams
+    }).then((result) => {
+      for (const person of result.users)
+        if (person.profileAvailable) names.profile(command.scopeId, person.userId, person)
+      return result
     }),
     emitResult: emit,
     onCleanupUnconfirmed: () => {
@@ -5127,8 +5189,23 @@ async function start(raw) {
   directoryRuntime = createDirectoryCommandRuntime(activeClient, {
     enqueue: operation => directoryQueue.run(operation), getEpoch: () => directoryEpoch,
     isCurrent: () => client === activeClient && !stopping && !terminalFailure,
-    emitResult: emit, serialize: serializeOutboundLine, errorText: safeError,
+    emitResult: (result) => {
+      if (result.succeeded && Array.isArray(result.data?.users))
+        for (const user of result.data.users) names.profile(result.data.scopeId, user.nativeUserId, user)
+      return emit(result)
+    },
+    serialize: serializeOutboundLine, errorText: safeError,
   })
+  nameResolver = createVisibleNameResolver({ client: () => activeClient, cache: names })
+  const resolver = nameResolver
+  const lane = createOrderedEmitter(emit, reason => emit({ type: 'error', error: safeError(reason) }))
+  inboundLane = lane
+  // Message-ordered events (messages, commands, answers, edits, deletes) leave through
+  // one lane, so an envelope waiting for a name never lets a later event overtake it.
+  const pushNamed = (envelope, msg) => lane.push(envelopeWithVisibleNames(resolver, envelope, {
+    authorHint: msg?.authorName ?? null, self: activeClient.user,
+    allowLookup: lane.pending < MAX_NAME_LANE_PENDING,
+  }))
   bindingRuntime = createBindingRuntime(activeClient, {
     ingest: (message, recovered) => {
       if (recentMessages.has(message?.messageId)) return false
@@ -5166,7 +5243,7 @@ async function start(raw) {
       const envelope = commandEnvelope(
         msg, activeClient.messageLocation(msg.messageId)?.groupId, command, argument)
       rememberMessage(msg)
-      emit(envelope)
+      pushNamed(envelope, msg)
     } catch (reason) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
@@ -5332,6 +5409,7 @@ async function start(raw) {
     releaseDisconnectedVoiceMedia()
   })
   const observeVoiceContext = () => {
+    prefetchVoiceNames(activeClient, resolver)
     try { voiceRuntime?.refreshContextRoster() }
     catch (reason) {
       invalidateVoiceContext()
@@ -5503,7 +5581,8 @@ async function start(raw) {
         if (ownCard) acceptedQuestionMessages.delete(interaction.messageId)
         throw reason
       }
-      emit(envelope)
+      observeInteractionUser(names, interaction)
+      lane.push(envelope)
       if (ownCard) {
         ownQuestionCards.delete(interaction.messageId)
         ownMessageEchoes.delete(interaction.messageId)
@@ -5521,6 +5600,7 @@ async function start(raw) {
     }
   })
   const ingestMessage = (msg, recovered = false) => {
+    observeMessageAuthor(names, msg)
     if (msg.authorId === activeClient.user?.id) {
       rememberOwnMessage(msg)
       return false
@@ -5556,7 +5636,7 @@ async function start(raw) {
     try {
       const envelope = inboundEnvelope(msg, groupId)
       rememberMessage(msg, recovered)
-      emit(envelope)
+      pushNamed(envelope, msg)
       return true
     } catch (reason) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_inbound',
@@ -5583,7 +5663,7 @@ async function start(raw) {
         content: event.content,
         ...(event.card === undefined ? {} : { card: event.card }),
       })
-      emit(messageMutationEnvelope(event, 'edit'))
+      lane.push(messageMutationEnvelope(event, 'edit'))
     }
     catch (reason) {
       emit({ type: 'dropped', reason: reason?.dropReason ?? 'invalid_message_edit',
@@ -5592,7 +5672,7 @@ async function start(raw) {
   })
   activeClient.on('messageDelete', (event) => {
     try {
-      emit(messageMutationEnvelope(event, 'delete'))
+      lane.push(messageMutationEnvelope(event, 'delete'))
       recentMessages.delete(event.messageId)
       ownMessageEchoes.delete(event.messageId)
       ownQuestionCards.delete(event.messageId)

@@ -1,0 +1,318 @@
+// The name people see for a Cloak user (docs/channels.md#cloak-user-names): the server
+// nickname, else the account display name, else the username. A DM has no nickname.
+// Harness receives this name as `userDisplayName`; the stable user ID stays the identity.
+
+// One cache per bridge process, which serves exactly one account.
+export const NAME_CACHE_CAPACITY = 4_096
+// A complete profile is trusted this long; afterwards the next message that needs it
+// refreshes it, so a changed nickname shows up within ten minutes of the next message.
+export const NAME_TTL_MS = 10 * 60_000
+// Delivery waits at most this long for a missing or expired name, then sends what is known.
+export const NAME_WAIT_MS = 1_500
+// A lookup itself is abandoned after this long; a late answer is not awaited.
+export const NAME_LOOKUP_TIMEOUT_MS = 5_000
+export const NAME_LOOKUPS_IN_FLIGHT = 4
+// Token bucket: at most 10 lookups at once, refilled at one per 3 s (20 a minute).
+export const NAME_LOOKUP_BURST = 10
+export const NAME_LOOKUP_REFILL_MS = 3_000
+// A user whose lookup failed or found nothing is not looked up again for a minute.
+export const NAME_FAILURE_BACKOFF_MS = 60_000
+// fetchMembers (the only way from a bare user ID to a username) is tried at most this
+// often per server. SDK 0.7.1 documents it as unanswered by current backends.
+export const MEMBER_ENUMERATION_INTERVAL_MS = 15 * 60_000
+export const MAX_ENUMERATED_SCOPES = 256
+// The ordered emitter stops starting lookups for new events while this many wait.
+export const MAX_NAME_LANE_PENDING = 1_000
+const MAX_NAME_CHARS = 500
+const MEMBER_SEARCH_LIMIT = 25
+
+const sameId = value => String(value).replaceAll('-', '').toLowerCase()
+const isPromise = value => typeof value?.then === 'function'
+
+export function cleanName(value) {
+  if (typeof value !== 'string' || !value.isWellFormed() || value.includes('\0')) return null
+  const name = value.trim()
+  return name.length > 0 && name.length <= MAX_NAME_CHARS ? name : null
+}
+
+export function visibleName(profile, direct = false) {
+  return (direct ? null : cleanName(profile?.nickname)) ?? cleanName(profile?.displayName)
+    ?? cleanName(profile?.username)
+}
+
+// LRU map of (server or DM scope, user) -> what is known of that user's names. A
+// complete entry came from a source carrying all three names (member search, an
+// interaction); a partial one knows only a username or one observed name.
+export class VisibleNameCache {
+  #entries = new Map()
+  #capacity
+  #ttlMs
+  #now
+
+  constructor({ capacity = NAME_CACHE_CAPACITY, ttlMs = NAME_TTL_MS, now = Date.now } = {}) {
+    if (!Number.isSafeInteger(capacity) || capacity < 1 || !Number.isSafeInteger(ttlMs) || ttlMs < 1)
+      throw new Error('Invalid Cloak name cache bounds.')
+    this.#capacity = capacity
+    this.#ttlMs = ttlMs
+    this.#now = now
+  }
+
+  static key(scopeId, userId) { return `${scopeId == null ? '' : sameId(scopeId)}/${sameId(userId)}` }
+
+  get size() { return this.#entries.size }
+
+  has(scopeId, userId) { return this.#entries.has(VisibleNameCache.key(scopeId, userId)) }
+
+  entry(scopeId, userId) {
+    const key = VisibleNameCache.key(scopeId, userId)
+    const entry = this.#entries.get(key)
+    if (!entry) return null
+    this.#entries.delete(key)
+    this.#entries.set(key, entry)
+    return { ...entry, fresh: entry.complete && this.#now() - entry.fetchedAt < this.#ttlMs }
+  }
+
+  // All of a user's names as one source reported them. `complete` is false for a
+  // source that may omit unset names (an interaction from an older backend).
+  profile(scopeId, userId, profile, complete = true) {
+    const direct = scopeId == null
+    const name = visibleName(profile, direct)
+    if (!name) return
+    const username = cleanName(profile?.username)
+    if (!complete) {
+      const current = this.#peek(scopeId, userId)
+      if (current?.complete) return
+      this.#write(scopeId, userId, { visibleName: name, username: username ?? current?.username ?? null,
+        complete: false, fetchedAt: 0, failedAt: current?.failedAt ?? null })
+      return
+    }
+    this.#write(scopeId, userId, { visibleName: name, username, complete: true, fetchedAt: this.#now(), failedAt: null })
+    // Display name and username are account-wide: refresh a DM entry already held.
+    if (!direct && this.#peek(null, userId))
+      this.#write(null, userId, { visibleName: visibleName(profile, true), username, complete: true,
+        fetchedAt: this.#now(), failedAt: null })
+  }
+
+  // A source that carries only the username (server messages, fetchMembers).
+  username(scopeId, userId, username) {
+    const name = cleanName(username)
+    if (!name) return
+    const current = this.#peek(scopeId, userId)
+    if (current?.complete && current.username === name) return
+    this.#write(scopeId, userId, {
+      visibleName: current && !current.complete && current.visibleName ? current.visibleName : name,
+      username: name, complete: false, fetchedAt: 0, failedAt: current?.failedAt ?? null,
+    })
+  }
+
+  // A source whose one name may be either the display name or the username
+  // (forum starters, DM messages). It never replaces a complete profile.
+  observedName(scopeId, userId, observed) {
+    const name = cleanName(observed)
+    const current = this.#peek(scopeId, userId)
+    if (!name || current?.complete) return
+    this.#write(scopeId, userId, { visibleName: name, username: current?.username ?? null,
+      complete: false, fetchedAt: 0, failedAt: current?.failedAt ?? null })
+  }
+
+  failed(scopeId, userId) {
+    const current = this.#peek(scopeId, userId)
+    this.#write(scopeId, userId, { visibleName: current?.visibleName ?? null, username: current?.username ?? null,
+      complete: current?.complete ?? false, fetchedAt: current?.fetchedAt ?? 0, failedAt: this.#now() })
+  }
+
+  #peek(scopeId, userId) { return this.#entries.get(VisibleNameCache.key(scopeId, userId)) ?? null }
+
+  #write(scopeId, userId, entry) {
+    const key = VisibleNameCache.key(scopeId, userId)
+    this.#entries.delete(key)
+    this.#entries.set(key, entry)
+    while (this.#entries.size > this.#capacity) this.#entries.delete(this.#entries.keys().next().value)
+  }
+}
+
+function bounded(work, timeoutMs, timers) {
+  const controller = new AbortController()
+  let timer
+  const expired = new Promise((_, reject) => {
+    timer = timers.setTimeout(() => {
+      const reason = new Error('Cloak name lookup timed out.')
+      controller.abort(reason)
+      reject(reason)
+    }, timeoutMs)
+    timer?.unref?.()
+  })
+  return { controller, task: Promise.race([Promise.resolve().then(() => work(controller.signal)), expired])
+    .finally(() => timers.clearTimeout(timer)) }
+}
+
+// Resolves visible names for delivery. Answers from the cache when it holds a fresh
+// profile (and always in a DM, where no lookup exists); otherwise starts one bounded,
+// deduplicated, rate-limited lookup and waits at most `waitMs` for it. Never rejects.
+export function createVisibleNameResolver({
+  client, cache, now = Date.now, timers = globalThis,
+  waitMs = NAME_WAIT_MS, lookupTimeoutMs = NAME_LOOKUP_TIMEOUT_MS,
+  maxInFlight = NAME_LOOKUPS_IN_FLIGHT, burst = NAME_LOOKUP_BURST, refillMs = NAME_LOOKUP_REFILL_MS,
+  failureBackoffMs = NAME_FAILURE_BACKOFF_MS, enumerationIntervalMs = MEMBER_ENUMERATION_INTERVAL_MS,
+}) {
+  const lookups = new Map()
+  const searches = new Map()
+  const enumerations = new Map()
+  const enumeratedAt = new Map()
+  const controllers = new Set()
+  let tokens = burst
+  let refilledAt = now()
+  let closed = false
+
+  const takeToken = () => {
+    const elapsed = now() - refilledAt
+    if (elapsed >= refillMs) {
+      const earned = Math.floor(elapsed / refillMs)
+      tokens = Math.min(burst, tokens + earned)
+      refilledAt += earned * refillMs
+    }
+    if (tokens < 1) return false
+    tokens--
+    return true
+  }
+
+  const run = (work) => {
+    const { controller, task } = bounded(work, lookupTimeoutMs, timers)
+    controllers.add(controller)
+    return task.finally(() => controllers.delete(controller))
+  }
+
+  const search = (scopeId, query) => {
+    const key = `${sameId(scopeId)}/${query}`
+    let task = searches.get(key)
+    if (!task) {
+      task = run(signal => client().searchMembers(scopeId, query, { limit: MEMBER_SEARCH_LIMIT, signal }))
+        .then((found) => {
+          if (!Array.isArray(found) || found.length > MEMBER_SEARCH_LIMIT)
+            throw new Error('Cloak member search returned an invalid result.')
+          for (const hit of found)
+            if (typeof hit?.userId === 'string' && hit.userId) cache.profile(scopeId, hit.userId, hit)
+        })
+        .finally(() => searches.delete(key))
+      searches.set(key, task)
+    }
+    return task
+  }
+
+  const mayEnumerate = scopeId => !enumerations.has(sameId(scopeId))
+    && !(now() - (enumeratedAt.get(sameId(scopeId)) ?? -Infinity) < enumerationIntervalMs)
+
+  // Learns usernames only for the wanted user and users already held, so one large
+  // server cannot evict the useful entries.
+  const enumerate = (scopeId, userId) => {
+    const scope = sameId(scopeId)
+    let task = enumerations.get(scope)
+    if (!task) {
+      enumeratedAt.delete(scope)
+      enumeratedAt.set(scope, now())
+      while (enumeratedAt.size > MAX_ENUMERATED_SCOPES) enumeratedAt.delete(enumeratedAt.keys().next().value)
+      task = run(() => client().fetchMembers(scopeId)).then((members) => {
+        if (!Array.isArray(members)) throw new Error('Cloak member list is invalid.')
+        return members
+      }).finally(() => enumerations.delete(scope))
+      enumerations.set(scope, task)
+    }
+    return task.then((members) => {
+      for (const member of members) {
+        if (typeof member?.userId !== 'string' || !member.userId) continue
+        if (sameId(member.userId) === sameId(userId) || cache.has(scopeId, member.userId))
+          cache.username(scopeId, member.userId, member.username)
+      }
+    })
+  }
+
+  const lookup = (scopeId, userId, hint) => {
+    if (closed || scopeId == null || typeof userId !== 'string' || !userId) return null
+    const key = VisibleNameCache.key(scopeId, userId)
+    const pending = lookups.get(key)
+    if (pending) return pending
+    const entry = cache.entry(scopeId, userId)
+    if (entry?.fresh || entry?.failedAt != null && now() - entry.failedAt < failureBackoffMs) return null
+    // Member search is a prefix match over username, display name and nickname, so
+    // any known name finds the user; only a bare ID needs the member list first.
+    const query = entry?.username ?? cleanName(hint) ?? entry?.visibleName ?? null
+    if (query === null && !mayEnumerate(scopeId)) return null
+    if (lookups.size >= maxInFlight || !takeToken()) return null
+    const task = (async () => {
+      let name = query
+      if (name === null) {
+        await enumerate(scopeId, userId)
+        name = cache.entry(scopeId, userId)?.username ?? null
+      }
+      if (name !== null) await search(scopeId, name)
+      if (!cache.entry(scopeId, userId)?.fresh) cache.failed(scopeId, userId)
+    })().catch(() => cache.failed(scopeId, userId)).finally(() => lookups.delete(key))
+    lookups.set(key, task)
+    return task
+  }
+
+  const known = (scopeId, userId) =>
+    typeof userId === 'string' && userId ? cache.entry(scopeId, userId)?.visibleName ?? null : null
+
+  return {
+    known,
+    prefetch(scopeId, userId, hint = null) { void lookup(scopeId, userId, hint) },
+    // The visible name now (a value) or after at most `waitMs` (a promise). `allowLookup`
+    // false answers from the cache only.
+    resolve(scopeId, userId, hint = null, allowLookup = true) {
+      const task = allowLookup ? lookup(scopeId, userId, hint) : null
+      if (!task) return known(scopeId, userId)
+      return new Promise((resolve) => {
+        const timer = timers.setTimeout(resolve, waitMs)
+        timer?.unref?.()
+        task.finally(() => { timers.clearTimeout(timer); resolve() })
+      }).then(() => known(scopeId, userId))
+    },
+    close() {
+      closed = true
+      for (const controller of controllers) controller.abort(new Error('Cloak name lookup was stopped.'))
+    },
+    get pending() { return lookups.size },
+  }
+}
+
+export function withVisibleNames(envelope, author, repliedTo) {
+  return {
+    ...envelope,
+    userDisplayName: author ?? envelope.userDisplayName ?? null,
+    repliedTo: envelope.repliedTo == null ? null
+      : { ...envelope.repliedTo, userDisplayName: repliedTo ?? envelope.repliedTo.userDisplayName ?? null },
+  }
+}
+
+// The envelope with its author's and replied-to author's visible names: a value when
+// the cache answers, otherwise a promise that settles within the resolver's wait bound.
+export function envelopeWithVisibleNames(resolver, envelope, { authorHint = null, self = null, allowLookup = true } = {}) {
+  const scopeId = envelope.conversationKind === 'direct' ? null : envelope.scopeId
+  const author = resolver.resolve(scopeId, envelope.userId, authorHint, allowLookup)
+  const repliedUser = envelope.repliedTo?.userId
+  const replied = repliedUser == null ? null : resolver.resolve(scopeId, repliedUser,
+    self && sameId(self.id) === sameId(repliedUser) ? self.username : null, allowLookup)
+  if (!isPromise(author) && !isPromise(replied)) return withVisibleNames(envelope, author, replied)
+  return Promise.all([author, replied]).then(([name, repliedName]) => withVisibleNames(envelope, name, repliedName))
+}
+
+// Emits values in push order. A pushed promise (an envelope waiting for names) holds
+// back everything pushed after it until it settles; the resolver bounds that wait.
+export function createOrderedEmitter(emit, onError = () => {}) {
+  let tail = null
+  let pending = 0
+  return {
+    push(value) {
+      if (pending === 0 && !isPromise(value)) {
+        emit(value)
+        return
+      }
+      pending++
+      tail = (tail ?? Promise.resolve()).then(() => value).then(emit, onError)
+        .finally(() => { if (--pending === 0) tail = null })
+    },
+    get pending() { return pending },
+    settled() { return tail ?? Promise.resolve() },
+  }
+}

@@ -74,7 +74,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
             var delivered = Assert.IsType<RunSteeringStore.BoundaryDelivery>(
                 await RunSteeringStore.DeliverAtBoundaryAsync(cs, claim, token));
-            const string projected = "[Native reply to message first from user allowed]\nRefactor the parser\n\n" +
+            const string projected = "[Reply to a message from Allowed]\nRefactor the parser\n\n" +
                 "Keep the public API stable and documented";
             Assert.Equal("[User steering follow-up]\n" + projected, delivered.Content);
             Assert.Equal("Refactor the parser\n\n[User steering follow-up]\n" + projected, await ScalarAsync<string>(cs,

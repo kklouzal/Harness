@@ -35,6 +35,10 @@
              Link="CloakAdapter/thread-recovery.mjs"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../Harness.CloakAdapter/visible-names.mjs"
+             Link="CloakAdapter/visible-names.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../Harness.CloakAdapter/voice-receiver.mjs"
              Link="CloakAdapter/voice-receiver.mjs"
              CopyToOutputDirectory="PreserveNewest"
