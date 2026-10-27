@@ -226,7 +226,8 @@ internal sealed record McpOAuthCredential(McpOAuthClient? Client, McpOAuthTokens
 internal sealed class McpSignInRequiredException(string? scope, bool stepUp)
     : Exception(stepUp ? "The server needs additional permission; sign in again." : "Sign-in is required.")
 {
-    internal string? Scope { get; } = scope;
+    /// <summary>The scope the server named, when it is a bounded scope list (<see cref="McpHttp.ValidScope"/>).</summary>
+    internal string? Scope { get; } = McpHttp.ValidScope(scope);
     internal bool StepUp { get; } = stepUp;
 }
 
@@ -256,6 +257,15 @@ internal sealed record McpAdvertisedTool(string Name, string? Title, string? Des
         definition.GetProperty("inputSchema"),
         definition.TryGetProperty("outputSchema", out var output) && output.ValueKind != JsonValueKind.Null ? output : null,
         definition.TryGetProperty("annotations", out var annotations) && annotations.ValueKind == JsonValueKind.Object ? annotations : null);
+
+    /// <summary>
+    /// Whether PostgreSQL can store the definition: jsonb holds no NUL character (an unpaired
+    /// surrogate does not survive the SDK's JSON reading).
+    /// </summary>
+    internal bool Persistable() => TextBounds.IsPersistable(Name) && (Title is null || TextBounds.IsPersistable(Title))
+        && (Description is null || TextBounds.IsPersistable(Description)) && McpCanonicalJson.Persistable(InputSchema)
+        && (OutputSchema is not { } output || McpCanonicalJson.Persistable(output))
+        && (Annotations is not { } annotations || McpCanonicalJson.Persistable(annotations));
 
     internal bool? ReadOnlyHint => Annotations is { ValueKind: JsonValueKind.Object } annotations
         && annotations.TryGetProperty("readOnlyHint", out var hint) && hint.ValueKind is JsonValueKind.True or JsonValueKind.False
@@ -289,6 +299,15 @@ internal sealed record McpAdvertisedDefinition(string HarnessName, string? Title
 
 internal static class McpCanonicalJson
 {
+    /// <summary>Every property name and string value of the JSON value is persistable text.</summary>
+    internal static bool Persistable(JsonElement value) => value.ValueKind switch
+    {
+        JsonValueKind.Object => value.EnumerateObject().All(property => TextBounds.IsPersistable(property.Name) && Persistable(property.Value)),
+        JsonValueKind.Array => value.EnumerateArray().All(Persistable),
+        JsonValueKind.String => TextBounds.IsPersistable(value.GetString()),
+        _ => true
+    };
+
     internal static JsonNode? Canonical(JsonElement value) => value.ValueKind switch
     {
         JsonValueKind.Object => new JsonObject(value.EnumerateObject().OrderBy(property => property.Name, StringComparer.Ordinal)

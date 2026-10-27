@@ -18,6 +18,8 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
 {
     internal const string OutputDirectory = ".harness/mcp-output";
     internal const int MaxSavedBytes = 32 * 1024 * 1024;
+    // One message may hold hundreds of thousands of tiny binary items; each saved one is a workspace file.
+    internal const int MaxSavedFiles = 64;
     internal static readonly TimeSpan ProgressInterval = TimeSpan.FromMilliseconds(250);
     internal const int MaxProgressMessageLength = 200;
 
@@ -293,6 +295,7 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
         var items = new JsonArray();
         HarnessToolResult? media = null;
         var saved = 0L;
+        var files = 0;
         for (var index = 0; index < result.Content.Count; index++)
         {
             var item = result.Content[index];
@@ -324,11 +327,14 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
                             entry["note"] = "Empty content; nothing was saved.";
                         else if (saved + data.Length > MaxSavedBytes)
                             entry["note"] = "Not saved: the result's binary content exceeds the 32 MiB saving limit.";
+                        else if (files == MaxSavedFiles)
+                            entry["note"] = $"Not saved: at most {MaxSavedFiles} binary items of a result are saved.";
                         else
                         {
                             var path = $"{directory}/content-{index + 1}{Extension(item.MimeType, item.Type)}";
                             await SaveAsync(request.Workspace, path, data, token);
                             saved += data.Length;
+                            files++;
                             entry["path"] = path;
                             if (media is null && item.Type != "resource" && await LiveMediaAsync(request, path, data, item.Type, token) is { } live)
                             {
@@ -396,13 +402,25 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
             remaining -= Size(JsonValue.Create(cut)) - 2;
         }
         var result = receipt.ToJsonString(ModelInputJson.Options);
-        while (Encoding.UTF8.GetByteCount(result) > limit && items.Count > 0)
+        if (Encoding.UTF8.GetByteCount(result) <= limit) return result;
+        // Keeps the longest prefix of items that fits, found by bisection: one serialization per step,
+        // so a result of very many items is bounded in O(n log n), not one removal at a time.
+        var all = items.ToArray();
+        if (all.Length == 0) return result;
+        string Keep(int count)
         {
-            items.RemoveAt(items.Count - 1);
-            receipt["items_omitted"] = (receipt["items_omitted"]?.GetValue<int>() ?? 0) + 1;
-            result = receipt.ToJsonString(ModelInputJson.Options);
+            items.Clear();
+            foreach (var item in all.Take(count)) items.Add(item);
+            receipt["items_omitted"] = all.Length - count;
+            return receipt.ToJsonString(ModelInputJson.Options);
         }
-        return result;
+        int low = 0, high = all.Length - 1;
+        while (low < high)
+        {
+            var mid = (low + high + 1) / 2;
+            if (Encoding.UTF8.GetByteCount(Keep(mid)) <= limit) low = mid; else high = mid - 1;
+        }
+        return Keep(low);
     }
 
     private const int MediaReceiptAllowance = 768;

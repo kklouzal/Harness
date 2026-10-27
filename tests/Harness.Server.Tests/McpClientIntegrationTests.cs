@@ -122,6 +122,27 @@ public sealed class McpClientIntegrationTests
         await changed.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
     }
 
+    [Theory]
+    [InlineData(McpEra.July2026)]
+    [InlineData(McpEra.November2025)]
+    public async Task ListedToolsKeepTheSdksHeaderMirroringAndItsAnnotationValidation(McpEra era)
+    {
+        // Harness reads tools/list pages itself (bounded); the SDK still learns each tool, so a call
+        // mirrors x-mcp-header arguments, and a tool with an invalid annotation is left out as the
+        // SDK's own listing leaves it out.
+        await using var server = await McpReferenceServer.StartAsync(era);
+        server.Tools =
+        [
+            McpReferenceServer.Tool("regional", """{"type":"object","properties":{"region":{"type":"string","x-mcp-header":"Region"}}}"""),
+            McpReferenceServer.Tool("broken", """{"type":"object","properties":{"region":{"type":"string","x-mcp-header":""}}}"""),
+            McpReferenceServer.Tool("plain"),
+        ];
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
+        Assert.Equal(["regional", "plain"], (await session.ListToolsAsync(TestContext.Current.CancellationToken)).Select(tool => tool.Name));
+        await session.CallToolAsync("regional", Arguments(new { region = "eu-west" }), null, null, TestContext.Current.CancellationToken);
+        Assert.Contains(server.RequestHeaders, headers => headers.TryGetValue("Mcp-Param-Region", out var value) && value.ToString() == "eu-west");
+    }
+
     [Fact]
     public async Task StaticHeadersAndTheBearerTokenAreSentAsHeadersOnly()
     {

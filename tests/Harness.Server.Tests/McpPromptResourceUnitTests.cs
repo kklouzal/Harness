@@ -36,8 +36,14 @@ public sealed class McpPromptResourceUnitTests
         var spaced = McpPromptDefinitions.Prepare("srv", new("go", null, null, [Argument("my arg")]));
         Assert.Null(spaced.CommandName);
         Assert.Contains("cannot be typed as name=value", spaced.Error, StringComparison.Ordinal);
-        Assert.Contains("more than once", McpPromptDefinitions.Prepare("srv", new("go", null, null, [Argument("a"), Argument("a")])).Error,
-            StringComparison.Ordinal);
+        var repeated = McpPromptDefinitions.Prepare("srv", new("go", null, null, [Argument("a"), Argument("a"), Argument("b")]));
+        Assert.Contains("more than once", repeated.Error, StringComparison.Ordinal);
+        // A prompt that is not offered still lists: its arguments are distinct and named (the prompts API contract).
+        Assert.Equal(["a", "b"], repeated.Arguments.Select(argument => argument.Name));
+        var unnamed = McpPromptDefinitions.Prepare("srv", new("go", null, null, [Argument(""), Argument(new string('x', 70) + "1"),
+            Argument(new string('x', 70) + "2")]));
+        Assert.NotNull(unnamed.Error);
+        Assert.Equal([new string('x', 64)], unnamed.Arguments.Select(argument => argument.Name));
         Assert.Contains("at most 32", McpPromptDefinitions.Prepare("srv",
             new("go", null, null, Enumerable.Range(0, 33).Select(index => Argument("a" + index)).ToArray())).Error, StringComparison.Ordinal);
         Assert.Equal("repo=<…> [focus=<…>]", McpPromptDefinitions.ArgumentHint(ok.Arguments));

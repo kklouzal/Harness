@@ -246,7 +246,8 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
     /// <summary>https anywhere; plain http only with the private-network allowance (the guard then admits only private addresses).</summary>
     internal static Uri ParseUrl(string text, bool allowPrivateNetwork)
     {
-        if (text.Length > 2048 || !Uri.TryCreate(text, UriKind.Absolute, out var url)
+        // The stored form is the normalized one, which escaping can lengthen.
+        if (text.Length > 2048 || !Uri.TryCreate(text, UriKind.Absolute, out var url) || url.AbsoluteUri.Length > 2048
             || url.Scheme is not ("https" or "http") || !string.IsNullOrEmpty(url.UserInfo) || url.Fragment.Length > 0
             || string.IsNullOrEmpty(url.Host))
             throw Invalid("url", "url must be an absolute https:// URL without credentials or a fragment (http:// only with allowPrivateNetwork).");
@@ -627,6 +628,12 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
             {
                 diagnostics.Add($"Only the first {MaxToolsPerServer} tools are recorded.");
                 break;
+            }
+            // Listed, so not removed; a pinned definition stays as it was.
+            if (!tool.Persistable())
+            {
+                diagnostics.Add($"The definition of '{TextBounds.BoundDiagnostic(tool.Name, 60)}' contains a NUL character, which cannot be stored; this listing of it is ignored.");
+                continue;
             }
             var definition = tool.Definition();
             var sha = McpCanonicalJson.Sha256(definition);
