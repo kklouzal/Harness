@@ -1,7 +1,8 @@
 /// <summary>
 /// MCP storage (docs/mcp.md#storage): the owner's server registry, every tool a server has
-/// advertised with its pinned and pending definitions, encrypted credentials, content-addressed
-/// advertised definitions for run snapshots, and per-conversation selections. A conversation's
+/// advertised with its pinned and pending definitions, encrypted credentials, OAuth sign-in flows,
+/// content-addressed advertised definitions for run snapshots, per-conversation selections and
+/// elicitation requests. A conversation's
 /// selection is materialized from the defaults when the conversation commits (every creation path,
 /// through the deferred trigger below); subagent children have no rows and resolve to their parent.
 /// Runs record their effective MCP tools at claim.
@@ -36,8 +37,11 @@ internal static class McpSchema
             CONSTRAINT mcp_servers_http_private_check CHECK (url ~ '^https://' OR allow_private_network)
         );
 
-        -- Static headers / bearer token ('static') and, from M2, OAuth tokens ('oauth'): AES-256-GCM
-        -- ciphertext under the operator credential key, bound to the server id and kind.
+        -- Static headers / bearer token ('static') and the OAuth credential ('oauth': the owner's
+        -- pre-registered client and/or the tokens with the client registration they were issued to):
+        -- AES-256-GCM ciphertext under the operator credential key, bound to the server id and kind.
+        -- For 'oauth', has_token says tokens are stored and oauth_client that a pre-registered client
+        -- is; the issuer, granted scope and expiry are kept in clear for display (none is a secret).
         CREATE TABLE IF NOT EXISTS mcp_credentials (
             server_id uuid NOT NULL,
             owner_user_id uuid NOT NULL,
@@ -49,6 +53,59 @@ internal static class McpSchema
             PRIMARY KEY (server_id, kind),
             FOREIGN KEY (server_id, owner_user_id) REFERENCES mcp_servers(id, owner_user_id) ON DELETE CASCADE
         );
+        ALTER TABLE mcp_credentials ADD COLUMN IF NOT EXISTS oauth_client boolean NOT NULL DEFAULT false;
+        ALTER TABLE mcp_credentials ADD COLUMN IF NOT EXISTS oauth_issuer text
+            CHECK (oauth_issuer IS NULL OR char_length(oauth_issuer) BETWEEN 1 AND 2048);
+        ALTER TABLE mcp_credentials ADD COLUMN IF NOT EXISTS oauth_scope text
+            CHECK (oauth_scope IS NULL OR char_length(oauth_scope) BETWEEN 1 AND 4096);
+        ALTER TABLE mcp_credentials ADD COLUMN IF NOT EXISTS oauth_expires_at timestamptz;
+
+        -- One browser sign-in (docs/mcp.md#oauth): the SHA-256 of its state, the issuer the SDK
+        -- selected and the resource it requested, at most ten minutes, used once (consumed_at). The
+        -- PKCE verifier stays in the SDK's memory, so a flow outlives neither its process nor expiry.
+        CREATE TABLE IF NOT EXISTS mcp_oauth_flows (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL,
+            server_id uuid NOT NULL,
+            state_sha256 text NOT NULL UNIQUE CHECK (state_sha256 ~ '^[0-9a-f]{64}$'),
+            expected_issuer text CHECK (expected_issuer IS NULL OR char_length(expected_issuer) BETWEEN 1 AND 2048),
+            resource text CHECK (resource IS NULL OR char_length(resource) BETWEEN 1 AND 2048),
+            redirect_uri text NOT NULL CHECK (char_length(redirect_uri) BETWEEN 8 AND 2048),
+            created_at timestamptz NOT NULL,
+            expires_at timestamptz NOT NULL,
+            consumed_at timestamptz,
+            CHECK (expires_at > created_at AND expires_at <= created_at + interval '10 minutes'),
+            FOREIGN KEY (server_id, owner_user_id) REFERENCES mcp_servers(id, owner_user_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS mcp_oauth_flows_server_idx ON mcp_oauth_flows(server_id);
+
+        -- A server's request for user input during one tool call (docs/mcp.md#elicitation): form
+        -- fields (Harness's normalized flat schema) or a URL. Answers go to the server and are not
+        -- stored; status records the outcome.
+        CREATE TABLE IF NOT EXISTS mcp_elicitations (
+            id uuid PRIMARY KEY,
+            owner_user_id uuid NOT NULL,
+            conversation_id uuid NOT NULL,
+            run_id uuid NOT NULL,
+            tool_execution_id uuid NOT NULL,
+            server_id uuid NOT NULL,
+            tool_name text NOT NULL CHECK (char_length(tool_name) BETWEEN 1 AND 128),
+            mode text NOT NULL CHECK (mode IN ('form','url')),
+            message text NOT NULL CHECK (char_length(message) BETWEEN 1 AND 4000),
+            fields jsonb CHECK (fields IS NULL OR (jsonb_typeof(fields)='array' AND octet_length(fields::text) <= 131072)),
+            url text CHECK (url IS NULL OR char_length(url) BETWEEN 8 AND 2048),
+            status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','accepted','declined','cancelled','expired')),
+            resolution text CHECK (resolution IS NULL OR char_length(resolution) BETWEEN 1 AND 500),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            expires_at timestamptz NOT NULL,
+            resolved_at timestamptz,
+            CHECK ((mode = 'form') = (fields IS NOT NULL) AND (mode = 'url') = (url IS NOT NULL)),
+            CHECK ((status = 'pending') = (resolved_at IS NULL)),
+            FOREIGN KEY (run_id, owner_user_id, conversation_id) REFERENCES runs(id, owner_user_id, conversation_id) ON DELETE CASCADE,
+            FOREIGN KEY (server_id, owner_user_id) REFERENCES mcp_servers(id, owner_user_id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS mcp_elicitations_pending_idx ON mcp_elicitations(conversation_id) WHERE status = 'pending';
+        CREATE INDEX IF NOT EXISTS mcp_elicitations_run_idx ON mcp_elicitations(run_id);
 
         CREATE TABLE IF NOT EXISTS mcp_server_tools (
             server_id uuid NOT NULL,

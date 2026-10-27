@@ -26,6 +26,8 @@ import {
   mcpTransportLabels,
   mcpTransports,
   MCP_MAX_CALL_TIMEOUT_SECONDS,
+  MCP_MAX_CLIENT_ID,
+  MCP_MAX_CLIENT_SECRET,
   MCP_MAX_HEADER_NAME,
   MCP_MAX_SECRET,
   MCP_STATUS_POLL_MILLISECONDS,
@@ -33,6 +35,7 @@ import {
   readMcpPromptList,
   readMcpServer,
   readMcpServerList,
+  readMcpServerResult,
   readMcpTool,
   readMcpToolList,
   toolCount,
@@ -47,6 +50,7 @@ import {
   type McpTool,
 } from './mcp.ts'
 import { KeyboardScrollable } from './messageBody.ts'
+import { McpOAuthCallbackDialog, McpSignInWaiting, mcpSignInFailureText, startMcpOAuthSignIn, type McpSignInFlow } from './McpOAuthSignIn.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
@@ -82,6 +86,9 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   const [busy, setBusy] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
+  // The sign-in this page started (its authorization page can be opened again) and the paste fallback's server.
+  const [flow, setFlow] = useState<McpSignInFlow | null>(null)
+  const [pasting, setPasting] = useState<string | null>(null)
   const lifetime = useRef<AbortController | null>(null)
   const listGeneration = useRef(0)
   const toolsGeneration = useRef(0)
@@ -145,7 +152,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, selectedId])
 
-  const connecting = active && (servers?.some(server => server.status === 'connecting') ?? false)
+  // Connection attempts and sign-ins waiting for the browser settle on the server; both are re-read every 2 s.
+  const connecting = active && (servers?.some(server => server.status === 'connecting' || server.oauth?.pendingFlow != null) ?? false)
   useEffect(() => {
     if (!connecting) return
     const controller = new AbortController()
@@ -160,6 +168,20 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   const selected = selectedId === null ? null : servers?.find(server => server.id === selectedId) ?? null
   // A deleted or vanished server is no selection.
   if (selection.kind === 'server' && servers !== null && selected === null) setSelection({ kind: 'none' })
+  // The sign-in this page started has finished once the server no longer reports it pending.
+  const flowServer = flow === null ? null : servers?.find(server => server.id === flow.serverId) ?? null
+  const flowSettled = flow !== null && servers !== null && flowServer?.oauth?.pendingFlow?.flowId !== flow.flowId
+  useEffect(() => {
+    if (!flowSettled) return
+    setFlow(null)
+    setPasting(null)
+    if (flowServer === null) return
+    if (flowServer.status === 'connected') {
+      setNotice(`${flowServer.name}: signed in and connected.`); setError(null)
+      if (lifetime.current) void loadTools(flowServer.id, lifetime.current.signal)
+    } else if (!flowServer.oauth?.signedIn) setError(`${flowServer.name}: sign-in did not finish${flowServer.lastError ? `: ${flowServer.lastError}` : '.'}`)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [flowSettled])
 
   function adoptServer(server: McpServer) {
     listGeneration.current += 1
@@ -243,6 +265,32 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     }
   }
 
+  async function signIn(server: McpServer) {
+    const started = await mutate('sign-in', signal => startMcpOAuthSignIn(request, server, signal),
+      ({ result }) => result.authorizationUrl !== null ? null
+        : result.server.status === 'connected' ? `${result.server.name}: connected without a browser sign-in.` : null,
+      failure => {
+        const text = mcpSignInFailureText(failure)
+        return failure instanceof ApiError && failure.status === 409 ? `${text} Reloading the server.` : text
+      })
+    if (started) {
+      adoptServer(started.result.server)
+      setFlow(started.flow)
+    } else if (lifetime.current) {
+      // A refused or failed start may have changed the recorded status or revision.
+      void loadServers(lifetime.current.signal)
+    }
+  }
+
+  async function signOut(server: McpServer) {
+    const result = await mutate('sign-out', async signal => readMcpServerResult(await request<unknown>(mcpPaths.oauthSignOut(server.id),
+      { ...jsonRequest({ expectedRevision: server.revision }), signal }), server.id),
+    value => `${value.name}: signed out. Its tools cannot be used until you sign in again.`,
+    failure => `${failureText(failure, 'Signing out failed.')} Reloading the server.`)
+    if (result) { adoptServer(result); setFlow(null) }
+    else if (lifetime.current) void loadServers(lifetime.current.signal)
+  }
+
   async function changeTool(server: McpServer, tool: McpTool, change: { defaultEnabled: boolean } | { readOnly: boolean }) {
     const result = await mutate(`tool:${tool.name}`, async signal => readMcpTool(await request<unknown>(mcpPaths.tool(server.id, tool.name),
       { ...jsonRequest(change, 'PUT'), signal })), () => null,
@@ -302,6 +350,10 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       onSave={draft => saveServer(draft, null)} saved={null} />}
     {selected && <>
       <McpServerStatus busy={busy} onConnect={kind => void connect(selected, kind)} server={selected} />
+      {selected.oauth && <McpOAuthSection busy={busy} flow={flow} oauth={selected.oauth} onPaste={() => setPasting(selected.id)}
+        onSignIn={() => void signIn(selected)} onSignOut={() => void signOut(selected)} server={selected} />}
+      {pasting === selected.id && <McpOAuthCallbackDialog onClose={() => setPasting(null)} request={request} server={selected}
+        onCompleted={server => { adoptServer(server); setPasting(null) }} />}
       <McpToolList busy={busy} onApprove={tool => void approveTool(selected, tool)} onChange={(tool, change) => void changeTool(selected, tool, change)}
         onReload={() => { if (lifetime.current) void loadTools(selected.id, lifetime.current.signal) }} server={selected}
         state={tools?.serverId === selected.id ? tools : null} />
@@ -361,7 +413,7 @@ function McpServerStatus({ server, busy, onConnect }: {
     {(busy === 'test' || busy === 'refresh') && <p className="muted" role="status">{busy === 'test' ? 'Connecting and listing tools…' : 'Listing tools…'}</p>}
     {server.status === 'failed' && <p className="error">{server.lastError ?? 'The last connection attempt failed.'}</p>}
     {server.status === 'sign_in_required' && <p className="storage-warning">This server needs sign-in{server.lastError ? `: ${server.lastError}` : '.'}
-      {server.authKind === 'oauth' ? ' Sign-in with OAuth arrives in a later update.' : ' Check its credential below.'}</p>}
+      {server.authKind === 'oauth' ? ' Sign in under Sign-in below.' : ' Check its credential below.'}</p>}
     {server.status === 'disabled' && <p className="muted">Disabled{server.lastError ? `: ${server.lastError}` : '.'} Test the connection to reconnect it.</p>}
     {server.status === null && <p className="muted">Not contacted yet. Test the connection to list its tools.</p>}
     <dl className="provider-detail-grid mcp-facts">
@@ -377,6 +429,44 @@ function McpServerStatus({ server, busy, onConnect }: {
       <summary>Server instructions <small>third-party text, given to the model as untrusted</small></summary>
       <KeyboardScrollable as="pre" className="mcp-code" label={`${server.name} instructions`}>{server.instructions}</KeyboardScrollable>
     </details>}
+  </section>
+}
+
+/** An oauth server's sign-in: state, the granted access, and Sign in / Sign out. */
+function McpOAuthSection({ server, oauth, flow, busy, onSignIn, onSignOut, onPaste }: {
+  server: McpServer
+  oauth: NonNullable<McpServer['oauth']>
+  flow: McpSignInFlow | null
+  busy: string | null
+  onSignIn: () => void
+  onSignOut: () => void
+  onPaste: () => void
+}) {
+  const available = oauth.redirectUri !== null
+  const pending = oauth.pendingFlow !== null
+  const chip = pending ? <span className="status-chip checking">Waiting for sign-in</span>
+    : oauth.signedIn && server.status !== 'sign_in_required' ? <span className="status-chip reachable">Signed in</span>
+      : <span className="status-chip checking">Sign-in required</span>
+  return <section aria-labelledby="mcp-oauth-title" className={`${workspaceClasses.surface} mcp-oauth`} aria-busy={busy === 'sign-in' || busy === 'sign-out'}>
+    <WorkspaceSurfaceHeader title="Sign-in" titleId="mcp-oauth-title" meta={chip}
+      description="OAuth: you approve access in the server’s own sign-in page; Harness keeps the tokens encrypted and refreshes them."
+      actions={<>
+        <button className={oauth.signedIn ? undefined : 'primary-button'} disabled={busy !== null || !available} type="button" onClick={onSignIn}>
+          {busy === 'sign-in' ? 'Starting sign-in…' : oauth.signedIn || pending ? 'Sign in again' : 'Sign in'}</button>
+        {(oauth.signedIn || pending) && <button disabled={busy !== null} type="button" onClick={onSignOut}>{busy === 'sign-out' ? 'Signing out…' : 'Sign out'}</button>}
+      </>} />
+    {!available && <p className="storage-warning" role="note">Sign-in is unavailable: {oauth.unavailableReason}</p>}
+    {oauth.stepUpScope && <p className="storage-warning">The server asks for more access (<code>{oauth.stepUpScope}</code>). Sign in again to grant it.</p>}
+    {!pending && server.status === 'sign_in_required' && !oauth.stepUpScope && <p className="error">{server.lastError ?? 'Sign in to use this server’s tools.'}</p>}
+    {pending && <McpSignInWaiting disabled={busy !== null} flow={flow} onPaste={onPaste} server={server} />}
+    <dl className="provider-detail-grid mcp-facts">
+      <div><dt>Issuer</dt><dd>{oauth.issuer ?? (oauth.signedIn ? 'Unknown' : 'Not signed in')}</dd></div>
+      <div><dt>Granted scope</dt><dd>{oauth.scope ? <code>{oauth.scope}</code> : oauth.signedIn ? 'None reported' : 'Not signed in'}</dd></div>
+      <div><dt>Access token expires</dt><dd>{oauth.expiresAt ? when(oauth.expiresAt) : oauth.signedIn ? 'Not reported' : 'Not signed in'}</dd></div>
+      <div><dt>Redirect URI</dt><dd>{oauth.redirectUri ? <code>{oauth.redirectUri}</code> : 'Unavailable'}</dd></div>
+    </dl>
+    {available && <p className="muted mcp-oauth-hint">A pre-registered client (below) must allow the redirect URI above; without one, Harness registers itself
+      with the authorization server when it supports that.</p>}
   </section>
 }
 
@@ -590,7 +680,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
     }
     const submittedDraft = draft
     // Secrets are write-only: the typed values leave the page with the request, whatever its outcome.
-    setDraft(current => ({ ...current, token: '', headers: current.headers.map(header => ({ ...header, value: '' })) }))
+    setDraft(current => ({ ...current, token: '', clientId: '', clientSecret: '', headers: current.headers.map(header => ({ ...header, value: '' })) }))
     try {
       const result = await onSave(submittedDraft)
       setBase(result); setDraft(mcpServerDraft(result)); setSubmitted(false); setErrors({})
@@ -644,8 +734,31 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
             <option value="oauth">OAuth sign-in</option>
           </select>}
         </Field>
-        {draft.authKind === 'oauth' && <p className="storage-warning mcp-oauth-note">Sign-in arrives in a later update. Until then this server shows
-          {' '}<strong>Sign-in required</strong> and its tools cannot be used.{base?.credential.configured ? ' Saving removes the stored credential.' : ''}</p>}
+        {draft.authKind === 'oauth' && <fieldset aria-describedby={[errors.credential ? `${field('credential')}-error` : null, `${id}-client-help`].filter(Boolean).join(' ')}
+          className="mcp-headers mcp-oauth-client">
+          <legend>Pre-registered client (optional)</legend>
+          {storedForKind && <div className="mcp-check">
+            <input checked={draft.credentialAction === 'remove'} id={`${id}-client-remove`} type="checkbox" aria-describedby={`${id}-client-remove-help`}
+              onChange={event => set({ credentialAction: event.target.checked ? 'remove' : 'keep', clientId: '', clientSecret: '' })} />
+            <div><label htmlFor={`${id}-client-remove`}>Remove the stored client</label>
+              <small id={`${id}-client-remove-help`}>Harness then registers itself with the authorization server, if it allows that. Removing it signs you out.</small></div>
+          </div>}
+          {!(storedForKind && draft.credentialAction === 'remove') && <>
+            <div className="mcp-field"><label htmlFor={field('credential')}>{storedForKind ? 'New client ID' : 'Client ID'}</label>
+              <input aria-invalid={errors.credential ? true : undefined} autoCapitalize="none" autoComplete="off" id={field('credential')}
+                maxLength={MCP_MAX_CLIENT_ID} spellCheck={false} value={draft.clientId} onChange={event => set({ clientId: event.target.value })}
+                placeholder={storedForKind ? 'A client is stored; leave empty to keep it' : 'Leave empty to register automatically'} /></div>
+            <div className="mcp-field"><label htmlFor={`${id}-client-secret`}>{storedForKind ? 'New client secret' : 'Client secret'}</label>
+              <input aria-invalid={errors.credential ? true : undefined} autoCapitalize="none" autoComplete="new-password" id={`${id}-client-secret`}
+                maxLength={MCP_MAX_CLIENT_SECRET} spellCheck={false} type="password" value={draft.clientSecret}
+                onChange={event => set({ clientSecret: event.target.value })}
+                placeholder={storedForKind ? 'Replaced with the client; leave empty for a public client' : 'Leave empty for a public client'} /></div>
+          </>}
+          {errors.credential && <span className="field-error" id={`${field('credential')}-error`}>{errors.credential}</span>}
+          <small id={`${id}-client-help`}>Only for an authorization server that needs a client registered in advance. Both values are write-only: stored
+            encrypted, never shown again, logged or given to the model. Saving a new client signs you out; sign in again afterwards.
+            {!storedForKind && base?.credential.configured ? ' Saving removes the stored credential of the previous method.' : ''}</small>
+        </fieldset>}
         {mcpAuthNeedsSecret(draft.authKind) && <>
           {storedForKind && <div className="mcp-credential-actions" role="radiogroup" aria-labelledby={`${id}-stored`}>
             <p className="muted" id={`${id}-stored`}>{draft.authKind === 'bearer' ? 'A bearer token is stored.' : `Stored headers: ${base!.credential.headerNames.join(', ')}.`}

@@ -4953,6 +4953,15 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS generated_file_name text;
         ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS generated_file_media_type text;
         ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS generated_file bytea;
+        -- The MCP request for input this delivery presents (ChannelMcpElicitations), with its
+        -- presentation stored up front; replies are matched to it. Historical correlation of a
+        -- request whose row may be gone, not a foreign key.
+        ALTER TABLE channel_outbox ADD COLUMN IF NOT EXISTS source_elicitation_id uuid;
+        DO $$ BEGIN
+            ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_source_elicitation_check
+                CHECK (source_elicitation_id IS NULL
+                    OR (source_run_id IS NULL AND presentation IS NOT NULL AND NOT presentation_pending));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         DO $$ BEGIN
             ALTER TABLE channel_outbox ADD CONSTRAINT channel_outbox_generated_file_check
                 CHECK ((generated_file_name IS NULL) = (generated_file IS NULL)
@@ -5013,9 +5022,17 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE channel_outbox
             DROP CONSTRAINT IF EXISTS channel_outbox_source_event_id_key;
-        CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_event_notice_idx
+        -- One reply per event; a run's origin event also carries its MCP requests for input.
+        CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_event_reply_idx
             ON channel_outbox (source_event_id)
-            WHERE source_run_id IS NULL;
+            WHERE source_run_id IS NULL AND source_elicitation_id IS NULL;
+        DROP INDEX IF EXISTS channel_outbox_source_event_notice_idx;
+        CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_elicitation_idx
+            ON channel_outbox (source_elicitation_id)
+            WHERE source_elicitation_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS channel_outbox_elicitation_address_idx
+            ON channel_outbox (owner_user_id, account_id, native_conversation_id)
+            WHERE source_elicitation_id IS NOT NULL;
         DROP INDEX IF EXISTS channel_outbox_source_run_idx;
         CREATE UNIQUE INDEX IF NOT EXISTS channel_outbox_source_run_sequence_idx
             ON channel_outbox (source_run_id, source_run_sequence)

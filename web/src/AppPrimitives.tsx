@@ -20,6 +20,9 @@ import { Icon } from './icons.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
 import { isSubagentTool } from './subagents.ts'
+import { mcpProgressText, type McpToolProgress } from './mcp.ts'
+import { useMcpToolProgress } from './mcpLiveActivity.ts'
+import { McpToolElicitations } from './McpElicitationCard.tsx'
 
 const noSubscription = () => () => {}
 
@@ -589,6 +592,9 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
 }) {
   const presentation = toolBubblePresentation(tool)
   const stdoutLabel = tool.providerToolName === 'exec_interactive' ? 'terminal output' : 'stdout'
+  // MCP progress reports apply to the running call only; the store drops them once it finishes.
+  const reported = useMcpToolProgress(tool.id)
+  const progress = tool.status === 'running' ? reported : null
   const [open, setOpen] = useState(
     presentation.open || isRecentToolCompletion(tool.completedAt, Date.now()),
   )
@@ -634,8 +640,19 @@ function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
         {tool.error && <p className="tool-error">{tool.error}</p>}
         {groupOpen && open && <ToolCallDetails id={tool.id} />}
       </details>
+      {progress && <ToolProgress progress={progress} />}
     </article>
   )
+}
+
+/** A running MCP call's latest progress: a bar when the server knows the total, otherwise the count. Not a live
+ * region: reports arrive up to four times a second. */
+function ToolProgress({ progress }: { progress: McpToolProgress }) {
+  const count = mcpProgressText(progress)
+  return <div className="tool-progress">
+    {progress.total !== null && <progress aria-label={`Progress ${count}`} max={progress.total} value={Math.min(progress.progress, progress.total)} />}
+    <small><span className="tool-progress-count">{count}</span>{progress.message && <> · {progress.message}</>}</small>
+  </div>
 }
 
 type QuestionInteractionState = 'active' | 'queued' | 'closed'
@@ -836,6 +853,8 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
           </div>}
         </article>
       )}
+      {/* MCP requests for input sit right after the tool call that asked, outside its collapsible group. */}
+      {tools.map(tool => <McpToolElicitations key={tool.id} toolExecutionId={tool.id} />)}
       {questions.map((tool) => (
         <UserQuestionCard
           interaction={tool.id === activeQuestionId

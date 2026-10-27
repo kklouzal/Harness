@@ -73,6 +73,7 @@ internal static class ConversationEvents
         Task<AssistantDeltaBroadcaster.DeltaEvent>? pendingDelta = null;
         Task<AssistantDeltaBroadcaster.ToolCallStartedEvent>? pendingToolCall = null;
         Task<AssistantDeltaBroadcaster.ProviderProgressEvent>? pendingProviderProgress = null;
+        Task<AssistantDeltaBroadcaster.ToolProgressEvent>? pendingToolProgress = null;
         Task<bool>? pendingDurableStateChange = null;
         Task? heartbeatDelay = null;
         Exception? primary = null;
@@ -160,10 +161,11 @@ internal static class ConversationEvents
                 pendingToolCall ??= subscription.ToolCalls.ReadAsync(cancellationToken).AsTask();
                 pendingProviderProgress ??=
                     subscription.ProviderProgress.ReadAsync(cancellationToken).AsTask();
+                pendingToolProgress ??= subscription.ToolProgress.ReadAsync(cancellationToken).AsTask();
                 pendingDurableStateChange ??=
                     subscription.DurableStateChanges.ReadAsync(cancellationToken).AsTask();
                 await Task.WhenAny(
-                    pendingToolCall, pendingProviderProgress,
+                    pendingToolCall, pendingProviderProgress, pendingToolProgress,
                     pendingDurableStateChange, pendingDelta, heartbeatDelay);
 
                 // A provider tool-call start is intentionally transient: publish it before
@@ -250,6 +252,16 @@ internal static class ConversationEvents
                     continue;
                 }
 
+                // Latest-only and transient like provider progress; the durable tool state replaces it.
+                if (pendingToolProgress.IsCompleted)
+                {
+                    var toolProgress = await pendingToolProgress;
+                    pendingToolProgress = null;
+                    await WriteEventAsync(context.Response, "tool-progress",
+                        JsonSerializer.SerializeToUtf8Bytes(toolProgress, JsonOptions), cancellationToken);
+                    continue;
+                }
+
                 if (pendingDelta.IsCompleted)
                 {
                     var delta = await pendingDelta;
@@ -310,7 +322,7 @@ internal static class ConversationEvents
         }
         finally
         {
-            var waits = new Task?[] { pendingDelta, pendingToolCall, pendingProviderProgress,
+            var waits = new Task?[] { pendingDelta, pendingToolCall, pendingProviderProgress, pendingToolProgress,
                 pendingDurableStateChange, heartbeatDelay }.OfType<Task>()
                 .Select(task => ObserveStreamWaitAsync(task, cancellationToken))
                 .Append(RequestCancellation());
@@ -847,6 +859,7 @@ internal static class ConversationEvents
             connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         var coding = await CodingStateSnapshot.ReadAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         var subagents = await SubagentStore.ReadListAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        var elicitations = await McpElicitationService.ListPendingAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
         if (goalLedger is not null && goalScope is { } deliveryScope)
         {
             var delivery = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, deliveryScope, cancellationToken);
@@ -882,6 +895,7 @@ internal static class ConversationEvents
             MaintenanceFailures: maintenanceFailures,
             Coding: coding,
             Subagents: subagents,
+            McpElicitations: elicitations.Count == 0 ? null : elicitations,
             InteractiveSessionsAvailable: listedInteractiveSessions is not null,
             Coverage: coverage);
     }
@@ -933,6 +947,9 @@ internal static class ConversationEvents
         // The conversation's listed subagent children (SubagentStore.ReadListAsync); omitted when none is listed.
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
         SubagentStore.SubagentList? Subagents,
+        // Pending MCP requests for the owner's input (McpElicitationService); omitted when none is pending.
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        IReadOnlyList<McpElicitationService.View>? McpElicitations,
         [property: System.Text.Json.Serialization.JsonIgnore]
         bool InteractiveSessionsAvailable,
         [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]

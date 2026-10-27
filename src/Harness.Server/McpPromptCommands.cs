@@ -67,6 +67,10 @@ internal sealed class McpPromptCatalog(McpStore store, McpConnectionManager conn
         {
             return CommandResult.Failed("mcp_prompt_unavailable", $"{label} could not run: {failure.Message}");
         }
+        catch (McpCallRefusedException refused)
+        {
+            return CommandResult.Failed("mcp_prompt_unavailable", $"{label} could not run: {refused.Message}");
+        }
         catch (McpCallTimeoutException failure)
         {
             return CommandResult.Failed("mcp_prompt_failed",

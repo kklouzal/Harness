@@ -72,12 +72,22 @@ const MAX_COMPLETION_VALUES = 100
 const MAX_COMPLETION_VALUE = 1_000
 export const MCP_MAX_HEADER_NAME = 256
 export const MCP_MAX_SECRET = 16_384
-/** UI refresh cadence while the registry reports a connection attempt in progress. */
+/** UI refresh cadence while the registry reports a connection attempt or a sign-in in progress. */
 export const MCP_STATUS_POLL_MILLISECONDS = 2_000
 /** Completion requests wait this long after the last keystroke. */
 export const MCP_COMPLETION_DEBOUNCE_MILLISECONDS = 250
 /** Suggestions shown at once. */
 export const MCP_MAX_SUGGESTIONS = 10
+// OAuth bounds (M2 wire contract §1-2).
+const MAX_ISSUER = 2_048
+const MAX_SCOPE = 4_096
+const MAX_UNAVAILABLE_REASON = 500
+export const MCP_MAX_CLIENT_ID = 512
+export const MCP_MAX_CLIENT_SECRET = 4_096
+export const MCP_MAX_CALLBACK_URL = 8_192
+// The authorization URL carries the PKCE challenge, state, scopes and resource; the contract gives it no
+// length, so it is bounded like the callback address the same flow returns.
+const MAX_AUTHORIZATION_URL = MCP_MAX_CALLBACK_URL
 
 export type McpServerInfo = { name: string; version: string; title: string | null }
 /** What the server advertised at its last connection. */
@@ -85,14 +95,37 @@ export type McpCapabilities = { prompts: boolean; resources: boolean; completion
 /** Resource and template counts from the last connection or refresh; `complete: false` means the
  * listing stopped at Harness's bound, so there are at least this many. */
 export type McpResourceCounts = { count: number; templateCount: number; complete: boolean }
+/** A sign-in started with `oauth/start` that waits for the browser (the authorization server's redirect). */
+export type McpOAuthPendingFlow = { flowId: string; expiresAt: string }
+/** An oauth server's sign-in state; tokens themselves never leave the server. */
+export type McpOAuthState = {
+  /** Tokens are stored. */
+  signedIn: boolean
+  /** The authorization server that issued the stored tokens. */
+  issuer: string | null
+  /** The granted scope of the stored tokens. */
+  scope: string | null
+  /** Access-token expiry; null when unknown or none is stored. */
+  expiresAt: string | null
+  /** The callback Harness registers; null when sign-in is unavailable (see unavailableReason). */
+  redirectUri: string | null
+  /** Non-null exactly when redirectUri is null: why sign-in cannot start, and what fixes it. */
+  unavailableReason: string | null
+  pendingFlow: McpOAuthPendingFlow | null
+  /** The server asked for more scope (insufficient_scope); signing in again grants it. */
+  stepUpScope: string | null
+}
 export type McpServer = {
   id: string
   name: string
   url: string
   transport: McpTransport
   authKind: McpAuthKind
-  /** Write-only credential: whether one is stored and, for static headers, their names (never values). */
+  /** Write-only credential: whether one is stored and, for static headers, their names (never values). For an
+   * oauth server it is the optional pre-registered client (id and secret are never returned). */
   credential: { configured: boolean; headerNames: string[] }
+  /** Null unless authKind is oauth. */
+  oauth: McpOAuthState | null
   allowPrivateNetwork: boolean
   trustAnnotations: boolean
   defaultEnabled: boolean
@@ -268,6 +301,58 @@ function webUrl(value: unknown, path: string): string {
   return protocol === 'https:' || protocol === 'http:' ? value : fail(path)
 }
 
+// WHATWG URL hostnames: lowercased, IPv4 normalized (127.1 → 127.0.0.1), IPv6 bracketed.
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1', '[::1]'])
+
+/**
+ * A page the user may open from an MCP flow (an OAuth authorization URL, a URL-mode elicitation): absolute
+ * `https:`, or `http:` on a loopback host only. Anything else, including other schemes, is never opened.
+ */
+export function mcpBrowserUrl(value: string): URL | null {
+  let url: URL
+  try { url = new URL(value) } catch { return null }
+  if (url.protocol === 'https:') return url
+  return url.protocol === 'http:' && LOOPBACK_HOSTS.has(url.hostname) ? url : null
+}
+
+function browserUrl(value: unknown, maximum: number, path: string): string {
+  return typeof value === 'string' && value.length <= maximum && mcpBrowserUrl(value) !== null ? value : fail(path)
+}
+
+/**
+ * Opens an MCP page in a new tab without an opener or referrer, after re-validating its scheme here (the
+ * server already did). Only ever called from an explicit user action; nothing is fetched before it.
+ * Returns false (and opens nothing) for a URL that fails validation.
+ */
+export function openMcpBrowserPage(value: string): boolean {
+  const url = mcpBrowserUrl(value)
+  if (url === null) return false
+  window.open(url.href, '_blank', 'noopener,noreferrer')
+  return true
+}
+
+function readOAuthState(value: unknown, authKind: McpAuthKind, path: string): McpOAuthState | null {
+  if (authKind !== 'oauth') return value === null ? null : fail(path)
+  const o = record(value, path)
+  const redirectUri = o.redirectUri === null ? null : webUrl(o.redirectUri, `${path}.redirectUri`)
+  const unavailableReason = o.unavailableReason === null ? null : text(o.unavailableReason, MAX_UNAVAILABLE_REASON, `${path}.unavailableReason`)
+  if ((redirectUri === null) !== (unavailableReason !== null)) fail(`${path}.unavailableReason`)
+  const pending = o.pendingFlow === null ? null : record(o.pendingFlow, `${path}.pendingFlow`)
+  return {
+    signedIn: flag(o.signedIn, `${path}.signedIn`),
+    issuer: optionalText(o.issuer, MAX_ISSUER, `${path}.issuer`),
+    scope: optionalText(o.scope, MAX_SCOPE, `${path}.scope`),
+    expiresAt: optionalTimestamp(o.expiresAt, `${path}.expiresAt`),
+    redirectUri,
+    unavailableReason,
+    pendingFlow: pending && {
+      flowId: pattern(pending.flowId, UUID_PATTERN, `${path}.pendingFlow.flowId`),
+      expiresAt: timestamp(pending.expiresAt, `${path}.pendingFlow.expiresAt`),
+    },
+    stepUpScope: optionalText(o.stepUpScope, MAX_SCOPE, `${path}.stepUpScope`),
+  }
+}
+
 export function readMcpServer(value: unknown, path = 'server'): McpServer {
   const s = record(value, path)
   const credential = record(s.credential, `${path}.credential`)
@@ -294,6 +379,7 @@ export function readMcpServer(value: unknown, path = 'server'): McpServer {
     transport: isOneOf(mcpTransports, s.transport) ? s.transport : fail(`${path}.transport`),
     authKind,
     credential: { configured, headerNames },
+    oauth: readOAuthState(s.oauth, authKind, `${path}.oauth`),
     allowPrivateNetwork: flag(s.allowPrivateNetwork, `${path}.allowPrivateNetwork`),
     trustAnnotations: flag(s.trustAnnotations, `${path}.trustAnnotations`),
     defaultEnabled: flag(s.defaultEnabled, `${path}.defaultEnabled`),
@@ -387,6 +473,27 @@ export function readMcpConnectionResult(value: unknown, serverId: string): McpCo
   const server = readMcpServer(body.server)
   if (server.id !== serverId) fail('server.id')
   return { server, tools: readTools(body.tools, 'tools') }
+}
+
+/** `POST .../oauth/start`. All three flow fields are set together; null means the server connected without a browser step. */
+export type McpOAuthStartResult = { authorizationUrl: string | null; flowId: string | null; expiresAt: string | null; server: McpServer }
+
+export function readMcpOAuthStart(value: unknown, serverId: string): McpOAuthStartResult {
+  const body = record(value, 'body')
+  const server = readMcpServer(body.server)
+  if (server.id !== serverId) fail('server.id')
+  const authorizationUrl = body.authorizationUrl === null ? null : browserUrl(body.authorizationUrl, MAX_AUTHORIZATION_URL, 'authorizationUrl')
+  const flowId = body.flowId === null ? null : pattern(body.flowId, UUID_PATTERN, 'flowId')
+  const expiresAt = optionalTimestamp(body.expiresAt, 'expiresAt')
+  if ((authorizationUrl === null) !== (flowId === null)) fail('flowId')
+  if ((authorizationUrl === null) !== (expiresAt === null)) fail('expiresAt')
+  return { authorizationUrl, flowId, expiresAt, server }
+}
+
+/** `{ server }`: `oauth/complete` and `oauth/sign-out`. */
+export function readMcpServerResult(value: unknown, serverId: string): McpServer {
+  const server = readMcpServer(record(value, 'body').server)
+  return server.id === serverId ? server : fail('server.id')
 }
 
 function readConversationTool(value: unknown, path: string): McpConversationTool {
@@ -558,6 +665,11 @@ export const mcpPaths = {
     `/api/conversations/${encodeURIComponent(conversationId)}/mcp/resources?serverId=${encodeURIComponent(serverId)}${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`,
   attachResource: (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}/mcp/resources/attach`,
   complete: (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}/mcp/complete`,
+  oauthStart: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/start`,
+  oauthComplete: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/complete`,
+  oauthSignOut: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/oauth/sign-out`,
+  elicitation: (conversationId: string, elicitationId: string) =>
+    `/api/conversations/${encodeURIComponent(conversationId)}/mcp/elicitations/${encodeURIComponent(elicitationId)}`,
 }
 
 // ---- Settings: the server form ----
@@ -575,10 +687,14 @@ export type McpServerDraft = {
   connectTimeoutSeconds: string
   callTimeoutSeconds: string
   resultModelBytes: string
-  /** Only meaningful for a saved server whose stored credential belongs to `authKind`. */
+  /** Only meaningful for a saved server whose stored credential belongs to `authKind`. For oauth, `remove`
+   * deletes the stored pre-registered client; typing a client replaces it. */
   credentialAction: McpCredentialAction
   headers: McpHeaderDraft[]
   token: string
+  /** oauth: an optional pre-registered client. Write-only like every credential; empty means none typed. */
+  clientId: string
+  clientSecret: string
 }
 export type McpServerField = 'name' | 'url' | 'transport' | 'authKind' | 'credential' | 'connectTimeoutSeconds' | 'callTimeoutSeconds'
   | 'resultModelBytes' | 'allowPrivateNetwork'
@@ -588,6 +704,7 @@ export const emptyMcpServerDraft = (): McpServerDraft => ({
   name: '', url: '', transport: 'auto', authKind: 'none', allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false,
   offerPrompts: true, connectTimeoutSeconds: String(MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS), callTimeoutSeconds: String(MCP_DEFAULT_CALL_TIMEOUT_SECONDS),
   resultModelBytes: String(MCP_DEFAULT_RESULT_MODEL_BYTES), credentialAction: 'replace', headers: [{ name: '', value: '' }], token: '',
+  clientId: '', clientSecret: '',
 })
 
 /** The edit form of a saved server. Secrets are write-only: the draft never holds a saved value. */
@@ -598,7 +715,7 @@ export const mcpServerDraft = (server: McpServer): McpServerDraft => ({
   resultModelBytes: String(server.resultModelBytes),
   credentialAction: server.credential.configured ? 'keep' : 'replace',
   headers: server.credential.headerNames.length > 0 ? server.credential.headerNames.map(name => ({ name, value: '' })) : [{ name: '', value: '' }],
-  token: '',
+  token: '', clientId: '', clientSecret: '',
 })
 
 export const mcpAuthNeedsSecret = (kind: McpAuthKind) => kind === 'headers' || kind === 'bearer'
@@ -606,6 +723,13 @@ export const mcpAuthNeedsSecret = (kind: McpAuthKind) => kind === 'headers' || k
 /** The credential action this draft submits: a stored credential of another kind cannot be kept. */
 export function mcpEffectiveCredentialAction(draft: McpServerDraft, saved: McpServer | null): McpCredentialAction {
   const stored = saved !== null && saved.credential.configured
+  if (draft.authKind === 'oauth') {
+    // The pre-registered client is optional: a typed client replaces any stored credential; otherwise a stored
+    // client is kept unless removed, and a static credential of another kind is removed.
+    if (draft.clientId.length > 0 || draft.clientSecret.length > 0) return 'replace'
+    if (stored && saved.authKind === 'oauth') return draft.credentialAction === 'remove' ? 'remove' : 'keep'
+    return stored ? 'remove' : 'keep'
+  }
   if (!mcpAuthNeedsSecret(draft.authKind)) return stored ? 'remove' : 'keep'
   if (!stored || saved.authKind !== draft.authKind) return 'replace'
   return draft.credentialAction
@@ -613,6 +737,8 @@ export function mcpEffectiveCredentialAction(draft: McpServerDraft, saved: McpSe
 
 const integerText = /^\d{1,9}$/
 const controlCharacters = /[\u0000-\u001f\u007f]/
+/** OAuth client_id and client_secret characters (RFC 6749 Appendix A, VSCHAR). */
+const printableAscii = /^[\x20-\x7e]+$/
 
 export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer | null): McpServerDraftErrors {
   const errors: McpServerDraftErrors = {}
@@ -640,7 +766,13 @@ export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer |
       || Number(draft.resultModelBytes) > MCP_MAX_RESULT_MODEL_BYTES)
     errors.resultModelBytes = `The result size must be a whole number of bytes from ${MCP_MIN_RESULT_MODEL_BYTES} to ${MCP_MAX_RESULT_MODEL_BYTES}.`
   if (mcpEffectiveCredentialAction(draft, saved) === 'replace') {
-    if (draft.authKind === 'bearer') {
+    if (draft.authKind === 'oauth') {
+      if (draft.clientId.length === 0) errors.credential = 'Enter the client ID that goes with this client secret.'
+      else if (draft.clientId.length > MCP_MAX_CLIENT_ID || !printableAscii.test(draft.clientId))
+        errors.credential = `The client ID is 1–${MCP_MAX_CLIENT_ID} printable ASCII characters.`
+      else if (draft.clientSecret.length > MCP_MAX_CLIENT_SECRET || (draft.clientSecret.length > 0 && !printableAscii.test(draft.clientSecret)))
+        errors.credential = `The client secret is up to ${MCP_MAX_CLIENT_SECRET} printable ASCII characters.`
+    } else if (draft.authKind === 'bearer') {
       if (draft.token.length === 0) errors.credential = 'Enter the bearer token.'
       else if (controlCharacters.test(draft.token) || draft.token.length > MCP_MAX_SECRET) errors.credential = 'The token cannot contain line breaks or control characters.'
     } else if (draft.authKind === 'headers') {
@@ -666,8 +798,9 @@ export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer |
 export function mcpServerRequestBody(draft: McpServerDraft, saved: McpServer | null): Record<string, unknown> {
   const action = mcpEffectiveCredentialAction(draft, saved)
   const credential = action !== 'replace' ? { action }
-    : draft.authKind === 'bearer' ? { action, token: draft.token }
-      : { action, headers: Object.fromEntries(draft.headers.map(header => [header.name.trim(), header.value])) }
+    : draft.authKind === 'oauth' ? { action, clientId: draft.clientId, ...(draft.clientSecret.length > 0 ? { clientSecret: draft.clientSecret } : {}) }
+      : draft.authKind === 'bearer' ? { action, token: draft.token }
+        : { action, headers: Object.fromEntries(draft.headers.map(header => [header.name.trim(), header.value])) }
   const body: Record<string, unknown> = {
     ...(saved === null ? { name: draft.name } : { expectedRevision: saved.revision }),
     url: draft.url.trim(), transport: draft.transport, authKind: draft.authKind,
@@ -914,4 +1047,399 @@ export function mcpReceiptResourceLinks(toolName: string | null, output: string)
     }]
   }).slice(0, MAX_RECEIPT_LINKS)
   return links.length > 0 ? { server: prefix, links } : null
+}
+
+// ---- Elicitation (M2 wire contract §4): a server asks the user for input during one of its tool calls ----
+
+const mcpElicitationFieldTypes = ['string', 'number', 'integer', 'boolean', 'enum', 'multi_enum'] as const
+export type McpElicitationFieldType = typeof mcpElicitationFieldTypes[number]
+const mcpStringFormats = ['email', 'uri', 'date', 'date-time'] as const
+export type McpStringFormat = typeof mcpStringFormats[number]
+const mcpElicitationModes = ['form', 'url'] as const
+const mcpElicitationStatuses = ['accepted', 'declined', 'cancelled'] as const
+export type McpElicitationAction = 'accept' | 'decline' | 'cancel'
+export type McpElicitationStatus = typeof mcpElicitationStatuses[number]
+const MAX_ELICITATIONS = 8
+const MAX_ELICITATION_FIELDS = 32
+const MAX_ELICITATION_OPTIONS = 100
+const MAX_FIELD_NAME = 64
+const MAX_FIELD_TITLE = 200
+const MAX_FIELD_DESCRIPTION = 1_000
+const MAX_ELICITATION_TOOL_NAME = 128
+const MAX_PROGRESS_MESSAGE = 200
+/** The server's bound on any text answer (McpElicitationForm.MaxStringValueLength). */
+const MAX_TEXT_ANSWER = 10_000
+
+export type McpElicitationOption = { value: string; title: string }
+export type McpElicitationField = {
+  name: string
+  type: McpElicitationFieldType
+  title: string | null
+  description: string | null
+  required: boolean
+  /** string only. */
+  format: McpStringFormat | null
+  /** string only, in UTF-16 code units (as the server measures them). */
+  minLength: number | null
+  maxLength: number | null
+  /** number and integer only. */
+  minimum: number | null
+  maximum: number | null
+  /** enum and multi_enum only. */
+  options: McpElicitationOption[] | null
+  /** multi_enum only. */
+  minItems: number | null
+  maxItems: number | null
+  default: string | number | boolean | string[] | null
+}
+export type McpElicitation = {
+  id: string
+  serverId: string
+  serverName: string
+  runId: string
+  toolExecutionId: string
+  toolName: string
+  mode: 'form' | 'url'
+  /** Third-party text, shown as plain text only. */
+  message: string
+  /** form: 1–32 fields; url: null. */
+  fields: McpElicitationField[] | null
+  /** url: the page to open (https, or http on loopback); form: null. */
+  url: string | null
+  createdAt: string
+  expiresAt: string
+}
+
+const finite = (value: unknown, path: string): number => typeof value === 'number' && Number.isFinite(value) ? value : fail(path)
+const optionalFinite = (value: unknown, path: string): number | null => value === null ? null : finite(value, path)
+/** A bound pair that belongs to some field types only, and is ordered when both are set. */
+function bounds(low: number | null, high: number | null, allowed: boolean, path: string, names: [string, string]) {
+  if (!allowed && (low !== null || high !== null)) fail(`${path}.${low !== null ? names[0] : names[1]}`)
+  if (low !== null && high !== null && low > high) fail(`${path}.${names[0]}`)
+}
+
+function readElicitationDefault(value: unknown, type: McpElicitationFieldType, path: string): McpElicitationField['default'] {
+  if (value === null) return null
+  const valid = type === 'string' || type === 'enum' ? typeof value === 'string'
+    : type === 'number' ? typeof value === 'number' && Number.isFinite(value)
+      : type === 'integer' ? typeof value === 'number' && Number.isSafeInteger(value)
+        : type === 'boolean' ? typeof value === 'boolean'
+          : Array.isArray(value) && value.every(item => typeof item === 'string')
+  return valid ? value as McpElicitationField['default'] : fail(path)
+}
+
+function readElicitationField(value: unknown, path: string): McpElicitationField {
+  const f = record(value, path)
+  const type = isOneOf(mcpElicitationFieldTypes, f.type) ? f.type : fail(`${path}.type`)
+  const format = f.format === null ? null : isOneOf(mcpStringFormats, f.format) ? f.format : fail(`${path}.format`)
+  if (format !== null && type !== 'string') fail(`${path}.format`)
+  const minLength = optionalCount(f.minLength, `${path}.minLength`), maxLength = optionalCount(f.maxLength, `${path}.maxLength`)
+  bounds(minLength, maxLength, type === 'string', path, ['minLength', 'maxLength'])
+  const minimum = optionalFinite(f.minimum, `${path}.minimum`), maximum = optionalFinite(f.maximum, `${path}.maximum`)
+  bounds(minimum, maximum, type === 'number' || type === 'integer', path, ['minimum', 'maximum'])
+  const minItems = optionalCount(f.minItems, `${path}.minItems`), maxItems = optionalCount(f.maxItems, `${path}.maxItems`)
+  bounds(minItems, maxItems, type === 'multi_enum', path, ['minItems', 'maxItems'])
+  const choices = type === 'enum' || type === 'multi_enum'
+  let options: McpElicitationOption[] | null = null
+  if (!choices) { if (f.options !== null) fail(`${path}.options`) }
+  else {
+    if (!Array.isArray(f.options) || f.options.length === 0 || f.options.length > MAX_ELICITATION_OPTIONS) fail(`${path}.options`)
+    options = f.options.map((item, index) => {
+      const option = record(item, `${path}.options[${index}]`)
+      if (typeof option.value !== 'string') fail(`${path}.options[${index}].value`)
+      if (typeof option.title !== 'string') fail(`${path}.options[${index}].title`)
+      return { value: option.value, title: option.title }
+    })
+    if (new Set(options.map(option => option.value)).size !== options.length) fail(`${path}.options (duplicate value)`)
+  }
+  return {
+    name: text(f.name, MAX_FIELD_NAME, `${path}.name`),
+    type,
+    title: optionalText(f.title, MAX_FIELD_TITLE, `${path}.title`),
+    description: optionalText(f.description, MAX_FIELD_DESCRIPTION, `${path}.description`),
+    required: flag(f.required, `${path}.required`),
+    format, minLength, maxLength, minimum, maximum, options, minItems, maxItems,
+    default: readElicitationDefault(f.default, type, `${path}.default`),
+  }
+}
+
+export function readMcpElicitation(value: unknown, path = 'elicitation'): McpElicitation {
+  const e = record(value, path)
+  const mode = isOneOf(mcpElicitationModes, e.mode) ? e.mode : fail(`${path}.mode`)
+  let fields: McpElicitationField[] | null = null
+  if (mode === 'form') {
+    if (!Array.isArray(e.fields) || e.fields.length === 0 || e.fields.length > MAX_ELICITATION_FIELDS) fail(`${path}.fields`)
+    fields = e.fields.map((field, index) => readElicitationField(field, `${path}.fields[${index}]`))
+    if (new Set(fields.map(field => field.name)).size !== fields.length) fail(`${path}.fields (duplicate name)`)
+  } else if (e.fields !== null) fail(`${path}.fields`)
+  const url = mode === 'url' ? browserUrl(e.url, MAX_URL, `${path}.url`) : e.url === null ? null : fail(`${path}.url`)
+  return {
+    id: pattern(e.id, UUID_PATTERN, `${path}.id`),
+    serverId: pattern(e.serverId, UUID_PATTERN, `${path}.serverId`),
+    serverName: pattern(e.serverName, MCP_SERVER_NAME_PATTERN, `${path}.serverName`),
+    runId: pattern(e.runId, UUID_PATTERN, `${path}.runId`),
+    toolExecutionId: pattern(e.toolExecutionId, UUID_PATTERN, `${path}.toolExecutionId`),
+    toolName: text(e.toolName, MAX_ELICITATION_TOOL_NAME, `${path}.toolName`),
+    mode,
+    message: text(e.message, MAX_MESSAGE, `${path}.message`),
+    fields,
+    url,
+    createdAt: timestamp(e.createdAt, `${path}.createdAt`),
+    expiresAt: timestamp(e.expiresAt, `${path}.expiresAt`),
+  }
+}
+
+/** The snapshot's `mcpElicitations`: pending requests only, 1–8 (the section is omitted when none is pending), each once. */
+export function readMcpElicitations(value: unknown): McpElicitation[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_ELICITATIONS) fail('mcpElicitations')
+  const items = value.map((item, index) => readMcpElicitation(item, `mcpElicitations[${index}]`))
+  if (new Set(items.map(item => item.id)).size !== items.length) fail('mcpElicitations (duplicate id)')
+  return items
+}
+
+/** Snapshot-decoder form of readMcpElicitations (appState.isConversationState). */
+export function isMcpElicitationList(value: unknown): value is McpElicitation[] {
+  try { readMcpElicitations(value); return true } catch { return false }
+}
+
+const answerStatus: Record<McpElicitationAction, McpElicitationStatus> = { accept: 'accepted', decline: 'declined', cancel: 'cancelled' }
+
+/** `200 { id, status }` of an answer: the request it answered, settled as asked. */
+export function readMcpElicitationAnswer(value: unknown, elicitationId: string, action: McpElicitationAction): { id: string; status: McpElicitationStatus } {
+  const body = record(value, 'body')
+  if (body.id !== elicitationId) fail('id')
+  const settled = isOneOf(mcpElicitationStatuses, body.status) ? body.status : fail('status')
+  return settled === answerStatus[action] ? { id: elicitationId, status: settled } : fail('status')
+}
+
+/** Display name of a field: its title, else its name. */
+export const mcpFieldLabel = (field: McpElicitationField) => field.title && field.title.length > 0 ? field.title : field.name
+
+/** A field whose name or title asks for something secret-like; servers must not ask for these (MCP elicitation). */
+export const mcpFieldLooksSecret = (field: McpElicitationField) =>
+  /pass(?:word|wd|phrase)|secret|token|api[\s_-]?key/i.test(`${field.name} ${field.title ?? ''}`)
+
+/** The editable value of one field: text for string, number, integer and enum; a flag; or the checked options. */
+export type McpElicitationValue = string | boolean | string[]
+export type McpElicitationDraft = Readonly<Record<string, McpElicitationValue>>
+export type McpElicitationContent = Record<string, string | number | boolean | string[]>
+
+/** The form's starting values: each field's default when it fits the field, else empty. */
+export function mcpElicitationDraft(fields: readonly McpElicitationField[]): McpElicitationDraft {
+  return Object.fromEntries(fields.map((field): [string, McpElicitationValue] => {
+    const value = field.default
+    const values = new Set(field.options?.map(option => option.value) ?? [])
+    switch (field.type) {
+      case 'boolean': return [field.name, value === true]
+      case 'multi_enum': return [field.name, Array.isArray(value) ? value.filter(item => values.has(item)) : []]
+      case 'enum': return [field.name, typeof value === 'string' && values.has(value) ? value : '']
+      case 'number': case 'integer': return [field.name, typeof value === 'number' ? String(value) : '']
+      default: return [field.name, typeof value === 'string' ? value : '']
+    }
+  }))
+}
+
+// The answer rules mirror the server's McpElicitationForm.Check, so a refusal there is the exception.
+const integerInput = /^-?\d+$/
+const numberInput = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
+const emailInput = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
+const dateInput = /^(\d{4})-(\d{2})-(\d{2})$/
+// RFC 3339 with seconds and an offset; up to seven fraction digits, as the server parses it.
+const dateTimeInput = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$/
+
+function validCalendarDate(year: number, month: number, day: number) {
+  const date = new Date(Date.UTC(year, month - 1, day))
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+}
+
+function formatProblem(format: McpStringFormat, value: string): string | null {
+  if (format === 'email') return emailInput.test(value) ? null : 'Enter an email address.'
+  if (format === 'uri') {
+    try { new URL(value); return null } catch { return 'Enter an absolute address, such as https://example.com.' }
+  }
+  const match = (format === 'date' ? dateInput : dateTimeInput).exec(value)
+  const valid = match !== null && validCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))
+    && (format === 'date' || Number(match[4]) < 24 && Number(match[5]) < 60 && Number(match[6]) < 60)
+  return valid ? null : format === 'date' ? 'Enter a date as YYYY-MM-DD.' : 'Enter a date and time such as 2026-10-27T14:30:00Z.'
+}
+
+function fieldProblem(field: McpElicitationField, value: McpElicitationValue | undefined): string | null {
+  if (field.type === 'boolean') return null
+  if (field.type === 'multi_enum') {
+    const chosen = Array.isArray(value) ? value : []
+    // An optional list left empty is not answered, so its minimum does not apply; a required one is always sent.
+    if (chosen.length === 0 && !field.required) return null
+    const minimum = field.minItems ?? 0
+    if (chosen.length < minimum) return minimum === 1 ? 'Choose at least one option.' : `Choose at least ${minimum} options.`
+    if (field.maxItems !== null && chosen.length > field.maxItems) return `Choose at most ${field.maxItems} option${field.maxItems === 1 ? '' : 's'}.`
+    return null
+  }
+  const entered = typeof value === 'string' ? value : ''
+  if (entered.length === 0) return field.required ? field.type === 'enum' ? 'Choose an option.' : 'This answer is required.' : null
+  if (field.type === 'enum') return field.options!.some(option => option.value === entered) ? null : 'Choose one of the options.'
+  if (field.type === 'integer' || field.type === 'number') {
+    const parsed = Number(entered.trim())
+    if (field.type === 'integer' ? !integerInput.test(entered.trim()) || !Number.isSafeInteger(parsed)
+      : !numberInput.test(entered.trim()) || !Number.isFinite(parsed))
+      return field.type === 'integer' ? 'Enter a whole number.' : 'Enter a number.'
+    if (field.minimum !== null && parsed < field.minimum) return `Enter ${field.minimum} or more.`
+    if (field.maximum !== null && parsed > field.maximum) return `Enter ${field.maximum} or less.`
+    return null
+  }
+  const length = entered.length
+  if (length > MAX_TEXT_ANSWER) return `Enter at most ${MAX_TEXT_ANSWER.toLocaleString()} characters.`
+  if (field.minLength !== null && length < field.minLength) return `Enter at least ${field.minLength} character${field.minLength === 1 ? '' : 's'}.`
+  if (field.maxLength !== null && length > field.maxLength) return `Enter at most ${field.maxLength} character${field.maxLength === 1 ? '' : 's'}.`
+  return field.format === null ? null : formatProblem(field.format, entered)
+}
+
+/** field name → the problem with its value, mirroring the server's validation of `content`. Empty when valid. */
+export function validateMcpElicitation(fields: readonly McpElicitationField[], draft: McpElicitationDraft): Record<string, string> {
+  const problems: Record<string, string> = {}
+  for (const field of fields) {
+    const problem = fieldProblem(field, draft[field.name])
+    if (problem !== null) problems[field.name] = problem
+  }
+  return problems
+}
+
+/** Whether the field's value is sent: optional fields left empty are not answered. */
+function answered(field: McpElicitationField, value: McpElicitationValue | undefined): boolean {
+  if (field.type === 'boolean') return true
+  if (field.type === 'multi_enum') return field.required || (Array.isArray(value) && value.length > 0)
+  return typeof value === 'string' && value.length > 0
+}
+
+/** The `content` of an accept for a valid draft, typed per field (integer and number as JSON numbers). */
+export function mcpElicitationContent(fields: readonly McpElicitationField[], draft: McpElicitationDraft): McpElicitationContent {
+  const content: McpElicitationContent = {}
+  for (const field of fields) {
+    const value = draft[field.name]
+    if (!answered(field, value)) continue
+    if (field.type === 'boolean') content[field.name] = value === true
+    else if (field.type === 'multi_enum') {
+      // Sent in the server's option order, whatever order they were checked in.
+      const chosen = new Set(Array.isArray(value) ? value : [])
+      content[field.name] = field.options!.map(option => option.value).filter(item => chosen.has(item))
+    } else if (field.type === 'integer' || field.type === 'number') content[field.name] = Number((value as string).trim())
+    else content[field.name] = value as string
+  }
+  return content
+}
+
+/** How the review step shows one field's answer. */
+export function mcpElicitationAnswerText(field: McpElicitationField, draft: McpElicitationDraft): string {
+  const value = draft[field.name]
+  if (!answered(field, value)) return 'Not answered'
+  const title = (item: string) => field.options?.find(option => option.value === item)?.title || item
+  if (field.type === 'boolean') return value === true ? 'Yes' : 'No'
+  if (field.type === 'multi_enum') return Array.isArray(value) && value.length > 0
+    ? field.options!.filter(option => value.includes(option.value)).map(option => title(option.value)).join(', ') : 'None'
+  if (field.type === 'enum') return title(value as string)
+  return field.type === 'integer' || field.type === 'number' ? String(Number((value as string).trim())) : value as string
+}
+
+/** The field a `400 { error, field: "content.<name>" }` names, or null for a request-level refusal. */
+export function mcpElicitationErrorField(failure: unknown, fields: readonly McpElicitationField[] | null): string | null {
+  if (!(failure instanceof ApiError) || failure.status !== 400 || !isRecord(failure.details) || typeof failure.details.field !== 'string') return null
+  const name = failure.details.field.startsWith('content.') ? failure.details.field.slice('content.'.length) : null
+  return name !== null && fields?.some(field => field.name === name) ? name : null
+}
+
+/** A URL split for display: the host emphasized, with what makes it risky to open. */
+export type McpUrlPresentation = {
+  /** The normalized address that opens (hosts in punycode, as the browser shows them). */
+  href: string
+  before: string
+  host: string
+  after: string
+  /** A host label is an internationalized (punycode) name, which can imitate another site's name. */
+  punycode: boolean
+  /** Plain http: the page and what you enter are not encrypted. */
+  insecure: boolean
+  /** A user name before the host (https://bank.example@other.example) disguises the real host. */
+  userInfo: boolean
+}
+
+export function mcpUrlPresentation(value: string): McpUrlPresentation | null {
+  const url = mcpBrowserUrl(value)
+  if (url === null) return null
+  const credentials = url.username || url.password ? `${url.username}${url.password ? `:${url.password}` : ''}@` : ''
+  const before = `${url.protocol}//${credentials}`
+  // `host` keeps a non-default port; the highlighted part is the name the page is served from.
+  const host = url.host
+  if (!url.href.startsWith(before + host)) return null
+  return {
+    href: url.href, before, host, after: url.href.slice(before.length + host.length),
+    punycode: url.hostname.split('.').some(label => label.toLowerCase().startsWith('xn--')),
+    insecure: url.protocol === 'http:',
+    userInfo: credentials.length > 0,
+  }
+}
+
+/** "4 min 05 s left", "35 s left" or "Expired", from the request's server-side expiry. */
+export function mcpRemainingText(expiresAt: string, now: number): string {
+  const seconds = Math.floor((Date.parse(expiresAt) - now) / 1_000)
+  if (!(seconds > 0)) return 'Expired'
+  if (seconds < 60) return `${seconds} s left`
+  const minutes = Math.floor(seconds / 60)
+  if (minutes < 60) return `${minutes} min ${String(seconds % 60).padStart(2, '0')} s left`
+  return `${Math.floor(minutes / 60)} h ${String(minutes % 60).padStart(2, '0')} min left`
+}
+
+// ---- Tool progress (M2 wire contract §5) ----
+
+/** The `tool-progress` event: the latest progress an MCP server reported for one running tool call. */
+export type McpToolProgress = {
+  conversationId: string
+  runId: string
+  sequence: number
+  toolExecutionId: string
+  progress: number
+  /** Null when the server does not know the total. */
+  total: number | null
+  message: string | null
+}
+
+export function isMcpToolProgress(value: unknown, conversationId: string): value is McpToolProgress {
+  return isRecord(value) && value.conversationId === conversationId &&
+    typeof value.runId === 'string' && UUID_PATTERN.test(value.runId) &&
+    typeof value.toolExecutionId === 'string' && UUID_PATTERN.test(value.toolExecutionId) &&
+    typeof value.sequence === 'number' && Number.isSafeInteger(value.sequence) && value.sequence >= 0 &&
+    typeof value.progress === 'number' && Number.isFinite(value.progress) && value.progress >= 0 &&
+    (value.total === null || typeof value.total === 'number' && Number.isFinite(value.total) && value.total > 0) &&
+    (value.message === null || typeof value.message === 'string' && value.message.length <= MAX_PROGRESS_MESSAGE)
+}
+
+/** toolExecutionId → its latest progress. */
+export type McpToolProgressMap = ReadonlyMap<string, McpToolProgress>
+
+/** Latest wins per tool call; a report older than the one shown (a lower sequence of the same run) is ignored. */
+export function applyMcpToolProgress(current: McpToolProgressMap, event: McpToolProgress): McpToolProgressMap {
+  const shown = current.get(event.toolExecutionId)
+  if (shown && shown.runId === event.runId && shown.sequence > event.sequence) return current
+  return new Map(current).set(event.toolExecutionId, event)
+}
+
+/**
+ * Keeps progress only for calls that are still running: dropped once the snapshot lists the execution as
+ * finished, and once its run is no longer active (a run change). A call the bounded snapshot does not list
+ * keeps its progress while its run is active. Returns `current` when nothing is dropped.
+ */
+export function retainMcpToolProgress(current: McpToolProgressMap,
+  tools: readonly { id: string; status: string }[], runs: readonly { id: string; status: string }[]): McpToolProgressMap {
+  if (current.size === 0) return current
+  const statuses = new Map(tools.map(tool => [tool.id, tool.status]))
+  const active = new Set(runs.filter(run => run.status === 'queued' || run.status === 'running').map(run => run.id))
+  const kept = [...current].filter(([id, progress]) => {
+    const status = statuses.get(id)
+    return active.has(progress.runId) && (status === undefined || status === 'pending' || status === 'running')
+  })
+  return kept.length === current.size ? current : new Map(kept)
+}
+
+/** "3 of 10", or "3" when the total is unknown. */
+export function mcpProgressText(progress: McpToolProgress): string {
+  const number = (value: number) => value.toLocaleString(undefined, { maximumFractionDigits: 2 })
+  return progress.total === null ? number(progress.progress) : `${number(Math.min(progress.progress, progress.total))} of ${number(progress.total)}`
 }

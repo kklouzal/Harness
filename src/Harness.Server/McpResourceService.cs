@@ -162,6 +162,10 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
         CancellationToken token)
     {
         try { return await connections.RequestAsync(server.Config, operation, timeout, token); }
+        catch (McpCallRefusedException refused)
+        {
+            throw new McpException(refused.Code, refused.Message);
+        }
         catch (McpCallTimeoutException failure)
         {
             throw new McpException("request_failed", $"MCP server '{server.Config.Name}' did not answer ({failure.Message}).");

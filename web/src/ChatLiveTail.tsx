@@ -8,6 +8,7 @@ import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MessageBody } from './messageBody.ts'
 import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInitial } from './AppPrimitives.tsx'
+import { McpUnhostedElicitations } from './McpElicitationCard.tsx'
 
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
@@ -60,6 +61,8 @@ export const ChatLiveTail = memo(function ChatLiveTail({
         <p>{providerActivity}</p>
       </article>
     )}
+    {/* MCP requests whose tool call the transcript does not show (it reads them from the conversation's live store). */}
+    <McpUnhostedElicitations />
   </>
 })
 

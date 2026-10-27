@@ -42,12 +42,59 @@ internal static class McpHttp
                 return await connector.ConnectAsync(context, token);
             }
         };
-        return new HttpClient(new RedirectHandler(new BoundedResponseHandler(handler)))
+        return new HttpClient(new ChallengeHandler(new RedirectHandler(new BoundedResponseHandler(handler))))
         {
             Timeout = Timeout.InfiniteTimeSpan,
             DefaultRequestVersion = HttpVersion.Version11,
             DefaultVersionPolicy = HttpVersionPolicy.RequestVersionOrLower
         };
+    }
+
+    /// <summary>
+    /// What the server refused during one MCP request flow (set by the caller, filled by
+    /// <see cref="ChallengeHandler"/>): the scope of the last 403 <c>insufficient_scope</c> challenge.
+    /// The SDK turns a challenge it will not step up again into a generic failure, so the caller
+    /// classifies that failure from this observation, not from the message.
+    /// </summary>
+    internal sealed class ChallengeObservation
+    {
+        private static readonly AsyncLocal<ChallengeObservation?> CurrentFlow = new();
+        private string? scope;
+
+        internal string? InsufficientScope => Volatile.Read(ref scope);
+
+        internal static ChallengeObservation Begin() => CurrentFlow.Value = new();
+
+        internal static void Record(string scope)
+        {
+            if (CurrentFlow.Value is { } observation) Volatile.Write(ref observation.scope, scope);
+        }
+    }
+
+    private sealed class ChallengeHandler(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var response = await base.SendAsync(request, token);
+            if (response.StatusCode == HttpStatusCode.Forbidden && InsufficientScope(response) is { } scope)
+                ChallengeObservation.Record(scope);
+            return response;
+        }
+    }
+
+    // RFC 6750 §3: Bearer error="insufficient_scope" with the scope the request needs.
+    internal static string? InsufficientScope(HttpResponseMessage response)
+    {
+        foreach (var challenge in response.Headers.WwwAuthenticate)
+        {
+            if (!string.Equals(challenge.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase) || challenge.Parameter is not { } parameters)
+                continue;
+            if (!System.Text.RegularExpressions.Regex.IsMatch(parameters, @"(?:^|,)\s*error\s*=\s*""?insufficient_scope""?\s*(?:,|$)"))
+                continue;
+            var match = System.Text.RegularExpressions.Regex.Match(parameters, @"(?:^|,)\s*scope\s*=\s*""([^""]*)""");
+            return match.Success ? match.Groups[1].Value : "";
+        }
+        return null;
     }
 
     /// <summary>A refused redirect or response; the message names the reason, never credentials.</summary>

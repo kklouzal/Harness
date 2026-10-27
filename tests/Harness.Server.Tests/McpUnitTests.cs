@@ -269,7 +269,8 @@ public sealed class McpUnitTests
         {
             var server = new McpServerConfig(Guid.NewGuid(), Guid.NewGuid(), "files", new Uri("https://mcp.example/"),
                 McpTransports.Auto, McpAuthKinds.None, false, false, false, 30, 120, 2048, null, 1);
-            McpToolExecutor.Request Request(bool images = false, bool audio = false) => new(server.OwnerUserId, Guid.NewGuid(), workspace,
+            McpToolExecutor.Request Request(bool images = false, bool audio = false) => new(server.OwnerUserId, Guid.NewGuid(), Guid.NewGuid(),
+                Guid.NewGuid(), workspace,
                 new(server.Id, "files", "read", new string('a', 64)), "{}", images, audio);
             var token = TestContext.Current.CancellationToken;
 
@@ -350,5 +351,18 @@ public sealed class McpUnitTests
             protector.Unprotect(ciphertext, "harness:mcp-credential:v1:b:static", McpStaticCredential.MaxPlaintextBytes)).Failure);
         // OAuth-sized tokens no longer hit the 255-character upstream cap.
         Assert.Equal(5000, protector.Unprotect(protector.Protect(new byte[5000], "x"), "x", 300_000).Length);
+    }
+
+    [Theory]
+    [InlineData("Bearer error=\"insufficient_scope\", scope=\"mcp:read mcp:write\", resource_metadata=\"https://a.test/m\"", 403, "mcp:read mcp:write")]
+    [InlineData("Bearer resource_metadata=\"https://a.test/m\", error=insufficient_scope", 403, "")]
+    [InlineData("Bearer error=\"invalid_token\", scope=\"mcp:read\"", 403, null)]
+    [InlineData("Bearer error=\"insufficient_scope_extra\", scope=\"mcp:read\"", 403, null)]
+    [InlineData("Basic realm=\"x\"", 403, null)]
+    public void InsufficientScopeChallengesAreRecognizedOnlyFromTheirErrorCode(string challenge, int status, string? scope)
+    {
+        using var response = new HttpResponseMessage((System.Net.HttpStatusCode)status);
+        response.Headers.TryAddWithoutValidation("WWW-Authenticate", challenge);
+        Assert.Equal(scope, McpHttp.InsufficientScope(response));
     }
 }

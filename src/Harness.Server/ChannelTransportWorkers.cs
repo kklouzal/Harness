@@ -117,9 +117,26 @@ internal sealed class ChannelInboxStore(
         if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
     }
 
-    internal async Task<ChannelInboundReceipt?> ClaimAsync(CancellationToken cancellationToken)
-    {
-        const string sql = """
+    // An earlier message of the same address as inbound event `current` still waits:
+    // messages of one address are taken in FIFO order.
+    internal const string EarlierMessageWaitingSql = """
+        EXISTS (
+            SELECT 1
+            FROM channel_inbound_events earlier
+            WHERE earlier.owner_user_id=current.owner_user_id
+              AND earlier.account_id=current.account_id
+              AND earlier.kind='message'
+              AND earlier.native_scope_id IS NOT DISTINCT FROM current.native_scope_id
+              AND earlier.native_conversation_id=current.native_conversation_id
+              AND earlier.native_thread_id IS NOT DISTINCT FROM current.native_thread_id
+              AND earlier.status IN ('received','processing')
+              AND (earlier.created_at, earlier.id)
+                  < (current.created_at, current.id))
+        """;
+
+    // An answer to an MCP request for input presented at the address is taken out of
+    // that order (ChannelMcpElicitations.AnswerBypassesQueueSql).
+    private const string ClaimSql = $"""
             WITH candidate AS (
                 SELECT current.id,COALESCE(current.disposition='attachment_cleanup_pending',FALSE) AS attachment_cleanup_pending
                 FROM channel_inbound_events current
@@ -127,18 +144,8 @@ internal sealed class ChannelInboxStore(
                   AND (current.status = 'received'
                        OR current.status = 'processing'
                           AND current.lease_until < clock_timestamp())
-                  AND (current.kind <> 'message' OR NOT EXISTS (
-                      SELECT 1
-                      FROM channel_inbound_events earlier
-                      WHERE earlier.owner_user_id=current.owner_user_id
-                        AND earlier.account_id=current.account_id
-                        AND earlier.kind='message'
-                        AND earlier.native_scope_id IS NOT DISTINCT FROM current.native_scope_id
-                        AND earlier.native_conversation_id=current.native_conversation_id
-                        AND earlier.native_thread_id IS NOT DISTINCT FROM current.native_thread_id
-                        AND earlier.status IN ('received','processing')
-                        AND (earlier.created_at, earlier.id)
-                            < (current.created_at, current.id)))
+                  AND (current.kind <> 'message' OR NOT {EarlierMessageWaitingSql}
+                       OR {ChannelMcpElicitations.AnswerBypassesQueueSql})
                 ORDER BY current.available_at, current.created_at, current.id
                 FOR UPDATE SKIP LOCKED
                 LIMIT 1
@@ -162,9 +169,12 @@ internal sealed class ChannelInboxStore(
                       e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
                       e.command_name;
             """;
+
+    internal async Task<ChannelInboundReceipt?> ClaimAsync(CancellationToken cancellationToken)
+    {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var command = new NpgsqlCommand(ClaimSql, connection);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         return new(
@@ -223,8 +233,10 @@ internal sealed class ChannelInboxStore(
         string status,
         string disposition,
         string content,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ChannelMessagePresentation? presentation = null)
     {
+        // Without a presentation the outbox projects one before sending.
         const string sql = """
             WITH finished AS (
                 UPDATE channel_inbound_events
@@ -245,11 +257,11 @@ internal sealed class ChannelInboxStore(
                 id, owner_user_id, account_id, source_event_id, conversation_kind,
                 native_scope_id, native_conversation_id, native_thread_id,
                 native_target_user_id, native_group_id, content,
-                presentation_pending)
+                presentation, presentation_pending)
             SELECT gen_random_uuid(), owner_user_id, account_id, id, conversation_kind,
                    native_scope_id, native_conversation_id, native_thread_id,
                    CASE WHEN conversation_kind='direct' THEN native_user_id ELSE NULL END,
-                   native_group_id, @content, true
+                   native_group_id, @content, @presentation, @presentation IS NULL
             FROM finished
             WHERE status=@status
             ON CONFLICT DO NOTHING
@@ -264,6 +276,8 @@ internal sealed class ChannelInboxStore(
         command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("disposition", disposition);
         command.Parameters.AddWithValue("content", content);
+        command.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value = presentation is null
+            ? DBNull.Value : ChannelOutboxStore.SerializePresentation(presentation);
         var applied = await command.ExecuteScalarAsync(cancellationToken);
         if (applied is not null) wakeSignal.Signal();
         if (applied is true) outboxWakeSignal.Signal();
@@ -382,7 +396,8 @@ internal sealed class ChannelInboxWorker(
     ChannelActivityWakeSignal activityWakeSignal,
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelInboxWorker> logger,
-    ProviderPluginDescriptorCatalog? providerPlugins = null) : BackgroundService
+    ProviderPluginDescriptorCatalog? providerPlugins = null,
+    McpElicitationService? mcpElicitations = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -571,6 +586,26 @@ internal sealed class ChannelInboxWorker(
             await store.FinishWithResponseAsync(receipt, outcome.Status,
                 outcome.Disposition, outcome.Response!, cancellationToken);
             return;
+        }
+
+        // An answer to an MCP server's request for input resolves that request now, even while
+        // the run that asks is active; it is never a turn or steering.
+        if (mcpElicitations is not null)
+        {
+            var answer = await ChannelMcpElicitations.ResolveAsync(store.ConnectionString, mcpElicitations,
+                receipt, prepared.ConversationId!.Value, cancellationToken);
+            if (answer.Outcome == ChannelMcpElicitations.AnswerOutcome.Requeue)
+            {
+                await store.RequeueAsync(receipt, TimeSpan.FromSeconds(2), "waiting_for_earlier_message", cancellationToken);
+                return;
+            }
+            if (answer.Outcome == ChannelMcpElicitations.AnswerOutcome.Reply)
+            {
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
+                await store.FinishWithResponseAsync(receipt, answer.Status!, answer.Disposition!, answer.Content!,
+                    cancellationToken, answer.Presentation);
+                return;
+            }
         }
 
         if (await StageOrRespondAsync(receipt, () => attachmentIngress.StageAsync(
@@ -1203,6 +1238,10 @@ internal sealed class ChannelOutboxStore(
     {
         Converters = { new JsonStringEnumConverter(JsonNamingPolicy.CamelCase, false) }
     };
+
+    // The stored form of a validated presentation (channel_outbox.presentation).
+    internal static string SerializePresentation(ChannelMessagePresentation presentation) =>
+        JsonSerializer.Serialize(ChannelPresentationContract.Validate(presentation), PresentationJsonOptions);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -1312,9 +1351,7 @@ internal sealed class ChannelOutboxStore(
         update.Parameters.Add("presentation", NpgsqlDbType.Jsonb).Value =
             projection.Presentation is null
                 ? DBNull.Value
-                : JsonSerializer.Serialize(
-                    ChannelPresentationContract.Validate(projection.Presentation),
-                    PresentationJsonOptions);
+                : SerializePresentation(projection.Presentation);
         update.Parameters.Add("file_name", NpgsqlDbType.Text).Value =
             (object?)changes?.File?.FileName ?? DBNull.Value;
         update.Parameters.Add("file_media_type", NpgsqlDbType.Text).Value =

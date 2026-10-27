@@ -18,6 +18,7 @@ import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
 import { isCodingSnapshot } from './codingApi.ts'
 import { isSubagentList } from './subagents.ts'
+import { isMcpElicitationList } from './mcp.ts'
 import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 
 // steered: delivered into the active run. pending: Harness owns delivery (the
@@ -732,7 +733,8 @@ export function isConversationState(
       ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures)) ||
       ('coverage' in value && !isConversationLiveCoverage(value.coverage)) ||
       ('coding' in value && !isCodingSnapshot(value.coding)) ||
-      ('subagents' in value && !isSubagentList(value.subagents, conversationId))) return false
+      ('subagents' in value && !isSubagentList(value.subagents, conversationId)) ||
+      ('mcpElicitations' in value && !isMcpElicitationList(value.mcpElicitations))) return false
 
   const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
   const runsValid = value.runs.every((run) => isRun(run, conversationId))

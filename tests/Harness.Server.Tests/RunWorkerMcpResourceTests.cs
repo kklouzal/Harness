@@ -54,7 +54,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var recording = new RecordingPolicy();
             await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
                 providerContextService: CreateProviderContextService(), toolPolicy: new([recording]),
-                mcpTools: new McpToolExecutor(store, connections));
+                mcpTools: McpTestServices.Executor(store, connections));
 
             var advertised = requests[0].GetProperty("tools").EnumerateArray().Select(tool => tool.GetProperty("function"))
                 .Where(function => function.GetProperty("name").GetString()!.StartsWith("ref__", StringComparison.Ordinal)).ToArray();
