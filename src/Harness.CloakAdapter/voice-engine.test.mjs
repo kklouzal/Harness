@@ -4,11 +4,17 @@ import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { EventEmitter } from 'node:events'
+import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import * as ffi from '@livekit/rtc-ffi-bindings'
 import { KeyProvider } from '@livekit/rtc-node'
 import { VoicePlayer } from '@cloak-software/bot-sdk'
 import { bindVoiceTransportEvents, createHarnessVoiceEngine, createVoiceInputOwner, createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure, playAndDrainVoiceResource } from './voice-engine.mjs'
 import { PcmBufferBudget } from './bridge.mjs'
+
+// Offline rooms never connect, so they never touch the process FFI client.
+const execute = promisify(execFile)
+const ffiEvents = { client: () => assert.fail('an unconnected room touched the FFI client'), event: 'ffi_event' }
 
 function fixture({ handle = 42n, failDisconnect = false, failConnect = false, response } = {}) {
   const calls = []
@@ -16,12 +22,16 @@ function fixture({ handle = 42n, failDisconnect = false, failConnect = false, re
     throw new Error('The original missing-key method must not be used.')
   } }
   class Room {
+    onFfiEvent = () => {}
     localParticipant = { identity: 'bot' }
     remoteParticipants = new Map()
     e2eeManager = { keyProvider: vendorProvider }
     async connect(...args) {
       calls.push(['connect', ...args])
       if (failConnect) throw new Error('connect failed after allocation')
+      // As rtc-node's connect does; this fake's disconnect, like rtc-node's
+      // after a server-initiated drop, does not remove it.
+      client.on('ffi_event', this.onFfiEvent)
     }
     async disconnect() {
       calls.push(['disconnect'])
@@ -30,6 +40,7 @@ function fixture({ handle = 42n, failDisconnect = false, failConnect = false, re
     on(...args) { calls.push(['on', ...args]) }
     off(...args) { calls.push(['off', ...args]) }
   }
+  const client = new EventEmitter()
   const engine = createHarnessVoiceEngine({ Room, marker: true }, { ...ffi,
     livekitFfiRequest(bytes) {
       calls.push(['request', ffi.FfiRequest.fromBinary(bytes)])
@@ -39,8 +50,8 @@ function fixture({ handle = 42n, failDisconnect = false, failConnect = false, re
         } }),
       } })).toBinary()
     },
-  })
-  return { room: new engine.Room(), calls, vendorProvider, engine }
+  }, { ffiEvents: { client: () => client, event: 'ffi_event' } })
+  return { room: new engine.Room(), calls, vendorProvider, engine, client }
 }
 
 test('voice adapter encodes exact participant key and room without vendor mutation', async () => {
@@ -70,6 +81,81 @@ test('voice adapter encodes exact participant key and room without vendor mutati
   await room.disconnect()
   assert.equal(room.e2eeManager, undefined)
   assert.throws(() => provider.setKey('bot', key, 0), /no longer connected/)
+})
+
+test('room disposal releases only its own FFI listener, once, after the room settles', async () => {
+  const { engine, client } = fixture()
+  const dropped = new engine.Room(), live = new engine.Room()
+  await dropped.connect('url', 'token')
+  await live.connect('url', 'token')
+  assert.equal(client.listenerCount('ffi_event'), 2)
+  await dropped.disconnect()
+  await dropped.disconnect()
+  assert.equal(client.listenerCount('ffi_event'), 1, 'another room keeps its registration')
+  await live.disconnect()
+  assert.equal(client.listenerCount('ffi_event'), 0)
+
+  const failing = fixture({ failDisconnect: true })
+  await failing.room.connect('url', 'token')
+  await assert.rejects(failing.room.disconnect(), /disconnect failed/)
+  assert.equal(failing.client.listenerCount('ffi_event'), 1, 'an unsettled room stays registered for retry')
+
+  class Unlisted { async disconnect() {} }
+  assert.throws(() => new (createHarnessVoiceEngine({ Room: Unlisted }, ffi, { ffiEvents }).Room)(), /room-event layout changed/)
+  assert.throws(() => createHarnessVoiceEngine({ Room: Unlisted }, ffi), /Unsupported Cloak voice engine/)
+})
+
+test('real rtc-node rooms return the process FFI client to baseline after a server-initiated drop', async () => {
+  // Native FFI runtime in its own joined process. Room.connect needs a server,
+  // so the subclass performs exactly its listener registration (room.ts:329);
+  // the drop runs rtc-node's own cleanupOnDisconnect, as its FFI 'disconnected'
+  // event does, and Room.disconnect is the unmodified rtc-node method.
+  const code = `
+    import assert from 'node:assert/strict';
+    import * as rtc from '@livekit/rtc-node';
+    import * as ffi from '@livekit/rtc-ffi-bindings';
+    import { createHarnessVoiceEngine } from './voice-engine.mjs';
+    const rtcUrl = import.meta.resolve('@livekit/rtc-node');
+    const { FfiClient, FfiClientEvent } = await import(new URL('./ffi_client.cjs', rtcUrl).href);
+    const client = FfiClient.instance, count = () => client.listenerCount(FfiClientEvent.FfiEvent);
+    const baseline = count(), inner = [];
+    class Traced extends rtc.Room {
+      constructor() { super(); inner.push(this) }
+      async connect() {
+        FfiClient.instance.on(FfiClientEvent.FfiEvent, this.onFfiEvent);
+        this.e2eeManager = { keyProvider: { roomHandle: 1n } };
+      }
+    }
+    const engine = createHarnessVoiceEngine({ ...rtc, Room: Traced }, ffi, { ffiEvents: {
+      client: () => FfiClient.instance, event: FfiClientEvent.FfiEvent } });
+    const dropped = new engine.Room(), live = new engine.Room();
+    await dropped.connect('wss://offline.invalid', 'token');
+    await live.connect('wss://offline.invalid', 'token');
+    assert.equal(count(), baseline + 2);
+    let reason = null;
+    inner[0].on('disconnected', value => { reason = value });
+    inner[0].cleanupOnDisconnect(4);
+    assert.equal(reason, 4);
+    assert.equal(inner[0].isConnected, false);
+    // Unwrapped rtc-node keeps the dropped room registered.
+    await inner[0].disconnect();
+    assert.equal(count(), baseline + 2);
+    await dropped.disconnect();
+    await dropped.disconnect();
+    assert.equal(count(), baseline + 1);
+    assert.ok(client.listeners(FfiClientEvent.FfiEvent).includes(inner[1].onFfiEvent));
+    // rtc-node's own client-initiated path (room.ts:405-418 after its native
+    // reply) removes the listener first; Harness's removal is then a no-op.
+    FfiClient.instance.removeListener(FfiClientEvent.FfiEvent, inner[1].onFfiEvent);
+    await live.disconnect();
+    assert.equal(count(), baseline);
+    await rtc.dispose();
+    console.log('released');
+  `
+  const { stdout } = await execute(process.execPath, ['--input-type=module', '-e', code], {
+    cwd: new URL('.', import.meta.url), timeout: 8_000, maxBuffer: 32 * 1024,
+  })
+  assert.equal(stdout.trim().split('\n').at(-1), 'released')
 })
 
 test('voice adapter rejects changed or missing private layout and disconnects', async () => {
@@ -142,6 +228,7 @@ test('native owners retain and retry source/room failures despite an SDK detache
   let fail = true
   let roomCalls = 0, sourceCalls = 0
   class Room {
+    onFfiEvent = () => {}
     e2eeManager = { keyProvider: { roomHandle: 42n } }
     async connect() {}
     async disconnect() { roomCalls++; if (fail) throw new Error('room cleanup failed') }
@@ -150,7 +237,7 @@ test('native owners retain and retry source/room failures despite an SDK detache
     constructor(rate, channels) { assert.equal(rate, 48_000); assert.equal(channels, 1) }
     async close() { sourceCalls++; if (fail) throw new Error('source cleanup failed') }
   }
-  const engine = createHarnessVoiceEngine({ Room, AudioSource }, ffi, { ownResource: owner.ownResource })
+  const engine = createHarnessVoiceEngine({ Room, AudioSource }, ffi, { ownResource: owner.ownResource, ffiEvents })
   const room = new engine.Room()
   const source = new engine.AudioSource(48_000, 1)
   // Reproduce the pinned SDK's one-shot detach, including suppressed source error.
@@ -384,10 +471,11 @@ test('owned playout fails when the public native connection state changes while 
   const draining = new Promise(resolve => { started = resolve })
   const drained = new Promise(resolve => { release = resolve })
   class Room {
+    onFfiEvent = () => {}
     constructor() { nativeRoom = this; this.connectionState = ffi.ConnectionState.CONN_CONNECTED }
     async disconnect() {}
   }
-  const injected = createHarnessVoiceEngine({ Room }, ffi, { ownResource: owner.ownResource })
+  const injected = createHarnessVoiceEngine({ Room }, ffi, { ownResource: owner.ownResource, ffiEvents })
   const room = new injected.Room()
   assert.equal(room.mediaConnected, true)
   owner.ownResource({ waitForPlayout: async () => { started(); await drained }, close: async () => {} }, 'source')
@@ -416,9 +504,10 @@ test('native event and public connection-state recovery work in either FFI event
   for (const reconnectedFirst of [false, true]) {
     let native
     class Room extends EventEmitter {
+      onFfiEvent = () => {}
       constructor() { super(); native = this; this.connectionState = ffi.ConnectionState.CONN_CONNECTED }
     }
-    const injected = createHarnessVoiceEngine({ Room }, ffi)
+    const injected = createHarnessVoiceEngine({ Room }, ffi, { ffiEvents })
     const room = new injected.Room()
     let ready = true, generations = 0
     bindVoiceTransportEvents(room, () => { ready = false }, () => { if (!ready) generations++; ready = true })

@@ -6,20 +6,33 @@ const FFI_VERSION = '0.13.1'
 // Upstream's pinned setKey omits its required key argument. Use Cloak's engine
 // injection seam, never modify vendor files/prototypes. roomHandle is a known
 // TypeScript-private runtime field: exact pins and guards make drift fail closed.
-export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inputOwner = null, onRoom = () => {} } = {}) {
+//
+// rtc-node 1.2.1 Room.connect registers its onFfiEvent arrow on the process-wide
+// FfiClient (room.ts:329). After a server-initiated disconnect (every voice
+// leave, SDK rejoin or moderator removal), cleanupOnDisconnect leaves it there
+// and disconnect() returns at room.ts:398, before the removal at room.ts:416, so
+// the dropped Room stays reachable for the process lifetime. ffiEvents is that
+// client (from ffi_client.cjs) and event name; disposal removes exactly this
+// room's registered function. A no-op when rtc-node already removed it.
+export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inputOwner = null, onRoom = () => {}, ffiEvents } = {}) {
   if (typeof rtc?.Room !== 'function'
       || !['FfiRequest', 'FfiResponse', 'E2eeRequest', 'SetKeyRequest']
         .every(name => typeof ffi?.[name] === 'function')
-      || typeof ffi.livekitFfiRequest !== 'function')
+      || typeof ffi.livekitFfiRequest !== 'function'
+      || typeof ffiEvents?.client !== 'function' || typeof ffiEvents.event !== 'string')
     throw new Error('Unsupported Cloak voice engine compatibility contract.')
 
   class HarnessVoiceRoom {
     #room = new rtc.Room()
+    #ffiListener = this.#room.onFfiEvent
+    #ffiListening = false
     #provider = null
     #disconnecting = null
     #disconnected = false
     #mediaGap = false
     constructor() {
+      if (typeof this.#ffiListener !== 'function')
+        throw new Error('Cloak voice engine room-event layout changed; refusing unreleasable native rooms.')
       ownResource(this, 'room')
       onRoom(this)
     }
@@ -39,6 +52,7 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
     async connect(...args) {
       if (this.#disconnecting) throw new Error('Cloak voice room cleanup is still in progress.')
       this.#disconnected = false
+      this.#ffiListening = true
       try {
         // Native connect can fail after allocating/connecting the room (for
         // example while acknowledging readiness). Cleanup owns that path too.
@@ -82,6 +96,10 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
       if (this.#disconnected) return Promise.resolve()
       if (this.#disconnecting) return this.#disconnecting
       this.#disconnecting = Promise.resolve().then(() => this.#room.disconnect()).then(() => {
+        // Only after the room settled: a failed disconnect keeps its live
+        // listener for the owner's retry. The client exists once connect ran.
+        if (this.#ffiListening) ffiEvents.client().off(ffiEvents.event, this.#ffiListener)
+        this.#ffiListening = false
         this.#disconnected = true
       }).finally(() => { this.#disconnecting = null })
       return this.#disconnecting
@@ -438,15 +456,21 @@ export async function loadHarnessVoiceEngine(options = {}) {
   if (JSON.parse(rtcPackage).version !== RTC_VERSION
       || JSON.parse(ffiPackage).version !== FFI_VERSION)
     throw new Error(`Cloak voice compatibility requires rtc-node ${RTC_VERSION} and rtc-ffi-bindings ${FFI_VERSION}.`)
-  const [rtc, ffi, sourceModule] = await Promise.all([
+  const [rtc, ffi, sourceModule, clientModule] = await Promise.all([
     import('@livekit/rtc-node'), import('@livekit/rtc-ffi-bindings'),
     // The ESM entry re-exports index.cjs. Its source must use the same CJS
     // FfiClient singleton as Room, never a separately initialized native engine.
     import(new URL('./audio_stream.cjs', rtcUrl).href),
+    import(new URL('./ffi_client.cjs', rtcUrl).href),
   ])
+  const { FfiClient, FfiClientEvent } = clientModule
+  if (typeof FfiClient !== 'function' || typeof FfiClientEvent?.FfiEvent !== 'string')
+    throw new Error('Cloak voice engine FFI client layout changed.')
   const inputOwner = options.bufferBudget ? createVoiceInputOwner(sourceModule.AudioStreamSource,
     options.bufferBudget, 64, { getEpoch: options.inputEpoch,
       getIdentity: options.inputIdentity, getSpeakerEpoch: options.inputSpeakerEpoch }) : null
   options.onInputOwner?.(inputOwner)
-  return createHarnessVoiceEngine(rtc, ffi, { ...options, inputOwner })
+  // FfiClient.instance initializes the native runtime; read it only on disposal.
+  return createHarnessVoiceEngine(rtc, ffi, { ...options, inputOwner,
+    ffiEvents: { client: () => FfiClient.instance, event: FfiClientEvent.FfiEvent } })
 }
