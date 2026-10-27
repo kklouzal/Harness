@@ -1,45 +1,82 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { Client, Op } from '@cloak-software/bot-sdk'
-import { parseStartup, restoreVoiceMediaAfterReconnect, validateVoiceEndpoint } from './bridge.mjs'
+import { parseStartup, releaseVoiceMediaAfterDisconnect, restoreVoiceMediaAfterRejoin,
+  validateVoiceEndpoint } from './bridge.mjs'
 
-function fixture(t, { advertised = 'wss://regional-sfu.example.test', override } = {}) {
+const regionalJoin = (index, advertised = 'wss://regional-sfu.example.test') =>
+  [1, `fixture-media-token-${index}`, null, advertised, `fixture-region-${index}`]
+
+function fixture(t, { advertised = 'wss://regional-sfu.example.test', override, joins } = {}) {
   const requests = []
+  const replies = joins ?? [regionalJoin(1, advertised)]
+  let deliver = null
   const client = new Client({
     token: 'fixture.token.secret',
     ...(override ? { livekitUrl: override } : {}),
     internals: {
-      transportFactory: () => ({
-        async request(frame) {
-          requests.push(frame)
-          if (frame[0] === Op.UPDATE_CURRENT_SERVER) return 1
-          if (frame[0] === Op.UPDATE_CURRENT_VOICE_CHANNEL_AND_SERVER)
-            return [1, 'fixture-media-token', null, advertised, 'fixture-region']
-          throw new Error('Unexpected offline SDK request')
-        },
-        async close() {},
-      }),
+      transportFactory: (options) => {
+        deliver = options.onFrame
+        return {
+          async request(frame) {
+            requests.push(frame)
+            if (frame[0] === Op.UPDATE_CURRENT_SERVER) return 1
+            if (frame[0] === Op.UPDATE_CURRENT_VOICE_CHANNEL_AND_SERVER)
+              return frame[1] === -1 ? [1] : replies.shift()
+            throw new Error('Unexpected offline SDK request')
+          },
+          async close() {},
+        }
+      },
       keyManagerFactory: () => ({ async flush() {} }),
     },
   })
   t.after(() => client.destroy())
-  return { client, requests }
+  return { client, requests, frame: value => deliver(value) }
 }
 
-test('server regional SFU reaches the existing reconnect media handoff', async t => {
-  const { client, requests } = fixture(t)
+const voiceFrames = requests => requests.filter(frame => frame[0] === Op.UPDATE_CURRENT_VOICE_CHANNEL_AND_SERVER)
+const nextEvent = (client, name) => new Promise(resolve => client.once(name, resolve))
+
+test('SDK op-801 rehome rejoins a fresh regional seat that reaches the media handoff', async t => {
+  const { client, requests, frame } = fixture(t, { joins: [
+    regionalJoin(1), regionalJoin(2, 'wss://moved-sfu.example.test')] })
   const config = parseStartup({ mode: 'runtime', token: 'fixture.token.secret',
     keystorePath: '/tmp/fixture-keys.json', mediaRoot: '/tmp/fixture-voice', commands: [] })
   assert.equal(config.livekitUrl, undefined, 'hosted startup must not override server routing')
-  const connection = await client.joinVoice('server', 'channel', { groupId: 'group' })
-  assert.equal(connection.url, 'wss://regional-sfu.example.test')
-  assert.equal(connection.regionId, 'fixture-region')
+  const first = await client.joinVoice('server', 'channel', { groupId: 'group' })
+  assert.equal(first.url, 'wss://regional-sfu.example.test')
+  assert.equal(first.regionId, 'fixture-region-1')
+  const rejoined = nextEvent(client, 'voiceRejoined')
+  frame([Op.VOICE_REHOME, 'channel', 'fixture-region-2'])
+  const { previous, connection, reason } = await rejoined
+  assert.equal(reason, 'rehome')
+  assert.equal(previous, first)
+  assert.notEqual(connection, first)
+  assert.equal(client.voiceConnection(), connection)
+  assert.equal(connection.token, 'fixture-media-token-2')
+  assert.deepEqual(voiceFrames(requests).map(value => value[1]), ['channel', -1, 'channel'])
+  // Media attached with the previous token is dead: Harness re-attaches the new seat.
   const handoff = []
-  assert.equal(await restoreVoiceMediaAfterReconnect(client, true,
+  assert.equal(await restoreVoiceMediaAfterRejoin(client, connection, () => first,
     async () => handoff.push('detach'),
     async current => handoff.push({ url: validateVoiceEndpoint(current.url), token: current.token })), true)
-  assert.deepEqual(handoff, ['detach', { url: connection.url, token: 'fixture-media-token' }])
-  assert.equal(requests.filter(frame => frame[0] === Op.UPDATE_CURRENT_VOICE_CHANNEL_AND_SERVER).length, 1)
+  assert.deepEqual(handoff, ['detach', { url: 'wss://moved-sfu.example.test', token: 'fixture-media-token-2' }])
+})
+
+test('a failed SDK rejoin is voiceLost and releases the dead media without a membership', async t => {
+  const { client, frame } = fixture(t, { joins: [regionalJoin(1), [-6]] })
+  const first = await client.joinVoice('server', 'channel', { groupId: 'group' })
+  const lost = nextEvent(client, 'voiceLost')
+  frame([Op.VOICE_REHOME, 'channel', 'fixture-region-2'])
+  const { previous, reason, error } = await lost
+  assert.equal(previous, first)
+  assert.equal(reason, 'rehome')
+  assert.ok(error instanceof Error)
+  assert.equal(client.voiceConnection(), null)
+  const released = []
+  assert.equal(await releaseVoiceMediaAfterDisconnect(client, async () => released.push('detach')), true)
+  assert.deepEqual(released, ['detach'])
 })
 
 test('explicit deployment override retains precedence over a server SFU', async t => {

@@ -85,7 +85,8 @@ import {
   releaseVoiceMediaAfterDisconnect,
   refreshBindingAfterTopology,
   refreshAllowedVoiceSubscriptions,
-  restoreVoiceMediaAfterReconnect,
+  restoreVoiceMediaAfterRejoin,
+  observeVoiceRoomLoss,
   resumeBindingAfterReconnect,
   reusableActivityMessage,
   safeCorrelationId,
@@ -2948,23 +2949,47 @@ test('voice receive refreshes only already-present allowed speaker tracks', asyn
   }, () => true), /could not refresh an allowed voice track/)
 })
 
-test('voice media follows the SDK control-plane rejoin after reconnect', async () => {
+test('voice media follows an SDK rejoin only onto the still-current membership', async () => {
+  const previous = { token: 'old-credential', channelId: 'voice' }
   const replacement = { token: 'fresh-credential', channelId: 'voice' }
+  let current = replacement, attached = previous
   const calls = []
-  assert.equal(await restoreVoiceMediaAfterReconnect({
-    voiceConnection: () => replacement,
-  }, true, async () => calls.push('detach'),
-  async (connection) => calls.push(['attach', connection])), true)
+  const client = { voiceConnection: () => current }
+  const restore = () => restoreVoiceMediaAfterRejoin(client, replacement, () => attached,
+    async () => { calls.push('detach'); attached = null },
+    async (connection) => { calls.push(['attach', connection]); attached = connection })
+  assert.equal(await restore(), true)
   assert.deepEqual(calls, ['detach', ['attach', replacement]])
 
+  // The reconnect path and a queued duplicate cannot attach the same seat twice.
   calls.length = 0
-  assert.equal(await restoreVoiceMediaAfterReconnect({
-    voiceConnection: () => null,
-  }, true, async () => calls.push('detach'),
-  async () => calls.push('attach')), false)
-  assert.deepEqual(calls, ['detach'])
-  assert.equal(await restoreVoiceMediaAfterReconnect({}, false,
-    async () => calls.push('unexpected'), async () => calls.push('unexpected')), false)
+  assert.equal(await restore(), false)
+  assert.deepEqual(calls, [])
+
+  // A later leave or rejoin owns any newer membership; never attach a stale one.
+  for (const later of [null, { token: 'newer-credential', channelId: 'voice' }]) {
+    current = later
+    attached = previous
+    assert.equal(await restore(), false)
+    assert.deepEqual(calls, [])
+  }
+  await assert.rejects(() => restoreVoiceMediaAfterRejoin({}, replacement, () => null,
+    async () => {}, async () => {}), /Invalid Cloak voice rejoin handoff/)
+  await assert.rejects(() => restoreVoiceMediaAfterRejoin(client, null, () => null,
+    async () => {}, async () => {}), /Invalid Cloak voice rejoin handoff/)
+})
+
+test('only an engine room drop releases an SDK voice session, not an owner detach', async () => {
+  const lost = []
+  let close
+  const dropped = { closed: new Promise(resolve => { close = resolve }) }
+  observeVoiceRoomLoss(dropped, info => lost.push(info))
+  close({ reason: 'disconnected', disconnectReason: 4 })
+  const detached = { closed: Promise.resolve({ reason: 'detached', disconnectReason: null }) }
+  observeVoiceRoomLoss(detached, info => lost.push(info))
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(lost, [{ reason: 'disconnected', disconnectReason: 4 }])
+  assert.throws(() => observeVoiceRoomLoss({}, () => {}), /Invalid Cloak voice session lifecycle/)
 })
 
 test('queued moderator-disconnect cleanup preserves a replacement voice session', async () => {
