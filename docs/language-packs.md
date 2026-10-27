@@ -9,7 +9,7 @@ This server build offers four packs (`src/Harness.Server/LanguagePacks/*.json`).
 | Pack | Language server | Linter | Formatter | Toolchain / image tools |
 |---|---|---|---|---|
 | `c-cpp` | clangd 23.1.0 (`clangd-linux-23.1.0.zip`, Apache-2.0 WITH LLVM-exception) | — | clang-format 23.1.3 (PyPI wheel, Apache-2.0 WITH LLVM-exception), stdin | compilers from the image (`build-essential`, libc headers) |
-| `python` | Pyright 1.1.414 (npm, MIT) | `ruff server` 0.17.2 (MIT) | `ruff format`, stdin | `ruff` on PATH; `UV_LINK_MODE=hardlink`; needs `/usr/local/bin/node` and `python3` from the image |
+| `python` | Pyright 1.1.414 (npm, MIT) | `ruff server` 0.17.3 (MIT) | `ruff format`, stdin | `ruff` on PATH; `UV_LINK_MODE=hardlink`; needs `/usr/local/bin/node` and `python3` from the image |
 | `typescript` | TypeScript 7.0.2 native (`@typescript/typescript-linux-x64`, Apache-2.0), `tsc --lsp` | — | Prettier 3.9.10 (MIT), stdin | needs `/usr/local/bin/node` (Prettier) |
 | `csharp` | csharp-ls 0.28.0 (NuGet, MIT) on the pack's SDK | — | CSharpier 1.3.0 (NuGet, MIT), stdin | .NET SDK 10.0.403 (MIT) on PATH with `DOTNET_ROOT` and telemetry/first-run opt-outs |
 

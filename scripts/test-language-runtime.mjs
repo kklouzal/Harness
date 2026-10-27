@@ -129,7 +129,7 @@ await withRuntimeFixture(async ({ workspace, request }) => {
       '! touch /opt/harness-tools/forbidden 2>/dev/null && echo tools-read-only' });
   assert.equal(run.status, 'succeeded', JSON.stringify(run));
   assert.match(run.stdout, /^10\.0\.403\n/);
-  assert.match(run.stdout, /ruff 0\.17\.2/);
+  assert.match(run.stdout, /ruff 0\.17\.3/);
   assert.match(run.stdout, /\/opt\/harness-tools\/packs\/csharp\/[^/]+\/components\/dotnet-sdk\nhardlink\ntools-read-only/);
   summary.exec = run.stdout.trim().split('\n');
   assert.deepEqual((await readdir(files)).filter(name => name === 'forbidden'), []);
