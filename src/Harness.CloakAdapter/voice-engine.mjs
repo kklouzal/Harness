@@ -446,7 +446,9 @@ export async function playAndDrainVoiceResource(player, resource, owner) {
   await owner.waitForPlayout()
 }
 
-export async function loadHarnessVoiceEngine(options = {}) {
+// The voice engine and media capture both reach into these exact vendor
+// layouts (package.json pins the same versions). Returns rtc-node's entry URL.
+export async function resolvePinnedRtc(component) {
   const rtcUrl = import.meta.resolve('@livekit/rtc-node')
   const ffiUrl = import.meta.resolve('@livekit/rtc-ffi-bindings')
   const [rtcPackage, ffiPackage] = await Promise.all([
@@ -455,7 +457,12 @@ export async function loadHarnessVoiceEngine(options = {}) {
   ])
   if (JSON.parse(rtcPackage).version !== RTC_VERSION
       || JSON.parse(ffiPackage).version !== FFI_VERSION)
-    throw new Error(`Cloak voice compatibility requires rtc-node ${RTC_VERSION} and rtc-ffi-bindings ${FFI_VERSION}.`)
+    throw new Error(`Cloak ${component} requires rtc-node ${RTC_VERSION} and rtc-ffi-bindings ${FFI_VERSION}.`)
+  return rtcUrl
+}
+
+export async function loadHarnessVoiceEngine(options = {}) {
+  const rtcUrl = await resolvePinnedRtc('voice compatibility')
   const [rtc, ffi, sourceModule, clientModule] = await Promise.all([
     import('@livekit/rtc-node'), import('@livekit/rtc-ffi-bindings'),
     // The ESM entry re-exports index.cjs. Its source must use the same CJS

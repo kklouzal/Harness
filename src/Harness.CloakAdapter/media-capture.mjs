@@ -1,9 +1,10 @@
 import { constants } from 'node:fs'
-import { lstat, mkdir, open, readFile, unlink } from 'node:fs/promises'
+import { lstat, mkdir, open, unlink } from 'node:fs/promises'
 import { createHash } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
+import { resolvePinnedRtc } from './voice-engine.mjs'
 
 export const MEDIA_CAPTURE_LIMITS = Object.freeze({
   maximumBytes: 25 * 1024 * 1024, maximumDurationSeconds: 30,
@@ -605,12 +606,7 @@ function spawnEncoder(file, args, signal, spawnChild, audioInputFd) {
 // These bounds cover the native source and our JS queue, not LiveKit's unbounded
 // Node thread-safe callback queue or the whole process's retained memory.
 export async function loadNativeMediaReaders() {
-  const rtcUrl = import.meta.resolve('@livekit/rtc-node'), ffiUrl = import.meta.resolve('@livekit/rtc-ffi-bindings')
-  const [rtcPackage, ffiPackage] = await Promise.all([
-    readFile(new URL('../package.json', rtcUrl), 'utf8'), readFile(new URL('./package.json', ffiUrl), 'utf8'),
-  ])
-  if (JSON.parse(rtcPackage).version !== '1.2.1' || JSON.parse(ffiPackage).version !== '0.13.1')
-    throw new Error('Cloak media capture requires rtc-node 1.2.1 and rtc-ffi-bindings 0.13.1.')
+  const rtcUrl = await resolvePinnedRtc('media capture')
   const [ffi, module] = await Promise.all([import('@livekit/rtc-ffi-bindings'), import(new URL('./ffi_client.cjs', rtcUrl).href)])
   return createNativeMediaReaders({ ffi, client: module.FfiClient.instance })
 }
