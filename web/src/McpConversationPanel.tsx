@@ -4,6 +4,7 @@ import { latestRequestGuard } from './appState.ts'
 import { Dialog } from './AppPrimitives.tsx'
 import {
   approximateTokens,
+  isMcpResourceTool,
   mcpDraftServerEnabled,
   mcpDraftToolEnabled,
   mcpHeaderSummary,
@@ -35,13 +36,15 @@ type Loaded = { conversationId: string; selection: McpConversationSelection | nu
  * the panel opens and whenever `refreshKey` changes (after an `/mcp` command); the conversation stream
  * does not carry it. A subagent child shows its parent's selection, read-only.
  */
-export function McpConversationControl({ conversationId, locked, subagent, refreshKey, request = api }: {
+export function McpConversationControl({ conversationId, locked, subagent, refreshKey, onSelection, request = api }: {
   conversationId: string
   /** A run is active or turns are queued: the selection can be read but not changed. */
   locked: boolean
   /** The shown conversation is a subagent child (its parent's selection applies). */
   subagent: boolean
   refreshKey: number
+  /** Receives every selection read or saved here (the composer and transcript use it). */
+  onSelection?: (conversationId: string, selection: McpConversationSelection) => void
   request?: typeof api
 }) {
   const [loaded, setLoaded] = useState<Loaded>({ conversationId, selection: null, loading: true, error: null })
@@ -55,7 +58,9 @@ export function McpConversationControl({ conversationId, locked, subagent, refre
     setLoaded(previous => ({ conversationId, selection: previous.conversationId === conversationId ? previous.selection : null, loading: true, error: null }))
     try {
       const selection = readMcpConversationSelection(await request<unknown>(mcpPaths.conversation(conversationId), { signal }))
-      if (isCurrent()) setLoaded({ conversationId, selection, loading: false, error: null })
+      if (!isCurrent()) return
+      setLoaded({ conversationId, selection, loading: false, error: null })
+      onSelection?.(conversationId, selection)
     } catch (failure) {
       if (isCurrent()) setLoaded(previous => ({ conversationId, selection: previous.conversationId === conversationId ? previous.selection : null,
         loading: false, error: failureText(failure, 'The MCP selection could not be loaded.') }))
@@ -89,6 +94,7 @@ export function McpConversationControl({ conversationId, locked, subagent, refre
       // A saved selection supersedes any read still in flight.
       generation.current += 1
       setLoaded({ conversationId, selection: next, loading: false, error: null })
+      onSelection?.(conversationId, next)
     }} onClose={() => setOpen(false)} request={request} subagent={subagent} />}
   </>
 }
@@ -233,6 +239,7 @@ function McpPanelTool({ server, tool, draft, disabled, onChange }: {
       <div className="mcp-panel-tool-details" id={`${id}-details`}>
         {tool.description && <span className="mcp-panel-tool-description">{tool.description}</span>}
         <span className="mcp-panel-tool-badges">
+          {isMcpResourceTool(tool) && <span className="tone-badge">Resources · by Harness</span>}
           {tool.readOnly && <span className="tone-badge tone-info">Read-only</span>}
           {tool.pending && <span className="tone-badge tone-warning">Changed · approved version used</span>}
           <span className="mcp-token-estimate">{approximateTokens(tool.tokenEstimate)}</span>

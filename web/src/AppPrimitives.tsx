@@ -14,6 +14,7 @@ import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
+import { McpReceiptResourceLinks, type McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { fileToolDiff } from './fileToolDiff.ts'
 import { Icon } from './icons.tsx'
 import { compactByteCount } from './byteCount.ts'
@@ -580,10 +581,11 @@ export function WorkspaceSurfaceHeader({
   )
 }
 
-function ToolBubble({ tool, groupOpen, outputLoader }: {
+function ToolBubble({ tool, groupOpen, outputLoader, mcpResourceLinks }: {
   tool: ToolExecution
   groupOpen: boolean
   outputLoader: ContentLoader<ToolOutput> | null | undefined
+  mcpResourceLinks: McpResourceLinkActions | null
 }) {
   const presentation = toolBubblePresentation(tool)
   const stdoutLabel = tool.providerToolName === 'exec_interactive' ? 'terminal output' : 'stdout'
@@ -625,6 +627,7 @@ function ToolBubble({ tool, groupOpen, outputLoader }: {
           ? <details className="tool-raw-result"><summary>Raw result</summary>{stdoutPre(output.stdout)}</details>
           : stdoutPre(output.stdout))}
         {output?.stderr && <KeyboardScrollable as="pre" contentKey={output.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{output.stderr}</KeyboardScrollable>}
+        {mcpResourceLinks && output?.stdout && <McpReceiptResourceLinks actions={mcpResourceLinks} output={output.stdout} toolName={tool.providerToolName} />}
         {wanted !== null && output === null && (
           <LoadedContentStatus noun="output" retry={() => outputLoader?.retry(tool.id)} state={loaded} />
         )}
@@ -774,6 +777,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   outputLoader,
   questionAction = null,
   subagentLinks = null,
+  mcpResourceLinks = null,
 }: {
   tools: ToolExecution[]
   presentedQuestionIds?: ReadonlySet<string>
@@ -786,6 +790,8 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
   questionAction?: QuestionAction | null
   /** "Open subagent" for the group's succeeded subagent controls (a parent transcript only). */
   subagentLinks?: SubagentLinks | null
+  /** "Attach" on resource links of MCP tool receipts (the selected conversation's transcript only). */
+  mcpResourceLinks?: McpResourceLinkActions | null
 }) {
   const questions = tools.filter((tool): tool is ToolExecution & {
     question: NonNullable<ToolExecution['question']>
@@ -820,7 +826,7 @@ export const ToolGroupBubble = memo(function ToolGroupBubble({
           <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
             <summary>{presentation.summary}</summary>
             <div className="tool-group-children">
-              {regularTools.map((tool) => <ToolBubble key={tool.id} tool={tool} groupOpen={open} outputLoader={outputLoader} />)}
+              {regularTools.map((tool) => <ToolBubble key={tool.id} tool={tool} groupOpen={open} mcpResourceLinks={mcpResourceLinks} outputLoader={outputLoader} />)}
             </div>
           </details>
           {/* Outside the collapsible rows, so a collapsed group still offers its children. */}

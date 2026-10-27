@@ -130,7 +130,10 @@ export function useSlashCommandMenu({ catalog, conversationId, draft, enabled, c
           >
             <span className="slash-command-name">/{command.name}</span>
             {command.argumentHint && <span className="slash-command-hint">{command.argumentHint}</span>}
-            {command.description && <span className="slash-command-description">{command.description}</span>}
+            {(command.description || command.mcp) && <span className="slash-command-description">
+              {command.mcp && <span className="slash-command-source">MCP · {command.mcp.serverName}</span>}
+              {command.description}
+            </span>}
           </li>
         ))}
       </ul>

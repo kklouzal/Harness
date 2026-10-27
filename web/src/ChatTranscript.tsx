@@ -10,6 +10,7 @@ import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import { isEditableTurnMessage } from './turnEdit.ts'
 import type { QuestionTool } from './askUser.ts'
 import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
+import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { subagentReportIds } from './subagents.ts'
 import {
   AttachmentInlineMedia,
@@ -49,6 +50,8 @@ type ChatTranscriptProps = {
   editTurn: ((message: Message) => void) | null
   /** "Open subagent" on subagent controls and reports; null where none can be opened (a child's own transcript). */
   subagentLinks: SubagentLinks | null
+  /** "Attach" on resource links of MCP tool receipts; null where nothing can be staged. */
+  mcpResourceLinks: McpResourceLinkActions | null
 }
 
 /**
@@ -59,7 +62,7 @@ type ChatTranscriptProps = {
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
   presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
-  editTurn, subagentLinks,
+  editTurn, subagentLinks, mcpResourceLinks,
 }: ChatTranscriptProps) {
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
   // Every prop except `rows` is a renderer input: row elements are reused only while all
@@ -67,7 +70,7 @@ export const ChatTranscript = memo(function ChatTranscript({
   const elements = useMemo((): TranscriptElementCache => new Map(), [
     runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
     presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
-    editTurn, subagentLinks,
+    editTurn, subagentLinks, mcpResourceLinks,
   ])
   return renderTranscript(
     rows,
@@ -93,6 +96,7 @@ export const ChatTranscript = memo(function ChatTranscript({
       <ToolGroupBubble
         activeQuestionId={activeQuestionId}
         deferredQuestionIds={deferredQuestionIds}
+        mcpResourceLinks={mcpResourceLinks}
         onQuestionAnswer={answerQuestion}
         outputLoader={toolOutput}
         questionAction={questionAction}

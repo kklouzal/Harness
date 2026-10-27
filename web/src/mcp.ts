@@ -1,9 +1,12 @@
+import type { Attachment } from './appTypes.ts'
 import type { FileDiff, FileDiffLine } from './fileToolDiff.ts'
 import { ApiError } from './appApi.ts'
+import { decodeUploadInventory, MAX_UPLOAD_FILES } from './attachmentUploads.ts'
 import { isOneOf, isRecord } from './jsonValues.ts'
 
 // MCP client (review/mcp-20261026/MCP-DESIGN.md, "Server API"): the owner's remote server registry
-// (Settings → MCP servers) and each conversation's server and tool selection. Decoders are strict:
+// (Settings → MCP servers), each conversation's server and tool selection, and phase M3's prompts
+// (slash commands), resources (attachments) and completions. Decoders are strict:
 // an unknown enum value, a malformed row or an out-of-bound field rejects the whole response, so a
 // contract mismatch is diagnosable and never rendered as partial data.
 
@@ -15,6 +18,10 @@ const SHA256_PATTERN = /^[0-9a-f]{64}$/i
 const PROTOCOL_ERA_PATTERN = /^[A-Za-z0-9._-]{1,32}$/
 /** RFC 9110 field-name token. */
 const HEADER_NAME_PATTERN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/
+/** A prompt argument name (server-validated); it is also the `key` of `key=value` in a prompt command. */
+const PROMPT_ARGUMENT_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/
+/** A command name (server CommandNames). */
+const COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/
 
 export const mcpTransports = ['auto', 'streamable_http', 'sse'] as const
 export type McpTransport = typeof mcpTransports[number]
@@ -24,6 +31,11 @@ const mcpServerStatuses = ['connected', 'connecting', 'failed', 'sign_in_require
 /** `last_status`; null until the server is first contacted. */
 export type McpServerStatus = typeof mcpServerStatuses[number]
 export type McpCredentialAction = 'keep' | 'replace' | 'remove'
+/** `tool` is the server's own; the resource kinds are Harness-defined tools over the server's resources. */
+const mcpToolKinds = ['tool', 'resource_read', 'resource_list'] as const
+export type McpToolKind = typeof mcpToolKinds[number]
+/** The fixed tool names of Harness's resource tools. */
+const resourceToolNames: Record<Exclude<McpToolKind, 'tool'>, string> = { resource_read: 'harness:read_resource', resource_list: 'harness:list_resources' }
 
 // Contract bounds (MCP-DESIGN.md Storage).
 const MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS = 30
@@ -42,12 +54,37 @@ const MAX_TITLE = 1_000
 const MAX_MESSAGE = 4_000
 const MAX_URL = 2_048
 const MAX_INFO = 256
+// Prompt, resource and completion bounds (the M3 wire contract); titles without a stated bound use MAX_TITLE.
+const MAX_PROMPT_NAME = 256
+const MAX_PROMPT_TITLE = 200
+const MAX_PROMPT_DESCRIPTION = 2_000
+const MAX_PROMPT_ARGUMENTS = 32
+const MAX_ARGUMENT_NAME = 64
+const MAX_ARGUMENT_DESCRIPTION = 1_000
+const MAX_COMMAND_ERROR = 1_000
+const MAX_RESOURCE_NAME = 256
+const MAX_RESOURCE_DESCRIPTION = 2_000
+const MAX_MIME_TYPE = 200
+/** Variables are bounded by their template (`{a,b}` spends at least two characters per name). */
+const MAX_TEMPLATE_VARIABLES = MAX_URL / 2
+const MAX_CURSOR = 8_192
+const MAX_COMPLETION_VALUES = 100
+const MAX_COMPLETION_VALUE = 1_000
 export const MCP_MAX_HEADER_NAME = 256
 export const MCP_MAX_SECRET = 16_384
 /** UI refresh cadence while the registry reports a connection attempt in progress. */
 export const MCP_STATUS_POLL_MILLISECONDS = 2_000
+/** Completion requests wait this long after the last keystroke. */
+export const MCP_COMPLETION_DEBOUNCE_MILLISECONDS = 250
+/** Suggestions shown at once. */
+export const MCP_MAX_SUGGESTIONS = 10
 
 export type McpServerInfo = { name: string; version: string; title: string | null }
+/** What the server advertised at its last connection. */
+export type McpCapabilities = { prompts: boolean; resources: boolean; completions: boolean }
+/** Resource and template counts from the last connection or refresh; `complete: false` means the
+ * listing stopped at Harness's bound, so there are at least this many. */
+export type McpResourceCounts = { count: number; templateCount: number; complete: boolean }
 export type McpServer = {
   id: string
   name: string
@@ -69,6 +106,14 @@ export type McpServer = {
   serverInfo: McpServerInfo | null
   /** Third-party text (untrusted), at most 2 KiB. */
   instructions: string | null
+  /** The server's prompts are offered as slash commands. */
+  offerPrompts: boolean
+  /** Null until the server was first connected. */
+  capabilities: McpCapabilities | null
+  /** Prompts the server currently lists (removed ones excluded). */
+  promptCount: number
+  /** Null when unknown or the server has no resources capability. */
+  resources: McpResourceCounts | null
   revision: number
   createdAt: string
   updatedAt: string
@@ -81,8 +126,10 @@ export type McpToolDefinition = {
   annotations: Record<string, unknown> | null
 }
 export type McpTool = McpToolDefinition & {
-  /** The server's own tool name; addresses the tool in the API. */
+  /** The server's own tool name, or a resource tool's fixed name; addresses the tool in the API. */
   name: string
+  /** Resource tools are Harness's own (always read-only); their read-only flag cannot be changed. */
+  kind: McpToolKind
   /** The model-facing name, or null when none could be assigned (see schemaError). */
   harnessName: string | null
   definitionSha256: string
@@ -103,6 +150,7 @@ export type McpConnectionResult = { server: McpServer; tools: McpTool[] }
 
 export type McpConversationTool = {
   name: string
+  kind: McpToolKind
   harnessName: string | null
   title: string | null
   description: string | null
@@ -119,6 +167,8 @@ export type McpConversationServer = {
   status: McpServerStatus | null
   lastError: string | null
   enabled: boolean
+  capabilities: McpCapabilities | null
+  offerPrompts: boolean
   tools: McpConversationTool[]
 }
 export type McpConversationSelection = {
@@ -128,6 +178,49 @@ export type McpConversationSelection = {
   totals: McpTotals
 }
 export type McpTotals = { enabledTools: number; tokenEstimate: number }
+
+export type McpPromptArgument = { name: string; title: string | null; description: string | null; required: boolean }
+export type McpPrompt = {
+  /** The server's prompt name. */
+  name: string
+  title: string | null
+  description: string | null
+  arguments: McpPromptArgument[]
+  /** The slash command it is offered as (without `/`), or null. */
+  commandName: string | null
+  /** Why it cannot be offered (for example a name collision). */
+  commandError: string | null
+  firstSeenAt: string
+  lastSeenAt: string
+  removedAt: string | null
+}
+/** A slash command's MCP prompt (`GET /api/commands`, source `mcp`). */
+export type McpCommandPrompt = { serverId: string; serverName: string; prompt: string; arguments: McpPromptArgument[]; completions: boolean }
+export type McpResource = { uri: string; name: string; title: string | null; description: string | null; mimeType: string | null; size: number | null }
+export type McpResourceTemplate = {
+  uriTemplate: string
+  name: string
+  title: string | null
+  description: string | null
+  mimeType: string | null
+  /** The RFC 6570 variable names, in order. */
+  variables: string[]
+}
+/** One page of a server's resources and templates; either may be empty. */
+export type McpResourcePage = { serverId: string; resources: McpResource[]; templates: McpResourceTemplate[]; nextCursor: string | null }
+export type McpCompletionRef = { type: 'prompt'; name: string } | { type: 'resource_template'; uri: string }
+/** `POST /api/conversations/{id}/mcp/complete`: suggestions for one argument's value. */
+export type McpCompletionRequest = {
+  serverId: string
+  ref: McpCompletionRef
+  argument: string
+  value: string
+  /** The other arguments already entered, or null when there are none. */
+  context: Record<string, string> | null
+}
+export type McpCompletion = { values: string[]; total: number | null; hasMore: boolean }
+/** `POST /api/conversations/{id}/mcp/resources/attach`: a resource, or a template with its variables. */
+export type McpAttachRequest = { serverId: string; uri: string } | { serverId: string; template: string; arguments: Record<string, string> }
 
 // Each failure names the offending field so a contract mismatch is diagnosable.
 function fail(path: string): never {
@@ -150,6 +243,22 @@ const pattern = (value: unknown, expression: RegExp, path: string): string =>
 const optionalRecord = (value: unknown, path: string): Record<string, unknown> | null => value === null ? null : record(value, path)
 const status = (value: unknown, path: string): McpServerStatus | null =>
   value === null ? null : isOneOf(mcpServerStatuses, value) ? value : fail(path)
+const optionalCount = (value: unknown, path: string): number | null => value === null ? null : count(value, path)
+const array = (value: unknown, maximum: number, path: string): unknown[] => Array.isArray(value) && value.length <= maximum ? value : fail(path)
+
+function capabilities(value: unknown, path: string): McpCapabilities | null {
+  if (value === null) return null
+  const c = record(value, path)
+  return { prompts: flag(c.prompts, `${path}.prompts`), resources: flag(c.resources, `${path}.resources`), completions: flag(c.completions, `${path}.completions`) }
+}
+
+/** A tool's kind; Harness's resource tools carry their fixed names and are always read-only. */
+function toolKind(t: Record<string, unknown>, path: string): McpToolKind {
+  const kind = isOneOf(mcpToolKinds, t.kind) ? t.kind : fail(`${path}.kind`)
+  if (kind !== 'tool' && t.name !== resourceToolNames[kind]) fail(`${path}.name`)
+  if (kind !== 'tool' && t.readOnly !== true) fail(`${path}.readOnly`)
+  return kind
+}
 const utf8Bytes = (value: string) => new TextEncoder().encode(value).length
 
 function webUrl(value: unknown, path: string): string {
@@ -174,6 +283,10 @@ export function readMcpServer(value: unknown, path = 'server'): McpServer {
   if (instructions !== null && utf8Bytes(instructions) > MCP_MAX_INSTRUCTIONS_BYTES) fail(`${path}.instructions`)
   const callTimeoutSeconds = positive(s.callTimeoutSeconds, `${path}.callTimeoutSeconds`)
   if (callTimeoutSeconds > MCP_MAX_CALL_TIMEOUT_SECONDS) fail(`${path}.callTimeoutSeconds`)
+  const advertised = capabilities(s.capabilities, `${path}.capabilities`)
+  const counts = s.resources === null ? null : record(s.resources, `${path}.resources`)
+  // Counts exist only for a server that advertised resources.
+  if (counts !== null && advertised?.resources !== true) fail(`${path}.resources`)
   return {
     id: pattern(s.id, UUID_PATTERN, `${path}.id`),
     name: pattern(s.name, MCP_SERVER_NAME_PATTERN, `${path}.name`),
@@ -198,6 +311,14 @@ export function readMcpServer(value: unknown, path = 'server'): McpServer {
       title: info.title === undefined ? null : optionalText(info.title, MAX_INFO, `${path}.serverInfo.title`),
     },
     instructions,
+    offerPrompts: flag(s.offerPrompts, `${path}.offerPrompts`),
+    capabilities: advertised,
+    promptCount: count(s.promptCount, `${path}.promptCount`),
+    resources: counts && {
+      count: count(counts.count, `${path}.resources.count`),
+      templateCount: count(counts.templateCount, `${path}.resources.templateCount`),
+      complete: flag(counts.complete, `${path}.resources.complete`),
+    },
     revision: count(s.revision, `${path}.revision`),
     createdAt: timestamp(s.createdAt, `${path}.createdAt`),
     updatedAt: timestamp(s.updatedAt, `${path}.updatedAt`),
@@ -233,6 +354,7 @@ export function readMcpTool(value: unknown, path = 'tool'): McpTool {
   if (pendingSha256 !== null && pendingSha256.toLowerCase() === definitionSha256.toLowerCase()) fail(`${path}.pendingSha256`)
   return {
     name: text(t.name, MAX_TOOL_NAME, `${path}.name`),
+    kind: toolKind(t, path),
     harnessName: t.harnessName === null ? null : pattern(t.harnessName, HARNESS_NAME_PATTERN, `${path}.harnessName`),
     ...readDefinition(t, path),
     definitionSha256,
@@ -271,6 +393,7 @@ function readConversationTool(value: unknown, path: string): McpConversationTool
   const t = record(value, path)
   return {
     name: text(t.name, MAX_TOOL_NAME, `${path}.name`),
+    kind: toolKind(t, path),
     harnessName: t.harnessName === null ? null : pattern(t.harnessName, HARNESS_NAME_PATTERN, `${path}.harnessName`),
     title: optionalText(t.title, MAX_TITLE, `${path}.title`),
     description: optionalText(t.description, MCP_MAX_TOOL_DESCRIPTION, `${path}.description`),
@@ -298,6 +421,8 @@ export function readMcpConversationSelection(value: unknown): McpConversationSel
       status: status(s.status, `${path}.status`),
       lastError: optionalText(s.lastError, MAX_MESSAGE, `${path}.lastError`),
       enabled: flag(s.enabled, `${path}.enabled`),
+      capabilities: capabilities(s.capabilities, `${path}.capabilities`),
+      offerPrompts: flag(s.offerPrompts, `${path}.offerPrompts`),
       tools,
     }
   })
@@ -310,6 +435,114 @@ export function readMcpConversationSelection(value: unknown): McpConversationSel
   }
 }
 
+/** Prompt arguments: declared order, unique names. A command's arguments match the `key=value` grammar; the
+ * prompt list also shows prompts that cannot be offered, whose names may not (`loose`). */
+export function readMcpPromptArguments(value: unknown, path: string, loose = false): McpPromptArgument[] {
+  const items = array(value, MAX_PROMPT_ARGUMENTS, path).map((item, index): McpPromptArgument => {
+    const a = record(item, `${path}[${index}]`)
+    return {
+      name: loose ? text(a.name, MAX_ARGUMENT_NAME, `${path}[${index}].name`) : pattern(a.name, PROMPT_ARGUMENT_PATTERN, `${path}[${index}].name`),
+      title: optionalText(a.title, MAX_TITLE, `${path}[${index}].title`),
+      description: optionalText(a.description, MAX_ARGUMENT_DESCRIPTION, `${path}[${index}].description`),
+      required: flag(a.required, `${path}[${index}].required`),
+    }
+  })
+  if (new Set(items.map(item => item.name)).size !== items.length) fail(`${path} (duplicate name)`)
+  return items
+}
+
+function readPrompt(value: unknown, path: string): McpPrompt {
+  const p = record(value, path)
+  return {
+    name: text(p.name, MAX_PROMPT_NAME, `${path}.name`),
+    title: optionalText(p.title, MAX_PROMPT_TITLE, `${path}.title`),
+    description: optionalText(p.description, MAX_PROMPT_DESCRIPTION, `${path}.description`),
+    arguments: readMcpPromptArguments(p.arguments, `${path}.arguments`, true),
+    commandName: p.commandName === null ? null : pattern(p.commandName, COMMAND_NAME_PATTERN, `${path}.commandName`),
+    commandError: optionalText(p.commandError, MAX_COMMAND_ERROR, `${path}.commandError`),
+    firstSeenAt: timestamp(p.firstSeenAt, `${path}.firstSeenAt`),
+    lastSeenAt: timestamp(p.lastSeenAt, `${path}.lastSeenAt`),
+    removedAt: optionalTimestamp(p.removedAt, `${path}.removedAt`),
+  }
+}
+
+/** `GET /api/mcp/servers/{id}/prompts`: present prompts first, then removed ones. */
+export function readMcpPromptList(value: unknown): McpPrompt[] {
+  const body = record(value, 'body')
+  if (!Array.isArray(body.prompts)) fail('prompts')
+  const prompts = body.prompts.map((item, index) => readPrompt(item, `prompts[${index}]`))
+  if (new Set(prompts.map(prompt => prompt.name)).size !== prompts.length) fail('prompts (duplicate name)')
+  const firstRemoved = prompts.findIndex(prompt => prompt.removedAt !== null)
+  if (firstRemoved >= 0 && prompts.slice(firstRemoved).some(prompt => prompt.removedAt === null)) fail('prompts (order)')
+  return prompts
+}
+
+/** A listed command's `mcp` metadata (non-null exactly for source `mcp`). */
+export function readMcpCommandPrompt(value: unknown, path = 'mcp'): McpCommandPrompt {
+  const m = record(value, path)
+  return {
+    serverId: pattern(m.serverId, UUID_PATTERN, `${path}.serverId`),
+    serverName: pattern(m.serverName, MCP_SERVER_NAME_PATTERN, `${path}.serverName`),
+    prompt: text(m.prompt, MAX_PROMPT_NAME, `${path}.prompt`),
+    arguments: readMcpPromptArguments(m.arguments, `${path}.arguments`),
+    completions: flag(m.completions, `${path}.completions`),
+  }
+}
+
+/** `GET /api/conversations/{id}/mcp/resources?serverId=…`: one page, for the requested server. */
+export function readMcpResourcePage(value: unknown, serverId: string): McpResourcePage {
+  const body = record(value, 'body')
+  if (pattern(body.serverId, UUID_PATTERN, 'serverId').toLowerCase() !== serverId.toLowerCase()) fail('serverId')
+  if (!Array.isArray(body.resources)) fail('resources')
+  if (!Array.isArray(body.templates)) fail('templates')
+  const resources = body.resources.map((item, index): McpResource => {
+    const path = `resources[${index}]`
+    const r = record(item, path)
+    return {
+      uri: text(r.uri, MAX_URL, `${path}.uri`),
+      name: text(r.name, MAX_RESOURCE_NAME, `${path}.name`),
+      title: optionalText(r.title, MAX_TITLE, `${path}.title`),
+      description: optionalText(r.description, MAX_RESOURCE_DESCRIPTION, `${path}.description`),
+      mimeType: optionalText(r.mimeType, MAX_MIME_TYPE, `${path}.mimeType`),
+      size: optionalCount(r.size, `${path}.size`),
+    }
+  })
+  const templates = body.templates.map((item, index): McpResourceTemplate => {
+    const path = `templates[${index}]`
+    const t = record(item, path)
+    const variables = array(t.variables, MAX_TEMPLATE_VARIABLES, `${path}.variables`)
+      .map((name, position) => text(name, MAX_URL, `${path}.variables[${position}]`))
+    if (new Set(variables).size !== variables.length) fail(`${path}.variables (duplicate name)`)
+    return {
+      uriTemplate: text(t.uriTemplate, MAX_URL, `${path}.uriTemplate`),
+      name: text(t.name, MAX_RESOURCE_NAME, `${path}.name`),
+      title: optionalText(t.title, MAX_TITLE, `${path}.title`),
+      description: optionalText(t.description, MAX_RESOURCE_DESCRIPTION, `${path}.description`),
+      mimeType: optionalText(t.mimeType, MAX_MIME_TYPE, `${path}.mimeType`),
+      variables,
+    }
+  })
+  return { serverId, resources, templates, nextCursor: body.nextCursor === null ? null : text(body.nextCursor, MAX_CURSOR, 'nextCursor') }
+}
+
+/** `POST …/mcp/resources/attach` (201): the staged attachments, in the upload path's shape. */
+export function readMcpAttachResult(value: unknown): Attachment[] {
+  const body = record(value, 'body')
+  if (!Array.isArray(body.attachments) || body.attachments.length === 0 || body.attachments.length > MAX_UPLOAD_FILES) fail('attachments')
+  return decodeUploadInventory(body.attachments)
+}
+
+/** `POST …/mcp/complete`. */
+export function readMcpCompletion(value: unknown): McpCompletion {
+  const body = record(value, 'body')
+  return {
+    values: array(body.values, MAX_COMPLETION_VALUES, 'values').map((item, index) =>
+      typeof item === 'string' && item.length <= MAX_COMPLETION_VALUE ? item : fail(`values[${index}]`)),
+    total: optionalCount(body.total, 'total'),
+    hasMore: flag(body.hasMore, 'hasMore'),
+  }
+}
+
 export const mcpPaths = {
   servers: '/api/mcp/servers',
   server: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}`,
@@ -319,7 +552,12 @@ export const mcpPaths = {
   tools: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/tools`,
   tool: (id: string, name: string) => `/api/mcp/servers/${encodeURIComponent(id)}/tools/${encodeURIComponent(name)}`,
   approve: (id: string, name: string) => `/api/mcp/servers/${encodeURIComponent(id)}/tools/${encodeURIComponent(name)}/approve`,
+  prompts: (id: string) => `/api/mcp/servers/${encodeURIComponent(id)}/prompts`,
   conversation: (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}/mcp`,
+  resources: (conversationId: string, serverId: string, cursor: string | null) =>
+    `/api/conversations/${encodeURIComponent(conversationId)}/mcp/resources?serverId=${encodeURIComponent(serverId)}${cursor === null ? '' : `&cursor=${encodeURIComponent(cursor)}`}`,
+  attachResource: (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}/mcp/resources/attach`,
+  complete: (conversationId: string) => `/api/conversations/${encodeURIComponent(conversationId)}/mcp/complete`,
 }
 
 // ---- Settings: the server form ----
@@ -333,6 +571,7 @@ export type McpServerDraft = {
   allowPrivateNetwork: boolean
   trustAnnotations: boolean
   defaultEnabled: boolean
+  offerPrompts: boolean
   connectTimeoutSeconds: string
   callTimeoutSeconds: string
   resultModelBytes: string
@@ -347,7 +586,7 @@ export type McpServerDraftErrors = Partial<Record<McpServerField, string>>
 
 export const emptyMcpServerDraft = (): McpServerDraft => ({
   name: '', url: '', transport: 'auto', authKind: 'none', allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false,
-  connectTimeoutSeconds: String(MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS), callTimeoutSeconds: String(MCP_DEFAULT_CALL_TIMEOUT_SECONDS),
+  offerPrompts: true, connectTimeoutSeconds: String(MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS), callTimeoutSeconds: String(MCP_DEFAULT_CALL_TIMEOUT_SECONDS),
   resultModelBytes: String(MCP_DEFAULT_RESULT_MODEL_BYTES), credentialAction: 'replace', headers: [{ name: '', value: '' }], token: '',
 })
 
@@ -355,7 +594,7 @@ export const emptyMcpServerDraft = (): McpServerDraft => ({
 export const mcpServerDraft = (server: McpServer): McpServerDraft => ({
   name: server.name, url: server.url, transport: server.transport, authKind: server.authKind,
   allowPrivateNetwork: server.allowPrivateNetwork, trustAnnotations: server.trustAnnotations, defaultEnabled: server.defaultEnabled,
-  connectTimeoutSeconds: String(server.connectTimeoutSeconds), callTimeoutSeconds: String(server.callTimeoutSeconds),
+  offerPrompts: server.offerPrompts, connectTimeoutSeconds: String(server.connectTimeoutSeconds), callTimeoutSeconds: String(server.callTimeoutSeconds),
   resultModelBytes: String(server.resultModelBytes),
   credentialAction: server.credential.configured ? 'keep' : 'replace',
   headers: server.credential.headerNames.length > 0 ? server.credential.headerNames.map(name => ({ name, value: '' })) : [{ name: '', value: '' }],
@@ -433,7 +672,7 @@ export function mcpServerRequestBody(draft: McpServerDraft, saved: McpServer | n
     ...(saved === null ? { name: draft.name } : { expectedRevision: saved.revision }),
     url: draft.url.trim(), transport: draft.transport, authKind: draft.authKind,
     allowPrivateNetwork: draft.allowPrivateNetwork, trustAnnotations: draft.trustAnnotations, defaultEnabled: draft.defaultEnabled,
-    connectTimeoutSeconds: Number(draft.connectTimeoutSeconds), callTimeoutSeconds: Number(draft.callTimeoutSeconds),
+    offerPrompts: draft.offerPrompts, connectTimeoutSeconds: Number(draft.connectTimeoutSeconds), callTimeoutSeconds: Number(draft.callTimeoutSeconds),
     resultModelBytes: Number(draft.resultModelBytes),
   }
   // A new server sends a credential only when it has one; `keep` of nothing is no credential.
@@ -446,7 +685,7 @@ export function mcpServerDraftChanged(draft: McpServerDraft, saved: McpServer): 
   const base = mcpServerDraft(saved)
   return draft.url !== base.url || draft.transport !== base.transport || draft.authKind !== base.authKind
     || draft.allowPrivateNetwork !== base.allowPrivateNetwork || draft.trustAnnotations !== base.trustAnnotations
-    || draft.defaultEnabled !== base.defaultEnabled || draft.connectTimeoutSeconds !== base.connectTimeoutSeconds
+    || draft.defaultEnabled !== base.defaultEnabled || draft.offerPrompts !== base.offerPrompts || draft.connectTimeoutSeconds !== base.connectTimeoutSeconds
     || draft.callTimeoutSeconds !== base.callTimeoutSeconds || draft.resultModelBytes !== base.resultModelBytes
     || mcpEffectiveCredentialAction(draft, saved) !== 'keep'
 }
@@ -481,6 +720,22 @@ export function approximateTokens(tokens: number): string {
   return `~${thousands < 100 ? thousands.toFixed(1).replace(/\.0$/, '') : Math.round(thousands)}k tokens`
 }
 export const toolCount = (tools: number) => `${tools} tool${tools === 1 ? '' : 's'}`
+
+/** "Prompts, resources" from the capabilities the server advertised. */
+export function mcpCapabilityLabel(value: McpCapabilities | null): string {
+  if (value === null) return 'Not connected yet'
+  const offered = [value.prompts && 'Prompts', value.resources && 'Resources', value.completions && 'Completions'].filter(Boolean)
+  return offered.length === 0 ? 'Tools only' : offered.join(', ')
+}
+/** "12 resources · 3 templates", or "500+ resources · 20+ templates" when the listing stopped at Harness's bound. */
+export function mcpResourceCountLabel(counts: McpResourceCounts): string {
+  const more = counts.complete ? '' : '+'
+  return `${counts.count}${more} resource${counts.count === 1 && counts.complete ? '' : 's'} · ${counts.templateCount}${more} template${counts.templateCount === 1 && counts.complete ? '' : 's'}`
+}
+export const isMcpResourceTool = (tool: { kind: McpToolKind }) => tool.kind !== 'tool'
+export const mcpResourceToolSummary = (kind: Exclude<McpToolKind, 'tool'>) => kind === 'resource_read'
+  ? 'Defined by Harness: lets the model read one of this server’s resources by URI.'
+  : 'Defined by Harness: lets the model list this server’s resources and resource templates.'
 
 /** Tools shown in Settings: removed tools are never advertised and are hidden. */
 export const listedMcpTools = (tools: readonly McpTool[]) => tools.filter(tool => tool.removedAt === null)
@@ -592,3 +847,71 @@ export function mcpHeaderSummary(selection: McpConversationSelection): string {
 /** An enabled server that cannot serve its tools right now. */
 export const mcpServerNeedsAttention = (server: McpConversationServer) =>
   server.enabled && (server.status === 'failed' || server.status === 'sign_in_required')
+
+// ---- Completions (composer arguments and resource-template variables) ----
+
+export type McpCompletionView = {
+  status: 'idle' | 'loading' | 'loaded' | 'failed'
+  /** At most MCP_MAX_SUGGESTIONS; the last ones for the same argument stay shown while the next load. */
+  values: string[]
+  hasMore: boolean
+  error: string | null
+}
+export type McpSuggestionKeyOutcome = { handled: false } | { handled: true; choose: number | null; dismiss: boolean; step: 1 | -1 | null }
+
+/**
+ * Keys an open suggestion list consumes: Up/Down move, Tab takes the active (or first) suggestion, Enter
+ * takes only an active one (so Enter still sends the message when none was chosen), Escape closes.
+ * IME composition and modified keys are never consumed.
+ */
+export function mcpSuggestionKey(open: boolean, count: number, activeIndex: number,
+  key: { key: string; shiftKey: boolean; modified: boolean; composing: boolean }): McpSuggestionKeyOutcome {
+  if (!open || key.composing || key.modified) return { handled: false }
+  if (key.key === 'Escape') return { handled: true, choose: null, dismiss: true, step: null }
+  if (count === 0 || key.shiftKey) return { handled: false }
+  if (key.key === 'ArrowDown' || key.key === 'ArrowUp') return { handled: true, choose: null, dismiss: false, step: key.key === 'ArrowDown' ? 1 : -1 }
+  if (key.key === 'Tab') return { handled: true, choose: activeIndex >= 0 ? activeIndex : 0, dismiss: false, step: null }
+  if (key.key === 'Enter' && activeIndex >= 0) return { handled: true, choose: activeIndex, dismiss: false, step: null }
+  return { handled: false }
+}
+
+/** The visible quiet status of a completion read. */
+export function mcpCompletionStatus(view: McpCompletionView): string | null {
+  if (view.status === 'failed') return `Suggestions unavailable: ${view.error}`
+  if (view.status === 'loading' && view.values.length === 0) return 'Loading suggestions…'
+  if (view.status === 'loaded' && view.values.length === 0) return 'No suggestions.'
+  if (view.hasMore) return 'More matches exist; keep typing to narrow them.'
+  return null
+}
+
+// ---- Transcript: resource links in MCP tool receipts ----
+
+export type McpResourceLink = { uri: string; name: string | null; title: string | null; description: string | null; mimeType: string | null; size: number | null }
+/** Links shown per receipt; the receipt itself is bounded by the server's model-facing result size. */
+const MAX_RECEIPT_LINKS = 50
+const optionalString = (value: unknown, maximum: number) => typeof value === 'string' && value.length > 0 && value.length <= maximum ? value : null
+
+/**
+ * The `resource_link` items of an MCP tool receipt (docs/mcp.md, Results): `{status, server, tool, content, …}`
+ * produced for the tool `<server>__…`. This is transcript output, not an API response, so anything that is not
+ * such a receipt yields null and a malformed item is skipped rather than failing the row.
+ */
+export function mcpReceiptResourceLinks(toolName: string | null, output: string): { server: string; links: McpResourceLink[] } | null {
+  const prefix = toolName?.split('__', 1)[0]
+  if (!toolName || !prefix || prefix === toolName || !MCP_SERVER_NAME_PATTERN.test(prefix)) return null
+  let receipt: unknown
+  try { receipt = JSON.parse(output) } catch { return null }
+  if (!isRecord(receipt) || receipt.server !== prefix || typeof receipt.tool !== 'string' || !Array.isArray(receipt.content)) return null
+  const links = receipt.content.flatMap((item): McpResourceLink[] => {
+    if (!isRecord(item) || item.type !== 'resource_link' || typeof item.uri !== 'string' || item.uri.length === 0 || item.uri.length > MAX_URL) return []
+    return [{
+      uri: item.uri,
+      name: optionalString(item.name, MAX_RESOURCE_NAME),
+      title: optionalString(item.title, MAX_TITLE),
+      description: optionalString(item.description, MAX_RESOURCE_DESCRIPTION),
+      mimeType: optionalString(item.mime_type, MAX_MIME_TYPE),
+      size: typeof item.size === 'number' && Number.isSafeInteger(item.size) && item.size >= 0 ? item.size : null,
+    }]
+  }).slice(0, MAX_RECEIPT_LINKS)
+  return links.length > 0 ? { server: prefix, links } : null
+}
