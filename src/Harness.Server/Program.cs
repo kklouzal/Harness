@@ -202,6 +202,7 @@ builder.Services.AddHostedService<ChannelTopologyWorker>();
 builder.Services.AddHostedService<ChannelVoiceOutboxWorker>();
 builder.Services.AddHostedService<ChannelVoiceIngressWorker>();
 builder.Services.AddSingleton<IChannelPlugin, CloakChannelAdapter>();
+builder.Services.AddSingleton<IMcpElicitationObserver, ChannelMcpElicitationPresenter>();
 builder.Services.AddSingleton<ProviderCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<ToolPairCompactionMaintenance>();

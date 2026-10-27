@@ -140,6 +140,22 @@ Replies preserve the authorized native reply target, origin and normalized menti
 
 Typing and reactions express actual admitted processing phases. Presence is account-level readiness, not a per-conversation execution phase. Indicators must target the exact DM/thread/forum child and stop on the appropriate terminal/cancel path. They are transient presentation and cannot authorize or acknowledge durable work.
 
+### MCP requests for input
+
+When an [MCP server asks for input](mcp.md#elicitation) during a tool call of a run that a text channel message started, Harness also presents the request where that message came from, as a reply to it (like the run's own replies). Runs started elsewhere (the Web, a schedule) and voice turns present nothing in the channel; scheduled runs and subagents decline before anything is shown. The request card in the web UI is always there and is the one place where every request can be answered.
+
+- **Question.** A form of exactly one field that is a choice of 2–10 options or a yes/no (boolean) becomes a question naming the server, `MCP server '<name>' asks: <message>`, with the options (or **Yes** / **No**) followed by **Decline request** and **Cancel request** (two of the twelve choices a question holds). Cloak shows a dropdown; other adapters show the numbered list. The prompt is cut so the card stays within Cloak's limits and option labels are cut at 100 characters; a form whose labels cannot be told apart (ignoring case) is treated like any other form.
+- **Notice.** Any other request (several fields, a text, number or multi-choice field, a URL request) becomes a notice naming the server: it must be answered in the Harness web UI (open the conversation there). A URL request's link never enters the channel, so no channel client can preview or fetch it: any URL in its message is replaced by `[link shown in the Harness web UI]`.
+- Both say when the request is declined if nobody answers (`Mcp:ElicitationTimeoutSeconds`, 10 minutes by default).
+
+Answers go to the request and are never admitted as a turn or as steering:
+
+- An answer is the question's control (it carries the request's id) or, while exactly one question is pending at the address, a reply with its number or its label (ignoring case). Any other text stays an ordinary message, as does every text while two or more questions are pending there (use the controls or the web UI then).
+- An answer is taken at once, even while earlier messages of the address wait for the run that asks (they would otherwise wait until the request expires). Text taken out of order that turns out not to be an answer goes back behind them (`waiting_for_earlier_message`), so FIFO order is kept.
+- The sender must be allowed on the binding and the address must still route to the request's conversation. The answer is recorded `admitted` / `mcp_elicitation_answered` with no run, and Harness confirms it (`Sent “Staging” to MCP server 'deploy'.`, or that the request was declined or cancelled).
+- A control of a request that is no longer pending (answered in the web UI, expired, its tool call ended, or the conversation was started fresh) is answered `That MCP request for input is no longer pending.` and recorded `ignored` / `stale_mcp_elicitation`.
+- The channel message is not updated when the request is answered elsewhere; Cloak removes a question's controls once one is used.
+
 ## Attachment boundary
 
 Native attachment references are adapter-owned metadata until Core authorizes the source account, route and user. Download/decryption occurs through the bounded transfer contract; accepted files enter the normal immutable attachment pipeline. Metadata alone is not image understanding or transcript content. Unsupported/oversized transfers fail without silently inventing an artifact.
@@ -360,6 +376,6 @@ Current omissions include channel history import/search, outward message edit/de
 
 ## Implementation reference
 
-[`ChannelCapabilities.cs`](../src/Harness.Server/ChannelCapabilities.cs); [`ChannelManagementEndpoints.cs`](../src/Harness.Server/ChannelManagementEndpoints.cs); [`ChannelTransportWorkers.cs`](../src/Harness.Server/ChannelTransportWorkers.cs); [`ChannelMessageMutations.cs`](../src/Harness.Server/ChannelMessageMutations.cs); [`ChannelVoiceTransport.cs`](../src/Harness.Server/ChannelVoiceTransport.cs); [`CloakChannelAdapter.cs`](../src/Harness.Server/CloakChannelAdapter.cs); [`package.json`](../src/Harness.CloakAdapter/package.json); [`bridge.mjs`](../src/Harness.CloakAdapter/bridge.mjs).
+[`ChannelCapabilities.cs`](../src/Harness.Server/ChannelCapabilities.cs); [`ChannelManagementEndpoints.cs`](../src/Harness.Server/ChannelManagementEndpoints.cs); [`ChannelTransportWorkers.cs`](../src/Harness.Server/ChannelTransportWorkers.cs); [`ChannelMcpElicitations.cs`](../src/Harness.Server/ChannelMcpElicitations.cs); [`ChannelMessageMutations.cs`](../src/Harness.Server/ChannelMessageMutations.cs); [`ChannelVoiceTransport.cs`](../src/Harness.Server/ChannelVoiceTransport.cs); [`CloakChannelAdapter.cs`](../src/Harness.Server/CloakChannelAdapter.cs); [`package.json`](../src/Harness.CloakAdapter/package.json); [`bridge.mjs`](../src/Harness.CloakAdapter/bridge.mjs).
 
 [Documentation index](README.md) · [Project README](../README.md)

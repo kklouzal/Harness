@@ -172,7 +172,7 @@ public sealed class ManagedAttachmentRetirementGenerationPostgreSqlTests
                         steering_run_id uuid,steering_binding_id uuid);
                     CREATE TABLE channel_outbox(id uuid PRIMARY KEY,owner_user_id uuid,account_id uuid,source_event_id uuid,
                         conversation_kind text,native_scope_id text,native_conversation_id text,native_thread_id text,
-                        native_target_user_id text,native_group_id text,content text,presentation_pending boolean);
+                        native_target_user_id text,native_group_id text,content text,presentation jsonb,presentation_pending boolean);
                     INSERT INTO channel_inbound_events(id,owner_user_id,account_id,status,attempt_count,turn_revision,
                         source_mutation_revision,disposition)
                     VALUES(@id,@owner,@account,'processing',3,4,7,'attachment_cleanup_pending');
