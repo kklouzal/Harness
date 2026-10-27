@@ -159,6 +159,11 @@ test('server drafts are validated before any request', () => {
   assert.ok(validateMcpServerDraft(draft({ callTimeoutSeconds: '0' }), null).callTimeoutSeconds)
   assert.ok(validateMcpServerDraft(draft({ connectTimeoutSeconds: '2.5' }), null).connectTimeoutSeconds)
   assert.ok(validateMcpServerDraft(draft({ resultModelBytes: 'lots' }), null).resultModelBytes)
+  // Matches the server's ranges, so out-of-range values are caught before the request.
+  assert.ok(validateMcpServerDraft(draft({ connectTimeoutSeconds: '301' }), null).connectTimeoutSeconds)
+  assert.ok(validateMcpServerDraft(draft({ resultModelBytes: '1023' }), null).resultModelBytes)
+  assert.ok(validateMcpServerDraft(draft({ resultModelBytes: '262145' }), null).resultModelBytes)
+  assert.equal(validateMcpServerDraft(draft({ connectTimeoutSeconds: '300', resultModelBytes: '262144' }), null).resultModelBytes, undefined)
   // A saved server's name is fixed (it is the tool prefix), so it is not validated or sent again.
   assert.deepEqual(validateMcpServerDraft({ ...mcpServerDraft(readMcpServer(server())), name: 'Renamed' }, readMcpServer(server())), {})
 })

@@ -29,6 +29,10 @@ export type McpCredentialAction = 'keep' | 'replace' | 'remove'
 const MCP_DEFAULT_CONNECT_TIMEOUT_SECONDS = 30
 const MCP_DEFAULT_CALL_TIMEOUT_SECONDS = 120
 export const MCP_MAX_CALL_TIMEOUT_SECONDS = 900
+// Server limits (McpEndpoints validation): connect 1-300 s, model-facing result 1 KiB-256 KiB.
+export const MCP_MAX_CONNECT_TIMEOUT_SECONDS = 300
+export const MCP_MIN_RESULT_MODEL_BYTES = 1_024
+export const MCP_MAX_RESULT_MODEL_BYTES = 262_144
 const MCP_DEFAULT_RESULT_MODEL_BYTES = 32_768
 const MCP_MAX_TOOL_DESCRIPTION = 10_000
 const MCP_MAX_INSTRUCTIONS_BYTES = 2_048
@@ -389,12 +393,13 @@ export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer |
     if (maximum !== null && Number(value) > maximum) return `${label} can be at most ${maximum} seconds.`
     return undefined
   }
-  const connect = seconds(draft.connectTimeoutSeconds, null, 'The connection timeout')
+  const connect = seconds(draft.connectTimeoutSeconds, MCP_MAX_CONNECT_TIMEOUT_SECONDS, 'The connection timeout')
   if (connect) errors.connectTimeoutSeconds = connect
   const call = seconds(draft.callTimeoutSeconds, MCP_MAX_CALL_TIMEOUT_SECONDS, 'The call timeout')
   if (call) errors.callTimeoutSeconds = call
-  if (!integerText.test(draft.resultModelBytes.trim()) || Number(draft.resultModelBytes) < 1)
-    errors.resultModelBytes = 'The result size must be a whole number of bytes, at least 1.'
+  if (!integerText.test(draft.resultModelBytes.trim()) || Number(draft.resultModelBytes) < MCP_MIN_RESULT_MODEL_BYTES
+      || Number(draft.resultModelBytes) > MCP_MAX_RESULT_MODEL_BYTES)
+    errors.resultModelBytes = `The result size must be a whole number of bytes from ${MCP_MIN_RESULT_MODEL_BYTES} to ${MCP_MAX_RESULT_MODEL_BYTES}.`
   if (mcpEffectiveCredentialAction(draft, saved) === 'replace') {
     if (draft.authKind === 'bearer') {
       if (draft.token.length === 0) errors.credential = 'Enter the bearer token.'
