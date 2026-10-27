@@ -61,6 +61,9 @@ internal static partial class McpPromptDefinitions
                 "(1-64 letters, digits, '_', '.' or '-'); the prompt is not offered.";
         else if (prompt.Arguments.GroupBy(argument => argument.Name, StringComparer.Ordinal).Any(group => group.Count() > 1))
             error = "The prompt declares an argument name more than once; it is not offered.";
+        // A prompt that is not offered keeps a listable argument list: distinct, non-empty names.
+        if (error is not null)
+            arguments = arguments.Where(argument => argument.Name.Length > 0).DistinctBy(argument => argument.Name, StringComparer.Ordinal).ToArray();
         return new(title, description, arguments, error is null ? CommandName(serverName, prompt.Name) : null, error);
     }
 

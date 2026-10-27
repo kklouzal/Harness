@@ -109,6 +109,24 @@ public sealed class McpUnitTests
         var huge = """{"properties":{""" + string.Join(",", Enumerable.Range(0, 150).Select(index =>
             $"\"p{index}\":{{\"type\":\"string\",\"description\":\"{new string('d', 2000)}\"}}")) + "}}";
         Assert.Contains("KiB", McpSchemaNormalizer.Normalize(Json(huge)).Error, StringComparison.Ordinal);
+
+        // The remaining refusal classes: too many parameters, references nested too deeply, a
+        // normalized schema over its bound (references inline copies), and malformed parameter maps.
+        var many = """{"properties":{""" + string.Join(",", Enumerable.Range(0, McpSchemaNormalizer.MaxProperties + 1)
+            .Select(index => $"\"p{index}\":{{\"type\":\"string\"}}")) + "}}";
+        Assert.Contains($"more than {McpSchemaNormalizer.MaxProperties} parameters", McpSchemaNormalizer.Normalize(Json(many)).Error, StringComparison.Ordinal);
+        var chain = string.Join(",", Enumerable.Range(0, 10).Select(index =>
+            $"\"D{index}\":{{\"type\":\"object\",\"properties\":{{\"n\":{{\"$ref\":\"#/$defs/D{index + 1}\"}}}}}}")) + ",\"D10\":{\"type\":\"string\"}";
+        Assert.Contains("references nest deeper", McpSchemaNormalizer.Normalize(Json(
+            $"{{\"properties\":{{\"x\":{{\"$ref\":\"#/$defs/D0\"}}}},\"$defs\":{{{chain}}}}}")).Error, StringComparison.Ordinal);
+        var shared = $"{{\"type\":\"string\",\"description\":\"{new string('d', 3_000)}\"}}";
+        var expanded = """{"properties":{""" + string.Join(",", Enumerable.Range(0, 30).Select(index => $"\"p{index}\":{{\"$ref\":\"#/$defs/S\"}}"))
+            + $"}},\"$defs\":{{\"S\":{shared}}}}}";
+        Assert.True(Encoding.UTF8.GetByteCount(expanded) < McpSchemaNormalizer.MaxRawSchemaBytes);
+        Assert.Contains("normalized inputSchema exceeds", McpSchemaNormalizer.Normalize(Json(expanded)).Error, StringComparison.Ordinal);
+        Assert.Contains("'properties' must be an object", McpSchemaNormalizer.Normalize(Json("""{"properties":[]}""")).Error, StringComparison.Ordinal);
+        Assert.Contains("parameter 'x' must be an object schema", McpSchemaNormalizer.Normalize(Json("""{"properties":{"x":true}}""")).Error,
+            StringComparison.Ordinal);
     }
 
     [Fact]
@@ -364,5 +382,112 @@ public sealed class McpUnitTests
         using var response = new HttpResponseMessage((System.Net.HttpStatusCode)status);
         response.Headers.TryAddWithoutValidation("WWW-Authenticate", challenge);
         Assert.Equal(scope, McpHttp.InsufficientScope(response));
+    }
+
+    [Fact]
+    public void ServerNamedScopesAreKeptOnlyAsBoundedScopeLists()
+    {
+        Assert.Equal("mcp:read mcp:write", McpHttp.ValidScope("mcp:read mcp:write"));
+        Assert.Null(McpHttp.ValidScope(new string('a', McpHttp.MaximumScopeLength + 1)));
+        Assert.Null(McpHttp.ValidScope("mcp:read  mcp:write"));
+        Assert.Null(McpHttp.ValidScope("read\\write"));
+        Assert.Null(McpHttp.ValidScope("lecture:é"));
+        Assert.Null(McpHttp.ValidScope(""));
+        using var response = new HttpResponseMessage(System.Net.HttpStatusCode.Forbidden);
+        response.Headers.TryAddWithoutValidation("WWW-Authenticate",
+            $"Bearer error=\"insufficient_scope\", scope=\"{new string('s', McpHttp.MaximumScopeLength + 1)}\"");
+        // Still a refusal, but no scope is named (the API and the web bound stepUpScope to 4,096 characters).
+        Assert.Equal("", McpHttp.InsufficientScope(response));
+        Assert.Null(new McpSignInRequiredException(new string('s', McpHttp.MaximumScopeLength + 1), stepUp: true).Scope);
+    }
+
+    [Fact]
+    public async Task CredentialsAreSentOnlyToTheServersOrigin()
+    {
+        // Resolution is the first step after the credential check, so reaching it proves the request passed.
+        var policy = new McpHttp.AddressPolicy(_ => true, _ => true,
+            (_, _) => Task.FromException<System.Net.IPAddress[]>(new InvalidOperationException("resolved")));
+        using var http = McpHttp.Create(false, TimeSpan.FromSeconds(5), policy, new Uri("https://mcp.example/mcp"), ["X-Api-Key"]);
+        async Task<Exception> SendAsync(string url, Action<HttpRequestMessage> headers)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Post, url) { Content = new StringContent("{}") };
+            headers(request);
+            return await Assert.ThrowsAnyAsync<Exception>(() => http.SendAsync(request, TestContext.Current.CancellationToken));
+        }
+        static void Bearer(HttpRequestMessage request) => request.Headers.Authorization = new("Bearer", "secret-token");
+        static void Static(HttpRequestMessage request) => request.Headers.TryAddWithoutValidation("x-api-key", "secret-key");
+
+        foreach (var refused in new[] { await SendAsync("https://other.example/messages", Bearer), await SendAsync("https://other.example/messages", Static),
+                     await SendAsync("http://mcp.example/mcp", Bearer), await SendAsync("https://mcp.example:8443/mcp", Static) })
+        {
+            var refusal = Assert.IsType<McpHttp.RefusedException>(refused);
+            Assert.DoesNotContain("secret", refusal.Message, StringComparison.Ordinal);
+        }
+        // The server's own origin gets its credentials; another origin gets requests without them
+        // (OAuth discovery and token requests, client authentication included).
+        foreach (var passed in new[] { await SendAsync("https://mcp.example/messages?session=1", Bearer), await SendAsync("https://MCP.example/mcp", Static),
+                     await SendAsync("https://auth.example/token", request => request.Headers.Authorization = new("Basic", "Y2xpZW50OnNlY3JldA==")),
+                     await SendAsync("https://other.example/messages", _ => { }) })
+            Assert.IsNotType<McpHttp.RefusedException>(passed);
+    }
+
+    [Fact]
+    public void DefinitionsWithANulCharacterAreNotPersistable()
+    {
+        McpAdvertisedTool Tool(string description, string schema) => new("t", null, description, Json(schema), null, null);
+        Assert.True(Tool("Reads.", """{"type":"object","properties":{"q":{"type":"string","enum":["a"]}}}""").Persistable());
+        Assert.False(Tool("Reads\0.", """{"type":"object"}""").Persistable());
+        Assert.False(Tool("Reads.", """{"type":"object","properties":{"q":{"type":"string","enum":["a\u0000"]}}}""").Persistable());
+        Assert.False(Tool("Reads.", """{"type":"object","properties":{"q\u0000":{"type":"string"}}}""").Persistable());
+    }
+
+    [Fact]
+    public void ServerUrlsAreBoundedInTheFormThatIsStored()
+    {
+        // 1,018 characters typed, 6,018 once each "é" is percent-encoded.
+        var failure = Assert.Throws<McpException>(() => McpStore.ParseUrl("https://a.example/" + new string('é', 1000), false));
+        Assert.Equal("url", failure.Field);
+        Assert.Equal("https://a.example/%C3%A9", McpStore.ParseUrl("https://a.example/é", false).AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task ResultsOfManyItemsSaveAtMostTheFileLimitAndAreBoundedInFewPasses()
+    {
+        var workspace = Directory.CreateTempSubdirectory("harness-mcp-items-").FullName;
+        try
+        {
+            var server = new McpServerConfig(Guid.NewGuid(), Guid.NewGuid(), "files", new Uri("https://mcp.example/"),
+                McpTransports.Auto, McpAuthKinds.None, false, false, false, 30, 120, 65_536, null, 1);
+            McpToolExecutor.Request Request() => new(server.OwnerUserId, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), workspace,
+                new(server.Id, "files", "read", new string('a', 64)), "{}", false, false);
+            var token = TestContext.Current.CancellationToken;
+
+            var blobs = Enumerable.Range(0, McpToolExecutor.MaxSavedFiles + 6)
+                .Select(index => new McpContentItem("resource", Data: [(byte)index], Uri: $"file:///b{index}.bin", MimeType: "application/octet-stream")).ToArray();
+            var saved = JsonDocument.Parse((await McpToolExecutor.MapAsync(Request(), server, new(blobs, null, false), token)).Content)
+                .RootElement.GetProperty("content").EnumerateArray().ToArray();
+            Assert.Equal(blobs.Length, saved.Length);
+            Assert.All(saved[..McpToolExecutor.MaxSavedFiles], item => Assert.True(File.Exists(Path.Combine(workspace, item.GetProperty("path").GetString()!))));
+            Assert.All(saved[McpToolExecutor.MaxSavedFiles..], item =>
+            {
+                Assert.False(item.TryGetProperty("path", out _));
+                Assert.Contains($"at most {McpToolExecutor.MaxSavedFiles} binary items", item.GetProperty("note").GetString(), StringComparison.Ordinal);
+            });
+
+            // 200,000 items: removing one at a time would serialize the receipt 200,000 times.
+            const int count = 200_000;
+            var many = Enumerable.Range(0, count).Select(index => new McpContentItem("text", Text: index.ToString())).ToArray();
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var bounded = await McpToolExecutor.MapAsync(Request(), server with { ResultModelBytes = 4_096 }, new(many, null, false), token);
+            Assert.True(watch.Elapsed < TimeSpan.FromSeconds(30), $"bounding took {watch.Elapsed}");
+            Assert.True(Encoding.UTF8.GetByteCount(bounded.Content) <= 4_096);
+            var receipt = JsonDocument.Parse(bounded.Content).RootElement;
+            var kept = receipt.GetProperty("content").GetArrayLength();
+            Assert.True(kept > 0);
+            Assert.Equal(count, kept + receipt.GetProperty("items_omitted").GetInt32());
+            var full = JsonDocument.Parse(await File.ReadAllTextAsync(Path.Combine(workspace, receipt.GetProperty("full_result").GetString()!), token)).RootElement;
+            Assert.Equal(count, full.GetProperty("content").GetArrayLength());
+        }
+        finally { Directory.Delete(workspace, recursive: true); }
     }
 }

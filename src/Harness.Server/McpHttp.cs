@@ -6,6 +6,8 @@ using System.Net;
 /// <c>allowPrivateNetwork</c> — private (loopback, RFC 1918, CGNAT, unique-local); plain http admits
 /// only private addresses. There is no proxy, HTTP/1.1 is pinned, redirects are followed here hop by
 /// hop (same origin only; each hop reconnects through the guard), and response bodies are bounded.
+/// Credentials stay with the server's origin: a request elsewhere that carries a bearer token or one
+/// of the server's static headers is refused (a legacy SSE server names its message endpoint itself).
 /// OAuth discovery uses the same client.
 /// </summary>
 internal static class McpHttp
@@ -22,7 +24,8 @@ internal static class McpHttp
             WebFetchAddressPolicy.IsPrivateNetwork, GuardedConnector.SystemResolver);
     }
 
-    internal static HttpClient Create(bool allowPrivateNetwork, TimeSpan connectTimeout, AddressPolicy policy)
+    internal static HttpClient Create(bool allowPrivateNetwork, TimeSpan connectTimeout, AddressPolicy policy, Uri server,
+        IReadOnlyCollection<string> credentialHeaders)
     {
         var handler = new SocketsHttpHandler
         {
@@ -42,7 +45,8 @@ internal static class McpHttp
                 return await connector.ConnectAsync(context, token);
             }
         };
-        return new HttpClient(new ChallengeHandler(new RedirectHandler(new BoundedResponseHandler(handler))))
+        return new HttpClient(new CredentialOriginHandler(server, credentialHeaders,
+            new ChallengeHandler(new RedirectHandler(new BoundedResponseHandler(handler)))))
         {
             Timeout = Timeout.InfiniteTimeSpan,
             DefaultRequestVersion = HttpVersion.Version11,
@@ -92,10 +96,41 @@ internal static class McpHttp
             if (!System.Text.RegularExpressions.Regex.IsMatch(parameters, @"(?:^|,)\s*error\s*=\s*""?insufficient_scope""?\s*(?:,|$)"))
                 continue;
             var match = System.Text.RegularExpressions.Regex.Match(parameters, @"(?:^|,)\s*scope\s*=\s*""([^""]*)""");
-            return match.Success ? match.Groups[1].Value : "";
+            // A scope that is not a bounded scope list counts as unnamed.
+            return match.Success ? ValidScope(match.Groups[1].Value) ?? "" : "";
         }
         return null;
     }
+
+    /// <summary>The longest scope Harness keeps (the API's and the web's bound for <c>oauth.stepUpScope</c>).</summary>
+    internal const int MaximumScopeLength = 4096;
+
+    /// <summary>A server-named scope as RFC 6749 §3.3 defines it (space-separated tokens of %x21 / %x23-5B / %x5D-7E), bounded; otherwise null.</summary>
+    internal static string? ValidScope(string? scope) =>
+        scope is { Length: > 0 and <= MaximumScopeLength }
+        && System.Text.RegularExpressions.Regex.IsMatch(scope, @"\A[\x21\x23-\x5B\x5D-\x7E]+(?: [\x21\x23-\x5B\x5D-\x7E]+)*\z")
+            ? scope : null;
+
+    // The SDK sends every request of a connection through this client: MCP messages to the endpoints
+    // the server names (a legacy SSE server's endpoint event may name any URL) and OAuth discovery and
+    // token requests to the authorization server. Only the server's own origin may receive its bearer
+    // token or static headers; OAuth client authentication (Basic) at the authorization server is unaffected.
+    private sealed class CredentialOriginHandler(Uri server, IReadOnlyCollection<string> credentialHeaders, HttpMessageHandler inner)
+        : DelegatingHandler(inner)
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            if (request.RequestUri is { } target && !SameOrigin(server, target)
+                && (string.Equals(request.Headers.Authorization?.Scheme, "Bearer", StringComparison.OrdinalIgnoreCase)
+                    || credentialHeaders.Any(request.Headers.Contains)))
+                throw new RefusedException($"The MCP server directed a request with its credentials to another origin ({target.Scheme}://{target.Authority}); Harness sends credentials only to the server's own origin.");
+            return base.SendAsync(request, token);
+        }
+    }
+
+    private static bool SameOrigin(Uri left, Uri right) =>
+        string.Equals(left.Scheme, right.Scheme, StringComparison.OrdinalIgnoreCase)
+        && string.Equals(left.IdnHost, right.IdnHost, StringComparison.OrdinalIgnoreCase) && left.Port == right.Port;
 
     /// <summary>A refused redirect or response; the message names the reason, never credentials.</summary>
     internal sealed class RefusedException(string message) : HttpRequestException(message);
@@ -149,10 +184,6 @@ internal static class McpHttp
                 if (!ReferenceEquals(current, request)) current.Dispose();
             }
         }
-
-        private static bool SameOrigin(Uri left, Uri right) =>
-            string.Equals(left.Scheme, right.Scheme, StringComparison.OrdinalIgnoreCase)
-            && string.Equals(left.IdnHost, right.IdnHost, StringComparison.OrdinalIgnoreCase) && left.Port == right.Port;
     }
 
     private sealed class BoundedResponseHandler(HttpMessageHandler inner) : DelegatingHandler(inner)

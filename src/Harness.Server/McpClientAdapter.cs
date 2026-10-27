@@ -164,7 +164,8 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
     public async Task<IMcpSession> ConnectAsync(McpConnectRequest request, CancellationToken token)
     {
         var timeout = TimeSpan.FromSeconds(request.Server.ConnectTimeoutSeconds);
-        var http = McpHttp.Create(request.Server.AllowPrivateNetwork, timeout, policy);
+        var http = McpHttp.Create(request.Server.AllowPrivateNetwork, timeout, policy, request.Server.Url,
+            request.Credential?.Headers.Keys.ToArray() ?? []);
         try
         {
             var transport = new HttpClientTransport(TransportOptions(request, timeout), http, NullLoggerFactory.Instance);
@@ -316,8 +317,13 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
 
         public string? ProtocolVersion => Client.NegotiatedProtocolVersion;
 
+        // Third-party text kept for display (the API shows at most 256 characters of each), so it is stored
+        // bounded and persistable.
         public JsonElement? ServerInfo => Client.ServerInfo is { } info
-            ? JsonSerializer.SerializeToElement(new { name = info.Name, version = info.Version, title = info.Title }) : null;
+            ? JsonSerializer.SerializeToElement(new { name = Info(info.Name), version = Info(info.Version), title = info.Title is null ? null : Info(info.Title) })
+            : null;
+
+        private static string Info(string? text) => TextBounds.Ellipsize(TextBounds.Repair(text ?? ""), 256);
 
         public string? Instructions => Client.ServerInstructions;
 
@@ -352,14 +358,51 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
             });
         }
 
+        // The tools the SDK knows for x-mcp-header mirroring on calls, as of the last listing (one listing at a time).
+        private readonly SemaphoreSlim listing = new(1, 1);
+        private HashSet<string> known = new(StringComparer.Ordinal);
+
+        // The SDK's listing follows cursors without a bound, so the pages are read here: at most one tool
+        // more than Harness records (the store reports the cut), over at most as many pages (an honest
+        // listing has a tool per page; a server that pages without end is cut, and the connect timeout
+        // bounds the time). Each listed tool is registered with the SDK as its own listing would
+        // (AddKnownTools runs the same x-mcp-header validation, and a tool it rejects is left out), and
+        // tools no longer listed are forgotten.
         public async Task<IReadOnlyList<McpAdvertisedTool>> ListToolsAsync(CancellationToken token)
         {
-            var tools = await Client.ListToolsAsync(cancellationToken: token);
-            return tools.Select(tool => tool.ProtocolTool).Select(tool => new McpAdvertisedTool(tool.Name, tool.Title,
+            const int maximum = McpStore.MaxToolsPerServer + 1;
+            await listing.WaitAsync(token);
+            try { return Advertised(await ListAsync(maximum, token)); }
+            finally { listing.Release(); }
+        }
+
+        private async Task<List<Tool>> ListAsync(int maximum, CancellationToken token)
+        {
+            var tools = new List<Tool>();
+            string? cursor = null;
+            for (var page = 0; page < maximum && tools.Count < maximum; page++)
+            {
+                var result = await Client.ListToolsAsync(new ListToolsRequestParams { Cursor = cursor }, token);
+                foreach (var tool in result.Tools.Take(maximum - tools.Count))
+                {
+                    try { Client.AddKnownTools([tool]); }
+                    catch (ArgumentException) { continue; }
+                    tools.Add(tool);
+                }
+                if (result.NextCursor is null || result.NextCursor == cursor) break;
+                cursor = result.NextCursor;
+            }
+            var listed = tools.Select(tool => tool.Name).ToHashSet(StringComparer.Ordinal);
+            Client.RemoveKnownTools(known.Where(name => !listed.Contains(name)).ToArray());
+            known = listed;
+            return tools;
+        }
+
+        private static McpAdvertisedTool[] Advertised(List<Tool> tools) =>
+            tools.Select(tool => new McpAdvertisedTool(tool.Name, tool.Title,
                 tool.Description, tool.InputSchema, tool.OutputSchema,
                 tool.Annotations is null ? null : JsonSerializer.SerializeToElement(tool.Annotations, McpJsonUtilities.DefaultOptions)))
                 .ToArray();
-        }
 
         // Sent through the client's request path (MRTR retries and x-mcp-header mirroring stay the
         // SDK's) with a Harness request ID, so a cancelled call on a legacy session can be named in

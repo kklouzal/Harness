@@ -376,7 +376,8 @@ internal static class McpEndpoints
             offerPrompts = server.OfferPrompts,
             capabilities = CapabilitiesJson(server.Capabilities),
             promptCount = server.PromptCount,
-            resources = server.ResourceCounts is { } counts
+            // Counts describe only an advertised resources capability (they are recorded just before it on a first connect).
+            resources = server.ResourceCounts is { } counts && server.Capabilities?.Resources == true
                 ? new { count = counts.Resources, templateCount = counts.Templates, complete = counts.Complete } : null,
             oauth = server.Config.AuthKind == McpAuthKinds.OAuth ? OAuthJson(server, connections, oauth, redirect) : null,
             revision = server.Config.Revision,

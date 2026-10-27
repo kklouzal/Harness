@@ -410,12 +410,14 @@ internal sealed class ChannelMcpElicitationCardWorker(
 
     internal async Task ReconcileOnceAsync(CancellationToken token)
     {
-        var cards = await ReadAsync(token);
+        // Cards waiting for their retry are left out of the batch, so they never crowd out newer cards.
+        var now = timeProvider.GetUtcNow();
+        var cards = await ReadAsync(_retryAt.Where(entry => entry.Value > now).Select(entry => entry.Key).ToArray(), token);
         var current = cards.Select(card => card.Id).ToHashSet();
-        foreach (var stale in _retryAt.Keys.Where(id => !current.Contains(id)).ToArray()) _retryAt.Remove(stale);
+        foreach (var stale in _retryAt.Where(entry => entry.Value <= now && !current.Contains(entry.Key)).Select(entry => entry.Key).ToArray())
+            _retryAt.Remove(stale);
         foreach (var card in cards)
         {
-            if (_retryAt.TryGetValue(card.Id, out var retryAt) && retryAt > timeProvider.GetUtcNow()) continue;
             if (card.Retirement is null)
             {
                 await SettleAsync(card.Id, "The channel reported no message id for the card.", token);
@@ -469,7 +471,7 @@ internal sealed class ChannelMcpElicitationCardWorker(
         return detail is null ? label : $"{label}: {detail}";
     }
 
-    private async Task<IReadOnlyList<Card>> ReadAsync(CancellationToken token)
+    private async Task<IReadOnlyList<Card>> ReadAsync(Guid[] waiting, CancellationToken token)
     {
         // A pending request past its expiry can no longer be answered (an answer requires
         // expires_at in the future), so its card is retired as expired.
@@ -487,10 +489,12 @@ internal sealed class ChannelMcpElicitationCardWorker(
               AND o.presentation->>'kind'='question'
               AND (e.id IS NULL OR e.status<>'pending' OR e.expires_at <= clock_timestamp())
               AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
+              AND NOT (o.id = ANY(@waiting))
             ORDER BY o.created_at, o.id
             LIMIT @limit;
             """, connection);
         command.Parameters.AddWithValue("limit", BatchSize);
+        command.Parameters.AddWithValue("waiting", waiting);
         await using var reader = await command.ExecuteReaderAsync(token);
         var cards = new List<Card>();
         while (await reader.ReadAsync(token))

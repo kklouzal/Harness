@@ -141,6 +141,9 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
     private McpOAuthRefreshGates.Lease? lease;
     private byte[]? leaseVersion;
 
+    /// <summary>The credential values this cache last read or stored (redacted from diagnostics).</summary>
+    internal IEnumerable<string> Secrets() => Volatile.Read(ref current)?.Credential.Secrets() ?? [];
+
     internal static bool Expired(McpOAuthTokens tokens, DateTimeOffset now) =>
         tokens.ExpiresIn is { } seconds && now >= tokens.ObtainedAt.AddSeconds(seconds);
 

@@ -18,6 +18,8 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
     internal const int MaxCompletionValues = 100;
     internal const int MaxCompletionValueLength = 1_000;
     internal const int MaxUriLength = 2_048;
+    // A size beyond 2^53 - 1 has no exact JSON number in the browser; it is reported as unknown.
+    internal const long MaxExactSize = (1L << 53) - 1;
 
     internal sealed record ResourceItem(string Uri, string Name, string? Title, string? Description, string? MimeType, long? Size);
 
@@ -201,7 +203,7 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
     internal static ResourceItem? Resource(McpResource resource) =>
         McpText.IsName(resource.Uri, MaxUriLength) && McpText.IsName(resource.Name, 256)
             ? new(resource.Uri, resource.Name, Optional(resource.Title, 200), Optional(resource.Description, 2_000),
-                Optional(resource.MimeType, 200), resource.Size is >= 0 ? resource.Size : null)
+                Optional(resource.MimeType, 200), resource.Size is >= 0 and <= MaxExactSize ? resource.Size : null)
             : null;
 
     internal static TemplateItem? Template(McpResourceTemplate template)

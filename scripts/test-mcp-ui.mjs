@@ -440,6 +440,12 @@ async function route(state, request) {
   return null
 }
 
+/** A code-split dialog (the MCP panel, the resource picker) shows a loading frame until its module arrives. */
+async function loaded(dialog) {
+  await dialog.waitFor()
+  await dialog.getByText(/^Loading MCP (tools|resources)…$/).waitFor({ state: 'detached' })
+}
+
 async function check(name, action) {
   try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: (error.stack ?? String(error)).split('\n').slice(0, 6).join(' | ') }) }
 }
@@ -729,7 +735,7 @@ try {
     await check('the panel lists every server with status, per-server totals and a running total', async () => {
       const reads = state.requests.filter(item => item.path === `/api/conversations/${chat}/mcp`).length
       await control.click()
-      await dialog.waitFor()
+      await loaded(dialog)
       assert.ok(state.requests.filter(item => item.path === `/api/conversations/${chat}/mcp`).length > reads, 'opening re-reads the selection')
       const servers = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li')
       assert.equal(await servers.count(), 2)
@@ -783,7 +789,7 @@ try {
     await check('keyboard: the control opens with Enter, the switch toggles with Space and Escape closes without saving', async () => {
       await control.focus()
       await page.keyboard.press('Enter')
-      await dialog.waitFor()
+      await loaded(dialog)
       const docsSwitch = dialog.getByRole('switch', { name: 'docs' })
       await docsSwitch.focus()
       await page.keyboard.press('Space')
@@ -797,7 +803,7 @@ try {
     await check('a refusal while a turn was queued keeps the choices and explains the lock', async () => {
       state.refuseSelection = true
       await control.click()
-      await dialog.waitFor()
+      await loaded(dialog)
       await dialog.getByRole('switch', { name: 'docs' }).uncheck()
       await dialog.getByRole('button', { name: 'Save' }).click()
       await dialog.getByRole('alert').getByText(/change MCP tools when it is idle\. Conversation selection is locked while queued or running work exists\. Your choices are kept/).waitFor()
@@ -988,7 +994,7 @@ try {
     })
     await check('Sign in in the panel reads the server’s revision, opens the authorization page and waits for the result', async () => {
       await control.click()
-      await dialog.waitFor()
+      await loaded(dialog)
       const row = dialog.getByRole('list', { name: 'MCP servers' }).locator(':scope > li').filter({ hasText: 'linear' })
       await row.getByText('Sign-in required: Sign in to use this server’s tools.').waitFor()
       await row.locator('.status-chip', { hasText: 'Sign-in required' }).waitFor()
@@ -1212,7 +1218,7 @@ try {
         await shot(`phone-${width}-chat-header`)
         await control.click()
         const dialog = page.getByRole('dialog', { name: 'MCP tools' })
-        await dialog.waitFor()
+        await loaded(dialog)
         await dialog.getByRole('button', { name: 'Show github tools' }).click()
         const box = await dialog.boundingBox()
         assert.deepEqual([Math.round(box.width), Math.round(box.height)], [width, 844])
@@ -1272,7 +1278,7 @@ try {
     await check('forced colors: the panel has a system border and its server cards stay outlined', async () => {
       await chatPage.page.locator('.conversation-mcp-button').click()
       const dialog = chatPage.page.getByRole('dialog', { name: 'MCP tools' })
-      await dialog.waitFor()
+      await loaded(dialog)
       const canvasText = await chatPage.page.evaluate(() => { const probe = document.createElement('span'); probe.style.color = 'CanvasText'; document.body.append(probe); const value = getComputedStyle(probe).color; probe.remove(); return value })
       assert.equal(await dialog.locator('.mcp-panel-server').first().evaluate(element => getComputedStyle(element).borderTopColor), canvasText)
       await chatPage.shot('desktop-forced-colors-panel')
@@ -1446,7 +1452,7 @@ try {
     await check('M3 chat: the resource picker lists resources and templates page by page', async () => {
       assert.equal(await attach.isDisabled(), false)
       await attach.click()
-      await dialog.waitFor()
+      await loaded(dialog)
       const resources = dialog.getByRole('list', { name: 'github resources' })
       const templates = dialog.getByRole('list', { name: 'github resource templates' })
       await resources.waitFor()

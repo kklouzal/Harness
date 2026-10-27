@@ -22,7 +22,7 @@ import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
 import { isSubagentTool } from './subagents.ts'
 import { mcpProgressText, type McpToolProgress } from './mcp.ts'
 import { useMcpToolProgress } from './mcpLiveActivity.ts'
-import { McpToolElicitations } from './McpElicitationCard.tsx'
+import { McpToolElicitations } from './McpElicitations.tsx'
 
 const noSubscription = () => () => {}
 

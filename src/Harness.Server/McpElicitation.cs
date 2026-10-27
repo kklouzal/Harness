@@ -284,7 +284,7 @@ internal static partial class McpElicitationForm
         }
     }
 
-    // The format rules are exact grammars that web/src/mcp.ts implements identically (no
+    // The format rules are exact grammars that web/src/mcpElicitationAnswers.ts implements identically (no
     // platform parser): whitespace is one explicit set, digits are ASCII, and \z ends the text
     // (.NET's $ would also match before a final newline).
     private const string Space = @"\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
@@ -466,17 +466,28 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             if (System.Text.Encoding.UTF8.GetByteCount(McpElicitationForm.ToJson(fields).ToJsonString()) > McpElicitationForm.MaxSerializedBytes)
                 return (McpElicitationResponse.Decline, Result("declined", "The form is too large to show."));
         }
-        await using var connection = await store.OpenAsync(token);
-        if (await UnattendedAsync(connection, context, token))
-            return (McpElicitationResponse.Decline, Result("declined", "Nobody attends this run (a scheduled run or a subagent), so the request was declined."));
         var id = Guid.NewGuid();
-        await using (var insert = new NpgsqlCommand("""
-            INSERT INTO mcp_elicitations(id, owner_user_id, conversation_id, run_id, tool_execution_id, server_id, tool_name, mode,
-                message, fields, url, expires_at)
-            SELECT @id, @owner, @conversation, @run, @execution, @server, @tool, @mode, @message, @fields, @url, clock_timestamp() + @timeout
-            WHERE (SELECT count(*) FROM mcp_elicitations WHERE conversation_id=@conversation AND status='pending') < @limit
-            """, connection))
+        // The connection is held only to record the request, not while it waits for the owner.
+        await using (var connection = await store.OpenAsync(token))
         {
+            if (await UnattendedAsync(connection, context, token))
+                return (McpElicitationResponse.Decline, Result("declined", "Nobody attends this run (a scheduled run or a subagent), so the request was declined."));
+            // Inserts of one conversation are serialized, so the limit holds under concurrent calls; a
+            // request past its expiry no longer counts (closing it is best effort).
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await using (var fence = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended('mcp-elicitation:' || @conversation::text, 0))",
+                connection, transaction))
+            {
+                fence.Parameters.AddWithValue("conversation", context.ConversationId);
+                await fence.ExecuteNonQueryAsync(token);
+            }
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO mcp_elicitations(id, owner_user_id, conversation_id, run_id, tool_execution_id, server_id, tool_name, mode,
+                    message, fields, url, expires_at)
+                SELECT @id, @owner, @conversation, @run, @execution, @server, @tool, @mode, @message, @fields, @url, clock_timestamp() + @timeout
+                WHERE (SELECT count(*) FROM mcp_elicitations WHERE conversation_id=@conversation AND status='pending'
+                    AND expires_at > clock_timestamp()) < @limit
+                """, connection, transaction);
             insert.Parameters.AddWithValue("id", id);
             insert.Parameters.AddWithValue("owner", context.OwnerUserId);
             insert.Parameters.AddWithValue("conversation", context.ConversationId);
@@ -490,7 +501,9 @@ internal sealed class McpElicitationService(IConfiguration configuration, McpSto
             insert.Parameters.Add("url", NpgsqlDbType.Text).Value = url is null ? DBNull.Value : request.Url!;
             insert.Parameters.AddWithValue("timeout", Timeout);
             insert.Parameters.AddWithValue("limit", MaxPendingPerConversation);
-            if (await insert.ExecuteNonQueryAsync(token) == 0)
+            var inserted = await insert.ExecuteNonQueryAsync(token);
+            await transaction.CommitAsync(token);
+            if (inserted == 0)
                 return (McpElicitationResponse.Decline, Result("declined", $"This conversation already has {MaxPendingPerConversation} pending requests."));
         }
         var waiter = new Waiter(context);

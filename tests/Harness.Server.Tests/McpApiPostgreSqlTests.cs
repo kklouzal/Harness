@@ -1,7 +1,11 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Http;
+using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
 using static Harness.Server.Tests.McpTestServices;
@@ -307,6 +311,148 @@ public sealed class McpApiPostgreSqlTests
                 new { name = "mcp", arguments = "off ref", requestId = Guid.NewGuid().ToString() }), HttpStatusCode.OK);
             Assert.Equal("mcp_conversation_busy", refused.GetProperty("disposition").GetString());
             Assert.Equal((true, true, true), Enabled(await SelectionAsync(existing.Id)));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task StalledListingsAndStaleConfigurationsNeitherHoldNorLeakAConnection()
+    {
+        var (owner, connectionString) = await OwnerAsync("stale");
+        var stall = 0;
+        var closed = new ConcurrentQueue<string>();
+        await using var reference = await McpReferenceServer.StartAsync(McpEra.November2025, configure: app => app.Use(async (context, next) =>
+        {
+            // The SDK ends a 2025-11-25 session with DELETE when the connection is disposed.
+            if (HttpMethods.IsDelete(context.Request.Method)) closed.Enqueue(context.Request.Headers["Mcp-Session-Id"].ToString());
+            if (Volatile.Read(ref stall) == 1 && HttpMethods.IsPost(context.Request.Method))
+            {
+                context.Request.EnableBuffering();
+                using var reader = new StreamReader(context.Request.Body, leaveOpen: true);
+                var body = await reader.ReadToEndAsync(context.RequestAborted);
+                context.Request.Body.Position = 0;
+                if (body.Contains("\"tools/list\"", StringComparison.Ordinal))
+                {
+                    try { await Task.Delay(TimeSpan.FromSeconds(60), context.RequestAborted); }
+                    catch (OperationCanceledException) { return; }
+                }
+            }
+            await next(context);
+        }));
+        reference.Tools = [McpReferenceServer.Tool("one")];
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await using var factory = ApiFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var created = await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", new
+            {
+                name = "stale",
+                url = reference.Url.AbsoluteUri,
+                allowPrivateNetwork = true,
+                connectTimeoutSeconds = 2
+            }), HttpStatusCode.Created);
+            var id = created.GetProperty("id").GetGuid();
+            var store = factory.Services.GetRequiredService<McpStore>();
+            var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+            var first = (await store.GetConfigAsync(owner.Id, id, token))!;
+
+            // A server that answers initialize and then stalls its listing fails within the connect
+            // timeout, and the connection it opened is closed.
+            Volatile.Write(ref stall, 1);
+            var started = System.Diagnostics.Stopwatch.StartNew();
+            var stalled = await Assert.ThrowsAsync<McpException>(() => connections.ReconnectAsync(first, token));
+            Assert.True(started.Elapsed < TimeSpan.FromSeconds(30), $"the listing held the connection for {started.Elapsed}");
+            Assert.Contains("within 2 s", stalled.Message, StringComparison.Ordinal);
+            await TestWait.UntilAsync(() => !closed.IsEmpty);
+            Volatile.Write(ref stall, 0);
+
+            await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}", new
+            {
+                expectedRevision = 1,
+                url = reference.Url.AbsoluteUri,
+                allowPrivateNetwork = true,
+                connectTimeoutSeconds = 2,
+                callTimeoutSeconds = 30,
+                credential = new { action = "keep" }
+            }), HttpStatusCode.OK);
+            var second = (await store.GetConfigAsync(owner.Id, id, token))!;
+            Assert.Equal(2, second.Revision);
+            int Initializations() => reference.Methods.Count(method => method == "initialize");
+            var before = Initializations();
+            // A configuration read before the change is refused before anything is sent: its
+            // credential and URL may no longer belong together.
+            Assert.Equal("revision_conflict", (await Assert.ThrowsAsync<McpException>(() => connections.ReconnectAsync(first, token))).Code);
+            Assert.Equal(before, Initializations());
+            await connections.RefreshAsync(second, token);
+            var connected = Initializations();
+            // Nor does it replace the newer connection, which keeps serving.
+            Assert.Equal("revision_conflict", (await Assert.ThrowsAsync<McpException>(() => connections.RefreshAsync(first, token))).Code);
+            await connections.RefreshAsync(second, token);
+            Assert.Equal(connected, Initializations());
+            Assert.Equal("connected", (await JsonAsync(await client.GetAsync($"/api/mcp/servers/{id}"), HttpStatusCode.OK)).GetProperty("status").GetString());
+
+            // A definition PostgreSQL cannot store (a NUL character) is skipped with a diagnostic; the
+            // rest of the listing is recorded.
+            reference.Tools = [McpReferenceServer.Tool("one"), McpReferenceServer.Tool("nul", description: "Reads\0.")];
+            var outcome = await connections.RefreshAsync(second, token);
+            Assert.Contains(outcome.Diagnostics, diagnostic => diagnostic.Contains("'nul'", StringComparison.Ordinal)
+                && diagnostic.Contains("NUL", StringComparison.Ordinal));
+            var tools = await JsonAsync(await client.GetAsync($"/api/mcp/servers/{id}/tools"), HttpStatusCode.OK);
+            foreach (var tool in tools.GetProperty("tools").EnumerateArray()) McpWireContract.Tool(tool);
+            Assert.Equal(["one"], tools.GetProperty("tools").EnumerateArray().Select(tool => tool.GetProperty("name").GetString()));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task FailedConnectsBackOffAndFiveInTenMinutesPauseTheServerUntilReconnected()
+    {
+        var (owner, connectionString) = await OwnerAsync("backoff");
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var store = new McpStore(PostgresTestSupport.Configuration(connectionString, "unused", "unused"),
+                new CredentialProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+            var clock = new ManualLanguageClock(DateTimeOffset.UtcNow);
+            var connections = new McpConnectionManager(store, new McpSdkClientFactory(McpHttp.AddressPolicy.Production), clock,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<McpConnectionManager>.Instance,
+                new McpOAuthSettings(Configuration()), new McpOAuthRefreshGates());
+            // Nothing listens on the discard port: every attempt is a quick connection failure.
+            var row = await store.CreateServerAsync(owner.Id, new("down", "http://127.0.0.1:9/mcp", null, null, true, false, false,
+                null, null, null, null), token);
+            var server = row.Config;
+            async Task<McpException> RefreshAsync() => await Assert.ThrowsAsync<McpException>(() => connections.RefreshAsync(server, token));
+
+            Assert.Equal("connect_failed", (await RefreshAsync()).Code);
+            // Within the backoff nothing is attempted.
+            Assert.Contains("next connection attempt is in 1 s", (await RefreshAsync()).Message, StringComparison.Ordinal);
+            foreach (var wait in new[] { 1, 2, 4 })
+            {
+                clock.Advance(TimeSpan.FromSeconds(wait));
+                Assert.Equal("connect_failed", (await RefreshAsync()).Code);
+                Assert.Contains($"next connection attempt is in {wait * 2} s", (await RefreshAsync()).Message, StringComparison.Ordinal);
+            }
+            clock.Advance(TimeSpan.FromSeconds(8));
+            await RefreshAsync();
+            // The fifth failure within ten minutes pauses the server: no attempt until it is reconnected.
+            clock.Advance(TimeSpan.FromHours(1));
+            var paused = await RefreshAsync();
+            Assert.Equal("server_failed", paused.Code);
+            Assert.Contains("/mcp reconnect down", paused.Message, StringComparison.Ordinal);
+            Assert.Equal(McpStatus.Failed, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
+            // Reconnect clears the pause and tries again at once.
+            Assert.Equal("connect_failed", (await Assert.ThrowsAsync<McpException>(() => connections.ReconnectAsync(server, token))).Code);
+            Assert.Equal(McpStatus.Error, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
+
+            // Failures older than ten minutes no longer count toward the pause.
+            clock.Advance(TimeSpan.FromMinutes(11));
+            foreach (var wait in new[] { 0, 2, 4, 8 })
+            {
+                clock.Advance(TimeSpan.FromSeconds(wait));
+                Assert.Equal("connect_failed", (await RefreshAsync()).Code);
+            }
+            Assert.Equal(McpStatus.Error, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
