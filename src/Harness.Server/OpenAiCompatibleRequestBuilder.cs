@@ -458,9 +458,8 @@ internal static class OpenAiChatMessageTranslator
             {
                 id = call.CallId,
                 type = "function",
-                // Arguments are JSON; the inserted character only ever lands inside
-                // a JSON string, since '<' cannot occur outside one.
-                function = new { name = call.Name, arguments = GemmaControlTokens.Neutralize(call.ArgumentsJson) }
+                // The server decodes these before templating, so escaped tokens count.
+                function = new { name = call.Name, arguments = GemmaControlTokens.NeutralizeJson(call.ArgumentsJson) }
             }).ToArray();
         }
         return result;

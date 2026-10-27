@@ -1,4 +1,5 @@
 using System.Text;
+using System.Text.Json;
 
 // Gemma 4 control-token text. Some fine-tunes write these tokens as plain
 // content (wrong or empty channel names, unclosed channels), and a server that
@@ -63,6 +64,55 @@ internal static class GemmaControlTokens
         return result is null ? text : result.Append(text, copied, text.Length - copied).ToString();
     }
 
+    // B1 for tool-call arguments. Template-applying servers decode the JSON before
+    // rendering it, so a token spelled with JSON escapes ("<|turn>") would
+    // decode to live control-token text. The literal pass covers every unescaped
+    // string (a '<' in valid JSON is always inside one); a string literal with an
+    // escape whose decoded value still holds a token is re-encoded, neutralized.
+    // Every other character is kept, so this is idempotent and returns unchanged
+    // text as the same instance. Text the server cannot parse is rendered raw,
+    // where the literal pass already applies.
+    internal static string NeutralizeJson(string json)
+    {
+        var text = Neutralize(json);
+        if (!text.Contains('\\')) return text;
+        StringBuilder? result = null;
+        var copied = 0;
+        for (var start = text.IndexOf('"'); start >= 0; start = text.IndexOf('"', start + 1))
+        {
+            var end = start + 1;
+            var escaped = false;
+            for (; end < text.Length && text[end] != '"'; end++)
+                if (text[end] == '\\')
+                {
+                    escaped = true;
+                    end++;
+                }
+            if (end >= text.Length) break;
+            if (escaped && Decode(text.AsSpan(start, end + 1 - start)) is { } value
+                && Neutralize(value) is var neutral && !ReferenceEquals(neutral, value))
+            {
+                result ??= new StringBuilder(text.Length + 8);
+                result.Append(text, copied, start - copied).Append(ModelInputJson.Serialize(neutral));
+                copied = end + 1;
+            }
+            start = end;
+        }
+        return result is null ? text : result.Append(text, copied, text.Length - copied).ToString();
+
+        static string? Decode(ReadOnlySpan<char> literal)
+        {
+            try
+            {
+                return JsonSerializer.Deserialize<string>(literal);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+    }
+
     // A cheap prefilter: text without these sequences cannot contain any token
     // or a "</think>" line, so every normalization rule leaves it unchanged.
     internal static bool MayContainMarkup(string text) =>
@@ -94,10 +144,13 @@ internal static class GemmaControlTokens
 // start of the reply, its leading blank lines are dropped. Provider reasoning
 // passes through unchanged.
 //
-// Streaming holds back only what could still become a marker: a suffix that is
-// a prefix of a token, an open channel's name line (at most 33 characters) and
-// a partial "<channel|>" inside a channel. Everything else is published as it
-// arrives, one coalesced delta per kind for each provider delta.
+// Streaming holds back only what could still become a marker or be dropped: a
+// suffix that is a prefix of a token, an open channel's name line (at most 33
+// characters), a partial "<channel|>" inside a channel, and whitespace that may
+// still be trimmed (a channel's leading whitespace, and spaces on a leading line
+// after a removal at the start). The raw content limit bounds all of it.
+// Everything else is published as it arrives, one coalesced delta per kind for
+// each provider delta.
 internal sealed class ReasoningMarkupNormalizer
 {
     internal const string ThinkEnd = "</think>";
@@ -115,7 +168,6 @@ internal sealed class ReasoningMarkupNormalizer
     private readonly StringBuilder content = new();
     private readonly StringBuilder reasoning = new();
     private int reasoningBytes;
-    private bool receivedOutput;
 
     // Content: partial tokens awaiting their next surviving character.
     private readonly StringBuilder pending = new();
@@ -148,7 +200,7 @@ internal sealed class ReasoningMarkupNormalizer
     }
 
     // Raw content or reasoning text has been received (before normalization).
-    internal bool ReceivedOutput => receivedOutput;
+    internal bool ReceivedOutput { get; private set; }
 
     // Whole-text normalization, used for non-streaming replies (reasoningPresent:
     // the provider sent reasoning) and for replayed assistant history.
@@ -173,7 +225,7 @@ internal sealed class ReasoningMarkupNormalizer
     {
         ThrowIfCompleted();
         if (value.Length == 0) return;
-        receivedOutput = true;
+        ReceivedOutput = true;
         Begin(emissions);
         var bytes = Encoding.UTF8.GetByteCount(value);
         if (bytes > maxReasoningBytes - reasoningBytes) throw reasoningLimitExceeded();
@@ -187,7 +239,7 @@ internal sealed class ReasoningMarkupNormalizer
     {
         ThrowIfCompleted();
         if (value.Length == 0) return;
-        receivedOutput = true;
+        ReceivedOutput = true;
         Begin(emissions);
         foreach (var character in value)
         {
@@ -522,8 +574,7 @@ internal sealed class ReasoningMarkupNormalizer
             {
                 if (line.Trim().SequenceEqual(ThinkEnd))
                 {
-                    if (found >= 0) return false;
-                    if (openerSeen) return false;
+                    if (found >= 0 || openerSeen) return false;
                     found = lineStart;
                     foundNext = newline < 0 ? text.Length : newline + 1;
                 }
