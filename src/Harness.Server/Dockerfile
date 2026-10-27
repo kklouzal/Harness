@@ -164,13 +164,13 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS language-tools
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 COPY --chmod=0755 scripts/fetch-pinned-archive /usr/local/bin/harness-fetch-pinned-archive
-ARG RUST_VERSION=1.99.0
-ARG RUST_RELEASE_DATE=2026-10-01
-ARG RUST_ARCHIVE_BYTES=210462232
-ARG RUST_SHA256=891c6366d7100feda0bca4c03ce63f3c9ac827cbebbc283e7433061d42c6a376
-ARG GO_VERSION=1.27.2
-ARG GO_ARCHIVE_BYTES=70590635
-ARG GO_SHA256=ecbadb99091a3f46e31f5f934b068b1864eafa7995211b39eaddf76996045fe5
+ARG RUST_VERSION=1.99.1
+ARG RUST_RELEASE_DATE=2026-10-15
+ARG RUST_ARCHIVE_BYTES=210515736
+ARG RUST_SHA256=231fcae47ee950621374725b5fc3b5441d2fbda2955ac45dd7dc816d8876cfe7
+ARG GO_VERSION=1.27.3
+ARG GO_ARCHIVE_BYTES=70588678
+ARG GO_SHA256=65efbc80fdc1fa2cd2631cad5b481777a68e8725f34e89f50fc6ac714e379b40
 RUN --mount=type=cache,id=harness-language-archives,target=/var/cache/harness-language-archives,sharing=locked \
     apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs && apt-get install -y --no-install-recommends ca-certificates curl xz-utils \
