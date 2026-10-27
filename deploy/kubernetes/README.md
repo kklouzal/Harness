@@ -39,7 +39,7 @@ the real idle/exclusive native fence and completes only after qualified
 retirement, or reports unavailable/quarantine. Never run a competing app-server
 against that credential volume for diagnosis.
 
-The server also contains the unmodified official Claude Code CLI `2.1.296`, checked
+The server also contains the unmodified official Claude Code CLI `2.1.311`, checked
 against pinned archive and binary SHA-256 hashes during the image build. Its native
 account and session state uses the dedicated `harness-claude-home` Retain PV/PVC at
 `/srv/harness/claude`, mounted at `/var/lib/harness/claude` only in the server and

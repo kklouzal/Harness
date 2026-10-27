@@ -15,7 +15,7 @@ internal static class ClaudeCodeProtocol
 
     internal static ClaudeCodeCatalog Catalog(JsonElement value)
     {
-        if (String(value, "claude_code_version", 100) != "2.1.296"
+        if (String(value, "claude_code_version", 100) != ClaudeCodeSettings.NativeVersion
             || !value.TryGetProperty("models", out var models) || models.ValueKind != JsonValueKind.Array
             || models.GetArrayLength() is 0 or > 1000)
             throw Failure("invalid native model catalog");

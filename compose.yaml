@@ -66,7 +66,7 @@ services:
       Codex__RequiredVersion: codex-cli 0.164.0
       ClaudeCode__ExecutablePath: /usr/local/bin/claude
       ClaudeCode__HomePath: /var/lib/harness/claude
-      ClaudeCode__RequiredVersion: 2.1.296 (Claude Code)
+      ClaudeCode__RequiredVersion: 2.1.311 (Claude Code)
       Channels__Cloak__StatePath: /var/lib/harness/channels/cloak
       Channels__Cloak__NodeExecutablePath: /usr/local/bin/node
       Channels__Cloak__BridgeScriptPath: /app/CloakAdapter/bridge.mjs

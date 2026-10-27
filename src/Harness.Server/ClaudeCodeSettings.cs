@@ -5,7 +5,9 @@ internal sealed record ClaudeCodeSettings(string ExecutablePath, string HomePath
 {
     internal const string DefaultExecutablePath = "/usr/local/bin/claude";
     internal const string DefaultHomePath = "/var/lib/harness/claude";
-    internal const string DefaultRequiredVersion = "2.1.296 (Claude Code)";
+    // The image pins this exact official native release (Dockerfile claude-code stage).
+    internal const string NativeVersion = "2.1.311";
+    internal const string DefaultRequiredVersion = NativeVersion + " (Claude Code)";
     private const UnixFileMode PrivateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute;
 
     internal static ClaudeCodeSettings FromConfiguration(IConfiguration configuration) => new(

@@ -429,7 +429,7 @@ public sealed class ClaudeCodeRuntimeTests
         internal static Task<NativeFixture> CreateAsync()
         {
             var native = Environment.GetEnvironmentVariable("HARNESS_TEST_CLAUDE_NATIVE_PATH");
-            Assert.SkipWhen(string.IsNullOrEmpty(native), "Set HARNESS_TEST_CLAUDE_NATIVE_PATH to the pinned unmodified2.1.296 binary for isolated native-loopback tests.");
+            Assert.SkipWhen(string.IsNullOrEmpty(native), "Set HARNESS_TEST_CLAUDE_NATIVE_PATH to the pinned unmodified " + ClaudeCodeSettings.NativeVersion + " binary for isolated native-loopback tests.");
             Assert.True(Path.IsPathFullyQualified(native));
             return Task.FromResult(new NativeFixture(native!));
         }
