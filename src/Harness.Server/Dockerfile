@@ -38,9 +38,9 @@ RUN --mount=type=cache,id=harness-bash-parser-archives,target=/var/cache/harness
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 
-FROM node:24.21.0-bookworm-slim AS cloak-adapter
+FROM node:24.22.1-bookworm-slim AS cloak-adapter
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
-ARG NPM_VERSION=12.2.0
+ARG NPM_VERSION=12.2.1
 WORKDIR /cloak
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs \
@@ -60,7 +60,7 @@ COPY src/Harness.CloakAdapter/thread-recovery.mjs ./thread-recovery.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs ./media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs ./keystore.mjs
 
-FROM node:24.21.0-bookworm-slim AS cloak-supervisor
+FROM node:24.22.1-bookworm-slim AS cloak-supervisor
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 RUN apt-get -o APT::Update::Error-Mode=any update \
     && apt-get upgrade -y --with-new-pkgs \
@@ -71,9 +71,9 @@ COPY src/Harness.CloakAdapter/supervisor.c /tmp/harness-cloak-supervisor.c
 RUN gcc -O2 -Wall -Wextra -Werror -static -s \
     -o /usr/local/bin/harness-cloak-supervisor /tmp/harness-cloak-supervisor.c
 
-FROM node:24.21.0-bookworm-slim AS browser-tools
+FROM node:24.22.1-bookworm-slim AS browser-tools
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
-ARG NPM_VERSION=12.2.0
+ARG NPM_VERSION=12.2.1
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/harness-browser/browsers
 WORKDIR /opt/harness-browser
 RUN apt-get -o APT::Update::Error-Mode=any update \

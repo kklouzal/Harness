@@ -69,7 +69,7 @@ Start at the [documentation index](docs/README.md). The main references are:
 
 ## Build and verify
 
-The backend targets **.NET 10 LTS**. Install the **10.0.403 SDK** selected by `global.json`, use **Node.js 24 LTS / npm 12.2.0** and exact npm lockfiles, and retain the selected Microsoft Testing Platform runner. The images use .NET 10.0.14 servicing releases and Node.js 24.21.0. The execution-image toolchain is distinct from the host development toolchain.
+The backend targets **.NET 10 LTS**. Install the **10.0.403 SDK** selected by `global.json`, use **Node.js 24 LTS / npm 12.2.1** and exact npm lockfiles, and retain the selected Microsoft Testing Platform runner. The images use .NET 10.0.14 servicing releases and Node.js 24.22.1. The execution-image toolchain is distinct from the host development toolchain.
 
 ```bash
 dotnet restore Harness.slnx
