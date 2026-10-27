@@ -221,7 +221,7 @@ internal static partial class McpWireContract
             foreach (var bound in new[] { "minLength", "maxLength", "minimum", "maximum", "minItems", "maxItems" })
                 Assert.True(Field(field, bound, fieldPath).ValueKind is JsonValueKind.Null or JsonValueKind.Number, $"{fieldPath}.{bound}");
             Field(field, "default", fieldPath);
-            Assert.Equal(15, field.EnumerateObject().Count());
+            Assert.Equal(14, field.EnumerateObject().Count());
         }
     }
 

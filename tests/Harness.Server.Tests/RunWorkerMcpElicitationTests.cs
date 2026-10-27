@@ -237,6 +237,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     cancellationToken: token);
                 await Task.Delay(10, token);
             }
+            // Past the rate limit's interval, so the latest report is delivered while the call runs.
+            await Task.Delay(400, token);
             return new CallToolResult { Content = [new TextContentBlock { Text = "ok" }] };
         };
         var token = TestContext.Current.CancellationToken;
@@ -256,10 +258,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 broadcaster.PublishToolProgress(fixture.UserId, fixture.ConversationId, fixture.RunId, execution, progress);
             }), target, token);
             Assert.True(result.Success);
-            await TestWait.UntilAsync(() => { lock (reports) return reports.Count > 0 && reports[^1].Progress.Progress == 40; });
             lock (reports)
             {
-                // About 400 ms of notifications at most four per second: far fewer than 40.
+                // About 400 ms of notifications at most four per second, and the trailing latest one: far fewer than 40.
                 Assert.InRange(reports.Count, 2, 6);
                 Assert.All(reports.Zip(reports.Skip(1)), pair => Assert.True(pair.Second.At - pair.First.At >= TimeSpan.FromMilliseconds(200)));
                 var last = reports[^1].Progress;
