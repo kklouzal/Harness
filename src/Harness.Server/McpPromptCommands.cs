@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 /// <summary>An MCP prompt offered as a slash command (docs/mcp.md#prompts).</summary>
@@ -147,8 +148,8 @@ internal static class McpPromptRenderer
         var limit = CommandTemplateExpander.MaximumExpandedCharacters;
         if (fixedLength + text.Length > limit)
         {
-            var note = $"\n[MCP prompt cut: the server's prompt is {fixedLength + text.Length:N0} characters and a turn holds at most " +
-                $"{limit:N0}; the rest is left out.]\n";
+            var note = string.Create(CultureInfo.InvariantCulture,
+                $"\n[MCP prompt cut: the server's prompt is {fixedLength + text.Length:N0} characters and a turn holds at most {limit:N0}; the rest is left out.]\n");
             text = TextBounds.Truncate(text, Math.Max(0, limit - fixedLength - note.Length)) + note;
         }
         return new(header + open + "\n" + text + FrameClose, media);
@@ -165,11 +166,12 @@ internal static class McpPromptRenderer
             : mediaBytes + data.LongLength > AttachmentLimits.MaxTurnBytes ? "a turn carries at most 150 MiB"
             : null;
         if (refusal is not null)
-            return Neutralize($"[Not attached: the {what} ({mime}, {data.Length:N0} bytes), because {refusal}.]");
+            return Neutralize(string.Create(CultureInfo.InvariantCulture,
+                $"[Not attached: the {what} ({mime}, {data.Length:N0} bytes), because {refusal}.]"));
         var fileName = $"{commandName}-{index}{McpToolExecutor.Extension(item.MimeType, item.Type)}";
         media.Add(new(fileName, item.MimeType, data));
         mediaBytes += data.LongLength;
-        return Neutralize($"[Attached the {what} as {fileName} ({mime}, {data.Length:N0} bytes).]");
+        return Neutralize(string.Create(CultureInfo.InvariantCulture, $"[Attached the {what} as {fileName} ({mime}, {data.Length:N0} bytes).]"));
     }
 
     // Server text cannot close its message or the frame.

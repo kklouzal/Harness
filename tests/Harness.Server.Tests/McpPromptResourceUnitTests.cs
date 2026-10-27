@@ -176,7 +176,12 @@ public sealed class McpPromptResourceUnitTests
     {
         var values = new Dictionary<string, string>
         {
-            ["var"] = "value", ["hello"] = "Hello World!", ["path"] = "/foo/bar", ["x"] = "1024", ["y"] = "768", ["empty"] = ""
+            ["var"] = "value",
+            ["hello"] = "Hello World!",
+            ["path"] = "/foo/bar",
+            ["x"] = "1024",
+            ["y"] = "768",
+            ["empty"] = ""
         };
         Assert.Equal(expected, McpUriTemplate.Expand(template, values));
     }

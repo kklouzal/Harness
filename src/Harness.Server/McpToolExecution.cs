@@ -95,8 +95,11 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
                 listed = new JsonArray(page.Items.Take(McpResourceService.MaxPageItems).Select(McpResourceService.Template)
                     .OfType<McpResourceService.TemplateItem>().Select(item => (JsonNode)new JsonObject
                     {
-                        ["uri_template"] = item.UriTemplate, ["name"] = item.Name, ["title"] = item.Title,
-                        ["description"] = item.Description, ["mime_type"] = item.MimeType,
+                        ["uri_template"] = item.UriTemplate,
+                        ["name"] = item.Name,
+                        ["title"] = item.Title,
+                        ["description"] = item.Description,
+                        ["mime_type"] = item.MimeType,
                         ["variables"] = new JsonArray(item.Variables.Select(name => (JsonNode)JsonValue.Create(name)!).ToArray())
                     }).ToArray());
                 next = page.NextCursor;
@@ -108,8 +111,12 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
                 listed = new JsonArray(page.Items.Take(McpResourceService.MaxPageItems).Select(McpResourceService.Resource)
                     .OfType<McpResourceService.ResourceItem>().Select(item => (JsonNode)new JsonObject
                     {
-                        ["uri"] = item.Uri, ["name"] = item.Name, ["title"] = item.Title, ["description"] = item.Description,
-                        ["mime_type"] = item.MimeType, ["size"] = item.Size
+                        ["uri"] = item.Uri,
+                        ["name"] = item.Name,
+                        ["title"] = item.Title,
+                        ["description"] = item.Description,
+                        ["mime_type"] = item.MimeType,
+                        ["size"] = item.Size
                     }).ToArray());
                 next = page.NextCursor;
             }
@@ -357,6 +364,9 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
         "application/json" => ".json",
         "application/pdf" => ".pdf",
         "text/plain" => ".txt",
+        "text/markdown" => ".md",
+        "text/html" => ".html",
+        "text/csv" => ".csv",
         _ => type == "image" ? ".img" : type == "audio" ? ".audio" : ".bin"
     };
 }

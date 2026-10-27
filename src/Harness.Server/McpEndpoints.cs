@@ -101,13 +101,21 @@ internal static class McpEndpoints
                     serverId = page.ServerId,
                     resources = page.Resources.Select(item => new
                     {
-                        uri = item.Uri, name = item.Name, title = item.Title, description = item.Description,
-                        mimeType = item.MimeType, size = item.Size
+                        uri = item.Uri,
+                        name = item.Name,
+                        title = item.Title,
+                        description = item.Description,
+                        mimeType = item.MimeType,
+                        size = item.Size
                     }),
                     templates = page.Templates.Select(item => new
                     {
-                        uriTemplate = item.UriTemplate, name = item.Name, title = item.Title, description = item.Description,
-                        mimeType = item.MimeType, variables = item.Variables
+                        uriTemplate = item.UriTemplate,
+                        name = item.Name,
+                        title = item.Title,
+                        description = item.Description,
+                        mimeType = item.MimeType,
+                        variables = item.Variables
                     }),
                     nextCursor = page.NextCursor
                 });
@@ -311,7 +319,10 @@ internal static class McpEndpoints
         description = prompt.Description,
         arguments = prompt.Arguments.Select(argument => new
         {
-            name = argument.Name, title = argument.Title, description = argument.Description, required = argument.Required
+            name = argument.Name,
+            title = argument.Title,
+            description = argument.Description,
+            required = argument.Required
         }),
         commandName = prompt.CommandName,
         commandError = prompt.CommandError,

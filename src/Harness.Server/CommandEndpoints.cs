@@ -38,7 +38,12 @@ internal static class CommandEndpoints
                 definition.Name, definition.Description, definition.Argument?.Hint, definition.Source,
                 definition.Kind == CommandKind.Turn ? "turn" : "control",
                 definition.AliasList.Select(alias => alias.Name).ToArray(),
-                definition.Template?.Path)).ToArray(),
+                definition.Template?.Path,
+                definition.Template?.Mcp is { } prompt
+                    ? new McpCommandResponse(prompt.ServerId, prompt.ServerName, prompt.PromptName,
+                        prompt.Arguments.Select(argument => new McpArgumentResponse(argument.Name, argument.Title,
+                            argument.Description, argument.Required)).ToArray(), prompt.Completions)
+                    : null)).ToArray(),
             listing.Diagnostics.Select(diagnostic => new CommandDiagnosticResponse(
                 diagnostic.Source, diagnostic.Path, diagnostic.Name, diagnostic.Severity, diagnostic.Message)).ToArray()));
     }
@@ -381,9 +386,14 @@ internal static class CommandEndpoints
     private sealed record TemplateRequest(string? Name, string? Content, int? ExpectedRevision);
     private sealed record CommandListResponse(
         IReadOnlyList<CommandResponse> Commands, IReadOnlyList<CommandDiagnosticResponse> Diagnostics);
+    // Mcp is set exactly for an MCP prompt (source "mcp"): its server, prompt and declared arguments,
+    // and whether the server completes argument values (POST .../mcp/complete).
     private sealed record CommandResponse(
         string Name, string Description, string? ArgumentHint, string Source, string Kind,
-        IReadOnlyList<string> Aliases, string? Path);
+        IReadOnlyList<string> Aliases, string? Path, McpCommandResponse? Mcp);
+    private sealed record McpCommandResponse(
+        Guid ServerId, string ServerName, string Prompt, IReadOnlyList<McpArgumentResponse> Arguments, bool Completions);
+    private sealed record McpArgumentResponse(string Name, string? Title, string? Description, bool Required);
     private sealed record CommandDiagnosticResponse(string Source, string? Path, string? Name, string Severity, string Message);
     private sealed record CommandExecutionResponse(
         string Command, string Outcome, string Disposition, string Tone, string? Message,

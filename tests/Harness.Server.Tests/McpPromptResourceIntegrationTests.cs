@@ -68,7 +68,10 @@ public sealed class McpPromptResourceIntegrationTests
         await using var server = await McpReferenceServer.StartAsync(era, resources: true, completions: true);
         server.Resources = Enumerable.Range(1, 3).Select(index => new Resource
         {
-            Uri = $"file:///doc{index}.md", Name = $"doc{index}", MimeType = "text/markdown", Size = index * 10
+            Uri = $"file:///doc{index}.md",
+            Name = $"doc{index}",
+            MimeType = "text/markdown",
+            Size = index * 10
         }).ToArray();
         server.ResourceTemplates = [new ResourceTemplate { UriTemplate = "github://{owner}/{repo}", Name = "repo" }];
         server.ReadResource = (uri, _) => ValueTask.FromResult(new ReadResourceResult

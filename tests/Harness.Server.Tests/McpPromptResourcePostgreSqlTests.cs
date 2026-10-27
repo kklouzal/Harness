@@ -250,7 +250,10 @@ public sealed class McpPromptResourcePostgreSqlTests
         var png = GeneratedImageSanitizerTests.CreatePng(false);
         reference.Resources = Enumerable.Range(1, 3).Select(index => new Resource
         {
-            Uri = $"file:///docs/doc{index}.md", Name = $"doc{index}", MimeType = "text/markdown", Size = 10 * index
+            Uri = $"file:///docs/doc{index}.md",
+            Name = $"doc{index}",
+            MimeType = "text/markdown",
+            Size = 10 * index
         }).Append(new Resource { Uri = "file:///img/photo.png", Name = "photo", MimeType = "image/png" }).ToArray();
         reference.ResourceTemplates = [new ResourceTemplate { UriTemplate = "repo://{owner}/{name}{?ref}", Name = "repo" }];
         reference.ReadResource = (uri, _) => ValueTask.FromResult(new ReadResourceResult
@@ -367,8 +370,14 @@ public sealed class McpPromptResourcePostgreSqlTests
 
             // Completion of template variables and its preconditions.
             var completion = McpWireContract.Completion(await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/mcp/complete",
-                new { serverId = id, @ref = new { type = "resource_template", uri = "repo://{owner}/{name}{?ref}" }, argument = "name", value = "we",
-                    context = new Dictionary<string, string> { ["owner"] = "acme" } }), HttpStatusCode.OK));
+                new
+                {
+                    serverId = id,
+                    @ref = new { type = "resource_template", uri = "repo://{owner}/{name}{?ref}" },
+                    argument = "name",
+                    value = "we",
+                    context = new Dictionary<string, string> { ["owner"] = "acme" }
+                }), HttpStatusCode.OK));
             Assert.Equal(["we1", "we2", "we3"], completion);
             Assert.Equal("acme", reference.CompleteRequests.Last().Context!.Arguments!["owner"]);
             McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/mcp/complete",

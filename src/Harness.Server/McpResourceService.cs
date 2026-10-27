@@ -91,7 +91,8 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
             var data = item.Data ?? Encoding.UTF8.GetBytes(item.Text ?? string.Empty);
             if (data.LongLength > AttachmentLimits.MaxFileBytes)
                 throw new McpException("resource_unusable",
-                    $"{Bound(item.Uri ?? resolved)} is {data.LongLength:N0} bytes; an attachment may be at most 25 MiB.");
+                    string.Create(System.Globalization.CultureInfo.InvariantCulture,
+                        $"{Bound(item.Uri ?? resolved)} is {data.LongLength:N0} bytes; an attachment may be at most 25 MiB."));
             var mediaType = item.MimeType ?? (item.Data is null ? "text/plain" : null);
             files.Add((FileName(item.Uri ?? resolved, mediaType, item.Data is null, names), mediaType, data));
         }
@@ -227,7 +228,10 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
         if (string.IsNullOrWhiteSpace(candidate) || !AttachmentEndpoints.TryFileName(candidate, out var name)) name = "resource";
         if (name.Length > 120) name = name[..120];
         if (Path.GetExtension(name).Length == 0)
-            name += text && mediaType is null or "text/plain" ? ".txt" : McpToolExecutor.Extension(mediaType, text ? "text" : "resource");
+        {
+            var extension = McpToolExecutor.Extension(mediaType, "resource");
+            name += text && extension == ".bin" ? ".txt" : extension;
+        }
         var unique = name;
         for (var index = 2; !taken.Add(unique); index++)
             unique = Path.GetFileNameWithoutExtension(name) + "-" + index + Path.GetExtension(name);
