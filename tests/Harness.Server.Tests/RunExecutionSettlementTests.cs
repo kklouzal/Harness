@@ -671,10 +671,12 @@ public sealed partial class RunWorkerPostgreSqlTests
             INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(@run,@owner,@child,'queued');
             INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
                 VALUES(gen_random_uuid(),@owner,@child,@run,0,'user','Bounded child fixture.');
+            -- One reading for both times: separate clock_timestamp() calls (the requested_at default
+            -- and completed_at) can be evaluated out of order and break the lifecycle-times check.
             INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
-                provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,completed_at,exit_code)
-                VALUES(@tool,@owner,@agent,@conversation,@parent,1,1,'delegate',gen_random_uuid(),
-                    'subagent_create','{}','subagent_create','succeeded',clock_timestamp(),0);
+                provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status,requested_at,completed_at,exit_code)
+                SELECT @tool,@owner,@agent,@conversation,@parent,1,1,'delegate',gen_random_uuid(),
+                    'subagent_create','{}','subagent_create','succeeded',at,at,0 FROM (SELECT clock_timestamp() AS at) now;
             INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,parent_execution_scope_id,
                 child_conversation_id,creation_tool_id,title)
                 SELECT @run,@owner,@conversation,@parent,execution_scope_id,@child,@tool,'Deletion lease child'
