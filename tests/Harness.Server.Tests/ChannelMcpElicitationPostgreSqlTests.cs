@@ -1,3 +1,5 @@
+using System.Net;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
@@ -20,7 +22,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private sealed record ElicitationFixture(string ConnectionString, Guid OwnerId, Guid ConversationId, Guid RunId, Guid ServerId,
         ChannelAccountContext Account, ChannelInboxStore Inbox, ChannelInboxWorker Worker, McpElicitationService Service,
         ChannelMcpElicitationPresenter Presenter, McpStore Store, AssistantDeltaBroadcaster Broadcaster, RecordingQuestionPlugin Cards,
-        ChannelMcpElicitationCardWorker CardWorker);
+        ChannelMcpElicitationCardWorker CardWorker, HttpClient Client, IServiceProvider Services);
 
     private static async Task RunElicitationFixtureAsync(string name, Func<ElicitationFixture, CancellationToken, Task> body)
     {
@@ -76,7 +78,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 serverId, owner.Id);
             await body(new(cs, owner.Id, conversation.Id, run, serverId, account, inbox, worker, service, presenter,
                 factory.Services.GetRequiredService<McpStore>(), factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
-                cards, cardWorker), calls.Token);
+                cards, cardWorker, client, factory.Services), calls.Token);
         }
         finally
         {
@@ -313,6 +315,31 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private static Task<bool> RetiredAsync(ElicitationFixture fixture, Guid elicitationId) =>
         ScalarAsync<bool>(fixture.ConnectionString,
             "SELECT elicitation_retired_at IS NOT NULL FROM channel_outbox WHERE source_elicitation_id=@id", elicitationId);
+
+    [PostgreSqlFact]
+    public async Task TheWebAnswerRouteValidatesItsBodyAndRepliesWithTheSettledStatus() =>
+        await RunElicitationFixtureAsync("route", async (fixture, token) =>
+        {
+            // The route answers through the application's service, which holds the waiting call.
+            var service = fixture.Services.GetRequiredService<McpElicitationService>();
+            var asked = Ask(fixture, Form("Which target?", EnumSchema), token, service);
+            var id = await PendingAsync(fixture, "Which target?", presented: false);
+            var path = $"/api/conversations/{fixture.ConversationId}/mcp/elicitations/{id}";
+            async Task<JsonElement> PostAsync(object body, HttpStatusCode expected) =>
+                await McpTestServices.JsonAsync(await fixture.Client.PostAsJsonAsync(path, body, token), expected);
+
+            McpWireContract.BadRequest(await PostAsync(new { action = "accept", content = new { target = "staging" }, extra = 1 }, HttpStatusCode.BadRequest), "extra");
+            McpWireContract.BadRequest(await PostAsync(new { action = "approve" }, HttpStatusCode.BadRequest), "action");
+            McpWireContract.BadRequest(await PostAsync(new { action = "accept", content = new { target = "moon" } }, HttpStatusCode.BadRequest), "content.target");
+            var unknown = await McpTestServices.JsonAsync(await fixture.Client.PostAsJsonAsync(
+                $"/api/conversations/{fixture.ConversationId}/mcp/elicitations/{Guid.NewGuid()}", new { action = "decline" }, token), HttpStatusCode.NotFound);
+            Assert.Equal(["error"], unknown.EnumerateObject().Select(property => property.Name));
+            var answered = await PostAsync(new { action = "accept", content = new { target = "staging" } }, HttpStatusCode.OK);
+            Assert.Equal((id, "accepted"), (answered.GetProperty("id").GetGuid(), answered.GetProperty("status").GetString()));
+            Assert.Equal(["id", "status"], answered.EnumerateObject().Select(property => property.Name));
+            Assert.Equal("accept", (await asked).Action);
+            McpWireContract.Conflict(await PostAsync(new { action = "decline" }, HttpStatusCode.Conflict));
+        });
 
     [PostgreSqlFact]
     public async Task AQuestionCardIsRetiredWithItsOutcomeOnceItsRequestIsAnsweredAnywhere() =>

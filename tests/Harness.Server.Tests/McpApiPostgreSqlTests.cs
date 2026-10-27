@@ -404,4 +404,56 @@ public sealed class McpApiPostgreSqlTests
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
+
+    [PostgreSqlFact]
+    public async Task FailedConnectsBackOffAndFiveInTenMinutesPauseTheServerUntilReconnected()
+    {
+        var (owner, connectionString) = await OwnerAsync("backoff");
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var store = new McpStore(PostgresTestSupport.Configuration(connectionString, "unused", "unused"),
+                new CredentialProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+            var clock = new ManualLanguageClock(DateTimeOffset.UtcNow);
+            var connections = new McpConnectionManager(store, new McpSdkClientFactory(McpHttp.AddressPolicy.Production), clock,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<McpConnectionManager>.Instance,
+                new McpOAuthSettings(Configuration()), new McpOAuthRefreshGates());
+            // Nothing listens on the discard port: every attempt is a quick connection failure.
+            var row = await store.CreateServerAsync(owner.Id, new("down", "http://127.0.0.1:9/mcp", null, null, true, false, false,
+                null, null, null, null), token);
+            var server = row.Config;
+            async Task<McpException> RefreshAsync() => await Assert.ThrowsAsync<McpException>(() => connections.RefreshAsync(server, token));
+
+            Assert.Equal("connect_failed", (await RefreshAsync()).Code);
+            // Within the backoff nothing is attempted.
+            Assert.Contains("next connection attempt is in 1 s", (await RefreshAsync()).Message, StringComparison.Ordinal);
+            foreach (var wait in new[] { 1, 2, 4 })
+            {
+                clock.Advance(TimeSpan.FromSeconds(wait));
+                Assert.Equal("connect_failed", (await RefreshAsync()).Code);
+                Assert.Contains($"next connection attempt is in {wait * 2} s", (await RefreshAsync()).Message, StringComparison.Ordinal);
+            }
+            clock.Advance(TimeSpan.FromSeconds(8));
+            await RefreshAsync();
+            // The fifth failure within ten minutes pauses the server: no attempt until it is reconnected.
+            clock.Advance(TimeSpan.FromHours(1));
+            var paused = await RefreshAsync();
+            Assert.Equal("server_failed", paused.Code);
+            Assert.Contains("/mcp reconnect down", paused.Message, StringComparison.Ordinal);
+            Assert.Equal(McpStatus.Failed, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
+            // Reconnect clears the pause and tries again at once.
+            Assert.Equal("connect_failed", (await Assert.ThrowsAsync<McpException>(() => connections.ReconnectAsync(server, token))).Code);
+            Assert.Equal(McpStatus.Error, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
+
+            // Failures older than ten minutes no longer count toward the pause.
+            clock.Advance(TimeSpan.FromMinutes(11));
+            foreach (var wait in new[] { 0, 2, 4, 8 })
+            {
+                clock.Advance(TimeSpan.FromSeconds(wait));
+                Assert.Equal("connect_failed", (await RefreshAsync()).Code);
+            }
+            Assert.Equal(McpStatus.Error, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
 }

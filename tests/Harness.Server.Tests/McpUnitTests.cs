@@ -109,6 +109,24 @@ public sealed class McpUnitTests
         var huge = """{"properties":{""" + string.Join(",", Enumerable.Range(0, 150).Select(index =>
             $"\"p{index}\":{{\"type\":\"string\",\"description\":\"{new string('d', 2000)}\"}}")) + "}}";
         Assert.Contains("KiB", McpSchemaNormalizer.Normalize(Json(huge)).Error, StringComparison.Ordinal);
+
+        // The remaining refusal classes: too many parameters, references nested too deeply, a
+        // normalized schema over its bound (references inline copies), and malformed parameter maps.
+        var many = """{"properties":{""" + string.Join(",", Enumerable.Range(0, McpSchemaNormalizer.MaxProperties + 1)
+            .Select(index => $"\"p{index}\":{{\"type\":\"string\"}}")) + "}}";
+        Assert.Contains($"more than {McpSchemaNormalizer.MaxProperties} parameters", McpSchemaNormalizer.Normalize(Json(many)).Error, StringComparison.Ordinal);
+        var chain = string.Join(",", Enumerable.Range(0, 10).Select(index =>
+            $"\"D{index}\":{{\"type\":\"object\",\"properties\":{{\"n\":{{\"$ref\":\"#/$defs/D{index + 1}\"}}}}}}")) + ",\"D10\":{\"type\":\"string\"}";
+        Assert.Contains("references nest deeper", McpSchemaNormalizer.Normalize(Json(
+            $"{{\"properties\":{{\"x\":{{\"$ref\":\"#/$defs/D0\"}}}},\"$defs\":{{{chain}}}}}")).Error, StringComparison.Ordinal);
+        var shared = $"{{\"type\":\"string\",\"description\":\"{new string('d', 3_000)}\"}}";
+        var expanded = """{"properties":{""" + string.Join(",", Enumerable.Range(0, 30).Select(index => $"\"p{index}\":{{\"$ref\":\"#/$defs/S\"}}"))
+            + $"}},\"$defs\":{{\"S\":{shared}}}}}";
+        Assert.True(Encoding.UTF8.GetByteCount(expanded) < McpSchemaNormalizer.MaxRawSchemaBytes);
+        Assert.Contains("normalized inputSchema exceeds", McpSchemaNormalizer.Normalize(Json(expanded)).Error, StringComparison.Ordinal);
+        Assert.Contains("'properties' must be an object", McpSchemaNormalizer.Normalize(Json("""{"properties":[]}""")).Error, StringComparison.Ordinal);
+        Assert.Contains("parameter 'x' must be an object schema", McpSchemaNormalizer.Normalize(Json("""{"properties":{"x":true}}""")).Error,
+            StringComparison.Ordinal);
     }
 
     [Fact]

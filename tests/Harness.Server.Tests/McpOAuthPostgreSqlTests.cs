@@ -478,4 +478,32 @@ public sealed class McpOAuthPostgreSqlTests
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
+
+    [PostgreSqlFact]
+    public async Task TheClientMetadataDocumentIsServedOnlyWhenConfigured()
+    {
+        var (owner, connectionString) = await OwnerAsync("cimd");
+        const string metadata = "https://harness.test/api/mcp/oauth/client-metadata";
+        try
+        {
+            await using (var unconfigured = Factory(connectionString, owner))
+            using (var client = unconfigured.CreateClient())
+                Assert.Equal(HttpStatusCode.NotFound, (await client.GetAsync(McpOAuthSettings.ClientMetadataPath)).StatusCode);
+            await using var factory = ApiFactory(connectionString, owner, configureServices: services =>
+            {
+                services.RemoveAll<McpOAuthSettings>();
+                services.AddSingleton(new McpOAuthSettings(Configuration((McpOAuthSettings.RedirectUriSetting, Redirect),
+                    (McpOAuthSettings.ClientMetadataUrlSetting, metadata))));
+            });
+            using var configured = factory.CreateClient();
+            using var response = await configured.GetAsync(McpOAuthSettings.ClientMetadataPath);
+            var document = await JsonAsync(response, HttpStatusCode.OK);
+            Assert.Equal((metadata, "none", "web"), (document.GetProperty("client_id").GetString(),
+                document.GetProperty("token_endpoint_auth_method").GetString(), document.GetProperty("application_type").GetString()));
+            Assert.Equal([Redirect], document.GetProperty("redirect_uris").EnumerateArray().Select(uri => uri.GetString()));
+            Assert.Equal(["authorization_code", "refresh_token"], document.GetProperty("grant_types").EnumerateArray().Select(grant => grant.GetString()));
+            Assert.Equal("public, max-age=300", response.Headers.CacheControl?.ToString());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
 }
