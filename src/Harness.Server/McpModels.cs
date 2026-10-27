@@ -48,16 +48,23 @@ internal sealed record McpServerConfig(Guid Id, Guid OwnerUserId, string Name, U
     bool AllowPrivateNetwork, bool TrustAnnotations, bool DefaultEnabled, int ConnectTimeoutSeconds, int CallTimeoutSeconds,
     int ResultModelBytes, string? ProtocolEra, long Revision);
 
-internal sealed record McpCredentialSummary(bool Configured, IReadOnlyList<string> HeaderNames, bool HasToken);
+/// <param name="Configured">A static credential is stored, or for <c>oauth</c> a pre-registered client.</param>
+/// <param name="HasToken">A bearer token is stored, or for <c>oauth</c> OAuth tokens (signed in).</param>
+internal sealed record McpCredentialSummary(bool Configured, IReadOnlyList<string> HeaderNames, bool HasToken,
+    string? OAuthIssuer = null, string? OAuthScope = null, DateTime? OAuthExpiresAt = null);
 
 internal sealed record McpServerRow(McpServerConfig Config, JsonElement? ServerInfo, string? Instructions, string LastStatus,
     string? LastError, DateTime? LastCheckedAt, DateTime CreatedAt, DateTime UpdatedAt, McpCredentialSummary Credential,
     int ToolCount, int PendingCount, int DefaultEnabledToolCount);
 
-/// <summary>A write-only credential change: <c>keep</c>, <c>replace</c> (with headers and/or token) or <c>remove</c>.</summary>
-internal sealed record McpCredentialInput(string Action, IReadOnlyDictionary<string, string>? Headers, string? Token)
+/// <summary>
+/// A write-only credential change: <c>keep</c>, <c>replace</c> (with headers and/or token, or for
+/// <c>oauth</c> a pre-registered client id and optional secret) or <c>remove</c>.
+/// </summary>
+internal sealed record McpCredentialInput(string Action, IReadOnlyDictionary<string, string>? Headers, string? Token,
+    string? ClientId = null, string? ClientSecret = null)
 {
-    public override string ToString() => $"McpCredentialInput {{ Action = {Action}, Headers = {Headers?.Count ?? 0}, Token = {(Token is null ? "none" : "[redacted]")} }}";
+    public override string ToString() => $"McpCredentialInput {{ Action = {Action}, Headers = {Headers?.Count ?? 0}, Token = {(Token is null ? "none" : "[redacted]")}, Client = {(ClientId is null ? "none" : "[redacted]")} }}";
 }
 
 internal sealed record McpServerInput(string? Name, string? Url, string? Transport, string? AuthKind, bool? AllowPrivateNetwork,
@@ -125,6 +132,92 @@ internal sealed record McpStaticCredential(IReadOnlyDictionary<string, string> H
     }
 
     public override string ToString() => $"McpStaticCredential {{ Headers = {Headers.Count}, Token = {(Token is null ? "none" : "[redacted]")} }}";
+}
+
+/// <summary>An owner-registered OAuth client for one server (write-only).</summary>
+internal sealed record McpOAuthClient(string ClientId, string? ClientSecret)
+{
+    internal const int MaxClientIdLength = 512;
+    internal const int MaxClientSecretLength = 4096;
+
+    internal static bool ValidClientId(string? value) => value is { Length: >= 1 and <= MaxClientIdLength } && value.All(c => c is >= '!' and <= '~');
+    internal static bool ValidClientSecret(string? value) =>
+        value is { Length: >= 1 and <= MaxClientSecretLength } && value.All(c => c is >= '!' and <= '~');
+
+    public override string ToString() => "McpOAuthClient [redacted]";
+}
+
+/// <summary>
+/// OAuth tokens with the client registration they were issued to (the SDK's token container): a
+/// refresh after a restart needs the same client, and the authorization server binds both.
+/// </summary>
+internal sealed record McpOAuthTokens(string AccessToken, string TokenType, string? RefreshToken, int? ExpiresIn, string? Scope,
+    DateTimeOffset ObtainedAt, string? ClientId, string? ClientSecret, string? TokenEndpointAuthMethod, string? AuthorizationServer)
+{
+    internal DateTimeOffset? ExpiresAt => ExpiresIn is { } seconds ? ObtainedAt.AddSeconds(seconds) : null;
+
+    internal IEnumerable<string> Secrets() =>
+        new[] { AccessToken, RefreshToken, ClientSecret }.OfType<string>().Where(value => value.Length >= 4);
+
+    public override string ToString() => "McpOAuthTokens [redacted]";
+}
+
+/// <summary>
+/// A server's stored OAuth credential (kind <c>oauth</c>): the owner's pre-registered client and/or
+/// the tokens. Never logged, placed in URLs or arguments, or sent to a sandbox.
+/// </summary>
+internal sealed record McpOAuthCredential(McpOAuthClient? Client, McpOAuthTokens? Tokens)
+{
+    internal byte[] Serialize() => JsonSerializer.SerializeToUtf8Bytes(new
+    {
+        client = Client is null ? null : new { id = Client.ClientId, secret = Client.ClientSecret },
+        tokens = Tokens is null ? null : new
+        {
+            access_token = Tokens.AccessToken,
+            token_type = Tokens.TokenType,
+            refresh_token = Tokens.RefreshToken,
+            expires_in = Tokens.ExpiresIn,
+            scope = Tokens.Scope,
+            obtained_at = Tokens.ObtainedAt,
+            client_id = Tokens.ClientId,
+            client_secret = Tokens.ClientSecret,
+            token_endpoint_auth_method = Tokens.TokenEndpointAuthMethod,
+            authorization_server = Tokens.AuthorizationServer
+        }
+    });
+
+    internal static McpOAuthCredential Deserialize(byte[] plaintext)
+    {
+        using var document = JsonDocument.Parse(plaintext);
+        var root = document.RootElement;
+        static string? Text(JsonElement value, string name) =>
+            value.TryGetProperty(name, out var field) && field.ValueKind == JsonValueKind.String ? field.GetString() : null;
+        McpOAuthClient? client = root.GetProperty("client") is { ValueKind: JsonValueKind.Object } c
+            ? new(Text(c, "id")!, Text(c, "secret")) : null;
+        McpOAuthTokens? tokens = null;
+        if (root.GetProperty("tokens") is { ValueKind: JsonValueKind.Object } t)
+            tokens = new(Text(t, "access_token")!, Text(t, "token_type")!, Text(t, "refresh_token"),
+                t.GetProperty("expires_in") is { ValueKind: JsonValueKind.Number } expires ? expires.GetInt32() : null,
+                Text(t, "scope"), t.GetProperty("obtained_at").GetDateTimeOffset(), Text(t, "client_id"), Text(t, "client_secret"),
+                Text(t, "token_endpoint_auth_method"), Text(t, "authorization_server"));
+        return new(client, tokens);
+    }
+
+    internal IEnumerable<string> Secrets() =>
+        (Tokens?.Secrets() ?? []).Concat(Client?.ClientSecret is { Length: >= 4 } secret ? [secret] : []);
+
+    public override string ToString() => "McpOAuthCredential [redacted]";
+}
+
+/// <summary>
+/// A non-interactive OAuth connection reached the browser step: the owner must sign in (again).
+/// <see cref="Scope"/> is the scope the SDK asked for, which includes a step-up's added scopes.
+/// </summary>
+internal sealed class McpSignInRequiredException(string? scope, bool stepUp)
+    : Exception(stepUp ? "The server needs additional permission; sign in again." : "Sign-in is required.")
+{
+    internal string? Scope { get; } = scope;
+    internal bool StepUp { get; } = stepUp;
 }
 
 /// <summary>One tool definition as the server advertised it, before normalization.</summary>
@@ -219,12 +312,13 @@ internal sealed class McpException(string code, string message, Exception? cause
 
     internal int HttpStatus => Code switch
     {
-        "server_not_found" or "tool_not_found" or "conversation_not_found" => 404,
+        "server_not_found" or "tool_not_found" or "conversation_not_found" or "elicitation_not_found" => 404,
         "invalid_request" or "invalid_server" or "invalid_credential" or "invalid_selection" => 400,
         "revision_conflict" or "name_conflict" or "no_pending_change" or "pending_changed" or "conversation_busy"
-            or "inherited_selection" => 409,
+            or "inherited_selection" or "not_oauth" or "oauth_unavailable" or "sign_in_stale" or "sign_in_expired"
+            or "sign_in_denied" or "elicitation_closed" => 409,
         "credential_storage_unavailable" => 503,
-        "connect_failed" or "server_failed" or "needs_auth" or "protocol_error" or "list_failed" => 502,
+        "connect_failed" or "server_failed" or "needs_auth" or "protocol_error" or "list_failed" or "sign_in_failed" => 502,
         _ => 422
     };
 

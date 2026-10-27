@@ -140,9 +140,12 @@ public sealed partial class ConversationEventsTests
                 var delta = (System.Threading.Channels.Channel<AssistantDeltaBroadcaster.DeltaEvent>)SubscriberProperty("Channel");
                 var tools = (System.Threading.Channels.Channel<AssistantDeltaBroadcaster.ToolCallStartedEvent>)SubscriberProperty("ToolCalls");
                 var durable = (System.Threading.Channels.Channel<bool>)SubscriberProperty("DurableStateChanges");
-                var progress = (AssistantDeltaBroadcaster.ProviderProgressStream)SubscriberProperty("ProviderProgress");
+                var progress = (AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ProviderProgressEvent>)SubscriberProperty("ProviderProgress");
                 var progressAvailable = (System.Threading.Channels.Channel<bool>)progress.GetType()
                     .GetField("_available", memberFlags)!.GetValue(progress)!;
+                var toolProgress = (AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ToolProgressEvent>)SubscriberProperty("ToolProgress");
+                var toolProgressAvailable = (System.Threading.Channels.Channel<bool>)toolProgress.GetType()
+                    .GetField("_available", memberFlags)!.GetValue(toolProgress)!;
                 broadcaster.PublishToolCallStarted(user.Id, conversation.Id, run, new("retiring-tool", "exec"));
                 await probe.WriteEntered.Task.WaitAsync(cancellation.Token);
                 Assert.NotEqual(probe.Context!.RequestAborted, probe.OwnerToken);
@@ -172,10 +175,10 @@ public sealed partial class ConversationEventsTests
                     else Assert.Contains(causes, error => error is System.Threading.Channels.ChannelClosedException closed
                         && ReferenceEquals(closed.InnerException, producerFailure));
                 }
-                // The request returns after the actual subscriber's four channel
+                // The request returns after the actual subscriber's five channel
                 // owners retire; no replacement channel is used as an oracle.
                 Task[] completions = [delta.Reader.Completion, tools.Reader.Completion,
-                    durable.Reader.Completion, progressAvailable.Reader.Completion];
+                    durable.Reader.Completion, progressAvailable.Reader.Completion, toolProgressAvailable.Reader.Completion];
                 for (var index = 0; index < completions.Length; index++)
                 {
                     var completion = completions[index];
@@ -193,12 +196,12 @@ public sealed partial class ConversationEventsTests
 
     // Read-only scheduling barrier on the exact actual subscription. No receipt
     // is acknowledged or invented, and all acceptance assertions use SSE/REST.
-    private static AssistantDeltaBroadcaster.ProviderProgressStream ExactSseProgressStream(
+    private static AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ProviderProgressEvent> ExactSseProgressStream(
         AssistantDeltaBroadcaster broadcaster, Guid owner, Guid conversation)
     {
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
         var subscriber = ExactSseSubscriber(broadcaster, owner, conversation);
-        return (AssistantDeltaBroadcaster.ProviderProgressStream)subscriber.GetType()
+        return (AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ProviderProgressEvent>)subscriber.GetType()
             .GetProperty("ProviderProgress", flags | System.Reflection.BindingFlags.Public)!.GetValue(subscriber)!;
     }
 
@@ -217,12 +220,12 @@ public sealed partial class ConversationEventsTests
         }
     }
 
-    private static async Task WaitForCapturedProgressAsync(AssistantDeltaBroadcaster.ProviderProgressStream progress,
+    private static async Task WaitForCapturedProgressAsync(AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ProviderProgressEvent> progress,
         bool reset, CancellationToken token)
     {
         const System.Reflection.BindingFlags flags = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
-        var gate = typeof(AssistantDeltaBroadcaster.ProviderProgressStream).GetField("_gate", flags)!.GetValue(progress)!;
-        var field = typeof(AssistantDeltaBroadcaster.ProviderProgressStream).GetField(reset ? "_reset" : "_latest", flags)!;
+        var gate = typeof(AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ProviderProgressEvent>).GetField("_gate", flags)!.GetValue(progress)!;
+        var field = typeof(AssistantDeltaBroadcaster.LatestEventStream<AssistantDeltaBroadcaster.ProviderProgressEvent>).GetField(reset ? "_reset" : "_latest", flags)!;
         while (true)
         {
             token.ThrowIfCancellationRequested();

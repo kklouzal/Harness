@@ -1,0 +1,443 @@
+using System.Collections.Concurrent;
+using System.Security.Cryptography;
+using System.Text;
+using System.Web;
+using Npgsql;
+using NpgsqlTypes;
+
+/// <summary>
+/// OAuth configuration (docs/mcp.md#oauth, docs/configuration.md#mcp-oauth): the callback URL
+/// Harness registers and the optional client ID metadata document (CIMD) URL. The callback is the
+/// explicit <c>Mcp:OAuth:RedirectUri</c>, otherwise the managed HTTPS hostname
+/// (<see cref="IHttpsAutomation"/>) with <see cref="CallbackPath"/>; without either, sign-in is
+/// unavailable. Only the owner's browser needs to reach it; the paste-the-address fallback covers a
+/// browser that cannot.
+/// </summary>
+internal sealed class McpOAuthSettings
+{
+    internal const string RedirectUriSetting = "Mcp:OAuth:RedirectUri";
+    internal const string ClientMetadataUrlSetting = "Mcp:OAuth:ClientMetadataUrl";
+    internal const string CallbackPath = "/api/mcp/oauth/callback";
+    internal const string ClientMetadataPath = "/api/mcp/oauth/client-metadata";
+    internal static readonly TimeSpan FlowLifetime = TimeSpan.FromMinutes(10);
+    private static readonly TimeSpan ResolutionLifetime = TimeSpan.FromMinutes(5);
+
+    private readonly Uri? configuredRedirect;
+    private readonly IHttpsAutomation? https;
+    private readonly object gate = new();
+    private (Uri Redirect, DateTimeOffset At)? resolved;
+
+    public McpOAuthSettings(IConfiguration configuration, IHttpsAutomation? https = null)
+    {
+        this.https = https;
+        if (configuration[RedirectUriSetting] is { Length: > 0 } redirect)
+            configuredRedirect = Uri.TryCreate(redirect, UriKind.Absolute, out var uri) && IsBrowserUrl(uri)
+                && uri.UserInfo.Length == 0 && uri.Fragment.Length == 0 && redirect.Length <= 2048
+                ? uri
+                : throw new InvalidOperationException(
+                    $"Configuration '{RedirectUriSetting}' must be an absolute https:// URL (or http:// to a loopback host) without credentials or a fragment.");
+        if (configuration[ClientMetadataUrlSetting] is { Length: > 0 } metadata)
+            ClientMetadataUrl = Uri.TryCreate(metadata, UriKind.Absolute, out var uri) && uri.Scheme == Uri.UriSchemeHttps
+                && uri.AbsolutePath.Length > 1 && uri.UserInfo.Length == 0 && uri.Fragment.Length == 0 && metadata.Length <= 2048
+                ? uri
+                : throw new InvalidOperationException(
+                    $"Configuration '{ClientMetadataUrlSetting}' must be an absolute https:// URL with a path, without credentials or a fragment.");
+    }
+
+    /// <summary>The CIMD URL; null (the default) leaves client identity to pre-registration or dynamic registration.</summary>
+    internal Uri? ClientMetadataUrl { get; }
+
+    /// <summary>Where a URL may send the owner's browser: https, or http to a loopback host.</summary>
+    internal static bool IsBrowserUrl(Uri url) =>
+        url.IsAbsoluteUri && (url.Scheme == Uri.UriSchemeHttps || url.Scheme == Uri.UriSchemeHttp && url.IsLoopback)
+        && url.Host.Length > 0;
+
+    /// <summary>The callback URL, or null with the reason sign-in is unavailable.</summary>
+    internal async Task<(Uri? Redirect, string? Unavailable)> RedirectAsync(CancellationToken token)
+    {
+        if (configuredRedirect is not null) return (configuredRedirect, null);
+        lock (gate)
+            if (resolved is { } cached && DateTimeOffset.UtcNow - cached.At < ResolutionLifetime) return (cached.Redirect, null);
+        const string unavailable = "OAuth sign-in needs a callback address: configure Harness's HTTPS hostname in Settings → HTTPS, " +
+            "or set " + RedirectUriSetting + " (see docs/configuration.md).";
+        if (https is null) return (null, unavailable);
+        HttpsAutomationStatus status;
+        try { status = await https.GetStatusAsync(token); }
+        catch (HttpsAutomationUnavailableException)
+        {
+            // A transient status failure keeps the last known callback.
+            lock (gate) return resolved is { } last ? (last.Redirect, null) : (null, "The HTTPS hostname cannot be read right now; try again.");
+        }
+        if (!status.Configured || status.Hostname is not { Length: > 0 } hostname) return (null, unavailable);
+        var redirect = new Uri($"https://{hostname}{CallbackPath}");
+        lock (gate) resolved = (redirect, DateTimeOffset.UtcNow);
+        return (redirect, null);
+    }
+}
+
+/// <summary>
+/// Process-wide refresh coordination for stored OAuth tokens: one refresh per server at a time, so
+/// connections that see an expired token at once never spend the same rotating refresh token twice.
+/// A lease is held from handing out the expired tokens until the refreshed ones are stored, the
+/// refresh is given up, or <see cref="LeaseLifetime"/> passes.
+/// </summary>
+internal sealed class McpOAuthRefreshGates
+{
+    internal static readonly TimeSpan LeaseLifetime = TimeSpan.FromMinutes(2);
+    internal static readonly TimeSpan LeaseWait = TimeSpan.FromSeconds(60);
+    private readonly ConcurrentDictionary<(Guid Owner, Guid Server), SemaphoreSlim> gates = new();
+
+    internal async Task<Lease> AcquireAsync(Guid owner, Guid server, CancellationToken token)
+    {
+        var gate = gates.GetOrAdd((owner, server), _ => new SemaphoreSlim(1, 1));
+        if (!await gate.WaitAsync(LeaseWait, token))
+            throw new McpException("connect_failed", "Another connection is still refreshing this server's OAuth tokens; try again shortly.");
+        return new Lease(gate);
+    }
+
+    internal sealed class Lease : IDisposable
+    {
+        private readonly SemaphoreSlim gate;
+        private readonly Timer expiry;
+        private int released;
+
+        internal Lease(SemaphoreSlim gate)
+        {
+            this.gate = gate;
+            expiry = new Timer(_ => Dispose(), null, LeaseLifetime, Timeout.InfiniteTimeSpan);
+        }
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref released, 1) != 0) return;
+            expiry.Dispose();
+            gate.Release();
+        }
+    }
+}
+
+/// <summary>The persistence the token cache needs (production: <see cref="McpStore"/>).</summary>
+internal interface IMcpOAuthCredentialStore
+{
+    Task<McpStore.OAuthSnapshot?> ReadOAuthAsync(Guid owner, Guid serverId, CancellationToken token);
+    Task<bool> ReplaceOAuthTokensAsync(Guid owner, Guid serverId, byte[]? expected, McpOAuthTokens? tokens, CancellationToken token);
+}
+
+/// <summary>
+/// One connection's view of its server's stored tokens (the SDK's token cache). Tokens are served
+/// with their lifetime shortened by a small margin so refresh happens before the server rejects
+/// them. An expired token is handed out only under the server's refresh lease; what the SDK then
+/// stores replaces the stored tokens only while they are still the version it refreshed, and when
+/// the refresh fails (the SDK asks for a browser sign-in) that version is deleted only if it is
+/// still stored. A sign-in connection (<c>forceAuthorization</c>) first sees only the stored client
+/// registration, so the SDK runs the authorization code flow even when valid tokens exist.
+/// </summary>
+internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAuthRefreshGates gates, Guid owner, Guid server,
+    bool forceAuthorization) : IMcpTokenCache, IDisposable
+{
+    private readonly SemaphoreSlim sync = new(1, 1);
+    private McpStore.OAuthSnapshot? current;
+    private bool forced = forceAuthorization;
+    private McpOAuthRefreshGates.Lease? lease;
+    private byte[]? leaseVersion;
+
+    internal static bool Expired(McpOAuthTokens tokens, DateTimeOffset now) =>
+        tokens.ExpiresIn is { } seconds && now >= tokens.ObtainedAt.AddSeconds(seconds);
+
+    // The SDK's expiry check, moved earlier by a quarter of the lifetime (at most a minute).
+    private static McpOAuthTokens Served(McpOAuthTokens tokens) => tokens.ExpiresIn is { } seconds
+        ? tokens with { ExpiresIn = seconds - Math.Min(60, seconds / 4) }
+        : tokens;
+
+    public async ValueTask<McpOAuthTokens?> GetAsync(CancellationToken token)
+    {
+        if (forced)
+        {
+            // Only the client registration: no usable access or refresh token.
+            var stored = (await store.ReadOAuthAsync(owner, server, token))?.Credential.Tokens;
+            return stored is null ? null : stored with
+            {
+                AccessToken = "",
+                RefreshToken = null,
+                ExpiresIn = 0,
+                Scope = null,
+                ObtainedAt = DateTimeOffset.UnixEpoch
+            };
+        }
+        if (current?.Credential.Tokens is { } cached && !Expired(Served(cached), DateTimeOffset.UtcNow)) return Served(cached);
+        await sync.WaitAsync(token);
+        try
+        {
+            current = await store.ReadOAuthAsync(owner, server, token);
+            if (current?.Credential.Tokens is not { } tokens) return null;
+            if (!Expired(Served(tokens), DateTimeOffset.UtcNow) || lease is not null) return Served(tokens);
+            var acquired = await gates.AcquireAsync(owner, server, token);
+            // Another connection may have refreshed while this one waited.
+            current = await store.ReadOAuthAsync(owner, server, token);
+            if (current?.Credential.Tokens is not { } latest)
+            {
+                acquired.Dispose();
+                return null;
+            }
+            if (!Expired(Served(latest), DateTimeOffset.UtcNow))
+            {
+                acquired.Dispose();
+                return Served(latest);
+            }
+            (lease, leaseVersion) = (acquired, current.Version);
+            return Served(latest);
+        }
+        finally { sync.Release(); }
+    }
+
+    public async ValueTask StoreAsync(McpOAuthTokens tokens, CancellationToken token)
+    {
+        await sync.WaitAsync(token);
+        try
+        {
+            // A browser sign-in replaces whatever is stored; a refresh only the version it refreshed.
+            var expected = forced ? null : leaseVersion ?? current?.Version;
+            forced = false;
+            await store.ReplaceOAuthTokensAsync(owner, server, expected, tokens, token);
+            current = await store.ReadOAuthAsync(owner, server, token);
+            ReleaseLease();
+        }
+        finally { sync.Release(); }
+    }
+
+    /// <summary>
+    /// The SDK needs a browser sign-in. When this connection held the refresh lease, the expired
+    /// tokens it served could not be refreshed: they are deleted if still stored.
+    /// </summary>
+    internal async Task AuthorizationNeededAsync(CancellationToken token)
+    {
+        await sync.WaitAsync(token);
+        try
+        {
+            if (lease is not null && leaseVersion is not null)
+                await store.ReplaceOAuthTokensAsync(owner, server, leaseVersion, null, token);
+            ReleaseLease();
+        }
+        finally { sync.Release(); }
+    }
+
+    private void ReleaseLease()
+    {
+        lease?.Dispose();
+        (lease, leaseVersion) = (null, null);
+    }
+
+    public void Dispose() => ReleaseLease();
+}
+
+/// <summary>
+/// OAuth 2.1 sign-in for <c>oauth</c> servers (docs/mcp.md#oauth). <see cref="StartAsync"/> opens a
+/// sign-in connection through the SDK, which discovers the authorization server, registers or
+/// selects the client and builds the authorization URL; Harness records a durable flow (the state's
+/// SHA-256, expected issuer, resource, expiry of at most ten minutes) and returns the URL for the
+/// browser. The callback route or the pasted address completes it once: Harness consumes the flow
+/// by state, then the SDK checks state and the RFC 9207 <c>iss</c> and redeems the code with PKCE
+/// and the resource indicator. The resulting connection becomes the server's connection.
+/// </summary>
+internal sealed class McpOAuthService(McpStore store, McpConnectionManager connections, McpOAuthSettings settings)
+{
+    private readonly ConcurrentDictionary<Guid, Flow> flows = new();
+
+    internal sealed record StartResult(Guid? FlowId, Uri? AuthorizationUrl, DateTimeOffset? ExpiresAt);
+
+    internal sealed record PendingFlow(Guid FlowId, DateTimeOffset ExpiresAt);
+
+    /// <summary>The server's sign-in waiting for the browser, if any.</summary>
+    internal PendingFlow? Pending(Guid owner, Guid serverId) => flows.Values
+        .Where(flow => flow.Owner == owner && flow.ServerId == serverId && flow.AuthorizationUrl is not null && !flow.Settled)
+        .Select(flow => new PendingFlow(flow.Id, flow.ExpiresAt)).FirstOrDefault();
+
+    internal async Task<StartResult> StartAsync(McpServerConfig server, CancellationToken token)
+    {
+        if (server.AuthKind != McpAuthKinds.OAuth)
+            throw new McpException("not_oauth", $"MCP server '{server.Name}' does not use OAuth sign-in.");
+        var (redirect, unavailable) = await settings.RedirectAsync(token);
+        if (redirect is null) throw new McpException("oauth_unavailable", unavailable!);
+        foreach (var previous in flows.Values.Where(flow => flow.Owner == server.OwnerUserId && flow.ServerId == server.Id))
+            previous.Cancel();
+        var flow = new Flow(this, server, redirect);
+        flows[flow.Id] = flow;
+        flow.Completion = Task.Run(async () =>
+        {
+            try { await connections.SignInAsync(server, flow.Authorize, redirect, flow.Cancellation.Token); }
+            finally
+            {
+                flow.Settle();
+                flows.TryRemove(flow.Id, out _);
+                flow.Cancellation.Dispose();
+            }
+        }, CancellationToken.None);
+        // The SDK reaches the browser step after discovery and registration, all within the connect timeout.
+        var ready = await Task.WhenAny(flow.UrlReady.Task, flow.Completion,
+            Task.Delay(TimeSpan.FromSeconds(server.ConnectTimeoutSeconds + 5), token));
+        if (ready == flow.UrlReady.Task) return new(flow.Id, flow.UrlReady.Task.Result, flow.ExpiresAt);
+        if (ready == flow.Completion)
+        {
+            try { await flow.Completion; } // Rethrows the connection failure.
+            catch (OperationCanceledException) when (!token.IsCancellationRequested)
+            {
+                throw new McpException("sign_in_stale", $"The sign-in to MCP server '{server.Name}' was cancelled.");
+            }
+            return new(null, null, null);
+        }
+        flow.Cancel();
+        token.ThrowIfCancellationRequested();
+        throw new McpException("connect_failed", $"MCP server '{server.Name}' did not reach the sign-in step within {server.ConnectTimeoutSeconds + 5} s.");
+    }
+
+    /// <summary>Cancels the server's sign-in (sign-out, server change or deletion).</summary>
+    internal void Cancel(Guid owner, Guid serverId)
+    {
+        foreach (var flow in flows.Values.Where(flow => flow.Owner == owner && flow.ServerId == serverId)) flow.Cancel();
+    }
+
+    /// <summary>
+    /// Completes a sign-in with the authorization response (the callback's or a pasted address's
+    /// query). The flow is consumed by its state first, so a response is used at most once; then the
+    /// SDK validates state and iss and exchanges the code. Returns the signed-in server's id.
+    /// </summary>
+    internal async Task<Guid> CompleteAsync(Guid owner, Guid? serverId, string? state, string? code, string? issuer, string? error,
+        string? errorDescription, CancellationToken token)
+    {
+        if (string.IsNullOrEmpty(state) || state.Length > 2048)
+            throw McpException.InvalidField("state", "The authorization response has no state; paste the complete address from the browser.");
+        var consumed = await ConsumeAsync(owner, state, token)
+            ?? throw new McpException("sign_in_stale", "This sign-in is unknown or was already used. Start the sign-in again.");
+        if (serverId is { } expected && consumed.ServerId != expected)
+            throw new McpException("sign_in_stale", "This sign-in belongs to another MCP server. Start the sign-in again.");
+        if (!consumed.Current)
+            throw new McpException("sign_in_stale", "This sign-in expired (sign-ins last ten minutes). Start it again.");
+        if (!flows.TryGetValue(consumed.Id, out var flow) || flow.Settled)
+            throw new McpException("sign_in_stale", "This sign-in is no longer active (it was cancelled, replaced or Harness restarted). Start it again.");
+        if (!string.IsNullOrEmpty(error))
+        {
+            var detail = errorDescription is { Length: > 0 } description ? $": {TextBounds.BoundDiagnostic(description, 300)}" : ".";
+            flow.Fail(new McpException("sign_in_denied",
+                $"The authorization server refused the sign-in ({TextBounds.BoundDiagnostic(error, 80)}){detail}"));
+        }
+        else if (string.IsNullOrEmpty(code) || code.Length > 4096)
+            flow.Fail(McpException.InvalidField("code", "The authorization response has no code."));
+        else flow.Respond(new(code, state, string.IsNullOrEmpty(issuer) ? null : issuer));
+        try { await flow.Completion.WaitAsync(TimeSpan.FromSeconds(flow.ConnectTimeoutSeconds + 60), token); }
+        catch (TimeoutException)
+        {
+            throw new McpException("connect_failed", "The sign-in was accepted, but connecting to the MCP server did not finish in time.");
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            throw new McpException("sign_in_stale", "The sign-in was cancelled (signed out, replaced or the server changed). Start it again.");
+        }
+        return consumed.ServerId;
+    }
+
+    /// <summary>Parses a pasted callback address: its query must carry the authorization response.</summary>
+    internal static (string? Code, string? State, string? Issuer, string? Error, string? ErrorDescription) ParseCallbackUrl(string url)
+    {
+        if (url.Length > 8192 || !Uri.TryCreate(url.Trim(), UriKind.Absolute, out var parsed) || parsed.Query.Length < 2)
+            throw McpException.InvalidField("callbackUrl", "Paste the complete address from the browser's address bar after signing in (it contains code= and state=).");
+        var query = HttpUtility.ParseQueryString(parsed.Query);
+        return (query["code"], query["state"], query["iss"], query["error"], query["error_description"]);
+    }
+
+    private sealed record Consumed(Guid Id, Guid ServerId, bool Current);
+
+    private async Task<Consumed?> ConsumeAsync(Guid owner, string state, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(store.ConnectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE mcp_oauth_flows SET consumed_at=clock_timestamp()
+            WHERE state_sha256=@state AND owner_user_id=@owner AND consumed_at IS NULL
+            RETURNING id, server_id, expires_at > clock_timestamp()
+            """, connection);
+        command.Parameters.AddWithValue("state", Sha256(state));
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        return await reader.ReadAsync(token) ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetBoolean(2)) : null;
+    }
+
+    private async Task RecordAsync(Flow flow, string state, string? issuer, string? resource, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(store.ConnectionString);
+        await connection.OpenAsync(token);
+        // Each server keeps only its unexpired flows.
+        await using var command = new NpgsqlCommand("""
+            DELETE FROM mcp_oauth_flows WHERE server_id=@server AND (expires_at < clock_timestamp() OR consumed_at IS NOT NULL);
+            INSERT INTO mcp_oauth_flows(id, owner_user_id, server_id, state_sha256, expected_issuer, resource, redirect_uri, created_at, expires_at)
+            SELECT @id, @owner, @server, @state, @issuer, @resource, @redirect, now.at, now.at + @lifetime
+            FROM (SELECT clock_timestamp() AS at) now
+            RETURNING expires_at
+            """, connection);
+        command.Parameters.AddWithValue("id", flow.Id);
+        command.Parameters.AddWithValue("owner", flow.Owner);
+        command.Parameters.AddWithValue("server", flow.ServerId);
+        command.Parameters.AddWithValue("state", Sha256(state));
+        command.Parameters.Add("issuer", NpgsqlDbType.Text).Value = issuer is { Length: > 0 and <= 2048 } ? issuer : DBNull.Value;
+        command.Parameters.Add("resource", NpgsqlDbType.Text).Value = resource is { Length: > 0 and <= 2048 } ? resource : DBNull.Value;
+        command.Parameters.AddWithValue("redirect", flow.RedirectUri.AbsoluteUri);
+        command.Parameters.AddWithValue("lifetime", McpOAuthSettings.FlowLifetime);
+        flow.ExpiresAt = new DateTimeOffset((DateTime)(await command.ExecuteScalarAsync(token))!, TimeSpan.Zero);
+    }
+
+    private static string Sha256(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
+
+    /// <summary>One sign-in attempt: the SDK's browser step, waiting for the response.</summary>
+    private sealed class Flow(McpOAuthService owner, McpServerConfig server, Uri redirectUri)
+    {
+        private readonly TaskCompletionSource<McpAuthorizationResponse> response = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int settled;
+        internal Guid Id { get; } = Guid.NewGuid();
+        internal Guid Owner => server.OwnerUserId;
+        internal Guid ServerId => server.Id;
+        internal int ConnectTimeoutSeconds => server.ConnectTimeoutSeconds;
+        internal Uri RedirectUri => redirectUri;
+        internal CancellationTokenSource Cancellation { get; } = new(McpOAuthSettings.FlowLifetime + TimeSpan.FromMinutes(1));
+        internal TaskCompletionSource<Uri> UrlReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Uri? AuthorizationUrl => UrlReady.Task.IsCompletedSuccessfully ? UrlReady.Task.Result : null;
+        internal DateTimeOffset ExpiresAt { get; set; } = DateTimeOffset.UtcNow + McpOAuthSettings.FlowLifetime;
+        internal Task Completion { get; set; } = Task.CompletedTask;
+        internal bool Settled => Volatile.Read(ref settled) != 0;
+
+        internal async Task<McpAuthorizationResponse> Authorize(McpAuthorizationRequest request, CancellationToken token)
+        {
+            var url = request.AuthorizationUrl;
+            if (!McpOAuthSettings.IsBrowserUrl(url))
+                throw new McpException("sign_in_failed",
+                    $"MCP server '{server.Name}': the authorization server's sign-in address must use https (or http to this machine); refusing {TextBounds.BoundDiagnostic(url.Scheme, 20)}:.");
+            if (UrlReady.Task.IsCompleted)
+                throw new McpException("sign_in_failed", $"MCP server '{server.Name}' asked for a second sign-in in one attempt; start the sign-in again.");
+            var query = HttpUtility.ParseQueryString(url.Query);
+            var state = query["state"] ?? throw new McpException("sign_in_failed", "The authorization request carries no state.");
+            await owner.RecordAsync(this, state, request.AuthorizationServer, query["resource"], token);
+            UrlReady.TrySetResult(url);
+            var remaining = ExpiresAt - DateTimeOffset.UtcNow;
+            try { return await response.Task.WaitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, token); }
+            catch (TimeoutException)
+            {
+                throw new McpException("sign_in_expired", $"The sign-in to MCP server '{server.Name}' expired after ten minutes; start it again.");
+            }
+        }
+
+        internal void Respond(McpAuthorizationResponse value) => response.TrySetResult(value);
+        internal void Fail(Exception failure) => response.TrySetException(failure);
+
+        internal void Cancel()
+        {
+            response.TrySetCanceled();
+            try { Cancellation.Cancel(); }
+            catch (ObjectDisposedException) { }
+        }
+
+        internal void Settle()
+        {
+            Interlocked.Exchange(ref settled, 1);
+            UrlReady.TrySetCanceled();
+            response.TrySetCanceled();
+        }
+    }
+}

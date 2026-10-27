@@ -39,7 +39,7 @@ public sealed class McpClientIntegrationTests
         Assert.Equal(["tool_1", "tool_2", "tool_3", "tool_4", "tool_5"], tools.Select(tool => tool.Name));
         Assert.Equal("object", tools[0].InputSchema.GetProperty("type").GetString());
 
-        var result = await session.CallToolAsync("tool_3", Arguments(new { text = "hello" }), null, TestContext.Current.CancellationToken);
+        var result = await session.CallToolAsync("tool_3", Arguments(new { text = "hello" }), null, null, TestContext.Current.CancellationToken);
         Assert.False(result.IsError);
         Assert.Equal("""{"text":"hello"}""", Assert.Single(result.Content).Text);
         Assert.Equal("tool_3", Assert.Single(server.CalledTools));
@@ -68,7 +68,7 @@ public sealed class McpClientIntegrationTests
             IsError = true
         });
         await using var session = await ConnectAsync(Config(server.Url));
-        var result = await session.CallToolAsync("everything", Arguments(new { text = "x" }), null, TestContext.Current.CancellationToken);
+        var result = await session.CallToolAsync("everything", Arguments(new { text = "x" }), null, null, TestContext.Current.CancellationToken);
 
         Assert.True(result.IsError);
         Assert.Equal(2, result.StructuredContent!.Value.GetProperty("count").GetInt32());
@@ -103,7 +103,7 @@ public sealed class McpClientIntegrationTests
         await using var session = await ConnectAsync(Config(server.Url));
         var reports = new List<McpProgress>();
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        var call = session.CallToolAsync("slow", Arguments(new { text = "x" }), new SynchronousProgress(reports.Add), cancel.Token);
+        var call = session.CallToolAsync("slow", Arguments(new { text = "x" }), new SynchronousProgress(reports.Add), null, cancel.Token);
         await started.Task.WaitAsync(TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken);
         await TestWait.UntilAsync(() => reports.Count > 0);
         Assert.Equal(new McpProgress(1, 2, "halfway"), reports[0]);
@@ -158,7 +158,7 @@ public sealed class McpClientIntegrationTests
         var https = new UriBuilder(server.Url) { Scheme = "https" }.Uri;
         var refused = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(Config(https, allowPrivate: false)));
         Assert.Equal(GuardedConnectionFailure.BlockedDestination, GuardedConnectionException.Find(refused)!.Failure);
-        Assert.Contains("Allow private network address", McpConnectionManager.Describe(Config(https, allowPrivate: false), refused, null));
+        Assert.Contains("Allow private network address", McpConnectionManager.Describe(Config(https, allowPrivate: false), refused, []));
         // Plain http reaches only private addresses, and only with the allowance.
         refused = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(Config(server.Url, allowPrivate: false)));
         Assert.Equal(GuardedConnectionFailure.BlockedDestination, GuardedConnectionException.Find(refused)!.Failure);
@@ -196,7 +196,7 @@ public sealed class McpClientIntegrationTests
             }), address: IPAddress.Any);
         server.Tools = [McpReferenceServer.Tool("one")];
         var crossOrigin = await Assert.ThrowsAnyAsync<Exception>(() => ConnectAsync(Config(new Uri(server.BaseAddress, "elsewhere"))));
-        Assert.Contains("another origin", McpConnectionManager.Describe(Config(server.Url), crossOrigin, null));
+        Assert.Contains("another origin", McpConnectionManager.Describe(Config(server.Url), crossOrigin, []));
         Assert.Empty(target.RequestHeaders);
 
         // The same-origin hop is followed through a new guarded connection.

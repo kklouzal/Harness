@@ -30,8 +30,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         var store = new McpStore(PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
             new CredentialProtector(RandomNumberGenerator.GetBytes(32)));
-        var connections = new McpConnectionManager(store, new McpSdkClientFactory(McpHttp.AddressPolicy.Production),
-            TimeProvider.System, NullLogger<McpConnectionManager>.Instance);
+        var connections = McpTestServices.Connections(store, new McpSdkClientFactory(McpHttp.AddressPolicy.Production));
         var row = await store.CreateServerAsync(fixture.UserId, new(name, reference.Url.AbsoluteUri, null, null, true, false, false,
             null, callTimeoutSeconds, null, null), TestContext.Current.CancellationToken);
         await connections.TestAsync(row.Config, TestContext.Current.CancellationToken);
@@ -108,7 +107,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var recording = new RecordingPolicy();
             await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), client, claim,
                 providerContextService: CreateProviderContextService(), toolPolicy: new([recording]),
-                mcpTools: new McpToolExecutor(store, connections));
+                mcpTools: McpTestServices.Executor(store, connections));
 
             var advertised = requests[0].GetProperty("tools").EnumerateArray()
                 .Select(tool => tool.GetProperty("function")).Where(function => function.GetProperty("name").GetString()!.StartsWith("ref__"))

@@ -269,7 +269,8 @@ public sealed class McpUnitTests
         {
             var server = new McpServerConfig(Guid.NewGuid(), Guid.NewGuid(), "files", new Uri("https://mcp.example/"),
                 McpTransports.Auto, McpAuthKinds.None, false, false, false, 30, 120, 2048, null, 1);
-            McpToolExecutor.Request Request(bool images = false, bool audio = false) => new(server.OwnerUserId, Guid.NewGuid(), workspace,
+            McpToolExecutor.Request Request(bool images = false, bool audio = false) => new(server.OwnerUserId, Guid.NewGuid(), Guid.NewGuid(),
+                Guid.NewGuid(), workspace,
                 new(server.Id, "files", "read", new string('a', 64)), "{}", images, audio);
             var token = TestContext.Current.CancellationToken;
 

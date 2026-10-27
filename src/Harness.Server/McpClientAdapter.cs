@@ -1,8 +1,10 @@
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Extensions.Logging.Abstractions;
 using ModelContextProtocol;
+using ModelContextProtocol.Authentication;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
 
@@ -15,8 +17,61 @@ internal sealed record McpCallResult(IReadOnlyList<McpContentItem> Content, Json
 
 internal sealed record McpProgress(double Progress, double? Total, string? Message);
 
+/// <param name="OAuth">The OAuth hooks of an <c>oauth</c> server's connection, else null.</param>
+/// <param name="InitializationTimeout">The whole connect budget, including an interactive sign-in;
+/// null uses the server's connect timeout.</param>
 internal sealed record McpConnectRequest(McpServerConfig Server, McpStaticCredential? Credential,
-    string? PinnedProtocolVersion, Func<ValueTask> ToolsChanged);
+    string? PinnedProtocolVersion, Func<ValueTask> ToolsChanged, McpOAuthOptions? OAuth = null,
+    TimeSpan? InitializationTimeout = null);
+
+/// <summary>
+/// One connection's OAuth hooks (docs/mcp.md#oauth), mapped by the adapter to the SDK's
+/// <c>ClientOAuthOptions</c>: the SDK runs discovery (RFC 9728, RFC 8414/OIDC with exact issuer
+/// match), client registration, PKCE S256, the RFC 8707 resource, state and RFC 9207 issuer
+/// validation, refresh and step-up; Harness supplies the redirect, the client identity, the token
+/// cache, the browser step and scope additions.
+/// </summary>
+/// <param name="Client">The owner's pre-registered client; null lets the SDK use CIMD or registration.</param>
+/// <param name="ClientMetadataUrl">The CIMD document URL, used only when the authorization server supports it.</param>
+/// <param name="Authorize">The browser step: receives the authorization URL and returns the redirect's
+/// code, state and iss.</param>
+/// <param name="SelectScopes">Adjusts the SDK's scope choice (step-up scopes remembered by Harness).</param>
+internal sealed record McpOAuthOptions(Uri RedirectUri, McpOAuthClient? Client, Uri? ClientMetadataUrl, IMcpTokenCache Tokens,
+    Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> Authorize,
+    Func<IReadOnlyCollection<string>?, IEnumerable<string>?> SelectScopes);
+
+/// <param name="AuthorizationServer">The issuer the SDK selected (its metadata issuer must equal it).</param>
+internal sealed record McpAuthorizationRequest(Uri AuthorizationUrl, Uri RedirectUri, string? AuthorizationServer);
+
+/// <summary>The authorization response's parameters; the SDK checks state and iss before redeeming the code.</summary>
+internal sealed record McpAuthorizationResponse(string Code, string State, string? Issuer)
+{
+    public override string ToString() => "McpAuthorizationResponse { Code = [redacted] }";
+}
+
+/// <summary>A connection's view of its server's stored OAuth tokens. Implementations are safe for concurrent use.</summary>
+internal interface IMcpTokenCache
+{
+    ValueTask<McpOAuthTokens?> GetAsync(CancellationToken token);
+    ValueTask StoreAsync(McpOAuthTokens tokens, CancellationToken token);
+}
+
+/// <summary>A server's request for user input, independent of the SDK (docs/mcp.md#elicitation).</summary>
+/// <param name="RequestedSchema">Form mode: the requested schema as sent; Harness validates it.</param>
+internal sealed record McpElicitationRequest(string Mode, string Message, JsonElement? RequestedSchema, string? Url);
+
+/// <param name="Action">accept, decline or cancel.</param>
+internal sealed record McpElicitationResponse(string Action, IReadOnlyDictionary<string, JsonElement>? Content = null)
+{
+    internal static readonly McpElicitationResponse Decline = new("decline");
+    internal static readonly McpElicitationResponse Cancel = new("cancel");
+}
+
+/// <summary>Answers the elicitations of one tool call.</summary>
+internal interface IMcpElicitor
+{
+    Task<McpElicitationResponse> ElicitAsync(McpElicitationRequest request, CancellationToken token);
+}
 
 /// <summary>A live connection to one MCP server.</summary>
 internal interface IMcpSession : IAsyncDisposable
@@ -27,7 +82,8 @@ internal interface IMcpSession : IAsyncDisposable
     /// <summary>Completes when the connection ends (server close, network failure or disposal).</summary>
     Task Completion { get; }
     Task<IReadOnlyList<McpAdvertisedTool>> ListToolsAsync(CancellationToken token);
-    Task<McpCallResult> CallToolAsync(string name, JsonElement arguments, IProgress<McpProgress>? progress, CancellationToken token);
+    Task<McpCallResult> CallToolAsync(string name, JsonElement arguments, IProgress<McpProgress>? progress, IMcpElicitor? elicitor,
+        CancellationToken token);
 }
 
 internal interface IMcpClientFactory
@@ -39,6 +95,14 @@ internal interface IMcpClientFactory
 internal static class McpFailure
 {
     internal static bool IsProtocolError(Exception exception) => exception is McpProtocolException;
+
+    /// <summary>The sign-in the connection needed, when a non-interactive OAuth connection stopped at the browser step.</summary>
+    internal static McpSignInRequiredException? SignInRequired(Exception exception)
+    {
+        for (Exception? cause = exception; cause is not null; cause = cause.InnerException)
+            if (cause is McpSignInRequiredException required) return required;
+        return null;
+    }
     internal static bool IsUnauthorized(Exception exception) =>
         exception is HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden }
         || exception.InnerException is { } inner && IsUnauthorized(inner);
@@ -49,11 +113,10 @@ internal static class McpFailure
 /// in Harness.Server.csproj). It connects over the guarded <see cref="McpHttp"/> client with the
 /// SDK's dual-era negotiation (2026-07-28 <c>server/discover</c>, falling back to the
 /// <c>initialize</c> handshake and, for <c>auto</c>, to legacy HTTP+SSE) and maps lists, calls and
-/// results to Harness records. Harness advertises no client capabilities in M1: sampling, roots and
-/// logging are never offered, and elicitation (M2) plugs into <see cref="ClientOptions"/>; OAuth (M2)
-/// plugs into <see cref="TransportOptions"/> as the SDK's <c>ClientOAuthOptions</c> with its
-/// authorization callback and token cache. The SDK logs nothing: its diagnostics could include
-/// request data.
+/// results to Harness records. The only client capability is elicitation (form and URL), answered by
+/// the calling tool's <see cref="IMcpElicitor"/>; sampling, roots and logging are never offered.
+/// OAuth servers get the SDK's <c>ClientOAuthOptions</c> built from <see cref="McpOAuthOptions"/>.
+/// The SDK logs nothing: its diagnostics could include request data.
 /// </summary>
 internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpClientFactory
 {
@@ -72,7 +135,8 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
         {
             var transport = new HttpClientTransport(TransportOptions(request, timeout), http, NullLoggerFactory.Instance);
             var session = new SdkSession(http);
-            session.Client = await McpClient.CreateAsync(transport, ClientOptions(request, timeout), NullLoggerFactory.Instance, token);
+            session.Client = await McpClient.CreateAsync(transport, ClientOptions(request, request.InitializationTimeout ?? timeout, session),
+                NullLoggerFactory.Instance, token);
             session.StartListening(request.ToolsChanged);
             return session;
         }
@@ -104,13 +168,47 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
             },
             ConnectionTimeout = timeout,
             AdditionalHeaders = headers,
+            OAuth = request.OAuth is { } oauth ? OAuthOptions(oauth) : null
         };
     }
 
-    private static McpClientOptions ClientOptions(McpConnectRequest request, TimeSpan timeout) => new()
+    // The SDK selects the first authorization server the resource lists and requires that server's
+    // metadata issuer to equal it exactly; Harness records the choice as the flow's expected issuer.
+    private static ClientOAuthOptions OAuthOptions(McpOAuthOptions oauth)
+    {
+        string? selected = null;
+        return new ClientOAuthOptions
+        {
+            RedirectUri = oauth.RedirectUri,
+            ClientId = oauth.Client?.ClientId,
+            ClientSecret = oauth.Client?.ClientSecret,
+            ClientMetadataDocumentUri = oauth.ClientMetadataUrl,
+            DynamicClientRegistration = new DynamicClientRegistrationOptions { ClientName = "Harness" },
+            TokenCache = new TokenCacheBridge(oauth.Tokens),
+            ScopeSelector = scopes => oauth.SelectScopes(scopes),
+            AuthServerSelector = servers =>
+            {
+                var server = servers.Count > 0 ? servers[0] : null;
+                selected = server?.OriginalString;
+                return server;
+            },
+            AuthorizationCallbackHandler = async (context, token) =>
+            {
+                var response = await oauth.Authorize(new(context.AuthorizationUri, context.RedirectUri, selected), token);
+                return new AuthorizationResult { Code = response.Code, State = response.State, Iss = response.Issuer };
+            }
+        };
+    }
+
+    // Elicitation (form and URL) is the only client capability: sampling, roots and logging are
+    // never offered.
+    private static McpClientOptions ClientOptions(McpConnectRequest request, TimeSpan timeout, SdkSession session) => new()
     {
         ClientInfo = ClientInfo,
-        Capabilities = new ClientCapabilities(),
+        Capabilities = new ClientCapabilities
+        {
+            Elicitation = new ElicitationCapability { Form = new FormElicitationCapability(), Url = new UrlElicitationCapability() }
+        },
         ProtocolVersion = request.PinnedProtocolVersion,
         InitializationTimeout = timeout,
         Handlers = new McpClientHandlers
@@ -118,15 +216,68 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
             NotificationHandlers =
             [
                 new(NotificationMethods.ToolListChangedNotification, async (_, _) => await request.ToolsChanged())
-            ]
+            ],
+            ElicitationHandler = session.ElicitAsync
         }
     };
 
+    private sealed class TokenCacheBridge(IMcpTokenCache tokens) : ITokenCache
+    {
+        public async ValueTask StoreTokensAsync(TokenContainer value, CancellationToken token) =>
+            await tokens.StoreAsync(new McpOAuthTokens(value.AccessToken, value.TokenType, value.RefreshToken, value.ExpiresIn,
+                value.Scope, value.ObtainedAt, value.ClientId, value.ClientSecret, value.TokenEndpointAuthMethod,
+                value.AuthorizationServer), token);
+
+        public async ValueTask<TokenContainer?> GetTokensAsync(CancellationToken token) =>
+            await tokens.GetAsync(token) is { } value
+                ? new TokenContainer
+                {
+                    AccessToken = value.AccessToken,
+                    TokenType = value.TokenType,
+                    RefreshToken = value.RefreshToken,
+                    ExpiresIn = value.ExpiresIn,
+                    Scope = value.Scope,
+                    ObtainedAt = value.ObtainedAt,
+                    ClientId = value.ClientId,
+                    ClientSecret = value.ClientSecret,
+                    TokenEndpointAuthMethod = value.TokenEndpointAuthMethod,
+                    AuthorizationServer = value.AuthorizationServer
+                }
+                : null;
+    }
+
     private sealed class SdkSession(HttpClient http) : IMcpSession
     {
+        // The elicitor of the tool call whose request flow is running: 2026-07-28 input requests are
+        // resolved inside that call's request (MRTR), so the call is known exactly.
+        private static readonly AsyncLocal<IMcpElicitor?> CurrentElicitor = new();
         private readonly CancellationTokenSource listening = new();
+        private readonly ConcurrentDictionary<Guid, IMcpElicitor> inFlight = new();
         private Task? listener;
         internal McpClient Client { get; set; } = null!;
+
+        // Legacy sessions send elicitation/create as a server request that names no client request,
+        // so it is attributed to the connection's only call in flight; with none or several it is
+        // declined (an unrelated or ambiguous request never reaches a user).
+        internal async ValueTask<ElicitResult> ElicitAsync(ElicitRequestParams? request, CancellationToken token)
+        {
+            if (request is null) return new ElicitResult { Action = "decline" };
+            var elicitor = CurrentElicitor.Value;
+            if (elicitor is null)
+            {
+                var calls = inFlight.Values.Take(2).ToArray();
+                if (calls.Length != 1) return new ElicitResult { Action = "decline" };
+                elicitor = calls[0];
+            }
+            var schema = request.RequestedSchema is { } requested
+                ? JsonSerializer.SerializeToElement(requested, McpJsonUtilities.DefaultOptions) : (JsonElement?)null;
+            var response = await elicitor.ElicitAsync(new(request.Mode, request.Message, schema, request.Url), token);
+            return new ElicitResult
+            {
+                Action = response.Action,
+                Content = response.Content is null ? null : new Dictionary<string, JsonElement>(response.Content)
+            };
+        }
 
         public string? ProtocolVersion => Client.NegotiatedProtocolVersion;
 
@@ -174,6 +325,20 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
         // SDK's) with a Harness request ID, so a cancelled call on a legacy session can be named in
         // notifications/cancelled: the SDK only closes the Streamable HTTP response stream there.
         public async Task<McpCallResult> CallToolAsync(string name, JsonElement arguments, IProgress<McpProgress>? progress,
+            IMcpElicitor? elicitor, CancellationToken token)
+        {
+            var call = Guid.NewGuid();
+            if (elicitor is not null) inFlight[call] = elicitor;
+            CurrentElicitor.Value = elicitor;
+            try { return await CallAsync(name, arguments, progress, token); }
+            finally
+            {
+                CurrentElicitor.Value = null;
+                inFlight.TryRemove(call, out _);
+            }
+        }
+
+        private async Task<McpCallResult> CallAsync(string name, JsonElement arguments, IProgress<McpProgress>? progress,
             CancellationToken token)
         {
             var id = new RequestId("harness-" + Guid.NewGuid().ToString("N"));

@@ -2937,8 +2937,12 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("A subagent cannot schedule its own continuation. Finish the assigned work or return a final summary explaining what is blocked.");
             if (call.Mcp is { } binding)
             {
-                var called = await context.Mcp!.ExecuteAsync(new(context.Claim.OwnerUserId, call.ExecutionId, context.Workspace,
-                    binding, call.Call.ArgumentsJson, context.SupportsImageToolResults, context.SupportsAudioToolResults),
+                var broadcaster = context.DeltaBroadcaster;
+                var called = await context.Mcp!.ExecuteAsync(new(context.Claim.OwnerUserId, context.Claim.ConversationId,
+                    context.Claim.Id, call.ExecutionId, context.Workspace, binding, call.Call.ArgumentsJson,
+                    context.SupportsImageToolResults, context.SupportsAudioToolResults,
+                    broadcaster is null ? null : progress => broadcaster.PublishToolProgress(context.Claim.OwnerUserId,
+                        context.Claim.ConversationId, context.Claim.Id, call.ExecutionId, progress)),
                     mcpTarget, cancellationToken);
                 if (called.Image is not null || called.Audio is not null)
                     called = await AdmitMediaResultAsync(context, call, called, retainCapture: true, cancellationToken);
