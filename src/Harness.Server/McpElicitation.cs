@@ -284,7 +284,7 @@ internal static partial class McpElicitationForm
         }
     }
 
-    // The format rules are exact grammars that web/src/mcp.ts implements identically (no
+    // The format rules are exact grammars that web/src/mcpElicitationAnswers.ts implements identically (no
     // platform parser): whitespace is one explicit set, digits are ASCII, and \z ends the text
     // (.NET's $ would also match before a final newline).
     private const string Space = @"\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";

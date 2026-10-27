@@ -1,18 +1,21 @@
-import { memo, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
+import { lazy, memo, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
 import type { Attachment, ExecutionScopes, Run } from './appTypes.ts'
 import { shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
-import { AttachmentInlineMedia, ConfirmButton, attachmentKindLabel } from './AppPrimitives.tsx'
+import { AttachmentInlineMedia, ConfirmButton, Dialog, attachmentKindLabel } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
 import type { McpConversationSelection } from './mcp.ts'
 import { useMcpArgumentMenu } from './McpCompletion.tsx'
-import { McpResourcePicker } from './McpResourcePicker.tsx'
 import { useSlashCommandMenu } from './SlashCommandMenu.tsx'
 import type { CommandCatalog } from './slashCommands.ts'
 import { turnEditNotice, type TurnEdit } from './turnEdit.ts'
+import { LazyView } from './ViewLoading.tsx'
+
+// The picker loads when it is first opened.
+const McpResourcePicker = lazy(() => import('./McpResourcePicker.tsx').then(module => ({ default: module.McpResourcePicker })))
 
 type ChatComposerProps = {
   selectedConversationId: string | null
@@ -333,11 +336,12 @@ export const ChatComposer = memo(function ChatComposer({
       </div>
     </form>
     {/* Outside the message form: the picker's template form must not nest in it or submit it. */}
-    {resourcePickerFor !== null && resourcePickerFor === selectedConversationId && resourceServers.length > 0 && <McpResourcePicker
-      conversationId={resourcePickerFor}
-      onAttached={(attachments) => stageMcpAttachments(resourcePickerFor, attachments)}
-      onClose={() => setResourcePickerFor(null)}
-      servers={resourceServers}
-    />}
+    {resourcePickerFor !== null && resourcePickerFor === selectedConversationId && resourceServers.length > 0 && <LazyView label="MCP resources"
+      wrap={content => <Dialog className="mcp-resource-dialog" onClose={() => setResourcePickerFor(null)} size="large" title="Attach MCP resource">{content}</Dialog>}><McpResourcePicker
+        conversationId={resourcePickerFor}
+        onAttached={(attachments) => stageMcpAttachments(resourcePickerFor, attachments)}
+        onClose={() => setResourcePickerFor(null)}
+        servers={resourceServers}
+      /></LazyView>}
   </>)
 })

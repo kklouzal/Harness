@@ -7,7 +7,7 @@ namespace Harness.Server.Tests;
 
 /// <summary>
 /// The MCP wire contract (review/mcp-20261026/MCP-DESIGN.md, "Wire contract amendment"), checked
-/// the way the web's strict decoders in web/src/mcp.ts read it: enums, required fields, nullability
+/// the way the web's strict decoders in web/src/mcp.ts and web/src/mcpRegistry.ts read it: enums, required fields, nullability
 /// and bounds. A response that fails here is one the Settings page or conversation panel rejects.
 /// </summary>
 internal static partial class McpWireContract

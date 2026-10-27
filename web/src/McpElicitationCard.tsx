@@ -1,42 +1,32 @@
 import { useContext, useEffect, useId, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import { ApiError, failureText, jsonRequest } from './appApi.ts'
 import {
+  mcpPaths,
+  openMcpBrowserPage,
+  type McpElicitation,
+  type McpElicitationAction,
+  type McpElicitationField,
+  type McpElicitationStatus,
+} from './mcp.ts'
+import {
   mcpElicitationAnswerText,
   mcpElicitationContent,
   mcpElicitationDraft,
   mcpElicitationErrorField,
   mcpFieldLabel,
   mcpFieldLooksSecret,
-  mcpPaths,
   mcpRemainingText,
   mcpUrlPresentation,
-  openMcpBrowserPage,
   readMcpElicitationAnswer,
   validateMcpElicitation,
-  type McpElicitation,
-  type McpElicitationAction,
   type McpElicitationDraft,
-  type McpElicitationField,
-  type McpElicitationStatus,
   type McpElicitationValue,
-} from './mcp.ts'
-import { McpLiveContext, useMcpToolElicitations, useMcpUnhostedElicitations } from './mcpLiveActivity.ts'
+} from './mcpElicitationAnswers.ts'
+import { McpLiveContext } from './mcpLiveActivity.ts'
 
 /** Radio buttons up to this many options; a select beyond. */
 const MAX_RADIO_OPTIONS = 6
 const answeredLabels: Record<McpElicitationStatus, string> = { accepted: 'Answer sent', declined: 'Declined', cancelled: 'Cancelled' }
-
-/** The pending elicitations of one tool execution the transcript shows, beside its tool group. */
-export function McpToolElicitations({ toolExecutionId }: { toolExecutionId: string }) {
-  const items = useMcpToolElicitations(toolExecutionId)
-  return <>{items.map(item => <McpElicitationCard elicitation={item} key={item.id} />)}</>
-}
-
-/** Pending elicitations whose tool execution is not in the shown transcript: at the end of the live tail. */
-export function McpUnhostedElicitations() {
-  const items = useMcpUnhostedElicitations()
-  return <>{items.map(item => <McpElicitationCard elicitation={item} key={item.id} />)}</>
-}
 
 /** Seconds-resolution clock for the expiry countdown, ticking only while a card is shown. */
 function useNow(): number {

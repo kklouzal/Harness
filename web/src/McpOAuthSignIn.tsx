@@ -1,17 +1,16 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { Dialog } from './AppPrimitives.tsx'
+import { mcpPaths, openMcpBrowserPage } from './mcp.ts'
 import {
-  mcpPaths,
   MCP_MAX_CALLBACK_URL,
   MCP_STATUS_POLL_MILLISECONDS,
-  openMcpBrowserPage,
   readMcpOAuthStart,
   readMcpServer,
   readMcpServerResult,
   type McpOAuthStartResult,
   type McpServer,
-} from './mcp.ts'
+} from './mcpRegistry.ts'
 import { pollWhileVisible } from './visiblePolling.ts'
 
 /** A sign-in this page started and whose authorization page it opened; the server's `oauth.pendingFlow` tracks it. */

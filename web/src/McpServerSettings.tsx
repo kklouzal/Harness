@@ -4,8 +4,8 @@ import { latestRequestGuard } from './appState.ts'
 import { ConfirmButton, SegmentedControl, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
+import { approximateTokens, mcpPaths, toolCount } from './mcp.ts'
 import {
-  approximateTokens,
   emptyMcpServerDraft,
   isMcpResourceTool,
   listedMcpTools,
@@ -14,7 +14,6 @@ import {
   mcpDefaultTotals,
   mcpDefinitionDiff,
   mcpEffectiveCredentialAction,
-  mcpPaths,
   mcpResourceCountLabel,
   mcpResourceToolSummary,
   mcpServerDraft,
@@ -38,7 +37,6 @@ import {
   readMcpServerResult,
   readMcpTool,
   readMcpToolList,
-  toolCount,
   validateMcpServerDraft,
   type McpAuthKind,
   type McpCredentialAction,
@@ -48,7 +46,7 @@ import {
   type McpServerDraftErrors,
   type McpServerField,
   type McpTool,
-} from './mcp.ts'
+} from './mcpRegistry.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 import { McpOAuthCallbackDialog, McpSignInWaiting, mcpSignInFailureText, startMcpOAuthSignIn, type McpSignInFlow } from './McpOAuthSignIn.tsx'
 import { FileDiffView } from './ToolCallDetails.tsx'

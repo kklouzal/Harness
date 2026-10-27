@@ -8,7 +8,7 @@ import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MessageBody } from './messageBody.ts'
 import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInitial } from './AppPrimitives.tsx'
-import { McpUnhostedElicitations } from './McpElicitationCard.tsx'
+import { McpUnhostedElicitations } from './McpElicitations.tsx'
 
 // Live-tail neighbours of the partial bubbles: their props change only with
 // durable snapshots, so streamed deltas skip them.
