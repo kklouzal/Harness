@@ -53,7 +53,7 @@ const MAX_VOICE_TARGETS = 100
 const MAX_DISCONNECT_RECOVERY_MS = 60 * 60_000
 const MAX_DISCONNECT_RECOVERY_CALLS = 10
 const DISCONNECT_RECOVERY_PAGE_SIZE = 100
-// SDK 0.6.1 pageHistory still uses strictly-newer timestamp cursors, including for
+// SDK 0.7.1 pageHistory still uses strictly-newer timestamp cursors, including for
 // Message cursors, and internally advances after 25-row wire batches. Neither
 // a full SDK page nor a shorter internally-paged result proves tied rows were
 // exhausted. Keep this aligned with the pinned SDK when upgrading it.
@@ -102,6 +102,8 @@ let mediaRoot = null
 // the endpoint policy stays fixed until that process and its media owners exit.
 let voiceAllowInsecure = false
 let voiceMedia = null
+// The SDK membership (VoiceConnection object) the current media was attached for.
+let voiceMediaConnection = null
 let voiceNativeOwner = null
 let voiceInputOwner = null
 let voiceReceiveTask = null
@@ -1866,6 +1868,7 @@ async function detachVoiceMedia() {
   voiceInputOwner?.releaseJoinedFrames()
   try { await voiceDecoder?.settled() } catch (reason) { failures.push(reason) }
   voiceMedia = null
+  voiceMediaConnection = null
   voiceNativeOwner = null
   voiceInputOwner = null
   voiceReceiveTask = null
@@ -1882,7 +1885,7 @@ function interruptVoicePlayback() {
 }
 
 async function attachVoiceMedia(connection) {
-  // SDK 0.6.1 may select a regional URL from the server's join reply. Apply the
+  // SDK 0.7.1 may select a regional URL from the server's join reply. Apply the
   // same transport policy as configured URLs before sending its media token.
   const url = validateVoiceEndpoint(connection.url, voiceAllowInsecure)
   await detachVoiceMedia()
@@ -1932,6 +1935,13 @@ async function attachVoiceMedia(connection) {
       receiveSampleRate: VOICE_RECEIVE_SAMPLE_RATE,
       receiveChannels: VOICE_RECEIVE_CHANNELS,
     })
+    observeVoiceRoomLoss(session, () => {
+      // The room's disconnected event already made capture, context and playback
+      // unavailable. Release the ended session so repair/status see no media.
+      if (stopping || voiceMedia !== session) return
+      void voiceQueue.run(() => voiceMedia === session ? detachVoiceMedia() : undefined)
+        .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
+    })
   } catch (reason) {
     try {
       await owner.cleanup()
@@ -1944,6 +1954,7 @@ async function attachVoiceMedia(connection) {
     throw reason
   }
   voiceMedia = session
+  voiceMediaConnection = connection
   voiceCaptureGeneration++
   voiceContextEpoch = {}
   voiceContextReceiving = session.scope === 'room'
@@ -1992,18 +2003,33 @@ async function attachVoiceMedia(connection) {
   voiceCaptureReady = session.scope === 'room' && voiceReceiveError === null
 }
 
-export async function restoreVoiceMediaAfterReconnect(
-  activeClient, hadMediaSession, detach, attach,
+// SDK 0.7.1 ends a session for good when the engine drops its room: every voice
+// leave (including its own reconnect/rehome rejoin), an SFU loss or a failed
+// resume. Its taps end normally and it is never revived; only the 'detached'
+// reason is an owner's own detach.
+export function observeVoiceRoomLoss(session, onLost) {
+  if (typeof session?.closed?.then !== 'function' || typeof onLost !== 'function')
+    throw new Error('Invalid Cloak voice session lifecycle.')
+  void session.closed.then((closed) => { if (closed?.reason === 'disconnected') onLost(closed) })
+}
+
+// SDK 0.7.1 leaves and rejoins voice for the bot (transport reconnect, drain hop,
+// op-801 rehome) and announces each success with voiceRejoined. That leave
+// removes the bot from the LiveKit room, so media attached with the previous
+// token is dead. Attach the announced membership while it is still current; a
+// later leave, rejoin or disconnect event owns any newer membership.
+export async function restoreVoiceMediaAfterRejoin(
+  activeClient, connection, attachedConnection, detach, attach,
 ) {
-  if (!hadMediaSession) return false
   if (!activeClient || typeof activeClient.voiceConnection !== 'function'
+      || !connection || typeof attachedConnection !== 'function'
       || typeof detach !== 'function' || typeof attach !== 'function') {
-    throw new Error('Invalid Cloak voice reconnect handoff.')
+    throw new Error('Invalid Cloak voice rejoin handoff.')
   }
-  const connection = activeClient.voiceConnection()
+  const current = activeClient.voiceConnection()
+  if (current !== connection || attachedConnection() === current) return false
   await detach()
-  if (!connection) return false
-  await attach(connection)
+  await attach(current)
   return true
 }
 
@@ -3610,7 +3636,7 @@ export async function fetchQuestionCard(interaction, activeClient, limit = 100) 
   const botId = activeClient.user?.id
   if (!validString(botId)) return null
   let messages
-  // SDK 0.6.1 still decodes a container's parent as its own child ID in fetchMessage,
+  // SDK 0.7.1 still decodes a container's parent as its own child ID in fetchMessage,
   // breaking action closures. Parent-addressed history remains authoritative.
   if (activeClient.capabilities?.()?.fetchMessage === true
       && interaction.threadId == null && interaction.postId == null) {
@@ -3647,7 +3673,7 @@ export async function fetchQuestionCard(interaction, activeClient, limit = 100) 
 async function fetchPointMessage(activeClient, serverId, channelId, messageId, peerId) {
   try { return await activeClient.fetchMessage(serverId, channelId, messageId) }
   catch (reason) {
-    // SDK 0.5 does not seed its DM-peer map from an interaction after restart.
+    // SDK 0.7.1 still does not seed its DM-peer map from an interaction after restart.
     // Initialize that read-only session route through the public history API;
     // do not retry transport failures or definite server denials.
     if (serverId !== null || !validString(peerId)
@@ -3833,7 +3859,7 @@ export async function executeSend(command, activeClient, readAttachment = readOu
     if (attachments.length > 0) {
       const files = []
       for (const attachment of attachments) files.push(await readAttachment(attachment))
-      // SDK 0.5's signal bounds uploads, not the subsequent queued send. Keep
+      // SDK 0.7.1's signal still bounds uploads, not the subsequent queued send. Keep
       // time for its receipt; never race an un-cancellable send then retry it.
       const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now() - 15_000))
       remoteAttempted = true
@@ -4746,7 +4772,7 @@ export async function lookupCloakUser(activeClient, command, signal, getStreams 
         throw new Error('Cloak returned invalid member metadata: userId must be a nonempty bounded stable ID.')
       if (ids.has(normalizedCloakId(person.userId)))
         throw new Error('Cloak returned invalid member metadata: userId is duplicated.')
-      // SDK0.6.1 searchMembers normalizes absent/null wire profile columns to
+      // SDK 0.7.1 searchMembers normalizes absent/null wire profile columns to
       // empty strings. Preserve those strings; presentation is never identity.
       for (const field of profileFields) {
         const text = person[field]
@@ -4801,7 +4827,7 @@ export function handleMediaPermissionsUpdate(permissions, {
 }) {
   try {
     const envelope = permissionsEnvelope(permissions, observedAt)
-    // SDK 0.6.1 publishes its caches before permissionsUpdate. Notifications
+    // SDK 0.7.1 publishes its caches before permissionsUpdate. Notifications
     // include unchanged op-614 verdicts and op-22 selection responses. Read the
     // current authority rather than treating notification as a changed grant.
     const allowed = readMediaPermissionAccess(activeClient, bindings, permissions.serverId)
@@ -5173,8 +5199,9 @@ async function start(raw) {
     invalidateMediaCaptures('Cloak connection was replaced.')
     interruptVoicePlayback()
     void voiceQueue.run(async () => {
-      await restoreVoiceMediaAfterReconnect(
-        activeClient, hadMediaSession, detachVoiceMedia, attachVoiceMedia)
+      // The SDK's reconnect rejoin announces voiceRejoined, which re-attaches.
+      // Release only media whose membership did not survive the reconnect.
+      if (hadMediaSession) await releaseVoiceMediaAfterDisconnect(activeClient, detachVoiceMedia)
       const connection = activeClient.voiceConnection()
       if (connection) await activeClient.refreshVoiceRoster(connection.serverId)
       voiceRuntime?.refreshContextRoster()
@@ -5205,7 +5232,7 @@ async function start(raw) {
   })
   activeClient.on('raw', (frame) => {
     if (Array.isArray(frame) && frame[0] === Op.SEND_VOICE_CHANNEL_DATA) {
-      // SDK 0.6.1 emits raw before mutating its roster cache. Observe the
+      // SDK 0.7.1 emits raw before mutating its roster cache. Observe the
       // completed synchronous decode, and never act on raw native columns.
       queueMicrotask(() => observeVoiceContext())
     }
@@ -5272,7 +5299,6 @@ async function start(raw) {
     emitTopology('subconversation_unavailable', event))
   const releaseDisconnectedVoiceMedia = () => {
     invalidateVoiceContext()
-    voiceRuntime?.moderatorDisconnect()
     interruptVoicePlayback()
     void voiceQueue.run(() =>
       releaseVoiceMediaAfterDisconnect(activeClient, detachVoiceMedia))
@@ -5282,7 +5308,29 @@ async function start(raw) {
   // echoed voiceLeave can arrive after a room switch has attached the
   // replacement session, so it must not enqueue a second, stale detach.
   // Moderator moves/removals have the dedicated voiceDisconnect event.
-  activeClient.on('voiceDisconnect', releaseDisconnectedVoiceMedia)
+  activeClient.on('voiceDisconnect', () => {
+    voiceRuntime?.moderatorDisconnect()
+    releaseDisconnectedVoiceMedia()
+  })
+  activeClient.on('voiceRejoined', ({ connection }) => {
+    if (stopping || terminalFailure) return
+    invalidateVoiceContext()
+    invalidateMediaCaptures('Cloak voice membership was replaced.')
+    interruptVoicePlayback()
+    void voiceQueue.run(async () => {
+      if (!await restoreVoiceMediaAfterRejoin(activeClient, connection,
+        () => voiceMediaConnection, detachVoiceMedia, attachVoiceMedia)) return
+      await activeClient.refreshVoiceRoster(connection.serverId)
+      voiceRuntime?.refreshContextRoster()
+    }).catch((reason) => emit({ type: 'error', error: safeError(reason) }))
+  })
+  // The SDK's own leave + rejoin failed and it does not retry. Unlike a
+  // moderator removal this does not suppress voice-follow from rejoining.
+  activeClient.on('voiceLost', ({ error }) => {
+    if (stopping || terminalFailure) return
+    emit({ type: 'error', error: safeError(error) })
+    releaseDisconnectedVoiceMedia()
+  })
   const observeVoiceContext = () => {
     try { voiceRuntime?.refreshContextRoster() }
     catch (reason) {

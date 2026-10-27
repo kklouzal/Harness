@@ -754,7 +754,7 @@ test('pinned native video and audio readers receive local frames and confirm EOS
       let audio;
       try {
         const expected = new Uint8Array(3840), expectedSamples = new DataView(expected.buffer);
-        // AudioFrame.protoInfo addresses the backing buffer's start in RTC1.1.0;
+        // AudioFrame.protoInfo addresses the backing buffer's start in RTC 1.2.1;
         // use separately owned frames rather than nonzero-offset typed views.
         for (let block = 0; block < 2; block++) {
           const input = AudioFrame.create(48000, 2, 480);

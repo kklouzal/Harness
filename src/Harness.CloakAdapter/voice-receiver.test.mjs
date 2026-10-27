@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { VoiceMediaSession } from '@cloak-software/bot-sdk'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
-import { consumeVoiceFrames, PcmBufferBudget, refreshAllowedVoiceSubscriptions, voiceMediaReadiness } from './bridge.mjs'
+import { consumeVoiceFrames, observeVoiceRoomLoss, PcmBufferBudget, refreshAllowedVoiceSubscriptions, voiceMediaReadiness } from './bridge.mjs'
 import { createVoiceInputOwner } from './voice-engine.mjs'
 
 const pcm = () => ({ data: new Int16Array(320).fill(1_000), sampleRate: 16_000, channels: 1, samplesPerChannel: 320 })
@@ -154,10 +154,11 @@ async function sdkFixture({ nativeOwner = false } = {}) {
   native.remoteParticipants = new Map([['speaker', peer]])
   native.localParticipant = { identity: 'bot', info: { permission: { canPublish: true } }, publishTrack: async () => {} }
   native.e2eeManager = { keyProvider: { setKey: async () => {} } }
+  let disconnects = 0, sourceCloses = 0
   native.connect = async () => {}
-  native.disconnect = async () => {}
+  native.disconnect = async () => { disconnects++ }
   class Room { constructor() { return native } }
-  class AudioSource { async close() {} }
+  class AudioSource { async close() { sourceCloses++ } }
   class AudioStream {
     constructor() { this.tap = tap('speaker'); addedInput(this.tap) }
     getReader() {
@@ -182,6 +183,7 @@ async function sdkFixture({ nativeOwner = false } = {}) {
     receiveSampleRate: 16_000, receiveChannels: 1 })
   native.emit('trackSubscribed', track, publication, peer)
   return { session, native, inputs, delayed, track, publication, peer, owner, budget,
+    get disconnects() { return disconnects }, get sourceCloses() { return sourceCloses },
     opened(count) { return inputs.length >= count ? Promise.resolve() : new Promise(resolve => opening.add({ count, resolve })) },
   }
 }
@@ -209,6 +211,37 @@ test('actual pinned SDK initial taps replay through delayed subscription events 
     assert.equal((await future).value.identity, 'speaker')
     await iterator.return()
   } finally { await receiver.close(); await fixture.session.detach() }
+})
+
+test('pinned SDK ends the session and its taps when the engine drops the room', async () => {
+  const fixture = await sdkFixture()
+  const receiver = createVoiceFrameReceiver(fixture.session, { releaseFrame: () => {} })
+  const lost = []
+  observeVoiceRoomLoss(fixture.session, info => lost.push(info))
+  try {
+    await refreshAllowedVoiceSubscriptions(fixture.session, () => true, ['speaker'])
+    fixture.delayed.shift()()
+    const iterator = receiver[Symbol.asyncIterator]()
+    const pending = iterator.next()
+    await fixture.opened(1)
+    fixture.inputs[0].push()
+    assert.equal((await pending).value.identity, 'speaker')
+    // rtc-node DisconnectReason.PARTICIPANT_REMOVED: what every voice leave,
+    // including the SDK's own reconnect/rehome rejoin, does to the old room.
+    fixture.native.emit('disconnected', 4)
+    assert.equal((await iterator.next()).value.kind, 'source_end')
+    assert.deepEqual(await fixture.session.closed, { reason: 'disconnected', disconnectReason: 4 })
+    assert.equal(fixture.session.isClosed, true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(lost, [{ reason: 'disconnected', disconnectReason: 4 }])
+    assert.equal(fixture.sourceCloses, 1)
+    // The ended session is never revived: its detach no longer reaches the
+    // engine, so the injected native owner remains the cleanup authority.
+    await fixture.session.detach()
+    assert.equal(fixture.disconnects, 0)
+    await assert.rejects(fixture.session.setVoiceKey({ scope: 'room', key: new Uint8Array(32) }), /detached/)
+    await iterator.return()
+  } finally { await receiver.close() }
 })
 
 test('pinned SDK same-turn unsubscribe retires a swallowed native handoff without freeing claimed frames', async () => {

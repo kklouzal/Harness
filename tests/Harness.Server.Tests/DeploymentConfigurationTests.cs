@@ -337,7 +337,7 @@ public sealed class DeploymentConfigurationTests
 
         Assert.Contains("FROM node:24.22.1-bookworm-slim AS cloak-adapter", dockerfile,
             StringComparison.Ordinal);
-        Assert.Contains("\"@cloak-software/bot-sdk\": \"0.6.1\"", package,
+        Assert.Contains("\"@cloak-software/bot-sdk\": \"0.7.1\"", package,
             StringComparison.Ordinal);
         Assert.Contains("npm ci --ignore-scripts", dockerfile, StringComparison.Ordinal);
         Assert.Contains("voice-engine.mjs", dockerfile, StringComparison.Ordinal);
