@@ -36,26 +36,27 @@ internal static class ChannelSenderLabel
     /// The name as it may appear inside the prefix: no brackets (it cannot close or open a
     /// prefix), no line breaks, control or format characters, whitespace collapsed, no
     /// trailing colons, at most <see cref="MaximumLength"/> characters. Null when nothing is left.
+    /// Characters are judged as whole code points, so supplementary-plane format characters
+    /// (the invisible U+E0000 tag block) are removed too, and an unpaired surrogate becomes U+FFFD.
     /// </summary>
     internal static string? Sanitize(string? name)
     {
         if (name is null) return null;
         var builder = new StringBuilder(name.Length);
+        Span<char> utf16 = stackalloc char[2];
         var pendingSpace = false;
-        foreach (var character in name)
+        foreach (var rune in name.EnumerateRunes())
         {
-            if (character is '[' or ']') continue;
-            var category = char.GetUnicodeCategory(character);
-            if (category == UnicodeCategory.Format) continue;
-            if (char.IsWhiteSpace(character) || char.IsControl(character)
-                || category is UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator)
+            if (rune.Value is '[' or ']' || Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format) continue;
+            // White space includes the line and paragraph separators.
+            if (Rune.IsWhiteSpace(rune) || Rune.IsControl(rune))
             {
                 pendingSpace = builder.Length > 0;
                 continue;
             }
             if (pendingSpace) builder.Append(' ');
             pendingSpace = false;
-            builder.Append(character);
+            builder.Append(utf16[..rune.EncodeToUtf16(utf16)]);
         }
         var text = Trim(builder.ToString());
         if (text.Length > MaximumLength) text = Trim(Truncate(text, MaximumLength));

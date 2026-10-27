@@ -25,6 +25,9 @@ public sealed class ChannelMultiUserTests
     [InlineData("dana:::", "dana")]
     [InlineData("eve : :", "eve")]
     [InlineData("fr\u200Bank\u202E", "frank")]
+    // Invisible tag characters (supplementary-plane Cf) cannot hide a "]: " either.
+    [InlineData("gr\U000E005D\U000E003A\U000E0020ace", "grace")]
+    [InlineData("hal\u2029ice\u0085", "hal ice")]
     [InlineData("::", null)]
     [InlineData("[]", null)]
     [InlineData("", null)]
@@ -38,6 +41,14 @@ public sealed class ChannelMultiUserTests
         Assert.DoesNotContain(']', sanitized);
         Assert.DoesNotContain('\n', sanitized);
         Assert.False(sanitized.EndsWith(':'));
+    }
+
+    [Fact]
+    public void UnpairedSurrogatesBecomeReplacementCharacters()
+    {
+        Assert.Equal("iv�an", ChannelSenderLabel.Sanitize("iv" + '\uD800' + "an"));
+        Assert.Equal("�", ChannelSenderLabel.Sanitize(new string('\uDC00', 1)));
+        Assert.Equal("ok\U0001F600", ChannelSenderLabel.Sanitize("ok\U0001F600"));
     }
 
     [Fact]

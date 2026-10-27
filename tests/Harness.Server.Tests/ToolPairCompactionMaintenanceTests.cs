@@ -26,7 +26,8 @@ public sealed partial class SubagentStoreTests
             await f.Execute("""
                 UPDATE conversations SET reasoning_effort='none'
                 WHERE id=@target_conversation AND owner_user_id=@owner;
-                UPDATE runs SET status='running',started_at=clock_timestamp(),provider_reasoning_effort='high'
+                UPDATE runs SET status='running',started_at=clock_timestamp(),provider_reasoning_effort='high',
+                    multi_user_channel=FALSE
                 WHERE id=@target_run AND owner_user_id=@owner;
                 INSERT INTO tool_executions (
                     id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
@@ -37,6 +38,16 @@ public sealed partial class SubagentStoreTests
                     'completed-pair',gen_random_uuid(),'exec','{}','Verified output','inspect',
                     'succeeded','','',0,clock_timestamp(),clock_timestamp(),clock_timestamp());
                 """, ("target_conversation", conversationId), ("target_run", runId));
+            // The parent conversation is a multi-user channel now, while the target run was claimed
+            // without the block: a pinned run measures its snapshot, an unpinned pass the binding,
+            // and a subagent child is never bound (docs/channels.md#multi-user-channels).
+            await f.Execute("""
+                INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
+                VALUES(@account,@owner,'Multi-user account','test-managed-channel','{}','authenticated',TRUE);
+                INSERT INTO channel_bindings(id,owner_user_id,account_id,agent_id,conversation_id,display_name,
+                    conversation_kind,native_scope_id,native_conversation_id,multi_user)
+                VALUES(gen_random_uuid(),@owner,@account,@agent,@conversation,'Multi-user room','group','server','room',TRUE);
+                """, ("account", Guid.NewGuid()));
 
             var configuration = PostgresTestSupport.Configuration(f.ConnectionString, "unused", "unused");
             var registry = new ProviderRegistryStore(configuration);
@@ -68,6 +79,8 @@ public sealed partial class SubagentStoreTests
                 instruction => instruction.Contains("Original instructions", StringComparison.Ordinal));
             if (childConversation) Assert.Contains(SubagentTools.SystemPrompt, effective, StringComparison.Ordinal);
             else Assert.DoesNotContain(SubagentTools.SystemPrompt, effective, StringComparison.Ordinal);
+            Assert.Equal(!childConversation && !pinnedRun,
+                effective.Contains(MultiUserChannel.PromptBlock, StringComparison.Ordinal));
             Assert.Contains(plugin.CountedContents, content => content == status);
         });
     }
