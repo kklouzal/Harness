@@ -217,11 +217,12 @@ public sealed class StorageGovernancePostgreSqlTests
                         id, owner_user_id, account_id, event_key, kind, conversation_kind,
                         native_conversation_id, native_user_id, native_message_id,
                         content, native_reply_message_id, native_reply_user_id,
-                        native_reply_content, native_mentions, native_attachments,
+                        native_reply_content, native_reply_user_display_name, reply_label,
+                        native_mentions, native_attachments,
                         status, disposition, created_at)
                     VALUES (@inbound, @owner, @account, 'old-denied', 'message', 'group',
                         'room', 'user', 'message', 'duplicate denied payload',
-                        'reply-message', 'reply-user', 'duplicate reply payload',
+                        'reply-message', 'reply-user', 'duplicate reply payload', 'Reply Nick', 'Reply Nick',
                         '[{"Kind":"user","NativeId":"mentioned-user"}]'::jsonb,
                         '[{"NativeId":"file","FileName":"private.txt","Kind":"file","MediaType":null,"ByteLength":null,"Address":{"ScopeId":null,"ConversationId":"room","ThreadId":null}}]'::jsonb,
                         'ignored', 'not_authorized', @old);
@@ -312,7 +313,7 @@ public sealed class StorageGovernancePostgreSqlTests
             Assert.Equal(1L, await ScalarAsync(verify,
                 "SELECT count(*) FROM message_attachments WHERE id=@id", attached));
             Assert.Equal(1L, await ScalarAsync(verify,
-                "SELECT count(*) FROM channel_inbound_events WHERE id=@id AND content IS NULL AND native_reply_content IS NULL AND native_mentions='[]'::jsonb AND native_attachments='[]'::jsonb AND payload_pruned_at IS NOT NULL",
+                "SELECT count(*) FROM channel_inbound_events WHERE id=@id AND content IS NULL AND native_reply_content IS NULL AND native_reply_user_display_name IS NULL AND reply_label IS NULL AND native_mentions='[]'::jsonb AND native_attachments='[]'::jsonb AND payload_pruned_at IS NOT NULL",
                 inbound));
             Assert.Equal(0L, await ScalarAsync(verify,
                 "SELECT count(*) FROM channel_topology_events WHERE id=@id", oldTopology));

@@ -679,14 +679,17 @@ public sealed partial class ChannelTransportPostgreSqlTests
             {
                 Assert.True(await instructions.MoveNextAsync());
                 Assert.Contains("replacement", instructions.Current.Content, StringComparison.Ordinal);
-                Assert.Contains("quoted-message", instructions.Current.Content, StringComparison.Ordinal);
+                // The replacement keeps the reply context, which names its author, not native IDs.
+                Assert.Contains("[Reply to a message from an unknown user]", instructions.Current.Content, StringComparison.Ordinal);
+                Assert.DoesNotContain("quoted-message", instructions.Current.Content, StringComparison.Ordinal);
                 Assert.Contains("quoted content", instructions.Current.Content, StringComparison.Ordinal);
                 instructions.Current.Accept();
             }
             await activeEdit;
             var canonicalReplacement = await ScalarAsync<string>(connectionString,
                 "SELECT content FROM messages WHERE run_id=@id AND role='user'", runId);
-            Assert.Contains("quoted-message", canonicalReplacement, StringComparison.Ordinal);
+            Assert.StartsWith("[Reply to a message from an unknown user]\nquoted content\n\n", canonicalReplacement,
+                StringComparison.Ordinal);
             Assert.Contains("quoted content", canonicalReplacement, StringComparison.Ordinal);
             Assert.EndsWith("replacement", canonicalReplacement, StringComparison.Ordinal);
             await mutations.ReceiveAsync(account, new(

@@ -208,11 +208,45 @@ public sealed class CloakChannelAdapterTests
         var message = CloakInboundMapper.Parse(value);
         Assert.Equal("prior", message.RepliedTo!.NativeMessageId);
         Assert.Equal("context", message.RepliedTo.Content);
+        Assert.Null(message.RepliedTo.NativeUserDisplayName);
         Assert.Equal(new ChannelMentionTarget("user", "bot"),
             Assert.Single(message.Mentions!));
         var attachment = Assert.Single(message.Attachments!);
         Assert.Equal("file-id", attachment.NativeId);
         Assert.Equal(message.Address, attachment.Address);
+    }
+
+    [Fact]
+    public void InboundMapperReadsTheRepliedToAuthorsVisibleNameWithTheSenderNameBounds()
+    {
+        JsonElement Reply(object? name) => JsonSerializer.SerializeToElement(new
+        {
+            eventKey = "message:m1",
+            kind = "message",
+            conversationKind = "group",
+            scopeId = "server",
+            conversationId = "channel",
+            userId = "user",
+            userDisplayName = "Sender Nick",
+            messageId = "m1",
+            content = "agreed",
+            repliedTo = new { messageId = "prior", userId = "other", userDisplayName = name }
+        });
+        var message = CloakInboundMapper.Parse(Reply("Ann Nick"));
+        Assert.Equal(("Sender Nick", "Ann Nick"), (message.NativeUserDisplayName, message.RepliedTo!.NativeUserDisplayName));
+        Assert.Null(CloakInboundMapper.Parse(Reply(null)).RepliedTo!.NativeUserDisplayName);
+        Assert.Equal(new string('a', 500), CloakInboundMapper.Parse(Reply(new string('a', 500))).RepliedTo!.NativeUserDisplayName);
+        foreach (var invalid in new object[] { "", "   ", new string('a', 501), 7 })
+            Assert.Throws<ChannelProtocolException>(() => CloakInboundMapper.Parse(Reply(invalid)));
+        // The shared adapter contract applies the same bound to any adapter's reply name.
+        var envelope = new ChannelInboundEnvelope("message:m1", "message", "group", new("server", "channel", null),
+            "user", "Sender", "m1", null, "agreed", null,
+            RepliedTo: new("prior", "other", null, null, new string('a', 501)));
+        Assert.Throws<ChannelManagementValidationException>(() => ChannelInboundContract.Validate(envelope));
+        Assert.Throws<ChannelManagementValidationException>(() => ChannelInboundContract.Validate(envelope with
+        { NativeUserDisplayName = new string('a', 501), RepliedTo = envelope.RepliedTo! with { NativeUserDisplayName = null } }));
+        Assert.Equal("Ann", ChannelInboundContract.Validate(envelope with
+        { RepliedTo = envelope.RepliedTo! with { NativeUserDisplayName = "Ann" } }).RepliedTo!.NativeUserDisplayName);
     }
 
     [Fact]

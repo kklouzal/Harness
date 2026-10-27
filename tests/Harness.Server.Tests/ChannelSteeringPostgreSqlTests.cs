@@ -77,6 +77,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             const string projected = "[Reply to a message from Allowed]\nRefactor the parser\n\n" +
                 "Keep the public API stable and documented";
             Assert.Equal("[User steering follow-up]\n" + projected, delivered.Content);
+            // Steering decides the reply author's name and stores it like admission does.
+            Assert.Equal("Allowed", await ScalarAsync<string>(cs,
+                "SELECT reply_label FROM channel_inbound_events WHERE id=@id", waiting.Id));
             Assert.Equal("Refactor the parser\n\n[User steering follow-up]\n" + projected, await ScalarAsync<string>(cs,
                 "SELECT content FROM messages WHERE run_id=@id AND role='user'", run));
             var revision = await ScalarAsync<int>(cs, "SELECT turn_revision FROM channel_inbound_events WHERE id=@id", waiting.Id);

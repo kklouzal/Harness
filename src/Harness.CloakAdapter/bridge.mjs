@@ -2757,19 +2757,24 @@ async function spoolVoiceUtterance(session, connection, identity, pcm, bufferBud
   await prepareVoiceUtteranceSpool(path, pcm, bufferBudget, () =>
     session === voiceMedia && voiceRuntime?.speakerAllowed(connection, identity) === true
       ? { sessionId: voiceContext?.currentId(), speakerEpoch: voiceRuntime.speakerEpoch(identity) }
-      : null, sessionId => emit(voiceUtteranceEnvelope({
+      : null, sessionId => emit(voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, nameResolver)))
+}
+
+// The speaker's visible name comes from the cache only: no lookup can delay the utterance.
+export function voiceUtteranceEvent(id, connection, identity, sessionId, path, timing, resolver = null) {
+  return voiceUtteranceEnvelope({
     eventKey: `voice:${id}`,
     messageId: `voice:${id}`,
     scopeId: connection.serverId,
     conversationId: connection.channelId,
     userId: identity,
-    userDisplayName: nameResolver?.known(connection.serverId, identity) ?? null,
+    userDisplayName: resolver?.known(connection.serverId, identity) ?? null,
     sessionId,
     audioPath: path,
     mediaType: 'audio/wav',
     occurredAt: timing.endedAt,
     ...timing,
-  })))
+  })
 }
 
 function normalizedEmojiCharacter(value) {
