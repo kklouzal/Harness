@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Exercise pinned Codex 0.162.1 host IPC and a real JS dynamic-tool callback.
+"""Exercise pinned Codex 0.164.0 host IPC and a real JS dynamic-tool callback.
 
 Python 3.11+. No model calls, credentials, or workspace files. Pass a direct host
 command, or `docker run --rm -i --network none --entrypoint
 /usr/local/bin/codex-code-mode-host IMAGE`. IPC deadline: 20 seconds; independent
 owned cleanup controls have bounded waits and fail explicitly when unconfirmed.
 Verifies success and failure callback delivery, not provider/model tool selection.
-Wire contract: openai/codex rust-v0.162.1 code-mode-protocol/src/host.
+Wire contract: openai/codex rust-v0.164.0 code-mode-protocol/src/host.
 """
 import asyncio
 from contextlib import suppress

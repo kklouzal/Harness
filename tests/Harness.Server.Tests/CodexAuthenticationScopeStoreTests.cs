@@ -242,9 +242,9 @@ public sealed class CodexAuthenticationScopeStoreTests
     private sealed class ScopeHome : IDisposable
     {
         internal string Path { get; } = Directory.CreateTempSubdirectory("harness-codex-scope-").FullName;
-        internal CodexAuthenticationScopeStore Store() => new(new("/unused/codex", Path, "codex-cli 0.162.1"));
+        internal CodexAuthenticationScopeStore Store() => new(new("/unused/codex", Path, "codex-cli 0.164.0"));
         internal CodexAuthenticationScopeStore Store(Action<string> synchronizeDirectory) =>
-            new(new("/unused/codex", Path, "codex-cli 0.162.1"), synchronizeDirectory);
+            new(new("/unused/codex", Path, "codex-cli 0.164.0"), synchronizeDirectory);
         public void Dispose() => Directory.Delete(Path, recursive: true);
     }
 }

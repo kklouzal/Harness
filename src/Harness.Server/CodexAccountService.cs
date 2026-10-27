@@ -649,7 +649,7 @@ internal sealed class CodexAccountService(
                     _ = await ReadAccountAsync(session.Token);
                     break;
                 }
-                // Native 0.162.1 reloads before successful completion and then
+                // Native 0.164.0 reloads before successful completion and then
                 // publishes account/updated. Join that following observation
                 // before publishing our reconciled account and generation.
                 await WaitForManagedAccountUpdateAsync(session.Notifications, session.Token);

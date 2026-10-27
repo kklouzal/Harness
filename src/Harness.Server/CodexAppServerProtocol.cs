@@ -47,7 +47,7 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("platformOs")] string PlatformOs,
         [property: JsonPropertyName("codexHome")] string CodexHome);
 
-    // Codex 0.162.1 app-server v2 protocol. These shapes are intentionally
+    // Codex 0.164.0 app-server v2 protocol. These shapes are intentionally
     // limited to non-secret account state, device-code data, and model metadata.
     internal sealed record GetAccountParams(
         [property: JsonPropertyName("refreshToken")] bool RefreshToken = false);

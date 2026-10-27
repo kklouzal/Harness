@@ -31,7 +31,7 @@ public sealed partial class CodexAppServerClientTests
                 id = 1,
                 result = new
                 {
-                    userAgent = "codex-cli/0.162.1",
+                    userAgent = "codex-cli/0.164.0",
                     platformFamily = "unix",
                     platformOs = "linux",
                     codexHome = "/tmp/codex-home"
@@ -48,7 +48,7 @@ public sealed partial class CodexAppServerClientTests
             CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
         await initialized.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal("codex-cli/0.162.1", connection.InitializeResponse!.UserAgent);
+        Assert.Equal("codex-cli/0.164.0", connection.InitializeResponse!.UserAgent);
         Assert.Equal("/tmp/codex-home", connection.InitializeResponse.CodexHome);
         Assert.Equal("codex", factory.Options!.FileName);
         Assert.Equal(["app-server", "--stdio"], factory.Options.Arguments);
@@ -1488,7 +1488,7 @@ public sealed partial class CodexAppServerClientTests
         var host = new CodexAppServerConnectionHost(new CodexAppServerClient(
             new AuthenticationFixtureProcessFactory(factory)));
         var service = new CodexAccountService(host,
-            new("/unused", "/unused", "codex-cli 0.162.1"), TimeProvider.System,
+            new("/unused", "/unused", "codex-cli 0.164.0"), TimeProvider.System,
             new TestCodexAuthenticationScopeStore(), outcome == "cancel_timeout"
                 ? TimeSpan.FromMilliseconds(100) : TimeSpan.FromSeconds(10));
         try
@@ -1758,7 +1758,7 @@ public sealed partial class CodexAppServerClientTests
     {
         var client = new CodexAppServerClient(new AuthenticationFixtureProcessFactory(factory));
         return new(new CodexAppServerConnectionHost(client), new CodexSettings(
-                "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.162.1"),
+                "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.164.0"),
             timeProvider ?? TimeProvider.System,
             authenticationScope ?? new TestCodexAuthenticationScopeStore(), loginCancelTimeout);
     }
@@ -2113,7 +2113,7 @@ public sealed partial class CodexAppServerClientTests
         var client = new CodexAppServerClient(factory);
         var host = new CodexAppServerConnectionHost(client);
         var settings = new CodexSettings(
-            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.162.1");
+            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.164.0");
         await using var accountService = new CodexAccountService(
             host, settings, TimeProvider.System, new TestCodexAuthenticationScopeStore());
         var runtime = new CodexAppServerRuntime(host);
@@ -2309,6 +2309,98 @@ public sealed partial class CodexAppServerClientTests
 
         await toolObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
         Assert.Contains(result.Events, value => value.CallId == "call-1");
+    }
+
+    [Fact]
+    public async Task RuntimeAnswersConcurrentlyIssuedDynamicToolRequestsOneAtATimeInArrivalOrder()
+    {
+        // Native 0.164.0 issues every dynamic call of one model response before any
+        // result returns. Harness keeps executing and recording them serially.
+        var schema = JsonDocument.Parse("{\"type\":\"object\"}").RootElement.Clone();
+        var bothQueued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handled = new List<string>();
+        var active = 0;
+        var maximumActive = 0;
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-parallel" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-parallel", status = "inProgress", items = Array.Empty<object>() } });
+            foreach (var ordinal in new[] { 1, 2 })
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "item/started",
+                    @params = new
+                    {
+                        threadId = "thread-parallel",
+                        turnId = "turn-parallel",
+                        item = new { id = $"call-{ordinal}", type = "dynamicToolCall" }
+                    }
+                });
+            foreach (var ordinal in new[] { 1, 2 })
+                await process.WriteServerMessageAsync(new
+                {
+                    id = $"request-{ordinal}",
+                    method = "item/tool/call",
+                    @params = new
+                    {
+                        threadId = "thread-parallel",
+                        turnId = "turn-parallel",
+                        callId = $"call-{ordinal}",
+                        @namespace = (string?)null,
+                        tool = "lookup",
+                        arguments = new { ordinal }
+                    }
+                });
+            bothQueued.SetResult();
+            foreach (var ordinal in new[] { 1, 2 })
+            {
+                using var response = await process.ReadClientMessageAsync();
+                Assert.Equal($"request-{ordinal}", response.RootElement.GetProperty("id").GetString());
+                var result = response.RootElement.GetProperty("result");
+                Assert.True(result.GetProperty("success").GetBoolean());
+                Assert.Equal($"call-{ordinal}", result.GetProperty("contentItems")[0].GetProperty("text").GetString());
+            }
+            foreach (var ordinal in new[] { 1, 2 })
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "item/completed",
+                    @params = new
+                    {
+                        threadId = "thread-parallel",
+                        turnId = "turn-parallel",
+                        item = new { id = $"call-{ordinal}", type = "dynamicToolCall" }
+                    }
+                });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-parallel", turn = new { id = "turn-parallel", status = "completed", items = Array.Empty<object>() } } });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", DynamicTools: [new("function", "lookup", "lookup", schema)]),
+            async (call, _) =>
+            {
+                maximumActive = Math.Max(maximumActive, Interlocked.Increment(ref active));
+                try
+                {
+                    // Both requests are queued before the first result. Give a concurrent
+                    // dispatcher the opportunity to start the second one.
+                    await bothQueued.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                    await Task.Delay(TimeSpan.FromMilliseconds(100));
+                    handled.Add(call.CallId);
+                    return new CodexAppServerProtocol.DynamicToolCallResponse(
+                        [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText(call.CallId)], true);
+                }
+                finally { Interlocked.Decrement(ref active); }
+            },
+            TimeSpan.FromSeconds(5));
+
+        Assert.Equal(["call-1", "call-2"], handled);
+        Assert.Equal(1, maximumActive);
+        Assert.Equal(["call-1", "call-2"],
+            result.Events.Where(value => value.Kind == "toolCall").Select(value => value.CallId));
     }
 
     [Theory]
@@ -3537,9 +3629,9 @@ public sealed partial class CodexAppServerClientTests
             "features.multi_agent_v2",
             "features.plugins",
             "features.remote_plugin",
+            "features.request_permissions_tool",
             "features.shell_tool",
             "features.standalone_web_search",
-            "features.stable_environment_tools",
             "features.tool_suggest",
             "features.unified_exec",
             "features.view_image",

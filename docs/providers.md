@@ -329,7 +329,16 @@ choice, not a measured throughput limit; the reading it acts on can be up to 2 s
 
 ## Native Codex
 
-The shipped image pins `codex-cli 0.162.1`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools (including a run's selected [MCP tools](mcp.md#native-providers), whose changed snapshot starts a new thread) and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
+The shipped image pins `codex-cli 0.164.0`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools (including a run's selected [MCP tools](mcp.md#native-providers), whose changed snapshot starts a new thread) and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again. Codex's own `AGENTS.md` discovery is disabled; Harness delivers [project instructions](context.md#project-instructions) in the input instead.
+
+Threads and turns run with no native execution environment, and the thread configuration turns
+off native shell, exec, image viewing, browser, web search, plugin, agent, goal, planning,
+user-input and permission-request tools. Since 0.164.0 the native `apply_patch` tool is offered to
+every bundled model whether or not an environment exists, and the release has no setting that
+withdraws it. A call cannot run without an environment: Codex answers the model with a
+"No usable execution environment" error, changes no files and sends Harness no request. Codex
+0.164.0 can also issue several dynamic-tool calls from one model response at once. Harness answers
+them one at a time in arrival order, the same order the Harness transcript records.
 
 Provider settings offers sign-in even when Codex is already authenticated. The native
 device-code flow can replace expired access or choose another account without deleting
@@ -344,7 +353,7 @@ Expired. A fresh process then reports actual account presence. Those states desc
 settled interaction; they do not promise credential rollback. Cancellation can race with a
 native credential commit. Unknown retirement reports unavailable and quarantines the
 writer instead of admitting a replacement. Aborting a browser poll only stops that poll.
-The pinned 0.162.1 release also has a native 45-second stdio EOF watchdog. Its forced
+The pinned 0.164.0 release also has a native 45-second stdio EOF watchdog. Its forced
 nonzero exit cannot prove credential persistence completed and follows that unavailable,
 unresolved-scope path; Harness does not disable or patch the vendor watchdog.
 

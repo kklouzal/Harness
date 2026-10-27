@@ -140,9 +140,11 @@ internal sealed class CodexAppServerRuntime(
             ["features.multi_agent_v2"] = JsonSerializer.SerializeToElement(false),
             ["features.plugins"] = JsonSerializer.SerializeToElement(false),
             ["features.remote_plugin"] = JsonSerializer.SerializeToElement(false),
+            // Since 0.164.0 the native permission-request tool is gated only by this
+            // feature, not by an available environment. Override a persisted opt-in.
+            ["features.request_permissions_tool"] = JsonSerializer.SerializeToElement(false),
             ["features.shell_tool"] = JsonSerializer.SerializeToElement(false),
             ["features.standalone_web_search"] = JsonSerializer.SerializeToElement(false),
-            ["features.stable_environment_tools"] = JsonSerializer.SerializeToElement(false),
             ["features.tool_suggest"] = JsonSerializer.SerializeToElement(false),
             ["features.unified_exec"] = JsonSerializer.SerializeToElement(false),
             ["features.view_image"] = JsonSerializer.SerializeToElement(false),

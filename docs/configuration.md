@@ -106,7 +106,7 @@ Compose fixes the server workspace root to `/var/lib/harness/workspaces`, the ex
 
 The sidecar accepts `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`, defaulting to `en_US.UTF-8` and `America/Phoenix`. The locale and IANA zone must exist in its image. Host clock synchronization does not choose either value. Per-agent `$HOME`, `$TMPDIR` and `.tools` are persistent workspace directories; global `/tmp` and `/dev/shm` are bounded volatile mounts.
 
-Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and required CLI identity (`codex-cli 0.162.1`) through the server image/configuration. The Cloak bridge uses `Channels:Cloak:StatePath`, `NodeExecutablePath`, and `BridgeScriptPath`. These settings are implementation paths, not model-visible credentials. The [Dockerfile](../src/Harness.Server/Dockerfile) and package lockfiles are authoritative for shipped tool versions.
+Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and required CLI identity (`codex-cli 0.164.0`) through the server image/configuration. The Cloak bridge uses `Channels:Cloak:StatePath`, `NodeExecutablePath`, and `BridgeScriptPath`. These settings are implementation paths, not model-visible credentials. The [Dockerfile](../src/Harness.Server/Dockerfile) and package lockfiles are authoritative for shipped tool versions.
 
 `HARNESS_PORT` controls the external web port; it is not a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
 

@@ -113,7 +113,7 @@ public sealed class CodexProcessStartOwnershipTests
     public async Task ManagedLoginStartupFailureKeepsDurablePendingEvenAfterQualifiedProcessRetirement()
     {
         using var fixture = new ChildFixture();
-        var settings = new CodexSettings(fixture.Script, fixture.Home, "codex-cli 0.162.1");
+        var settings = new CodexSettings(fixture.Script, fixture.Home, "codex-cli 0.164.0");
         var factory = new CodexAppServerProcessFactory(info => info.StandardOutputEncoding = new FailingDecoderEncoding());
         var scope = new CodexAuthenticationScopeStore(settings);
         Assert.Equal(0, await scope.ReadGenerationAsync());
