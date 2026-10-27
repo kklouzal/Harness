@@ -204,6 +204,11 @@ public sealed class ReasoningMarkupNormalizerTests
             AssertIdempotent(text, true);
             var reasoning = random.Next(2) == 0 ? null : "PROVIDER";
             var whole = Stream([text], reasoning);
+            // Whole-text normalization, which skips the state machine for text
+            // without a token, agrees with the streamed state machine.
+            var normalized = ReasoningMarkupNormalizer.Normalize(text, reasoning is not null);
+            Assert.Equal(whole.Result.Content, normalized.Content);
+            if (reasoning is null) Assert.Equal(whole.Result.Reasoning, normalized.Reasoning);
             var points = SplitPoints(text).ToArray();
             var chunks = new List<string>();
             var start = 0;

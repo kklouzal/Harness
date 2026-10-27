@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 using System.Text.Json;
 
@@ -19,6 +20,7 @@ internal static class GemmaControlTokens
     internal const string Think = "<|think|>";
     private const char ZeroWidthSpace = '​';
     private static readonly string[] Tokens = [ChannelOpen, ChannelClose, TurnOpen, TurnClose, Think];
+    private static readonly SearchValues<string> TokenSearch = SearchValues.Create(Tokens, StringComparison.Ordinal);
 
     // Every token starts with '<' and contains no other '<', so occurrences never
     // overlap and a partial match can only begin at a '<'.
@@ -36,12 +38,9 @@ internal static class GemmaControlTokens
         return false;
     }
 
-    private static bool StartsWithToken(ReadOnlySpan<char> text)
-    {
-        foreach (var token in Tokens)
-            if (text.StartsWith(token)) return true;
-        return false;
-    }
+    // Text without a literal token is left unchanged by B1 and by rules A1-A3:
+    // a token that a removal joins together needs a removal first.
+    internal static bool ContainsToken(ReadOnlySpan<char> text) => text.IndexOfAny(TokenSearch) >= 0;
 
     // B1: makes literal control-token text inert for a server that tokenizes
     // message text with special-token parsing. A zero-width space after '<'
@@ -54,9 +53,9 @@ internal static class GemmaControlTokens
         ArgumentNullException.ThrowIfNull(text);
         StringBuilder? result = null;
         var copied = 0;
-        for (var index = text.IndexOf('<'); index >= 0; index = text.IndexOf('<', index + 1))
+        for (var found = text.AsSpan().IndexOfAny(TokenSearch); found >= 0; found = text.AsSpan(copied).IndexOfAny(TokenSearch))
         {
-            if (!StartsWithToken(text.AsSpan(index))) continue;
+            var index = copied + found;
             result ??= new StringBuilder(text.Length + 8);
             result.Append(text, copied, index + 1 - copied).Append(ZeroWidthSpace);
             copied = index + 1;
@@ -113,12 +112,6 @@ internal static class GemmaControlTokens
         }
     }
 
-    // A cheap prefilter: text without these sequences cannot contain any token
-    // or a "</think>" line, so every normalization rule leaves it unchanged.
-    internal static bool MayContainMarkup(string text) =>
-        text.Contains("<|", StringComparison.Ordinal)
-        || text.Contains("|>", StringComparison.Ordinal)
-        || text.Contains(ReasoningMarkupNormalizer.ThinkEnd, StringComparison.Ordinal);
 }
 
 // A: normalizes assistant content from an OpenAI-compatible provider. Content is
@@ -207,7 +200,11 @@ internal sealed class ReasoningMarkupNormalizer
     internal static Result Normalize(string content, bool reasoningPresent)
     {
         ArgumentNullException.ThrowIfNull(content);
-        if (!GemmaControlTokens.MayContainMarkup(content)) return new(content, null);
+        if (!GemmaControlTokens.ContainsToken(content))
+            // Only A4 can apply; this is what the state machine computes for such text.
+            return reasoningPresent && TrySplitThinkEnd(content, out var before, out var after)
+                ? new(after, before.Length == 0 ? null : before)
+                : new(content, null);
         var normalizer = new ReasoningMarkupNormalizer(int.MaxValue,
             () => new InvalidOperationException("Unbounded normalization exceeded its reasoning budget."));
         normalizer.AppendContent(content, null);
