@@ -41,13 +41,16 @@ public sealed class ClaudeCodeProtocolTests
         Assert.Equal(catalog.Models[0], ClaudeCodeProtocol.Selected(catalog, "claude-opus-5-5"));
     }
 
+    // The pinned version, so each malformed row fails for its model facts.
+    private const string PinnedCatalogPrefix = "{\"claude_code_version\":\"" + ClaudeCodeSettings.NativeVersion + "\",";
+
     [Theory]
     [InlineData("{\"claude_code_version\":\"2.1.295\",\"models\":[{}]}")]
     [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\"}]}")]
-    [InlineData("{\"claude_code_version\":\"2.1.311\",\"models\":[]}")]
-    [InlineData("{\"claude_code_version\":\"2.1.311\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true}]}")]
-    [InlineData("{\"claude_code_version\":\"2.1.311\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"high\",\"high\"]}]}")]
-    [InlineData("{\"claude_code_version\":\"2.1.311\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"off\"]}]}")]
+    [InlineData(PinnedCatalogPrefix + "\"models\":[]}")]
+    [InlineData(PinnedCatalogPrefix + "\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true}]}")]
+    [InlineData(PinnedCatalogPrefix + "\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"high\",\"high\"]}]}")]
+    [InlineData(PinnedCatalogPrefix + "\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"off\"]}]}")]
     public void MalformedNativeModelFactsFailClosed(string json) =>
         Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.Catalog(JsonSerializer.Deserialize<JsonElement>(json)));
 
@@ -190,5 +193,5 @@ public sealed class ClaudeCodeProtocolTests
     }
 
     private static ClaudeCodeCatalog Catalog(params object[] models) => ClaudeCodeProtocol.Catalog(
-        JsonSerializer.SerializeToElement(new { claude_code_version = "2.1.311", models }));
+        JsonSerializer.SerializeToElement(new { claude_code_version = ClaudeCodeSettings.NativeVersion, models }));
 }

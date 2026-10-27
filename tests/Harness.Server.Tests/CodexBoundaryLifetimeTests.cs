@@ -532,7 +532,7 @@ public sealed partial class CodexAppServerClientTests
         var factory = new PossibleWriterFixtureFactory(inner);
         await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         await using var service = new CodexAccountService(host,
-            new("/unused", "/unused", "codex-cli 0.164.0"), TimeProvider.System,
+            new("/unused", "/unused", CodexSettings.DefaultRequiredVersion), TimeProvider.System,
             new TestCodexAuthenticationScopeStore());
         try
         {
@@ -729,7 +729,7 @@ public sealed partial class CodexAppServerClientTests
         }));
         var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
         var service = new CodexAccountService(host,
-            new("/unused", "/unused", "codex-cli 0.164.0"), TimeProvider.System,
+            new("/unused", "/unused", CodexSettings.DefaultRequiredVersion), TimeProvider.System,
             new TestCodexAuthenticationScopeStore());
         try
         {
@@ -956,7 +956,7 @@ public sealed partial class CodexAppServerClientTests
     {
         var home = Directory.CreateTempSubdirectory("harness-codex-scope-service-").FullName;
         var metadata = Path.Combine(home, ".harness");
-        var scope = new CodexAuthenticationScopeStore(new("/unused", home, "codex-cli 0.164.0"));
+        var scope = new CodexAuthenticationScopeStore(new("/unused", home, CodexSettings.DefaultRequiredVersion));
         var factory = InitializedFactory(async process =>
         {
             using var start = await process.ReadClientMessageAsync();
@@ -1009,7 +1009,7 @@ public sealed partial class CodexAppServerClientTests
     public async Task InvalidManagedScopeStillAllowsIndependentNativeReadonlyAccountInspection()
     {
         var home = Directory.CreateTempSubdirectory("harness-codex-scope-status-").FullName;
-        var scope = new CodexAuthenticationScopeStore(new("/unused", home, "codex-cli 0.164.0"));
+        var scope = new CodexAuthenticationScopeStore(new("/unused", home, CodexSettings.DefaultRequiredVersion));
         Directory.CreateDirectory(Path.GetDirectoryName(scope.FilePath)!);
         await File.WriteAllTextAsync(scope.FilePath, "invalid-json");
         var factory = InitializedFactory(async process =>

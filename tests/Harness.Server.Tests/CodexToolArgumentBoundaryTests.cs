@@ -70,7 +70,7 @@ public sealed partial class CodexAppServerClientTests
             await process.ServerLifetime;
         });
         await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
-        var adapter = new CodexProviderAdapter(runtime, new CodexSettings("/unused", "/unused", "codex-cli 0.164.0"), new TestCodexAuthenticationScopeStore());
+        var adapter = new CodexProviderAdapter(runtime, new CodexSettings("/unused", "/unused", CodexSettings.DefaultRequiredVersion), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
             null, "test", TimeSpan.FromSeconds(5), true, 0);
         Task<HarnessToolResult> Handle(HarnessToolCall call)

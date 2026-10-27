@@ -1488,7 +1488,7 @@ public sealed partial class CodexAppServerClientTests
         var host = new CodexAppServerConnectionHost(new CodexAppServerClient(
             new AuthenticationFixtureProcessFactory(factory)));
         var service = new CodexAccountService(host,
-            new("/unused", "/unused", "codex-cli 0.164.0"), TimeProvider.System,
+            new("/unused", "/unused", CodexSettings.DefaultRequiredVersion), TimeProvider.System,
             new TestCodexAuthenticationScopeStore(), outcome == "cancel_timeout"
                 ? TimeSpan.FromMilliseconds(100) : TimeSpan.FromSeconds(10));
         try
@@ -1758,7 +1758,7 @@ public sealed partial class CodexAppServerClientTests
     {
         var client = new CodexAppServerClient(new AuthenticationFixtureProcessFactory(factory));
         return new(new CodexAppServerConnectionHost(client), new CodexSettings(
-                "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.164.0"),
+                "/usr/local/bin/codex", "/var/lib/harness/codex", CodexSettings.DefaultRequiredVersion),
             timeProvider ?? TimeProvider.System,
             authenticationScope ?? new TestCodexAuthenticationScopeStore(), loginCancelTimeout);
     }
@@ -2113,7 +2113,7 @@ public sealed partial class CodexAppServerClientTests
         var client = new CodexAppServerClient(factory);
         var host = new CodexAppServerConnectionHost(client);
         var settings = new CodexSettings(
-            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.164.0");
+            "/usr/local/bin/codex", "/var/lib/harness/codex", CodexSettings.DefaultRequiredVersion);
         await using var accountService = new CodexAccountService(
             host, settings, TimeProvider.System, new TestCodexAuthenticationScopeStore());
         var runtime = new CodexAppServerRuntime(host);

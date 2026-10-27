@@ -183,7 +183,7 @@ public sealed class ToolAdvertisingTests
     {
         var tools = HarnessToolCatalog.ForConversation(child, cloakBound, coding, languageTools);
         var runtime = new CaptureRuntime();
-        var adapter = new CodexProviderAdapter(runtime, new("/test/codex", "/test/state", "codex-cli 0.164.0"), new TestCodexAuthenticationScopeStore());
+        var adapter = new CodexProviderAdapter(runtime, new("/test/codex", "/test/state", CodexSettings.DefaultRequiredVersion), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
             null, "test-model", TimeSpan.FromSeconds(30), true, 0);
         await adapter.ExecuteTurnAsync(provider, new HarnessTurnRequest([HarnessMessage.User("Task")], provider.Model,

@@ -327,7 +327,8 @@ public sealed class ClaudeCodeRuntimeBoundaryTests
             Directory.CreateDirectory(_directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             Home = Path.Combine(_directory, "home");
             var executable = Path.Combine(_directory, "native-fixture");
-            File.WriteAllText(executable, Script.Replace("MODE_LITERAL", JsonSerializer.Serialize(mode), StringComparison.Ordinal));
+            File.WriteAllText(executable, Script.Replace("MODE_LITERAL", JsonSerializer.Serialize(mode), StringComparison.Ordinal)
+                .Replace("NATIVE_VERSION", ClaudeCodeSettings.NativeVersion, StringComparison.Ordinal));
             File.SetUnixFileMode(executable, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             Runtime = new(new(executable, Home, ClaudeCodeSettings.DefaultRequiredVersion), new ClaudeCodeRuntimeTests.FixtureAccount(), Admission);
         }
@@ -414,7 +415,7 @@ for line in sys.stdin:
    (home/'initialization-received').write_text(str(os.getpid()))
    time.sleep(60)
    os._exit(0)
-  out({'type':'control_response','response':{'subtype':'success','request_id':x['request_id'],'response':{'claude_code_version':'2.1.311','models':[{'value':'probe-model','resolvedModel':'probe-model','displayName':'Fixture','description':'Synthetic known model'}]}}})
+  out({'type':'control_response','response':{'subtype':'success','request_id':x['request_id'],'response':{'claude_code_version':'NATIVE_VERSION','models':[{'value':'probe-model','resolvedModel':'probe-model','displayName':'Fixture','description':'Synthetic known model'}]}}})
  elif x.get('type')=='user':
   if mode in ['partial_blocks','partial_success','durable_partial','durable_partial_success','active_partial_success','missing_delta_type','oversized_delta']:
    pieces=[('text','first'),('thinking','reason'),('text','last')] if mode in ['partial_blocks','partial_success'] else [('text','first'),('text','last')]
