@@ -29,12 +29,20 @@ internal static class McpSchema
             last_status text NOT NULL DEFAULT 'unknown' CHECK (last_status IN ('unknown','connected','error','failed','needs_auth')),
             last_error text CHECK (last_error IS NULL OR char_length(last_error) BETWEEN 1 AND 2000),
             last_checked_at timestamptz,
+            -- The server's discovered capabilities (null until first connected), the owner's "Offer
+            -- prompts as commands" switch, and resource counts from the last listing.
+            offer_prompts boolean NOT NULL DEFAULT true,
+            capabilities jsonb CHECK (capabilities IS NULL OR jsonb_typeof(capabilities)='object'),
+            resource_count integer CHECK (resource_count IS NULL OR resource_count >= 0),
+            resource_template_count integer CHECK (resource_template_count IS NULL OR resource_template_count >= 0),
+            resource_counts_complete boolean NOT NULL DEFAULT false,
             revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
             created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             CONSTRAINT mcp_servers_owner_name_key UNIQUE (owner_user_id, name),
             CONSTRAINT mcp_servers_id_owner_key UNIQUE (id, owner_user_id),
-            CONSTRAINT mcp_servers_http_private_check CHECK (url ~ '^https://' OR allow_private_network)
+            CONSTRAINT mcp_servers_http_private_check CHECK (url ~ '^https://' OR allow_private_network),
+            CHECK ((resource_count IS NULL) = (resource_template_count IS NULL))
         );
 
         -- Static headers / bearer token ('static') and the OAuth credential ('oauth': the owner's
@@ -49,16 +57,14 @@ internal static class McpSchema
             ciphertext bytea NOT NULL CHECK (octet_length(ciphertext) BETWEEN 38 AND 300000),
             header_names text[] NOT NULL DEFAULT '{}' CHECK (cardinality(header_names) <= 32),
             has_token boolean NOT NULL DEFAULT false,
+            oauth_client boolean NOT NULL DEFAULT false,
+            oauth_issuer text CHECK (oauth_issuer IS NULL OR char_length(oauth_issuer) BETWEEN 1 AND 2048),
+            oauth_scope text CHECK (oauth_scope IS NULL OR char_length(oauth_scope) BETWEEN 1 AND 4096),
+            oauth_expires_at timestamptz,
             updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             PRIMARY KEY (server_id, kind),
             FOREIGN KEY (server_id, owner_user_id) REFERENCES mcp_servers(id, owner_user_id) ON DELETE CASCADE
         );
-        ALTER TABLE mcp_credentials ADD COLUMN IF NOT EXISTS oauth_client boolean NOT NULL DEFAULT false;
-        ALTER TABLE mcp_credentials ADD COLUMN IF NOT EXISTS oauth_issuer text
-            CHECK (oauth_issuer IS NULL OR char_length(oauth_issuer) BETWEEN 1 AND 2048);
-        ALTER TABLE mcp_credentials ADD COLUMN IF NOT EXISTS oauth_scope text
-            CHECK (oauth_scope IS NULL OR char_length(oauth_scope) BETWEEN 1 AND 4096);
-        ALTER TABLE mcp_credentials ADD COLUMN IF NOT EXISTS oauth_expires_at timestamptz;
 
         -- One browser sign-in (docs/mcp.md#oauth): the SHA-256 of its state, the issuer the SDK
         -- selected and the resource it requested, at most ten minutes, used once (consumed_at). The
@@ -132,8 +138,15 @@ internal static class McpSchema
             first_seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             last_seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
             removed_at timestamptz,
+            -- Harness's own per-server resource tools (<server>__read_resource, <server>__list_resources)
+            -- are rows here so selection, defaults, snapshots, naming and Plan mode treat them like
+            -- every tool. Their reserved tool names contain ':', which reconciliation refuses for
+            -- server-advertised tools.
+            kind text NOT NULL DEFAULT 'tool',
             PRIMARY KEY (server_id, tool_name),
             FOREIGN KEY (server_id, owner_user_id) REFERENCES mcp_servers(id, owner_user_id) ON DELETE CASCADE,
+            CHECK (kind IN ('tool','resource_read','resource_list')
+                AND (kind='tool' OR tool_name IN ('harness:read_resource','harness:list_resources'))),
             CHECK ((pending_definition IS NULL) = (pending_sha256 IS NULL)),
             CHECK (input_schema IS NOT NULL OR schema_error IS NOT NULL)
         );
@@ -175,36 +188,6 @@ internal static class McpSchema
             FOREIGN KEY (server_id, tool_name) REFERENCES mcp_server_tools(server_id, tool_name) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS mcp_conversation_tools_tool_idx ON mcp_conversation_tools(server_id, tool_name);
-
-        -- M3: the server's discovered capabilities (null until first connected), the owner's
-        -- "Offer prompts as commands" switch, and resource counts from the last listing.
-        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS offer_prompts boolean NOT NULL DEFAULT true;
-        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS capabilities jsonb;
-        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS resource_count integer;
-        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS resource_template_count integer;
-        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS resource_counts_complete boolean NOT NULL DEFAULT false;
-        DO $mcp_m3_servers$ BEGIN
-            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mcp_servers'::regclass AND conname='mcp_servers_m3_check') THEN
-                ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_m3_check CHECK (
-                    (capabilities IS NULL OR jsonb_typeof(capabilities)='object')
-                    AND (resource_count IS NULL OR resource_count >= 0)
-                    AND (resource_template_count IS NULL OR resource_template_count >= 0)
-                    AND ((resource_count IS NULL) = (resource_template_count IS NULL)));
-            END IF;
-        END $mcp_m3_servers$;
-
-        -- Harness's own per-server resource tools (<server>__read_resource, <server>__list_resources)
-        -- are rows of mcp_server_tools so selection, defaults, snapshots, naming and Plan mode treat
-        -- them like every tool. Their reserved tool names contain ':', which reconciliation refuses
-        -- for server-advertised tools.
-        ALTER TABLE mcp_server_tools ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'tool';
-        DO $mcp_m3_tools$ BEGIN
-            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mcp_server_tools'::regclass AND conname='mcp_server_tools_kind_check') THEN
-                ALTER TABLE mcp_server_tools ADD CONSTRAINT mcp_server_tools_kind_check CHECK (
-                    kind IN ('tool','resource_read','resource_list')
-                    AND (kind='tool' OR tool_name IN ('harness:read_resource','harness:list_resources')));
-            END IF;
-        END $mcp_m3_tools$;
 
         -- Prompts a server lists (docs/mcp.md#prompts). They are user-triggered slash commands whose
         -- content the server returns at each prompts/get, so there is no pinning: the listing is
