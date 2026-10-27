@@ -102,7 +102,7 @@ internal sealed class ReasoningMarkupNormalizer
 {
     internal const string ThinkEnd = "</think>";
     private const string ThinkStart = "<think>";
-    internal const int MaxChannelNameLength = 32;
+    private const int MaxChannelNameLength = 32;
     // Nested partial tokens are resolved to a fixed point up to this depth; deeper
     // adversarial nesting is released as literal text.
     private const int MaxPartialDepth = 16;
@@ -506,7 +506,7 @@ internal sealed class ReasoningMarkupNormalizer
     // A4 on finished content: exactly one line that is only "</think>" outside
     // fences, with no "<think>" before it. "before" is trimmed at its end; "after"
     // loses only its leading blank lines, so its first line keeps its indentation.
-    internal static bool TrySplitThinkEnd(string text, out string before, out string after)
+    private static bool TrySplitThinkEnd(string text, out string before, out string after)
     {
         before = after = "";
         if (!text.Contains(ThinkEnd, StringComparison.Ordinal)) return false;
@@ -547,7 +547,7 @@ internal sealed class ReasoningMarkupNormalizer
     // up to three spaces, then three or more backticks or tildes open a fence (the
     // rest of that line is its info string); a line of at least as many of the same
     // character, then only whitespace, closes it.
-    internal struct FenceTracker
+    private struct FenceTracker
     {
         private enum Phase : byte { Indent, Run, Rest, Plain }
 
