@@ -153,7 +153,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     reasoningEffort: 'high',
     displayName: 'support / triage', conversationKind: 'group', nativeScopeId: 'guild',
     nativeConversationId: 'channel', nativeThreadId: 'thread', routingMode: 'single',
-    channelMode: 'text', requireAgentName: false,
+    channelMode: 'text', requireAgentName: false, multiUser: false,
     showThinking: false, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true,
@@ -178,6 +178,27 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
   ] }]))
 })
 
+test('multi-user bindings are group bindings with a strict boolean flag', () => {
+  const base = {
+    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
+    agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
+    providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
+    displayName: 'team room', conversationKind: 'group', nativeScopeId: 'server',
+    nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
+    channelMode: 'text', requireAgentName: false, multiUser: true, showThinking: true, showTokenUsage: true,
+    projectId: null, projectName: null, attachDiff: false,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
+    revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
+  }
+  assert.equal(decodeChannelBindings([base])[0]?.multiUser, true)
+  assert.equal(decodeChannelBindings([{ ...base, channelMode: 'voice' }])[0]?.multiUser, true)
+  assert.equal(decodeChannelBindings([{ ...base, multiUser: false }])[0]?.multiUser, false)
+  assert.equal(decodeChannelBindings([{ ...base, conversationKind: 'direct', nativeScopeId: null, multiUser: false }])[0]?.multiUser, false)
+  assert.throws(() => decodeChannelBindings([{ ...base, conversationKind: 'direct', nativeScopeId: null }]), /bindings response is invalid/)
+  for (const invalid of [undefined, null, 0, 1, 'false', 'true'])
+    assert.throws(() => decodeChannelBindings([{ ...base, multiUser: invalid }]), /bindings response is invalid/)
+})
+
 test('coding bindings carry their project and diff setting consistently', () => {
   const base = {
     id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
@@ -185,7 +206,7 @@ test('coding bindings carry their project and diff setting consistently', () => 
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
     displayName: 'builds', conversationKind: 'group', nativeScopeId: 'server',
     nativeConversationId: 'forum', nativeThreadId: null, routingMode: 'subconversation',
-    channelMode: 'text', requireAgentName: false, showThinking: true, showTokenUsage: true,
+    channelMode: 'text', requireAgentName: false, multiUser: false, showThinking: true, showTokenUsage: true,
     projectId: 'project', projectName: 'Parser', attachDiff: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],

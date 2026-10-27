@@ -210,7 +210,7 @@ try {
     runtimeFails: true, authenticationReads: 0 }
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
-    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
+    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [] }
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
@@ -455,6 +455,110 @@ try {
       assert.equal(saved.requireAgentName, true)
       assert.equal(Object.hasOwn(saved, 'channelMode'), false)
       assert.equal(Object.hasOwn(saved, 'routingMode'), false)
+    })
+  })
+
+  const multiUserBinding = { ...voiceBinding, displayName: 'Team room', nativeConversationId: 'text-1', channelMode: 'text', multiUser: true }
+  const multiUserBindings = [multiUserBinding]
+  const multiUserSaves = []
+  // The previous scenario switched its plugin to discovered topology; this one edits the format.
+  const multiUserPlugin = { ...nameTriggerPlugin, bindingPresentation: { ...nameTriggerPlugin.bindingPresentation, discoverTopology: false } }
+  await scenario('Multi-user channel option', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
+    if (request.path === '/api/channel-plugins') return { json: [multiUserPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
+    if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
+    if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: multiUserBindings }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (request.path.endsWith('/runtime')) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
+      connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
+      indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
+    if (multiUserBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
+    if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
+        || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
+      const body = raw.postDataJSON()
+      multiUserSaves.push(body)
+      const id = request.method === 'POST' ? `new-binding-${multiUserSaves.length}` : bindingId
+      const saved = { ...multiUserBinding, ...body, id, selectedModel: body.model, nativeScopeId: body.nativeScopeId,
+        revision: (body.expectedRevision ?? 0) + 1,
+        allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: `allowed-${index}`, createdAt: stamp, updatedAt: stamp })) }
+      const index = multiUserBindings.findIndex((binding) => binding.id === id)
+      if (index < 0) multiUserBindings.push(saved)
+      else multiUserBindings[index] = saved
+      return { json: saved }
+    }
+    return null
+  }, async ({ page, check }) => {
+    const option = page.getByRole('checkbox', { name: 'Multi-user channel', exact: true })
+    const summary = (value) => page.getByText(value, { exact: true }).first()
+    const edit = async () => {
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Team room/ }).click()
+      await page.getByRole('button', { name: 'Edit Team room', exact: true }).click()
+    }
+    const save = async () => {
+      await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+    }
+    await check('binding details state the multi-user setting', async () => {
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Team room/ }).click()
+      await summary('on · each message carries its sender’s name').waitFor()
+    })
+    await check('the editor shows the saved option with its description and saves a cleared value', async () => {
+      await edit()
+      assert.equal(await option.isChecked(), true)
+      assert.equal(await accessibleName(option), 'Multi-user channel')
+      assert.match(await page.locator('#channel-binding-multi-user-help').textContent(), /sender’s name, as “\[user: NAME\]: message”/)
+      await page.getByLabel('Allowed users', { exact: true }).fill('member')
+      await option.uncheck()
+      await save()
+      assert.equal(multiUserSaves.at(-1).multiUser, false)
+      assert.equal(multiUserSaves.at(-1).expectedRevision, 1)
+      await summary('off').waitFor()
+      await edit()
+      assert.equal(await option.isChecked(), false)
+      await option.check()
+      await save()
+      assert.equal(multiUserSaves.at(-1).multiUser, true)
+    })
+    await check('the option applies to group text and voice formats alike', async () => {
+      await edit()
+      assert.equal(await option.isChecked(), true)
+      await page.getByLabel('Channel format', { exact: true }).selectOption('voice')
+      assert.equal(await option.isChecked(), true)
+      await page.getByLabel('Channel format', { exact: true }).selectOption('text')
+      assert.equal(await option.isChecked(), true)
+    })
+    await check('a direct conversation hides the option and clears it', async () => {
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('direct')
+      assert.equal(await option.count(), 0)
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('group')
+      assert.equal(await option.isChecked(), false)
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    })
+    await check('new bindings start unchecked; direct ones submit false', async () => {
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      await page.getByLabel('Display name', { exact: true }).fill('New team room')
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('group')
+      assert.equal(await option.isChecked(), false)
+      await option.check()
+      await page.getByLabel('Server ID', { exact: true }).fill('server-1')
+      await page.getByLabel('Channel ID', { exact: true }).fill('new-team')
+      await page.getByLabel('Allowed users', { exact: true }).fill('member')
+      await page.getByRole('button', { name: 'Create binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+      assert.equal(multiUserSaves.at(-1).multiUser, true)
+      assert.equal(multiUserSaves.at(-1).conversationKind, 'group')
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      await page.getByLabel('Display name', { exact: true }).fill('Direct room')
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('direct')
+      assert.equal(await option.count(), 0)
+      await page.getByLabel('Conversation ID', { exact: true }).fill('dm-1')
+      await page.getByLabel('Allowed users', { exact: true }).fill('member')
+      await page.getByRole('button', { name: 'Create binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+      assert.equal(multiUserSaves.at(-1).multiUser, false)
+      assert.equal(multiUserSaves.at(-1).conversationKind, 'direct')
     })
   })
 

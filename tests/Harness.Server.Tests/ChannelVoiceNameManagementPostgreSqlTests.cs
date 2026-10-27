@@ -234,10 +234,15 @@ public sealed partial class ChannelManagementPostgreSqlTests
         }
     }
 
+    private static Task WithVoiceNameFixtureAsync(
+        Func<VoiceNameFixture, Task> body, VoiceNameDiscoveryPlugin? discovery = null) =>
+        WithVoiceNameFixtureAsync(body, discovery, discovery?.Inner);
+
+    // wrapper is the registered plugin around inner, which keeps the fixture's channel state.
     private static async Task WithVoiceNameFixtureAsync(
-        Func<VoiceNameFixture, Task> body, VoiceNameDiscoveryPlugin? discovery = null)
+        Func<VoiceNameFixture, Task> body, IChannelPlugin? wrapper, TestChannelPlugin? inner)
     {
-        var fixture = await VoiceNameFixture.CreateAsync(discovery);
+        var fixture = await VoiceNameFixture.CreateAsync(wrapper, inner);
         Exception? primary = null;
         try
         {
@@ -306,18 +311,18 @@ public sealed partial class ChannelManagementPostgreSqlTests
         }
 
         internal static async Task<VoiceNameFixture> CreateAsync(
-            VoiceNameDiscoveryPlugin? discovery = null)
+            IChannelPlugin? wrapper, TestChannelPlugin? inner)
         {
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(connectionString,
                 $"voice-name-{Guid.NewGuid():N}", "Voice name fixture");
             var owner = await DatabaseInitializer.InitializeAsync(configuration);
-            var plugin = discovery?.Inner ?? new TestChannelPlugin();
+            var plugin = inner ?? new TestChannelPlugin();
             var modelCatalog = new ModelCatalogHandler();
             var factory = new DatabaseApplicationFactory(connectionString, owner,
                 configureServices: services =>
                 {
-                    services.AddSingleton<IChannelPlugin>((IChannelPlugin?)discovery ?? plugin);
+                    services.AddSingleton<IChannelPlugin>(wrapper ?? plugin);
                     services.AddHttpClient(OpenAiCompatibleContextService.HttpClientName)
                         .ConfigurePrimaryHttpMessageHandler(() => modelCatalog);
                 });
@@ -329,7 +334,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 using var response = await fixture.Client.PostAsJsonAsync("/api/channel-accounts", new
                 {
                     name = "Voice name fixture",
-                    type = discovery?.Descriptor.Type ?? TestChannelPlugin.Type,
+                    type = wrapper?.Descriptor.Type ?? TestChannelPlugin.Type,
                     configuration = new { endpoint = "https://channels.example/api/" }
                 });
                 Assert.Equal(HttpStatusCode.Created, response.StatusCode);
