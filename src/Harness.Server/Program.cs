@@ -181,6 +181,7 @@ builder.Services.AddSingleton(sp => new CommandExecutionRoots(
 builder.Services.AddSingleton<CommandTemplateStore>();
 builder.Services.AddSingleton<CommandTemplateExpander>();
 builder.Services.AddSingleton<CommandTemplateCatalog>();
+builder.Services.AddSingleton<AttachmentStaging>();
 builder.Services.AddSingleton<CommandRegistry>();
 // Read when a bridge starts: adapter discovery at startup must not build the registry graph.
 builder.Services.AddSingleton(sp => new Lazy<ChannelNativeCommandSet>(
@@ -284,6 +285,8 @@ builder.Services.AddSingleton<McpSelectionStore>();
 builder.Services.AddSingleton<IMcpClientFactory>(_ => new McpSdkClientFactory(McpHttp.AddressPolicy.Production));
 builder.Services.AddSingleton<McpConnectionManager>();
 builder.Services.AddSingleton<McpToolExecutor>();
+builder.Services.AddSingleton<McpPromptCatalog>();
+builder.Services.AddSingleton<McpResourceService>();
 builder.Services.AddSingleton<ICommandModule, McpCommands>();
 builder.Services.AddHostedService<UpstreamWorker>();
 

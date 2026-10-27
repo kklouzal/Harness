@@ -118,10 +118,10 @@ internal sealed record McpRunCatalog(IReadOnlyList<HarnessToolDefinition> Tools,
 internal sealed class McpSelectionStore(McpStore store)
 {
     internal sealed record ToolView(string Name, string HarnessName, string? Title, string? Description, bool Enabled,
-        bool ReadOnly, int TokenEstimate, bool Pending, string? UnavailableReason);
+        bool ReadOnly, int TokenEstimate, bool Pending, string? UnavailableReason, string Kind);
 
     internal sealed record ServerView(Guid ServerId, string Name, string Status, string? LastError, bool Enabled,
-        IReadOnlyList<ToolView> Tools, int EnabledToolCount, int TokenEstimate);
+        IReadOnlyList<ToolView> Tools, int EnabledToolCount, int TokenEstimate, McpServerFeatures? Capabilities, bool OfferPrompts);
 
     internal sealed record View(Guid ConversationId, Guid? InheritedFrom, bool ReadOnly, bool Locked,
         IReadOnlyList<ServerView> Servers, int EnabledToolCount, int TokenEstimate);
@@ -209,12 +209,12 @@ internal sealed class McpSelectionStore(McpStore store)
                 // The server's own title and description, as the owner reviewed them.
                 var pinned = McpAdvertisedTool.FromDefinition(tool.Pinned);
                 toolViews.Add(new(tool.Name, tool.HarnessName, McpApiText.Title(pinned.Title), McpApiText.Description(pinned.Description),
-                    enabled, tool.ReadOnly, tool.TokenEstimate ?? 0, tool.PendingSha256 is not null, unavailable));
+                    enabled, tool.ReadOnly, tool.TokenEstimate ?? 0, tool.PendingSha256 is not null, unavailable, tool.Kind));
             }
             var advertised = serverEnabled ? toolViews.Where(tool => tool.Enabled && tool.UnavailableReason is null).ToArray() : [];
             var (liveStatus, liveError) = status(server.Config);
             views.Add(new(server.Config.Id, server.Config.Name, liveStatus, liveError, serverEnabled, toolViews,
-                advertised.Length, advertised.Sum(tool => tool.TokenEstimate)));
+                advertised.Length, advertised.Sum(tool => tool.TokenEstimate), server.Capabilities, server.OfferPrompts));
         }
         return new(conversationId, target.Effective == conversationId ? null : target.Effective,
             target.Effective != conversationId, target.Busy, views, views.Sum(view => view.EnabledToolCount),

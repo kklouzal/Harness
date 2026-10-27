@@ -121,6 +121,8 @@ import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest,
 import { SegmentedControl, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
+import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
+import { mcpPaths, readMcpAttachResult, type McpConversationSelection } from './mcp.ts'
 import type {
   Agent,
   Attachment,
@@ -406,6 +408,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // Bumped by every /mcp result: the header's MCP control then re-reads the selection (MCP-DESIGN.md: the
   // conversation stream does not carry it).
   const [mcpRefreshKey, setMcpRefreshKey] = useState(0)
+  // The selection the header control last read or saved: the composer's "Attach MCP resource" and the
+  // transcript's resource links use it for the selected conversation only.
+  const [mcpSelection, setMcpSelection] = useState<{ conversationId: string; selection: McpConversationSelection } | null>(null)
+  const reportMcpSelection = useStableCallback((conversationId: string, selection: McpConversationSelection) =>
+    setMcpSelection({ conversationId, selection }))
   const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
   const [execJobsOpen, setExecJobsOpen] = useState(false)
   const [execJobs, setExecJobs] = useState<ExecJob[]>([])
@@ -1719,6 +1726,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setStagedAttachments(next)
   }
 
+  /** MCP resources the server staged for this conversation's next turn (`…/mcp/resources/attach`), added like uploads. */
+  function stageMcpAttachments(conversationId: string, attachments: Attachment[]) {
+    // Another conversation's staged files are read with it when it is shown again.
+    if (selectedConversationIdRef.current !== conversationId) return
+    const current = stagedOwnerRef.current === currentAttachmentScope() ? stagedAttachmentsRef.current : []
+    const added = attachments.filter(attachment => !current.some(row => row.id === attachment.id)
+      && !pendingAttachmentRemovalsRef.current.includes(attachment.id))
+    if (added.length > 0) chooseStagedAttachments(rows => [...rows, ...added])
+  }
+
   function publishStagedReview(review: StagedUploadReview | null) {
     stagedReviewRef.current = review
     setStagedReviewState(review)
@@ -2938,6 +2955,20 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       open: (subagent) => { if (selectedConversationIdRef.current === parent) selectSubagent(subagent) },
     }
   }, [selectSubagent, selectedConversationId, selectedConversationIdRef])
+  const currentMcpSelection = mcpSelection?.conversationId === selectedConversationId && !shownSubagent ? mcpSelection.selection : null
+  const stableStageMcpAttachments = useStableCallback(stageMcpAttachments)
+  // The transcript's "Attach" on MCP resource links: servers still in this conversation's selection only.
+  const mcpResourceLinks = useMemo((): McpResourceLinkActions | null => {
+    if (!currentMcpSelection || !selectedConversationId) return null
+    const conversationId = selectedConversationId
+    return {
+      serverId: name => currentMcpSelection.servers.find(server => server.name === name)?.serverId ?? null,
+      attach: async (serverId, uri) => {
+        const attachments = readMcpAttachResult(await api<unknown>(mcpPaths.attachResource(conversationId), jsonRequest({ serverId, uri })))
+        stableStageMcpAttachments(conversationId, attachments)
+      },
+    }
+  }, [currentMcpSelection, selectedConversationId, stableStageMcpAttachments])
   const settingsProject = codingDialog?.kind === 'settings' && codingProjects.projects?.status === 'loaded'
     ? codingProjects.projects.value.find(project => project.id === codingDialog.projectId) ?? null : null
 
@@ -3106,7 +3137,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               </select>
             </label>
             <McpConversationControl conversationId={shownSubagent?.conversationId ?? selectedConversation.id}
-              locked={Boolean(activeRun) || queuedTurns.length > 0} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
+              locked={Boolean(activeRun) || queuedTurns.length > 0} onSelection={reportMcpSelection} refreshKey={mcpRefreshKey} subagent={shownSubagent !== null} />
             {activeRun && <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
               {cancellingRunId === activeRun.id ? 'Cancelling…' : 'Cancel run'}
             </button>}
@@ -3185,6 +3216,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               editTurn={activeRun || pendingCompaction || queuedTurns.length > 0 || editedQueuedTurn || sendingTurnEdit
                 ? null : stableBeginSentTurnEdit}
               expandReasoningBlocks={expandReasoningBlocks}
+              mcpResourceLinks={mcpResourceLinks}
               presentedQuestionIds={presentedQuestionIds}
               questionAction={buildQuestionAction}
               questionByTerminalMessageId={questionByTerminalMessageId}
@@ -3255,6 +3287,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           failedQueuedTurn={failedQueuedTurn}
           latestRun={latestRun}
           manualCompacting={manualCompacting}
+          mcpSelection={currentMcpSelection}
           messageContent={messageContent}
           messageLabel={messageLabel}
           pendingCompaction={Boolean(pendingCompaction)}
@@ -3267,6 +3300,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           setComposerDrafts={setComposerDrafts}
           setExpandReasoningBlocks={setExpandReasoningBlocks}
           setResumeRuns={setResumeRuns}
+          stageMcpAttachments={stableStageMcpAttachments}
           stagedAttachments={visibleStagedAttachments}
           steerQueuedHead={stableSteerQueuedHead}
           steeringQueuedTurnId={steeringQueuedTurnId}

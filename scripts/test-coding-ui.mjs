@@ -420,8 +420,8 @@ async function route(state, request) {
   // Slash commands (CommandRegistry): the listing and a /btw side answer whose markdown carries raw HTML.
   if (p === '/api/commands') return json({ commands: [
     { name: 'btw', description: 'Ask a side question without adding it to the conversation.', argumentHint: '<question>', source: 'builtin',
-      kind: 'control', aliases: [], path: null },
-    { name: 'undo', description: 'Undo the last turn’s file changes.', argumentHint: null, source: 'builtin', kind: 'control', aliases: [], path: null },
+      kind: 'control', aliases: [], path: null, mcp: null },
+    { name: 'undo', description: 'Undo the last turn’s file changes.', argumentHint: null, source: 'builtin', kind: 'control', aliases: [], path: null, mcp: null },
   ], diagnostics: [] })
 
   // Coding conversations.
@@ -432,7 +432,8 @@ async function route(state, request) {
     if (tail === 'mcp' && method === 'GET') {
       const child = Object.values(childConversations).includes(id)
       return json({ readOnly: child, totals: { enabledTools: 1, tokenEstimate: 900 }, servers: [{ serverId: uuid(201), name: 'github',
-        status: 'connected', lastError: null, enabled: true, tools: [{ name: 'search_issues', harnessName: 'github__search_issues', title: 'Search issues',
+        status: 'connected', lastError: null, enabled: true, capabilities: { prompts: false, resources: false, completions: false }, offerPrompts: true,
+        tools: [{ name: 'search_issues', kind: 'tool', harnessName: 'github__search_issues', title: 'Search issues',
           description: 'Searches issues.', enabled: true, readOnly: true, tokenEstimate: 900, pending: false, unavailableReason: null }] }] })
     }
     if (tail === 'commands' && method === 'POST') {

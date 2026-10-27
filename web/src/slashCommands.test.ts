@@ -24,7 +24,7 @@ import {
 } from './slashCommands.ts'
 
 const command = (name: string, extra: Record<string, unknown> = {}) => ({
-  name, description: `Run ${name}`, argumentHint: null, source: 'builtin', kind: 'control', aliases: [], path: null, ...extra,
+  name, description: `Run ${name}`, argumentHint: null, source: 'builtin', kind: 'control', aliases: [], path: null, mcp: null, ...extra,
 })
 const listingBody = {
   commands: [
@@ -151,20 +151,39 @@ test('menu keys never consume composition, modifiers, Shift+Enter or keys withou
 })
 
 test('decodes a valid command listing with diagnostics', () => {
-  assert.deepEqual(listing.commands[1], { name: 'stop', description: 'Run stop', argumentHint: null, source: 'builtin', kind: 'control', aliases: ['cancel'], path: null })
+  assert.deepEqual(listing.commands[1], { name: 'stop', description: 'Run stop', argumentHint: null, source: 'builtin', kind: 'control', aliases: ['cancel'], path: null, mcp: null })
   assert.deepEqual(listing.diagnostics, listingBody.diagnostics)
 })
 
 test('rejects malformed command listings', () => {
   const variants: unknown[] = [null, [], {}, { commands: [] }, { diagnostics: [] }]
   for (const change of [{ name: 'Model' }, { name: '' }, { description: null }, { argumentHint: 3 }, { source: 'remote' },
-    { kind: 'macro' }, { aliases: 'cancel' }, { aliases: ['Bad'] }, { path: 1 }])
+    { kind: 'macro' }, { aliases: 'cancel' }, { aliases: ['Bad'] }, { path: 1 }, { mcp: undefined }])
     variants.push({ ...listingBody, commands: [command('model', change)] })
   variants.push({ ...listingBody, commands: [command('stop'), command('stop')] })
   variants.push({ ...listingBody, commands: [command('stop', { aliases: ['cancel'] }), command('cancel')] })
   for (const change of [{ severity: 'fatal' }, { message: ' ' }, { path: 5 }, { source: 'remote' }, { name: 3 }])
     variants.push({ ...listingBody, diagnostics: [{ ...listingBody.diagnostics[0], ...change }] })
   for (const variant of variants) assert.throws(() => decodeCommandListing(variant), JSON.stringify(variant))
+})
+
+const mcpPrompt = { serverId: '10000000-0000-4000-8000-000000000201', serverName: 'github', prompt: 'review_pr',
+  arguments: [{ name: 'repo', title: null, description: null, required: true }, { name: 'focus', title: null, description: null, required: false }], completions: true }
+const mcpCommand = (extra: Record<string, unknown> = {}) => command('github-review', { source: 'mcp', kind: 'turn', description: 'github: Review a pull request',
+  argumentHint: 'repo=<…> [focus=<…>]', mcp: mcpPrompt, ...extra })
+
+test('MCP prompt commands carry their server prompt, exactly for source mcp', () => {
+  const decoded = decodeCommandListing({ commands: [command('new'), mcpCommand()], diagnostics: [
+    { source: 'mcp', path: null, name: 'github-triage', severity: 'warning', message: 'The prompt triage collides with /github-triage.' }] })
+  assert.deepEqual(decoded.commands[1]!.mcp, mcpPrompt)
+  assert.equal(decoded.diagnostics[0]!.source, 'mcp')
+  assert.equal(findSlashCommand(decoded, 'github-review')?.mcp?.prompt, 'review_pr')
+  for (const change of [{ mcp: null }, { mcp: undefined }, { kind: 'control' }, { aliases: ['gr'] }, { path: '.harness/commands/x.md' },
+    { mcp: { ...mcpPrompt, serverName: 'Git Hub' } }, { mcp: { ...mcpPrompt, arguments: [{ name: 'a b', title: null, description: null, required: true }] } },
+    { mcp: { ...mcpPrompt, completions: 'yes' } }])
+    assert.throws(() => decodeCommandListing({ commands: [mcpCommand(change)], diagnostics: [] }), /invalid data/, JSON.stringify(change))
+  // Only an mcp command has MCP metadata.
+  assert.throws(() => decodeCommandListing({ commands: [command('review', { mcp: mcpPrompt })], diagnostics: [] }), /invalid data/)
 })
 
 const reply = { command: 'status', outcome: 'reply', disposition: 'command_status', tone: 'info',

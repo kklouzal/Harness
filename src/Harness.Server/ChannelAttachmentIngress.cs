@@ -63,6 +63,68 @@ internal sealed class ChannelAttachmentIngressService(
         return result.AsReadOnly();
     }
 
+    // Files a command turn carries (an MCP prompt's images and audio), staged under the event like its
+    // downloaded attachments: identified by position and content hash, so a retried event reuses an
+    // identical copy and retires one from an earlier attempt that returned different content, and
+    // every failure path that discards the event's attachments discards these too. The per-turn
+    // limits apply to the message's attachments and these together.
+    internal async Task<IReadOnlyList<Guid>> StageCommandMediaAsync(
+        ChannelInboundReceipt receipt,
+        Guid conversationId,
+        Guid agentId,
+        IReadOnlyList<Guid> messageAttachmentIds,
+        IReadOnlyList<CommandTurnMedia> media,
+        CancellationToken cancellationToken)
+    {
+        if (messageAttachmentIds.Count + media.Count > AttachmentLimits.MaxFilesPerTurn)
+            throw new ChannelAttachmentLimitException("The message and its command's files exceed the per-turn file limit.");
+        var references = media.Select((item, index) =>
+        {
+            var (kind, mediaType) = AttachmentMedia.Classify(item.MediaType, item.FileName);
+            return new ChannelAttachmentReference(
+                $"harness-command-media:{index + 1}:{Convert.ToHexStringLower(SHA256.HashData(item.Data))[..32]}",
+                item.FileName, kind, mediaType, item.Data.LongLength, receipt.Address);
+        }).ToArray();
+        if (!await DiscardExceptAsync(ChannelSourceGeneration.FromReceipt(receipt),
+                [.. receipt.Attachments, .. references], cancellationToken))
+            throw new ChannelAttachmentUnavailableException(
+                "The channel source changed before the command's files could be staged.", retryable: true);
+        var totalBytes = await StagedBytesAsync(receipt.OwnerUserId, messageAttachmentIds, cancellationToken);
+        var result = new List<Guid>(messageAttachmentIds);
+        for (var index = 0; index < media.Count; index++)
+        {
+            var bytes = media[index].Data;
+            if (bytes.LongLength > AttachmentLimits.MaxFileBytes)
+                throw new ChannelAttachmentLimitException("A command file exceeds the per-file size limit.");
+            totalBytes = checked(totalBytes + bytes.LongLength);
+            if (totalBytes > AttachmentLimits.MaxTurnBytes)
+                throw new ChannelAttachmentLimitException("The message and its command's files exceed the per-turn size limit.");
+            if (await ReadExistingAsync(receipt, references[index], cancellationToken) is { } existing)
+            {
+                if (existing.ConversationId != conversationId)
+                    throw new ChannelAttachmentUnavailableException(
+                        "The channel route changed while the command's files were being staged.", retryable: false);
+                result.Add(existing.Id);
+                continue;
+            }
+            result.Add(await InsertAsync(receipt, references[index], conversationId, agentId, bytes, cancellationToken));
+        }
+        return result.AsReadOnly();
+    }
+
+    private async Task<long> StagedBytesAsync(Guid owner, IReadOnlyList<Guid> ids, CancellationToken cancellationToken)
+    {
+        if (ids.Count == 0) return 0;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT COALESCE(sum(byte_length), 0)::bigint FROM message_attachments WHERE owner_user_id=@owner AND id = ANY(@ids)",
+            connection);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("ids", ids.ToArray());
+        return (long)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
     internal async Task DiscardAsync(
         ChannelInboundReceipt receipt,
         CancellationToken cancellationToken) =>

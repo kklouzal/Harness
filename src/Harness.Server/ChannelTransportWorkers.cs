@@ -573,61 +573,10 @@ internal sealed class ChannelInboxWorker(
             return;
         }
 
-        IReadOnlyList<Guid> attachmentIds;
-        try
-        {
-            attachmentIds = await attachmentIngress.StageAsync(
-                receipt, prepared.ConversationId!.Value, prepared.AgentId!.Value,
-                cancellationToken);
-        }
-        catch (Exception exception) when (exception is AttachmentRetirementCleanupException
-            or AttachmentRetirementUnconfirmedException)
-        {
-            // Initial conflicting-copy retirement is already durable or
-            // unconfirmed. An empty later discard is not physical settlement.
-            throw new ChannelInboxAttachmentCleanupException(exception);
-        }
-        catch (ChannelAttachmentUnavailableException exception)
-        {
-            if (exception.Retryable && receipt.AttemptCount < 5)
-            {
-                await store.RequeueAsync(receipt,
-                    TimeSpan.FromSeconds(1 << receipt.AttemptCount),
-                    "attachment_retry", cancellationToken);
-                return;
-            }
-            await FailWithResponseAsync(receipt,
-                "attachment_unavailable",
-                "Harness could not securely download one or more attached files.",
-                cancellationToken, exception);
+        if (await StageOrRespondAsync(receipt, () => attachmentIngress.StageAsync(
+                receipt, prepared.ConversationId!.Value, prepared.AgentId!.Value, cancellationToken),
+                "Harness could not securely download one or more attached files.", cancellationToken) is not { } attachmentIds)
             return;
-        }
-        catch (ChannelAttachmentLimitException exception)
-        {
-            await FailWithResponseAsync(receipt,
-                "attachment_limit",
-                $"Harness accepts at most {AttachmentLimits.TurnLimitDescription}.",
-                cancellationToken, exception);
-            return;
-        }
-        catch (ChannelProtocolException exception)
-        {
-            await FailWithResponseAsync(receipt,
-                "attachment_unavailable",
-                "Harness could not securely download one or more attached files.",
-                cancellationToken, exception);
-            return;
-        }
-        catch (Exception exception) when (
-            exception is UnsupportedChannelTypeException
-                or UnsupportedChannelCapabilityException)
-        {
-            await FailWithResponseAsync(receipt,
-                "provider_unavailable",
-                "Harness could not accept the attached files because their channel adapter is unavailable.",
-                cancellationToken, exception);
-            return;
-        }
         // "/name args" text naming a turn command (a template, /init) is admitted as
         // that command's expanded turn, keeping this message's provenance and order.
         var messageCommand = await commandService.ResolveMessageAsync(receipt, cancellationToken);
@@ -644,6 +593,17 @@ internal sealed class ChannelInboxWorker(
                     commandFailure.Response!, cancellationToken);
             }
             return;
+        }
+        // Files the command turn carries (an MCP prompt's images and audio) join the message's own,
+        // staged under this event so a retried or failed event retires them with its attachments.
+        if (messageCommand?.Turn is { Media.Count: > 0 } mediaTurn)
+        {
+            if (await StageOrRespondAsync(receipt, () => attachmentIngress.StageCommandMediaAsync(
+                    receipt, prepared.ConversationId!.Value, prepared.AgentId!.Value, attachmentIds, mediaTurn.Media!,
+                    cancellationToken),
+                    "Harness could not stage the files that the command returned.", cancellationToken) is not { } withMedia)
+                return;
+            attachmentIds = withMedia;
         }
         // A command turn is never delivered as steering: it is its own turn.
         var (admission, steeringTarget) = messageCommand?.Contention is { } contention
@@ -953,6 +913,61 @@ internal sealed class ChannelInboxWorker(
                && descriptor.Supports(ProviderCapabilities.DeferredToolExecution)
                && !descriptor.Supports(ProviderCapabilities.RunSteering)
             ? runId : null;
+    }
+
+    // Stages an event's files; null when a failure was answered (or requeued) instead.
+    private async Task<IReadOnlyList<Guid>?> StageOrRespondAsync(
+        ChannelInboundReceipt receipt,
+        Func<Task<IReadOnlyList<Guid>>> stage,
+        string unavailable,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await stage();
+        }
+        catch (Exception exception) when (exception is AttachmentRetirementCleanupException
+            or AttachmentRetirementUnconfirmedException)
+        {
+            // Initial conflicting-copy retirement is already durable or
+            // unconfirmed. An empty later discard is not physical settlement.
+            throw new ChannelInboxAttachmentCleanupException(exception);
+        }
+        catch (ChannelAttachmentUnavailableException exception)
+        {
+            if (exception.Retryable && receipt.AttemptCount < 5)
+            {
+                await store.RequeueAsync(receipt,
+                    TimeSpan.FromSeconds(1 << receipt.AttemptCount),
+                    "attachment_retry", cancellationToken);
+                return null;
+            }
+            await FailWithResponseAsync(receipt, "attachment_unavailable", unavailable, cancellationToken, exception);
+            return null;
+        }
+        catch (ChannelAttachmentLimitException exception)
+        {
+            await FailWithResponseAsync(receipt,
+                "attachment_limit",
+                $"Harness accepts at most {AttachmentLimits.TurnLimitDescription}.",
+                cancellationToken, exception);
+            return null;
+        }
+        catch (ChannelProtocolException exception)
+        {
+            await FailWithResponseAsync(receipt, "attachment_unavailable", unavailable, cancellationToken, exception);
+            return null;
+        }
+        catch (Exception exception) when (
+            exception is UnsupportedChannelTypeException
+                or UnsupportedChannelCapabilityException)
+        {
+            await FailWithResponseAsync(receipt,
+                "provider_unavailable",
+                "Harness could not accept the attached files because their channel adapter is unavailable.",
+                cancellationToken, exception);
+            return null;
+        }
     }
 
     private async Task FailWithResponseAsync(

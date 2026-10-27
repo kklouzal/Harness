@@ -38,7 +38,12 @@ internal static class CommandEndpoints
                 definition.Name, definition.Description, definition.Argument?.Hint, definition.Source,
                 definition.Kind == CommandKind.Turn ? "turn" : "control",
                 definition.AliasList.Select(alias => alias.Name).ToArray(),
-                definition.Template?.Path)).ToArray(),
+                definition.Template?.Path,
+                definition.Template?.Mcp is { } prompt
+                    ? new McpCommandResponse(prompt.ServerId, prompt.ServerName, prompt.PromptName,
+                        prompt.Arguments.Select(argument => new McpArgumentResponse(argument.Name, argument.Title,
+                            argument.Description, argument.Required)).ToArray(), prompt.Completions)
+                    : null)).ToArray(),
             listing.Diagnostics.Select(diagnostic => new CommandDiagnosticResponse(
                 diagnostic.Source, diagnostic.Path, diagnostic.Name, diagnostic.Severity, diagnostic.Message)).ToArray()));
     }
@@ -50,6 +55,8 @@ internal static class CommandEndpoints
         CurrentIdentity currentIdentity,
         CommandRegistry registry,
         ConversationTurnAdmissionService turnAdmission,
+        AttachmentStaging staging,
+        ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
         if (!CommandNames.IsValid(request.Name))
@@ -87,7 +94,7 @@ internal static class CommandEndpoints
         if (result.Status == CommandStatus.Denied) return Results.NotFound();
         if (result.Contention is { } contention) return FeatureEndpoints.AdmissionFailure(contention)!;
         if (result.Turn is { } turn)
-            return await AdmitAsync(configuration, turnAdmission, owner, conversationId,
+            return await AdmitAsync(configuration, turnAdmission, staging, loggerFactory, owner, conversationId,
                 definition.Name, turn, request.RequestId, cancellationToken);
         if (definition.Kind == CommandKind.Turn && result.Status == CommandStatus.Failed)
             return Results.UnprocessableEntity(new { error = result.Message, code = result.Disposition });
@@ -107,6 +114,8 @@ internal static class CommandEndpoints
     private static async Task<IResult> AdmitAsync(
         IConfiguration configuration,
         ConversationTurnAdmissionService turnAdmission,
+        AttachmentStaging staging,
+        ILoggerFactory loggerFactory,
         Guid owner,
         Guid conversationId,
         string name,
@@ -116,9 +125,54 @@ internal static class CommandEndpoints
     {
         if (turn.SeparateAgentId is not { } agentId)
         {
-            var outcome = await turnAdmission.AdmitAsync(owner, conversationId, turn.Content, requestId, [],
-                cancellationToken, modelSelection: turn.Model);
-            if (FeatureEndpoints.AdmissionFailure(outcome.Status) is { } failure) return failure;
+            // The turn's media (an MCP prompt's images and audio) are staged like uploads and admitted
+            // with it; a refused admission retires them, so a retried command does not stage them twice.
+            var staged = new List<Guid>();
+            ConversationTurnAdmissionOutcome outcome;
+            try
+            {
+                foreach (var media in turn.Media ?? [])
+                {
+                    var result = await staging.StageAsync(owner, conversationId, media.FileName, media.MediaType, media.Data,
+                        cancellationToken);
+                    if (result.Status != AttachmentStaging.StageStatus.Staged)
+                    {
+                        await staging.RetireAfterFailureAsync(owner, conversationId, staged, null);
+                        return result.Status switch
+                        {
+                            AttachmentStaging.StageStatus.TurnLimit => Results.Json(new
+                            {
+                                error = $"/{name} returned {turn.Media!.Count} files, and a turn may stage at most {AttachmentLimits.TurnLimitDescription}. " +
+                                    "Remove staged files and run it again.",
+                                code = "command_attachment_limit"
+                            }, statusCode: StatusCodes.Status413PayloadTooLarge),
+                            AttachmentStaging.StageStatus.AgentChanged => Results.Conflict(new
+                            {
+                                error = "The conversation's agent changed before the command's files were staged. Reload and run it again."
+                            }),
+                            _ => Results.NotFound()
+                        };
+                    }
+                    staged.Add(result.Attachment!.Id);
+                }
+                outcome = await turnAdmission.AdmitAsync(owner, conversationId, turn.Content, requestId, staged,
+                    cancellationToken, modelSelection: turn.Model);
+            }
+            catch (AttachmentPublicationUnconfirmedException failure)
+            {
+                await staging.RetireAfterFailureAsync(owner, conversationId, staged, failure);
+                return AttachmentEndpoints.PublicationUnconfirmed(loggerFactory, failure);
+            }
+            catch (Exception failure) when (staged.Count > 0)
+            {
+                await staging.RetireAfterFailureAsync(owner, conversationId, staged, failure);
+                throw;
+            }
+            if (FeatureEndpoints.AdmissionFailure(outcome.Status) is { } refused)
+            {
+                await staging.RetireAfterFailureAsync(owner, conversationId, staged, null);
+                return refused;
+            }
             return Results.Json(new CommandExecutionResponse(name, "turn", "command_turn_admitted", "success", null,
                     turn.Model is null ? null : await ReadConversationAsync(configuration, owner, conversationId, cancellationToken),
                     await FeatureEndpoints.ReadAdmittedTurnAsync(configuration, owner, outcome, cancellationToken)),
@@ -127,6 +181,8 @@ internal static class CommandEndpoints
 
         // subagent: true, or an agent other than this conversation's: a new conversation
         // of that agent with this conversation's provider (and the template's model).
+        if (turn.Media is { Count: > 0 })
+            throw new InvalidOperationException("A command turn in a separate conversation cannot carry media.");
         var created = CommandConversationIds.For(conversationId, requestId);
         ConversationTurnAdmissionOutcome admitted;
         await using (var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")))
@@ -330,9 +386,14 @@ internal static class CommandEndpoints
     private sealed record TemplateRequest(string? Name, string? Content, int? ExpectedRevision);
     private sealed record CommandListResponse(
         IReadOnlyList<CommandResponse> Commands, IReadOnlyList<CommandDiagnosticResponse> Diagnostics);
+    // Mcp is set exactly for an MCP prompt (source "mcp"): its server, prompt and declared arguments,
+    // and whether the server completes argument values (POST .../mcp/complete).
     private sealed record CommandResponse(
         string Name, string Description, string? ArgumentHint, string Source, string Kind,
-        IReadOnlyList<string> Aliases, string? Path);
+        IReadOnlyList<string> Aliases, string? Path, McpCommandResponse? Mcp);
+    private sealed record McpCommandResponse(
+        Guid ServerId, string ServerName, string Prompt, IReadOnlyList<McpArgumentResponse> Arguments, bool Completions);
+    private sealed record McpArgumentResponse(string Name, string? Title, string? Description, bool Required);
     private sealed record CommandDiagnosticResponse(string Source, string? Path, string? Name, string Severity, string Message);
     private sealed record CommandExecutionResponse(
         string Command, string Outcome, string Disposition, string Tone, string? Message,

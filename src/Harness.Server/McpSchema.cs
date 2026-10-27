@@ -119,6 +119,59 @@ internal static class McpSchema
         );
         CREATE INDEX IF NOT EXISTS mcp_conversation_tools_tool_idx ON mcp_conversation_tools(server_id, tool_name);
 
+        -- M3: the server's discovered capabilities (null until first connected), the owner's
+        -- "Offer prompts as commands" switch, and resource counts from the last listing.
+        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS offer_prompts boolean NOT NULL DEFAULT true;
+        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS capabilities jsonb;
+        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS resource_count integer;
+        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS resource_template_count integer;
+        ALTER TABLE mcp_servers ADD COLUMN IF NOT EXISTS resource_counts_complete boolean NOT NULL DEFAULT false;
+        DO $mcp_m3_servers$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mcp_servers'::regclass AND conname='mcp_servers_m3_check') THEN
+                ALTER TABLE mcp_servers ADD CONSTRAINT mcp_servers_m3_check CHECK (
+                    (capabilities IS NULL OR jsonb_typeof(capabilities)='object')
+                    AND (resource_count IS NULL OR resource_count >= 0)
+                    AND (resource_template_count IS NULL OR resource_template_count >= 0)
+                    AND ((resource_count IS NULL) = (resource_template_count IS NULL)));
+            END IF;
+        END $mcp_m3_servers$;
+
+        -- Harness's own per-server resource tools (<server>__read_resource, <server>__list_resources)
+        -- are rows of mcp_server_tools so selection, defaults, snapshots, naming and Plan mode treat
+        -- them like every tool. Their reserved tool names contain ':', which reconciliation refuses
+        -- for server-advertised tools.
+        ALTER TABLE mcp_server_tools ADD COLUMN IF NOT EXISTS kind text NOT NULL DEFAULT 'tool';
+        DO $mcp_m3_tools$ BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='mcp_server_tools'::regclass AND conname='mcp_server_tools_kind_check') THEN
+                ALTER TABLE mcp_server_tools ADD CONSTRAINT mcp_server_tools_kind_check CHECK (
+                    kind IN ('tool','resource_read','resource_list')
+                    AND (kind='tool' OR tool_name IN ('harness:read_resource','harness:list_resources')));
+            END IF;
+        END $mcp_m3_tools$;
+
+        -- Prompts a server lists (docs/mcp.md#prompts). They are user-triggered slash commands whose
+        -- content the server returns at each prompts/get, so there is no pinning: the listing is
+        -- recorded for the command menu and refreshed with the tools.
+        CREATE TABLE IF NOT EXISTS mcp_server_prompts (
+            server_id uuid NOT NULL,
+            owner_user_id uuid NOT NULL,
+            prompt_name text NOT NULL CHECK (char_length(prompt_name) BETWEEN 1 AND 256),
+            title text CHECK (title IS NULL OR char_length(title) BETWEEN 1 AND 200),
+            description text CHECK (description IS NULL OR char_length(description) BETWEEN 1 AND 2000),
+            arguments jsonb NOT NULL DEFAULT '[]' CHECK (jsonb_typeof(arguments)='array' AND jsonb_array_length(arguments) <= 32),
+            command_name text CHECK (command_name IS NULL OR command_name ~ '^[a-z0-9][a-z0-9_-]{0,31}$'),
+            command_error text CHECK (command_error IS NULL OR char_length(command_error) BETWEEN 1 AND 1000),
+            first_seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            last_seen_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            removed_at timestamptz,
+            PRIMARY KEY (server_id, prompt_name),
+            FOREIGN KEY (server_id, owner_user_id) REFERENCES mcp_servers(id, owner_user_id) ON DELETE CASCADE,
+            CHECK (command_name IS NOT NULL OR command_error IS NOT NULL)
+        );
+        -- No two offered prompts of one owner share a command name.
+        CREATE UNIQUE INDEX IF NOT EXISTS mcp_server_prompts_command_idx
+            ON mcp_server_prompts(owner_user_id, command_name) WHERE removed_at IS NULL AND command_error IS NULL;
+
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS mcp_tools jsonb;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS mcp_instructions jsonb;
         DO $mcp_runs$ BEGIN

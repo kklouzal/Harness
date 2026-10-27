@@ -79,14 +79,15 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                         $"MCP server '{server.Name}' uses {server.AuthKind} authentication but has no saved credential. Add it in Settings → MCP servers.");
                 var session = await ConnectAsync(server, entry, token);
                 var tools = await session.ListToolsAsync(token);
-                await store.ReconcileToolsAsync(server.OwnerUserId, server.Id, server.Revision, tools, token);
+                await store.ReconcileToolsAsync(server.OwnerUserId, server.Id, server.Revision, tools, token, session.Features);
+                await DiscoverAsync(server, session, token);
                 entry.Session = session;
                 entry.State = McpStatus.Connected;
                 entry.Error = null;
                 entry.RetryAt = null;
                 entry.Failures.Clear();
                 await store.RecordConnectionAsync(server.OwnerUserId, server.Id, server.Revision, McpStatus.Connected, null,
-                    session.ProtocolVersion, session.ServerInfo, session.Instructions, discovery: true, token);
+                    session.ProtocolVersion, session.ServerInfo, session.Instructions, discovery: true, token, session.Features);
                 return session;
             }
             catch (Exception failure) when (failure is not OperationCanceledException || !token.IsCancellationRequested)
@@ -109,6 +110,62 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             }
         }
         finally { entry.Gate.Release(); }
+    }
+
+    internal const int MaxListPages = 20;
+    internal const int MaxCountedResources = 1_000;
+    internal const int MaxCountedTemplates = 200;
+
+    // Prompts and resource counts are listed with the tools (connect, Refresh, list-change
+    // notifications). A server that fails to list them keeps its last recorded listing: its tools
+    // stay usable, and the next listing tries again.
+    private async Task DiscoverAsync(McpServerConfig server, IMcpSession session, CancellationToken token)
+    {
+        var features = session.Features;
+        if (await TryListAsync(server, "prompts", async () => features.Prompts
+                ? (await ListAllAsync(cursor => session.ListPromptsAsync(cursor, token), McpStore.MaxPromptsPerServer + 1)).Items
+                : null, token) is var (listed, prompts) && listed)
+            await store.ReconcilePromptsAsync(server.OwnerUserId, server.Id, server.Revision, prompts, token);
+        // Without the capability the counts are cleared, so they never describe a capability the server lacks.
+        if (await TryListAsync(server, "resources", async () =>
+            {
+                if (!features.Resources) return null;
+                var resources = await ListAllAsync(cursor => session.ListResourcesAsync(cursor, token), MaxCountedResources);
+                var templates = await ListAllAsync(cursor => session.ListResourceTemplatesAsync(cursor, token), MaxCountedTemplates);
+                return new McpResourceCounts(resources.Items.Count, templates.Items.Count, resources.Complete && templates.Complete);
+            }, token) is var (counted, counts) && counted)
+            await store.RecordResourceCountsAsync(server.OwnerUserId, server.Id, server.Revision, counts, token);
+    }
+
+    private async Task<(bool Listed, T? Value)> TryListAsync<T>(McpServerConfig server, string what, Func<Task<T?>> list,
+        CancellationToken token) where T : class
+    {
+        try { return (true, await list()); }
+        catch (Exception failure) when (failure is not McpException && (failure is not OperationCanceledException || !token.IsCancellationRequested))
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning("MCP server {ServerId} {What} could not be listed ({ErrorType}); the last listing is kept",
+                    server.Id, what, failure.GetType().Name);
+            return (false, null);
+        }
+    }
+
+    // Follows cursors until the listing ends or reaches its bound (items or pages); Complete says which.
+    internal static async Task<(IReadOnlyList<T> Items, bool Complete)> ListAllAsync<T>(Func<string?, Task<McpPage<T>>> page, int maximum)
+    {
+        var items = new List<T>();
+        string? cursor = null;
+        for (var pages = 0; pages < MaxListPages; pages++)
+        {
+            var next = await page(cursor);
+            var room = maximum - items.Count;
+            items.AddRange(next.Items.Take(room));
+            if (next.Items.Count > room) return (items, false);
+            if (next.NextCursor is null) return (items, true);
+            if (items.Count >= maximum || next.NextCursor == cursor) return (items, false);
+            cursor = next.NextCursor;
+        }
+        return (items, false);
     }
 
     // The era is cached per server: a legacy server is reconnected with its negotiated version
@@ -179,7 +236,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         return (session, await session.ListToolsAsync(token));
     }
 
-    /// <summary>Re-lists the server's tools on its connection and reconciles them.</summary>
+    /// <summary>Re-lists the server's tools (and prompts and resource counts) on its connection and reconciles them.</summary>
     internal async Task<McpStore.ReconcileOutcome> RefreshAsync(McpServerConfig server, CancellationToken token)
     {
         var session = await AcquireAsync(server, token);
@@ -187,7 +244,9 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         try
         {
             var tools = await session.ListToolsAsync(token);
-            return await store.ReconcileToolsAsync(server.OwnerUserId, server.Id, server.Revision, tools, token);
+            var outcome = await store.ReconcileToolsAsync(server.OwnerUserId, server.Id, server.Revision, tools, token, session.Features);
+            await DiscoverAsync(server, session, token);
+            return outcome;
         }
         catch (Exception failure) when (failure is not McpException && (failure is not OperationCanceledException || !token.IsCancellationRequested))
         {
@@ -226,31 +285,48 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     internal async Task<McpCallResult> CallAsync(McpServerConfig server, string toolName, JsonElement arguments,
         Action<McpProgress>? progress, CancellationToken token)
     {
-        var session = await AcquireAsync(server, token);
-        var entry = entries[(server.OwnerUserId, server.Id)];
-        if (!await entry.Calls.WaitAsync(TimeSpan.FromSeconds(server.CallTimeoutSeconds), token))
-            throw new McpException("server_busy",
-                $"MCP server '{server.Name}' already has {MaxConcurrentCalls} calls in flight; nothing was sent. Retry after they finish.");
-        try
+        var idle = TimeSpan.FromSeconds(server.CallTimeoutSeconds);
+        return await RequestAsync(server, async (session, inactivity, linked) =>
         {
-            var idle = TimeSpan.FromSeconds(server.CallTimeoutSeconds);
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-            deadline.CancelAfter(TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds));
-            using var inactivity = new CancellationTokenSource(idle, clock);
-            using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, inactivity.Token);
             var reporter = new ProgressReporter(update =>
             {
                 try { inactivity.CancelAfter(idle); } catch (ObjectDisposedException) { }
                 progress?.Invoke(update);
             });
+            return await session.CallToolAsync(toolName, arguments, reporter, linked);
+        }, idle, token);
+    }
+
+    /// <summary>
+    /// One request other than a tool call (prompts/get, resources/read and list, completion/complete)
+    /// on the server's connection, under the same in-flight limit, within <paramref name="timeout"/>
+    /// (no progress), and with the same failure classes as <see cref="CallAsync"/>.
+    /// </summary>
+    internal Task<T> RequestAsync<T>(McpServerConfig server, Func<IMcpSession, CancellationToken, Task<T>> operation, TimeSpan timeout,
+        CancellationToken token) => RequestAsync(server, (session, _, linked) => operation(session, linked), timeout, token);
+
+    private async Task<T> RequestAsync<T>(McpServerConfig server,
+        Func<IMcpSession, CancellationTokenSource, CancellationToken, Task<T>> operation, TimeSpan idle, CancellationToken token)
+    {
+        var session = await AcquireAsync(server, token);
+        var entry = entries[(server.OwnerUserId, server.Id)];
+        if (!await entry.Calls.WaitAsync(idle, token))
+            throw new McpException("server_busy",
+                $"MCP server '{server.Name}' already has {MaxConcurrentCalls} calls in flight; nothing was sent. Retry after they finish.");
+        try
+        {
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(TimeSpan.FromSeconds(HarnessProviderLimits.MaxRequestTimeoutSeconds));
+            using var inactivity = new CancellationTokenSource(idle, clock);
+            using var linked = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token, inactivity.Token);
             try
             {
-                return await session.CallToolAsync(toolName, arguments, reporter, linked.Token);
+                return await operation(session, inactivity, linked.Token);
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
                 throw new McpCallTimeoutException(inactivity.IsCancellationRequested
-                    ? $"no result or progress within {server.CallTimeoutSeconds} s"
+                    ? $"no result or progress within {Math.Ceiling(idle.TotalSeconds):0} s"
                     : $"the call exceeded the {HarnessProviderLimits.MaxRequestTimeoutSeconds} s maximum");
             }
         }

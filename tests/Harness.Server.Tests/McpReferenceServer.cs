@@ -19,7 +19,8 @@ public enum McpEra { July2026, November2025, LegacySse }
 /// <summary>
 /// An in-process MCP server hosted with the SDK's own server package on a loopback Kestrel port:
 /// a 2026-07-28 stateless server, a 2025-11-25 stateful (initialize-handshake) server, or a legacy
-/// HTTP+SSE-only server. Tools, results and listing pages are test-controlled.
+/// HTTP+SSE-only server. Tools, results and listing pages are test-controlled; prompts, resources and
+/// completions are served (and advertised as capabilities) only when the test asks for them.
 /// </summary>
 internal sealed class McpReferenceServer : IAsyncDisposable
 {
@@ -57,6 +58,73 @@ internal sealed class McpReferenceServer : IAsyncDisposable
         set { lock (sync) tools = [.. value]; }
     }
 
+    private List<Prompt> prompts = [];
+    private List<Resource> resources = [];
+    private List<ResourceTemplate> templates = [];
+
+    internal IReadOnlyList<Prompt> Prompts
+    {
+        get { lock (sync) return prompts; }
+        set { lock (sync) prompts = [.. value]; }
+    }
+
+    internal IReadOnlyList<Resource> Resources
+    {
+        get { lock (sync) return resources; }
+        set { lock (sync) resources = [.. value]; }
+    }
+
+    internal IReadOnlyList<ResourceTemplate> ResourceTemplates
+    {
+        get { lock (sync) return templates; }
+        set { lock (sync) templates = [.. value]; }
+    }
+
+    internal ConcurrentQueue<GetPromptRequestParams> PromptRequests { get; } = new();
+    internal ConcurrentQueue<string> ReadUris { get; } = new();
+    internal ConcurrentQueue<CompleteRequestParams> CompleteRequests { get; } = new();
+
+    // Default: one user message echoing the arguments.
+    internal Func<GetPromptRequestParams, CancellationToken, ValueTask<GetPromptResult>> GetPrompt { get; set; } =
+        (request, _) => ValueTask.FromResult(new GetPromptResult
+        {
+            Messages = [new PromptMessage { Role = Role.User, Content = new TextContentBlock { Text = JsonSerializer.Serialize(request.Arguments) } }]
+        });
+
+    // Default: the resource's URI as its text.
+    internal Func<string, CancellationToken, ValueTask<ReadResourceResult>> ReadResource { get; set; } =
+        (uri, _) => ValueTask.FromResult(new ReadResourceResult
+        {
+            Contents = [new TextResourceContents { Uri = uri, MimeType = "text/plain", Text = "contents of " + uri }]
+        });
+
+    // Default: three values starting with what was typed.
+    internal Func<CompleteRequestParams, CancellationToken, ValueTask<CompleteResult>> Complete { get; set; } =
+        (request, _) => ValueTask.FromResult(new CompleteResult
+        {
+            Completion = new() { Values = [.. Enumerable.Range(1, 3).Select(index => request.Argument.Value + index)], Total = 3, HasMore = false }
+        });
+
+    internal static Prompt Prompt(string name, params (string Name, bool Required)[] arguments) => new()
+    {
+        Name = name,
+        Description = $"Prompt {name}.",
+        Arguments = [.. arguments.Select(argument => new PromptArgument
+        {
+            Name = argument.Name, Description = $"The {argument.Name}.", Required = argument.Required
+        })]
+    };
+
+    // One page of a test-controlled list; the cursor is the next start index.
+    private ListPage<T> Page<T>(IReadOnlyList<T> all, string? cursor)
+    {
+        var start = int.TryParse(cursor, out var index) ? index : 0;
+        var page = all.Skip(start).Take(PageSize).ToList();
+        return new(page, start + page.Count < all.Count ? (start + page.Count).ToString() : null);
+    }
+
+    private sealed record ListPage<T>(List<T> Items, string? NextCursor);
+
     internal static Tool Tool(string name, string schema = """{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}""",
         string? description = null, bool? readOnly = null) => new()
         {
@@ -67,7 +135,8 @@ internal sealed class McpReferenceServer : IAsyncDisposable
         };
 
     internal static async Task<McpReferenceServer> StartAsync(McpEra era, string? instructions = null,
-        Action<WebApplication>? configure = null, IPAddress? address = null)
+        Action<WebApplication>? configure = null, IPAddress? address = null, bool prompts = false, bool resources = false,
+        bool completions = false)
     {
         var builder = WebApplication.CreateSlimBuilder();
         builder.Logging.ClearProviders();
@@ -83,7 +152,51 @@ internal sealed class McpReferenceServer : IAsyncDisposable
                 _ => null
             };
             options.ServerInstructions = instructions;
-            options.Capabilities = new() { Tools = new() { ListChanged = true } };
+            options.Capabilities = new()
+            {
+                Tools = new() { ListChanged = true },
+                Prompts = prompts ? new() { ListChanged = true } : null,
+                Resources = resources ? new() : null,
+                Completions = completions ? new() : null
+            };
+            if (prompts)
+            {
+                options.Handlers.ListPromptsHandler = (context, _) =>
+                {
+                    server!.Sessions.Add(context.Server);
+                    var page = server!.Page(server.Prompts, context.Params?.Cursor);
+                    return ValueTask.FromResult(new ListPromptsResult { Prompts = page.Items, NextCursor = page.NextCursor });
+                };
+                options.Handlers.GetPromptHandler = async (context, token) =>
+                {
+                    server!.PromptRequests.Enqueue(context.Params!);
+                    return await server.GetPrompt(context.Params!, token);
+                };
+            }
+            if (resources)
+            {
+                options.Handlers.ListResourcesHandler = (context, _) =>
+                {
+                    var page = server!.Page(server.Resources, context.Params?.Cursor);
+                    return ValueTask.FromResult(new ListResourcesResult { Resources = page.Items, NextCursor = page.NextCursor });
+                };
+                options.Handlers.ListResourceTemplatesHandler = (context, _) =>
+                {
+                    var page = server!.Page(server.ResourceTemplates, context.Params?.Cursor);
+                    return ValueTask.FromResult(new ListResourceTemplatesResult { ResourceTemplates = page.Items, NextCursor = page.NextCursor });
+                };
+                options.Handlers.ReadResourceHandler = async (context, token) =>
+                {
+                    server!.ReadUris.Enqueue(context.Params!.Uri);
+                    return await server.ReadResource(context.Params.Uri, token);
+                };
+            }
+            if (completions)
+                options.Handlers.CompleteHandler = async (context, token) =>
+                {
+                    server!.CompleteRequests.Enqueue(context.Params!);
+                    return await server.Complete(context.Params!, token);
+                };
             options.Handlers.ListToolsHandler = (context, _) =>
             {
                 server!.Sessions.Add(context.Server);

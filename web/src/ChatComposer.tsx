@@ -1,4 +1,4 @@
-import { memo, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
+import { memo, useState, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
 import type { Attachment, ExecutionScopes, Run } from './appTypes.ts'
 import { shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
@@ -7,6 +7,9 @@ import { providerMetricsLabel } from './providerTelemetry.ts'
 import { AttachmentInlineMedia, ConfirmButton, attachmentKindLabel } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { Icon } from './icons.tsx'
+import type { McpConversationSelection } from './mcp.ts'
+import { useMcpArgumentMenu } from './McpCompletion.tsx'
+import { McpResourcePicker } from './McpResourcePicker.tsx'
 import { useSlashCommandMenu } from './SlashCommandMenu.tsx'
 import type { CommandCatalog } from './slashCommands.ts'
 import { turnEditNotice, type TurnEdit } from './turnEdit.ts'
@@ -32,6 +35,10 @@ type ChatComposerProps = {
   uploadingAttachments: boolean
   attachmentError: string | null
   attachmentInputRef: RefObject<HTMLInputElement | null>
+  /** This conversation's MCP selection as last read, or null: servers with resources offer "Attach MCP resource". */
+  mcpSelection: McpConversationSelection | null
+  /** Adds attachments the server staged from an MCP resource to this conversation's files. */
+  stageMcpAttachments: (conversationId: string, attachments: Attachment[]) => void
   /** History is loading or empty, so there is no context to clear or compact. */
   contextEmpty: boolean
   contextStatus: string
@@ -61,7 +68,7 @@ type ChatComposerProps = {
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
-  attachmentError, attachmentInputRef, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
+  attachmentError, attachmentInputRef, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
@@ -77,7 +84,28 @@ export const ChatComposer = memo(function ChatComposer({
       if (conversationId) setComposerDrafts((current) => setComposerDraft(current, conversationId, draft))
     },
   })
-  return (
+  // The caret decides which MCP prompt argument the argument menu helps with.
+  const [caret, setCaret] = useState(0)
+  const textarea = slashMenu.inputProps.ref
+  const argumentMenu = useMcpArgumentMenu({
+    catalog: commandCatalog,
+    conversationId: selectedConversationId,
+    draft: messageContent,
+    caret,
+    enabled: !editedQueuedTurn && !editedTurn,
+    inputRef: textarea,
+    complete: (draft, position) => {
+      const conversationId = selectedConversationId
+      if (!conversationId) return
+      setComposerDrafts((current) => setComposerDraft(current, conversationId, draft))
+      setCaret(position)
+      window.requestAnimationFrame(() => textarea.current?.setSelectionRange(position, position))
+    },
+  })
+  const [resourcePickerFor, setResourcePickerFor] = useState<string | null>(null)
+  const resourceServers = mcpSelection?.servers.filter((server) => server.enabled && server.capabilities?.resources === true) ?? []
+  const attachDisabled = Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6
+  return (<>
     <form className="message-form" onSubmit={postMessage}>
       <label htmlFor="message">{messageLabel}</label>
       {executionScopes?.conversationId === selectedConversationId && executionScopes.scopes.some((scope) => scope.kind === 'isolated') && (
@@ -107,6 +135,10 @@ export const ChatComposer = memo(function ChatComposer({
       )}
       <textarea
         {...slashMenu.inputProps}
+        {...argumentMenu.comboboxProps}
+        onFocus={() => { slashMenu.inputProps.onFocus(); argumentMenu.onFocus() }}
+        onBlur={(event) => { slashMenu.inputProps.onBlur(event); argumentMenu.onBlur(event) }}
+        onSelect={(event) => setCaret(event.currentTarget.selectionStart)}
         aria-describedby="message-queue-status"
         aria-keyshortcuts="Enter"
         id="message"
@@ -117,6 +149,7 @@ export const ChatComposer = memo(function ChatComposer({
           const conversationId = selectedConversationId
           if (!conversationId) return
           setComposerDrafts((current) => setComposerDraft(current, conversationId, event.target.value))
+          setCaret(event.target.selectionStart)
         }}
         onPaste={(event: ClipboardEvent<HTMLTextAreaElement>) => {
           const files = Array.from(event.clipboardData.files)
@@ -125,7 +158,7 @@ export const ChatComposer = memo(function ChatComposer({
           void uploadAttachments(files)
         }}
         onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
-          if (slashMenu.handleKeyDown(event)) return
+          if (slashMenu.handleKeyDown(event) || argumentMenu.handleKeyDown(event)) return
           if (!shouldSubmitComposerKey(
             event.key,
             event.shiftKey,
@@ -137,6 +170,7 @@ export const ChatComposer = memo(function ChatComposer({
         }}
       />
       {slashMenu.menu}
+      {argumentMenu.menu}
       <div className="attachment-controls">
         <input
           disabled={Boolean(editedQueuedTurn) || Boolean(editedTurn)}
@@ -147,12 +181,20 @@ export const ChatComposer = memo(function ChatComposer({
           type="file"
         />
         <button
-          disabled={Boolean(editedQueuedTurn) || Boolean(editedTurn) || uploadingAttachments || stagedAttachments.length >= 6}
+          disabled={attachDisabled}
           onClick={() => attachmentInputRef.current?.click()}
           type="button"
         >
           <Icon name="paperclip" /><span className="attach-label">{uploadingAttachments ? 'Uploading…' : 'Attach files'}</span>
         </button>
+        {resourceServers.length > 0 && <button
+          aria-haspopup="dialog"
+          disabled={attachDisabled}
+          onClick={() => setResourcePickerFor(selectedConversationId)}
+          type="button"
+        >
+          <Icon name="link" /><span className="attach-label">Attach MCP resource</span>
+        </button>}
         <span>Up to 6 files, 25 MiB each, 150 MiB total. Paste files into the message box to attach them.</span>
       </div>
       {stagedAttachments.length > 0 && (
@@ -290,5 +332,12 @@ export const ChatComposer = memo(function ChatComposer({
         </button>
       </div>
     </form>
-  )
+    {/* Outside the message form: the picker's template form must not nest in it or submit it. */}
+    {resourcePickerFor !== null && resourcePickerFor === selectedConversationId && resourceServers.length > 0 && <McpResourcePicker
+      conversationId={resourcePickerFor}
+      onAttached={(attachments) => stageMcpAttachments(resourcePickerFor, attachments)}
+      onClose={() => setResourcePickerFor(null)}
+      servers={resourceServers}
+    />}
+  </>)
 })

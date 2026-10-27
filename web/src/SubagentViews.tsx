@@ -354,6 +354,7 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
           dismissQuestion={ignore}
           editTurn={null}
           expandReasoningBlocks={expandReasoningBlocks}
+          mcpResourceLinks={null}
           presentedQuestionIds={presentedQuestionIds}
           questionAction={null}
           questionByTerminalMessageId={questionByTerminalMessageId}

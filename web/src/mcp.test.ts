@@ -9,7 +9,12 @@ import {
   mcpDefinitionDiff,
   mcpEffectiveCredentialAction,
   mcpHeaderSummary,
+  isMcpResourceTool,
+  mcpCapabilityLabel,
+  mcpCompletionStatus,
   mcpPaths,
+  mcpReceiptResourceLinks,
+  mcpResourceCountLabel,
   mcpSelectionChanges,
   mcpSelectionDraft,
   mcpSelectionTotals,
@@ -21,8 +26,14 @@ import {
   mcpServerTotals,
   mcpStatusLabel,
   mcpStatusTone,
+  mcpSuggestionKey,
+  readMcpAttachResult,
+  readMcpCommandPrompt,
+  readMcpCompletion,
   readMcpConnectionResult,
   readMcpConversationSelection,
+  readMcpPromptList,
+  readMcpResourcePage,
   readMcpServer,
   readMcpServerList,
   readMcpTool,
@@ -41,25 +52,27 @@ const server = (overrides: Record<string, unknown> = {}) => ({
   credential: { configured: true, headerNames: [] }, allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: true,
   connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768, status: 'connected', lastError: null,
   lastCheckedAt: stamp, protocolEra: '2026-07-28', serverInfo: { name: 'github-mcp', version: '1.2.0' }, instructions: 'Use search first.',
-  revision: 3, createdAt: stamp, updatedAt: stamp, ...overrides,
+  offerPrompts: true, capabilities: { prompts: true, resources: true, completions: false }, promptCount: 2,
+  resources: { count: 12, templateCount: 1, complete: true }, revision: 3, createdAt: stamp, updatedAt: stamp, ...overrides,
 })
 const tool = (overrides: Record<string, unknown> = {}) => ({
-  name: 'create_issue', harnessName: 'github__create_issue', title: 'Create issue', description: 'Creates an issue.',
+  name: 'create_issue', kind: 'tool', harnessName: 'github__create_issue', title: 'Create issue', description: 'Creates an issue.',
   inputSchema: { type: 'object', properties: { title: { type: 'string' } } }, outputSchema: null, annotations: { readOnlyHint: false },
   definitionSha256: 'a'.repeat(64), pendingDefinition: null, pendingSha256: null, defaultEnabled: false, readOnly: false, schemaError: null,
   tokenEstimate: 420, firstSeenAt: stamp, lastSeenAt: stamp, removedAt: null, ...overrides,
 })
-const conversationTool = (name: string, overrides: Record<string, unknown> = {}) => ({ name, harnessName: `github__${name}`, title: null,
+const conversationTool = (name: string, overrides: Record<string, unknown> = {}) => ({ name, kind: 'tool', harnessName: `github__${name}`, title: null,
   description: null, enabled: false, readOnly: false, tokenEstimate: 100, pending: false, unavailableReason: null, ...overrides })
 const selection = (overrides: Record<string, unknown> = {}) => ({
   readOnly: false,
   servers: [
-    { serverId: id(1), name: 'github', status: 'connected', lastError: null, enabled: true, tools: [
+    { serverId: id(1), name: 'github', status: 'connected', lastError: null, enabled: true,
+      capabilities: { prompts: true, resources: true, completions: true }, offerPrompts: true, tools: [
       conversationTool('search', { enabled: true, readOnly: true, tokenEstimate: 1200 }),
       conversationTool('create_issue', { enabled: true, tokenEstimate: 800 }),
       conversationTool('broken', { enabled: true, tokenEstimate: 300, unavailableReason: 'Its input schema uses a remote $ref.' }),
     ] },
-    { serverId: id(2), name: 'docs', status: 'failed', lastError: 'Connection refused', enabled: false, tools: [
+    { serverId: id(2), name: 'docs', status: 'failed', lastError: 'Connection refused', enabled: false, capabilities: null, offerPrompts: false, tools: [
       conversationTool('lookup', { enabled: true, tokenEstimate: 500 }),
     ] },
   ],
@@ -186,7 +199,8 @@ test('credentials are required, well-formed and free of control characters', () 
 
 test('a new server sends its credential only when it has one', () => {
   assert.deepEqual(mcpServerRequestBody(draft(), null), { name: 'github', url: 'https://mcp.example.com/mcp', transport: 'auto', authKind: 'none',
-    allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, connectTimeoutSeconds: 30, callTimeoutSeconds: 120, resultModelBytes: 32768 })
+    allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
+    resultModelBytes: 32768 })
   assert.deepEqual(mcpServerRequestBody(draft({ authKind: 'bearer', token: 'secret' }), null).credential, { action: 'replace', token: 'secret' })
   assert.deepEqual(mcpServerRequestBody(draft({ authKind: 'headers', headers: [{ name: ' X-Api-Key ', value: 'k' }] }), null).credential,
     { action: 'replace', headers: { 'X-Api-Key': 'k' } })
@@ -284,4 +298,202 @@ test('the header summary describes the saved selection', () => {
   // A failing server needs attention only while it is on.
   assert.equal(mcpServerNeedsAttention(view.servers[1]!), false)
   assert.equal(mcpServerNeedsAttention({ ...view.servers[1]!, enabled: true }), true)
+})
+
+test('servers carry prompt offering, capabilities and resource counts', () => {
+  const decoded = readMcpServer(server())
+  assert.equal(decoded.offerPrompts, true)
+  assert.deepEqual(decoded.capabilities, { prompts: true, resources: true, completions: false })
+  assert.equal(decoded.promptCount, 2)
+  assert.deepEqual(decoded.resources, { count: 12, templateCount: 1, complete: true })
+  // Never connected: no capabilities and no counts.
+  assert.equal(readMcpServer(server({ capabilities: null, resources: null, promptCount: 0 })).capabilities, null)
+  for (const [field, value] of [['offerPrompts', undefined], ['offerPrompts', 'yes'], ['capabilities', undefined], ['capabilities', { prompts: true, resources: true }],
+    ['promptCount', -1], ['promptCount', undefined], ['resources', undefined], ['resources', { count: 1, templateCount: 0 }],
+    ['resources', { count: 1.5, templateCount: 0, complete: true }]] as const)
+    assert.throws(() => readMcpServer(server({ [field]: value })), new RegExp(`server\\.${field}`), `${field}=${JSON.stringify(value)}`)
+  // Counts exist only for a server that advertised resources.
+  assert.throws(() => readMcpServer(server({ capabilities: { prompts: true, resources: false, completions: false } })), /server\.resources/)
+  assert.throws(() => readMcpServer(server({ capabilities: null })), /server\.resources/)
+})
+
+test('resource tools are Harness tools with fixed names and always read-only', () => {
+  const read = readMcpTool(tool({ name: 'harness:read_resource', kind: 'resource_read', harnessName: 'github__read_resource', readOnly: true }))
+  assert.equal(read.kind, 'resource_read')
+  assert.equal(isMcpResourceTool(read), true)
+  assert.equal(isMcpResourceTool(readMcpTool(tool())), false)
+  assert.equal(readMcpTool(tool({ name: 'harness:list_resources', kind: 'resource_list', readOnly: true })).kind, 'resource_list')
+  assert.throws(() => readMcpTool(tool({ kind: 'prompt' })), /tool\.kind/)
+  assert.throws(() => readMcpTool(tool({ kind: undefined })), /tool\.kind/)
+  assert.throws(() => readMcpTool(tool({ name: 'harness:read_resource', kind: 'resource_read', readOnly: false })), /tool\.readOnly/)
+  assert.throws(() => readMcpTool(tool({ name: 'read_resource', kind: 'resource_read', readOnly: true })), /tool\.name/)
+  assert.throws(() => readMcpTool(tool({ name: 'harness:read_resource', kind: 'resource_list', readOnly: true })), /tool\.name/)
+  // The conversation selection carries kinds and each server's capabilities and prompt offering.
+  const view = readMcpConversationSelection(selection())
+  assert.equal(view.servers[0]!.tools[0]!.kind, 'tool')
+  assert.deepEqual(view.servers[0]!.capabilities, { prompts: true, resources: true, completions: true })
+  assert.equal(view.servers[1]!.capabilities, null)
+  assert.equal(view.servers[1]!.offerPrompts, false)
+  const withResourceTool = selection()
+  withResourceTool.servers[0]!.tools.push(conversationTool('harness:read_resource', { kind: 'resource_read', readOnly: false }))
+  assert.throws(() => readMcpConversationSelection(withResourceTool), /servers\[0\]\.tools\[3\]\.readOnly/)
+  const missing = selection()
+  delete (missing.servers[0] as Record<string, unknown>).capabilities
+  assert.throws(() => readMcpConversationSelection(missing), /servers\[0\]\.capabilities/)
+  assert.throws(() => readMcpConversationSelection({ ...selection(), servers: [{ ...selection().servers[0], offerPrompts: null }] }), /servers\[0\]\.offerPrompts/)
+})
+
+const prompt = (overrides: Record<string, unknown> = {}) => ({ name: 'review_pr', title: 'Review a pull request', description: 'Reviews one PR.',
+  arguments: [{ name: 'repo', title: null, description: 'owner/name', required: true }, { name: 'focus', title: 'Focus', description: null, required: false }],
+  commandName: 'github-review_pr', commandError: null, firstSeenAt: stamp, lastSeenAt: stamp, removedAt: null, ...overrides })
+
+test('prompt lists decode strictly, present prompts before removed ones', () => {
+  const prompts = readMcpPromptList({ prompts: [prompt(), prompt({ name: 'triage', commandName: null, commandError: 'The command /github-triage exists.' }),
+    prompt({ name: 'old', commandName: null, removedAt: stamp })] })
+  assert.deepEqual(prompts.map(item => [item.name, item.commandName, item.removedAt !== null]),
+    [['review_pr', 'github-review_pr', false], ['triage', null, false], ['old', null, true]])
+  assert.deepEqual(prompts[0]!.arguments[0], { name: 'repo', title: null, description: 'owner/name', required: true })
+  assert.throws(() => readMcpPromptList({ prompts: [prompt({ removedAt: stamp }), prompt({ name: 'later' })] }), /prompts \(order\)/)
+  assert.throws(() => readMcpPromptList({ prompts: [prompt(), prompt()] }), /duplicate name/)
+  for (const [field, value] of [['name', ''], ['name', 'x'.repeat(257)], ['title', 'x'.repeat(201)], ['description', 'x'.repeat(2001)],
+    ['commandName', 'Review'], ['commandName', 'x'.repeat(33)], ['commandError', 'x'.repeat(1001)], ['removedAt', 'soon'], ['arguments', null]] as const)
+    assert.throws(() => readMcpPromptList({ prompts: [prompt({ [field]: value })] }), new RegExp(`prompts\\[0\\]\\.${field}`), `${field}`)
+  const argument = (overrides: Record<string, unknown>) => prompt({ arguments: [{ name: 'repo', title: null, description: null, required: true, ...overrides }] })
+  // A prompt that cannot be offered may declare names outside the command grammar; they are still bounded.
+  assert.equal(readMcpPromptList({ prompts: [argument({ name: 'has space' })] })[0]!.arguments[0]!.name, 'has space')
+  assert.throws(() => readMcpPromptList({ prompts: [argument({ name: '' })] }), /arguments\[0\]\.name/)
+  assert.throws(() => readMcpPromptList({ prompts: [argument({ name: 'x'.repeat(65) })] }), /arguments\[0\]\.name/)
+  assert.throws(() => readMcpPromptList({ prompts: [argument({ required: 'yes' })] }), /arguments\[0\]\.required/)
+  assert.throws(() => readMcpPromptList({ prompts: [argument({ description: 'x'.repeat(1001) })] }), /arguments\[0\]\.description/)
+  assert.throws(() => readMcpPromptList({ prompts: [prompt({ arguments: [{ name: 'a', title: null, description: null, required: false },
+    { name: 'a', title: null, description: null, required: true }] })] }), /arguments \(duplicate name\)/)
+  assert.throws(() => readMcpPromptList({ prompts: [prompt({ arguments: Array.from({ length: 33 }, (_, index) =>
+    ({ name: `a${index}`, title: null, description: null, required: false })) })] }), /arguments/)
+  assert.throws(() => readMcpPromptList({}), /prompts/)
+})
+
+test('a command’s MCP prompt names its server, prompt and arguments', () => {
+  const decoded = readMcpCommandPrompt({ serverId: id(1), serverName: 'github', prompt: 'review_pr', arguments: prompt().arguments, completions: true })
+  assert.equal(decoded.serverName, 'github')
+  assert.equal(decoded.arguments.length, 2)
+  for (const [field, value] of [['serverId', 'x'], ['serverName', 'GitHub'], ['prompt', ''], ['completions', null], ['arguments', {}]] as const)
+    assert.throws(() => readMcpCommandPrompt({ serverId: id(1), serverName: 'github', prompt: 'p', arguments: [], completions: false, [field]: value }),
+      new RegExp(`mcp\\.${field}`))
+})
+
+const resource = (overrides: Record<string, unknown> = {}) => ({ uri: 'file:///repo/README.md', name: 'README.md', title: 'Readme', description: 'The readme.',
+  mimeType: 'text/markdown', size: 2048, ...overrides })
+const template = (overrides: Record<string, unknown> = {}) => ({ uriTemplate: 'repo://{owner}/{name}/issues/{number}', name: 'issue', title: null,
+  description: null, mimeType: 'application/json', variables: ['owner', 'name', 'number'], ...overrides })
+
+test('resource pages belong to the requested server and decode resources and templates', () => {
+  const page = readMcpResourcePage({ serverId: id(1), resources: [resource(), resource({ uri: 'file:///b', title: null, size: null, mimeType: null })],
+    templates: [template()], nextCursor: 'page-2' }, id(1))
+  assert.equal(page.resources.length, 2)
+  assert.deepEqual(page.templates[0]!.variables, ['owner', 'name', 'number'])
+  assert.equal(page.nextCursor, 'page-2')
+  assert.equal(readMcpResourcePage({ serverId: id(1), resources: [], templates: [], nextCursor: null }, id(1)).nextCursor, null)
+  assert.throws(() => readMcpResourcePage({ serverId: id(2), resources: [], templates: [], nextCursor: null }, id(1)), /serverId/)
+  for (const [field, value] of [['uri', ''], ['uri', 'x'.repeat(2049)], ['name', ''], ['description', 'x'.repeat(2001)], ['mimeType', 'x'.repeat(201)], ['size', -1]] as const)
+    assert.throws(() => readMcpResourcePage({ serverId: id(1), resources: [resource({ [field]: value })], templates: [], nextCursor: null }, id(1)),
+      new RegExp(`resources\\[0\\]\\.${field}`))
+  assert.throws(() => readMcpResourcePage({ serverId: id(1), resources: [], templates: [template({ variables: ['a', 'a'] })], nextCursor: null }, id(1)),
+    /variables \(duplicate name\)/)
+  assert.throws(() => readMcpResourcePage({ serverId: id(1), resources: [], templates: [template({ variables: [''] })], nextCursor: null }, id(1)), /variables\[0\]/)
+  assert.throws(() => readMcpResourcePage({ serverId: id(1), resources: [], templates: [template({ uriTemplate: undefined })], nextCursor: null }, id(1)), /uriTemplate/)
+  assert.throws(() => readMcpResourcePage({ serverId: id(1), resources: [], templates: [], nextCursor: '' }, id(1)), /nextCursor/)
+  assert.throws(() => readMcpResourcePage({ serverId: id(1), resources: [], nextCursor: null }, id(1)), /templates/)
+})
+
+const attachment = (n: number) => ({ id: id(900 + n), fileName: `README-${n}.md`, kind: 'file', mediaType: 'text/markdown', previewable: false,
+  byteLength: 2048, sha256: 'c'.repeat(64), workspacePath: `.harness/uploads/${id(900 + n)}/README.md`, createdAt: stamp })
+
+test('attach results use the staged-upload shape and completions are bounded', () => {
+  assert.deepEqual(readMcpAttachResult({ attachments: [attachment(1)] }).map(item => item.id), [id(901)])
+  assert.throws(() => readMcpAttachResult({ attachments: [] }), /attachments/)
+  assert.throws(() => readMcpAttachResult({ attachments: Array.from({ length: 7 }, (_, index) => attachment(index)) }), /attachments/)
+  assert.throws(() => readMcpAttachResult({ attachments: [{ ...attachment(1), id: 'not-a-uuid' }] }))
+  assert.throws(() => readMcpAttachResult([attachment(1)]), /body/)
+  assert.deepEqual(readMcpCompletion({ values: ['acme/web', 'acme/api'], total: 12, hasMore: true }), { values: ['acme/web', 'acme/api'], total: 12, hasMore: true })
+  assert.equal(readMcpCompletion({ values: [], total: null, hasMore: false }).total, null)
+  assert.throws(() => readMcpCompletion({ values: Array.from({ length: 101 }, () => 'v'), total: null, hasMore: false }), /values/)
+  assert.throws(() => readMcpCompletion({ values: ['x'.repeat(1001)], total: null, hasMore: false }), /values\[0\]/)
+  assert.throws(() => readMcpCompletion({ values: [1], total: null, hasMore: false }), /values\[0\]/)
+  assert.throws(() => readMcpCompletion({ values: [], total: -1, hasMore: false }), /total/)
+  assert.throws(() => readMcpCompletion({ values: [], total: null }), /hasMore/)
+})
+
+test('M3 paths encode the conversation, server and cursor', () => {
+  assert.equal(mcpPaths.prompts(id(1)), `/api/mcp/servers/${id(1)}/prompts`)
+  assert.equal(mcpPaths.resources(id(5), id(1), null), `/api/conversations/${id(5)}/mcp/resources?serverId=${id(1)}`)
+  assert.equal(mcpPaths.resources(id(5), id(1), 'a+b/c=='), `/api/conversations/${id(5)}/mcp/resources?serverId=${id(1)}&cursor=a%2Bb%2Fc%3D%3D`)
+  assert.equal(mcpPaths.attachResource(id(5)), `/api/conversations/${id(5)}/mcp/resources/attach`)
+  assert.equal(mcpPaths.complete(id(5)), `/api/conversations/${id(5)}/mcp/complete`)
+})
+
+test('the server form round-trips “Offer prompts as commands”', () => {
+  const saved = readMcpServer(server({ offerPrompts: true }))
+  const base = mcpServerDraft(saved)
+  assert.equal(base.offerPrompts, true)
+  assert.equal(emptyMcpServerDraft().offerPrompts, true, 'new servers offer prompts by default')
+  assert.equal(mcpServerDraftChanged(base, saved), false)
+  assert.equal(mcpServerDraftChanged({ ...base, offerPrompts: false }, saved), true)
+  assert.equal(mcpServerRequestBody({ ...base, offerPrompts: false }, saved).offerPrompts, false)
+  assert.equal(mcpServerRequestBody(base, saved).offerPrompts, true)
+})
+
+test('capabilities and resource counts are described', () => {
+  assert.equal(mcpCapabilityLabel(null), 'Not connected yet')
+  assert.equal(mcpCapabilityLabel({ prompts: false, resources: false, completions: false }), 'Tools only')
+  assert.equal(mcpCapabilityLabel({ prompts: true, resources: true, completions: true }), 'Prompts, Resources, Completions')
+  assert.equal(mcpResourceCountLabel({ count: 12, templateCount: 1, complete: true }), '12 resources · 1 template')
+  assert.equal(mcpResourceCountLabel({ count: 1, templateCount: 0, complete: true }), '1 resource · 0 templates')
+  assert.equal(mcpResourceCountLabel({ count: 500, templateCount: 20, complete: false }), '500+ resources · 20+ templates')
+})
+
+test('resource links are read from MCP receipts of the server’s own tools only', () => {
+  const receipt = (overrides: Record<string, unknown> = {}) => JSON.stringify({ status: 'succeeded', server: 'github', tool: 'search', content: [
+    { type: 'text', text: 'Found 2.' },
+    { type: 'resource_link', uri: 'repo://acme/web/issues/1', name: 'issue-1', title: 'Parser crash', description: null, mime_type: 'application/json', size: 512 },
+    { type: 'resource_link', uri: '', name: 'empty' },
+    { type: 'resource_link', uri: 'repo://acme/web/issues/2', name: 'issue-2' },
+  ], structured_content: null, source: 'Third-party result.', ...overrides })
+  const found = mcpReceiptResourceLinks('github__search', receipt())
+  assert.equal(found?.server, 'github')
+  assert.deepEqual(found?.links, [
+    { uri: 'repo://acme/web/issues/1', name: 'issue-1', title: 'Parser crash', description: null, mimeType: 'application/json', size: 512 },
+    { uri: 'repo://acme/web/issues/2', name: 'issue-2', title: null, description: null, mimeType: null, size: null }])
+  // Another tool's output, or a receipt naming another server, offers nothing.
+  assert.equal(mcpReceiptResourceLinks('exec', receipt()), null)
+  assert.equal(mcpReceiptResourceLinks('docs__search', receipt()), null)
+  assert.equal(mcpReceiptResourceLinks(null, receipt()), null)
+  assert.equal(mcpReceiptResourceLinks('github__search', 'not json'), null)
+  assert.equal(mcpReceiptResourceLinks('github__search', receipt({ content: [{ type: 'text', text: 'none' }] })), null)
+  assert.equal(mcpReceiptResourceLinks('github__search', receipt({ content: 'x' })), null)
+})
+
+test('suggestion keys move, take the active value and never swallow a plain Enter', () => {
+  const key = (name: string, extra: Partial<{ shiftKey: boolean; modified: boolean; composing: boolean }> = {}) =>
+    ({ key: name, shiftKey: false, modified: false, composing: false, ...extra })
+  assert.deepEqual(mcpSuggestionKey(true, 3, -1, key('ArrowDown')), { handled: true, choose: null, dismiss: false, step: 1 })
+  assert.deepEqual(mcpSuggestionKey(true, 3, 0, key('ArrowUp')), { handled: true, choose: null, dismiss: false, step: -1 })
+  // Enter sends the message unless a suggestion was made active; Tab takes the active or the first.
+  assert.deepEqual(mcpSuggestionKey(true, 3, -1, key('Enter')), { handled: false })
+  assert.deepEqual(mcpSuggestionKey(true, 3, 2, key('Enter')), { handled: true, choose: 2, dismiss: false, step: null })
+  assert.deepEqual(mcpSuggestionKey(true, 3, -1, key('Tab')), { handled: true, choose: 0, dismiss: false, step: null })
+  assert.deepEqual(mcpSuggestionKey(true, 0, -1, key('Tab')), { handled: false })
+  assert.deepEqual(mcpSuggestionKey(true, 0, -1, key('Escape')), { handled: true, choose: null, dismiss: true, step: null })
+  assert.deepEqual(mcpSuggestionKey(false, 3, 1, key('Enter')), { handled: false })
+  assert.deepEqual(mcpSuggestionKey(true, 3, 1, key('Enter', { composing: true })), { handled: false })
+  assert.deepEqual(mcpSuggestionKey(true, 3, 1, key('ArrowDown', { modified: true })), { handled: false })
+  assert.deepEqual(mcpSuggestionKey(true, 3, 1, key('Tab', { shiftKey: true })), { handled: false })
+})
+
+test('completion status lines stay quiet', () => {
+  assert.equal(mcpCompletionStatus({ status: 'loading', values: [], hasMore: false, error: null }), 'Loading suggestions…')
+  assert.equal(mcpCompletionStatus({ status: 'loading', values: ['a'], hasMore: false, error: null }), null, 'earlier suggestions stay while loading')
+  assert.equal(mcpCompletionStatus({ status: 'loaded', values: [], hasMore: false, error: null }), 'No suggestions.')
+  assert.equal(mcpCompletionStatus({ status: 'loaded', values: ['a'], hasMore: true, error: null }), 'More matches exist; keep typing to narrow them.')
+  assert.equal(mcpCompletionStatus({ status: 'failed', values: [], hasMore: false, error: 'The server is off here.' }), 'Suggestions unavailable: The server is off here.')
+  assert.equal(mcpCompletionStatus({ status: 'idle', values: [], hasMore: false, error: null }), null)
 })

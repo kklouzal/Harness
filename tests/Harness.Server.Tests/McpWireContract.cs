@@ -15,6 +15,7 @@ internal static partial class McpWireContract
     private static readonly string[] Transports = ["auto", "streamable_http", "sse"];
     private static readonly string[] AuthKinds = ["none", "headers", "bearer", "oauth"];
     private static readonly string[] Statuses = ["connected", "connecting", "failed", "sign_in_required", "disabled"];
+    private static readonly string[] ToolKinds = ["tool", "resource_read", "resource_list"];
 
     [GeneratedRegex("^[a-z0-9][a-z0-9-]{0,31}$")] private static partial Regex ServerName();
     [GeneratedRegex("^[A-Za-z0-9_-]{1,50}$")] private static partial Regex HarnessName();
@@ -22,6 +23,8 @@ internal static partial class McpWireContract
     [GeneratedRegex("^[0-9a-f]{64}$", RegexOptions.IgnoreCase)] private static partial Regex Sha256();
     [GeneratedRegex("^[A-Za-z0-9._-]{1,32}$")] private static partial Regex Era();
     [GeneratedRegex("^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")] private static partial Regex HeaderName();
+    [GeneratedRegex("^[a-z0-9][a-z0-9_-]{0,31}$")] private static partial Regex CommandName();
+    [GeneratedRegex("^[A-Za-z0-9_.-]{1,64}$")] private static partial Regex ArgumentName();
 
     private static JsonElement Field(JsonElement value, string name, string path)
     {
@@ -121,7 +124,27 @@ internal static partial class McpWireContract
         Count(server, "revision", path);
         Timestamp(server, "createdAt", path);
         Timestamp(server, "updatedAt", path);
+        Flag(server, "offerPrompts", path);
+        Capabilities(server, path);
+        Count(server, "promptCount", path);
+        var resources = Field(server, "resources", path);
+        if (resources.ValueKind != JsonValueKind.Null)
+        {
+            Count(resources, "count", path + ".resources");
+            Count(resources, "templateCount", path + ".resources");
+            Flag(resources, "complete", path + ".resources");
+        }
     }
+
+    private static void Capabilities(JsonElement value, string path)
+    {
+        var capabilities = Field(value, "capabilities", path);
+        if (capabilities.ValueKind == JsonValueKind.Null) return;
+        foreach (var name in new[] { "prompts", "resources", "completions" }) Flag(capabilities, name, path + ".capabilities");
+    }
+
+    private static void Kind(JsonElement tool, string path) =>
+        Assert.Contains(Field(tool, "kind", path).GetString(), ToolKinds);
 
     internal static void ServerList(JsonElement body)
     {
@@ -159,6 +182,7 @@ internal static partial class McpWireContract
         Timestamp(tool, "firstSeenAt", path);
         Timestamp(tool, "lastSeenAt", path);
         Timestamp(tool, "removedAt", path, nullable: true);
+        Kind(tool, path);
     }
 
     internal static JsonElement[] ToolList(JsonElement body, string path = "tools")
@@ -190,6 +214,8 @@ internal static partial class McpWireContract
             Status(server, path);
             Text(server, "lastError", path, 4000, nullable: true);
             var serverEnabled = Flag(server, "enabled", path);
+            Capabilities(server, path);
+            Flag(server, "offerPrompts", path);
             var tools = Field(server, "tools", path).EnumerateArray().ToArray();
             for (var position = 0; position < tools.Length; position++)
             {
@@ -204,6 +230,7 @@ internal static partial class McpWireContract
                 var estimate = Count(tool, "tokenEstimate", toolPath);
                 Flag(tool, "pending", toolPath);
                 var unavailable = Text(tool, "unavailableReason", toolPath, 4000, nullable: true);
+                Kind(tool, toolPath);
                 if (serverEnabled && enabled && unavailable is null) { enabledTools++; tokens += estimate; }
             }
             Assert.Equal(tools.Length, tools.Select(tool => tool.GetProperty("name").GetString()).Distinct().Count());
@@ -211,6 +238,120 @@ internal static partial class McpWireContract
         Assert.Equal(servers.Length, servers.Select(server => server.GetProperty("serverId").GetString()).Distinct().Count());
         var totals = Field(body, "totals", "body");
         Assert.Equal((enabledTools, tokens), (Count(totals, "enabledTools", "totals"), Count(totals, "tokenEstimate", "totals")));
+    }
+
+    // A prompt that is not offered may declare names that cannot be typed as name=value.
+    private static void PromptArguments(JsonElement owner, string path, bool offered)
+    {
+        var arguments = Field(owner, "arguments", path).EnumerateArray().ToArray();
+        Assert.True(arguments.Length <= 32, $"{path}.arguments");
+        for (var index = 0; index < arguments.Length; index++)
+        {
+            var argumentPath = $"{path}.arguments[{index}]";
+            if (offered) Match(arguments[index], "name", argumentPath, ArgumentName());
+            else Text(arguments[index], "name", argumentPath, 64, nullable: false);
+            Text(arguments[index], "title", argumentPath, 200, nullable: true);
+            Text(arguments[index], "description", argumentPath, 1000, nullable: true);
+            Flag(arguments[index], "required", argumentPath);
+        }
+        Assert.Equal(arguments.Length, arguments.Select(argument => argument.GetProperty("name").GetString()).Distinct().Count());
+    }
+
+    internal static JsonElement[] Prompts(JsonElement body)
+    {
+        var prompts = Field(body, "prompts", "body").EnumerateArray().ToArray();
+        for (var index = 0; index < prompts.Length; index++)
+        {
+            var path = $"prompts[{index}]";
+            var prompt = prompts[index];
+            Text(prompt, "name", path, 256, nullable: false);
+            Text(prompt, "title", path, 200, nullable: true);
+            Text(prompt, "description", path, 2000, nullable: true);
+            PromptArguments(prompt, path, offered: false);
+            if (Field(prompt, "commandName", path).ValueKind != JsonValueKind.Null) Match(prompt, "commandName", path, CommandName());
+            Text(prompt, "commandError", path, 1000, nullable: true);
+            Timestamp(prompt, "firstSeenAt", path);
+            Timestamp(prompt, "lastSeenAt", path);
+            Timestamp(prompt, "removedAt", path, nullable: true);
+        }
+        return prompts;
+    }
+
+    /// <summary>A command of <c>GET /api/commands</c>: <c>mcp</c> is set exactly for MCP prompts.</summary>
+    internal static void CommandMcp(JsonElement command, string path = "command")
+    {
+        var mcp = Field(command, "mcp", path);
+        Assert.Equal(Field(command, "source", path).GetString() == "mcp", mcp.ValueKind != JsonValueKind.Null);
+        if (mcp.ValueKind == JsonValueKind.Null) return;
+        Match(mcp, "serverId", path + ".mcp", Uuid());
+        Match(mcp, "serverName", path + ".mcp", ServerName());
+        Text(mcp, "prompt", path + ".mcp", 256, nullable: false);
+        PromptArguments(mcp, path + ".mcp", offered: true);
+        Flag(mcp, "completions", path + ".mcp");
+        Assert.Equal("turn", command.GetProperty("kind").GetString());
+        Assert.Equal(0, command.GetProperty("aliases").GetArrayLength());
+        Assert.Equal(JsonValueKind.Null, command.GetProperty("path").ValueKind);
+    }
+
+    internal static void ResourcePage(JsonElement body, Guid serverId)
+    {
+        Assert.Equal(serverId, Field(body, "serverId", "body").GetGuid());
+        var resources = Field(body, "resources", "body").EnumerateArray().ToArray();
+        for (var index = 0; index < resources.Length; index++)
+        {
+            var path = $"resources[{index}]";
+            Text(resources[index], "uri", path, 2048, nullable: false);
+            Text(resources[index], "name", path, 256, nullable: false);
+            Text(resources[index], "title", path, 200, nullable: true);
+            Text(resources[index], "description", path, 2000, nullable: true);
+            Text(resources[index], "mimeType", path, 200, nullable: true);
+            if (Field(resources[index], "size", path).ValueKind != JsonValueKind.Null) Count(resources[index], "size", path);
+        }
+        var templates = Field(body, "templates", "body").EnumerateArray().ToArray();
+        for (var index = 0; index < templates.Length; index++)
+        {
+            var path = $"templates[{index}]";
+            Text(templates[index], "uriTemplate", path, 2048, nullable: false);
+            Text(templates[index], "name", path, 256, nullable: false);
+            Text(templates[index], "title", path, 200, nullable: true);
+            Text(templates[index], "description", path, 2000, nullable: true);
+            Text(templates[index], "mimeType", path, 200, nullable: true);
+            var variables = Field(templates[index], "variables", path).EnumerateArray().Select(item => item.GetString()!).ToArray();
+            Assert.Equal(variables.Length, variables.Distinct().Count());
+        }
+        Text(body, "nextCursor", "body", 8192, nullable: true);
+    }
+
+    /// <summary>The attach answer: each item is the staged-upload attachment shape.</summary>
+    internal static JsonElement[] Attached(JsonElement body)
+    {
+        var attachments = Field(body, "attachments", "body").EnumerateArray().ToArray();
+        Assert.NotEmpty(attachments);
+        for (var index = 0; index < attachments.Length; index++)
+        {
+            var path = $"attachments[{index}]";
+            var attachment = attachments[index];
+            Match(attachment, "id", path, Uuid());
+            Text(attachment, "fileName", path, 255, nullable: false);
+            Assert.Contains(Field(attachment, "kind", path).GetString(), new[] { "image", "video", "audio", "file" });
+            Text(attachment, "mediaType", path, 200, nullable: true);
+            Flag(attachment, "previewable", path);
+            Count(attachment, "byteLength", path);
+            Match(attachment, "sha256", path, Sha256());
+            Text(attachment, "workspacePath", path, 4096, nullable: false);
+            Timestamp(attachment, "createdAt", path);
+        }
+        return attachments;
+    }
+
+    internal static string[] Completion(JsonElement body)
+    {
+        var values = Field(body, "values", "body").EnumerateArray().Select(item => item.GetString()!).ToArray();
+        Assert.True(values.Length <= 100 && values.All(value => value.Length <= 1000), "values");
+        var total = Field(body, "total", "body");
+        if (total.ValueKind != JsonValueKind.Null) Count(body, "total", "body");
+        Flag(body, "hasMore", "body");
+        return values;
     }
 
     internal static void BadRequest(JsonElement body, string? field)

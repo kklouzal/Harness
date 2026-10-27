@@ -1,6 +1,7 @@
 import { api as defaultApi } from './appApi.ts'
 import type { Conversation } from './appTypes.ts'
 import { hasServerText, isOneOf, isRecord } from './jsonValues.ts'
+import { readMcpCommandPrompt, type McpCommandPrompt } from './mcp.ts'
 import { decodeConversation } from './workspaceContracts.ts'
 
 // Slash commands (CommandRegistry): the conversation's command listing, its
@@ -9,7 +10,7 @@ import { decodeConversation } from './workspaceContracts.ts'
 /** Canonical command and alias names (server CommandNames). */
 export const COMMAND_NAME_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/
 
-const commandSources = ['builtin', 'global', 'workspace', 'opencode', 'claude'] as const
+const commandSources = ['builtin', 'global', 'workspace', 'opencode', 'claude', 'mcp'] as const
 export type CommandSource = typeof commandSources[number]
 const commandTones = ['info', 'success', 'warning', 'error'] as const
 export type CommandTone = typeof commandTones[number]
@@ -24,6 +25,8 @@ export type CommandSummary = {
   aliases: string[]
   /** Workspace-relative file of a file template, else null. */
   path: string | null
+  /** The MCP prompt an `mcp` command runs (a turn command without aliases or path), else null. */
+  mcp: McpCommandPrompt | null
 }
 
 export type CommandDiagnostic = {
@@ -65,11 +68,16 @@ function decodeCommand(value: unknown): CommandSummary {
       || typeof value.description !== 'string' || !nullableString(value.argumentHint) || !isOneOf(commandSources, value.source)
       || (value.kind !== 'control' && value.kind !== 'turn') || !Array.isArray(value.aliases)
       || !value.aliases.every((alias) => typeof alias === 'string' && COMMAND_NAME_PATTERN.test(alias))
-      || !nullableString(value.path))
+      || !nullableString(value.path) || value.mcp === undefined || (value.source === 'mcp') !== (value.mcp !== null)
+      || (value.source === 'mcp' && (value.kind !== 'turn' || value.aliases.length > 0 || value.path !== null)))
     throw new Error('Slash commands returned invalid data.')
+  let mcp: McpCommandPrompt | null = null
+  if (value.mcp !== null) {
+    try { mcp = readMcpCommandPrompt(value.mcp) } catch { throw new Error('Slash commands returned invalid data.') }
+  }
   return {
     name: value.name, description: value.description, argumentHint: value.argumentHint, source: value.source,
-    kind: value.kind, aliases: [...value.aliases as string[]], path: value.path,
+    kind: value.kind, aliases: [...value.aliases as string[]], path: value.path, mcp,
   }
 }
 

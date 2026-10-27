@@ -7,12 +7,16 @@ import { Icon } from './icons.tsx'
 import {
   approximateTokens,
   emptyMcpServerDraft,
+  isMcpResourceTool,
   listedMcpTools,
   mcpAuthNeedsSecret,
+  mcpCapabilityLabel,
   mcpDefaultTotals,
   mcpDefinitionDiff,
   mcpEffectiveCredentialAction,
   mcpPaths,
+  mcpResourceCountLabel,
+  mcpResourceToolSummary,
   mcpServerDraft,
   mcpServerDraftChanged,
   mcpServerErrorField,
@@ -26,6 +30,7 @@ import {
   MCP_MAX_SECRET,
   MCP_STATUS_POLL_MILLISECONDS,
   readMcpConnectionResult,
+  readMcpPromptList,
   readMcpServer,
   readMcpServerList,
   readMcpTool,
@@ -34,6 +39,7 @@ import {
   validateMcpServerDraft,
   type McpAuthKind,
   type McpCredentialAction,
+  type McpPrompt,
   type McpServer,
   type McpServerDraft,
   type McpServerDraftErrors,
@@ -48,13 +54,15 @@ import { pollWhileVisible } from './visiblePolling.ts'
 export type McpRegistryView = { count: number; rail: ReactNode; detail: ReactNode; title: string; description: string }
 type Selection = { kind: 'none' } | { kind: 'add' } | { kind: 'server'; id: string }
 type ToolsState = { serverId: string; tools: McpTool[] | null; loading: boolean; error: string | null }
+type PromptsState = { serverId: string; prompts: McpPrompt[] | null; loading: boolean; error: string | null }
 
 const when = (timestamp: string) => new Date(timestamp).toLocaleString()
 const host = (url: string) => { try { return new URL(url).host } catch { return url } }
 
 /**
- * Settings → MCP servers: the owner's remote MCP server registry, its connection status and
- * each server's advertised tools (defaults, read-only flags, pinned-definition review). Like the
+ * Settings → MCP servers: the owner's remote MCP server registry, its connection status, each
+ * server's advertised tools (defaults, read-only flags, pinned-definition review) and its prompts
+ * (offered as slash commands) and resource counts. Like the
  * Channels registry it renders its own rail and detail through `children`. Unmounting stops every
  * request; reads load only while `active`.
  */
@@ -70,12 +78,14 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
   const [loadError, setLoadError] = useState<string | null>(null)
   const [selection, setSelection] = useState<Selection>({ kind: 'none' })
   const [tools, setTools] = useState<ToolsState | null>(null)
+  const [prompts, setPrompts] = useState<PromptsState | null>(null)
   const [busy, setBusy] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const lifetime = useRef<AbortController | null>(null)
   const listGeneration = useRef(0)
   const toolsGeneration = useRef(0)
+  const promptsGeneration = useRef(0)
   const busyRef = useRef(false)
 
   async function loadServers(signal: AbortSignal, announce = false) {
@@ -104,6 +114,18 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     }
   }
 
+  async function loadPrompts(serverId: string, signal: AbortSignal) {
+    const isCurrent = latestRequestGuard(promptsGeneration, signal)
+    setPrompts(current => ({ serverId, prompts: current?.serverId === serverId ? current.prompts : null, loading: true, error: null }))
+    try {
+      const next = readMcpPromptList(await request<unknown>(mcpPaths.prompts(serverId), { signal }))
+      if (isCurrent()) setPrompts({ serverId, prompts: next, loading: false, error: null })
+    } catch (failure) {
+      if (isCurrent()) setPrompts(current => ({ serverId, prompts: current?.serverId === serverId ? current.prompts : null, loading: false,
+        error: failureText(failure, 'The prompt list could not be loaded.') }))
+    }
+  }
+
   useEffect(() => {
     if (!active) return
     const controller = new AbortController()
@@ -119,6 +141,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
     const signal = lifetime.current?.signal
     if (!active || selectedId === null || !signal) return
     void loadTools(selectedId, signal)
+    void loadPrompts(selectedId, signal)
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, selectedId])
 
@@ -185,6 +208,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       })
     if (result === null) throw rejection
     adoptServer(result)
+    // Offering prompts decides their command names and errors.
+    if (saved && saved.offerPrompts !== result.offerPrompts && lifetime.current) void loadPrompts(result.id, lifetime.current.signal)
     if (!saved) setSelection({ kind: 'server', id: result.id })
     return result
   }
@@ -210,6 +235,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       adoptServer(result.server)
       toolsGeneration.current += 1
       setTools({ serverId: server.id, tools: result.tools, loading: false, error: null })
+      // The connection also re-listed the server's prompts.
+      if (lifetime.current) void loadPrompts(server.id, lifetime.current.signal)
     } else if (lifetime.current) {
       // The attempt may have changed the recorded status.
       void loadServers(lifetime.current.signal)
@@ -278,6 +305,8 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
       <McpToolList busy={busy} onApprove={tool => void approveTool(selected, tool)} onChange={(tool, change) => void changeTool(selected, tool, change)}
         onReload={() => { if (lifetime.current) void loadTools(selected.id, lifetime.current.signal) }} server={selected}
         state={tools?.serverId === selected.id ? tools : null} />
+      <McpPromptList onReload={() => { if (lifetime.current) void loadPrompts(selected.id, lifetime.current.signal) }} server={selected}
+        state={prompts?.serverId === selected.id ? prompts : null} />
       <McpServerForm busy={busyAny} key={selected.id} onSave={draft => saveServer(draft, selected)} saved={selected}
         onReload={() => { if (lifetime.current) void loadServers(lifetime.current.signal) }} />
       <section aria-labelledby="mcp-server-delete-title" className={`${workspaceClasses.surface} mcp-danger`}>
@@ -340,6 +369,9 @@ function McpServerStatus({ server, busy, onConnect }: {
       <div><dt>Protocol</dt><dd>{server.protocolEra ?? 'Not negotiated yet'}</dd></div>
       <div><dt>Server</dt><dd>{server.serverInfo ? `${server.serverInfo.title ?? server.serverInfo.name} ${server.serverInfo.version}` : 'Unknown'}</dd></div>
       <div><dt>Transport</dt><dd>{mcpTransportLabels[server.transport]}</dd></div>
+      <div><dt>Offers</dt><dd>{mcpCapabilityLabel(server.capabilities)}</dd></div>
+      <div><dt>Resources</dt><dd>{server.resources ? mcpResourceCountLabel(server.resources)
+        : server.capabilities === null ? 'Not connected yet' : server.capabilities.resources ? 'Not counted yet' : 'None'}</dd></div>
     </dl>
     {server.instructions && <details className="mcp-details">
       <summary>Server instructions <small>third-party text, given to the model as untrusted</small></summary>
@@ -381,6 +413,56 @@ function McpToolList({ server, state, busy, onChange, onApprove, onReload }: {
   </section>
 }
 
+function McpPromptList({ server, state, onReload }: { server: McpServer; state: PromptsState | null; onReload: () => void }) {
+  const prompts = state?.prompts ?? null
+  const present = prompts?.filter(prompt => prompt.removedAt === null) ?? []
+  const commands = present.filter(prompt => prompt.commandName !== null && prompt.commandError === null).length
+  return <section aria-labelledby="mcp-prompts-title" className={workspaceClasses.surface} aria-busy={state?.loading ?? true}>
+    <WorkspaceSurfaceHeader title="Prompts" titleId="mcp-prompts-title"
+      description={prompts ? `${present.length} prompt${present.length === 1 ? '' : 's'} listed${server.offerPrompts
+        ? ` · ${commands} offered as slash command${commands === 1 ? '' : 's'}` : ' · not offered as commands'}` : undefined}
+      actions={<button type="button" disabled={state?.loading ?? true} onClick={onReload}>Reload</button>} />
+    {state?.loading && <p className="muted" role="status">Loading prompts…</p>}
+    {state?.error && <p className="error" role="alert">{state.error}</p>}
+    {prompts && prompts.length === 0 && <p className="muted">{server.capabilities === null ? 'Not connected yet. Test the connection to list its prompts.'
+      : server.capabilities.prompts ? 'The server lists no prompts.' : 'This server offers no prompts.'}</p>}
+    {present.length > 0 && <p className="muted">{server.offerPrompts
+      ? <>Each prompt is a slash command in conversations where {server.name} is on: type <code>/</code> in the composer. Its text comes from the server and is third-party content.</>
+      : <>“Offer prompts as commands” is off in the server settings below, so these prompts are not slash commands.</>}</p>}
+    {prompts && prompts.length > 0 && <ul className="mcp-tool-list" aria-label={`${server.name} prompts`}>
+      {prompts.map(prompt => <McpPromptRow key={prompt.name} prompt={prompt} />)}
+    </ul>}
+  </section>
+}
+
+function McpPromptRow({ prompt }: { prompt: McpPrompt }) {
+  const id = useId()
+  const removed = prompt.removedAt !== null
+  return <li aria-labelledby={`${id}-name`} className={`mcp-tool mcp-prompt${removed ? ' removed' : ''}`}>
+    <div className="mcp-tool-heading">
+      <span className="mcp-tool-name" id={`${id}-name`}><code>{prompt.commandName ? `/${prompt.commandName}` : prompt.name}</code>
+        {prompt.title && <span>{prompt.title}</span>}</span>
+      <span className="mcp-tool-badges">
+        {removed && <span className="tone-badge">Removed {new Date(prompt.removedAt!).toLocaleDateString()}</span>}
+        {!removed && prompt.commandError && <span className="tone-badge tone-danger">Not offered</span>}
+      </span>
+    </div>
+    {prompt.commandName && <p className="mcp-tool-meta">Server prompt <code>{prompt.name}</code></p>}
+    {removed && <p className="mcp-tool-meta">The server no longer lists this prompt; it is not offered.</p>}
+    {!removed && prompt.commandError && <p className="error">Not offered as a command: {prompt.commandError}</p>}
+    {prompt.description && <div className="mcp-tool-description"><p>{prompt.description}</p></div>}
+    {prompt.arguments.length === 0 ? <p className="mcp-tool-meta">No arguments.</p>
+      : <ul aria-label={`${prompt.name} arguments`} className="mcp-prompt-arguments">
+        {prompt.arguments.map(argument => <li key={argument.name}>
+          <code>{argument.name}</code>
+          <span className={argument.required ? 'mcp-argument-required' : 'mcp-argument-optional'}>{argument.required ? 'required' : 'optional'}</span>
+          {argument.title && <span>{argument.title}</span>}
+          {argument.description && <small>{argument.description}</small>}
+        </li>)}
+      </ul>}
+  </li>
+}
+
 const LONG_DESCRIPTION = 240
 
 function McpToolRow({ server, tool, busy, onChange, onApprove }: {
@@ -395,11 +477,13 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
   const description = tool.description ?? ''
   const long = description.length > LONG_DESCRIPTION || description.includes('\n')
   const disabled = busy !== null
+  const resourceTool = isMcpResourceTool(tool)
   const hintedReadOnly = tool.annotations?.readOnlyHint === true
   return <li className="mcp-tool" aria-labelledby={`${id}-name`}>
     <div className="mcp-tool-heading">
       <span className="mcp-tool-name" id={`${id}-name`}><code>{tool.name}</code>{tool.title && <span>{tool.title}</span>}</span>
       <span className="mcp-tool-badges">
+        {resourceTool && <span className="tone-badge">Resources · by Harness</span>}
         {tool.pendingDefinition && <span className="tone-badge tone-warning">Changed · awaiting approval</span>}
         {tool.schemaError && <span className="tone-badge tone-danger">Not offered</span>}
         {tool.readOnly && <span className="tone-badge tone-info">Read-only</span>}
@@ -407,6 +491,7 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
       </span>
     </div>
     {tool.harnessName && <p className="mcp-tool-meta">The model sees <code>{tool.harnessName}</code></p>}
+    {tool.kind !== 'tool' && <p className="mcp-tool-meta">{mcpResourceToolSummary(tool.kind)} Always read-only.</p>}
     {tool.schemaError && <p className="error">This tool is never offered to the model: {tool.schemaError}</p>}
     {description && <div className="mcp-tool-description">
       <p className={long && !expanded ? 'clamped' : undefined} id={`${id}-description`}>{description}</p>
@@ -417,9 +502,9 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
       <legend className="visually-hidden">{tool.name} settings</legend>
       <Check checked={tool.defaultEnabled} help="Checked in new conversations while the server is on." id={`${id}-default`}
         label="On by default" onChange={defaultEnabled => onChange({ defaultEnabled })} />
-      <Check checked={tool.readOnly} id={`${id}-read-only`} label="Read-only (usable in Plan mode)" onChange={readOnly => onChange({ readOnly })}
+      {!resourceTool && <Check checked={tool.readOnly} id={`${id}-read-only`} label="Read-only (usable in Plan mode)" onChange={readOnly => onChange({ readOnly })}
         help={<>Plan mode refuses MCP tools that are not marked read-only.{hintedReadOnly && !server.trustAnnotations && !tool.readOnly
-          && <> The server says this tool is read-only; that hint is used only when you trust its annotations.</>}</>} />
+          && <> The server says this tool is read-only; that hint is used only when you trust its annotations.</>}</>} />}
     </fieldset>
     <details className="mcp-details">
       <summary>Input schema</summary>
@@ -611,6 +696,8 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
             guarantees; leave this off unless you trust it.</>} />
         <Check checked={draft.defaultEnabled} id={`${id}-default`} label="Server on by default in new conversations" onChange={defaultEnabled => set({ defaultEnabled })}
           help="New conversations start with this server on and its “On by default” tools checked. Existing conversations keep their own selection." />
+        <Check checked={draft.offerPrompts} id={`${id}-offer-prompts`} label="Offer prompts as commands" onChange={offerPrompts => set({ offerPrompts })}
+          help={<>The server’s prompts become slash commands such as <code>/{draft.name || 'name'}-review</code> in conversations where the server is on.</>} />
       </fieldset>
       <fieldset className="settings-timeouts mcp-limits" disabled={busy}>
         <legend>Limits</legend>
