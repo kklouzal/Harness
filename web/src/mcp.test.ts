@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import test from 'node:test'
 import { ApiError } from './appApi.ts'
 import { isConversationState } from './appState.ts'
@@ -733,13 +734,16 @@ test('the form starts from fitting defaults and validates like the server', () =
   const start = mcpElicitationDraft(fields)
   // Defaults that do not fit their options are not prefilled.
   assert.deepEqual(start, { repo: '', email: '', site: '', day: '', at: '', count: '3', ratio: '', draft: false, priority: '', labels: ['docs'] })
-  assert.deepEqual(validateMcpElicitation(fields, start), { repo: 'This answer is required.', priority: 'Choose an option.' })
+  // A required text is always sent, so its minimum applies to an empty one.
+  assert.deepEqual(validateMcpElicitation(fields, start), { repo: 'Enter at least 3 characters.', priority: 'Choose an option.' })
   const filled = { ...start, repo: 'abc', priority: 'high' }
   assert.deepEqual(validateMcpElicitation(fields, filled), {})
   const problems = (change: Record<string, unknown>) => validateMcpElicitation(fields, { ...filled, ...change } as never)
-  // Lengths are UTF-16 code units, as the server measures them: an astral character counts twice.
-  assert.match(problems({ repo: '😀😀😀' }).repo!, /at most 5/)
-  assert.deepEqual(problems({ repo: '😀a' }), {})
+  // Lengths are code points (JSON Schema), as the server measures them: an astral character counts once.
+  assert.deepEqual(problems({ repo: '😀😀😀' }), {})
+  assert.deepEqual(problems({ repo: '😀😀😀😀😀' }), {})
+  assert.match(problems({ repo: '😀😀😀😀😀😀' }).repo!, /at most 5/)
+  assert.match(problems({ repo: '😀a' }).repo!, /at least 3/)
   assert.match(problems({ repo: 'ab' }).repo!, /at least 3/)
   assert.match(problems({ repo: 'abcdef' }).repo!, /at most 5/)
   assert.ok(problems({ email: 'not-an-email' }).email)
@@ -747,7 +751,14 @@ test('the form starts from fitting defaults and validates like the server', () =
   assert.deepEqual(problems({ email: 'me@example.com' }), {})
   const unbounded = [field({ name: 'note' })]
   assert.deepEqual(validateMcpElicitation(unbounded, { note: 'n'.repeat(10_000) }), {})
-  assert.match(validateMcpElicitation(unbounded, { note: 'n'.repeat(10_001) }).note!, /at most 10,000/)
+  assert.match(validateMcpElicitation(unbounded, { note: 'n'.repeat(10_001) }).note!, /at most 10,000 UTF-16 code units/)
+  // The storage bound stays in UTF-16 code units: 5,000 emoji fill it.
+  assert.deepEqual(validateMcpElicitation(unbounded, { note: '😀'.repeat(5_000) }), {})
+  assert.match(validateMcpElicitation(unbounded, { note: `${'😀'.repeat(5_000)}a` }).note!, /UTF-16 code units/)
+  // Text the server cannot store (an unpaired surrogate, NUL) is refused like the server does.
+  for (const note of ['\uD800', 'a\uDC00', '\uDC00\uD800', 'a\u0000b'])
+    assert.ok(validateMcpElicitation(unbounded, { note }).note, JSON.stringify(note))
+  assert.deepEqual(validateMcpElicitation(unbounded, { note: '\uD83D\uDE00' }), {})
   assert.ok(problems({ site: 'example.com' }).site)
   assert.deepEqual(problems({ site: 'https://example.com/x' }), {})
   assert.ok(problems({ day: '2026-02-30' }).day)
@@ -761,7 +772,12 @@ test('the form starts from fitting defaults and validates like the server', () =
   assert.ok(problems({ at: '2026-10-27T14:30Z' }).at, 'RFC 3339 requires seconds')
   assert.deepEqual(problems({ at: '2026-10-27T14:30:00.1234567Z' }), {})
   assert.match(problems({ count: '2.5' }).count!, /whole number/)
+  // A whole number in any notation is sent as that JSON number, as the server takes it.
+  assert.deepEqual(problems({ count: '1.0' }), {})
+  assert.deepEqual(problems({ count: '1e1' }), {})
+  assert.deepEqual(mcpElicitationContent(fields, { ...filled, count: '1e1' }).count, 10)
   assert.match(problems({ count: '' }).count!, /required/)
+  assert.match(problems({ count: '+3' }).count!, /whole number/)
   assert.match(problems({ count: '0' }).count!, /1 or more/)
   assert.match(problems({ count: '11' }).count!, /10 or less/)
   assert.match(problems({ ratio: 'abc' }).ratio!, /number/)
@@ -778,6 +794,59 @@ test('the form starts from fitting defaults and validates like the server', () =
   assert.match(validateMcpElicitation(requiredOne, { labels: [] }).labels!, /at least one/)
   const atLeastTwo = [field({ name: 'labels', type: 'multi_enum', options: options('a', 'b', 'c'), minItems: 2 })]
   assert.match(validateMcpElicitation(atLeastTwo, { labels: ['a'] }).labels!, /at least 2/)
+  // A required text is present when empty (MCP and JSON Schema `required`); its own rules still apply.
+  const note = [field({ name: 'note', required: true })]
+  assert.deepEqual(validateMcpElicitation(note, { note: '' }), {})
+  assert.deepEqual(mcpElicitationContent(note, { note: '' }), { note: '' })
+  assert.equal(mcpElicitationAnswerText(note[0]!, { note: '' }), 'Empty answer')
+  assert.match(validateMcpElicitation([field({ name: 'note', required: true, minLength: 1 })], { note: '' }).note!, /at least 1 character\./)
+  assert.match(validateMcpElicitation([field({ name: 'mail', required: true, format: 'email' })], { mail: '' }).mail!, /email/)
+  // An optional text left empty is not answered.
+  assert.deepEqual(mcpElicitationContent([field({ name: 'note', minLength: 2 })], { note: '' }), {})
+})
+
+test('whole numbers beyond 2^53 are taken only when typed exactly, never rounded', () => {
+  const count = [field({ name: 'count', type: 'integer' })]
+  assert.match(validateMcpElicitation(count, { count: '9007199254740993' }).count!, /whole number/, '2^53 + 1 is not a double')
+  assert.deepEqual(validateMcpElicitation(count, { count: '9007199254740992' }), {})
+  assert.deepEqual(validateMcpElicitation(count, { count: '100000000000000000000' }), {})
+  assert.deepEqual(validateMcpElicitation(count, { count: '1e20' }), {}, '10^20 is a double exactly')
+  assert.match(validateMcpElicitation(count, { count: '1e300' }).count!, /whole number/, '10^300 is not a double')
+  assert.deepEqual(validateMcpElicitation(count, { count: BigInt(1e300).toString() }), {}, 'the double nearest 10^300, in digits')
+  assert.match(validateMcpElicitation(count, { count: '9007199254740993.5' }).count!, /whole number/)
+  assert.match(validateMcpElicitation(count, { count: '1e400' }).count!, /whole number/)
+  assert.equal(mcpElicitationContent(count, { count: '9007199254740992' }).count, 2 ** 53)
+})
+
+// The vectors the server's McpElicitationTests validates too (one contract, two implementations).
+type AnswerValue = string | number | boolean | string[] | { repeat: string; count: number; suffix: string }
+type AnswerGroup = { name: string; field: Partial<McpElicitationField>; accept?: AnswerValue[]; reject?: AnswerValue[]; absent?: 'accept' | 'reject' }
+const answerVectors = JSON.parse(readFileSync(new URL('../../tests/fixtures/mcp-elicitation-answers.json', import.meta.url), 'utf8')) as { groups: AnswerGroup[] }
+
+test('answers are accepted and refused exactly as the server does (shared vectors)', () => {
+  assert.ok(answerVectors.groups.length >= 15)
+  for (const group of answerVectors.groups) {
+    const [decoded] = readMcpElicitation(formRequest({ fields: [field({ name: 'f', ...group.field })] })).fields!
+    const fields = [decoded!]
+    const expand = (value: AnswerValue) =>
+      typeof value === 'object' && !Array.isArray(value) ? value.repeat.repeat(value.count) + value.suffix : value
+    // What the owner types: numbers in exact digits (as the server would read them back).
+    const typed = (value: string | number | boolean | string[]) =>
+      typeof value === 'number' ? Number.isSafeInteger(value) || !Number.isInteger(value) ? String(value) : BigInt(value).toString() : value
+    for (const [verdict, values] of [[true, group.accept ?? []], [false, group.reject ?? []]] as const)
+      for (const raw of values) {
+        const value = expand(raw)
+        const draft = { f: typed(value) }
+        const problems = validateMcpElicitation(fields, draft)
+        assert.equal(problems.f === undefined, verdict, `${group.name}: ${JSON.stringify(value).slice(0, 60)} ${problems.f ?? ''}`)
+        if (verdict) assert.deepEqual(mcpElicitationContent(fields, draft), { f: value }, `${group.name}: content of ${JSON.stringify(value).slice(0, 60)}`)
+      }
+    if (group.absent !== undefined) {
+      const empty = mcpElicitationDraft([{ ...decoded!, default: null }])
+      assert.deepEqual(mcpElicitationContent(fields, empty), {}, `${group.name}: left out`)
+      assert.equal(Object.keys(validateMcpElicitation(fields, empty)).length === 0, group.absent === 'accept', `${group.name}: absent`)
+    }
+  }
 })
 
 test('the accepted content is typed per field and leaves optional empty fields out', () => {

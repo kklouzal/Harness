@@ -1058,7 +1058,8 @@ try {
     })
     await check('the form validates before review, reviews the values and sends typed content on accept', async () => {
       await form.getByRole('button', { name: 'Review answer' }).click()
-      await form.getByText('This answer is required.').waitFor()
+      // A required text is sent even when empty, so its minimum is what refuses it.
+      await form.getByText('Enter at least 3 characters.').waitFor()
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-invalid')), 'true', 'focus moves to the first invalid field')
       await form.getByLabel(/^Repository/).fill('ab')
       await form.getByText('Enter at least 3 characters.').waitFor()

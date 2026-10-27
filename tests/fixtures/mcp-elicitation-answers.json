@@ -1,0 +1,175 @@
+{
+  "description": "Shared answer-validation vectors of MCP elicitation forms (docs/mcp.md#elicitation). The server (McpElicitationTests) parses each schema into field 'f', checks that its wire form matches 'field', and validates {\"f\": value} for every accepted and rejected value and {} for 'absent'. The web (web/src/mcp.test.ts) decodes 'field', enters each value in the form and expects the same verdict and, when accepted, content {\"f\": value}. A value {\"repeat\": s, \"count\": n, \"suffix\": t} is s repeated n times followed by t. Values are of the field's JSON type only, and optional text and list groups list no empty value (the form leaves those unanswered); 'absent' is given only where the form can leave the field out.",
+  "groups": [
+    {
+      "name": "required text measured in code points",
+      "schema": { "type": "string", "minLength": 3, "maxLength": 5 },
+      "required": true,
+      "field": { "type": "string", "required": true, "minLength": 3, "maxLength": 5 },
+      "accept": ["abc", "abcde", "😀😀😀", "😀😀😀😀😀", "a😀b", "𝒳𝒳𝒳", "é̃🎉"],
+      "reject": ["", "ab", "😀😀", "abcdef", "😀😀😀😀😀😀", "a\u0000b"]
+    },
+    {
+      "name": "required text: present means answered, even empty",
+      "schema": { "type": "string" },
+      "required": true,
+      "field": { "type": "string", "required": true },
+      "accept": ["", "x", "😀"]
+    },
+    {
+      "name": "required text whose minimum forbids empty",
+      "schema": { "type": "string", "minLength": 1 },
+      "required": true,
+      "field": { "type": "string", "required": true, "minLength": 1 },
+      "accept": ["😀", "a"],
+      "reject": [""]
+    },
+    {
+      "name": "optional text with a maximum",
+      "schema": { "type": "string", "maxLength": 2 },
+      "required": false,
+      "field": { "type": "string", "required": false, "maxLength": 2 },
+      "accept": ["a", "😀😀", "ab"],
+      "reject": ["😀😀😀", "abc"],
+      "absent": "accept"
+    },
+    {
+      "name": "the storage bound counts UTF-16 code units",
+      "schema": { "type": "string", "maxLength": 6000 },
+      "required": false,
+      "field": { "type": "string", "required": false, "maxLength": 6000 },
+      "accept": [{ "repeat": "😀", "count": 5000, "suffix": "" }, { "repeat": "n", "count": 6000, "suffix": "" }],
+      "reject": [{ "repeat": "😀", "count": 5000, "suffix": "a" }, { "repeat": "n", "count": 6001, "suffix": "" }],
+      "absent": "accept"
+    },
+    {
+      "name": "unbounded text stops at the storage bound",
+      "schema": { "type": "string" },
+      "required": false,
+      "field": { "type": "string", "required": false },
+      "accept": [{ "repeat": "n", "count": 10000, "suffix": "" }],
+      "reject": [{ "repeat": "n", "count": 10001, "suffix": "" }]
+    },
+    {
+      "name": "email",
+      "schema": { "type": "string", "format": "email" },
+      "required": false,
+      "field": { "type": "string", "required": false, "format": "email" },
+      "accept": ["me@example.com", "a.b+c@x.y.z", "名前@例え.jp"],
+      "reject": ["not-an-address", "me@localhost", "a@b@c.d", "me@example.com\n", " me@example.com", "me@exa mple.com", "me\u00a0@example.com",
+        "me@example.com\u0085", "me@ex\ufeffample.com", "me@example.com\u2028"]
+    },
+    {
+      "name": "uri: RFC 3986, absolute",
+      "schema": { "type": "string", "format": "uri" },
+      "required": false,
+      "field": { "type": "string", "required": false, "format": "uri" },
+      "accept": ["https://example.com/x", "https://x.test/a?b=c&d=%20#frag", "urn:isbn:0451450523", "mailto:me@x.test", "https://[::1]:8080/a",
+        "file:///etc/hosts", "x:"],
+      "reject": ["example.com", "relative/path", "/etc/passwd", "//example.com/x", "C:\\path", "https://bücher.de", "https://x.test/%zz",
+        "https://x.test/a#b#c", "https://x.test/a b", "https://example.com\n", " https://example.com", "1http://x", "https://x.test/<>"]
+    },
+    {
+      "name": "date: a calendar date of years 0001-9999",
+      "schema": { "type": "string", "format": "date" },
+      "required": false,
+      "field": { "type": "string", "required": false, "format": "date" },
+      "accept": ["2026-10-27", "2024-02-29", "2000-02-29", "0050-01-01", "0001-01-01", "9999-12-31"],
+      "reject": ["2023-02-29", "1900-02-29", "0000-01-01", "2026-13-01", "2026-00-10", "2026-10-00", "2026-10-32", "2026-04-31", "27/10/2026",
+        "2026-1-01", "2026-10-27\n", "٢٠٢٦-١٠-٢٧", "+2026-10-27", "12026-10-27", "2026-10-27T00:00:00Z"]
+    },
+    {
+      "name": "date-time: RFC 3339 with seconds and an offset",
+      "schema": { "type": "string", "format": "date-time" },
+      "required": false,
+      "field": { "type": "string", "required": false, "format": "date-time" },
+      "accept": ["2026-10-27T14:30:00Z", "2026-10-27T14:30:00+02:00", "2026-10-27T14:30:00.1234567Z", "2026-10-27T14:30:00.123456789-05:30",
+        "2026-10-27T23:59:59+23:59", "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00", "2024-02-29T00:00:00Z"],
+      "reject": ["2026-10-27T14:30", "2026-10-27T14:30Z", "2026-10-27T14:30:00", "2026-10-27T25:00:00Z", "2026-10-27T24:00:00Z",
+        "2026-10-27T14:60:00Z", "2026-10-27T14:30:60Z", "2026-10-27t14:30:00z", "2026-10-27 14:30:00Z", "2026-10-27T14:30:00+24:00",
+        "2026-10-27T14:30:00+05:60", "2026-10-27T14:30:00+0200", "2026-10-27T14:30:00Z\n", "2026-02-30T00:00:00Z", "2026-10-27T14:30:00.Z",
+        "0000-01-01T00:00:00Z"]
+    },
+    {
+      "name": "required integer with bounds",
+      "schema": { "type": "integer", "minimum": 1, "maximum": 10 },
+      "required": true,
+      "field": { "type": "integer", "required": true, "minimum": 1, "maximum": 10 },
+      "accept": [1, 5, 10],
+      "reject": [0, 11, 2.5, 9.000001, -1],
+      "absent": "reject"
+    },
+    {
+      "name": "unbounded integer: any whole number",
+      "schema": { "type": "integer" },
+      "required": false,
+      "field": { "type": "integer", "required": false },
+      "accept": [0, -5, 9007199254740992, 1e20, -1e300],
+      "reject": [0.5, 1e-7],
+      "absent": "accept"
+    },
+    {
+      "name": "number with a fractional minimum",
+      "schema": { "type": "number", "minimum": 0.5 },
+      "required": false,
+      "field": { "type": "number", "required": false, "minimum": 0.5 },
+      "accept": [0.5, 0.75, 100, 1e300],
+      "reject": [0.4999, -1, 0],
+      "absent": "accept"
+    },
+    {
+      "name": "required boolean",
+      "schema": { "type": "boolean" },
+      "required": true,
+      "field": { "type": "boolean", "required": true },
+      "accept": [true, false]
+    },
+    {
+      "name": "required single choice",
+      "schema": { "type": "string", "enum": ["low", "high"] },
+      "required": true,
+      "field": { "type": "enum", "required": true, "options": [{ "value": "low", "title": "low" }, { "value": "high", "title": "high" }] },
+      "accept": ["low", "high"],
+      "reject": ["urgent", "LOW", ""],
+      "absent": "reject"
+    },
+    {
+      "name": "optional single choice",
+      "schema": { "type": "string", "oneOf": [{ "const": "s", "title": "Small" }, { "const": "l", "title": "Large" }] },
+      "required": false,
+      "field": { "type": "enum", "required": false, "options": [{ "value": "s", "title": "Small" }, { "value": "l", "title": "Large" }] },
+      "accept": ["s", "l"],
+      "reject": ["Small", "m"],
+      "absent": "accept"
+    },
+    {
+      "name": "required list: present means answered, even empty",
+      "schema": { "type": "array", "items": { "type": "string", "enum": ["a", "b", "c"] } },
+      "required": true,
+      "field": { "type": "multi_enum", "required": true,
+        "options": [{ "value": "a", "title": "a" }, { "value": "b", "title": "b" }, { "value": "c", "title": "c" }] },
+      "accept": [[], ["a"], ["a", "c"], ["a", "b", "c"]],
+      "reject": [["d"], ["a", "a"]]
+    },
+    {
+      "name": "required list with item bounds",
+      "schema": { "type": "array", "items": { "type": "string", "enum": ["a", "b", "c"] }, "minItems": 1, "maxItems": 2 },
+      "required": true,
+      "field": { "type": "multi_enum", "required": true, "minItems": 1, "maxItems": 2,
+        "options": [{ "value": "a", "title": "a" }, { "value": "b", "title": "b" }, { "value": "c", "title": "c" }] },
+      "accept": [["a"], ["b", "c"]],
+      "reject": [[], ["a", "b", "c"]]
+    },
+    {
+      "name": "optional list with a minimum",
+      "schema": { "type": "array", "items": { "anyOf": [{ "const": "a", "title": "A" }, { "const": "b", "title": "B" }, { "const": "c", "title": "C" }] },
+        "minItems": 2 },
+      "required": false,
+      "field": { "type": "multi_enum", "required": false, "minItems": 2,
+        "options": [{ "value": "a", "title": "A" }, { "value": "b", "title": "B" }, { "value": "c", "title": "C" }] },
+      "accept": [["a", "b"], ["a", "b", "c"]],
+      "reject": [["a"]],
+      "absent": "accept"
+    }
+  ]
+}

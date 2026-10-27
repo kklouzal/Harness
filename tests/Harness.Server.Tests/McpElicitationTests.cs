@@ -112,6 +112,77 @@ public sealed class McpElicitationTests
         Assert.Equal(["email"], answer.Keys);
     }
 
+    // The vectors web/src/mcp.test.ts checks too: the web form accepts exactly what this accepts.
+    [Fact]
+    public void AnswersFollowTheSharedVectorsOfTheWebForm()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
+        using var vectors = JsonDocument.Parse(File.ReadAllText(Path.Combine(root, "tests/fixtures/mcp-elicitation-answers.json")));
+        var groups = vectors.RootElement.GetProperty("groups").EnumerateArray().ToArray();
+        Assert.True(groups.Length >= 15);
+        foreach (var group in groups)
+        {
+            var name = group.GetProperty("name").GetString();
+            var required = group.GetProperty("required").GetBoolean();
+            var schema = new System.Text.Json.Nodes.JsonObject
+            {
+                ["type"] = "object",
+                ["required"] = required ? new System.Text.Json.Nodes.JsonArray("f") : new System.Text.Json.Nodes.JsonArray(),
+                ["properties"] = new System.Text.Json.Nodes.JsonObject { ["f"] = System.Text.Json.Nodes.JsonNode.Parse(group.GetProperty("schema").GetRawText()) }
+            };
+            var fields = McpElicitationForm.Parse(Json(schema.ToJsonString()), out var error);
+            Assert.True(error is null, $"{name}: {error}");
+            // The wire form the web decodes is the vector's field (null members omitted there).
+            var wire = (System.Text.Json.Nodes.JsonObject)McpElicitationForm.ToJson(fields)[0]!;
+            var expected = System.Text.Json.Nodes.JsonNode.Parse(group.GetProperty("field").GetRawText())!.AsObject();
+            expected["name"] = "f";
+            foreach (var member in wire.Where(member => member.Value is null).Select(member => member.Key).ToArray()) wire.Remove(member);
+            Assert.True(System.Text.Json.Nodes.JsonNode.DeepEquals(expected, wire), $"{name}: {wire.ToJsonString()}");
+            bool Accepted(string content) => McpElicitationForm.Validate(fields, Json(content), out _, out _) is not null;
+            foreach (var (property, verdict) in new[] { ("accept", true), ("reject", false) })
+                if (group.TryGetProperty(property, out var values))
+                    foreach (var value in values.EnumerateArray())
+                    {
+                        var answer = value.ValueKind == JsonValueKind.Object
+                            ? JsonSerializer.Serialize(string.Concat(Enumerable.Repeat(value.GetProperty("repeat").GetString(), value.GetProperty("count").GetInt32()))
+                                + value.GetProperty("suffix").GetString())
+                            : value.GetRawText();
+                        Assert.True(Accepted($$"""{"f":{{answer}}}""") == verdict, $"{name}: {answer[..Math.Min(answer.Length, 60)]} should be {property}ed");
+                    }
+            if (group.TryGetProperty("absent", out var absent))
+                Assert.True(Accepted("{}") == (absent.GetString() == "accept"), $"{name}: absent");
+        }
+    }
+
+    [Fact]
+    public void TextLengthsCountCodePointsAndTheStorageBoundCountsUtf16Units()
+    {
+        var fields = McpElicitationForm.Parse(Json("""
+            {"type":"object","required":["name"],"properties":{"name":{"type":"string","minLength":2,"maxLength":3},"note":{"type":"string"}}}
+            """), out _);
+        string? Problem(string content) => McpElicitationForm.Validate(fields, Json(content), out var field, out var error) is null ? $"{field}: {error}" : null;
+        // An astral character (two UTF-16 units) is one character of minLength / maxLength.
+        Assert.Null(Problem("""{"name":"😀😀"}"""));
+        Assert.Null(Problem("""{"name":"😀😀😀"}"""));
+        Assert.Equal("content.name: name must be at least 2 characters.", Problem("""{"name":"😀"}"""));
+        Assert.Equal("content.name: name must be at most 3 characters.", Problem("""{"name":"😀😀😀😀"}"""));
+        // `required` means present: an empty text is present, and only minLength refuses it here.
+        Assert.Equal("content.name: name must be at least 2 characters.", Problem("""{"name":""}"""));
+        Assert.Equal("content.name: name is required.", Problem("{}"));
+        var open = McpElicitationForm.Parse(Json("""{"type":"object","required":["name"],"properties":{"name":{"type":"string"}}}"""), out _);
+        Assert.NotNull(McpElicitationForm.Validate(open, Json("""{"name":""}"""), out _, out _));
+        var list = McpElicitationForm.Parse(Json("""
+            {"type":"object","required":["tags"],"properties":{"tags":{"type":"array","items":{"type":"string","enum":["a"]}}}}
+            """), out _);
+        Assert.NotNull(McpElicitationForm.Validate(list, Json("""{"tags":[]}"""), out _, out _));
+        // The storage bound stays in UTF-16 code units, and says so.
+        var full = JsonSerializer.Serialize(string.Concat(Enumerable.Repeat("😀", 5_000)));
+        Assert.Null(Problem($$"""{"name":"ab","note":{{full}}}"""));
+        Assert.Equal("content.note: note must be valid text of at most 10000 UTF-16 code units (most emoji count as two).",
+            Problem($$"""{"name":"ab","note":{{full[..^1]}}a"}"""));
+        Assert.StartsWith("content.note: ", Problem("""{"name":"ab","note":"a\u0000b"}"""));
+    }
+
     // --- The adapter in each era --------------------------------------------------------------
 
     private sealed class Answering(Func<McpElicitationRequest, McpElicitationResponse> answer) : IMcpElicitor

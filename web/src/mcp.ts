@@ -1067,7 +1067,7 @@ const MAX_FIELD_TITLE = 200
 const MAX_FIELD_DESCRIPTION = 1_000
 const MAX_ELICITATION_TOOL_NAME = 128
 const MAX_PROGRESS_MESSAGE = 200
-/** The server's bound on any text answer (McpElicitationForm.MaxStringValueLength). */
+/** The server's storage bound on any text answer (McpElicitationForm.MaxStringValueLength), in UTF-16 code units. */
 const MAX_TEXT_ANSWER = 10_000
 
 export type McpElicitationOption = { value: string; title: string }
@@ -1079,7 +1079,7 @@ export type McpElicitationField = {
   required: boolean
   /** string only. */
   format: McpStringFormat | null
-  /** string only, in UTF-16 code units (as the server measures them). */
+  /** string only, in Unicode code points (JSON Schema, as the server measures them). */
   minLength: number | null
   maxLength: number | null
   /** number and integer only. */
@@ -1122,7 +1122,7 @@ function readElicitationDefault(value: unknown, type: McpElicitationFieldType, p
   if (value === null) return null
   const valid = type === 'string' || type === 'enum' ? typeof value === 'string'
     : type === 'number' ? typeof value === 'number' && Number.isFinite(value)
-      : type === 'integer' ? typeof value === 'number' && Number.isSafeInteger(value)
+      : type === 'integer' ? typeof value === 'number' && Number.isInteger(value)
         : type === 'boolean' ? typeof value === 'boolean'
           : Array.isArray(value) && value.every(item => typeof item === 'string')
   return valid ? value as McpElicitationField['default'] : fail(path)
@@ -1239,55 +1239,102 @@ export function mcpElicitationDraft(fields: readonly McpElicitationField[]): Mcp
   }))
 }
 
-// The answer rules mirror the server's McpElicitationForm.Check, so a refusal there is the exception.
-const integerInput = /^-?\d+$/
+// The answer rules mirror the server's McpElicitationForm.Validate and Check exactly (one contract, two
+// implementations): whatever this accepts the server accepts, and the reverse.
 const numberInput = /^-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/
-const emailInput = /^[^@\s]+@[^@\s]+\.[^@\s]+$/
-const dateInput = /^(\d{4})-(\d{2})-(\d{2})$/
-// RFC 3339 with seconds and an offset; up to seven fraction digits, as the server parses it.
-const dateTimeInput = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,7})?(?:Z|[+-]\d{2}:\d{2})$/
+// The format grammars are the server's, character for character: one explicit whitespace set, ASCII digits.
+const space = '\\t\\n\\v\\f\\r \\u0085\\u00A0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\uFEFF'
+const emailInput = new RegExp(`^[^@${space}]+@[^@${space}]+\\.[^@${space}]+$`)
+// RFC 3986 URI at the character level (scheme ":" ...; at most one "#"); relative references and IRIs are refused.
+const uriInput = /^[A-Za-z][A-Za-z0-9+.\-]*:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?[\]]|%[0-9A-Fa-f]{2})*(?:#(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9A-Fa-f]{2})*)?$/
+const dateInput = /^([0-9]{4})-([0-9]{2})-([0-9]{2})$/
+// RFC 3339 with upper-case T and Z, seconds and an offset.
+const dateTimeInput = /^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(?:Z|[+-]([0-9]{2}):([0-9]{2}))$/
 
+/** A calendar date of years 0001–9999 (proleptic Gregorian, as the server's DateTime.DaysInMonth). */
 function validCalendarDate(year: number, month: number, day: number) {
-  const date = new Date(Date.UTC(year, month - 1, day))
-  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]
+  return year >= 1 && days !== undefined && day >= 1 && day <= days
 }
 
 function formatProblem(format: McpStringFormat, value: string): string | null {
   if (format === 'email') return emailInput.test(value) ? null : 'Enter an email address.'
-  if (format === 'uri') {
-    try { new URL(value); return null } catch { return 'Enter an absolute address, such as https://example.com.' }
-  }
+  if (format === 'uri') return uriInput.test(value) ? null : 'Enter an absolute address, such as https://example.com.'
   const match = (format === 'date' ? dateInput : dateTimeInput).exec(value)
-  const valid = match !== null && validCalendarDate(Number(match[1]), Number(match[2]), Number(match[3]))
-    && (format === 'date' || Number(match[4]) < 24 && Number(match[5]) < 60 && Number(match[6]) < 60)
+  const part = (index: number) => Number(match![index])
+  const valid = match !== null && validCalendarDate(part(1), part(2), part(3))
+    && (format === 'date' || part(4) < 24 && part(5) < 60 && part(6) < 60 && (match[7] === undefined || part(7) < 24 && part(8) < 60))
   return valid ? null : format === 'date' ? 'Enter a date as YYYY-MM-DD.' : 'Enter a date and time such as 2026-10-27T14:30:00Z.'
 }
 
+/** The server's TextBounds.IsPersistable: no NUL and no unpaired surrogate. */
+function persistable(value: string) {
+  return !/\0|[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/.test(value)
+}
+
+/** The integer a decimal numeral denotes exactly, or null when it is not whole. */
+function exactInteger(typed: string): bigint | null {
+  const match = /^(-?)(\d*)(?:\.(\d*))?(?:[eE]([+-]?\d+))?$/.exec(typed)
+  if (match === null) return null
+  const [, sign, whole = '', fraction = '', exponent = '0'] = match
+  const digits = BigInt(whole + fraction || '0')
+  const scale = Number(exponent) - fraction.length
+  if (!Number.isSafeInteger(scale)) return null
+  const factor = 10n ** BigInt(Math.abs(scale))
+  if (scale < 0 && digits % factor !== 0n) return null
+  const value = scale < 0 ? digits / factor : digits * factor
+  return sign === '-' ? -value : value
+}
+
+/**
+ * A number as typed, or null. The server takes any finite JSON number, and for an integer field a whole one;
+ * the value is sent as a JSON number. A whole number beyond 2^53 is taken only when it is exactly that number,
+ * so typed digits are never rounded silently (every whole number the server accepts can be typed exactly).
+ */
+function parsedNumber(field: McpElicitationField, entered: string): number | null {
+  const typed = entered.trim()
+  const parsed = Number(typed)
+  if (!numberInput.test(typed) || !Number.isFinite(parsed)) return null
+  if (field.type !== 'integer') return parsed
+  if (!Number.isInteger(parsed)) return null
+  return Number.isSafeInteger(parsed) || exactInteger(typed) === BigInt(parsed) ? parsed : null
+}
+
+/** Whether the field's value is sent: a flag always; a required text and a required list always (an empty one
+ * satisfies `required`, which means present); otherwise a value that was entered. */
+function answered(field: McpElicitationField, value: McpElicitationValue | undefined): boolean {
+  if (field.type === 'boolean') return true
+  if (field.type === 'multi_enum') return field.required || (Array.isArray(value) && value.length > 0)
+  if (field.type === 'string' && field.required) return true
+  return typeof value === 'string' && value.length > 0
+}
+
 function fieldProblem(field: McpElicitationField, value: McpElicitationValue | undefined): string | null {
+  if (!answered(field, value)) return field.required ? field.type === 'enum' ? 'Choose an option.' : 'This answer is required.' : null
   if (field.type === 'boolean') return null
   if (field.type === 'multi_enum') {
     const chosen = Array.isArray(value) ? value : []
-    // An optional list left empty is not answered, so its minimum does not apply; a required one is always sent.
-    if (chosen.length === 0 && !field.required) return null
-    const minimum = field.minItems ?? 0
-    if (chosen.length < minimum) return minimum === 1 ? 'Choose at least one option.' : `Choose at least ${minimum} options.`
+    if (chosen.some(item => !field.options!.some(option => option.value === item))) return 'Choose only the listed options.'
+    if (new Set(chosen).size !== chosen.length) return 'Choose each option once.'
+    if (field.minItems !== null && chosen.length < field.minItems)
+      return field.minItems === 1 ? 'Choose at least one option.' : `Choose at least ${field.minItems} options.`
     if (field.maxItems !== null && chosen.length > field.maxItems) return `Choose at most ${field.maxItems} option${field.maxItems === 1 ? '' : 's'}.`
     return null
   }
   const entered = typeof value === 'string' ? value : ''
-  if (entered.length === 0) return field.required ? field.type === 'enum' ? 'Choose an option.' : 'This answer is required.' : null
   if (field.type === 'enum') return field.options!.some(option => option.value === entered) ? null : 'Choose one of the options.'
   if (field.type === 'integer' || field.type === 'number') {
-    const parsed = Number(entered.trim())
-    if (field.type === 'integer' ? !integerInput.test(entered.trim()) || !Number.isSafeInteger(parsed)
-      : !numberInput.test(entered.trim()) || !Number.isFinite(parsed))
-      return field.type === 'integer' ? 'Enter a whole number.' : 'Enter a number.'
+    const parsed = parsedNumber(field, entered)
+    if (parsed === null) return field.type === 'integer' ? 'Enter a whole number.' : 'Enter a number.'
     if (field.minimum !== null && parsed < field.minimum) return `Enter ${field.minimum} or more.`
     if (field.maximum !== null && parsed > field.maximum) return `Enter ${field.maximum} or less.`
     return null
   }
-  const length = entered.length
-  if (length > MAX_TEXT_ANSWER) return `Enter at most ${MAX_TEXT_ANSWER.toLocaleString()} characters.`
+  if (entered.length > MAX_TEXT_ANSWER || !persistable(entered))
+    return `Enter at most ${MAX_TEXT_ANSWER.toLocaleString()} UTF-16 code units of valid text (most emoji count as two).`
+  // JSON Schema lengths count code points: an emoji is one character.
+  const length = [...entered].length
   if (field.minLength !== null && length < field.minLength) return `Enter at least ${field.minLength} character${field.minLength === 1 ? '' : 's'}.`
   if (field.maxLength !== null && length > field.maxLength) return `Enter at most ${field.maxLength} character${field.maxLength === 1 ? '' : 's'}.`
   return field.format === null ? null : formatProblem(field.format, entered)
@@ -1303,13 +1350,6 @@ export function validateMcpElicitation(fields: readonly McpElicitationField[], d
   return problems
 }
 
-/** Whether the field's value is sent: optional fields left empty are not answered. */
-function answered(field: McpElicitationField, value: McpElicitationValue | undefined): boolean {
-  if (field.type === 'boolean') return true
-  if (field.type === 'multi_enum') return field.required || (Array.isArray(value) && value.length > 0)
-  return typeof value === 'string' && value.length > 0
-}
-
 /** The `content` of an accept for a valid draft, typed per field (integer and number as JSON numbers). */
 export function mcpElicitationContent(fields: readonly McpElicitationField[], draft: McpElicitationDraft): McpElicitationContent {
   const content: McpElicitationContent = {}
@@ -1322,7 +1362,7 @@ export function mcpElicitationContent(fields: readonly McpElicitationField[], dr
       const chosen = new Set(Array.isArray(value) ? value : [])
       content[field.name] = field.options!.map(option => option.value).filter(item => chosen.has(item))
     } else if (field.type === 'integer' || field.type === 'number') content[field.name] = Number((value as string).trim())
-    else content[field.name] = value as string
+    else content[field.name] = typeof value === 'string' ? value : ''
   }
   return content
 }
@@ -1336,7 +1376,8 @@ export function mcpElicitationAnswerText(field: McpElicitationField, draft: McpE
   if (field.type === 'multi_enum') return Array.isArray(value) && value.length > 0
     ? field.options!.filter(option => value.includes(option.value)).map(option => title(option.value)).join(', ') : 'None'
   if (field.type === 'enum') return title(value as string)
-  return field.type === 'integer' || field.type === 'number' ? String(Number((value as string).trim())) : value as string
+  if (field.type === 'integer' || field.type === 'number') return String(Number((value as string).trim()))
+  return typeof value === 'string' && value.length > 0 ? value : 'Empty answer'
 }
 
 /** The field a `400 { error, field: "content.<name>" }` names, or null for a request-level refusal. */

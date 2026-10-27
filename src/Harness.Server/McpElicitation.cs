@@ -240,17 +240,19 @@ internal static partial class McpElicitationForm
                 {
                     if (value.ValueKind != JsonValueKind.String) return "must be text.";
                     var text = value.GetString()!;
-                    if (text.Length > MaxStringValueLength || !TextBounds.IsPersistable(text)) return $"must be at most {MaxStringValueLength} characters of valid text.";
-                    if (text.Length < field.MinLength) return $"must be at least {field.MinLength} characters.";
-                    if (text.Length > field.MaxLength) return $"must be at most {field.MaxLength} characters.";
+                    // Harness's own storage bound, in UTF-16 code units like every Harness text bound.
+                    if (text.Length > MaxStringValueLength || !TextBounds.IsPersistable(text))
+                        return $"must be valid text of at most {MaxStringValueLength} UTF-16 code units (most emoji count as two).";
+                    // JSON Schema minLength / maxLength count Unicode code points (the text is valid, so each rune is one).
+                    var length = text.EnumerateRunes().Count();
+                    if (length < field.MinLength) return $"must be at least {field.MinLength} characters.";
+                    if (length > field.MaxLength) return $"must be at most {field.MaxLength} characters.";
                     return field.Format switch
                     {
                         "email" when !Email().IsMatch(text) => "must be an email address.",
-                        "uri" when !Uri.TryCreate(text, UriKind.Absolute, out _) => "must be an absolute URI.",
-                        "date" when !DateOnly.TryParseExact(text, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out _) => "must be a date (YYYY-MM-DD).",
-                        "date-time" when !DateTime3339().IsMatch(text)
-                            || !DateTimeOffset.TryParse(text, CultureInfo.InvariantCulture, DateTimeStyles.None, out _)
-                            => "must be a date and time with a time zone (RFC 3339).",
+                        "uri" when !Uri3986().IsMatch(text) => "must be an absolute URI.",
+                        "date" when !IsDate(text) => "must be a date (YYYY-MM-DD).",
+                        "date-time" when !IsDateTime(text) => "must be a date and time with a time zone (RFC 3339).",
                         _ => null
                     };
                 }
@@ -282,12 +284,45 @@ internal static partial class McpElicitationForm
         }
     }
 
-    [GeneratedRegex(@"^[^@\s]+@[^@\s]+\.[^@\s]+$", RegexOptions.CultureInvariant)]
+    // The format rules are exact grammars that web/src/mcp.ts implements identically (no
+    // platform parser): whitespace is one explicit set, digits are ASCII, and \z ends the text
+    // (.NET's $ would also match before a final newline).
+    private const string Space = @"\t\n\v\f\r \u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
+
+    [GeneratedRegex(@"^[^@" + Space + @"]+@[^@" + Space + @"]+\.[^@" + Space + @"]+\z", RegexOptions.CultureInvariant)]
     private static partial Regex Email();
 
-    // RFC 3339 date-time: seconds and an offset are required.
-    [GeneratedRegex(@"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,7})?(Z|[+-]\d{2}:\d{2})$", RegexOptions.CultureInvariant)]
+    // RFC 3986 URI (scheme ":" hier-part [ "?" query ] [ "#" fragment ]) at the character level:
+    // ASCII unreserved, sub-delims, ":" "@" "/" "?" (and "[" "]" of IP literals), valid
+    // percent-encodings, and at most one "#". Relative references and non-ASCII text (IRIs) are not URIs.
+    [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9+.\-]*:(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?\[\]]|%[0-9A-Fa-f]{2})*(?:#(?:[A-Za-z0-9\-._~!$&'()*+,;=:@/?]|%[0-9A-Fa-f]{2})*)?\z",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex Uri3986();
+
+    [GeneratedRegex(@"^([0-9]{4})-([0-9]{2})-([0-9]{2})\z", RegexOptions.CultureInvariant)]
+    private static partial Regex Date();
+
+    // RFC 3339 date-time with upper-case T and Z: seconds and an offset are required.
+    [GeneratedRegex(@"^([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.[0-9]+)?(?:Z|[+-]([0-9]{2}):([0-9]{2}))\z",
+        RegexOptions.CultureInvariant)]
     private static partial Regex DateTime3339();
+
+    // A calendar date of years 0001-9999 (the range of a browser's date input).
+    private static bool ValidDate(Match match) =>
+        int.Parse(match.Groups[1].ValueSpan, CultureInfo.InvariantCulture) is var year and >= 1
+        && int.Parse(match.Groups[2].ValueSpan, CultureInfo.InvariantCulture) is var month and >= 1 and <= 12
+        && int.Parse(match.Groups[3].ValueSpan, CultureInfo.InvariantCulture) is var day and >= 1
+        && day <= DateTime.DaysInMonth(year, month);
+
+    private static bool IsDate(string text) => Date().Match(text) is { Success: true } match && ValidDate(match);
+
+    private static bool IsDateTime(string text)
+    {
+        var match = DateTime3339().Match(text);
+        static int Part(Match match, int group) => int.Parse(match.Groups[group].ValueSpan, CultureInfo.InvariantCulture);
+        return match.Success && ValidDate(match) && Part(match, 4) < 24 && Part(match, 5) < 60 && Part(match, 6) < 60
+            && (!match.Groups[7].Success || Part(match, 7) < 24 && Part(match, 8) < 60);
+    }
 
     internal static JsonArray ToJson(IReadOnlyList<McpElicitationField> fields) => new(fields.Select(field => (JsonNode)new JsonObject
     {
