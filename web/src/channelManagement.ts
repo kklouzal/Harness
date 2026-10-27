@@ -129,6 +129,9 @@ export type ChannelBinding = {
   routingMode: 'single' | 'subconversation'
   channelMode: 'text' | 'voice'
   requireAgentName: boolean
+  // A multi-user channel: each inbound message reaches the model as "[user: NAME]: MESSAGE".
+  // Group bindings only.
+  multiUser: boolean
   showThinking: boolean
   showTokenUsage: boolean
   // A coding binding: every conversation it creates codes in this project.
@@ -411,6 +414,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !['single', 'subconversation'].includes(String(item.routingMode))
         || !['text', 'voice'].includes(String(item.channelMode))
         || typeof item.requireAgentName !== 'boolean'
+        || typeof item.multiUser !== 'boolean' || item.multiUser && item.conversationKind !== 'group'
         || typeof item.showThinking !== 'boolean'
         || typeof item.showTokenUsage !== 'boolean'
         || !nullableString(item.projectId, 100) || !nullableString(item.projectName, 100)
@@ -463,6 +467,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       routingMode: item.routingMode as ChannelBinding['routingMode'],
       channelMode: item.channelMode as ChannelBinding['channelMode'],
       requireAgentName: item.requireAgentName,
+      multiUser: item.multiUser,
       showThinking: item.showThinking,
       showTokenUsage: item.showTokenUsage,
       projectId: item.projectId,

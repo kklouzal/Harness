@@ -218,6 +218,8 @@ internal sealed class ConversationContextService(
         var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, ownerUserId, conversationId,
             resumeRunId, cancellationToken);
+        var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, ownerUserId, conversationId,
+            resumeRunId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -233,7 +235,8 @@ internal sealed class ConversationContextService(
         }
 
         var isSubagent = reader.GetBoolean(27);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions);
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(0), isSubagent, codingOverlay, mcpInstructions,
+            multiUserChannel);
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
         GoalLedgerProjection? goalLedger = null;

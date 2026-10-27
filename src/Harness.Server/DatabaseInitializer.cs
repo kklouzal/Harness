@@ -4404,6 +4404,7 @@ internal sealed class DatabaseInitializer(
             channel_mode text NOT NULL DEFAULT 'text' CHECK (
                 channel_mode IN ('text', 'voice')),
             require_agent_name boolean NOT NULL DEFAULT FALSE,
+            multi_user boolean NOT NULL DEFAULT FALSE,
             show_thinking boolean NOT NULL DEFAULT TRUE,
             show_token_usage boolean NOT NULL DEFAULT TRUE,
             enabled boolean NOT NULL DEFAULT TRUE,
@@ -4418,6 +4419,8 @@ internal sealed class DatabaseInitializer(
             UNIQUE (conversation_id),
             CONSTRAINT channel_bindings_require_agent_name_voice_check CHECK (
                 NOT require_agent_name OR channel_mode = 'voice'),
+            CONSTRAINT channel_bindings_multi_user_group_check CHECK (
+                NOT multi_user OR conversation_kind = 'group'),
             CHECK (updated_at >= created_at)
         );
 
@@ -4439,6 +4442,14 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS channel_mode text NOT NULL DEFAULT 'text';
         ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS require_agent_name boolean NOT NULL DEFAULT FALSE;
+        -- Multi-user channels (docs/channels.md#multi-user-channels): group bindings only.
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS multi_user boolean NOT NULL DEFAULT FALSE;
+        DO $$ BEGIN
+            ALTER TABLE channel_bindings
+                ADD CONSTRAINT channel_bindings_multi_user_group_check CHECK (
+                    NOT multi_user OR conversation_kind = 'group');
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS show_thinking boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE channel_bindings
@@ -4730,6 +4741,17 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS turn_revision integer NOT NULL DEFAULT 0
                 CHECK (turn_revision >= 0);
+        -- The sender label decided when the event was first projected into model input
+        -- (ChannelSenderLabel): NULL is not yet projected, '' is projected without a label
+        -- (the binding was not multi-user then), otherwise the sanitized name. Replay,
+        -- steering and edits reuse it, so a later binding toggle never changes it.
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS sender_label text;
+        DO $$ BEGIN
+            ALTER TABLE channel_inbound_events
+                ADD CONSTRAINT channel_inbound_events_sender_label_check CHECK (
+                    sender_label IS NULL OR char_length(sender_label) <= 64);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_inbound_events
             DROP CONSTRAINT IF EXISTS channel_inbound_events_native_metadata_check;
         ALTER TABLE channel_inbound_events
@@ -4809,6 +4831,24 @@ internal sealed class DatabaseInitializer(
             ON conversation_wakes (
                 conversation_id, channel_origin_event_id, wake_at, created_at, id)
             WHERE delivered_at IS NULL;
+
+        -- Whether a conversation is a multi-user channel conversation now: its binding, or
+        -- the binding whose sub-conversation it is, has multi_user set (both conversation
+        -- columns are UNIQUE). A subagent child is never bound, so it is never one. A run
+        -- records the answer when it is claimed (runs.multi_user_channel, RunWorker.ClaimAsync)
+        -- so its system prompt stays the same for the whole run (MultiUserChannel.LoadAsync).
+        CREATE OR REPLACE FUNCTION harness_multi_user_conversation(p_owner uuid, p_conversation uuid)
+            RETURNS boolean LANGUAGE sql STABLE AS $body$
+            SELECT COALESCE(
+                (SELECT b.multi_user FROM channel_bindings b
+                 WHERE b.conversation_id=p_conversation AND b.owner_user_id=p_owner),
+                (SELECT b.multi_user FROM channel_binding_subconversations sc
+                 INNER JOIN channel_bindings b
+                   ON b.id=sc.binding_id AND b.owner_user_id=sc.owner_user_id
+                 WHERE sc.conversation_id=p_conversation AND sc.owner_user_id=p_owner),
+                FALSE)
+        $body$;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS multi_user_channel boolean;
 
         -- Edit/delete hooks carry no trusted author. Core correlates them to an
         -- immutable original receipt and records the exact lifecycle decision.

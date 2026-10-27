@@ -34,17 +34,21 @@ internal sealed record ChannelInboundReceipt(
     bool AttachmentCleanupPending = false,
     string? CommandName = null);
 
-// The canonical user text of an inbound channel message: a native reply carries
-// its quoted target first. Turn admission, edits and boundary steering share it.
+// The canonical user text of an inbound channel message: the sender prefix of a
+// multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target.
+// Turn admission, edits and boundary steering share it; senderLabel is the event's stored
+// decision (null for an event projected before labels existed, which has none).
 internal static class ChannelInboundContent
 {
-    internal static string Project(string content, string? replyMessageId, string? replyUserId, string? replyContent)
+    internal static string Project(string content, string? senderLabel, string? replyMessageId, string? replyUserId,
+        string? replyContent)
     {
-        if (replyMessageId is null) return content;
+        var prefix = string.IsNullOrEmpty(senderLabel) ? "" : ChannelSenderLabel.Prefix(senderLabel);
+        if (replyMessageId is null) return prefix + content;
         var identity = $"Native reply to message {replyMessageId} from user {replyUserId}";
         return replyContent is { } repliedContent
-            ? $"[{identity}]\n{repliedContent}\n\n{content}"
-            : $"[{identity}; quoted content unavailable]\n\n{content}";
+            ? $"{prefix}[{identity}]\n{repliedContent}\n\n{content}"
+            : $"{prefix}[{identity}; quoted content unavailable]\n\n{content}";
     }
 }
 
@@ -773,7 +777,7 @@ internal sealed class ChannelInboxWorker(
     {
         const string routeSql = """
             SELECT b.id, COALESCE(sc.conversation_id, b.conversation_id),
-                   b.require_agent_name, b.agent_id
+                   b.require_agent_name, b.agent_id, b.multi_user, u.display_name
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
@@ -805,7 +809,7 @@ internal sealed class ChannelInboxWorker(
                 UPDATE channel_inbound_events
                 SET status='admitted', disposition='turn_admitted',
                     binding_id=@binding_id, conversation_id=@conversation_id,
-                    run_id=@run_id, lease_until=NULL, error=NULL,
+                    run_id=@run_id, sender_label=@sender_label, lease_until=NULL, error=NULL,
                     updated_at=clock_timestamp()
                 WHERE id=@id AND status='processing'
                 RETURNING id, owner_user_id
@@ -830,12 +834,13 @@ internal sealed class ChannelInboxWorker(
             await ownerLock.ExecuteScalarAsync(cancellationToken);
         }
         const string sourceSql = """
-            SELECT status, content, turn_revision, source_mutation_revision, attempt_count
+            SELECT status, content, turn_revision, source_mutation_revision, attempt_count, sender_label
             FROM channel_inbound_events
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
             """;
         var turnRevision = 0;
+        string? senderLabel;
         await using (var source = new NpgsqlCommand(sourceSql, connection, transaction))
         {
             source.Parameters.AddWithValue("id", receipt.Id);
@@ -864,6 +869,7 @@ internal sealed class ChannelInboxWorker(
                 return new(ConversationTurnAdmissionStatus.SourceChanged);
             }
             receipt = receipt with { Content = reader.GetString(1) };
+            senderLabel = reader.IsDBNull(5) ? null : reader.GetString(5);
         }
         Guid bindingId;
         Guid conversationId;
@@ -886,6 +892,10 @@ internal sealed class ChannelInboxWorker(
             conversationId = reader.GetGuid(1);
             requireAgentName = reader.GetBoolean(2);
             agentId = reader.GetGuid(3);
+            // Decided on first projection and stored with the admitted turn below, so a
+            // replay, a later steering or edit, and a binding toggle all keep this label.
+            senderLabel ??= ChannelSenderLabel.Decide(reader.GetBoolean(4), receipt.NativeUserDisplayName,
+                reader.IsDBNull(5) ? null : reader.GetString(5), receipt.NativeUserId);
         }
         if (receipt.ChannelMode == "voice" && requireAgentName)
         {
@@ -907,7 +917,7 @@ internal sealed class ChannelInboxWorker(
         }
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId,
-            ProjectContent(commandTurn is null ? receipt : receipt with { Content = commandTurn.Content }),
+            ProjectContent(commandTurn is null ? receipt : receipt with { Content = commandTurn.Content }, senderLabel),
             $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
             cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model);
         if (outcome.Status == ConversationTurnAdmissionStatus.Busy && commandTurn is null
@@ -926,6 +936,7 @@ internal sealed class ChannelInboxWorker(
             admit.Parameters.AddWithValue("conversation_id", conversationId);
             admit.Parameters.AddWithValue("run_id", outcome.RunId!.Value);
             admit.Parameters.AddWithValue("id", receipt.Id);
+            admit.Parameters.AddWithValue("sender_label", senderLabel);
             if (await admit.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Channel event was no longer leased while admitting it.");
         }
@@ -1084,8 +1095,8 @@ internal sealed class ChannelInboxWorker(
         }
     }
 
-    private static string ProjectContent(ChannelInboundReceipt receipt) =>
-        ChannelInboundContent.Project(receipt.Content!, receipt.RepliedTo?.NativeMessageId,
+    private static string ProjectContent(ChannelInboundReceipt receipt, string senderLabel) =>
+        ChannelInboundContent.Project(receipt.Content!, senderLabel, receipt.RepliedTo?.NativeMessageId,
             receipt.RepliedTo?.NativeUserId, receipt.RepliedTo?.Content);
 }
 

@@ -456,7 +456,9 @@ internal sealed class RunWorker(
             SET status = 'running', started_at = clock_timestamp(),
                 -- The run's MCP catalogue (docs/mcp.md#run-snapshot); a recovered or resumed run keeps its own.
                 mcp_tools = COALESCE(r.mcp_tools, harness_mcp_run_tools(r.owner_user_id, r.conversation_id)),
-                mcp_instructions = COALESCE(r.mcp_instructions, harness_mcp_run_instructions(r.owner_user_id, r.conversation_id))
+                mcp_instructions = COALESCE(r.mcp_instructions, harness_mcp_run_instructions(r.owner_user_id, r.conversation_id)),
+                -- Its multi-user channel prompt block (MultiUserChannel), kept the same way.
+                multi_user_channel = COALESCE(r.multi_user_channel, harness_multi_user_conversation(r.owner_user_id, r.conversation_id))
             FROM candidate
             WHERE r.id = candidate.id
             RETURNING r.id, r.owner_user_id, r.conversation_id, r.provider_id, r.provider_name,
@@ -4128,6 +4130,8 @@ internal sealed class RunWorker(
             var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, claim.ConversationId, cancellationToken);
             var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, claim.OwnerUserId,
                 claim.ConversationId, claim.Id, cancellationToken);
+            var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, claim.OwnerUserId,
+                claim.ConversationId, claim.Id, cancellationToken);
             await using var command = new NpgsqlCommand("""
             SELECT scope.provider_continuation_id, a.system_prompt
             FROM runs r
@@ -4152,7 +4156,8 @@ internal sealed class RunWorker(
                     "Provider continuation ID did not match the conversation's durable state.");
             if (!string.Equals(
                     HarnessTranscript.WithCompactionAwareness(
-                        CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions)),
+                        CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions,
+                            multiUserChannel)),
                     expectedSystemPrompt,
                     StringComparison.Ordinal))
                 throw new InvalidOperationException(
@@ -4957,6 +4962,8 @@ internal sealed class RunWorker(
         var codingOverlay = await CodingOverlay.LoadAsync(connection, null, claim.ConversationId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, null, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
+        var multiUserChannel = await MultiUserChannel.LoadAsync(connection, null, claim.OwnerUserId, claim.ConversationId,
+            claim.Id, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
@@ -4970,7 +4977,8 @@ internal sealed class RunWorker(
         }
 
         var agentId = reader.GetGuid(0);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions);
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions,
+            multiUserChannel);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);

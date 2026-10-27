@@ -186,10 +186,11 @@ internal static class RunSteeringStore
         }
         // Text-channel input waiting behind this run, still first in its inbox and
         // still authorized and routed to this conversation. Order is per address.
-        var channel = new List<(Guid Id, DateTime CreatedAt, string Receipt, string Content, Guid BindingId)>();
+        var channel = new List<(Guid Id, DateTime CreatedAt, string Receipt, string Content, Guid BindingId, string Label)>();
         await using (var select = new NpgsqlCommand("""
             SELECT e.id, e.created_at, e.turn_revision, e.content, e.native_reply_message_id,
-                   e.native_reply_user_id, e.native_reply_content, b.id
+                   e.native_reply_user_id, e.native_reply_content, b.id,
+                   e.sender_label, b.multi_user, e.native_user_display_name, u.display_name, e.native_user_id
             FROM channel_inbound_events e
             INNER JOIN channel_accounts a ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
             INNER JOIN channel_bindings b ON b.id=e.steering_binding_id
@@ -227,15 +228,22 @@ internal static class RunSteeringStore
             AddRun(select, claim);
             await using var reader = await select.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
+            {
+                // The event's first projection decides its label (ChannelSenderLabel), stored when it is delivered.
+                var label = reader.IsDBNull(8)
+                    ? ChannelSenderLabel.Decide(reader.GetBoolean(9), reader.IsDBNull(10) ? null : reader.GetString(10),
+                        reader.IsDBNull(11) ? null : reader.GetString(11), reader.GetString(12))
+                    : reader.GetString(8);
                 channel.Add((reader.GetGuid(0), reader.GetDateTime(1), $"channel:{reader.GetGuid(0):N}:{reader.GetInt32(2)}",
-                    ChannelInboundContent.Project(reader.GetString(3), reader.IsDBNull(4) ? null : reader.GetString(4),
+                    ChannelInboundContent.Project(reader.GetString(3), label, reader.IsDBNull(4) ? null : reader.GetString(4),
                         reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6)),
-                    reader.GetGuid(7)));
+                    reader.GetGuid(7), label));
+            }
         }
         var ordered = pending.Select(request => (request.CreatedAt, Web: (Guid?)request.Id, Channel: (Guid?)null,
-                Receipt: request.RequestId, request.Content, BindingId: Guid.Empty))
+                Receipt: request.RequestId, request.Content, BindingId: Guid.Empty, Label: ""))
             .Concat(channel.Select(item => (item.CreatedAt, Web: (Guid?)null, Channel: (Guid?)item.Id,
-                item.Receipt, item.Content, item.BindingId)))
+                item.Receipt, item.Content, item.BindingId, item.Label)))
             .OrderBy(item => item.CreatedAt).ToArray();
         var delivered = new List<string>();
         foreach (var request in ordered)
@@ -265,11 +273,13 @@ internal static class RunSteeringStore
                 : """
                   UPDATE channel_inbound_events
                   SET status='admitted', disposition='steered_at_boundary', binding_id=@binding,
-                      conversation_id=@conversation, lease_until=NULL, error=NULL, updated_at=clock_timestamp()
+                      conversation_id=@conversation, sender_label=@sender_label, lease_until=NULL, error=NULL,
+                      updated_at=clock_timestamp()
                   WHERE id=@id AND status='received';
                   """, connection, transaction);
             mark.Parameters.AddWithValue("id", request.Web ?? request.Channel!.Value);
             mark.Parameters.AddWithValue("binding", request.BindingId);
+            mark.Parameters.AddWithValue("sender_label", request.Label);
             mark.Parameters.AddWithValue("conversation", claim.ConversationId);
             if (await mark.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("A pending steering request changed during boundary delivery.");
