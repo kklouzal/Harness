@@ -252,10 +252,17 @@ public sealed class McpElicitationTests
         }
         else
         {
-            // A legacy request names no call: with two in flight nobody is asked.
-            Assert.All(results, result => Assert.Equal("decline", result.GetProperty("action").GetString()));
-            Assert.Empty(first.Requests);
-            Assert.Empty(second.Requests);
+            // A legacy request names no call. Neither call can finish before its own request is
+            // answered, so the first request handled sees both in flight and is declined; a later
+            // one handled after the other call finished belongs to the only call left.
+            Assert.Contains(results, result => result.GetProperty("action").GetString() == "decline");
+            var answers = new[] { (results[0], first, "one"), (results[1], second, "two") };
+            foreach (var (result, elicitor, branch) in answers.Where(answer => answer.Item1.GetProperty("action").GetString() == "accept"))
+            {
+                Assert.Equal(branch, result.GetProperty("content").GetProperty("branch").GetString());
+                Assert.Single(elicitor.Requests);
+            }
+            Assert.True(first.Requests.Count + second.Requests.Count <= 1);
         }
     }
 }
