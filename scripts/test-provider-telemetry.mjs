@@ -185,6 +185,9 @@ try {
     if (pathname === '/api/https') return route.fulfill({ json: { supported: false, configured: false, state: 'unavailable', hostname: null } })
     if (pathname === '/api/storage') return route.fulfill({ status: 503, json: { error: 'Storage is outside this isolated fixture.' } })
     if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'disabled' } })
+    // The conversation header's MCP control reads the selection; this fixture registers no MCP servers.
+    if (/^\/api\/conversations\/[^/]+\/mcp$/.test(pathname) && request.method() === 'GET')
+      return route.fulfill({ json: { readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } } })
     errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
