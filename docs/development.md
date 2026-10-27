@@ -21,7 +21,7 @@ Keep the modular monolith. Consolidate concrete identical policies, not merely s
 
 ## Toolchain and workspace
 
-The server targets .NET 10 LTS. Install SDK 10.0.401, selected exactly by `global.json`, and use Node.js 24 LTS, npm 12.2.0 and exact npm lockfiles for supported builds. `global.json` also selects Microsoft Testing Platform, and the test project selects the xUnit runner. The images use runtime 10.0.12 and Node.js 24.21.0. Package files/Dockerfiles determine the current TypeScript and execution-image versions. Do not move the backend to a preview or non-LTS .NET release when updating dependencies.
+The server targets .NET 10 LTS. Install SDK 10.0.403, selected exactly by `global.json`, and use Node.js 24 LTS, npm 12.2.0 and exact npm lockfiles for supported builds. `global.json` also selects Microsoft Testing Platform, and the test project selects the xUnit runner. The images use runtime 10.0.14 and Node.js 24.21.0. Package files/Dockerfiles determine the current TypeScript and execution-image versions. Do not move the backend to a preview or non-LTS .NET release when updating dependencies.
 
 Agent workspaces are a different environment from this repository’s host build. Keep commands at the intended project root, prefer bounded scripts with verified inputs, inspect actual toolchain availability, and preserve artifacts under the workspace. Do not repeatedly try system package installation in the read-only exec image. See [Execution](execution.md).
 

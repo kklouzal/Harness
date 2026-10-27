@@ -1,4 +1,4 @@
-FROM mcr.microsoft.com/dotnet/sdk:10.0.401 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0.403 AS build
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /src
 RUN apt-get -o APT::Update::Error-Mode=any update \
@@ -25,7 +25,7 @@ RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app -
 # tree-sitter-bash for shell deny rules, compiled on the final image's base so the
 # shared object links against the same glibc. Sources are pinned archives verified
 # by size and SHA256 in scripts/build-bash-parser.
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS bash-parser
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS bash-parser
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 COPY --chmod=0755 scripts/fetch-pinned-archive /src/scripts/fetch-pinned-archive
 COPY --chmod=0755 scripts/build-bash-parser /src/scripts/build-bash-parser
@@ -89,7 +89,7 @@ RUN npm ci --ignore-scripts --omit=dev \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS codex
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS codex
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 ARG CODEX_VERSION=0.162.1
 ARG CODEX_ARCHIVE_BYTES=111350218
@@ -140,7 +140,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && harness-record-container-packages apt \
     && rm -rf /var/lib/apt/lists/*
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS claude-code
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS claude-code
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 ARG CLAUDE_CODE_VERSION=2.1.296
 ARG CLAUDE_CODE_ARCHIVE_BYTES=114864541
@@ -161,7 +161,7 @@ RUN apt-get -o APT::Update::Error-Mode=any update \
     && harness-record-container-packages apt \
     && rm -rf /tmp/claude-code.tgz /tmp/package /var/lib/apt/lists/*
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS language-tools
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS language-tools
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 COPY --chmod=0755 scripts/fetch-pinned-archive /usr/local/bin/harness-fetch-pinned-archive
 ARG RUST_VERSION=1.99.0
@@ -188,7 +188,7 @@ RUN --mount=type=cache,id=harness-language-archives,target=/var/cache/harness-la
     && harness-record-container-packages apt \
     && rm -rf /tmp/rust /var/lib/apt/lists/*
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS exec-runtime
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS exec-runtime
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
 USER root
@@ -289,7 +289,7 @@ ENV HARNESS_EXEC_TIME_ZONE=America/Phoenix
 USER $APP_UID
 ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-exec-runtime"]
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS final
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS final
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
 USER root

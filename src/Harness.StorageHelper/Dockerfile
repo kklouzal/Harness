@@ -1,7 +1,7 @@
 # Storage-mount helper image (docs/remote-storage.md): the only privileged Harness component.
 # Build from the repository root:
 #   docker build -f src/Harness.StorageHelper/Dockerfile -t harness-storage-helper:<tag> .
-FROM mcr.microsoft.com/dotnet/sdk:10.0.401 AS build
+FROM mcr.microsoft.com/dotnet/sdk:10.0.403 AS build
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /src
 RUN apt-get -o APT::Update::Error-Mode=any update \
@@ -15,7 +15,7 @@ COPY src/Harness.StorageContracts/ src/Harness.StorageContracts/
 COPY src/Harness.StorageHelper/ src/Harness.StorageHelper/
 RUN dotnet publish src/Harness.StorageHelper/Harness.StorageHelper.csproj -c Release -o /app --no-restore
 
-FROM mcr.microsoft.com/dotnet/aspnet:10.0.12 AS storage-helper
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS storage-helper
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
 USER root
