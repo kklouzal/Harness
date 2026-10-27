@@ -23,7 +23,7 @@ public enum McpEra { July2026, November2025, LegacySse }
 /// </summary>
 internal sealed class McpReferenceServer : IAsyncDisposable
 {
-        private readonly WebApplication app;
+    private readonly WebApplication app;
     private readonly object sync = new();
     private List<Tool> tools = [];
 
@@ -59,12 +59,12 @@ internal sealed class McpReferenceServer : IAsyncDisposable
 
     internal static Tool Tool(string name, string schema = """{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}""",
         string? description = null, bool? readOnly = null) => new()
-    {
-        Name = name,
-        Description = description ?? $"Tool {name}.",
-        InputSchema = JsonSerializer.Deserialize<JsonElement>(schema),
-        Annotations = readOnly is null ? null : new ToolAnnotations { ReadOnlyHint = readOnly }
-    };
+        {
+            Name = name,
+            Description = description ?? $"Tool {name}.",
+            InputSchema = JsonSerializer.Deserialize<JsonElement>(schema),
+            Annotations = readOnly is null ? null : new ToolAnnotations { ReadOnlyHint = readOnly }
+        };
 
     internal static async Task<McpReferenceServer> StartAsync(McpEra era, string? instructions = null,
         Action<WebApplication>? configure = null, IPAddress? address = null)

@@ -148,12 +148,37 @@ internal static class McpSchemaNormalizer
         {
             if (value is not JsonObject parameter)
                 throw new SchemaException($"parameter '{Bound(name)}' must be an object schema");
-            parameter["type"] = SingleType(parameter, name, 0);
+            var parameterType = SingleType(parameter, name, 0);
+            parameter["type"] = parameterType;
+            AlignBranches(parameter, parameterType, name);
         }
         if (schema["required"] is { } required
             && (required is not JsonArray names || names.Any(item => item?.GetValueKind() != JsonValueKind.String
                 || !properties.ContainsKey(item.GetValue<string>()))))
             throw new SchemaException("'required' must list declared parameter names");
+    }
+
+    // Union branches must agree with the parameter's one type (the shared tool-definition rule):
+    // null-only branches are dropped (an optional parameter is omitted instead), an integer branch
+    // of a number parameter is widened, and a branch of another type is refused.
+    private static void AlignBranches(JsonObject parameter, string type, string name)
+    {
+        foreach (var keyword in new[] { "anyOf", "oneOf", "allOf" })
+        {
+            if (parameter[keyword] is not JsonArray branches) continue;
+            foreach (var branch in branches.OfType<JsonObject>().ToArray())
+            {
+                if (branch["type"] is not { } declared) continue;
+                var types = declared is JsonArray list
+                    ? list.Where(item => item?.GetValueKind() == JsonValueKind.String).Select(item => item!.GetValue<string>()).ToArray()
+                    : declared.GetValueKind() == JsonValueKind.String ? [declared.GetValue<string>()] : [];
+                var concrete = types.Where(item => item != "null").ToArray();
+                if (concrete.Length == 0) { branches.Remove(branch); continue; }
+                if (concrete.All(item => item == type || type == "number" && item == "integer")) branch["type"] = type;
+                else throw new SchemaException($"parameter '{Bound(name)}' has a {keyword} branch of another type than '{type}'");
+            }
+            if (branches.Count == 0) parameter.Remove(keyword);
+        }
     }
 
     // Exactly one top-level type for a parameter: a declared type (null removed), or one

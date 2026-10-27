@@ -326,7 +326,7 @@ public sealed class DenyRuleEvaluatorTests
     [InlineData("path", "deny", "read_write", "secrets/**", null)]
     [InlineData("network", "deny", null, "example.com", "reserved")]
     [InlineData("shell", "ask", null, "git push *", "reserved")]
-    [InlineData("tool", "deny", null, "no_such_tool", "not a Harness tool")]
+    [InlineData("tool", "deny", null, "no_such_tool", "is neither")]
     [InlineData("path", "deny", null, ".env", "access")]
     [InlineData("shell", "deny", "read", "git *", "Only path rules")]
     [InlineData("shell", "block", null, "git *", "Effect")]

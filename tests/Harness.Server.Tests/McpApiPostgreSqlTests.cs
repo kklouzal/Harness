@@ -59,9 +59,17 @@ public sealed class McpApiPostgreSqlTests
             using var client = factory.CreateClient();
             var body = new
             {
-                name = "ref", url = reference.Url.AbsoluteUri, transport = "auto", authKind = "bearer", allowPrivateNetwork = true,
-                trustAnnotations = true, defaultEnabled = false, connectTimeoutSeconds = 10, callTimeoutSeconds = 60,
-                resultModelBytes = 32_768, credential = new { action = "replace", token }
+                name = "ref",
+                url = reference.Url.AbsoluteUri,
+                transport = "auto",
+                authKind = "bearer",
+                allowPrivateNetwork = true,
+                trustAnnotations = true,
+                defaultEnabled = false,
+                connectTimeoutSeconds = 10,
+                callTimeoutSeconds = 60,
+                resultModelBytes = 32_768,
+                credential = new { action = "replace", token }
             };
             using var createdResponse = await client.PostAsJsonAsync("/api/mcp/servers", body);
             var createdText = await createdResponse.Content.ReadAsStringAsync();
@@ -166,13 +174,17 @@ public sealed class McpApiPostgreSqlTests
             // Credentials change only by action; switching to none removes them.
             var none = await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}", new
             {
-                expectedRevision = 1, url = reference.Url.AbsoluteUri, authKind = "none", credential = new { action = "remove" }
+                expectedRevision = 1,
+                url = reference.Url.AbsoluteUri,
+                authKind = "none",
+                credential = new { action = "remove" }
             }), HttpStatusCode.OK);
             McpWireContract.Server(none);
             Assert.False(none.GetProperty("credential").GetProperty("configured").GetBoolean());
             var headers = await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}", new
             {
-                expectedRevision = 2, authKind = "headers",
+                expectedRevision = 2,
+                authKind = "headers",
                 credential = new { action = "replace", headers = new Dictionary<string, string> { ["X-Api-Key"] = "header-secret-1" } }
             }), HttpStatusCode.OK);
             McpWireContract.Server(headers);
@@ -209,7 +221,10 @@ public sealed class McpApiPostgreSqlTests
             var existing = await PostgresTestSupport.CreateConversation(client);
             var server = await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", new
             {
-                name = "ref", url = reference.Url.AbsoluteUri, allowPrivateNetwork = true, defaultEnabled = true
+                name = "ref",
+                url = reference.Url.AbsoluteUri,
+                allowPrivateNetwork = true,
+                defaultEnabled = true
             }), HttpStatusCode.Created);
             var id = server.GetProperty("id").GetGuid();
             await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/test", new { expectedRevision = 1 }), HttpStatusCode.OK);
@@ -257,7 +272,9 @@ public sealed class McpApiPostgreSqlTests
             // Later default changes never touch existing conversations.
             await JsonAsync(await client.PutAsJsonAsync($"/api/mcp/servers/{id}", new
             {
-                expectedRevision = 1, defaultEnabled = false, credential = new { action = "keep" }
+                expectedRevision = 1,
+                defaultEnabled = false,
+                credential = new { action = "keep" }
             }), HttpStatusCode.OK);
             Assert.Equal((true, true, false), Enabled(await SelectionAsync(created.Id)));
             Assert.Equal((false, false, false), Enabled(await SelectionAsync((await PostgresTestSupport.CreateConversation(client)).Id)));

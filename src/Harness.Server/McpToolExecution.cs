@@ -95,37 +95,44 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
                 case "resource_link":
                     items.Add(new JsonObject
                     {
-                        ["type"] = "resource_link", ["uri"] = item.Uri, ["name"] = item.Name, ["title"] = item.Title,
-                        ["description"] = item.Description, ["mime_type"] = item.MimeType, ["size"] = item.Size
+                        ["type"] = "resource_link",
+                        ["uri"] = item.Uri,
+                        ["name"] = item.Name,
+                        ["title"] = item.Title,
+                        ["description"] = item.Description,
+                        ["mime_type"] = item.MimeType,
+                        ["size"] = item.Size
                     });
                     break;
                 case "resource" when item.Data is null:
                     items.Add(new JsonObject { ["type"] = "resource", ["uri"] = item.Uri, ["mime_type"] = item.MimeType, ["text"] = item.Text ?? "" });
                     break;
                 case "image" or "audio" or "resource" when item.Data is { } data:
-                {
-                    var entry = new JsonObject { ["type"] = item.Type, ["mime_type"] = item.MimeType, ["bytes"] = data.Length };
-                    if (item.Uri is not null) entry["uri"] = item.Uri;
-                    if (saved + data.Length > MaxSavedBytes || data.Length == 0)
-                        entry["note"] = "Not saved: the result's binary content exceeds the 32 MiB saving limit.";
-                    else
                     {
-                        var path = $"{directory}/content-{index + 1}{Extension(item.MimeType, item.Type)}";
-                        await SaveAsync(request.Workspace, path, data, token);
-                        saved += data.Length;
-                        entry["path"] = path;
-                        if (media is null && item.Type != "resource" && await LiveMediaAsync(request, path, data, item.Type, token) is { } live)
+                        var entry = new JsonObject { ["type"] = item.Type, ["mime_type"] = item.MimeType, ["bytes"] = data.Length };
+                        if (item.Uri is not null) entry["uri"] = item.Uri;
+                        if (data.Length == 0)
+                            entry["note"] = "Empty content; nothing was saved.";
+                        else if (saved + data.Length > MaxSavedBytes)
+                            entry["note"] = "Not saved: the result's binary content exceeds the 32 MiB saving limit.";
+                        else
                         {
-                            media = live;
-                            entry["delivered_to_model"] = true;
+                            var path = $"{directory}/content-{index + 1}{Extension(item.MimeType, item.Type)}";
+                            await SaveAsync(request.Workspace, path, data, token);
+                            saved += data.Length;
+                            entry["path"] = path;
+                            if (media is null && item.Type != "resource" && await LiveMediaAsync(request, path, data, item.Type, token) is { } live)
+                            {
+                                media = live;
+                                entry["delivered_to_model"] = true;
+                            }
+                            else entry["note"] = item.Type == "resource"
+                                ? "Saved embedded resource; read it with file tools."
+                                : $"Saved, not shown live: {(media is not null ? "only one media item is supplied per result" : "the current model/provider does not accept this media here")}. Use media_view on the path if it is a supported format.";
                         }
-                        else entry["note"] = item.Type == "resource"
-                            ? "Saved embedded resource; read it with file tools."
-                            : $"Saved, not shown live: {(media is not null ? "only one media item is supplied per result" : "the current model/provider does not accept this media here")}. Use media_view on the path if it is a supported format.";
+                        items.Add(entry);
+                        break;
                     }
-                    items.Add(entry);
-                    break;
-                }
                 default:
                     items.Add(new JsonObject { ["type"] = item.Type, ["text"] = item.Text });
                     break;

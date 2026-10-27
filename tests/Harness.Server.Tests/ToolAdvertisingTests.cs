@@ -94,10 +94,33 @@ public sealed class ToolAdvertisingTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void EveryForegroundParameterDeclaresOneTopLevelTypeConsistentWithItsUnion(bool child)
+    public void EveryForegroundParameterDeclaresOneTopLevelTypeConsistentWithItsUnion(bool child) =>
+        Assert.Empty(OneTypeViolations(child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All));
+
+    // The dynamic MCP family (docs/mcp.md#schemas) sits outside the static catalogues and their counts,
+    // but its normalized definitions obey the same rule; a schema that cannot is never advertised.
+    [Fact]
+    public void NormalizedMcpDefinitionsObeyTheSameOneTypeRule()
+    {
+        var schemas = new[]
+        {
+            """{"properties":{"n":{"anyOf":[{"type":"integer"},{"type":"number"},{"type":"null"}]},"s":{"type":["string","null"]}}}""",
+            """{"properties":{"mode":{"oneOf":[{"const":"a"},{"const":"b"}]},"tags":{"type":"array","items":{"type":"string"}}}}""",
+            """{"properties":{"q":{"type":"string","anyOf":[{"type":["string","null"],"minLength":1}]}}}"""
+        };
+        var tools = schemas.Select((schema, index) => McpAdvertisedDefinition.Derive("srv", new McpAdvertisedTool($"t{index}", null, "d",
+            JsonSerializer.Deserialize<JsonElement>(schema), null, null))).ToArray();
+        Assert.All(tools, tool => Assert.Null(tool.SchemaError));
+        Assert.Empty(OneTypeViolations(tools.Select(tool => new HarnessToolDefinition(tool.HarnessName, tool.Description,
+            tool.InputSchema!.Value, RequiresStrictArguments: false)).ToArray()));
+        Assert.Contains("another type", McpSchemaNormalizer.Normalize(JsonSerializer.Deserialize<JsonElement>(
+            """{"properties":{"x":{"type":"string","anyOf":[{"type":"integer"}]}}}""")).Error, StringComparison.Ordinal);
+    }
+
+    private static List<string> OneTypeViolations(IEnumerable<HarnessToolDefinition> catalogue)
     {
         var violations = new List<string>();
-        foreach (var tool in child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All)
+        foreach (var tool in catalogue)
         {
             if (!tool.InputSchema.TryGetProperty("properties", out var properties)) continue;
             foreach (var parameter in properties.EnumerateObject())
@@ -118,7 +141,7 @@ public sealed class ToolAdvertisingTests
                 }
             }
         }
-        Assert.Empty(violations);
+        return violations;
     }
 
     [Theory]

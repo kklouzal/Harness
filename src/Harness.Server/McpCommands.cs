@@ -61,7 +61,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         var text = new StringBuilder(view.ReadOnly ? "MCP servers (this subagent follows its parent's selection):\n" : "MCP servers in this conversation:\n");
         foreach (var server in view.Servers)
             text.Append(server.Enabled ? "● " : "○ ").Append(server.Name).Append(" — ").Append(server.Enabled ? "on" : "off")
-                .Append(", ").Append(server.Status).Append($", {server.Tools.Count(tool => tool.Enabled)}/{server.Tools.Count} tools on")
+                .Append(", ").Append(Label(server.Status)).Append($", {server.Tools.Count(tool => tool.Enabled)}/{server.Tools.Count} tools on")
                 .Append(server.Tools.Any(tool => tool.Pending) ? ", changes awaiting review in Settings" : "")
                 .Append(server.TokenEstimate > 0 ? $", ~{server.TokenEstimate} tokens" : "").Append('\n');
         if (view.Locked) text.Append("Changes wait until the current work finishes.\n");
@@ -116,7 +116,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         var row = await Store.GetServerAsync(route.OwnerUserId, server.ServerId, token)
             ?? throw new McpException("server_not_found", $"MCP server '{serverName}' was removed.");
         return CommandResult.Completed("mcp_status",
-            $"{server.Name}: {server.Status}{(server.LastError is { } error ? $" — {TextBounds.BoundDiagnostic(error, 400)}" : "")}\n" +
+            $"{server.Name}: {Label(server.Status)}{(server.LastError is { } error ? $" — {TextBounds.BoundDiagnostic(error, 400)}" : "")}\n" +
             $"{row.ToolCount} tools known, {server.Tools.Count(tool => tool.Enabled)} on here, {row.PendingCount} awaiting review" +
             (row.Config.ProtocolEra is { } era ? $", protocol {era}" : "") + ".");
     }
@@ -137,6 +137,14 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
             $"MCP server '{config.Name}' is connected{(row is null ? "" : $" with {row.ToolCount} tools ({row.PendingCount} awaiting review)")}.",
             conversationChanged: true);
     }
+
+    // The API's status words (failed covers a retrying server), so /mcp and the panel agree.
+    private static string Label(string status) => McpStatus.Wire(status) switch
+    {
+        null => "not checked",
+        "sign_in_required" => "sign-in required",
+        var wire => wire
+    };
 
     private static McpSelectionStore.ServerView Find(McpSelectionStore.View view, string name) =>
         view.Servers.FirstOrDefault(server => server.Name == name.ToLowerInvariant())
