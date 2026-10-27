@@ -356,6 +356,12 @@ internal static class OpenAiCompatibleRequestBuilder
     }
 }
 
+// The message projection for template-applying OpenAI-compatible servers (llama.cpp,
+// vLLM, TensorFold). Generation, exact prompt counting and capability probes all
+// serialize through it, so every request that is measured sees the same text.
+// Message text passes through GemmaControlTokens.Neutralize (B1) and assistant
+// history through ReasoningMarkupNormalizer.ForReplay (B2): both are pure functions
+// of the stored message, so the projected prefix stays stable across requests.
 internal static class OpenAiChatMessageTranslator
 {
     internal static object[] Translate(IReadOnlyList<HarnessMessage> messages, ProviderThinkingProfile? thinkingProfile = null)
@@ -380,7 +386,7 @@ internal static class OpenAiChatMessageTranslator
             {
                 if (message.ReasoningSource is not null && message.ReasoningContent is null)
                     throw new ProviderProtocolException("The provider transcript contains an unprepared reasoning reference.");
-                if (message.ReasoningContent is { } reasoning) translated[field] = reasoning;
+                if (message.ReasoningContent is { } reasoning) translated[field] = GemmaControlTokens.Neutralize(reasoning);
             }
             result.Add(translated);
             if (message.Image is { } image)
@@ -423,7 +429,7 @@ internal static class OpenAiChatMessageTranslator
             {
                 ["role"] = "tool",
                 ["tool_call_id"] = message.ToolCallId,
-                ["content"] = message.Content
+                ["content"] = message.Content is { } result ? GemmaControlTokens.Neutralize(result) : null
             },
             _ => throw new InvalidOperationException(
                 $"Unsupported Harness message kind '{message.Kind}'.")
@@ -432,10 +438,19 @@ internal static class OpenAiChatMessageTranslator
 
     private static Dictionary<string, object?> Assistant(HarnessMessage message)
     {
+        var content = message.Content;
+        if (content is not null)
+        {
+            var visible = ReasoningMarkupNormalizer.ForReplay(content);
+            // Markup-only commentary beside tool calls replays as absent, as the
+            // stream parser now reports it.
+            content = visible.Length == 0 && content.Length != 0 && message.ToolCalls.Count > 0
+                ? null : GemmaControlTokens.Neutralize(visible);
+        }
         var result = new Dictionary<string, object?>
         {
             ["role"] = "assistant",
-            ["content"] = message.Content
+            ["content"] = content
         };
         if (message.ToolCalls.Count > 0)
         {
@@ -443,15 +458,20 @@ internal static class OpenAiChatMessageTranslator
             {
                 id = call.CallId,
                 type = "function",
-                function = new { name = call.Name, arguments = call.ArgumentsJson }
+                // Arguments are JSON; the inserted character only ever lands inside
+                // a JSON string, since '<' cannot occur outside one.
+                function = new { name = call.Name, arguments = GemmaControlTokens.Neutralize(call.ArgumentsJson) }
             }).ToArray();
         }
         return result;
     }
 
+    // System and runtime text is included: it carries project instructions,
+    // memory, goal and skill text that Harness does not author, and Harness never
+    // relies on literal control tokens (thinking is switched by template kwargs).
     private static Dictionary<string, object?> Text(string role, string content) => new()
     {
         ["role"] = role,
-        ["content"] = content
+        ["content"] = GemmaControlTokens.Neutralize(content)
     };
 }

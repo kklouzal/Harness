@@ -194,7 +194,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
                 MaxDepth = 32
             }, timeout.Token);
             return OpenAiNonStreamingCompletionParser.Parse(
-                document.RootElement, providerLabel, function, additionalFunction);
+                document.RootElement, providerLabel, function, additionalFunction,
+                normalizeMarkup: jsonSchema is null);
         }
         catch (JsonException exception)
         {
@@ -208,9 +209,12 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
 
 internal static class OpenAiNonStreamingCompletionParser
 {
+    // normalizeMarkup: plain-text replies get the same leaked-markup normalization
+    // as streamed turns (content only; this result has no reasoning). JSON-schema
+    // replies are data, so their text is never rewritten.
     internal static HarnessTextCompletion Parse(
         JsonElement root, string providerLabel, HarnessFunctionDefinition? function = null,
-        HarnessFunctionDefinition? additionalFunction = null)
+        HarnessFunctionDefinition? additionalFunction = null, bool normalizeMarkup = false)
     {
         HarnessTextUsage? usage = null;
         try
@@ -256,7 +260,10 @@ internal static class OpenAiNonStreamingCompletionParser
                     ? "null_content" : "invalid_content_type", normalizedFinishReason, usage);
             if (HasInvalidOrNonemptyToolCalls(message))
                 throw new ProviderTextCompletionException("unexpected_tool_calls", normalizedFinishReason, usage);
-            return new(content.GetString()!, normalizedFinishReason, usage);
+            var text = content.GetString()!;
+            if (normalizeMarkup)
+                text = ReasoningMarkupNormalizer.Normalize(text, HasReasoning(message)).Content;
+            return new(text, normalizedFinishReason, usage);
         }
         catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
         {
@@ -357,6 +364,13 @@ internal static class OpenAiNonStreamingCompletionParser
             throw Invalid(providerLabel);
         return new(promptTokens, completionTokens, totalTokens);
     }
+
+    // Reasoning the provider separated (llama.cpp/TensorFold reasoning_content,
+    // vLLM reasoning). It only gates the "</think>" recovery and is not returned or
+    // decoded: a nonempty JSON string has more raw text than its two quotes.
+    private static bool HasReasoning(JsonElement message) =>
+        message.EnumerateObject().Any(property => property.Name is "reasoning_content" or "reasoning"
+            && property.Value.ValueKind == JsonValueKind.String && property.Value.GetRawText().Length > 2);
 
     private static bool HasInvalidOrNonemptyToolCalls(JsonElement message)
     {

@@ -32,8 +32,10 @@ internal static class OpenAiChatStreamParser
         Func<double>? onFirstOutput = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStreamBytes);
-        var content = new StringBuilder();
-        var reasoning = new StringBuilder();
+        // Content and reasoning accumulate in the markup normalizer, so the live
+        // deltas, the turn and every partial turn derive from the same normalized text.
+        var text = new ReasoningMarkupNormalizer(HarnessProviderLimits.MaxReasoningContentBytes,
+            () => Protocol(providerLabel, $"reasoning content exceeded the {HarnessProviderLimits.MaxReasoningContentBytes}-byte UTF-8 limit."));
         var calls = new List<ToolCallBuilder>();
         var frame = new StringBuilder();
         var lineBytes = new List<byte>(1024);
@@ -56,13 +58,13 @@ internal static class OpenAiChatStreamParser
                     // must retain their original identity instead of blaming the provider.
                     throw new ProviderStreamUnavailableException(
                         $"{providerLabel} stream disconnected before it completed.",
-                        Partial(content, reasoning), exception);
+                        Partial(text), exception);
                 }
                 if (read == 0)
                 {
                     if (!state.SawDone && lineBytes.Count != 0)
                     {
-                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
+                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
                     }
                     break;
                 }
@@ -86,7 +88,7 @@ internal static class OpenAiChatStreamParser
                     {
                         var line = DecodeLine(lineBytes, providerLabel);
                         lineBytes.Clear();
-                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
+                        await ProcessLine(line, frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
                     }
                     else
                     {
@@ -120,18 +122,21 @@ internal static class OpenAiChatStreamParser
             if (state.FinishReason == "length")
             {
                 var cutCalls = CutCalls(calls);
-                throw new ProviderCompletionLimitException(providerLabel, Partial(content, reasoning), state.Usage, state.ProviderMetrics,
+                throw new ProviderCompletionLimitException(providerLabel, Partial(text), state.Usage, state.ProviderMetrics,
                     cutCalls ?? [], cutToolCallIdentityMissing: cutCalls is null);
             }
 
-            var hasContent = content.Length != 0;
             var hasCalls = calls.Count != 0;
             if (hasCalls && state.FinishReason != "tool_calls")
                 throw Protocol(providerLabel, "returned a finish reason inconsistent with tool calls.");
             if (!hasCalls && state.FinishReason != "stop")
                 throw Protocol(providerLabel, "returned a finish reason inconsistent with terminal content.");
 
-            var reasoningContent = reasoning.Length == 0 ? null : reasoning.ToString();
+            var emissions = new List<ReasoningMarkupNormalizer.Emission>();
+            var normalized = text.Complete(emissions);
+            await Publish(emissions, onContentDelta, onReasoningDelta, cancellationToken);
+            var hasContent = normalized.Content.Length != 0;
+            var reasoningContent = normalized.Reasoning;
             var finishReason = state.FinishReason switch
             {
                 "stop" => HarnessFinishReason.Completed,
@@ -139,7 +144,7 @@ internal static class OpenAiChatStreamParser
                 _ => throw Protocol(providerLabel, "returned an unsupported finish reason.")
             };
             if (!hasCalls) return new ProviderTurn(
-                content.ToString(), reasoningContent, [], finishReason, state.Usage,
+                normalized.Content, reasoningContent, [], finishReason, state.Usage,
                 state.ProviderMetrics);
 
             var result = new List<ProviderToolCall>(calls.Count);
@@ -154,20 +159,20 @@ internal static class OpenAiChatStreamParser
                     : new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
             }
             return new ProviderTurn(
-                hasContent ? content.ToString() : null, reasoningContent, result, finishReason,
+                hasContent ? normalized.Content : null, reasoningContent, result, finishReason,
                 state.Usage, state.ProviderMetrics);
         }
         catch (OperationCanceledException exception)
         {
-            throw new ProviderStreamCanceledException(Partial(content, reasoning), exception, cancellationToken);
+            throw new ProviderStreamCanceledException(Partial(text), exception, cancellationToken);
         }
         catch (ProviderProtocolViolationException exception)
         {
-            throw new ProviderStreamProtocolException(exception.Message, Partial(content, reasoning), exception);
+            throw new ProviderStreamProtocolException(exception.Message, Partial(text), exception);
         }
         catch (ProviderReportedErrorSignal signal)
         {
-            throw new ProviderStreamErrorException(signal.Message, Partial(content, reasoning));
+            throw new ProviderStreamErrorException(signal.Message, Partial(text));
         }
     }
 
@@ -188,8 +193,25 @@ internal static class OpenAiChatStreamParser
         return result;
     }
 
-    private static PartialProviderTurn Partial(StringBuilder content, StringBuilder reasoning) =>
-        new(content.Length == 0 ? null : content.ToString(), reasoning.Length == 0 ? null : reasoning.ToString());
+    private static PartialProviderTurn Partial(ReasoningMarkupNormalizer text)
+    {
+        var interrupted = text.Interrupted();
+        return new(interrupted.Content.Length == 0 ? null : interrupted.Content, interrupted.Reasoning);
+    }
+
+    private static async ValueTask Publish(
+        List<ReasoningMarkupNormalizer.Emission> emissions,
+        Func<string, CancellationToken, ValueTask>? onContentDelta,
+        Func<string, CancellationToken, ValueTask>? onReasoningDelta,
+        CancellationToken cancellationToken)
+    {
+        foreach (var emission in emissions)
+        {
+            var subscriber = emission.Reasoning ? onReasoningDelta : onContentDelta;
+            if (subscriber is not null) await subscriber(emission.Text, cancellationToken);
+        }
+        emissions.Clear();
+    }
 
     private static string DecodeLine(List<byte> bytes, string providerLabel)
     {
@@ -202,8 +224,7 @@ internal static class OpenAiChatStreamParser
         string line,
         StringBuilder frame,
         ParserState state,
-        StringBuilder content,
-        StringBuilder reasoning,
+        ReasoningMarkupNormalizer text,
         List<ToolCallBuilder> calls,
         Func<string, CancellationToken, ValueTask>? onContentDelta,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta,
@@ -233,7 +254,7 @@ internal static class OpenAiChatStreamParser
                 state.SawDone = true;
                 return;
             }
-            await ParseChunk(data, state, content, reasoning, calls, onContentDelta,
+            await ParseChunk(data, state, text, calls, onContentDelta,
                 onReasoningDelta, onToolCallStarted, onProviderProgress,
                 telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
             return;
@@ -259,8 +280,7 @@ internal static class OpenAiChatStreamParser
     private static async ValueTask ParseChunk(
         string json,
         ParserState state,
-        StringBuilder content,
-        StringBuilder reasoning,
+        ReasoningMarkupNormalizer text,
         List<ToolCallBuilder> calls,
         Func<string, CancellationToken, ValueTask>? onContentDelta,
         Func<string, CancellationToken, ValueTask>? onReasoningDelta,
@@ -337,7 +357,7 @@ internal static class OpenAiChatStreamParser
                 if (telemetryDialect is not (OpenAiChatTelemetryDialect.LlamaCpp or OpenAiChatTelemetryDialect.TensorFold))
                     throw Protocol(providerLabel, "returned unsupported prompt progress.");
                 var progress = ParsePromptProgress(promptProgress, state, providerLabel);
-                if (content.Length != 0 || reasoning.Length != 0 || calls.Count != 0
+                if (text.ReceivedOutput || calls.Count != 0
                     || state.FinishReason is not null || HasOutputDelta(delta)
                     || !choice.TryGetProperty("finish_reason", out var progressFinish)
                     || progressFinish.ValueKind != JsonValueKind.Null)
@@ -363,11 +383,10 @@ internal static class OpenAiChatStreamParser
                 var valueBytes = Encoding.UTF8.GetByteCount(value);
                 if (valueBytes > HarnessProviderLimits.MaxAssistantContentBytes - state.ContentBytes)
                     throw Protocol(providerLabel, $"assistant content exceeded the {HarnessProviderLimits.MaxAssistantContentBytes}-byte UTF-8 limit.");
-                content.Append(value);
                 state.ContentBytes += valueBytes;
                 if (value.Length != 0) ObserveFirstOutput(state, onFirstOutput);
-                if (value.Length != 0 && onContentDelta is not null)
-                    await onContentDelta(value, cancellationToken);
+                text.AppendContent(value, state.Emissions);
+                await Publish(state.Emissions, onContentDelta, onReasoningDelta, cancellationToken);
             }
 
             var hasReasoningContent = delta.TryGetProperty("reasoning_content", out var reasoningContentValue);
@@ -380,14 +399,11 @@ internal static class OpenAiChatStreamParser
                 if (reasoningValue.ValueKind != JsonValueKind.String)
                     throw Protocol(providerLabel, "returned invalid streaming reasoning content.");
                 var value = ReadText(reasoningValue, providerLabel, "reasoning content");
-                var valueBytes = Encoding.UTF8.GetByteCount(value);
-                if (valueBytes > HarnessProviderLimits.MaxReasoningContentBytes - state.ReasoningBytes)
-                    throw Protocol(providerLabel, $"reasoning content exceeded the {HarnessProviderLimits.MaxReasoningContentBytes}-byte UTF-8 limit.");
-                reasoning.Append(value);
-                state.ReasoningBytes += valueBytes;
+                // The normalizer enforces the reasoning limit, including reasoning
+                // recovered from content, before keeping any of it.
+                text.AppendReasoning(value, state.Emissions);
                 if (value.Length != 0) ObserveFirstOutput(state, onFirstOutput);
-                if (value.Length != 0 && onReasoningDelta is not null)
-                    await onReasoningDelta(value, cancellationToken);
+                await Publish(state.Emissions, onContentDelta, onReasoningDelta, cancellationToken);
             }
 
             if (delta.TryGetProperty("tool_calls", out var toolCalls))
@@ -883,7 +899,7 @@ internal static class OpenAiChatStreamParser
         internal HarnessProviderMetrics? TensorFoldUsageMetrics;
         internal double? ClientTimeToFirstTokenMilliseconds;
         internal int ContentBytes;
-        internal int ReasoningBytes;
+        internal readonly List<ReasoningMarkupNormalizer.Emission> Emissions = [];
     }
 
     private sealed class ToolCallBuilder
