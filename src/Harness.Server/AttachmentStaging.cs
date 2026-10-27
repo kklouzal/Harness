@@ -6,11 +6,15 @@ using Npgsql;
 /// User uploads, attached MCP resources and media an MCP prompt returns are all staged here, under the
 /// same per-turn limits, MIME classification, managed-copy publication and retirement.
 /// </summary>
-internal sealed class AttachmentStaging(IConfiguration configuration, ExecutionRootResolver executionRoots,
+internal sealed class AttachmentStaging(IConfiguration configuration, IServiceProvider services,
     ILogger<AttachmentStaging> logger)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+
+    // Resolved on first use: endpoints that only may stage (command execution) must not require
+    // workspace configuration for commands that never do.
+    private ExecutionRootResolver ExecutionRoots => services.GetRequiredService<ExecutionRootResolver>();
 
     internal enum StageStatus { Staged, NotFound, AgentChanged, TurnLimit }
 
@@ -80,6 +84,7 @@ internal sealed class AttachmentStaging(IConfiguration configuration, ExecutionR
 
         var id = Guid.NewGuid();
         var hash = SHA256.HashData(bytes);
+        var executionRoots = ExecutionRoots;
         var root = executionRoots.Prepare(await executionRoots.ResolveAsync(agentId, conversationId, cancellationToken));
         var relative = Path.Combine(root.ManagedAreaDirectory("inbox"), id.ToString("D"), fileName)
             .Replace(Path.DirectorySeparatorChar, '/');
@@ -211,7 +216,7 @@ internal sealed class AttachmentStaging(IConfiguration configuration, ExecutionR
                 transaction = null;
                 await connection.DisposeAsync();
             }
-            await ManagedAttachmentRetirements.CleanupAsync(_connectionString, executionRoots, copy, explicitReconciliation: true,
+            await ManagedAttachmentRetirements.CleanupAsync(_connectionString, ExecutionRoots, copy, explicitReconciliation: true,
                 cancellationToken, confirmMissingCopies);
             return RetireStatus.Retired;
         }

@@ -122,29 +122,31 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     private async Task DiscoverAsync(McpServerConfig server, IMcpSession session, CancellationToken token)
     {
         var features = session.Features;
-        try
-        {
-            IReadOnlyList<McpAdvertisedPrompt>? prompts = null;
-            if (features.Prompts)
-            {
-                var listed = await ListAllAsync(cursor => session.ListPromptsAsync(cursor, token), McpStore.MaxPromptsPerServer + 1);
-                prompts = listed.Items;
-            }
+        if (await TryListAsync(server, "prompts", async () => features.Prompts
+                ? (await ListAllAsync(cursor => session.ListPromptsAsync(cursor, token), McpStore.MaxPromptsPerServer + 1)).Items
+                : null, token) is var (listed, prompts) && listed)
             await store.ReconcilePromptsAsync(server.OwnerUserId, server.Id, server.Revision, prompts, token);
-            McpResourceCounts? counts = null;
-            if (features.Resources)
+        // Without the capability the counts are cleared, so they never describe a capability the server lacks.
+        if (await TryListAsync(server, "resources", async () =>
             {
+                if (!features.Resources) return null;
                 var resources = await ListAllAsync(cursor => session.ListResourcesAsync(cursor, token), MaxCountedResources);
                 var templates = await ListAllAsync(cursor => session.ListResourceTemplatesAsync(cursor, token), MaxCountedTemplates);
-                counts = new(resources.Items.Count, templates.Items.Count, resources.Complete && templates.Complete);
-            }
+                return new McpResourceCounts(resources.Items.Count, templates.Items.Count, resources.Complete && templates.Complete);
+            }, token) is var (counted, counts) && counted)
             await store.RecordResourceCountsAsync(server.OwnerUserId, server.Id, server.Revision, counts, token);
-        }
+    }
+
+    private async Task<(bool Listed, T? Value)> TryListAsync<T>(McpServerConfig server, string what, Func<Task<T?>> list,
+        CancellationToken token) where T : class
+    {
+        try { return (true, await list()); }
         catch (Exception failure) when (failure is not McpException && (failure is not OperationCanceledException || !token.IsCancellationRequested))
         {
             if (logger.IsEnabled(LogLevel.Warning))
-                logger.LogWarning("MCP server {ServerId} prompts or resources could not be listed ({ErrorType}); the last listing is kept",
-                    server.Id, failure.GetType().Name);
+                logger.LogWarning("MCP server {ServerId} {What} could not be listed ({ErrorType}); the last listing is kept",
+                    server.Id, what, failure.GetType().Name);
+            return (false, null);
         }
     }
 

@@ -57,7 +57,10 @@ internal sealed class McpResourceService(McpStore store, McpConnectionManager co
         var templatesDone = state.TemplatesDone || nextTemplates is null || nextTemplates == state.Templates;
         var next = resourcesDone && templatesDone ? null
             : EncodeCursor(new(resourcesDone ? null : nextResources, templatesDone ? null : nextTemplates, resourcesDone, templatesDone));
-        return new(serverId, resources, templates, next is { Length: > MaxCursorLength } ? null : next);
+        if (next is { Length: > MaxCursorLength })
+            throw new McpException("list_failed",
+                $"MCP server '{server.Config.Name}' returned a listing cursor too long to continue (over {MaxCursorLength} characters).");
+        return new(serverId, resources, templates, next);
     }
 
     internal sealed record Attached(IReadOnlyList<AttachmentMetadata> Attachments);
