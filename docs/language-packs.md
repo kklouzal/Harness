@@ -137,7 +137,7 @@ Severities are normalized to `error`, `warning`, `info` and `hint`: ESLint 2 →
 - Item paths are root-relative; findings outside the worktree (system headers, dependencies) are dropped and counted in `message`.
 - Bounds: 2,000 items per check (errors first, then by path and position; `totals` count every finding), 4 MiB of captured output per parsed stream (complete lines or JSON elements before the cut are still read), 1.5 GiB resident per check (sampled from `/proc` every 200 ms; above it the check is stopped and `failed`), and the reply within the runtime transport's 1 MiB (the largest item lists give up their lowest-ranked items first, `truncated`). `cpuMs` and `peakRssBytes` are those samples.
 
-`LanguagePackProjectChecks.RunAsync(root, packIds?, token)` runs a full pass (15-minute budget); the overload `RunAsync(root, packIds?, changedPaths?, timeout, token)` scopes it. Only installed packs that declare checks are sent; a runtime or transport failure becomes one `unavailable` result per pack instead of an exception.
+`LanguagePackProjectChecks.RunAsync(root, packIds?, changedPaths?, token)` (the view's `IProjectCheckRunner`) runs a pass within a 15-minute budget, scoped to `changedPaths` or, with null, over the whole root; the overload `RunAsync(root, packIds?, changedPaths?, timeout, token)` takes another budget. Only installed packs that declare checks are sent; a runtime or transport failure becomes one `unavailable` result per pack instead of an exception.
 
 ### Execution
 
