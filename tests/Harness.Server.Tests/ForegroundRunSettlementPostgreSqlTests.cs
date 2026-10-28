@@ -85,4 +85,84 @@ public sealed partial class RunWorkerPostgreSqlTests
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
+
+    // An inline provider that fails after one of its admitted callbacks failed: the provider's
+    // failure stays the run's primary outcome, and the callback's own failure is diagnosed
+    // instead of being dropped. A provider that reports the callback failure as its cause
+    // already carries it, so nothing extra is logged then.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedInlineProviderKeepsPrimaryAndDiagnosesDistinctCallbackFailure(bool providerWrapsCallbackFailure)
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var runtime = new RecordingExecRuntime(Workspace(fixture))
+            {
+                ExecutionOverride = _ => throw new ForegroundSettlementException(
+                    "Fixture native settlement remains unknown; no command was replayed.")
+            };
+            var providerFailure = (Exception?)null;
+            var executor = new DelegateTurnExecutor(async (_, request, token) =>
+            {
+                try
+                {
+                    await request.OrderedToolCallback!(new HarnessToolInvocation(
+                        new HarnessToolCall("uncertain-native", ExecTool.Name, "{\"command\":\"true\"}"), []), token);
+                }
+                catch (ForegroundSettlementException callback)
+                {
+                    providerFailure = new InvalidOperationException("Fixture provider stream broke after the tool.",
+                        providerWrapsCallbackFailure ? callback : null);
+                }
+                throw providerFailure ?? new InvalidOperationException("The fixture callback unexpectedly succeeded.");
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Unexpected remote request.")));
+            var logger = new TensorFoldServerStatsTests.RecordingLogger<RunWorker>();
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ExecuteClaimedRunAsync(
+                fixture.ConnectionString, null, Workspace(fixture), client, claim,
+                providerTurnExecutor: executor, execRuntime: runtime, logger: logger,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution));
+            Assert.Same(providerFailure, failure);
+            Assert.Equal(1, runtime.CallCount);
+            var secondary = logger.Entries.Where(entry =>
+                entry.Message.Contains("an admitted tool callback also failed", StringComparison.Ordinal)).ToArray();
+            if (providerWrapsCallbackFailure) Assert.Empty(secondary);
+            else
+            {
+                var entry = Assert.Single(secondary);
+                Assert.Equal(Microsoft.Extensions.Logging.LogLevel.Warning, entry.Level);
+                Assert.Contains(claim.Id.ToString(), entry.Message, StringComparison.Ordinal);
+                Assert.Contains("(InvalidOperationException)", entry.Message, StringComparison.Ordinal);
+                Assert.Contains("(ForegroundSettlementException)", entry.Message, StringComparison.Ordinal);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+}
+
+public sealed class RunWorkerSecondaryCallbackFailureTests
+{
+    [Fact]
+    public void ProviderCausesCancellationsAndDuplicatesAreNotSecondary()
+    {
+        var callback = new ForegroundSettlementException("callback");
+        var distinct = new IOException("distinct");
+        var wrapped = new InvalidOperationException("provider", new AggregateException(callback));
+        var joined = new AggregateException(callback, new TaskCanceledException(), distinct, distinct);
+
+        Assert.Equal(new Exception[] { distinct }, RunWorker.SecondaryCallbackFailures(wrapped, callback, joined));
+        Assert.Equal(new Exception[] { callback, distinct },
+            RunWorker.SecondaryCallbackFailures(new InvalidOperationException("provider"), callback, joined));
+        Assert.Empty(RunWorker.SecondaryCallbackFailures(callback, callback, new AggregateException(callback)));
+        Assert.Empty(RunWorker.SecondaryCallbackFailures(new TimeoutException(),
+            new OperationCanceledException(), null));
+    }
 }
