@@ -73,7 +73,7 @@ internal sealed class DatabaseApplicationFactory(
     CurrentUser user,
     string? workspaceRoot = null,
     Action<IServiceCollection>? configureServices = null)
-    : WebApplicationFactory<Program>
+    : HarnessWebApplicationFactory
 {
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {

@@ -31,7 +31,12 @@ export default defineConfig({
   },
   server: {
     proxy: {
-      '/api': 'http://localhost:5080',
+      // The server admits API requests only with the web proxy key (ApiAccess:ProxyKey), so
+      // the dev proxy adds it like NGINX does; without HARNESS_PROXY_KEY the server rejects them.
+      '/api': {
+        target: 'http://localhost:5080',
+        headers: process.env.HARNESS_PROXY_KEY ? { 'X-Harness-Proxy-Key': process.env.HARNESS_PROXY_KEY } : {},
+      },
     },
   },
 })

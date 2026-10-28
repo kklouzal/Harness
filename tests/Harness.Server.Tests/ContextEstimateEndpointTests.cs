@@ -342,7 +342,7 @@ public sealed class ContextEstimateEndpointTests
     private sealed class ContextFactory(
         string connectionString,
         CurrentUser user,
-        CountingHandler handler) : WebApplicationFactory<Program>
+        CountingHandler handler) : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {

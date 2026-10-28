@@ -33,6 +33,14 @@ spec:
         - name: web
           image: harness-web:4c621b8264e6
           imagePullPolicy: IfNotPresent
+          # Rendered into the /api proxy's X-Harness-Proxy-Key header at start
+          # (deploy/nginx-proxy-key.sh); the server rejects API requests without it.
+          env:
+            - name: HARNESS_PROXY_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: harness-proxy-key
+                  key: proxy-key
           ports:
             - name: http
               containerPort: 80
@@ -87,8 +95,10 @@ spec:
         - name: nginx-cache
           emptyDir:
             sizeLimit: 32Mi
+        # Holds the rendered proxy-key directive: memory-backed so the key is never on node disk.
         - name: nginx-run
           emptyDir:
+            medium: Memory
             sizeLimit: 1Mi
 ---
 apiVersion: v1

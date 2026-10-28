@@ -13,6 +13,7 @@
 | Key | Compose environment override | Meaning |
 | --- | --- | --- |
 | `ConnectionStrings:Postgres` | fixed to the Compose PostgreSQL service | PostgreSQL connection string |
+| `ApiAccess:ProxyKey` | `HARNESS_PROXY_KEY` (required; also given to the web container) | web proxy key: every API request except the health probes must carry it as `X-Harness-Proxy-Key`; required, 32–512 characters of `A-Z a-z 0-9 + / = _ -` ([Trust boundaries](architecture.md#trust-boundaries)) |
 | `TrustedLan:IdentityKey` | `HARNESS_TRUSTED_LAN_IDENTITY_KEY` | stable trusted-LAN identity key |
 | `TrustedLan:DisplayName` | `HARNESS_TRUSTED_LAN_DISPLAY_NAME` | current display name for that identity |
 | `RunWorker:MaxConcurrency` | `HARNESS_RUN_WORKER_MAX_CONCURRENCY` | concurrent conversation-run workers, integer 1–64 (default 4); the database still enforces one active run per conversation |
@@ -124,7 +125,7 @@ Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and require
 | `Channels:Cloak:AuthenticationTimeoutSeconds` | `45` | deadline for verifying a submitted bot token, integer 5–300 |
 | `Channels:Activity:ProviderDelaySeconds` | `20` | how long a channel turn may wait on a silent provider before its activity indicator reports the delay, integer 5–300 |
 
-`HARNESS_PORT` controls the external web port; it is not a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
+`HARNESS_PORT` controls the external web port and `HARNESS_BIND_ADDRESS` (default `127.0.0.1`) the host address it is published on; neither is a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
 
 ## Live voice context
 

@@ -2,7 +2,7 @@
 // Uses only ephemeral loopback listeners and an owned temporary directory. Tests
 // the checked-in proxy, not attachment persistence or a production deployment.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
 import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import http from 'node:http';
@@ -45,9 +45,16 @@ try {
   await once(reservation, 'listening', { signal: deadline });
   const port = reservation.address().port;
   await new Promise((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
+  // The proxy key directive the image's entrypoint renders (deploy/nginx-proxy-key.sh);
+  // scripts/test-web-proxy-key.mjs covers its contract.
+  const proxyKeyConfiguration = path.join(temporary, 'harness-proxy-key.conf');
+  const rendered = spawnSync('sh', [path.join(repository, 'deploy/nginx-proxy-key.sh'), proxyKeyConfiguration],
+    { env: { PATH: process.env.PATH, HARNESS_PROXY_KEY: 'k'.repeat(64) }, encoding: 'utf8' });
+  assert.equal(rendered.status, 0, rendered.stderr);
   const configuration = source
     .replace('listen 80;', `listen 127.0.0.1:${port};`)
     .replace('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
+    .replace('/run/harness-proxy-key.conf', proxyKeyConfiguration)
     .replaceAll('/etc/nginx/snippets/harness-security-headers.conf', path.join(repository, 'deploy/nginx-security-headers.conf'))
     .replace('/usr/share/nginx/html', path.join(repository, 'web/dist'));
   assert.ok(configuration.includes(`listen 127.0.0.1:${port};`));
