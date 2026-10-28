@@ -27,6 +27,7 @@ import {
   CountBadge,
 } from './AppPrimitives.tsx'
 import type { WorkspaceControls } from './workspaceControls.ts'
+import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 
 type AgentsWorkspaceProps = {
   /** Whether the Agents view is shown. Hidden owners keep unsaved drafts. */
@@ -61,6 +62,9 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const activeRef = useRef(active)
   const editingAgent = agents.find((agent) => agent.id === editingAgentId) ?? null
   const [agentError, setAgentError] = useState<string | null>(null)
+  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  // The editor draft a pending save carries; switching away then loses nothing.
+  const savingDraftRef = useRef<{ agentId: string; draftGeneration: number } | null>(null)
   useLayoutEffect(() => { activeRef.current = active }, [active])
   function selectEditingAgent(agent: Agent | null) {
     const agentId = agent?.id ?? null
@@ -180,6 +184,8 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     const ownsEditor = () => editingAgentIdRef.current === agentId
       && editorGenerationRef.current === editorGeneration
     const ownsDraft = () => ownsEditor() && editDraftGenerationRef.current === draftGeneration
+    const saving = { agentId, draftGeneration }
+    savingDraftRef.current = saving
     let acknowledged = false
     setSavingAgentId(agentId)
     setAgentEditStatus(null)
@@ -219,9 +225,17 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
           : reason instanceof Error ? reason.message : 'Could not update agent.')
       }
     } finally {
+      if (savingDraftRef.current === saving) savingDraftRef.current = null
       releaseAgentMutation(agentId)
       setSavingAgentId((current) => current === agentId ? null : current)
     }
+  }
+
+  /** Whether selecting another agent would discard edits that neither a save holds nor the agent has. */
+  function editDraftAtRisk() {
+    const saving = savingDraftRef.current
+    return editingAgentDirty && !(saving !== null && saving.agentId === editingAgentIdRef.current
+      && saving.draftGeneration === editDraftGenerationRef.current)
   }
 
   async function deleteAgent() {
@@ -334,7 +348,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
               aria-current={agent.id === editingAgentId ? 'true' : undefined}
               className={workspaceClasses.row}
               key={agent.id}
-              onClick={() => selectEditingAgent(agent)}
+              onClick={() => confirmDiscard(agent.id !== editingAgentId && editDraftAtRisk(), () => selectEditingAgent(agent))}
               type="button"
             >
               <span className="agent-avatar" aria-hidden="true">{agent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
@@ -347,6 +361,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       )}
     >
       <WorkspaceContent label="Agent editor">
+        {discardDialog}
         {agentError && <p className="error workspace-feedback" role="alert">{agentError}</p>}
         {editingAgent ? (
           <>
