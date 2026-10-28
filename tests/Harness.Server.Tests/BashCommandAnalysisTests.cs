@@ -12,7 +12,7 @@ internal sealed class MemoryScriptReader(Dictionary<string, string> files) : ISh
         Reads.Add(relativePath);
         if (!files.TryGetValue(relativePath, out var text)) return new(ShellScriptReadStatus.NotFound);
         var bytes = Encoding.Latin1.GetBytes(text);
-        return bytes.Length > maximumBytes ? new(ShellScriptReadStatus.TooLarge) : new(ShellScriptReadStatus.Found, bytes);
+        return bytes.Length > maximumBytes ? new(ShellScriptReadStatus.TooLarge, bytes[..maximumBytes]) : new(ShellScriptReadStatus.Found, bytes);
     }
 }
 
@@ -29,6 +29,73 @@ public sealed class BashCommandAnalysisTests
 
     private static string[] Paths(BashAnalysis analysis) =>
         analysis.Paths.Select(path => $"{DenyRuleNames.Access(path.Access)}:{path.Path.Literal ?? $"<{path.Path.Source}>"}").ToArray();
+
+    // Each of these ran `git push` while the analysis saw no such command and nothing opaque.
+    [Theory]
+    [InlineData("coproc git push")]
+    [InlineData("mapfile -C 'git push' -c 1 lines < list.txt")]
+    [InlineData("readarray -tC 'git push' lines < list.txt")]
+    [InlineData("cd sub && ./deploy.sh")]
+    [InlineData("pushd sub; ./deploy.sh")]
+    [InlineData("cd sub && bash deploy.sh")]
+    [InlineData("cd /workspaces/agent-1/sub && source deploy.sh")]
+    [InlineData("bash -i --norc -c 'git push'")]
+    public void CommandsHiddenInCoprocCallbacksAndChangedDirectoriesAreAnalysed(string command)
+    {
+        var analysis = Analyze(command, new() { ["sub/deploy.sh"] = "git push origin\n", ["deploy.sh"] = "true\n", ["list.txt"] = "a\n" });
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains(Commands(analysis), line => line.StartsWith("git push", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("BASH_ENV=evil.sh bash ok.sh", "shell startup file variable")]
+    [InlineData("env BASH_ENV=evil.sh bash -c true", "shell startup file variable")]
+    [InlineData("export ENV=evil.sh; sh x.sh", "shell startup file variable")]
+    [InlineData("bash --rcfile \"$rc\" -i", "bash startup file path computed at run time")]
+    [InlineData("echo 'git push' > ~/.profile; bash -lc true", "bash startup file created by the same command")]
+    [InlineData("git${IFS}push", "word split at run time")]
+    [InlineData("git push${IFS}--force", "word split at run time")]
+    [InlineData("cd \"$dir\" && ./deploy.sh", "script run by path after a change to a run-time directory")]
+    [InlineData("cd - && bash deploy.sh", "bash script after a change to a run-time directory")]
+    public void StartupFilesRunTimeSplittingAndUnknownDirectoriesAreOpaque(string command, string construct)
+    {
+        var analysis = Analyze(command, new() { ["ok.sh"] = "true\n", ["x.sh"] = "true\n", ["deploy.sh"] = "true\n" });
+        Assert.Contains(analysis.Opaque, opaque => opaque.Construct == construct);
+    }
+
+    [Theory]
+    [InlineData("bash -i -c true", ".home/.bashrc")]
+    [InlineData("bash -l ok.sh", ".home/.profile")]
+    [InlineData("bash --login -c true", ".home/.bash_profile")]
+    [InlineData("bash -lc true", ".home/.bash_login")]
+    [InlineData("bash --rcfile evil.sh -i", "evil.sh")]
+    [InlineData("sh -l -c true", ".home/.profile")]
+    public void InteractiveAndLoginShellsHaveTheirStartupFilesInspected(string command, string startup)
+    {
+        var scripts = new Dictionary<string, string> { ["ok.sh"] = "true\n", [startup] = "git push origin\n" };
+        var analysis = Analyze(command, scripts);
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains("git push origin", Commands(analysis));
+        // Missing startup files run nothing; --norc/--noprofile skip them.
+        Assert.Empty(Analyze("bash -lic true", new() { ["ok.sh"] = "true\n" }).Opaque);
+        Assert.DoesNotContain("git push origin", Commands(Analyze("bash --norc --noprofile -lic true", scripts)));
+    }
+
+    [Fact]
+    public void QuotedIfsBuiltProgramsAndLargeBinariesStayAllowed()
+    {
+        Assert.Empty(Analyze("\"git${IFS}push\"").Opaque);
+        // A program the command builds after cd is not inspected (it does not exist yet).
+        Assert.Empty(Analyze("cd build && make && ./app", new()).Opaque);
+        // A large binary run by path is not analysed; a large shell script cannot be inspected.
+        var scripts = new Dictionary<string, string>
+        {
+            ["bin/tool"] = "\u007fELF" + new string('\0', BashCommandAnalyzer.MaxScriptBytes + 1),
+            ["bin/big.sh"] = "#!/bin/sh\n" + new string('#', BashCommandAnalyzer.MaxScriptBytes + 1)
+        };
+        Assert.Empty(Analyze("./bin/tool --version", scripts).Opaque);
+        Assert.Contains(Analyze("./bin/big.sh", scripts).Opaque, opaque => opaque.Construct == "script run by path too large to inspect");
+    }
 
     [Fact]
     public void ExtractsEveryCommandAcrossListsPipesAndSubstitutions()

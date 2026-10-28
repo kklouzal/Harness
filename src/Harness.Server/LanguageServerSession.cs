@@ -132,8 +132,8 @@ internal sealed class LanguageSession
         }
         catch (Exception exception) when (exception is not OutOfMemoryException)
         {
-            await StopInstancesAsync(started);
-            RecordCrash("did not start: " + exception.Message);
+            var cleanup = await StopInstancesAsync(started);
+            RecordCrash("did not start: " + exception.Message + (cleanup is null ? "" : "; cleanup unconfirmed: " + cleanup));
             return false;
         }
         lock (_gate)
@@ -149,7 +149,7 @@ internal sealed class LanguageSession
         if (!Ready)
         {
             // Stopped (or crashed) while starting: these processes are not the session's.
-            await StopInstancesAsync(started);
+            if (await StopInstancesAsync(started) is { } cleanup) RecordCleanupFailure(cleanup);
             return false;
         }
         // A server that ended before it was published raised no crash yet.
@@ -176,8 +176,27 @@ internal sealed class LanguageSession
         }
         // The ended instance is stopped too: a protocol violation leaves its process running
         // (and unread), and an exited one still owns its pipes and process group.
-        _ = Task.WhenAll(StopInstancesAsync(survivors), instance.ShutdownAsync(TimeSpan.Zero));
+        var stops = Task.WhenAll(StopInstancesAsync(survivors), instance.ShutdownAsync(TimeSpan.Zero));
         RecordCrash($"{instance.Spec.Id} exited ({instance.ExitDescription()})");
+        _ = RecordStopOutcomeAsync(stops);
+    }
+
+    private async Task RecordStopOutcomeAsync(Task<string?[]> stops)
+    {
+        if (Join(await stops) is { } cleanup) RecordCleanupFailure(cleanup);
+    }
+
+    // An unconfirmed stop stays visible in the session's status error until the session restarts.
+    private void RecordCleanupFailure(string cleanup)
+    {
+        lock (_gate) _error = TextBounds.BoundDiagnostic((_error is null ? "" : _error + "; ") + "cleanup unconfirmed: " + cleanup, 500);
+        _logger?.LogWarning("Language server process of pack {Pack} could not be confirmed stopped: {Cleanup}", Pack.Id, cleanup);
+    }
+
+    private static string? Join(IEnumerable<string?> failures)
+    {
+        var unconfirmed = failures.OfType<string>().ToArray();
+        return unconfirmed.Length == 0 ? null : string.Join("; ", unconfirmed);
     }
 
     private void RecordCrash(string error)
@@ -243,7 +262,7 @@ internal sealed class LanguageSession
             _instances = [];
         }
         RecordCrash(reason);
-        await StopInstancesAsync(instances);
+        if (await StopInstancesAsync(instances) is { } cleanup) RecordCleanupFailure(cleanup);
     }
 
     /// <summary>Stops the session for good, including a start still in progress.</summary>
@@ -259,16 +278,19 @@ internal sealed class LanguageSession
             _instances = [];
             startup = _startup;
         }
-        await StopInstancesAsync(instances);
+        var cleanup = await StopInstancesAsync(instances);
         // A start in progress sees the state and stops what it started before completing.
         if (startup is not null)
             try { await startup.WaitAsync(TimeSpan.FromSeconds(Pack.Manifest.LanguageServer.StartupTimeoutSeconds) + _options.ShutdownTimeout * 2); }
             catch (TimeoutException) { _logger?.LogWarning("Language server start of pack {Pack} did not settle while stopping", Pack.Id); }
         lock (_gate) _state = "stopped";
+        if (cleanup is not null)
+            throw new IOException($"Language server session {Key} stopped ({reason}), but cleanup is unconfirmed: {cleanup}");
     }
 
-    private Task StopInstancesAsync(IEnumerable<LanguageServerInstance> instances) =>
-        Task.WhenAll(instances.Select(instance => instance.ShutdownAsync(_options.ShutdownTimeout)));
+    // Null when every instance's process is confirmed stopped; otherwise each unconfirmed one.
+    private async Task<string?> StopInstancesAsync(IEnumerable<LanguageServerInstance> instances) =>
+        Join(await Task.WhenAll(instances.Select(instance => instance.ShutdownAsync(_options.ShutdownTimeout))));
 
     /// <summary>
     /// The analysis to compare an edit against: the open document's current diagnostics when its
@@ -516,12 +538,13 @@ internal sealed class LanguageServerInstance
         {
             // The process's exit status and stderr tail are the actionable part of a failed start.
             var description = await instance.DescribeExitAsync(TimeSpan.FromSeconds(1));
-            await instance.ShutdownAsync(TimeSpan.Zero);
-            throw new LanguageOperationException(LanguageStatus.Failed, $"{exception.Message} ({description})");
+            var cleanup = await instance.ShutdownAsync(TimeSpan.Zero);
+            throw new LanguageOperationException(LanguageStatus.Failed, $"{exception.Message} ({description})"
+                + (cleanup is null ? "" : $"; cleanup unconfirmed: {cleanup}"));
         }
-        catch
+        catch (Exception failure)
         {
-            await instance.ShutdownAsync(TimeSpan.Zero);
+            if (await instance.ShutdownAsync(TimeSpan.Zero) is { } cleanup) throw LanguageProcess.WithCleanupFailure(failure, cleanup);
             throw;
         }
     }
@@ -846,10 +869,13 @@ internal sealed class LanguageServerInstance
         _session.OnInstanceExited(this);
     }
 
-    /// <summary>LSP shutdown/exit within the timeout, then the launcher's owned-process termination.</summary>
-    internal async Task ShutdownAsync(TimeSpan timeout)
+    /// <summary>
+    /// LSP shutdown/exit within the timeout, then the launcher's owned-process termination. Null
+    /// when the process is confirmed stopped (or another caller is stopping it); otherwise why not.
+    /// </summary>
+    internal async Task<string?> ShutdownAsync(TimeSpan timeout)
     {
-        if (Interlocked.Exchange(ref _stopping, 1) != 0) return;
+        if (Interlocked.Exchange(ref _stopping, 1) != 0) return null;
         try
         {
             if (timeout > TimeSpan.Zero && !_connection.Completion.IsCompleted)
@@ -863,9 +889,10 @@ internal sealed class LanguageServerInstance
         catch (Exception exception) when (exception is IOException or TimeoutException or OperationCanceledException
                                           or InvalidOperationException or ObjectDisposedException)
         { }
-        await LanguageProcess.StopAsync(_process, _options.UseTrustedLauncher);
+        var cleanup = await LanguageProcess.StopAsync(_process, _options.UseTrustedLauncher);
         await _connection.DisposeAsync();
         _process.Dispose();
+        return cleanup is null ? null : $"{Spec.Id}: {cleanup}";
     }
 }
 
