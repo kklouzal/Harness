@@ -317,10 +317,14 @@ internal sealed class ChannelMessageMutationService(
                     "and adjust the current work accordingly:\n\n" + steeredReplacement,
                     generation.EventId, generation.Revision, steeringHandoff.Token);
             }
-            catch (Exception)
+            catch (Exception exception)
             {
                 // Provider rejection takes the same durable re-admission path
-                // as a completion race.
+                // as a completion race; the cause is kept for diagnosis.
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception,
+                        "Steering the edit of channel message {EventId} into run {RunId} failed; it is re-admitted instead",
+                        generation.EventId, steeredId);
             }
             if (!accepted)
             {

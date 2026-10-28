@@ -182,6 +182,7 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
             try
             {
                 _attempted = true;
+                NativeProcessSignals.Stamp(_process.StartInfo);
                 if (!_process.Start()) throw new InvalidOperationException("Codex executable could not be started.");
                 TryAssociate();
                 if (!_associated) throw new InvalidOperationException("Codex startup has no qualified process association.");
@@ -241,7 +242,7 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
             if (_attempted && !_associated) TryAssociate();
             if (_associated)
             {
-                try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); }
+                try { if (!_process.HasExited) _ = NativeProcessSignals.KillTree(_process); }
                 catch (InvalidOperationException) when (_process.HasExited) { }
                 catch (Exception failure) { _killFailure ??= failure; }
             }

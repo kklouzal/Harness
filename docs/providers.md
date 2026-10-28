@@ -59,7 +59,7 @@ Both request rules are pure functions of the stored message, applied in the sing
 
 These apply to the deferred-tool loop that Harness runs for llama.cpp, vLLM and TensorFold. Native Codex and Claude Code run their own loops.
 
-**Transient failures.** A provider call that fails before any output is retried: a connection failure, a timeout before the first streamed byte, HTTP 5xx and HTTP 429. "Before any output" means no content, reasoning or tool-call start from that attempt was published, so nothing of it was saved or executed and the identical request is sent again. Up to three retries follow the first attempt, with exponential backoff (2 s doubling, at most 30 s) and equal jitter derived from the run, its output position and the attempt, so delays are reproducible from the run record. A timeout is retried once, since it has already waited a full request timeout. A provider `Retry-After` (seconds or HTTP date) is honoured when it is at most 60 s; a longer one ends the retries instead of retrying earlier than asked. The wait is cancellation-aware. Every retry logs a warning with the run ID, output position, failure kind and status, attempt and delay (never request text). After the last attempt the run fails with the provider's own message plus `(after N attempts)`. Other 4xx responses, protocol and schema failures, context admission refusals, output-limit stops and the provider's own stream error events are not retried. A stream that already produced output keeps its partial output and fails as before.
+**Transient failures.** A provider call that fails before any output is retried: a connection failure, an inactivity timeout before any output (progress frames do not count as output), HTTP 5xx and HTTP 429. "Before any output" means no content, reasoning or tool-call start from that attempt was published, so nothing of it was saved or executed and the identical request is sent again. Up to three retries follow the first attempt, with exponential backoff (2 s doubling, at most 30 s) and equal jitter derived from the run, its output position and the attempt, so delays are reproducible from the run record. A timeout is retried once, since it has already waited a full request timeout. A provider `Retry-After` (seconds or HTTP date) is honoured when it is at most 60 s; a longer one ends the retries instead of retrying earlier than asked. The wait is cancellation-aware. Every retry logs a warning with the run ID, output position, failure kind and status, attempt and delay (never request text). After the last attempt the run fails with the provider's own message plus `(after N attempts)`. Other 4xx responses, protocol and schema failures, context admission refusals, output-limit stops and the provider's own stream error events are not retried. A stream that already produced output keeps its partial output and fails as before.
 
 **Output-limit cut.** A response that ends with `finish_reason` `length` is recovered at most twice per run (`OutputLimitContinuation`):
 
@@ -415,7 +415,11 @@ and native video input is unsupported. Missing model metadata retains
 transport capability without claiming a model capability, while malformed or unavailable
 catalog metadata remains an explicit failure.
 
-Continuation fingerprints include the relevant account, model, instructions, tool definitions and configuration. Durable account identity permits continuation across normal restarts; unidentifiable credential scope stays conservative. A failed/cancelled turn invalidates its continuation without necessarily killing a healthy shared transport. Logout, process exit or actual transport corruption has separate lifecycle handling.
+Continuation fingerprints include the relevant account, model, instructions, tool definitions and configuration. Durable account identity permits continuation across normal restarts; unidentifiable credential scope stays conservative. A failed/cancelled turn invalidates its continuation without necessarily killing a healthy shared transport. Logout, process exit or actual transport corruption has separate lifecycle handling: a connection whose transport failed is retired once its leases drain and replaced on the next acquisition, never leased again.
+
+Every native server request is answered. A request goes to the turn that owns its thread; one that no turn owns (unscoped, or for a finished turn), one still queued when its turn stops, and one a turn took but could not finish are answered with a JSON-RPC error (`-32600`, not executed), so native never waits on an abandoned request. More than 64 refusals waiting for stdin fail the connection. Logout arrives as an `account/updated` notification through a bounded observer queue; after any dropped observer message, the next authenticated acquisition reads the account again instead of trusting its cached state.
+
+Billed usage follows the growth of the thread's cumulative token total, so a repeated `thread/tokenUsage/updated` adds nothing. Usage the native provider reported before a turn failed, timed out or was cancelled is recorded for the run (Claude Code reports it in its failed `result` frame).
 
 Provider inactivity timeout pauses while Core owns a tool callback; caller cancellation still applies. Do not use this to infer an unlimited wall-clock runtime, guaranteed external cancellation, or exactly-once effects. Explicit `context_compact` uses the existing acknowledged checkpoint; ordinary skill/goal changes do not request a new thread or interrupt loop.
 
@@ -517,7 +521,7 @@ Current operational diagnostics exclude arbitrary model/provider bodies. For par
 
 ## Removing a provider
 
-Use the deletion preview. An owned, idle provider can be removed only after explicit default roles and active work that require it are resolved. Idle conversation selections move to the enabled chat default as documented by the confirmation flow; historical runs, observations and audit snapshots retain their recorded identity.
+Use the deletion preview. An owned, idle provider can be removed only after explicit default roles and active work that require it are resolved. Idle conversation selections move to the enabled chat default as documented by the confirmation flow, and a coding project that names the provider as its default loses that provider and model pin; historical runs, observations and audit snapshots retain their recorded identity.
 
 The delete request can carry the confirmed preview values so changes between preview and deletion fail rather than migrating an unexpected set of conversations. Source, scope and provider locks protect concurrent admission. A no-longer-current preview must be refreshed; it is not a request to force deletion. Disabling and deleting are different operations.
 
@@ -598,7 +602,11 @@ slash-command and file-mention expansion cannot reinterpret Harness messages. To
 calls preserve the native tool-use ID and execute through Harness's authorized
 callback, including supported image results. Native session UUIDs provide continuation;
 failed or cancelled turns cannot publish successful continuation. Native error results
-must pass both result subtype and `is_error` validation.
+must pass both result subtype and `is_error` validation; their reported usage is still
+recorded. A context checkpoint sends its interrupt once. Tool-result echoes (`user`
+frames under `--verbose`) are not retained and do not count against the native stream
+bound, which covers only the frames a turn consumes. Concurrent account checks (one per
+run) share the native status read in flight instead of queueing a read each.
 
 Claude Code handles chat runs, including Harness subagent chat scheduled in the
 background. These scheduler lanes use the same native request interface; they do

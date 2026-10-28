@@ -582,6 +582,184 @@ public sealed class StorageGovernancePostgreSqlTests
         }
     }
 
+    // Conversation deletion locks the conversation, then cascades: deleting a message locks it and
+    // its BEFORE DELETE trigger deletes the message's dream page. The order of the conversation's
+    // cascades follows its FK trigger names (OIDs), which differ between databases, so both orders
+    // are exercised: the cascade as this database orders it, and messages before pages. Semantic
+    // retirement must never wait on a row the deleter holds while holding a page the deleter needs.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SemanticRetirementAndConcurrentConversationDeletionDoNotDeadlock(bool messagesFirst)
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"governance-race-{Guid.NewGuid():N}", "Governance race"));
+        var agent = Guid.NewGuid();
+        var kept = Guid.NewGuid();
+        var deleted = Guid.NewGuid();
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        var dream = Guid.NewGuid();
+        var keptPage = Guid.NewGuid();
+        var deletedPage = Guid.NewGuid();
+        var now = DateTime.UtcNow;
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(deadline.Token);
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                    VALUES (@agent, @owner, 'governed race', '');
+                    INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                    VALUES (@kept, @owner, @agent, 'kept'), (@deleted, @owner, @agent, 'deleted');
+                    INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
+                    VALUES (@first, @owner, @kept, 'user', 'first durable fact', @old - interval '1 day'),
+                           (@second, @owner, @deleted, 'user', 'second durable fact', @old);
+                    INSERT INTO agent_memories (
+                        memory_id, owner_user_id, agent_id, conversation_id, source_message_id,
+                        role, content, content_hash, embedding, embedding_provider,
+                        embedding_model, embedding_dimensions, index_version, created_at)
+                    SELECT gen_random_uuid(), @owner, @agent, message.conversation_id, message.id,
+                           message.role, message.content, sha256(convert_to(message.content, 'UTF8')),
+                           '[1,0,0]'::public.vector, 'test', 'test', 3, @projection_version, message.created_at
+                    FROM messages message WHERE message.id IN (@first, @second);
+                    INSERT INTO memory_maintenance_runs (
+                        id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at,
+                        completed_at, created_at, updated_at, target_revision,
+                        target_page_count, provider_call_limit, consolidation_complete)
+                    VALUES
+                      (@dream, @owner, @agent, @kept, 'dream', 'failed', @dream_at,
+                       @dream_at, @dream_at, @dream_at, NULL, 0, 6, FALSE),
+                      (gen_random_uuid(), @owner, @agent, NULL, 'consolidate', 'succeeded', @consolidated_at,
+                       @consolidated_at, @consolidated_at, @consolidated_at, 0, 0, 6, TRUE);
+                    INSERT INTO memory_dream_pages (
+                        id, owner_user_id, agent_id, conversation_id, current_stage,
+                        stage_one_completed_at, stage_two_completed_at,
+                        stage_three_completed_at, available_at, created_at, updated_at)
+                    SELECT page.id, @owner, @agent, page.conversation_id, 3,
+                           @dream_at - interval '2 days', @dream_at - interval '1 day',
+                           @dream_at, @dream_at, @dream_at - interval '2 days', @dream_at
+                    FROM (VALUES (@kept_page, @kept), (@deleted_page, @deleted)) page(id, conversation_id);
+                    INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
+                    VALUES (@kept_page, 0, @first), (@deleted_page, 0, @second);
+                    INSERT INTO memory_dream_receipts (
+                        source_message_id, owner_user_id, agent_id, maintenance_run_id,
+                        outcome, content_hash, created_at, stage, page_id, projection_version)
+                    SELECT message.id, @owner, @agent, @dream, 'processed',
+                           sha256(convert_to(message.content, 'UTF8')), @dream_at, stage,
+                           CASE WHEN message.id=@first THEN @kept_page ELSE @deleted_page END,
+                           @projection_version
+                    FROM messages message CROSS JOIN generate_series(1, 3) stage
+                    WHERE message.id IN (@first, @second);
+                    """, connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("agent", agent);
+                command.Parameters.AddWithValue("kept", kept);
+                command.Parameters.AddWithValue("deleted", deleted);
+                command.Parameters.AddWithValue("first", first);
+                command.Parameters.AddWithValue("second", second);
+                command.Parameters.AddWithValue("dream", dream);
+                command.Parameters.AddWithValue("kept_page", keptPage);
+                command.Parameters.AddWithValue("deleted_page", deletedPage);
+                command.Parameters.AddWithValue("projection_version", AttachmentIndexProjection.Version);
+                command.Parameters.AddWithValue("old", now.AddDays(-121));
+                command.Parameters.AddWithValue("dream_at", now.AddDays(-2));
+                command.Parameters.AddWithValue("consolidated_at", now.AddDays(-1));
+                await command.ExecuteNonQueryAsync(deadline.Token);
+            }
+
+            var workspace = Path.Combine(Path.GetTempPath(), $"harness-governance-{Guid.NewGuid():N}");
+            Directory.CreateDirectory(workspace);
+            try
+            {
+                var retireApplication = $"governance-retire-{Guid.NewGuid():N}";
+                var deleteApplication = $"governance-delete-{Guid.NewGuid():N}";
+                var store = new StorageGovernanceStore(
+                    new NpgsqlConnectionStringBuilder(connectionString) { ApplicationName = retireApplication }.ConnectionString,
+                    new WorkspaceSettings(workspace).AgentRoots(), TimeProvider.System);
+                await using var monitor = new NpgsqlConnection(connectionString);
+                await monitor.OpenAsync(deadline.Token);
+                async Task WaitForLockWaitAsync(string application, int? blocker)
+                {
+                    await using var waiting = new NpgsqlCommand("""
+                        SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=@application
+                            AND wait_event_type='Lock'
+                            AND (@blocker::integer IS NULL OR @blocker=ANY(pg_blocking_pids(pid))));
+                        """, monitor);
+                    waiting.Parameters.AddWithValue("application", application);
+                    waiting.Parameters.Add(new NpgsqlParameter("blocker", NpgsqlTypes.NpgsqlDbType.Integer)
+                        { Value = (object?)blocker ?? DBNull.Value });
+                    while (await waiting.ExecuteScalarAsync(deadline.Token) is not true)
+                        await Task.Delay(10, deadline.Token);
+                }
+
+                // Barrier: hold the first candidate's index job so retirement stops after it has
+                // selected (and locked) both dream pages but before it touches the second source.
+                await using var barrier = new NpgsqlConnection(connectionString);
+                await barrier.OpenAsync(deadline.Token);
+                await using var barrierTransaction = await barrier.BeginTransactionAsync(deadline.Token);
+                await using (var hold = new NpgsqlCommand(
+                    "SELECT 1 FROM memory_index_jobs WHERE source_message_id=@first FOR UPDATE",
+                    barrier, barrierTransaction))
+                {
+                    hold.Parameters.AddWithValue("first", first);
+                    Assert.Equal(1, await hold.ExecuteScalarAsync(deadline.Token));
+                }
+                var retirement = store.RetireSemanticIndexesAsync(deadline.Token);
+                await WaitForLockWaitAsync(retireApplication, barrier.ProcessID);
+
+                var deletionSettlement = new ConversationDeletionSettlement(
+                    PostgresTestSupport.Configuration(connectionString, deleteApplication, "Deletion"),
+                    new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(),
+                    Microsoft.Extensions.Logging.Abstractions.NullLogger<ConversationDeletionSettlement>.Instance);
+                await using var deleter = new NpgsqlConnection(
+                    new NpgsqlConnectionStringBuilder(connectionString) { ApplicationName = deleteApplication }.ConnectionString);
+                await deleter.OpenAsync(deadline.Token);
+                await using var deleteTransaction = await deleter.BeginTransactionAsync(deadline.Token);
+                var deletion = Task.Run(async () =>
+                {
+                    var admission = await deletionSettlement.LockRootAsync(
+                        deleter, deleteTransaction, owner.Id, deleted, deadline.Token);
+                    Assert.Equal(ConversationDeletionStatus.Confirmed, admission.Status);
+                    await using var delete = new NpgsqlCommand((messagesFirst
+                        ? "DELETE FROM messages WHERE conversation_id=@conversation AND owner_user_id=@owner;" : "")
+                        + "DELETE FROM conversations WHERE id=@conversation AND owner_user_id=@owner",
+                        deleter, deleteTransaction);
+                    delete.Parameters.AddWithValue("conversation", deleted);
+                    delete.Parameters.AddWithValue("owner", owner.Id);
+                    return await delete.ExecuteNonQueryAsync(deadline.Token);
+                }, deadline.Token);
+                await WaitForLockWaitAsync(deleteApplication, null);
+                await barrierTransaction.CommitAsync(deadline.Token);
+
+                // Neither side may become a deadlock victim (40P01).
+                Assert.Equal(2, await retirement);
+                Assert.Equal(messagesFirst ? 2 : 1, await deletion);
+                await deleteTransaction.CommitAsync(deadline.Token);
+
+                Assert.Equal(1L, await ScalarAsync(monitor,
+                    "SELECT count(*) FROM memory_index_retirements WHERE source_message_id=@id", first));
+                Assert.Equal(0L, await ScalarAsync(monitor,
+                    "SELECT count(*) FROM agent_memories WHERE source_message_id=@id", first));
+                Assert.Equal(0L, await ScalarAsync(monitor,
+                    "SELECT count(*) FROM messages WHERE conversation_id=@id", deleted));
+                Assert.Equal(0L, await ScalarAsync(monitor,
+                    "SELECT count(*) FROM memory_index_retirements WHERE source_message_id=@id", second));
+            }
+            finally
+            {
+                Directory.Delete(workspace, recursive: true);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     private static async Task<long> ScalarAsync(NpgsqlConnection connection, string sql, Guid id)
     {
         await using var command = new NpgsqlCommand(sql, connection);

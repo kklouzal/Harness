@@ -24,8 +24,10 @@ internal sealed record ProjectCheckRoot(string Worktree, string Repository, stri
 /// directory (HOME, TMPDIR, XDG caches and the pack's build caches such as CARGO_TARGET_DIR or
 /// GOCACHE through <c>${scratch}</c>) persists between runs so repeated checks are incremental; it
 /// lives under the project's caches, outside the worktree, and is bounded by size and age and
-/// removed once its worktree is gone. Commands get no network: proxy variables point at a closed
-/// port and the package managers are switched offline. Output is captured up to a byte bound and
+/// removed once its worktree is gone. Commands get no network: the sandbox denies TCP bind and
+/// connect (Landlock ABI 4, Linux 6.7+; older kernels have only the following configuration),
+/// proxy variables point at a closed port and the package managers are switched offline. UDP is
+/// not covered by Landlock. Output is captured up to a byte bound and
 /// parsed by the check's declared parser; findings are bounded per check.
 /// </summary>
 internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager manager)
@@ -194,7 +196,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 fitting = FittingFiles(template, files);
             }
             if (fitting == 0)
-                return Outcome(Failed, $"{check.Name}'s command line does not fit {LanguageProcess.MaximumCommandBytes >> 10} KiB even with one file.");
+                return Outcome(Failed, $"{check.Name}'s command line does not fit {LanguageProcess.MaximumCommandBytes >> 20} MiB even with one file.");
             if (fitting < files.Count)
             {
                 files = files.Take(fitting).ToArray();
@@ -227,7 +229,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                     var left = stop - DateTimeOffset.UtcNow;
                     if (left <= TimeSpan.Zero)
                     {
-                        runs.Add(new Run(-1, [], true, null, true, "", TimedOut: true, null, 0, null, null));
+                        runs.Add(new Run(-1, [], true, null, true, "", TimedOut: true, null, 0, null, null, null));
                         break;
                     }
                     if (database is not null) WriteCompileDatabase(root, pack, check, database, directory!, runFiles!);
@@ -424,7 +426,8 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
     // Base: the root-relative directory the run's relative output paths are relative to (a
     // compile-database entry directory), null for the root.
     private sealed record Run(int ExitCode, byte[] Output, bool OutputComplete, byte[]? Errors, bool ErrorsComplete, string StderrTail, bool TimedOut,
-        string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes, string? Base = null);
+        string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes, string? CleanupFailure,
+        string? Base = null);
 
     private async Task<Run> ExecuteAsync(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check,
         IReadOnlyList<string> argv, string scratch, TimeSpan timeout, CancellationToken cancellationToken)
@@ -434,7 +437,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 new ExecSandboxRule(root.Worktree, ExecSandboxAccess.ReadExecute),
                 new ExecSandboxRule(root.Repository, ExecSandboxAccess.ReadOnly),
                 new ExecSandboxRule(scratch, ExecSandboxAccess.ReadWrite)
-            ], []);
+            ], [], DenyNetwork: true);
         var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["HOME"] = Path.Combine(scratch, "home"),
@@ -459,6 +462,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         long? peak = null;
         long? cpu = null;
         string? killed = null;
+        string? cleanup = null;
         var timedOut = false;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
@@ -475,7 +479,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                     if (resident > Options.MaximumProjectCheckResidentBytes)
                     {
                         killed = $"{check.Name} used {resident >> 20} MiB, above the {Options.MaximumProjectCheckResidentBytes >> 20} MiB project-check memory bound, and was stopped.";
-                        await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+                        cleanup = await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
                         break;
                     }
                 }
@@ -486,11 +490,12 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             timedOut = true;
-            await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+            cleanup = await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
         }
-        catch
+        catch (Exception failure)
         {
-            await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+            if (await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher) is { } unconfirmed)
+                throw LanguageProcess.WithCleanupFailure(failure, unconfirmed);
             throw;
         }
         try { await drains.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None); }
@@ -498,7 +503,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         stopwatch.Stop();
         return new Run(timedOut || killed is not null ? -1 : process.ExitCode, stdout.ToArray(), !stdout.Overflowed,
             parseErrors ? stderr.ToArray() : null, !stderr.Overflowed, stderr.Tail,
-            timedOut, killed, stopwatch.ElapsedMilliseconds, cpu, peak);
+            timedOut, killed, stopwatch.ElapsedMilliseconds, cpu, peak, cleanup);
     }
 
     // The runs of one check (one, or one per compile-database directory; only the last can have
@@ -527,13 +532,19 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             {
                 Status = Timeout,
                 Message = $"{check.Name} exceeded its time limit and was stopped"
-                          + (partial.Items.Count > 0 ? $"; {partial.Items.Count} findings printed before the stop are listed." : "."),
+                          + (partial.Items.Count > 0 ? $"; {partial.Items.Count} findings printed before the stop are listed." : ".")
+                          + (last.CleanupFailure is null ? "" : $" The stop is unconfirmed: {last.CleanupFailure}."),
                 Totals = ProjectCheckTotals.Of(partial.Items),
                 Items = Ordered(partial.Items).Take(Options.MaximumProjectCheckItems).ToArray(),
                 Truncated = true
             };
         }
-        if (last.Killed is not null) return baseline with { Status = Failed, Message = last.Killed };
+        if (last.Killed is not null)
+            return baseline with
+            {
+                Status = Failed,
+                Message = last.CleanupFailure is null ? last.Killed : $"{last.Killed} The stop is unconfirmed: {last.CleanupFailure}."
+            };
         var parsedRuns = runs.Select(run => (Run: run, Parsed: Parse(run))).ToArray();
         var parsed = Merge(parsedRuns.Select(pair => pair.Parsed).ToArray());
         var complete = runs.All(run => run.OutputComplete && run.ErrorsComplete);
@@ -555,7 +566,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         if (!complete) notes.Add($"Output beyond {Options.MaximumProjectCheckOutputBytes >> 20} MiB was not read.");
         if (truncatedFiles)
             notes.Add($"Only the first {fileCount} files (in path order) were checked: a run takes at most {Options.MaximumProjectCheckFiles} files "
-                      + $"and {LanguageProcess.MaximumCommandBytes >> 10} KiB of command line.");
+                      + $"and {LanguageProcess.MaximumCommandBytes >> 20} MiB of command line.");
         if (parsed.OutsideRoot > 0) notes.Add($"{parsed.OutsideRoot} findings outside the worktree were omitted.");
         return baseline with
         {

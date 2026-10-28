@@ -609,6 +609,185 @@ public sealed class UserNotificationsPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
+    // The owned bounded protocol: at most 50 rows per page, an exact owner total, keyset
+    // navigation reaching every retained question once, and independent agent/selected reads.
+    [PostgreSqlFact]
+    public async Task AttentionPagesAreBoundedOwnerScopedAndReachEveryQuestion()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"attention-owner-{Guid.NewGuid():N}", "Attention Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"attention-other-{Guid.NewGuid():N}", "Attention Other"));
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var ownerClient = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var first = await PostgresTestSupport.CreateConversation(ownerClient);
+            var conversations = new List<ConversationResponse> { first };
+            for (var index = 1; index < 53; index++)
+            {
+                using var created = await ownerClient.PostAsJsonAsync(
+                    $"/api/agents/{first.AgentId}/conversations", new { title = $"Question {index}" }, token);
+                conversations.Add((await created.Content.ReadFromJsonAsync<ConversationResponse>(token))!);
+            }
+            foreach (var conversation in conversations)
+                await InsertPendingQuestionAsync(connectionString, owner.Id, conversation);
+            var foreign = await PostgresTestSupport.CreateConversation(otherClient);
+            await InsertPendingQuestionAsync(connectionString, other.Id, foreign);
+            // Thirty questions share one timestamp: the execution ID orders them.
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var stamp = new NpgsqlCommand("""
+                    UPDATE pending_user_questions q SET created_at=
+                        CASE WHEN ordered.position <= 30 THEN timestamptz '2026-01-01 00:00:00.123456+00'
+                             ELSE timestamptz '2026-01-01 00:00:00.123456+00' + ordered.position * interval '1 microsecond' END
+                    FROM (SELECT conversation_id, row_number() OVER (ORDER BY conversation_id) AS position
+                          FROM pending_user_questions WHERE owner_user_id=@owner) ordered
+                    WHERE q.conversation_id=ordered.conversation_id;
+                    """, connection);
+                stamp.Parameters.AddWithValue("owner", owner.Id);
+                Assert.Equal(53, await stamp.ExecuteNonQueryAsync(token));
+            }
+
+            using var legacy = await GetJsonAsync(ownerClient, "/api/notifications/state", token);
+            var expected = legacy.RootElement.GetProperty("pendingQuestions").EnumerateArray()
+                .Select(question => question.GetProperty("executionId").GetGuid()).ToArray();
+            Assert.Equal(53, expected.Length);
+
+            using var firstPage = await GetJsonAsync(ownerClient, "/api/notifications/state/v2", token);
+            var root = firstPage.RootElement;
+            Assert.Equal("attention-pages-v1", root.GetProperty("protocol").GetString());
+            Assert.Equal(53, root.GetProperty("totalCount").GetInt64());
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("previousCursor").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("agent").ValueKind);
+            Assert.Equal(JsonValueKind.Null, root.GetProperty("selected").ValueKind);
+            Assert.Equal(expected[..50], Executions(root));
+            var next = root.GetProperty("nextCursor").GetString()!;
+
+            using var lastPage = await GetJsonAsync(ownerClient,
+                $"/api/notifications/state/v2?cursor={Uri.EscapeDataString(next)}", token);
+            Assert.Equal(expected[50..], Executions(lastPage.RootElement));
+            Assert.Equal(JsonValueKind.Null, lastPage.RootElement.GetProperty("nextCursor").ValueKind);
+            var previous = lastPage.RootElement.GetProperty("previousCursor").GetString()!;
+
+            using var backPage = await GetJsonAsync(ownerClient,
+                $"/api/notifications/state/v2?cursor={Uri.EscapeDataString(previous)}", token);
+            Assert.Equal(expected[..50], Executions(backPage.RootElement));
+            Assert.Equal(JsonValueKind.Null, backPage.RootElement.GetProperty("previousCursor").ValueKind);
+            Assert.Equal(next, backPage.RootElement.GetProperty("nextCursor").GetString());
+
+            var selected = conversations[^1];
+            using var scoped = await GetJsonAsync(ownerClient,
+                $"/api/notifications/state/v2?agentId={first.AgentId}&conversationId={selected.Id}", token);
+            var agent = scoped.RootElement.GetProperty("agent");
+            Assert.Equal(first.AgentId, agent.GetProperty("agentId").GetGuid());
+            Assert.Equal(conversations.Select(conversation => conversation.Id).Order(),
+                agent.GetProperty("pendingConversationIds").EnumerateArray().Select(id => id.GetGuid()));
+            var point = scoped.RootElement.GetProperty("selected");
+            Assert.Equal(selected.Id, point.GetProperty("conversationId").GetGuid());
+            Assert.Equal(selected.Id, point.GetProperty("pendingQuestion").GetProperty("conversationId").GetGuid());
+
+            // Another owner's identifiers read as absence and are never disclosed.
+            using var foreignPoint = await GetJsonAsync(ownerClient,
+                $"/api/notifications/state/v2?agentId={foreign.AgentId}&conversationId={foreign.Id}", token);
+            Assert.Empty(foreignPoint.RootElement.GetProperty("agent").GetProperty("pendingConversationIds").EnumerateArray());
+            Assert.Equal(JsonValueKind.Null,
+                foreignPoint.RootElement.GetProperty("selected").GetProperty("pendingQuestion").ValueKind);
+            using var otherPage = await GetJsonAsync(otherClient, "/api/notifications/state/v2", token);
+            Assert.Equal(1, otherPage.RootElement.GetProperty("totalCount").GetInt64());
+            Assert.Equal(foreign.Id, Assert.Single(otherPage.RootElement.GetProperty("pendingQuestions").EnumerateArray())
+                .GetProperty("conversationId").GetGuid());
+
+            foreach (var malformed in new[]
+                     {
+                         "cursor=a1.00", "cursor=a01.00000000000000000000000000000000", "cursor=a1.0&cursor=a2.0",
+                         "conversationId=nope", "agentId=", "limit=10", $"conversationId={selected.Id:N}"
+                     })
+            {
+                using var rejected = await ownerClient.GetAsync($"/api/notifications/state/v2?{malformed}", token);
+                Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+            }
+
+            // A cursor stays a position after its rows are gone: the page is empty, not an error.
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var clear = new NpgsqlCommand(
+                    "DELETE FROM pending_user_questions WHERE owner_user_id=@owner", connection);
+                clear.Parameters.AddWithValue("owner", owner.Id);
+                Assert.Equal(53, await clear.ExecuteNonQueryAsync(token));
+            }
+            using var emptied = await GetJsonAsync(ownerClient,
+                $"/api/notifications/state/v2?cursor={Uri.EscapeDataString(next)}", token);
+            Assert.Equal(0, emptied.RootElement.GetProperty("totalCount").GetInt64());
+            Assert.Empty(emptied.RootElement.GetProperty("pendingQuestions").EnumerateArray());
+            Assert.Equal(JsonValueKind.Null, emptied.RootElement.GetProperty("previousCursor").ValueKind);
+            Assert.Equal(JsonValueKind.Null, emptied.RootElement.GetProperty("nextCursor").ValueKind);
+
+            static Guid[] Executions(JsonElement page) => page.GetProperty("pendingQuestions").EnumerateArray()
+                .Select(question => question.GetProperty("executionId").GetGuid()).ToArray();
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
+    // The bounded event stream never carries question rows: it opens with one constant
+    // invalidation (and repeats it on attention changes) so the client rereads its own page.
+    [PostgreSqlFact]
+    public async Task AttentionEventStreamSendsOnlyConstantInvalidations()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"attention-events-{Guid.NewGuid():N}", "Attention Events"));
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var execution = await InsertPendingQuestionAsync(connectionString, owner.Id, conversation);
+            using var response = await client.GetAsync("/api/notifications/events/v2",
+                HttpCompletionOption.ResponseHeadersRead, deadline.Token);
+            response.EnsureSuccessStatusCode();
+            Assert.Equal("text/event-stream", response.Content.Headers.ContentType?.MediaType);
+            await using var body = await response.Content.ReadAsStreamAsync(deadline.Token);
+            using var reader = new StreamReader(body);
+            Assert.Equal("retry: 2000", await reader.ReadLineAsync(deadline.Token));
+            Assert.Equal("", await reader.ReadLineAsync(deadline.Token));
+            const string invalidation = "data: {\"protocol\":\"attention-pages-v1\"}";
+            Assert.Equal("event: attention-invalidated", await reader.ReadLineAsync(deadline.Token));
+            Assert.Equal(invalidation, await reader.ReadLineAsync(deadline.Token));
+            Assert.Equal("", await reader.ReadLineAsync(deadline.Token));
+
+            using (var dismissed = await client.DeleteAsync(
+                       $"/api/conversations/{conversation.Id}/pending-question/{execution}", deadline.Token))
+                Assert.Equal(HttpStatusCode.NoContent, dismissed.StatusCode);
+            Assert.Equal("event: attention-invalidated", await reader.ReadLineAsync(deadline.Token));
+            Assert.Equal(invalidation, await reader.ReadLineAsync(deadline.Token));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    private static async Task<JsonDocument> GetJsonAsync(HttpClient client, string path, CancellationToken token)
+    {
+        using var response = await client.GetAsync(path, token);
+        response.EnsureSuccessStatusCode();
+        if (path.StartsWith("/api/notifications/state/v2", StringComparison.Ordinal))
+            Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+        return await JsonDocument.ParseAsync(await response.Content.ReadAsStreamAsync(token), cancellationToken: token);
+    }
+
     private static async Task<Guid> InsertPendingQuestionAsync(
         string connectionString, Guid ownerId, ConversationResponse conversation, bool isolated = false)
     {

@@ -60,6 +60,48 @@ internal sealed record CloakBridgeIdentity(string BotId, string DisplayName);
 internal sealed class CloakAuthenticationRejectedException(string message)
     : Exception(message);
 
+/// <summary>
+/// The one authority for what a Cloak delivery may carry. Cloak's real per-file and storage
+/// limits are the bot owner's subscription tier, which neither SDK 0.7.1 nor any API states in
+/// advance (the server reports them only in a 413), so these stay conservative. The bridge
+/// receives them at startup and enforces exactly these values at its boundary, and a 413 that a
+/// smaller tier returns still degrades to a text-only delivery in the bridge.
+/// </summary>
+internal static class CloakOutboundAttachmentLimits
+{
+    internal const int MaxFiles = 8;
+    internal const long MaxFileBytes = 10 * 1024 * 1024;
+    internal const long MaxTotalBytes = 25 * 1024 * 1024;
+
+    internal sealed record Skipped(string FileName, long ByteLength, string Reason);
+
+    /// <summary>
+    /// Keeps, in order, every attachment that still fits; the rest are reported by name with
+    /// the limit that excluded them instead of failing the whole delivery.
+    /// </summary>
+    internal static (IReadOnlyList<ChannelAttachmentUpload> Included, IReadOnlyList<Skipped> Skipped)
+        Partition(IReadOnlyList<ChannelAttachmentUpload> attachments)
+    {
+        var included = new List<ChannelAttachmentUpload>();
+        var skipped = new List<Skipped>();
+        long includedBytes = 0;
+        foreach (var attachment in attachments)
+        {
+            var reason = attachment.ByteLength > MaxFileBytes ? "file_size"
+                : included.Count >= MaxFiles ? "file_count"
+                : includedBytes + attachment.ByteLength > MaxTotalBytes ? "total_size"
+                : null;
+            if (reason is null)
+            {
+                included.Add(attachment);
+                includedBytes += attachment.ByteLength;
+            }
+            else skipped.Add(new(attachment.FileName, attachment.ByteLength, reason));
+        }
+        return (included, skipped);
+    }
+}
+
 internal sealed class CloakAdapterSettings
 {
     internal string StatePath { get; }
@@ -154,12 +196,11 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         try
         {
             var path = Path.Combine(AccountDirectory(account), TokenFileName);
-            if (!File.Exists(path)) return null;
-            if (new FileInfo(path).Length is <= 0 or > 8_192)
+            await using var stream = OpenIfPresent(path);
+            if (stream is null) return null;
+            if (stream.Length is <= 0 or > 8_192)
                 throw new ChannelAuthenticationUnavailableException(
                     "Stored Cloak credential has an invalid size.");
-            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
             await using var bounded = new BoundedReadStream(stream, 8192,
                 () => new ChannelAuthenticationUnavailableException("Stored Cloak credential exceeds its byte limit."), leaveOpen: true);
             using var reader = new StreamReader(bounded, new UTF8Encoding(false, true),
@@ -185,20 +226,33 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         }
     }
 
+    // Absent is "not stored". Opening first and sizing the opened handle leaves no window in
+    // which a concurrent ClearToken (runtime credential rejection) turns absence into an error.
+    private static FileStream? OpenIfPresent(string path)
+    {
+        try
+        {
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4_096,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+    }
+
     internal async Task<CloakStoredIdentity?> ReadIdentityAsync(
         ChannelAccountContext account,
         CancellationToken cancellationToken)
     {
         var path = Path.Combine(AccountDirectory(account), IdentityFileName);
-        if (!File.Exists(path)) return null;
         try
         {
-            if (new FileInfo(path).Length is <= 0 or > 16_384)
+            await using var stream = OpenIfPresent(path);
+            if (stream is null) return null;
+            if (stream.Length is <= 0 or > 16_384)
                 throw new ChannelAuthenticationUnavailableException(
                     "Stored Cloak identity metadata has an invalid size.");
-            await using var stream = new FileStream(
-                path, FileMode.Open, FileAccess.Read, FileShare.Read, 4_096,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
             await using var bounded = new BoundedReadStream(stream, 16384,
                 () => new ChannelAuthenticationUnavailableException("Stored Cloak identity metadata exceeds its byte limit."), leaveOpen: true);
             using var document = await JsonDocument.ParseAsync(bounded,
@@ -1010,6 +1064,12 @@ internal sealed class CloakBridgeLauncher(
                 requireExistingIdentity = await credentials.ReadIdentityAsync(account, cancellationToken) is not null,
                 keystorePath,
                 mediaRoot,
+                outboundAttachmentLimits = new
+                {
+                    maxFiles = CloakOutboundAttachmentLimits.MaxFiles,
+                    maxFileBytes = CloakOutboundAttachmentLimits.MaxFileBytes,
+                    maxTotalBytes = CloakOutboundAttachmentLimits.MaxTotalBytes
+                },
                 gatewayUrl = configuration.GatewayUrl,
                 restUrl = configuration.RestUrl,
                 livekitUrl = configuration.LivekitUrl,
@@ -1233,16 +1293,24 @@ internal sealed partial class CloakBridgeProcess(
         try
         {
             var attachments = new List<object>();
+            var requested = delivery.Attachments ?? Array.Empty<ChannelAttachmentUpload>();
             long aggregateBytes = 0;
-            foreach (var attachment in delivery.Attachments
-                         ?? Array.Empty<ChannelAttachmentUpload>())
+            foreach (var attachment in requested)
             {
+                // Core's own turn contract; Cloak's narrower limits only partition below.
                 aggregateBytes = checked(aggregateBytes + attachment.ByteLength);
-                if (attachments.Count >= AttachmentLimits.MaxFilesPerTurn
-                    || attachment.ByteLength is < 0 or > AttachmentLimits.MaxFileBytes
+                if (attachment.ByteLength is < 0 or > AttachmentLimits.MaxFileBytes
                     || aggregateBytes > AttachmentLimits.MaxTurnBytes)
                     throw new ChannelProtocolException(
                         "Cloak outbound attachments exceed the delivery limit.");
+            }
+            var (included, skipped) = CloakOutboundAttachmentLimits.Partition(requested);
+            if (skipped.Count > 0 && logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(
+                    "Cloak delivery {DeliveryId} omits {Count} attachment(s) over the Cloak limits ({Reasons}); its text names them",
+                    delivery.Id, skipped.Count, string.Join(",", skipped.Select(item => item.Reason).Distinct()));
+            foreach (var attachment in included)
+            {
                 var path = Path.Combine(mediaRoot, $"{Guid.NewGuid():N}.outbound");
                 outboundFiles.Add(path);
                 await using (var destination = new FileStream(
@@ -1293,6 +1361,12 @@ internal sealed partial class CloakBridgeProcess(
                         nativeId = mention.NativeId
                     }),
                 attachments,
+                skippedAttachments = skipped.Select(item => new
+                {
+                    fileName = item.FileName,
+                    byteLength = item.ByteLength,
+                    reason = item.Reason
+                }),
                 presentation = delivery.Presentation is null ? null : new
                 {
                     kind = Wire(delivery.Presentation.Kind),
@@ -2106,8 +2180,12 @@ internal sealed partial class CloakBridgeProcess(
                     break;
                 }
                 if (type == "send_result"
-                    && TryReadSendResult(value, out var deliveryId, out var result))
+                    && TryReadSendResult(value, out var deliveryId, out var result, out var skippedAttachments))
                 {
+                    if (skippedAttachments > 0 && logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(
+                            "Cloak delivery {DeliveryId} was sent without {Count} attachment(s); its text names them",
+                            deliveryId, skippedAttachments);
                     TaskCompletionSource<ChannelSendResult>? completion;
                     string[]? spools;
                     lock (_gate)
@@ -2600,9 +2678,17 @@ internal sealed partial class CloakBridgeProcess(
         JsonElement value,
         out Guid deliveryId,
         out ChannelSendResult? result)
+        => TryReadSendResult(value, out deliveryId, out result, out _);
+
+    internal static bool TryReadSendResult(
+        JsonElement value,
+        out Guid deliveryId,
+        out ChannelSendResult? result,
+        out int skippedAttachments)
     {
         deliveryId = Guid.Empty;
         result = null;
+        skippedAttachments = 0;
         if (value.ValueKind != JsonValueKind.Object
             || !value.TryGetProperty("deliveryId", out var id) || id.ValueKind != JsonValueKind.String
             || !Guid.TryParse(id.GetString(), out deliveryId) || deliveryId == Guid.Empty
@@ -2639,6 +2725,12 @@ internal sealed partial class CloakBridgeProcess(
             code = codeResult;
         }
         if (parsed == ChannelSendOutcome.Sent && (error is not null || code is not null)) return false;
+        var skipped = 0;
+        // Only a sent delivery can have left files out; the count is diagnostic (its text names them).
+        if (value.TryGetProperty("skippedAttachments", out var skippedValue)
+            && (parsed != ChannelSendOutcome.Sent || skippedValue.ValueKind != JsonValueKind.Number
+                || !skippedValue.TryGetInt32(out skipped) || skipped is < 1 or > 64)) return false;
+        skippedAttachments = skipped;
         result = new(parsed.Value, error, code, externalMessageId);
         return true;
     }

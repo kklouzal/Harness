@@ -52,6 +52,14 @@ test('groups follow evaluation order and name agents', () => {
   assert.deepEqual(groupRules([], []).map(group => group.key), ['global'])
 })
 
+test('rules at the same position keep their creation order, not their timestamp text order', () => {
+  // The server trims trailing fractional zeros: a whole second has no fraction, and 'Z' sorts after '.1Z' as text.
+  const later = rule({ id: '10000000-0000-4000-8000-000000000011', position: 4, createdAt: '2026-10-01T12:00:00.1Z' })
+  const earlier = rule({ id: '10000000-0000-4000-8000-000000000012', position: 4, createdAt: '2026-10-01T12:00:00Z' })
+  const fileRule = rule({ id: null, position: 4, source: 'project_file', createdAt: null })
+  assert.deepEqual(groupRules([later, earlier, fileRule], [])[0].rules.map(item => item.createdAt), [null, earlier.createdAt, later.createdAt])
+})
+
 test('drafts become validated create and update bodies', () => {
   const draft = { ...emptyRuleDraft(), pattern: 'git push *', note: 'Ask first.' }
   assert.deepEqual(ruleRequestBody(draft), {
@@ -107,4 +115,13 @@ test('evaluation requests carry exactly one subject', () => {
   assert.deepEqual(evaluationRequestBody({ subject: 'tool', text: 'exec', access: 'read', agentId: '' }), { agentId: null, tool: 'exec' })
   assert.throws(() => evaluationRequestBody({ subject: 'command', text: '', access: 'read', agentId: '' }))
   assert.throws(() => evaluationRequestBody({ subject: 'command', text: 'ls', access: 'read', agentId: 'not-an-id' }))
+})
+test('evaluation from a project-filtered view includes that project, so its rules apply', () => {
+  const projectId = '20000000-0000-4000-8000-000000000009'
+  assert.deepEqual(evaluationRequestBody({ subject: 'command', text: 'ls', access: 'read', agentId: '' }, projectId),
+    { agentId: null, projectId, command: 'ls' })
+  assert.deepEqual(evaluationRequestBody({ subject: 'path', text: '.env', access: 'write', agentId }, projectId),
+    { agentId, projectId, path: '.env', access: 'write' })
+  assert.throws(() => evaluationRequestBody({ subject: 'tool', text: '', access: 'read', agentId: '' }, projectId), /Choose a tool to test/)
+  assert.throws(() => evaluationRequestBody({ subject: 'tool', text: 'exec', access: 'read', agentId: '' }, 'project'), /not a valid project/)
 })

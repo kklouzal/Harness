@@ -86,11 +86,13 @@ internal sealed class CodexAppServerConnectionHost(
             }
             if (_connection is not null
                 && (_connection.HasExited
+                    || _connection.IsTerminal
                     || Volatile.Read(ref _authentication)?.IsRevoked == true
                     || !LaunchOptionsEqual(_launchOptions!, launchOptions)
                     || _clientInfo != clientInfo))
             {
-                if (_activeLeases > 0 && !_connection.HasExited && Volatile.Read(ref _authentication)?.IsRevoked != true)
+                if (_activeLeases > 0 && !_connection.HasExited && !_connection.IsTerminal
+                    && Volatile.Read(ref _authentication)?.IsRevoked != true)
                     throw new InvalidOperationException(
                         "The shared Codex app-server connection cannot be reconfigured while turns are active.");
                 await CloseConnectionAsync();
@@ -147,9 +149,10 @@ internal sealed class CodexAppServerConnectionHost(
             {
                 try
                 {
+                    var drops = _connection.DroppedObserverMessageCount;
                     var status = await CodexAccountAuthentication.ReadAsync(
                         _connection, linked.Token);
-                    SetAuthenticationState(_connection, status.IsAuthenticated());
+                    SetAuthenticationState(_connection, status.IsAuthenticated(), drops);
                     if (Volatile.Read(ref _authentication)?.IsAuthenticated != true)
                     {
                         lease.Invalidate();
@@ -177,13 +180,14 @@ internal sealed class CodexAppServerConnectionHost(
         }
     }
 
-    internal void SetAuthenticationState(CodexAppServerConnection connection, bool authenticated)
+    internal void SetAuthenticationState(CodexAppServerConnection connection, bool authenticated,
+        int? verifiedAtDrops = null)
     {
         // Account reads and login observers can finish after a process exited
         // and was replaced. Their result belongs only to their own connection.
         var state = Volatile.Read(ref _authentication);
         if (state is not null && ReferenceEquals(state.Connection, connection))
-            state.Set(authenticated);
+            state.Set(authenticated, verifiedAtDrops ?? connection.DroppedObserverMessageCount);
     }
 
     internal async ValueTask ReleaseAsync(
@@ -204,7 +208,7 @@ internal sealed class CodexAppServerConnectionHost(
             throw new InvalidOperationException("Codex app-server lease accounting underflowed.");
         if (_diagnosticLeaseActive) retain = false;
         _activeLeases--;
-        if (!retain || connection.HasExited) _retireRequested = true;
+        if (!retain || connection.HasExited || connection.IsTerminal) _retireRequested = true;
         if (_activeLeases == 0 && (_retireRequested || _disposed || connection.HasExited))
             await CloseConnectionAsync(connection);
     }
@@ -415,10 +419,15 @@ internal sealed class CodexAppServerConnectionHost(
     {
         private int _status; // 0 = unknown, 1 = unauthenticated, 2 = authenticated, 3 = revoked
         private int _revocationQueued;
+        // Logout arrives as an account/updated notification through the bounded observer
+        // queue. Authentication holds only while no observer message has been dropped
+        // since it was verified: after a drop the next check reads the account again.
+        private int _verifiedAtDrops;
         internal CodexAppServerConnection Connection { get; } = connection;
         internal Action<CodexAppServerNotification>? NotificationHandler { get; set; }
         internal Task? RevocationTask { get; set; }
-        internal bool IsAuthenticated => Volatile.Read(ref _status) == 2;
+        internal bool IsAuthenticated => Volatile.Read(ref _status) == 2
+            && Volatile.Read(ref _verifiedAtDrops) == Connection.DroppedObserverMessageCount;
         internal bool IsUnauthenticated => Volatile.Read(ref _status) is 1 or 3;
         internal bool IsRevoked => Volatile.Read(ref _status) == 3;
         // A logout notification retires this process. An earlier account read or
@@ -426,8 +435,10 @@ internal sealed class CodexAppServerConnectionHost(
         // Ordinary unauthenticated reads remain distinct from this terminal state.
         internal void Revoke() => Interlocked.Exchange(ref _status, 3);
         internal bool TryQueueRevocation() => Interlocked.Exchange(ref _revocationQueued, 1) == 0;
-        internal void Set(bool authenticated)
+        // verifiedAtDrops: the drop count read before the account state was observed.
+        internal void Set(bool authenticated, int verifiedAtDrops)
         {
+            Volatile.Write(ref _verifiedAtDrops, verifiedAtDrops);
             var observed = Volatile.Read(ref _status);
             while (observed != 3)
             {
@@ -481,9 +492,9 @@ internal sealed class CodexAppServerConnectionLease : IAsyncDisposable
     internal CodexAppServerConnection Connection { get; }
     internal CancellationToken HostStoppingToken { get; }
 
-    internal void SetAuthenticationState(bool authenticated)
+    internal void SetAuthenticationState(bool authenticated, int? verifiedAtDrops = null)
     {
-        _host.SetAuthenticationState(Connection, authenticated);
+        _host.SetAuthenticationState(Connection, authenticated, verifiedAtDrops);
         if (!authenticated) Invalidate();
     }
 

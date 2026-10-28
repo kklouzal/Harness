@@ -14,7 +14,8 @@ internal sealed record CloakVoiceUtterance(
     DateTime? OccurredAt,
     Guid SessionId = default,
     DateTime? StartedAt = null,
-    DateTime? EndedAt = null)
+    DateTime? EndedAt = null,
+    string? NativeUserName = null)
 {
     internal static CloakVoiceUtterance Parse(JsonElement value)
     {
@@ -41,17 +42,21 @@ internal sealed record CloakVoiceUtterance(
                     "Cloak returned an invalid voice occurredAt field.");
             occurredAt = parsed.ToUniversalTime();
         }
-        string? displayName = null;
-        if (value.TryGetProperty("userDisplayName", out var display) && display.ValueKind != JsonValueKind.Null)
+        string? OptionalName(string name)
         {
-            if (display.ValueKind != JsonValueKind.String)
-                throw new ChannelProtocolException("Cloak returned an invalid voice userDisplayName field.");
-            try { displayName = display.GetString(); }
-            catch (InvalidOperationException)
-            { throw new ChannelProtocolException("Cloak returned an invalid voice userDisplayName field."); }
-            if (string.IsNullOrWhiteSpace(displayName) || displayName.Length > 500 || !TextBounds.IsPersistable(displayName))
-                throw new ChannelProtocolException("Cloak returned an invalid voice userDisplayName field.");
+            if (!value.TryGetProperty(name, out var property) || property.ValueKind == JsonValueKind.Null) return null;
+            string? text = null;
+            if (property.ValueKind == JsonValueKind.String)
+            {
+                try { text = property.GetString(); }
+                catch (InvalidOperationException) { text = null; }
+            }
+            if (string.IsNullOrWhiteSpace(text) || text.Length > 500 || !TextBounds.IsPersistable(text))
+                throw new ChannelProtocolException($"Cloak returned an invalid voice {name} field.");
+            return text;
         }
+        var displayName = OptionalName("userDisplayName");
+        var userName = OptionalName("userName");
         var mediaType = Required(value, "mediaType", 100);
         if (!mediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase))
             throw new ChannelProtocolException(
@@ -80,7 +85,7 @@ internal sealed record CloakVoiceUtterance(
         return new(Required(value, "eventKey"), Required(value, "messageId"),
             Required(value, "scopeId"), Required(value, "conversationId"),
             Required(value, "userId"), displayName,
-            Required(value, "audioPath", 4_096), mediaType, occurredAt, sessionId, startedAt, endedAt);
+            Required(value, "audioPath", 4_096), mediaType, occurredAt, sessionId, startedAt, endedAt, userName);
     }
 }
 
@@ -337,7 +342,7 @@ internal sealed class ChannelVoiceIngressWorker(
                         new(item.Utterance.ScopeId, item.Utterance.ConversationId, null),
                         item.Utterance.NativeUserId, item.Utterance.NativeUserDisplayName,
                         item.Utterance.NativeMessageId, null, transcription.Text,
-                        item.Utterance.OccurredAt, "voice"), requestToken);
+                        item.Utterance.OccurredAt, "voice", NativeUserName: item.Utterance.NativeUserName), requestToken);
             }
             await cloak.ReportVoiceIngressAsync(item.Account, succeeded: true);
         }

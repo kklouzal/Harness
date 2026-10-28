@@ -239,12 +239,15 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             var input = formatter.Mode == LanguagePackFormatterMode.Stdin
                 ? content ?? ReadDocument(root, path)
                 : null;
-            var (exitCode, stdout, stderr, timedOut) = await LanguageProcess.RunAsync(root, pack, argv, formatter.Environment,
+            var (exitCode, stdout, stderr, timedOut, cleanup) = await LanguageProcess.RunAsync(root, pack, argv, formatter.Environment,
                 input, _options.MaximumDocumentBytes * 2, TimeSpan.FromSeconds(formatter.TimeoutSeconds),
                 _options.UseTrustedLauncher, cancellationToken);
             if (timedOut)
                 return new LanguageFormatResult(LanguageStatus.Timeout, null,
-                    $"Formatter {formatter.Id} exceeded {formatter.TimeoutSeconds} s and was stopped.", stopwatch.ElapsedMilliseconds);
+                    cleanup is null
+                        ? $"Formatter {formatter.Id} exceeded {formatter.TimeoutSeconds} s and was stopped."
+                        : $"Formatter {formatter.Id} exceeded {formatter.TimeoutSeconds} s; it was stopped, but {cleanup}.",
+                    stopwatch.ElapsedMilliseconds);
             if (exitCode != 0)
                 return new LanguageFormatResult(LanguageStatus.Failed, null,
                     $"Formatter {formatter.Id} exited with {exitCode}: {TextBounds.BoundDiagnostic(stderr.Trim(), 1_000)}",
@@ -320,6 +323,17 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             foreach (var (victim, reason) in retired) _ = StopDetachedAsync(victim, reason);
         }
         return session;
+    }
+
+    // A background stop has no requester: an unconfirmed cleanup is reported to the sidecar log,
+    // and the next session sweep continues (one session's failure must not stop the others').
+    private async Task StopReportingAsync(LanguageSession session, string reason)
+    {
+        try { await session.StopAsync(reason); }
+        catch (IOException exception)
+        {
+            _logger?.LogWarning(exception, "Language server session {Session} did not stop cleanly", session.Key);
+        }
     }
 
     private async Task StopDetachedAsync(LanguageSession session, string reason)
@@ -444,7 +458,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             {
                 _admission.Release();
             }
-            await session.StopAsync(reason);
+            await StopReportingAsync(session, reason);
         }
         await RelieveMemoryPressureAsync();
     }
@@ -505,7 +519,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             }
             _logger?.LogInformation("Stopping idle language server session {Session} under sidecar memory pressure ({Pressure:P0})",
                 session.Key, pressure);
-            await session.StopAsync("the execution sidecar needed its memory");
+            await StopReportingAsync(session, "the execution sidecar needed its memory");
         }
     }
 
@@ -554,28 +568,31 @@ internal sealed record LanguageSessionStatus(
 internal static class LanguageProcess
 {
     /// <summary>
-    /// Bound of a pack process's command line in UTF-8 bytes. The trusted launcher and the managed
-    /// sandbox both receive it as one argv string, which Linux limits to MAX_ARG_STRLEN (128 KiB
-    /// with its terminator; execve fails with E2BIG above it); the margin covers the managed
-    /// fallback's <c>umask</c> prefix.
+    /// Bound of a pack process's argv in UTF-8 bytes (each argument plus its terminator). The launcher
+    /// receives every argument as its own argv string (<c>--exec</c>), so the per-string MAX_ARG_STRLEN
+    /// no longer applies; the whole argv and environment share ARG_MAX (a quarter of the 8 MiB stack
+    /// limit, 2 MiB). Half of it leaves the environment and the launcher's own arguments ample room.
     /// </summary>
-    internal const int MaximumCommandBytes = 96 << 10;
+    internal const int MaximumCommandBytes = 1 << 20;
 
-    /// <summary>The bytes <paramref name="argument"/> adds to the command line (quoted, with its separator).</summary>
-    internal static int ArgumentBytes(string argument) => Encoding.UTF8.GetByteCount(Quote(argument)) + 1;
+    /// <summary>The bytes <paramref name="argument"/> adds to the argv (UTF-8 with its terminator).</summary>
+    internal static int ArgumentBytes(string argument) => Encoding.UTF8.GetByteCount(argument) + 1;
 
-    /// <summary>The command-line bytes of <paramref name="argv"/>: <c>exec</c> and each quoted argument.</summary>
-    internal static long CommandBytes(IEnumerable<string> argv) => 4 + argv.Sum(argument => (long)ArgumentBytes(argument));
+    /// <summary>The argv bytes of <paramref name="argv"/>.</summary>
+    internal static long CommandBytes(IEnumerable<string> argv) => argv.Sum(argument => (long)ArgumentBytes(argument));
 
     /// <param name="overrides">Already expanded variables applied last (project checks: their scratch HOME and offline settings).</param>
     internal static Process Start(LanguageRoot root, InstalledLanguagePack pack, IReadOnlyList<string> argv,
         IReadOnlyDictionary<string, string> environment, bool useTrustedLauncher, IReadOnlyDictionary<string, string>? overrides = null)
     {
-        var command = "exec " + string.Join(' ', argv.Select(Quote));
-        if (Encoding.UTF8.GetByteCount(command) > MaximumCommandBytes)
+        if (argv.Count == 0 || !Path.IsPathFullyQualified(argv[0]))
             throw new LanguageOperationException(LanguageStatus.Failed,
-                $"The command line is {Encoding.UTF8.GetByteCount(command)} bytes, above the {MaximumCommandBytes} byte bound.");
-        var startInfo = ExecSandbox.BuildStartInfo(root.Directory, command, useTrustedLauncher, policy: root.Policy);
+                "The language-pack command does not expand to an absolute program path.");
+        var commandBytes = CommandBytes(argv);
+        if (commandBytes > MaximumCommandBytes)
+            throw new LanguageOperationException(LanguageStatus.Failed,
+                $"The command line is {commandBytes} bytes, above the {MaximumCommandBytes} byte bound.");
+        var startInfo = ExecSandbox.BuildProgramStartInfo(root.Directory, argv, useTrustedLauncher, root.Policy);
         ExecTool.ApplyEnvironment(startInfo, root.Directory, root.Policy);
         // The pack's own toolchain applies even before it is visible through the published index.
         // Normally already present through the published index; a tools root other than the
@@ -599,8 +616,11 @@ internal static class LanguageProcess
         return process;
     }
 
-    /// <summary>Runs a short-lived pack process with bounded stdout and a stderr tail.</summary>
-    internal static async Task<(int ExitCode, byte[] Stdout, string Stderr, bool TimedOut)> RunAsync(LanguageRoot root,
+    /// <summary>
+    /// Runs a short-lived pack process with bounded stdout and a stderr tail. <c>CleanupFailure</c>
+    /// is set when the process had to be stopped and its stop could not be confirmed.
+    /// </summary>
+    internal static async Task<(int ExitCode, byte[] Stdout, string Stderr, bool TimedOut, string? CleanupFailure)> RunAsync(LanguageRoot root,
         InstalledLanguagePack pack, IReadOnlyList<string> argv, IReadOnlyDictionary<string, string> environment,
         string? stdin, int maximumStdout, TimeSpan timeout, bool useTrustedLauncher, CancellationToken cancellationToken)
     {
@@ -627,29 +647,47 @@ internal static class LanguageProcess
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            await StopAsync(process, useTrustedLauncher);
-            return (-1, [], stderr.Text, true);
+            var cleanup = await StopAsync(process, useTrustedLauncher);
+            return (-1, [], stderr.Text, true, cleanup);
         }
-        catch
+        catch (Exception failure)
         {
-            await StopAsync(process, useTrustedLauncher);
+            if (await StopAsync(process, useTrustedLauncher) is { } cleanup) throw WithCleanupFailure(failure, cleanup);
             throw;
         }
         if (stdout.Overflowed)
-            return (-1, [], $"output exceeded {maximumStdout} bytes", false);
-        return (process.ExitCode, stdout.ToArray(), stderr.Text, false);
+            return (-1, [], $"output exceeded {maximumStdout} bytes", false, null);
+        return (process.ExitCode, stdout.ToArray(), stderr.Text, false, null);
     }
 
-    internal static async Task StopAsync(Process process, bool useTrustedLauncher)
+    /// <summary>
+    /// Stops a pack process and its launcher-owned descendants. Null when it had exited or its stop
+    /// was confirmed; otherwise why the stop is unconfirmed, for the caller's own outcome (the
+    /// process and its descendants may still be running).
+    /// </summary>
+    internal static async Task<string?> StopAsync(Process process, bool useTrustedLauncher)
     {
         try
         {
-            if (process.HasExited) return;
+            if (process.HasExited) return null;
             await ExecTool.TerminateExecutionAsync(process, process.Id, useTrustedLauncher);
+            return null;
         }
         catch (Exception exception) when (exception is InvalidOperationException or IOException
                                           or System.ComponentModel.Win32Exception)
-        { }
+        {
+            return "its process could not be confirmed stopped: " + TextBounds.BoundDiagnostic(exception.Message, 300);
+        }
+    }
+
+    /// <summary>The primary failure, kept (cancellation stays cancellation), with the unconfirmed stop beside it.</summary>
+    internal static Exception WithCleanupFailure(Exception primary, string cleanup)
+    {
+        var message = $"{primary.Message} The language-pack process was then stopped, but {cleanup}.";
+        var cause = new AggregateException(primary, new IOException(cleanup));
+        return primary is OperationCanceledException cancelled
+            ? new OperationCanceledException(message, cause, cancelled.CancellationToken)
+            : new IOException(message, cause);
     }
 
     /// <summary>Resident memory of a process and all of its descendants, from /proc; null when unreadable.</summary>
@@ -698,8 +736,6 @@ internal static class LanguageProcess
         }
         return total;
     }
-
-    private static string Quote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     internal sealed class BoundedBuffer(int limit, bool keepTail = false)
     {

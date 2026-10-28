@@ -123,6 +123,9 @@ internal sealed partial class MemoryMaintenanceStore
                         WHERE receipt.owner_user_id=conversation.owner_user_id
                           AND message.conversation_id=conversation.id
                           AND receipt.stage=1
+                          -- The legacy loader never returns a rewound message; scheduling it
+                          -- would create an empty run on every scan once the gate reopened.
+                          AND {TranscriptVisibility.MessageSql("message")}
                           AND receipt.created_at <= clock_timestamp() - interval '24 hours'
                           AND NOT EXISTS (
                               SELECT 1 FROM memory_dream_receipts later
@@ -244,7 +247,7 @@ internal sealed partial class MemoryMaintenanceStore
                     -- incomplete targets retain their bounded catch-up lifecycle.
                     AND (NOT COALESCE(continuation.embedding_unavailable,FALSE)
                       OR continuation.failed_embedding_profile_fingerprint IS DISTINCT FROM
-                          harness_embedding_profile_fingerprint(embedding_provider.*)
+                          harness_embedding_attempt_fingerprint(embedding_provider.*)
                       OR (NOT continuation.incomplete AND page.revision > continuation.target_revision))
                     AND (indexed.page_id IS NULL
                       OR indexed.indexed_revision <> page.revision
@@ -1457,7 +1460,8 @@ internal sealed partial class MemoryMaintenanceStore
             """, connection, transaction))
         {
             AddScopeParameters(disable, run);
-            disable.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
+            // A failure belongs to this attempt (timeout included), not to the space.
+            disable.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, EmbeddingIndexProfile.AttemptFingerprint(provider));
             if (await disable.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
         }
         if (!await AdvanceConsolidationUnitAsync(

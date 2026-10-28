@@ -301,6 +301,9 @@ ENV HARNESS_EXEC_CONTROL_FILE=/run/harness-exec/token
 ENV HARNESS_EXEC_LAUNCHER=/app/harness-exec-launcher
 ENV HARNESS_EXEC_LOCALE=en_US.UTF-8
 ENV HARNESS_EXEC_TIME_ZONE=America/Phoenix
+# The runtime listens only on its Unix socket. Kestrel already ignores the base image's
+# HTTP port beside that explicit endpoint; clearing it removes the startup override warning.
+ENV ASPNETCORE_HTTP_PORTS=
 USER $APP_UID
 ENTRYPOINT ["dotnet", "Harness.Server.dll", "--harness-exec-runtime"]
 
@@ -350,5 +353,6 @@ RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness
     && chmod 0700 /var/lib/harness/codex /var/lib/harness/claude /var/lib/harness/channels/cloak /var/lib/harness/web-search
 ENV CODEX_HOME=/var/lib/harness/codex
 USER $APP_UID
+# The base image's ASPNETCORE_HTTP_PORTS=8080 is the server's listener.
 EXPOSE 8080
 ENTRYPOINT ["dotnet", "Harness.Server.dll"]

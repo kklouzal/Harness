@@ -40,6 +40,9 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
   const id = useId()
   const [serverId, setServerId] = useState(servers[0]!.serverId)
   const server = servers.find(item => item.serverId === serverId) ?? servers[0]!
+  // The shown server: a chosen server that leaves the conversation's list falls back to the first,
+  // and the listing, the selector and every attach then follow that same server.
+  const shownId = server.serverId
   const [listing, setListing] = useState<Listing | null>(null)
   const [template, setTemplate] = useState<TemplateDraft | null>(null)
   const [attaching, setAttaching] = useState<string | null>(null)
@@ -73,10 +76,10 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
 
   useEffect(() => {
     setTemplate(null); setError(null)
-    void load(serverId, null)
+    void load(shownId, null)
     // A chosen server lists from its first page.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [serverId])
+  }, [shownId])
 
   async function attach(body: McpAttachRequest, key: string) {
     const signal = lifetime.current?.signal
@@ -94,7 +97,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
     }
   }
 
-  const current = listing?.serverId === serverId ? listing : null
+  const current = listing?.serverId === shownId ? listing : null
   const busy = attaching !== null
   const empty = current !== null && !current.loading && current.error === null && current.resources.length === 0 && current.templates.length === 0
     && current.nextCursor === null
@@ -103,7 +106,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
     footer={<button disabled={busy} onClick={onClose} type="button">Cancel</button>}>
     {servers.length > 1 && <div className="mcp-field mcp-resource-server">
       <label htmlFor={`${id}-server`}>Server</label>
-      <select disabled={busy} id={`${id}-server`} value={serverId} onChange={event => setServerId(event.target.value)}>
+      <select disabled={busy} id={`${id}-server`} value={shownId} onChange={event => setServerId(event.target.value)}>
         {servers.map(item => <option key={item.serverId} value={item.serverId}>{item.name}</option>)}
       </select>
     </div>}
@@ -112,7 +115,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
     {attaching !== null && <p className="muted" role="status">Attaching…</p>}
     {current?.error && <p className="error" role="alert">{current.error}{' '}
       {current.resources.length === 0 && current.templates.length === 0 && current.nextCursor === null
-        && <button className="link-button" onClick={() => void load(serverId, null)} type="button">Retry</button>}</p>}
+        && <button className="link-button" onClick={() => void load(shownId, null)} type="button">Retry</button>}</p>}
     {current?.loading && current.resources.length === 0 && current.templates.length === 0 && <p className="muted" role="status">Loading resources…</p>}
     {empty && <p className="muted">{server.name} lists no resources or resource templates.</p>}
     {current && current.resources.length > 0 && <section aria-labelledby={`${id}-resources`} className="mcp-resource-section">
@@ -152,7 +155,7 @@ export function McpResourcePicker({ conversationId, servers, request = api, onAt
       </ul>
     </section>}
     {current?.nextCursor && <div className="settings-actions">
-      <button disabled={current.loading || busy} onClick={() => void load(serverId, current.nextCursor)} type="button">
+      <button disabled={current.loading || busy} onClick={() => void load(shownId, current.nextCursor)} type="button">
         {current.loading ? 'Loading…' : 'Load more'}</button>
     </div>}
   </Dialog>

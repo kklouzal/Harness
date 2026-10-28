@@ -391,14 +391,19 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
     public async Task LongFileListsStayWithinTheCommandLineBound()
     {
         Publish("fake", Check("lint", "files", ["files", "${files}"]));
-        // 2,000 files of 80-character paths: about 170 KiB of arguments, above the kernel's 128 KiB per argv string.
-        var paths = Enumerable.Range(0, 2_000).Select(index => $"src/a-directory-with-a-descriptive-name/a-file-with-a-long-descriptive-name-{index:D4}.fake").ToArray();
+        // 1,500 files of about 770-character paths: about 1.1 MiB of arguments, above the 1 MiB argv bound
+        // (LanguageProcess.MaximumCommandBytes, half of ARG_MAX), with fewer files than the per-check item bound.
+        var directory = string.Join('/', new string('d', 250), new string('e', 250), new string('f', 250));
+        var paths = Enumerable.Range(0, 1_500).Select(index => $"src/{directory}/file-{index:D4}.fake").ToArray();
         foreach (var path in paths) Write(path);
         var result = await RunOneAsync("fake");
         Assert.Equal(("ok", true), (result.Status, result.Truncated));
-        Assert.InRange(result.AnalyzedFiles!.Value, 1_000, 1_999);
+        Assert.InRange(result.AnalyzedFiles!.Value, 500, 1_499);
         Assert.Equal(result.AnalyzedFiles, result.Totals.Warning);
-        Assert.Equal(paths.Take(result.AnalyzedFiles!.Value), result.Items.Select(item => item.Path).Order(StringComparer.Ordinal));
+        // Above the 1 MiB argv bound the findings outgrow the reply budget (MaximumReplyBytes, tested on its own),
+        // so the reply keeps a path-ordered prefix of them; the totals still count every analyzed file.
+        Assert.NotEmpty(result.Items);
+        Assert.Equal(paths.Take(result.Items.Count), result.Items.Select(item => item.Path).Order(StringComparer.Ordinal));
         Assert.Contains($"Only the first {result.AnalyzedFiles} files (in path order) were checked", result.Message);
 
         // Changed files that do not fit one command line become a whole-root run (it replaces every result).

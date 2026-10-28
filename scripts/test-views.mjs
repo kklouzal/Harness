@@ -32,7 +32,14 @@ import { RulesSettings } from '/src/RulesSettings.tsx'
 import { CommandTemplateSettings } from '/src/CommandTemplateSettings.tsx'
 import { ConversationCompactionBubble, ToolGroupBubble, UserQuestionCard } from '/src/AppPrimitives.tsx'
 import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
+import { McpResourcePicker } from '/src/McpResourcePicker.tsx'
 const fixture = window.viewFixture
+function ResourcePicker() {
+  // The conversation's server list can change while the picker is open (a /mcp reply re-reads it).
+  const [servers, setServers] = useState(fixture.servers)
+  window.dropFirstServer = () => setServers((current) => current.slice(1))
+  return h(McpResourcePicker, { conversationId: fixture.conversationId, servers, onAttached() {}, onClose() {} })
+}
 function Wiki() {
   const [selected, setSelected] = useState(fixture.selected)
   return h('div', null,
@@ -63,6 +70,7 @@ const views = {
   'language-packs': () => h(LanguagePackSettings),
   rules: () => h(RulesSettings, { agents: fixture.agents }),
   'command-templates': () => h(CommandTemplateSettings),
+  'mcp-resource-picker': () => h(ResourcePicker),
   question: () => h('div', { className: 'messages' }, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
     h(MaintenanceFailureNotices, { failures: fixture.failures }),
     fixture.compactions.map((compaction) => h(ConversationCompactionBubble, { key: compaction.id, compaction })),
@@ -577,12 +585,13 @@ try {
     if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
     if (rapidBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
       participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
-    if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
+    const rapidEdited = rapidBindings.find((binding) => request.path === `/api/channel-bindings/${binding.id}`)
+    if ((rapidEdited && request.method === 'PUT')
         || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
       const body = raw.postDataJSON()
       rapidSaves.push(body)
-      const id = request.method === 'POST' ? `rapid-binding-${rapidSaves.length}` : bindingId
-      const saved = { ...rapidBinding, ...body, id, selectedModel: body.model, nativeScopeId: body.nativeScopeId,
+      const id = request.method === 'POST' ? `rapid-binding-${rapidSaves.length}` : rapidEdited.id
+      const saved = { ...(rapidEdited ?? rapidBinding), ...body, id, selectedModel: body.model, nativeScopeId: body.nativeScopeId,
         revision: (body.expectedRevision ?? 0) + 1,
         allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: `allowed-${index}`, createdAt: stamp, updatedAt: stamp })) }
       const index = rapidBindings.findIndex((binding) => binding.id === id)
@@ -654,6 +663,119 @@ try {
       assert.equal(rapidSaves.at(-1).voiceCoalescing, true)
       assert.equal(rapidSaves.at(-1).channelMode, 'voice')
       assert.equal(rapidSaves.at(-1).expectedRevision, null)
+    })
+    await check('discovered topology: a typed channel ID leaves the option to the server, a discovered voice edit submits it', async () => {
+      // The adapter, not the draft, decides the format: an explicit false would turn the option off for a typed
+      // voice channel ID although the user never saw it (the server's default is on for a binding that is or becomes voice).
+      multiUserPlugin.bindingPresentation.discoverTopology = true
+      await page.reload()
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      await page.getByLabel('Display name', { exact: true }).fill('Typed room')
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('group')
+      assert.equal(await option.count(), 0)
+      await page.getByLabel('Server ID', { exact: true }).fill('server-1')
+      await page.getByLabel('Channel ID', { exact: true }).fill('typed-voice')
+      await page.getByLabel('Allowed users', { exact: true }).fill('speaker')
+      await page.getByRole('button', { name: 'Create binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+      const typed = rapidSaves.at(-1)
+      assert.equal(typed.nativeConversationId, 'typed-voice')
+      assert.equal(Object.hasOwn(typed, 'channelMode'), false)
+      assert.equal(Object.hasOwn(typed, 'voiceCoalescing'), false)
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^New rapid room/ }).click()
+      await page.getByRole('button', { name: 'Edit New rapid room', exact: true }).click()
+      assert.equal(await option.isChecked(), true)
+      await option.uncheck()
+      await save()
+      assert.equal(rapidSaves.at(-1).voiceCoalescing, false)
+      assert.equal(Object.hasOwn(rapidSaves.at(-1), 'channelMode'), false)
+    })
+    await check('discovered topology: retyping a voice binding\'s channel ID leaves its voice-only options to the server', async () => {
+      // The typed channel may be a text channel, which refuses voice options; the server keeps or defaults them.
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^New rapid room/ }).click()
+      await page.getByRole('button', { name: 'Edit New rapid room', exact: true }).click()
+      await page.getByLabel('Channel ID', { exact: true }).fill('typed-text')
+      await save()
+      const retyped = rapidSaves.at(-1)
+      assert.equal(retyped.nativeConversationId, 'typed-text')
+      assert.equal(Object.hasOwn(retyped, 'voiceCoalescing'), false)
+      assert.equal(Object.hasOwn(retyped, 'requireAgentName'), false)
+      assert.equal(Object.hasOwn(retyped, 'channelMode'), false)
+      assert.equal(retyped.projectId, null)
+    })
+  })
+
+  // Switching away from an edited binding draft asks first (Discard unsaved changes?); a clean one switches at once.
+  const draftBindings = [{ ...voiceBinding, displayName: 'Existing room' }]
+  await scenario('Binding draft discard confirmation', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
+    if (request.path === '/api/channel-plugins') return { json: [multiUserPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
+    if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3), account(accountB, 'Secondary', 'authenticated', true, 1)] }
+    if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: draftBindings }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    const runtime = /^\/api\/channel-accounts\/([^/]+)\/runtime$/.exec(request.path)
+    if (runtime) return { json: { accountId: runtime[1], status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
+      connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
+      indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    const authentication = /^\/api\/channel-accounts\/([^/]+)\/authentication$/.exec(request.path)
+    if (authentication) return { json: { accountId: authentication[1], authenticated: true, state: 'authenticated', displayName: null, enabled: true,
+      revision: authentication[1] === accountA ? 3 : 1 } }
+    if (request.path === `/api/channel-bindings/${bindingId}/voice`) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
+    return null
+  }, async ({ page, check }) => {
+    const prompt = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+    const surface = (name) => page.getByRole('navigation', { name: 'Fixture channel surface' }).getByRole('button', { name, exact: true }).click()
+    const accountCard = (name) => page.getByRole('complementary', { name: 'Channel accounts' }).getByRole('button', { name: new RegExp(`^${name}`) })
+    const displayName = page.getByLabel('Display name', { exact: true })
+    await check('a clean binding editor switches account without asking', async () => {
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      await displayName.waitFor()
+      await surface('Channel account settings')
+      await accountCard('Secondary').click()
+      assert.equal(await prompt.count(), 0)
+      assert.equal(await accountCard('Secondary').getAttribute('aria-current'), 'true')
+    })
+    await check('an edited binding draft asks; Keep editing keeps the account and the draft', async () => {
+      await surface('Channel bindings')
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      // Returning to the bindings surface follows the selected binding's account (Primary).
+      assert.equal(await page.getByLabel('Channel account', { exact: true }).inputValue(), accountA)
+      await displayName.fill('Draft room')
+      await surface('Channel account settings')
+      await accountCard('Secondary').click()
+      await prompt.waitFor()
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Keep editing')
+      await prompt.getByRole('button', { name: 'Keep editing', exact: true }).click()
+      await prompt.waitFor({ state: 'detached' })
+      assert.equal(await accountCard('Primary').getAttribute('aria-current'), 'true')
+      await surface('Channel bindings')
+      assert.equal(await displayName.inputValue(), 'Draft room')
+      assert.equal(await page.getByLabel('Channel account', { exact: true }).inputValue(), accountA)
+      // Selecting a binding row and choosing another account in the form ask the same way.
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Existing room/ }).click()
+      await prompt.waitFor()
+      await prompt.getByRole('button', { name: 'Keep editing', exact: true }).click()
+      await prompt.waitFor({ state: 'detached' })
+      await page.getByLabel('Channel account', { exact: true }).selectOption(accountB)
+      await prompt.waitFor()
+      await page.keyboard.press('Escape')
+      await prompt.waitFor({ state: 'detached' })
+      assert.equal(await page.getByLabel('Channel account', { exact: true }).inputValue(), accountA)
+      assert.equal(await displayName.inputValue(), 'Draft room')
+      assert.equal(await page.locator('#channel-binding-panel').isVisible(), true)
+    })
+    await check('Discard switches the account and drops the draft', async () => {
+      await surface('Channel account settings')
+      await accountCard('Secondary').click()
+      await prompt.getByRole('button', { name: 'Discard', exact: true }).click()
+      await prompt.waitFor({ state: 'detached' })
+      assert.equal(await accountCard('Secondary').getAttribute('aria-current'), 'true')
+      await surface('Channel bindings')
+      assert.equal(await page.locator('#channel-binding-panel').isVisible(), false)
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      assert.equal(await prompt.count(), 0)
+      assert.equal(await displayName.inputValue(), '')
     })
   })
 
@@ -1004,13 +1126,18 @@ try {
     posted: [],
   }
   const ruleList = () => ({ rules: rulesState.rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
+  let holdRules = false, releaseRules = () => {}
   await scenario('Rules settings', 'rules', { agents: [{ id: agentId, name: 'Fixture agent' }] }, (request, raw) => {
-    if (request.path === '/api/rules' && request.method === 'GET') return { json: ruleList() }
+    if (request.path === '/api/rules' && request.method === 'GET') {
+      if (!holdRules) return { json: ruleList() }
+      holdRules = false
+      return new Promise(resolve => { releaseRules = () => resolve({ json: ruleList() }) })
+    }
     if (request.path === '/api/rules' && request.method === 'POST') {
       const body = raw.postDataJSON()
       rulesState.posted.push(body)
       if (body.pattern === 'git [push') return { status: 400, json: { error: "Token 'git [push' has an unterminated or empty [...] class." } }
-      const created = { ...ruleBase, id: '30000000-0000-4000-8000-000000000003', ...body, position: 2 }
+      const created = { ...ruleBase, id: `30000000-0000-4000-8000-00000000000${rulesState.rules.length + 1}`, ...body, position: 2 }
       rulesState.rules = [...rulesState.rules, created]
       return { status: 201, json: created }
     }
@@ -1051,6 +1178,25 @@ try {
       assert.deepEqual(rulesState.posted.at(-1), { scope: 'global', agentId: null, projectId: null, kind: 'shell', effect: 'deny', access: null,
         pattern: 'git push *', note: 'Ask before pushing.', enabled: true })
     })
+    await check('an MCP tool pattern can be entered as a tool rule', async () => {
+      await page.getByRole('button', { name: 'Add rule', exact: true }).first().click()
+      const editor = page.locator('form').filter({ hasText: 'New rule' })
+      await editor.getByLabel('Kind').selectOption('tool')
+      assert.deepEqual(await editor.locator('#rule-known-tools option').evaluateAll(options => options.map(option => option.value)), ['exec', 'file_read'])
+      await editor.getByLabel('Tool', { exact: true }).fill('github__*')
+      await editor.getByRole('button', { name: 'Add rule', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: "Rule 'github__*' added." }).waitFor()
+      assert.deepEqual(rulesState.posted.at(-1), { scope: 'global', agentId: null, projectId: null, kind: 'tool', effect: 'deny', access: null,
+        pattern: 'github__*', note: '', enabled: true })
+    })
+    await check('reloading the rules is announced as loading, not saving', async () => {
+      holdRules = true
+      await page.getByRole('button', { name: 'Reload rules', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Loading rules…' }).waitFor()
+      assert.equal(await page.getByText('Saving rules…').count(), 0)
+      releaseRules()
+      await page.getByRole('button', { name: 'Reload rules', exact: true }).and(page.locator(':enabled')).waitFor()
+    })
     await check('disabling sends the current revision and shows the rule as disabled', async () => {
       const card = page.locator('.deny-rule').filter({ hasText: 'Vault copies only.' })
       await card.getByRole('button', { name: 'Disable', exact: true }).click()
@@ -1066,6 +1212,37 @@ try {
       await result.getByText('git push -f', { exact: true }).first().waitFor()
       assert.match(await result.textContent(), /Commands that would run/)
       assert.match(await result.textContent(), /release\.sh/)
+    })
+  })
+
+  // The composer's MCP resource picker: the shown listing, the server selector and Attach stay on one server.
+  const conversationId = '50000000-0000-4000-8000-000000000001'
+  const mcpServer = (serverId, name) => ({ serverId, name, status: 'connected', lastError: null, enabled: true,
+    capabilities: { prompts: false, resources: true, completions: false }, offerPrompts: false, tools: [] })
+  const serverA = '50000000-0000-4000-8000-00000000000a', serverB = '50000000-0000-4000-8000-00000000000b'
+  const attachBodies = []
+  await scenario('MCP resource picker', 'mcp-resource-picker', { conversationId, servers: [mcpServer(serverA, 'alpha'), mcpServer(serverB, 'beta')] }, (request, raw) => {
+    if (request.path === `/api/conversations/${conversationId}/mcp/resources`) {
+      const serverId = new URLSearchParams(request.search).get('serverId')
+      const name = serverId === serverA ? 'alpha' : 'beta'
+      return { json: { serverId, resources: [{ uri: `${name}://doc`, name: `${name} doc`, title: null, description: null, mimeType: null, size: null }],
+        templates: [], nextCursor: null } }
+    }
+    if (request.path === `/api/conversations/${conversationId}/mcp/resources/attach`) {
+      attachBodies.push(raw.postDataJSON())
+      return { status: 422, json: { error: 'The resource is empty; nothing was attached.' } }
+    }
+    return null
+  }, async ({ page, check }) => {
+    await check('a chosen server that leaves the list never pairs its resources with another server', async () => {
+      const dialog = page.getByRole('dialog', { name: 'Attach MCP resource' })
+      await dialog.getByText('alpha://doc', { exact: true }).waitFor()
+      await page.evaluate(() => window.dropFirstServer())
+      await dialog.getByText('beta://doc', { exact: true }).waitFor()
+      assert.equal(await dialog.getByText('alpha://doc', { exact: true }).count(), 0)
+      await dialog.getByRole('button', { name: 'Attach beta doc', exact: true }).click()
+      await dialog.getByRole('alert').filter({ hasText: 'nothing was attached' }).waitFor()
+      assert.deepEqual(attachBodies, [{ serverId: serverB, uri: 'beta://doc' }])
     })
   })
 

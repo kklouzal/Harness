@@ -178,7 +178,7 @@ public sealed class ProviderSelectedModelEndpointTests
         null, "configured-model", TimeSpan.FromSeconds(60), true, 0);
 
     private sealed class CatalogFactory(ProviderConfig provider, SelectedModelPlugin plugin)
-        : WebApplicationFactory<Program>
+        : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder) => builder.ConfigureServices(services =>
         {

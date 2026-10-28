@@ -30,6 +30,37 @@ public sealed class ClaudeCodeAuthenticationTests
         });
     }
 
+    // A burst of runs each checks the native account. Callers that arrive while a read
+    // is in flight share it instead of queueing one native read each behind the gate.
+    [Fact]
+    public async Task ConcurrentStatusReadsShareTheReadInFlight()
+    {
+        using var fixture = new Fixture { Authenticated = true };
+        ScriptedProcess? held = null;
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        fixture.FactoryOverride = start =>
+        {
+            var command = string.Join(' ', start.ArgumentList);
+            if (command == "--version") return ScriptedProcess.Completed(ClaudeCodeSettings.DefaultRequiredVersion + "\n", 0);
+            held = new ScriptedProcess("{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"email\":\"synthetic@example.test\",\"subscriptionType\":\"max\"}");
+            started.TrySetResult();
+            return held;
+        };
+        await using var service = fixture.Service();
+        var first = service.ReadAuthenticationAsync();
+        await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var joined = Enumerable.Range(0, 7).Select(_ => service.ReadAuthenticationAsync()).ToArray();
+        held!.Finish(0);
+        foreach (var status in await Task.WhenAll([first, .. joined]))
+            Assert.True(status.Authenticated);
+        Assert.Equal(["--version", "auth status"], fixture.Commands);
+
+        // A later read is a fresh native read, not a cached answer.
+        fixture.FactoryOverride = null;
+        Assert.True((await service.ReadAuthenticationAsync()).Authenticated);
+        Assert.Equal(4, fixture.Commands.Count);
+    }
+
     [Theory]
     [InlineData("{}", 1)]
     [InlineData("{\"loggedIn\":false,\"authMethod\":\"none\"}", 0)]

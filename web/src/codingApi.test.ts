@@ -82,6 +82,11 @@ test('project create bodies validate the source and branch', () => {
   assert.equal(projectCreateBody({ ...draft, defaultAgentId: '' }).defaultAgentId, null)
   assert.throws(() => projectCreateBody({ ...draft, name: ' ' }), /project name/)
   assert.throws(() => projectCreateBody({ ...draft, defaultBranch: 'feature/x' }), /simple branch/)
+  // CodingSchema.IsValidDefaultBranch, as for a rename: no *.lock, no "..", not HEAD, at most 63 characters.
+  for (const defaultBranch of ['main.lock', 'a..b', 'HEAD', 'a'.repeat(64), '.main', 'main/'])
+    assert.throws(() => projectCreateBody({ ...draft, defaultBranch }), /simple branch/, defaultBranch)
+  for (const defaultBranch of ['trunk', 'release-1.2_x', 'HEADS', 'a.lockfile', 'a'.repeat(63)])
+    assert.equal(projectCreateBody({ ...draft, defaultBranch }).defaultBranch, defaultBranch)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importPath: 'a/../b' }), /relative path/)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importAgentId: '' }), /agent/)
   assert.equal(projectCreateBody({ ...draft, addDefaultIgnores: true }).addDefaultIgnores, true)
@@ -343,6 +348,21 @@ test('upstream request bodies send the token only on replace', () => {
   assert.throws(() => upstreamRequestBody({ ...draft, branchPrefix: 'harness' }, 2), /prefix/)
   assert.equal(upstreamRequestBody({ ...draft, url: 'https://github.com/a-b/c.git', fetchIntervalSeconds: null }, null).fetchIntervalSeconds, null)
   assert.equal(decodeUpstreamSync({ status: 'diverged', upstreamCommit: sha('a'), localCommit: sha('b'), message: 'Local main has commits.' }).status, 'diverged')
+})
+
+test('with no saved token the token is optional: a blank one keeps none', () => {
+  // The form offers only "Token" then; the server fetches a public repository anonymously (action keep, no token).
+  const draft = { ...upstreamDraft(decodeUpstream(upstream({ credentialConfigured: false, credentialUsable: false, credentialUpdatedAt: null }), id(1))),
+    url: 'https://github.com/kklouzal/Harness' }
+  assert.equal(draft.credentialAction, 'replace')
+  const anonymous = upstreamRequestBody(draft, 2, false)
+  assert.equal(anonymous.credentialAction, 'keep')
+  assert.equal('token' in anonymous, false)
+  const pasted = upstreamRequestBody({ ...draft, token: ' github_pat_y ' }, 2, false)
+  assert.equal(pasted.credentialAction, 'replace')
+  assert.equal(pasted.token, 'github_pat_y')
+  // A saved token is replaced only by a pasted one.
+  assert.throws(() => upstreamRequestBody(draft, 2, true), /token/)
 })
 
 const pullRequest = (overrides: Record<string, unknown> = {}) => ({

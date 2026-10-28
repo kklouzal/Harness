@@ -15,6 +15,14 @@ internal sealed record ProjectStorageSettings(
     /// </summary>
     internal IReadOnlyList<System.Net.IPNetwork> DeniedNetworks { get; init; } = RemoteStorageAddressPolicy.DefaultDeniedNetworks;
 
+    /// <summary>
+    /// <c>ProjectStorage:NodeAddresses</c>: cluster node IP addresses no share may use. The server
+    /// runs in a Pod, so it cannot see the node's own addresses; it checks only this configured list
+    /// for an early field error. The helper (host networking) additionally derives the node's own
+    /// addresses from its interfaces and is authoritative.
+    /// </summary>
+    internal IReadOnlySet<System.Net.IPAddress> NodeAddresses { get; init; } = new HashSet<System.Net.IPAddress>();
+
     internal const int DefaultProbeIntervalSeconds = 10;
     internal const int DefaultStallAbortSeconds = 30;
 
@@ -29,7 +37,9 @@ internal sealed record ProjectStorageSettings(
             TimeSpan.FromSeconds(Seconds(configuration, "ProjectStorage:StallAbortSeconds", DefaultStallAbortSeconds, 10, 600)))
         {
             DeniedNetworks = RemoteStorageAddressPolicy.ParseNetworks(configuration["ProjectStorage:DeniedNetworks"],
-                "ProjectStorage:DeniedNetworks")
+                "ProjectStorage:DeniedNetworks"),
+            NodeAddresses = RemoteStorageAddressPolicy.ParseAddresses(configuration["ProjectStorage:NodeAddresses"],
+                "ProjectStorage:NodeAddresses")
         };
     }
 
@@ -132,6 +142,9 @@ internal sealed class ProjectStorage(
 
     /// <summary>The configured address deny list, for field validation before a project is created.</summary>
     internal IReadOnlyList<System.Net.IPNetwork> DeniedNetworks => settings.DeniedNetworks;
+
+    /// <summary>The configured cluster-node addresses, for field validation before a project is created.</summary>
+    internal IReadOnlySet<System.Net.IPAddress> NodeAddresses => settings.NodeAddresses;
 
     /// <summary><see cref="IProjectTreeGate"/>: local projects pass; remote ones must be online.</summary>
     public async Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken)
@@ -350,7 +363,7 @@ internal sealed class ProjectStorage(
     {
         var kind = RemoteStorageValidation.ParseKind(storage.Kind);
         var credential = kind == RemoteStorageKind.Smb ? await credentials.ReadAsync(projectId, cancellationToken) : null;
-        var validated = RemoteStorageValidation.Validate(storage, credential, settings.DeniedNetworks);
+        var validated = RemoteStorageValidation.Validate(storage, credential, settings.DeniedNetworks, settings.NodeAddresses);
         var current = Volatile.Read(ref entry.Status);
         if (current.IsOnline && entry.MountedIdentity == validated.Identity && Fresh(current)) return current;
         StorageMountStatus mounted;

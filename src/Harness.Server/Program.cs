@@ -28,8 +28,8 @@ builder.Services.AddSingleton<RuntimeRecoveryReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
-// The coding-projects store replaces this source; until then every
-// conversation executes in its agent workspace.
+// The coding store is the execution-root source: a conversation with a coding row runs in its
+// worktree, every other conversation in its agent workspace.
 builder.Services.AddSingleton(sp => new CodingStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<ICodingRootSource>(sp => sp.GetRequiredService<CodingStore>());
 builder.Services.AddSingleton<IPendingConversationRewindSource>(sp => sp.GetRequiredService<CodingStore>());
@@ -284,7 +284,7 @@ builder.Services.AddSingleton<ProjectDiagnosticsScheduler>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<ProjectDiagnosticsScheduler>());
 builder.Services.AddSingleton<ProjectDiagnosticsService>();
 builder.Services.AddHostedService<ExecJobWorker>();
-// GitHub upstream and pull requests. The projects module replaces the directory default.
+// GitHub upstream and pull requests; the coding store is the upstream's project directory.
 builder.Services.AddSingleton<IUpstreamProjectDirectory, CodingUpstreamDirectory>();
 builder.Services.AddSingleton(UpstreamEndpoints.GitHub);
 builder.Services.AddSingleton<CredentialProtector>();
@@ -328,6 +328,10 @@ app.Use((context, next) =>
         }, context.Response);
     return next(context);
 });
+// Every request except the probes must carry the web proxy's key (ApiProxyKeyGate.cs);
+// startup fails when the key is not configured.
+app.Use(ApiProxyKeyGate.FromConfiguration(app.Configuration,
+    app.Services.GetRequiredService<ILogger<ApiProxyKeyGate>>()).InvokeAsync);
 app.UseApiErrors();
 
 app.MapGet("/api/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current }));

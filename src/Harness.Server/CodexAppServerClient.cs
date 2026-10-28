@@ -11,8 +11,6 @@ internal sealed record CodexNativeAuthenticationDiagnostic(
 
 internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory processFactory)
 {
-    private readonly object _creationGate = new();
-    private CodexAppServerConnection? _failedConnection;
     internal static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
     // Visual tool data has a separate encoded-frame allowance. The attachment
     // file ceiling does not imply every raw file fits its Base64/frame envelope.
@@ -23,60 +21,13 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
     internal const int MaxStderrBytes = 8_192;
     internal const int MaxErrorLength = 1_000;
 
-    internal async Task<CodexAppServerConnection> ConnectAsync(
-        CodexAppServerLaunchOptions options,
-        CodexAppServerProtocol.ClientInfo clientInfo,
-        TimeSpan? initializeTimeout = null,
-        CancellationToken cancellationToken = default,
-        CodexAppServerProtocol.InitializeCapabilities? capabilities = null)
-    {
-        ArgumentNullException.ThrowIfNull(options);
-        ValidateClientInfo(clientInfo);
-        if (initializeTimeout is { } timeout && timeout <= TimeSpan.Zero)
-            throw new ArgumentOutOfRangeException(nameof(initializeTimeout));
-
-        var connection = CreateConnection(options);
-        try
-        {
-            await InitializeConnectionAsync(connection, clientInfo, initializeTimeout, cancellationToken, capabilities);
-            return connection;
-        }
-        catch (Exception primary)
-        {
-            Exception? cleanup = null;
-            try { await connection.DisposeAsync(); }
-            catch (Exception failure) { cleanup = failure; }
-            if (!connection.IsRetirementComplete)
-            {
-                lock (_creationGate) _failedConnection ??= connection;
-                throw new CodexAppServerProcessStartupException(
-                    "Codex initialization failed; its native process remains owned until qualified retirement.",
-                    cleanup is null ? primary : new AggregateException(primary, cleanup),
-                    connection.RetirementCompletion, connection);
-            }
-            if (cleanup is not null)
-                throw new CodexAppServerProtocolException("Codex initialization and cleanup failed.",
-                    new AggregateException(primary, cleanup));
-            throw;
-        }
-    }
-
+    // The connection host owns startup, initialization and quarantine of a failed
+    // start (CodexAppServerConnectionHost.AcquireAsync).
     internal CodexAppServerConnection CreateConnection(
         CodexAppServerLaunchOptions options, bool protectCredentialWriter = false)
     {
         ArgumentNullException.ThrowIfNull(options);
-        lock (_creationGate)
-        {
-            if (_failedConnection is { } failed)
-            {
-                if (!failed.IsRetirementComplete)
-                    throw new CodexAppServerProcessStartupException(
-                        "Codex earlier initialization remains quarantined; replacement is blocked.",
-                        retirement: failed.RetirementCompletion, ownership: failed);
-                _failedConnection = null;
-            }
-            return new CodexAppServerConnection(processFactory.Start(options), protectCredentialWriter);
-        }
+        return new CodexAppServerConnection(processFactory.Start(options), protectCredentialWriter);
     }
 
     internal static async Task InitializeConnectionAsync(
@@ -137,7 +88,12 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     };
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(2);
     private const int ObserverQueueCapacity = 64;
-    internal const int ServerRequestQueueCapacity = 64;
+    // Refusals of requests no turn collects are written asynchronously; a native that
+    // floods them faster than stdin accepts them fails the connection instead.
+    internal const int MaxPendingRefusals = 64;
+    internal const long UncollectedRequestErrorCode = -32600;
+    internal const string UncollectedRequestError =
+        "No active Harness turn owns this Codex request; it was not executed.";
 
     private readonly ICodexAppServerProcess _process;
     private readonly bool _nativeCredentialWritersPossible;
@@ -160,14 +116,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             FullMode = BoundedChannelFullMode.Wait,
             AllowSynchronousContinuations = false
         });
-    private readonly Channel<SequencedServerRequest> _serverRequests = Channel.CreateBounded<SequencedServerRequest>(
-        new BoundedChannelOptions(ServerRequestQueueCapacity)
-        {
-            SingleReader = false,
-            SingleWriter = true,
-            FullMode = BoundedChannelFullMode.Wait,
-            AllowSynchronousContinuations = false
-        });
+    private int _pendingRefusals;
     private readonly Task _stdoutTask;
     private readonly Task _stderrTask;
     private readonly Task _exitTask;
@@ -207,9 +156,15 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     }
 
     internal event Action<CodexAppServerNotification>? NotificationReceived;
-    internal event Action<CodexAppServerRequest>? RequestReceived;
     internal CodexAppServerProtocol.InitializeResponse? InitializeResponse { get; set; }
     internal bool HasExited => _process.HasExited;
+    // The transport failed (malformed frame, overflow, interrupted write). A
+    // credential-protected native process survives that failure, but this
+    // connection can no longer carry requests and must be retired, not reused.
+    internal bool IsTerminal
+    {
+        get { lock (_stateLock) return _terminalFailure is not null; }
+    }
     internal int DroppedObserverMessageCount => Volatile.Read(ref _droppedObserverMessageCount);
 
     internal void ProtectCredentialWriter()
@@ -234,15 +189,6 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             _credentialWriterProtected = _nativeCredentialWritersPossible && !_credentialExitVerified;
     }
 
-    internal bool HasUnsettledCredentialWriter
-    {
-        get
-        {
-            lock (_stateLock)
-                return _credentialWriterProtected
-                    || _credentialRetirementTask is not null && !_credentialExitVerified;
-        }
-    }
 
     internal bool HasUnsettledProcessOwnership
     {
@@ -361,14 +307,6 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         if (inputFailure is not null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(inputFailure).Throw();
     }
-
-    internal async ValueTask<CodexAppServerRequest> ReadServerRequestAsync(
-        CancellationToken cancellationToken = default) =>
-        (await ReadSequencedServerRequestAsync(cancellationToken)).Value;
-
-    internal ValueTask<SequencedServerRequest> ReadSequencedServerRequestAsync(
-        CancellationToken cancellationToken = default) =>
-        _serverRequests.Reader.ReadAsync(cancellationToken);
 
     internal CodexAppServerNotificationCollector CollectProtocolNotifications(
         string? threadId = null)
@@ -715,7 +653,6 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         finally
         {
             _observerQueue.Writer.TryComplete();
-            _serverRequests.Writer.TryComplete();
         }
     }
 
@@ -765,20 +702,31 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                         ValidateAndCloneServerRequestId(idElement), method, parameters);
                     var sequenced = new SequencedServerRequest(
                         Interlocked.Increment(ref _inboundSequence), request);
-                    CodexAppServerNotificationCollector[] collectors;
+                    // Every server request is answered. A request goes to the turn that
+                    // owns its thread, or an unscoped one to the only active turn (which
+                    // fails closed on what it cannot execute); it is written under the
+                    // state lock, so a collector that stops cannot miss it (its queued
+                    // requests are refused on stop). A request no turn owns (for a finished
+                    // turn, or unscoped with no turn active) is refused. An unscoped request
+                    // while several turns are active cannot be attributed: the connection fails.
+                    var delivered = false;
+                    var overflow = false;
                     var ambiguousUnscopedRequest = false;
                     lock (_stateLock)
                     {
-                        collectors = _notificationCollectors
+                        var owners = _notificationCollectors
                             .Where(collector => collector.AcceptsRequest(parameters)).ToArray();
-                        if (collectors.Length == 0 && !HasThreadScope(parameters))
+                        if (owners.Length == 0 && !HasThreadScope(parameters))
                         {
                             var activeTurns = _notificationCollectors
                                 .Where(collector => collector.ThreadId is not null).ToArray();
-                            if (activeTurns.Length == 1)
-                                collectors = activeTurns;
-                            else if (activeTurns.Length > 1)
-                                ambiguousUnscopedRequest = true;
+                            if (activeTurns.Length == 1) owners = activeTurns;
+                            else if (activeTurns.Length > 1) ambiguousUnscopedRequest = true;
+                        }
+                        foreach (var collector in owners)
+                        {
+                            delivered = true;
+                            if (!collector.TryWrite(sequenced)) { overflow = true; break; }
                         }
                     }
                     if (ambiguousUnscopedRequest)
@@ -787,22 +735,14 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                             "Codex app-server sent an unscoped server request while multiple turns were active."));
                         return;
                     }
-                    if (collectors.Length == 0 && !_serverRequests.Writer.TryWrite(sequenced))
+                    if (overflow)
                     {
                         FailConnection(ConnectionFailure(
-                            $"Codex app-server server-request queue exceeded its {ServerRequestQueueCapacity}-message capacity."));
+                            $"Codex app-server scoped request queue exceeded its {CodexAppServerNotificationCollector.Capacity}-message capacity."));
                         return;
                     }
-                    foreach (var collector in collectors)
-                    {
-                        if (!collector.TryWrite(sequenced))
-                        {
-                            FailConnection(ConnectionFailure(
-                                $"Codex app-server scoped request queue exceeded its {CodexAppServerNotificationCollector.Capacity}-message capacity."));
-                            return;
-                        }
-                    }
-                    inbound = new RequestMessage(request);
+                    if (!delivered) RefuseUncollected(request);
+                    return;
                 }
                 else
                 {
@@ -855,15 +795,8 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         {
             await foreach (var inbound in _observerQueue.Reader.ReadAllAsync(_lifetimeToken))
             {
-                switch (inbound)
-                {
-                    case NotificationMessage notification:
-                        InvokeSafely(NotificationReceived, notification.Value);
-                        break;
-                    case RequestMessage request:
-                        InvokeSafely(RequestReceived, request.Value);
-                        break;
-                }
+                if (inbound is NotificationMessage notification)
+                    InvokeSafely(NotificationReceived, notification.Value);
             }
         }
         catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { }
@@ -1011,7 +944,6 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         try
         {
             _observerQueue.Writer.TryComplete(exception);
-            _serverRequests.Writer.TryComplete(exception);
             foreach (var collector in collectors) collector.Complete(exception);
             if (!protectWriter)
             {
@@ -1182,14 +1114,47 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
     internal void StopCollectingProtocolNotifications(CodexAppServerNotificationCollector collector)
     {
+        // Completed under the lock that Dispatch writes under: nothing reaches this
+        // collector afterwards, and requests it still holds are refused, not dropped.
         lock (_stateLock)
+        {
             _notificationCollectors.Remove(collector);
-        collector.Complete();
+            collector.Complete();
+        }
+        while (collector.TryReadRequest(out var queued)) RefuseUncollected(queued.Value);
+    }
+
+    // Answers a request that no turn will execute. Dispatch runs on the stdout reader
+    // and must not wait for stdin, so the error response is written asynchronously; the
+    // write is a tracked write call, so disposal joins it. Without a transport (terminal
+    // connection) there is nobody left to answer and the native sees the connection end.
+    internal void RefuseUncollected(CodexAppServerRequest request)
+    {
+        if (Interlocked.Increment(ref _pendingRefusals) > MaxPendingRefusals)
+        {
+            Interlocked.Decrement(ref _pendingRefusals);
+            FailConnection(ConnectionFailure(
+                $"Codex app-server sent more than {MaxPendingRefusals} unowned requests faster than they could be refused."));
+            return;
+        }
+        _ = RefuseAsync(request);
+    }
+
+    private async Task RefuseAsync(CodexAppServerRequest request)
+    {
+        try
+        {
+            await Task.Yield();
+            await RespondErrorAsync(request, UncollectedRequestErrorCode, UncollectedRequestError,
+                timeout: CodexAppServerClient.DefaultRequestTimeout);
+        }
+        catch (Exception) when (IsTerminal) { }
+        catch (Exception failure) { FailConnection(ConnectionFailure("Codex app-server request refusal could not be written.", failure)); }
+        finally { Interlocked.Decrement(ref _pendingRefusals); }
     }
 
     private abstract record InboundMessage;
     private sealed record NotificationMessage(CodexAppServerNotification Value) : InboundMessage;
-    private sealed record RequestMessage(CodexAppServerRequest Value) : InboundMessage;
     private sealed record ServerResultResponse(JsonElement Id, object? Result);
     private sealed record ServerError(long Code, string Message, object? Data);
     private sealed record ServerErrorResponse(JsonElement Id, ServerError Error);
@@ -1339,6 +1304,9 @@ internal sealed class CodexAppServerNotificationCollector : IDisposable
     internal ValueTask<SequencedServerRequest> ReadServerRequestAsync(
         CancellationToken cancellationToken) =>
         _requests.Reader.ReadAsync(cancellationToken);
+
+    internal bool TryReadRequest(out SequencedServerRequest request) =>
+        _requests.Reader.TryRead(out request!);
 
     internal bool HasReceivedAfter(long sequence) =>
         Volatile.Read(ref _lastSequence) > sequence;

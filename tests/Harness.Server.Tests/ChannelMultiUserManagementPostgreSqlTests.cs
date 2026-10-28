@@ -174,6 +174,26 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 await legacy.ExecuteNonQueryAsync();
             await DatabaseInitializer.InitializeAsync(configuration);
             await AssertMultiUserColumnsAsync(connection);
+            // A database from before usernames in labels: the 64-character bound widens once.
+            await using (var earlier = new NpgsqlCommand("""
+                ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_sender_label_check;
+                ALTER TABLE channel_inbound_events DROP COLUMN native_user_name;
+                ALTER TABLE channel_inbound_events ADD CONSTRAINT channel_inbound_events_sender_label_check
+                    CHECK (sender_label IS NULL OR char_length(sender_label) <= 64);
+                """, connection))
+                await earlier.ExecuteNonQueryAsync();
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await using (var definitions = new NpgsqlCommand("""
+                SELECT string_agg(pg_get_constraintdef(oid), ' | ' ORDER BY conname) FROM pg_constraint
+                WHERE conrelid='channel_inbound_events'::regclass
+                  AND conname IN ('channel_inbound_events_sender_label_check', 'channel_inbound_events_native_user_name_check')
+                """, connection))
+                Assert.Equal(
+                    "CHECK (((native_user_name IS NULL) OR ((char_length(native_user_name) >= 1) AND (char_length(native_user_name) <= 500))))"
+                    + " | CHECK (((sender_label IS NULL) OR (char_length(sender_label) <= 131)))",
+                    await definitions.ExecuteScalarAsync());
+            Assert.Equal(131, ChannelSenderLabel.MaximumLabelLength);
             Assert.False(await ReadStoredMultiUserAsync(connection, groupId));
             Assert.False(await ReadStoredMultiUserAsync(connection, directId));
             await using (var enable = new NpgsqlCommand(

@@ -3,7 +3,6 @@ import type { Agent, Conversation, ProviderStatus, RuntimeSettings } from './app
 import type { ErrorChannel, ErrorScope, RequestGuard } from './appState.ts'
 import type { ComposerSessionState } from './composerSession.ts'
 import type { QueuedTurn } from './composerQueue.ts'
-import type { PendingUserQuestion } from './notifications.ts'
 import type { PendingAttachmentWork, UnsentNavigationRequest } from './unsentWork.ts'
 import type { WorkspaceViewId } from './viewArchitecture.ts'
 
@@ -44,7 +43,8 @@ export type WorkspaceControls = Readonly<{
   setComposerDrafts: Dispatch<SetStateAction<Record<string, string>>>
   setQueuedTurnsByConversation: Dispatch<SetStateAction<Record<string, QueuedTurn[]>>>
   setComposerConversations: Dispatch<SetStateAction<ComposerSessionState['conversations']>>
-  setPendingQuestions: Dispatch<SetStateAction<PendingUserQuestion[]>>
+  /** Rereads the bounded attention page (after a dismissal the server also invalidates it). */
+  invalidateAttention: () => void
   setPendingAttachmentWork: Dispatch<SetStateAction<PendingAttachmentWork | null>>
   setProviderStatus: Dispatch<SetStateAction<ProviderStatus | null>>
   setRuntimeSettings: Dispatch<SetStateAction<RuntimeSettings | null>>

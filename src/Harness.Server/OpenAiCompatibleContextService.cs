@@ -30,7 +30,9 @@ internal sealed class OpenAiCompatibleContextService
     // within its text bound down to about 1.1 bytes per token. Summary admission
     // retains the smaller budget so it can select smaller chunks instead.
     internal const int MaxContextMeasurementResponseBytes = 4 * HarnessProviderLimits.MaxConversationContextContentBytes;
-    private static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
+    // Optional capability probes (runtime-system placement, props) are bounded
+    // well below a generation timeout; TensorFold's probe uses the same bound.
+    internal static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
     private const string VllmNativeCountingUnavailable =
         "This vLLM model uses native Harmony generation, which the generic tokenizer endpoint does not reproduce; exact prompt admission is unavailable.";
     private const string RuntimeProbeBaseInstruction =
@@ -106,7 +108,7 @@ internal sealed class OpenAiCompatibleContextService
             throw;
         }
         catch (Exception exception) when (
-            exception is HttpRequestException or JsonException or ResponseTooLargeException
+            exception is HttpRequestException or IOException or JsonException or ResponseTooLargeException
             || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
             throw new ProviderContextDiagnosticException(
@@ -491,7 +493,7 @@ internal sealed class OpenAiCompatibleContextService
             throw;
         }
         catch (Exception exception) when (
-            exception is HttpRequestException or TimeoutException or JsonException or OverflowException
+            exception is HttpRequestException or IOException or TimeoutException or JsonException or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             throw new ProviderContextDiagnosticException(
@@ -571,6 +573,7 @@ internal sealed class OpenAiCompatibleContextService
         }
         catch (Exception exception) when (
             exception is HttpRequestException
+                or IOException
                 or TimeoutException
                 or JsonException
                 or OverflowException
@@ -629,7 +632,7 @@ internal sealed class OpenAiCompatibleContextService
             throw;
         }
         catch (Exception exception) when (
-            exception is HttpRequestException or TimeoutException or JsonException or OverflowException
+            exception is HttpRequestException or IOException or TimeoutException or JsonException or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             throw new ProviderContextDiagnosticException(
@@ -788,7 +791,7 @@ internal sealed class OpenAiCompatibleContextService
         return false;
     }
 
-    private static TimeSpan MinimumTimeout(TimeSpan first, TimeSpan second) =>
+    internal static TimeSpan MinimumTimeout(TimeSpan first, TimeSpan second) =>
         first <= second ? first : second;
 
     private async Task<string> ApplyTemplateAsync(
@@ -1009,13 +1012,14 @@ internal sealed class OpenAiCompatibleContextService
         exception switch
         {
             OperationCanceledException or TimeoutException => $"{provider} {stage} timed out.",
-            HttpRequestException => $"{provider} {stage} failed during HTTP transport.",
+            HttpRequestException or IOException => $"{provider} {stage} failed during HTTP transport.",
             ProviderContextUnavailableException => $"{provider} {stage} failed: {exception.Message}",
             _ => $"{provider} {stage} returned invalid data."
         };
 
     private static bool IsProviderUnavailable(Exception exception, CancellationToken callerToken) =>
         exception is HttpRequestException
+            or IOException
             or TimeoutException
             or JsonException
             or ProviderContextUnavailableException

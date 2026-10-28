@@ -13,6 +13,7 @@
 | Key | Compose environment override | Meaning |
 | --- | --- | --- |
 | `ConnectionStrings:Postgres` | fixed to the Compose PostgreSQL service | PostgreSQL connection string |
+| `ApiAccess:ProxyKey` | `HARNESS_PROXY_KEY` (required; also given to the web container) | web proxy key: every API request except the health probes must carry it as `X-Harness-Proxy-Key`; required, 32–512 characters of `A-Z a-z 0-9 + / = _ -` ([Trust boundaries](architecture.md#trust-boundaries)) |
 | `TrustedLan:IdentityKey` | `HARNESS_TRUSTED_LAN_IDENTITY_KEY` | stable trusted-LAN identity key |
 | `TrustedLan:DisplayName` | `HARNESS_TRUSTED_LAN_DISPLAY_NAME` | current display name for that identity |
 | `RunWorker:MaxConcurrency` | `HARNESS_RUN_WORKER_MAX_CONCURRENCY` | concurrent conversation-run workers, integer 1–64 (default 4); the database still enforces one active run per conversation |
@@ -108,7 +109,23 @@ The sidecar accepts `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`, defaulti
 
 Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and required CLI identity (`codex-cli 0.164.0`) through the server image/configuration. The Cloak bridge uses `Channels:Cloak:StatePath`, `NodeExecutablePath`, and `BridgeScriptPath`. These settings are implementation paths, not model-visible credentials. The [Dockerfile](../src/Harness.Server/Dockerfile) and package lockfiles are authoritative for shipped tool versions.
 
-`HARNESS_PORT` controls the external web port; it is not a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `Codex:ExecutablePath` | `/usr/local/bin/codex` | absolute path of the native Codex CLI; its sibling `codex-code-mode-host` must start |
+| `Codex:HomePath` | `/var/lib/harness/codex` | absolute private Codex home; the effective `CODEX_HOME` must equal it exactly |
+| `Codex:RequiredVersion` | `codex-cli 0.164.0` | exact `--version` output the executable must report before the app-server starts |
+| `ClaudeCode:ExecutablePath` | `/usr/local/bin/claude` | absolute path of the native Claude Code CLI |
+| `ClaudeCode:HomePath` | `/var/lib/harness/claude` | absolute private Claude Code home |
+| `ClaudeCode:RequiredVersion` | `2.1.311 (Claude Code)` | must equal the release this build supports; any other value leaves the provider unavailable |
+| `Channels:Cloak:StatePath` | `/var/lib/harness/channels/cloak` | private per-account bot tokens, identities and keystores |
+| `Channels:Cloak:NodeExecutablePath` | `node` | Node runtime that runs the bridge |
+| `Channels:Cloak:BridgeScriptPath` | `CloakAdapter/bridge.mjs` beside the server | bridge entry point |
+| `Channels:Cloak:SupervisorExecutablePath` | `/usr/local/bin/harness-cloak-supervisor` | static supervisor that starts each bridge process |
+| `Channels:Cloak:MediaRootPath` | `/tmp/harness-cloak-voice` | volatile per-account voice media spool |
+| `Channels:Cloak:AuthenticationTimeoutSeconds` | `45` | deadline for verifying a submitted bot token, integer 5–300 |
+| `Channels:Activity:ProviderDelaySeconds` | `20` | how long a channel turn may wait on a silent provider before its activity indicator reports the delay, integer 5–300 |
+
+`HARNESS_PORT` controls the external web port and `HARNESS_BIND_ADDRESS` (default `127.0.0.1`) the host address it is published on; neither is a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
 
 ## Live voice context
 

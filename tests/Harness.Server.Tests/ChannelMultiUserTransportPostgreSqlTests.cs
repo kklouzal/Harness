@@ -66,6 +66,18 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT content FROM channel_inbound_events WHERE id=@id", named.Id));
             var namedRun = await CompleteAsync(named);
 
+            // A nickname that is not the sender's username carries the username, stored with the event.
+            var nicknamed = await AdmitAsync(Envelope("nicknamed", "allowed", "it's me") with
+            {
+                NativeUserDisplayName = "kyle",
+                NativeUserName = "bob"
+            });
+            Assert.Equal("[user: kyle (bob)]: it's me", await ScalarAsync<string>(connectionString, UserTurnSql, nicknamed.Id));
+            Assert.Equal("kyle (bob)", await SenderLabelAsync(connectionString, nicknamed.Id));
+            Assert.Equal("bob", await ScalarAsync<string>(connectionString,
+                "SELECT native_user_name FROM channel_inbound_events WHERE id=@id", nicknamed.Id));
+            await CompleteAsync(nicknamed);
+
             // The prefix comes before a native reply's quoted context, whose author is named by
             // the owner's allowed-user label when the channel sent no name for them.
             var reply = await AdmitAsync(Envelope("reply", "allowed", "sounds good") with
@@ -142,7 +154,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     await ScalarAsync<Guid>(connectionString, "SELECT run_id FROM channel_inbound_events WHERE id=@id", receipt.Id)));
                 Assert.Equal(content, await ScalarAsync<string>(connectionString, UserTurnSql, receipt.Id));
             }
-            Assert.Equal(7L, await ScalarAsync<long>(connectionString,
+            // Every admitted turn above, including the nickname turn, and no run from a replay.
+            Assert.Equal(8L, await ScalarAsync<long>(connectionString,
                 "SELECT count(*) FROM runs WHERE conversation_id=@id", conversation.Id));
         }
         finally

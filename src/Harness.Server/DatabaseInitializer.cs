@@ -4746,10 +4746,27 @@ internal sealed class DatabaseInitializer(
         -- steering and edits reuse it, so a later binding toggle never changes it.
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS sender_label text;
+        -- A label is a visible name, followed by the username when the two differ
+        -- (ChannelSenderLabel.MaximumLabelLength): the earlier 64-character bound is widened once.
         DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='channel_inbound_events'::regclass
+                  AND conname='channel_inbound_events_sender_label_check'
+                  AND pg_get_constraintdef(oid) LIKE '%<= 64)%') THEN
+                ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_sender_label_check;
+            END IF;
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_sender_label_check CHECK (
-                    sender_label IS NULL OR char_length(sender_label) <= 64);
+                    sender_label IS NULL OR char_length(sender_label) <= 131);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        -- The sender's stable handle (for Cloak the username), as the adapter sent it with
+        -- the visible name; ChannelSenderLabel shows it when the two differ.
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_user_name text;
+        DO $$ BEGIN
+            ALTER TABLE channel_inbound_events
+                ADD CONSTRAINT channel_inbound_events_native_user_name_check CHECK (
+                    native_user_name IS NULL OR char_length(native_user_name) BETWEEN 1 AND 500);
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         -- A native reply's author by visible name (docs/channels.md#replies-to-earlier-messages):
         -- the name the adapter sent, and the decision made when the event was first projected
@@ -4759,14 +4776,28 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS native_reply_user_display_name text;
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS reply_label text;
+        -- The replied-to author's username (ChannelSenderLabel.Named): a reply label is a visible
+        -- name followed by the username when the two differ, so the earlier 64-character bound
+        -- is widened once to ChannelSenderLabel.MaximumLabelLength.
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_reply_user_name text;
         DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='channel_inbound_events'::regclass
+                  AND conname='channel_inbound_events_reply_names_check'
+                  AND pg_get_constraintdef(oid) LIKE '%<= 64)%') THEN
+                ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_reply_names_check;
+            END IF;
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_reply_names_check CHECK (
                     (native_reply_user_display_name IS NULL
                      OR native_reply_message_id IS NOT NULL
                         AND char_length(native_reply_user_display_name) BETWEEN 1 AND 500)
+                    AND (native_reply_user_name IS NULL
+                         OR native_reply_message_id IS NOT NULL
+                            AND char_length(native_reply_user_name) BETWEEN 1 AND 500)
                     AND (reply_label IS NULL
-                         OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= 64));
+                         OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= 131));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_inbound_events
             DROP CONSTRAINT IF EXISTS channel_inbound_events_native_metadata_check;
@@ -4804,6 +4835,11 @@ internal sealed class DatabaseInitializer(
             ON channel_inbound_events (created_at, id)
             WHERE content IS NOT NULL AND status IN ('admitted', 'ignored')
               AND activity_reaction_cleanup_required=FALSE;
+        -- The Channels page counts an account's unsettled and failed events on every poll;
+        -- settled rows are kept, so only these may be visited (ChannelManagementEndpoints).
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_account_attention_idx
+            ON channel_inbound_events (owner_user_id, account_id, status)
+            WHERE status IN ('received', 'processing', 'failed');
 
         -- Backfill and index channel provenance after inbound events exist. These
         -- are intentionally soft references: deleting a channel account must not
@@ -5123,6 +5159,10 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_outbox_sending_lease_idx
             ON channel_outbox (lease_until, id)
             WHERE status='sending';
+        -- Per-account failure counts of the Channels page (queued/sending use the route index).
+        CREATE INDEX IF NOT EXISTS channel_outbox_account_attention_idx
+            ON channel_outbox (owner_user_id, account_id, status)
+            WHERE status IN ('indeterminate', 'rejected', 'failed');
         -- Message-granular projection is intentionally cut over from the instant
         -- this migration first runs. Without a durable watermark an upgraded
         -- installation would replay every historical intermediate assistant
@@ -5343,6 +5383,9 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_topology_events_work_idx
             ON channel_topology_events (available_at, created_at, id)
             WHERE status IN ('received','processing');
+        CREATE INDEX IF NOT EXISTS channel_topology_events_account_failed_idx
+            ON channel_topology_events (owner_user_id, account_id)
+            WHERE status='failed';
 
         CREATE TABLE IF NOT EXISTS tool_media_previews (
             tool_execution_id uuid PRIMARY KEY REFERENCES tool_executions (id) ON DELETE CASCADE,
@@ -5672,6 +5715,9 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS pending_user_questions_reminder_idx
             ON pending_user_questions (reminder_due_at, conversation_id)
             WHERE reminded_at IS NULL;
+        -- Owned attention pages (AttentionPages): keyset order per owner.
+        CREATE INDEX IF NOT EXISTS pending_user_questions_owner_order_idx
+            ON pending_user_questions (owner_user_id, created_at, tool_execution_id);
 
         CREATE TABLE IF NOT EXISTS harness_schema_migrations (
             name text PRIMARY KEY CHECK (

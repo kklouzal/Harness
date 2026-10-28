@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include <dirent.h>
+#include <netinet/in.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #define main launcher_main
@@ -217,6 +218,71 @@ static void check_grammar(void)
         125, "invalid invocation");
     expect_main("interactive missing dimensions", ARGS("--policy", "1", "rw", wt, "--interactive", wt, "24", "x"),
         125, "invalid invocation");
+    expect_main("removed playwright mode", ARGS("--playwright", agent, "x"), 125, "invalid invocation");
+    expect_main("identity token", ARGS("--identity", "0123456789abcdef0123456789abcdef", agent, "exit 0"), 0, NULL);
+    expect_main("identity with policy", ARGS("--identity", "0123456789abcdef0123456789abcdef",
+        "--policy", "1", "rw", wt, wt, "exit 0"), 0, NULL);
+    expect_main("identity short", ARGS("--identity", "0123", agent, "exit 0"), 125, "invalid launch identity");
+    expect_main("identity uppercase", ARGS("--identity", "0123456789ABCDEF0123456789ABCDEF", agent, "exit 0"),
+        125, "invalid launch identity");
+    expect_main("identity missing", ARGS("--identity"), 125, "invalid launch identity");
+    expect_main("identity after policy", ARGS("--policy", "1", "rw", wt, "--identity",
+        "0123456789abcdef0123456789abcdef", wt, "exit 0"), 125, "invalid invocation");
+    expect_main("no network with policy", ARGS("--no-network", "--policy", "1", "rw", wt, wt, "exit 0"), 0, NULL);
+    expect_main("no network after policy", ARGS("--policy", "1", "rw", wt, "--no-network", wt, "exit 0"),
+        125, "invalid invocation");
+}
+
+/* --exec runs an absolute program with separate argv strings, so the total argument
+   size may exceed the 128 KiB bound of one shell command string. */
+static void check_program_mode(void)
+{
+    char *wt = (char *)at(WT1);
+    char *agent = (char *)at(AGENT_A);
+    expect_main("program exit status", ARGS("--exec", agent, "/bin/sh", "-c", "exit 3"), 3, NULL);
+    expect_main("program under policy", ARGS("--policy", "1", "rw", wt, "--exec", wt, "/bin/sh", "-c", "touch built"), 0, NULL);
+    expect_main("program relative", ARGS("--exec", agent, "sh", "-c", "exit 0"), 125, "invalid invocation");
+    expect_main("program missing", ARGS("--exec", agent), 125, "invalid invocation");
+    enum { COUNT = 6000 };
+    static char values[COUNT][48];
+    static char *arguments[COUNT + 7];
+    size_t next = 0;
+    arguments[next++] = "launcher";
+    arguments[next++] = "--exec";
+    arguments[next++] = agent;
+    arguments[next++] = "/bin/sh";
+    arguments[next++] = "-c";
+    arguments[next++] = "test \"$#\" -eq 5999 && test \"$1\" = ./src/components/feature/file00001.tsx";
+    for (int index = 0; index < COUNT; index++) {
+        FORMAT_PATH(values[index], sizeof(values[index]), "./src/components/feature/file%05d.tsx", index);
+        arguments[next++] = values[index];
+    }
+    arguments[next] = NULL;
+    expect_main("program with 240 KB of arguments", arguments, 0, NULL);
+}
+
+/* --no-network denies TCP connect (Landlock ABI 4); without it the same connect works. */
+static void check_network(void)
+{
+    if (create_ruleset(NULL, 0, LANDLOCK_CREATE_RULESET_VERSION) < 4) {
+        fprintf(stderr, "SKIP network restriction: Landlock ABI below 4\n");
+        return;
+    }
+    int listener = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_in address = { .sin_family = AF_INET, .sin_port = 0, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t length = sizeof(address);
+    if (listener < 0 || bind(listener, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(listener, 8) != 0
+        || getsockname(listener, (struct sockaddr *)&address, &length) != 0)
+        exit(2);
+    char command[128];
+    FORMAT_PATH(command, sizeof(command), "exec 3<>/dev/tcp/127.0.0.1/%d", ntohs(address.sin_port));
+    char *wt = (char *)at(WT1);
+    char *agent = (char *)at(AGENT_A);
+    expect_main("tcp connect allowed", ARGS("--policy", "1", "rw", wt, wt, command), 0, NULL);
+    expect_main("tcp connect allowed in agent root", ARGS(agent, command), 0, NULL);
+    expect_main("tcp connect denied", ARGS("--no-network", "--policy", "1", "rw", wt, wt, command), 1, "Permission denied");
+    expect_main("tcp connect denied in agent root", ARGS("--no-network", agent, command), 1, "Permission denied");
+    close(listener);
 }
 
 /* Policy semantics run inside one confined child per scenario. */
@@ -480,6 +546,8 @@ int main(int argc, char **argv)
     execution_root = root;
     build_layout();
     check_grammar();
+    check_network();
+    check_program_mode();
     check_semantics();
     check_git_mode();
     if (failures != 0) {

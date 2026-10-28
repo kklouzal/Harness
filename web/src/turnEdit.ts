@@ -1,4 +1,5 @@
 import type { Message } from './appTypes.ts'
+import { compareText, compareTimestamps } from './timestampOrder.ts'
 
 // Edit and resend (POST /api/conversations/{id}/edit-turn): the conversation returns to just
 // before one of its user turns, which is hidden with everything after it, and the edited text
@@ -28,9 +29,10 @@ export const isEditableTurnMessage = (message: Message): message is Message & { 
 
 export function beginTurnEdit(message: Message & { runId: string }, messages: readonly Message[], previousDraft: string,
   requestId: string): TurnEdit {
+  // Server timestamps trim fractional zeros, so their text does not sort chronologically.
   const hiddenTurns = messages.filter((candidate) => isEditableTurnMessage(candidate)
-    && (candidate.id === message.id || candidate.createdAt > message.createdAt
-      || (candidate.createdAt === message.createdAt && candidate.id > message.id))).length
+    && (candidate.id === message.id
+      || (compareTimestamps(candidate.createdAt, message.createdAt) || compareText(candidate.id, message.id)) > 0)).length
   return {
     conversationId: message.conversationId, runId: message.runId, messageId: message.id, createdAt: message.createdAt,
     hiddenTurns: Math.max(1, hiddenTurns), attachments: message.attachments?.length ?? 0, previousDraft, requestId,

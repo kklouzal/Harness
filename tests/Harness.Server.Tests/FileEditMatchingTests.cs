@@ -16,6 +16,23 @@ public sealed class FileEditMatchingTests : IDisposable
     public FileEditMatchingTests() => Directory.CreateDirectory(_workspace);
 
     [Fact]
+    public void ViewOccurrencesRejectedAtGroupBoundariesCostLinearWork()
+    {
+        // Every position of the typographic view is an occurrence of the dots, and every one is
+        // rejected (a 4,001-dot match cannot end on a "…" boundary): re-searching after each
+        // rejection took 10.5 s here; the occurrence scan is linear.
+        var text = new string('\u2026', 1_000_000);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        var match = FileEditMatcher.Find(text, new string('.', 4_001), TestContext.Current.CancellationToken);
+        Assert.Equal(FileEditMatcher.Outcome.Missing, match.Outcome);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(5), $"took {watch.Elapsed}");
+        // Aligned occurrences are still found, counted and mapped back to the original text.
+        var aligned = FileEditMatcher.Find("a\u2026\u2026b\u2026", "...b...");
+        Assert.Equal((FileEditMatcher.Outcome.Unique, FileEditMatcher.Tier.Typographic, 2, 5), (aligned.Outcome, aligned.Tier, aligned.Start, aligned.End));
+        Assert.Equal(FileEditMatcher.Outcome.Ambiguous, FileEditMatcher.Find("\u2026 \u2026", "...").Outcome);
+    }
+
+    [Fact]
     public async Task CrLfFileAcceptsLfOldTextAndKeepsCrLfBomAndMissingFinalNewline()
     {
         var original = Bytes("\ufeffusing A;\r\nclass C\r\n{\r\n    int x = 1;\r\n}");

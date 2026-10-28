@@ -109,12 +109,16 @@ internal static class ChannelVoiceCoalescing
     /// The user message of a turn carrying <paramref name="utterances"/> (chronological): the parts are
     /// separated by a blank line, and each block of consecutive utterances of one speaker (same native
     /// user and label) starts with that speaker's prefix once. Unlabelled utterances (the binding was
-    /// not multi-user when they were first projected) carry no prefix. Prefix-like text inside labelled
-    /// utterances is neutralized. One utterance is exactly its ordinary projection.
+    /// not multi-user when they were first projected) carry no prefix. Prefix-like text inside every
+    /// part of a combined turn is neutralized, labelled or not, so the only prefixes in it start parts:
+    /// an unlabelled part beside labelled ones cannot pose as another speaker's part. One utterance is
+    /// exactly its ordinary projection.
     /// </summary>
     internal static string Combine(IReadOnlyList<Utterance> utterances)
     {
         if (utterances.Count == 0) throw new ArgumentException("A turn carries at least one utterance.", nameof(utterances));
+        if (utterances.Count == 1)
+            return ChannelInboundContent.Project(utterances[0].Content, utterances[0].Label, null, null, null, null);
         var builder = new StringBuilder();
         Utterance? previous = null;
         foreach (var utterance in utterances)
@@ -122,8 +126,8 @@ internal static class ChannelVoiceCoalescing
             if (previous is not null) builder.Append("\n\n");
             var continues = previous is not null && previous.NativeUserId == utterance.NativeUserId
                 && previous.Label == utterance.Label;
-            builder.Append(continues
-                ? utterance.Label.Length == 0 ? utterance.Content : ChannelSenderLabel.Neutralize(utterance.Content)
+            builder.Append(continues || utterance.Label.Length == 0
+                ? ChannelSenderLabel.Neutralize(utterance.Content)
                 : ChannelInboundContent.Project(utterance.Content, utterance.Label, null, null, null, null));
             previous = utterance;
         }
@@ -169,7 +173,7 @@ internal static class ChannelVoiceCoalescing
                    e.status='received' AND e.channel_mode='voice' AND e.content IS NOT NULL AND e.question_id IS NULL
                        AND e.native_reply_message_id IS NULL AND e.native_attachments='[]'::jsonb
                        AND e.disposition IS DISTINCT FROM 'attachment_cleanup_pending',
-                   u.id IS NOT NULL, u.display_name
+                   u.id IS NOT NULL, u.display_name, e.native_user_name
             FROM channel_inbound_events e
             LEFT JOIN channel_allowed_users u
               ON u.binding_id=@binding AND u.owner_user_id=e.owner_user_id
@@ -211,7 +215,7 @@ internal static class ChannelVoiceCoalescing
             }
             var label = reader.IsDBNull(5)
                 ? ChannelSenderLabel.Decide(route.MultiUser, reader.IsDBNull(3) ? null : reader.GetString(3),
-                    reader.IsDBNull(8) ? null : reader.GetString(8))
+                    reader.IsDBNull(9) ? null : reader.GetString(9), reader.IsDBNull(8) ? null : reader.GetString(8))
                 : reader.GetString(5);
             var utterance = new Utterance(id, reader.GetInt32(1), reader.GetString(2), label, content);
             remainingBytes -= ContentBytes(utterance);
@@ -237,7 +241,7 @@ internal static class ChannelVoiceCoalescing
     /// superseded: a visible ordinary-context voice turn of this binding and address, active (queued or
     /// running) or terminal with a reply (succeeded or failed), within the bounds, that has not run a tool
     /// with possible side effects (<see cref="ReadOnlyBuiltInTools"/>, read-only MCP tools and MCP
-    /// resource tools aside). A claimed turn's provider must run tools through Harness
+    /// resource tools aside), and not followed by an explicit context reset of its scope. A claimed turn's provider must run tools through Harness
     /// (<see cref="ProviderCapabilities.DeferredToolExecution"/>), where every tool start is recorded
     /// before it executes; a provider that runs tools inside its own process could have started one
     /// unseen. Locks the conversation row (waiting, as every admission does), then the run and its tool
@@ -292,7 +296,11 @@ internal static class ChannelVoiceCoalescing
                    AND NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
                    AND NOT EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id)
                    AND NOT EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=r.conversation_id)
-                   AND NOT EXISTS (SELECT 1 FROM coding_rewinds WHERE conversation_id=r.conversation_id AND state='pending'),
+                   AND NOT EXISTS (SELECT 1 FROM coding_rewinds WHERE conversation_id=r.conversation_id AND state='pending')
+                   -- An explicit context reset recorded after this turn was its cutoff or came later:
+                   -- hiding the turn would roll the reset back (TranscriptVisibility), and the next
+                   -- utterance belongs after the reset anyway, so it is its own turn.
+                   AND (scope.context_reset_at IS NULL OR scope.context_reset_at < r.created_at),
                    COALESCE((SELECT generation FROM channel_voice_supersedes WHERE combined_run_id=r.id), 0),
                    COALESCE((SELECT min(e.created_at) FROM channel_inbound_events e
                        WHERE e.run_id=r.id AND e.owner_user_id=r.owner_user_id) > clock_timestamp() - @window, FALSE)

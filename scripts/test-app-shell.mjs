@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { EventEmitter, once } from 'node:events'
 import { fileURLToPath } from 'node:url'
+import { attentionPage } from './attention-test-fixture.mjs'
 import { COMPOSER_SESSION_KEY, encodeComposerSession } from '../web/src/composerSession.ts'
 import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
 
@@ -346,7 +347,9 @@ try {
         error: null, models: (channels ? ['fixture-model', 'secondary-model'] : ['fixture-model']).map(id => ({ id, name: null, displayName: null, description: null, contextMaximum: 262144,
           supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: id === 'fixture-model' })) })
       if (p === '/api/health/live') return json({ status: 'live' })
-      if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
+      if (p === '/api/health/ready') return state.databaseDown
+        ? json({ error: 'The database is unavailable.', status: 'not_ready', database: 'unavailable' }, 503)
+        : json({ status: 'ready', database: 'ready' })
       if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
       if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
         contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
@@ -432,7 +435,7 @@ try {
       }
       if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings', '/api/projects'].includes(p)) return json([])
       if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
-      if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
+      if (p === '/api/notifications/state/v2') return json(attentionPage(url))
       if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
       if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
       if (p === '/api/skills/settings') return json({ mode: 'shadow' })
@@ -791,6 +794,10 @@ try {
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
       assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Unsent editor draft')
       await page.getByRole('button', { name: /^Alpha agent/ }).click()
+      // The edited Beta draft is not discarded silently (owner decision, 2026-10-28): the switch asks first.
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Discard', exact: true }).click()
+      await discard.waitFor({ state: 'detached' })
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Alpha agent')
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       assert.equal(await page.getByRole('combobox', { name: 'Agent', exact: true }).inputValue(), agentB)
@@ -2044,6 +2051,14 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Server ID', 'focus stays where the user moved it')
       await page.getByLabel('Server ID', { exact: true }).fill('server')
       assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'New room')
+      // Members can be searched before a channel is chosen: a blank Channel ID is no channel filter.
+      assert.equal(await page.getByLabel('Channel ID', { exact: true }).inputValue(), '')
+      const blankChannelSearch = page.locator('.channel-binding-form .channel-member-search')
+      await blankChannelSearch.getByLabel('Member name prefix', { exact: true }).fill('Ali')
+      await blankChannelSearch.getByRole('button', { name: 'Search members', exact: true }).click()
+      await blankChannelSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).waitFor()
+      assert.equal(await blankChannelSearch.getByRole('alert').count(), 0)
+      assert.deepEqual(channels.memberReads.at(-1), { scopeId: 'server', query: 'Ali', channelId: null })
       const directory = page.locator('.channel-directory-picker')
       try { await directory.getByRole('button', { name: 'Load channels', exact: true }).click() }
       catch (error) {
@@ -2075,6 +2090,11 @@ try {
       await memberSearch.getByRole('button', { name: 'Search members', exact: true }).click()
       await memberSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).click()
       assert.equal(await page.getByLabel('Allowed users', { exact: true }).inputValue(), 'native-alice | Ali')
+      // A member that cannot be added is reported once, beside the member search.
+      await page.getByLabel('Allowed users', { exact: true }).fill('dup\ndup')
+      await memberSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).click()
+      await memberSearch.getByRole('alert').filter({ hasText: "Allowed user ID 'dup' is repeated." }).waitFor()
+      assert.equal(await page.getByRole('alert').filter({ hasText: 'is repeated' }).count(), 1)
       await page.getByLabel('Allowed users', { exact: true }).fill('native-alice | Ali\nmanual-user')
       assert.deepEqual(channels.memberReads.at(-1), { scopeId: 'server', query: 'Ali', channelId: 'new-room' })
       try {
@@ -2579,6 +2599,62 @@ try {
       assert.deepEqual(state.errors, [])
     })
     runs[alpha].pop()
+    await context.close()
+  }
+
+  {
+    // The queue head's dispatch starts in an effect, before its 'dispatching' phase renders.
+    // A Delete handled in that window (here clicked synchronously from the dispatch's fetch)
+    // still sees the pending row; it must neither drop the head nor delete its sent files.
+    const file = uuid(501)
+    const queued = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'queued-turn-2', content: 'With a file',
+      attachmentIds: [file], phase: 'pending' }] }, conversations: { [alpha]: { agentId: agentA, title: 'Alpha conversation' } } })
+    const navigation = JSON.stringify({ view: 'chat', agentId: agentA, conversationId: alpha, settingsSection: 'connections',
+      settingsRegistry: 'providers', wikiPageId: null })
+    const { context, page, state, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, queued], [WORKSPACE_NAVIGATION_KEY, navigation]] })
+    await page.addInitScript(() => {
+      const nativeFetch = window.fetch
+      window.__clickedDuringDispatch = false
+      window.fetch = function (input, init) {
+        if (String(input).endsWith('/turns') && init?.method === 'POST') {
+          const button = document.querySelector('button[aria-label="Delete queued turn 1"]')
+          window.__clickedDuringDispatch = Boolean(button)
+          button?.click()
+        }
+        return nativeFetch.call(this, input, init)
+      }
+    })
+    await page.goto(origin)
+    await check('a queued head whose dispatch has started is not discarded by a stale Delete', async () => {
+      await page.waitForFunction(() => document.querySelector('.queued-turn-list li')?.textContent.includes('Failed'))
+      assert.equal(await page.evaluate(() => window.__clickedDuringDispatch), true, 'Delete was not clicked during dispatch')
+      assert.equal(requested(/\/turns$/).length, 1)
+      assert.deepEqual(state.requests.filter((request) => request.method === 'DELETE').map((request) => request.path), [],
+        'the dispatched turn\'s file was deleted')
+      assert.equal(await page.locator('.queued-turn-list li').count(), 1)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
+    // Health read unavailable at startup (a database restart) is read again while the page is visible.
+    const { context, page, state, requested } = await open({ clock: true })
+    state.databaseDown = true
+    await page.goto(origin)
+    await check('an unavailable startup health reading recovers without a reload', async () => {
+      const summary = page.locator('.system-status > summary')
+      await summary.filter({ hasText: 'System issue' }).waitFor()
+      const reads = requested(/\/api\/health\/ready$/).length
+      state.databaseDown = false
+      await page.clock.runFor(10_500)
+      await summary.filter({ hasText: 'System ready' }).waitFor()
+      assert.equal(requested(/\/api\/health\/ready$/).length, reads + 1)
+      // Once ready, the next read waits the longer interval.
+      await page.clock.runFor(30_000)
+      assert.equal(requested(/\/api\/health\/ready$/).length, reads + 1)
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   }
 

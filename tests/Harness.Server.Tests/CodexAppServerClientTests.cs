@@ -55,9 +55,10 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Fact]
-    public async Task CorrelatesConcurrentResponsesAndSurfacesNotificationsAndServerRequests()
+    public async Task CorrelatesConcurrentResponsesSurfacesNotificationsAndRefusesUnownedServerRequests()
     {
         var allowResponses = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var refused = new TaskCompletionSource<(string Id, long Code)>(TaskCreationOptions.RunContinuationsAsynchronously);
         var factory = InitializedFactory(async process =>
         {
             using var first = await process.ReadClientMessageAsync();
@@ -67,13 +68,14 @@ public sealed partial class CodexAppServerClientTests
             await process.WriteServerMessageAsync(new { id = "server-1", method = "item/tool/call", @params = new { name = "read" } });
             await process.WriteServerMessageAsync(new { id = second.RootElement.GetProperty("id").GetInt64(), result = new { value = "second" } });
             await process.WriteServerMessageAsync(new { id = first.RootElement.GetProperty("id").GetInt64(), result = new { value = "first" } });
+            using var refusal = await process.ReadClientMessageAsync();
+            refused.SetResult((refusal.RootElement.GetProperty("id").GetString()!,
+                refusal.RootElement.GetProperty("error").GetProperty("code").GetInt64()));
         });
         await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
         var notification = new TaskCompletionSource<CodexAppServerNotification>(TaskCreationOptions.RunContinuationsAsynchronously);
-        var request = new TaskCompletionSource<CodexAppServerRequest>(TaskCreationOptions.RunContinuationsAsynchronously);
         connection.NotificationReceived += value => notification.TrySetResult(value);
-        connection.RequestReceived += value => request.TrySetResult(value);
 
         var firstTask = connection.RequestAsync<ValueResult>("first", timeout: TimeSpan.FromSeconds(5));
         var secondTask = connection.RequestAsync<ValueResult>("second", timeout: TimeSpan.FromSeconds(5));
@@ -82,13 +84,13 @@ public sealed partial class CodexAppServerClientTests
         Assert.Equal("first", (await firstTask).Value);
         Assert.Equal("second", (await secondTask).Value);
         Assert.Equal("thread/started", (await notification.Task.WaitAsync(TimeSpan.FromSeconds(5))).Method);
-        var surfacedRequest = await request.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal("item/tool/call", surfacedRequest.Method);
-        Assert.Equal("server-1", surfacedRequest.Id.GetString());
+        // No turn owns the request: it is answered, never left for native to wait on.
+        Assert.Equal(("server-1", CodexAppServerConnection.UncollectedRequestErrorCode),
+            await refused.Task.WaitAsync(TimeSpan.FromSeconds(5)));
     }
 
     [Fact]
-    public async Task EarlyServerRequestIsQueuedAndCanReceiveCorrelatedResult()
+    public async Task EarlyUnownedServerRequestIsRefusedWithItsExactId()
     {
         var responseReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var factory = new FakeProcessFactory(async process =>
@@ -109,45 +111,92 @@ public sealed partial class CodexAppServerClientTests
             {
                 id = "tool-early",
                 method = "item/tool/call",
-                @params = new { name = "read" }
+                @params = new { threadId = "nobody", name = "read" }
             });
-            using var initialized = await process.ReadClientMessageAsync();
-            using var response = await process.ReadClientMessageAsync();
-            Assert.Equal("tool-early", response.RootElement.GetProperty("id").GetString());
-            Assert.True(response.RootElement.GetProperty("result").GetProperty("approved").GetBoolean());
+            var seen = new List<string>();
+            while (seen.Count < 2)
+            {
+                using var message = await process.ReadClientMessageAsync();
+                if (message.RootElement.TryGetProperty("method", out var method)) { seen.Add(method.GetString()!); continue; }
+                Assert.Equal("tool-early", message.RootElement.GetProperty("id").GetString());
+                var error = message.RootElement.GetProperty("error");
+                Assert.Equal(CodexAppServerConnection.UncollectedRequestErrorCode, error.GetProperty("code").GetInt64());
+                Assert.Equal(CodexAppServerConnection.UncollectedRequestError, error.GetProperty("message").GetString());
+                seen.Add("refusal");
+            }
+            Assert.Contains("refusal", seen);
             responseReceived.SetResult();
+            await process.ServerLifetime;
         });
 
         await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
-        var request = await connection.ReadServerRequestAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Equal("item/tool/call", request.Method);
-        await connection.RespondAsync(request, new { approved = true });
         await responseReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
     [Fact]
-    public async Task ServerRequestCanReceiveCorrelatedError()
+    public async Task CollectedServerRequestCanReceiveCorrelatedResultAndError()
     {
         var factory = InitializedFactory(async process =>
         {
-            await process.WriteServerMessageAsync(new
-            {
-                id = 41,
-                method = "item/tool/call",
-                @params = new { name = "write" }
-            });
-            using var response = await process.ReadClientMessageAsync();
-            Assert.Equal(41, response.RootElement.GetProperty("id").GetInt64());
-            var error = response.RootElement.GetProperty("error");
-            Assert.Equal(-32001, error.GetProperty("code").GetInt64());
-            Assert.Equal("denied", error.GetProperty("message").GetString());
+            using var ready = await process.ReadClientMessageAsync();
+            await process.WriteServerMessageAsync(new { id = 41, method = "item/tool/call", @params = new { threadId = "t1", name = "write" } });
+            await process.WriteServerMessageAsync(new { id = "42", method = "item/tool/call", @params = new { threadId = "t1", name = "read" } });
+            using var error = await process.ReadClientMessageAsync();
+            Assert.Equal(41, error.RootElement.GetProperty("id").GetInt64());
+            Assert.Equal(-32001, error.RootElement.GetProperty("error").GetProperty("code").GetInt64());
+            Assert.Equal("denied", error.RootElement.GetProperty("error").GetProperty("message").GetString());
+            using var result = await process.ReadClientMessageAsync();
+            Assert.Equal("42", result.RootElement.GetProperty("id").GetString());
+            Assert.True(result.RootElement.GetProperty("result").GetProperty("approved").GetBoolean());
+            await process.ServerLifetime;
         });
         await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+        using var collector = connection.CollectProtocolNotifications("t1");
+        await connection.NotifyAsync("ready", parameters: null, TimeSpan.FromSeconds(5), CancellationToken.None);
 
-        var request = await connection.ReadServerRequestAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
-        await connection.RespondErrorAsync(request, -32001, "denied");
+        var first = await collector.ReadServerRequestAsync(CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        collector.AcknowledgeRequest(first.Sequence);
+        await connection.RespondErrorAsync(first.Value, -32001, "denied");
+        var second = await collector.ReadServerRequestAsync(CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        collector.AcknowledgeRequest(second.Sequence);
+        await connection.RespondAsync(second.Value, new { approved = true });
+    }
+
+    [Fact]
+    public async Task RequestsStillQueuedWhenATurnStopsCollectingAreRefused()
+    {
+        var refusals = new TaskCompletionSource<List<string>>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var ready = await process.ReadClientMessageAsync();
+            for (var index = 0; index < 3; index++)
+                await process.WriteServerMessageAsync(new { id = $"queued-{index}", method = "item/tool/call", @params = new { threadId = "t1" } });
+            await process.WriteServerMessageAsync(new { method = "marker", @params = new { threadId = "t1" } });
+            await queued.Task;
+            var ids = new List<string>();
+            for (var index = 0; index < 3; index++)
+            {
+                using var refusal = await process.ReadClientMessageAsync();
+                Assert.Equal(CodexAppServerConnection.UncollectedRequestErrorCode,
+                    refusal.RootElement.GetProperty("error").GetProperty("code").GetInt64());
+                ids.Add(refusal.RootElement.GetProperty("id").GetString()!);
+            }
+            refusals.SetResult(ids);
+            await process.ServerLifetime;
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
+        var collector = connection.CollectProtocolNotifications("t1");
+        await connection.NotifyAsync("ready", parameters: null, TimeSpan.FromSeconds(5), CancellationToken.None);
+        // The marker notification follows the three requests on the same ordered stream.
+        await collector.ReadAsync(CancellationToken.None).AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+        collector.Dispose();
+        queued.SetResult();
+        Assert.Equal(["queued-0", "queued-1", "queued-2"],
+            (await refusals.Task.WaitAsync(TimeSpan.FromSeconds(5))).Order());
     }
 
     [Fact]
@@ -183,33 +232,28 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Fact]
-    public async Task ServerRequestQueueOverflowTerminatesConnectionInsteadOfDroppingActionableRequest()
+    public async Task UnownedRequestsBeyondTheRefusalBacklogTerminateTheConnection()
     {
+        // A native that never reads stdin cannot receive refusals; flooding requests
+        // past the bounded backlog fails the connection rather than queueing without end.
         var factory = InitializedFactory(async process =>
         {
-            using var pending = await process.ReadClientMessageAsync();
-            for (var index = 0; index <= CodexAppServerConnection.ServerRequestQueueCapacity; index++)
-            {
+            for (var index = 0; index <= CodexAppServerConnection.MaxPendingRefusals * 64; index++)
                 await process.WriteServerMessageAsync(new
                 {
                     id = $"tool-{index}",
                     method = "item/tool/call",
-                    @params = new { index }
+                    @params = new { index, padding = new string('x', 4096) }
                 });
-            }
             await process.ServerLifetime;
         });
         await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
 
-        var exception = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
-            connection.RequestAsync<JsonElement>("wait-for-tools", timeout: TimeSpan.FromSeconds(5)));
-
-        Assert.Contains("server-request queue exceeded", exception.Message, StringComparison.Ordinal);
-        Assert.Equal(0, connection.DroppedObserverMessageCount);
-        await factory.Process!.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(5));
+        await factory.Process!.WaitForExitAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(30));
         Assert.True(factory.Process.KillCalled);
-        Assert.True(connection.HasExited);
+        Assert.True(connection.IsTerminal);
+        Assert.Equal(0, connection.DroppedObserverMessageCount);
     }
 
     [Fact]
@@ -1925,6 +1969,44 @@ public sealed partial class CodexAppServerClientTests
         }, observed);
     }
 
+    // A repeated token-usage update (same cumulative total, same `last`) bills nothing
+    // more; billing follows the growth of the total, not a sum of `last` values.
+    [Fact]
+    public async Task RepeatedTokenUsageUpdateIsNotBilledTwice()
+    {
+        var observed = new List<HarnessTurnUsage>();
+        var factory = RuntimeFactory(async process =>
+        {
+            using var thread = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, thread, new { thread = new { id = "thread-repeat" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new { id = "turn-repeat", status = "inProgress", items = Array.Empty<object>() }
+            });
+            var first = new { inputTokens = 100, cachedInputTokens = 40, cacheWriteInputTokens = 0, outputTokens = 5, reasoningOutputTokens = 1, totalTokens = 105 };
+            var second = new { inputTokens = 30, cachedInputTokens = 20, cacheWriteInputTokens = 0, outputTokens = 7, reasoningOutputTokens = 2, totalTokens = 37 };
+            var grown = new { inputTokens = 130, cachedInputTokens = 60, cacheWriteInputTokens = 0, outputTokens = 12, reasoningOutputTokens = 3, totalTokens = 142 };
+            foreach (var (total, last) in new (object Total, object Last)[] { (first, first), (first, first), (grown, second) })
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "thread/tokenUsage/updated",
+                    @params = new { threadId = "thread-repeat", turnId = "turn-repeat", tokenUsage = new { total, last, modelContextWindow = 258400 } }
+                });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new { threadId = "thread-repeat", turn = new { id = "turn-repeat", status = "completed", items = Array.Empty<object>() } }
+            });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var result = await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", UsageUpdatedCallback: observed.Add), timeout: TimeSpan.FromSeconds(5));
+        Assert.Equal(3, observed.Count);
+        Assert.Equal(new HarnessTurnUsage(130, 12, 60, 0, 37, 258_400), result.Usage);
+    }
+
     [Theory]
     [InlineData(null, 100, false)]
     [InlineData(0L, 100, true)]
@@ -3184,6 +3266,10 @@ public sealed partial class CodexAppServerClientTests
                 }
             });
             toolRequested.SetResult();
+            // The cancelled turn answers the tool call it abandoned, then interrupts.
+            using var abandoned = await process.ReadClientMessageAsync();
+            Assert.Equal("request-timeout", abandoned.RootElement.GetProperty("id").GetString());
+            Assert.Equal(-32600, abandoned.RootElement.GetProperty("error").GetProperty("code").GetInt64());
             using var interrupt = await process.ReadClientMessageAsync();
             Assert.Equal("turn/interrupt", interrupt.RootElement.GetProperty("method").GetString());
             await ReplyAsync(process, interrupt, new { });

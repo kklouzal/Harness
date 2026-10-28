@@ -3,8 +3,14 @@ services:
     build:
       context: .
       dockerfile: web/Dockerfile
+    # Loopback by default: a port published on every interface is also reachable from the
+    # execution network through its gateway (docs/setup.md#compose-network-isolation).
     ports:
-      - "${HARNESS_PORT:-8080}:80"
+      - "${HARNESS_BIND_ADDRESS:-127.0.0.1}:${HARNESS_PORT:-8080}:80"
+    # The web proxy key: rendered into the /api proxy's X-Harness-Proxy-Key header at start
+    # (deploy/nginx-proxy-key.sh) and required by the server (docs/architecture.md#trust-boundaries).
+    environment:
+      HARNESS_PROXY_KEY: ${HARNESS_PROXY_KEY:?Set HARNESS_PROXY_KEY to a random key, for example openssl rand -hex 32}
     depends_on:
       server:
         condition: service_started
@@ -23,8 +29,9 @@ services:
     build:
       context: .
       dockerfile: src/Harness.Server/Dockerfile
+    # Listens on 8080 through the base image's ASPNETCORE_HTTP_PORTS.
     environment:
-      ASPNETCORE_URLS: http://+:8080
+      ApiAccess__ProxyKey: ${HARNESS_PROXY_KEY:?Set HARNESS_PROXY_KEY to a random key, for example openssl rand -hex 32}
       TrustedLan__IdentityKey: ${HARNESS_TRUSTED_LAN_IDENTITY_KEY:-local-user}
       TrustedLan__DisplayName: ${HARNESS_TRUSTED_LAN_DISPLAY_NAME:-Local User}
       WebPush__PublicKey: ${HARNESS_WEB_PUSH_PUBLIC_KEY:-}
@@ -145,6 +152,7 @@ services:
       - workspace-data:/workspaces
       - tools-data:/tools
       - exec-control:/run/harness-exec
+    network_mode: none
     read_only: true
     user: "0:0"
     cap_drop:
@@ -167,6 +175,11 @@ services:
       HARNESS_EXEC_LOCALE: ${HARNESS_EXEC_LOCALE:-en_US.UTF-8}
       HARNESS_EXEC_TIME_ZONE: ${HARNESS_EXEC_TIME_ZONE:-America/Phoenix}
       TMPDIR: /run/harness-exec/tmp
+    # Agent commands run here. The server is reached only through the exec-control socket, so
+    # this service has its own network: outbound access, but no route to the server, web or
+    # PostgreSQL containers (docs/setup.md#compose-network-isolation).
+    networks:
+      - execution
     volumes:
       - workspace-data:/workspaces
       - tools-data:/opt/harness-tools:ro
@@ -204,6 +217,12 @@ services:
       interval: 2s
       timeout: 3s
       retries: 15
+
+networks:
+  # web, server and postgres.
+  default: {}
+  # exec-runtime only.
+  execution: {}
 
 volumes:
   postgres-data:

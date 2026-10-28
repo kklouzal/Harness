@@ -181,7 +181,8 @@ internal sealed record ChannelNativeReply(
     string NativeUserId,
     DateTime? OccurredAt,
     string? Content = null,
-    string? NativeUserDisplayName = null);
+    string? NativeUserDisplayName = null,
+    string? NativeUserName = null);
 
 internal sealed record ChannelMentionTarget(
     string Kind,
@@ -520,7 +521,8 @@ internal sealed record ChannelInboundEnvelope(
     IReadOnlyList<ChannelMentionTarget>? Mentions = null,
     IReadOnlyList<ChannelAttachmentReference>? Attachments = null,
     Guid? QuestionId = null,
-    string? CommandName = null);
+    string? CommandName = null,
+    string? NativeUserName = null);
 
 internal static class ChannelCommandArgument
 {
@@ -563,6 +565,9 @@ internal static class ChannelInboundContract
             input.NativeMessageId, "Native message ID");
         var displayName = ChannelManagementValidation.ValidateOptionalText(
             input.NativeUserDisplayName, "Native user display name", 500);
+        // The sender's stable handle (for Cloak the username), when the adapter knows it.
+        var userName = ChannelManagementValidation.ValidateOptionalText(
+            input.NativeUserName, "Native user name", 500);
         var groupId = ChannelManagementValidation.ValidateOptionalText(
             input.NativeGroupId, "Native group ID", 500);
         if (input.Content is not null && !TextBounds.IsPersistable(input.Content)
@@ -594,7 +599,9 @@ internal static class ChannelInboundContract
                 ChannelManagementValidation.ValidateOptionalText(
                     reply.Content, "Native reply content", 4_000),
                 ChannelManagementValidation.ValidateOptionalText(
-                    reply.NativeUserDisplayName, "Native reply user display name", 500));
+                    reply.NativeUserDisplayName, "Native reply user display name", 500),
+                ChannelManagementValidation.ValidateOptionalText(
+                    reply.NativeUserName, "Native reply user name", 500));
         }
         var mentions = ValidateMentions(input.Mentions, input.Kind);
         var attachments = ValidateAttachments(input.Attachments, input.Kind, address);
@@ -604,6 +611,7 @@ internal static class ChannelInboundContract
             Address = address,
             NativeUserId = nativeUserId,
             NativeUserDisplayName = displayName,
+            NativeUserName = userName,
             NativeMessageId = nativeMessageId,
             NativeGroupId = groupId,
             OccurredAt = input.OccurredAt?.ToUniversalTime(),

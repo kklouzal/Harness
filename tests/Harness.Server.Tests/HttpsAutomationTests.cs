@@ -610,7 +610,7 @@ public sealed class HttpsAutomationTests
     private static IConfiguration Configuration(Dictionary<string, string?> values) =>
         new ConfigurationBuilder().AddInMemoryCollection(values).Build();
 
-    private sealed class HttpsFactory(IHttpsAutomation automation) : WebApplicationFactory<Program>
+    private sealed class HttpsFactory(IHttpsAutomation automation) : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {

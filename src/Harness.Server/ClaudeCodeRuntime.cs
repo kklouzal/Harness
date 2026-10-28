@@ -253,6 +253,10 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
         private HarnessTurnRequest? _request;
         private string? _selectedModel;
         private bool _checkpoint;
+        // The checkpoint interrupt is one request with one response. Later MCP replies
+        // (e.g. to the cancellation native sends for the aborted call) must not resend it.
+        private bool _interruptSent;
+        private bool _interruptAnswered;
         private bool _terminalSuccess;
         private int _contentDeltaBytes;
         private int _reasoningDeltaBytes;
@@ -303,6 +307,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             _startAttempted = true;
             try
             {
+                NativeProcessSignals.Stamp(_process.StartInfo);
                 if (!_process.Start()) throw new ProviderUnavailableException("Claude native process could not start.");
                 _started = true;
             }
@@ -389,7 +394,20 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                         if (!frame.TryGetProperty("is_error", out var failed) || failed.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
                             throw ClaudeCodeProtocol.Failure("invalid native terminal status");
                         if (!_checkpoint && (subtype != "success" || failed.GetBoolean()))
+                        {
+                            // A failed turn still consumed and reports its billed usage. If
+                            // that usage is unreadable its billing stays unknown; the turn's
+                            // own failure is what this frame reports either way.
+                            HarnessTurnUsage? failedUsage = null;
+                            try
+                            {
+                                if (frame.TryGetProperty("usage", out var reported) && reported.ValueKind == JsonValueKind.Object)
+                                    failedUsage = ClaudeCodeProtocol.TurnUsage(reported);
+                            }
+                            catch (ProviderProtocolException) { }
+                            if (failedUsage is not null) request.UsageUpdatedCallback?.Invoke(failedUsage);
                             throw new ClaudeCodeStreamException("Claude native turn failed.", Partial());
+                        }
                         if (_pendingCalls.Count != 0 && !_checkpoint)
                             throw ClaudeCodeProtocol.Failure("a terminal result with unsettled tools");
                         if (_streamPending.Count != 0 || _deltaBlock.Length != 0)
@@ -483,6 +501,9 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 var id = ClaudeCodeProtocol.String(response, "request_id", 100);
                 if (_checkpoint && id == "checkpoint-interrupt")
                 {
+                    if (!_interruptSent || _interruptAnswered)
+                        throw ClaudeCodeProtocol.Failure("an unexpected context interrupt response");
+                    _interruptAnswered = true;
                     if (ClaudeCodeProtocol.String(response, "subtype", 100) != "success")
                         throw new ProviderUnavailableException("Claude native context interrupt failed.");
                     return;
@@ -673,7 +694,11 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             else throw ClaudeCodeProtocol.Failure("an unsupported native MCP method");
             object rpc = message.TryGetProperty("id", out var rpcId)
                 ? new { jsonrpc = "2.0", id = rpcId, result } : new { };
-            if (_checkpoint) await WriteAsync(new { type = "control_request", request_id = "checkpoint-interrupt", request = new { subtype = "interrupt" } }, token);
+            if (_checkpoint && !_interruptSent)
+            {
+                _interruptSent = true;
+                await WriteAsync(new { type = "control_request", request_id = "checkpoint-interrupt", request = new { subtype = "interrupt" } }, token);
+            }
             await WriteAsync(new
             {
                 type = "control_response",
@@ -721,8 +746,6 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                     // its pipes. Only a zero-byte read establishes physical EOF.
                     var count = await output.ReadAsync(buffer);
                     if (count == 0) { _stdoutEof = true; break; }
-                    if (count > HarnessProviderLimits.MaxProviderStreamBytes - total) throw ClaudeCodeProtocol.Failure("an oversized native stream");
-                    total += count;
                     for (var offset = 0; offset < count;)
                     {
                         var newline = Array.IndexOf(buffer, (byte)'\n', offset, count - offset);
@@ -731,12 +754,18 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                         line.Write(buffer, offset, end - offset);
                         if (newline >= 0)
                         {
-                            using var document = JsonDocument.Parse(line.GetBuffer().AsMemory(0, checked((int)line.Length)), new JsonDocumentOptions { MaxDepth = 64 });
+                            var frameBytes = checked((int)line.Length);
+                            using var document = JsonDocument.Parse(line.GetBuffer().AsMemory(0, frameBytes), new JsonDocumentOptions { MaxDepth = 64 });
                             var value = document.RootElement.Clone();
                             line.SetLength(0);
                             if (value.ValueKind != JsonValueKind.Object) throw ClaudeCodeProtocol.Failure("a nonobject native frame");
                             var type = ClaudeCodeProtocol.String(value, "type", 100);
-                            if (type == "control_cancel_request")
+                            // --verbose echoes every tool result back as a `user` frame (an image
+                            // result is tens of MiB). Harness never consumes those echoes, so they
+                            // are not retained or charged to the stream bound, which covers only
+                            // frames handed to the turn (and so bounds what the channel holds).
+                            if (type == "user") { }
+                            else if (type == "control_cancel_request")
                             {
                                 var id = ClaudeCodeProtocol.String(value, "request_id", 100);
                                 if (_toolTokens.TryGetValue(id, out var source)) Cancel(source.Signal);
@@ -785,7 +814,13 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                                         handled = true;
                                     }
                                 }
-                                if (!handled) await _messages.Writer.WriteAsync(value);
+                                if (!handled)
+                                {
+                                    if (frameBytes > HarnessProviderLimits.MaxProviderStreamBytes - total)
+                                        throw ClaudeCodeProtocol.Failure("an oversized native stream");
+                                    total += frameBytes;
+                                    await _messages.Writer.WriteAsync(value);
+                                }
                             }
                         }
                         offset = newline < 0 ? count : newline + 1;
@@ -831,7 +866,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
 
         private void Kill()
         {
-            try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); }
+            try { if (!_process.HasExited) _ = NativeProcessSignals.KillTree(_process); }
             catch (InvalidOperationException) when (_process.HasExited) { }
         }
 

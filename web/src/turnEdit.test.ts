@@ -34,6 +34,16 @@ test('an edit counts the visible turns it hides and builds its request', () => {
   assert.equal(last.hiddenTurns, 1)
 })
 
+test('later turns are counted by instant, not by timestamp text', () => {
+  // The server trims fractional zeros: '…:00Z' sorts after '…:00.5Z' as text, and '.1Z' after '.12Z'.
+  const edited = message('b', '2026-10-26T10:00:00.1Z')
+  const transcript = [message('a', '2026-10-26T10:00:00Z'), edited, message('c', '2026-10-26T10:00:00.12Z'),
+    message('d', '2026-10-26T10:00:00.5Z')]
+  assert.equal(beginTurnEdit({ ...edited, runId: 'run-b' }, transcript.slice(1), '', 'request-3').hiddenTurns, 3)
+  assert.equal(beginTurnEdit({ ...edited, runId: 'run-b' }, transcript, '', 'request-3').hiddenTurns, 3)
+  assert.equal(beginTurnEdit({ ...transcript[0]!, runId: 'run-a' }, transcript, '', 'request-4').hiddenTurns, 4)
+})
+
 test('the edit notice says what is hidden and whether files are restored', () => {
   const edit = beginTurnEdit({ ...message('a', '2026-10-26T10:00:00Z'), runId: 'run-a' },
     [message('a', '2026-10-26T10:00:00Z'), message('b', '2026-10-26T10:01:00Z')], '', 'request-1')

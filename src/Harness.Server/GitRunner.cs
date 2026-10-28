@@ -270,7 +270,7 @@ internal static class GitRunner
                 return Result("execution_failed", null,
                     "Trusted supervisor exited without protected process-settlement proof; owned git children remain unconfirmed. No command was replayed.");
             }
-            if (await ExecTool.TerminateRemainingProcessGroupAsync(processGroupId))
+            if (await ExecTool.TerminateRemainingProcessGroupAsync(processGroupId, useTrustedLauncher))
             {
                 await ExecTool.FinishReadersBestEffortAsync(process, readerShutdown, stdoutTask, stderrTask);
                 return Result("execution_failed", null, "Git left background processes running; Harness terminated them.");

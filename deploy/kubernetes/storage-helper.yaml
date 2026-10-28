@@ -83,6 +83,11 @@ spec:
             # server's ProjectStorage__DeniedNetworks (docs/remote-storage.md "Server addresses").
             - name: HARNESS_STORAGE_DENIED_NETWORKS
               value: 172.16.64.0/18,10.96.0.0/12
+            # Peer cluster node LAN addresses (docs/remote-storage.md "Server addresses"). This node's
+            # own addresses are derived from the helper's interfaces at mount time; listing all nodes
+            # here also refuses shares that name another node.
+            - name: HARNESS_STORAGE_NODE_ADDRESSES
+              value: 172.16.0.10,172.16.0.11,172.16.0.12
             - name: DOTNET_EnableDiagnostics
               value: "0"
           resources:

@@ -8,6 +8,19 @@ export function compactModelName(model: string | null | undefined): string {
   return parts.at(-1) ?? model
 }
 
+/** Health is re-read while the page is visible: soon while either part is unavailable or unchecked
+ * (a restarted server or database recovers without a reload), rarely once both are ready. */
+export const HEALTH_RETRY_MS = 10_000
+export const HEALTH_READY_MS = 60_000
+export const healthPollDelay = (api: ShellHealth, database: ShellHealth): number =>
+  api === 'ready' && database === 'ready' ? HEALTH_READY_MS : HEALTH_RETRY_MS
+
+/** `GET /api/health/live` and `/api/health/ready` (Program.cs): anything else, or a failed read, is unavailable. */
+export const liveHealth = (value: unknown): ShellHealth =>
+  typeof value === 'object' && value !== null && (value as { status?: unknown }).status === 'live' ? 'ready' : 'unavailable'
+export const readyHealth = (value: unknown): ShellHealth => typeof value === 'object' && value !== null
+  && (value as { status?: unknown }).status === 'ready' && (value as { database?: unknown }).database === 'ready' ? 'ready' : 'unavailable'
+
 export function shellHealthLabel(api: ShellHealth, database: ShellHealth): string {
   if (api === 'unavailable' || database === 'unavailable') return 'System issue'
   if (api === 'checking' || database === 'checking') return 'Checking system'

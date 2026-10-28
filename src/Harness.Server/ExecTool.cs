@@ -217,7 +217,7 @@ internal static class ExecTool
             if (command.Length > MaxCommandLength)
             {
                 command = null;
-                error = $"Exec argument 'command' exceeded {MaxCommandLength} characters.";
+                error = $"Exec argument 'command' exceeded {MaxCommandLength} characters. Write the commands to a workspace script with file_create and run it (for example 'bash scripts/task.sh').";
                 return false;
             }
 
@@ -369,7 +369,7 @@ internal static class ExecTool
                         "Trusted supervisor exited without protected process-settlement proof. Owned children remain unconfirmed; controlled isolated-runtime recovery is required. No command was replayed.",
                         stdout, stderr, environment, processOwner);
                 }
-                if (await TerminateRemainingProcessGroupAsync(processGroupId))
+                if (await TerminateRemainingProcessGroupAsync(processGroupId, useTrustedLauncher))
                 {
                     await FinishReadersBestEffortAsync(
                         process, readerShutdown, stdoutTask, stderrTask);
@@ -633,7 +633,7 @@ internal static class ExecTool
             ProcessSettlementConfirmed: processOwner?.ConfirmSettlement() == true);
     }
 
-    internal static async Task TerminateProcessGroupAsync(int processGroupId)
+    private static async Task TerminateProcessGroupAsync(int processGroupId)
     {
         SignalProcessGroup(processGroupId, SigTerm);
         if (await WaitForProcessGroupExitAsync(processGroupId, ProcessGroupShutdownGrace))
@@ -649,22 +649,13 @@ internal static class ExecTool
     internal static async Task TerminateExecutionAsync(
         Process process, int processGroupId, bool supervised = false)
     {
-        if (supervised && !process.HasExited)
+        if (supervised)
         {
-            // Keep the trusted launcher alive while it cleans up its owned
-            // descendants. Its native TERM/KILL budget is four seconds.
-            if (kill(process.Id, SigTerm) == 0)
-            {
-                using var cleanupDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
-                try
-                {
-                    await process.WaitForExitAsync(cleanupDeadline.Token);
-                    return;
-                }
-                catch (OperationCanceledException) when (cleanupDeadline.IsCancellationRequested)
-                { /* Escalate a stuck supervisor below. */ }
-            }
+            await TerminateSupervisorAsync(process);
+            return;
         }
+        // Managed (development) sandbox: no supervisor owns the command's descendants, so its
+        // process group is the only handle on them.
         try
         {
             process.Kill(entireProcessTree: true);
@@ -680,8 +671,45 @@ internal static class ExecTool
         await TerminateProcessGroupAsync(processGroupId);
     }
 
-    internal static async Task<bool> TerminateRemainingProcessGroupAsync(int processGroupId)
+    // The trusted launcher owns every descendant (subreaper) and stops them itself, through
+    // pinned process handles, before its settlement proof; the runtime signals only the launcher
+    // and only through a proved handle. The launcher's own process group holds just the launcher
+    // (the command runs in its own session), so a numeric group signal could reach nothing of
+    // the command and, after the launcher exits, only an unrelated group reusing that number.
+    private static async Task TerminateSupervisorAsync(Process process)
     {
+        if (StartedProcessSignals.Signal(process, StartedProcessSignals.SigTerm) == StartedProcessSignals.Outcome.Delivered)
+        {
+            // Its native TERM/KILL budget for its descendants is four seconds.
+            using var cleanupDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            try
+            {
+                await process.WaitForExitAsync(cleanupDeadline.Token);
+                return;
+            }
+            catch (OperationCanceledException) when (cleanupDeadline.IsCancellationRequested)
+            {
+                // A stuck supervisor is killed; it then writes no settlement proof, so its
+                // descendants stay unconfirmed and keep their ownership.
+                _ = StartedProcessSignals.Signal(process, StartedProcessSignals.SigKill);
+            }
+        }
+        using var exitDeadline = new CancellationTokenSource(ProcessGroupShutdownGrace);
+        try { await process.WaitForExitAsync(exitDeadline.Token); }
+        catch (OperationCanceledException) when (exitDeadline.IsCancellationRequested)
+        {
+            throw new IOException("Command cleanup could not confirm that the trusted supervisor exited.");
+        }
+    }
+
+    /// <summary>
+    /// After a managed-sandbox command exits, stops what it left in its process group; true when
+    /// something was left. A supervised (trusted launcher) command never needs this: the launcher
+    /// stopped its descendants and its settlement proof says whether that was confirmed.
+    /// </summary>
+    internal static async Task<bool> TerminateRemainingProcessGroupAsync(int processGroupId, bool supervised)
+    {
+        if (supervised) return false;
         if (GetLiveProcessGroupMembers(processGroupId).Count == 0)
             return false;
         await TerminateProcessGroupAsync(processGroupId);

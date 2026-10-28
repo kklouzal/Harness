@@ -26,10 +26,12 @@ internal static class WorkspaceFileSystem
     private const uint StatxNlink = 0x0004;
     private const ushort OwnerExecute = 0x40;
     private const uint StatxUid = 0x0008;
+    private const uint StatxModificationTime = 0x0040;
     private const ushort FileTypeMask = 0xf000;
     private const ushort RegularFileType = 0x8000;
     private const int ErrorNotFound = 2;
     private const int ErrorNotDirectory = 20;
+    private const int ErrorCrossDevice = 18;
     private const int ErrorAlreadyExists = 17;
     private const int ErrorDirectoryNotEmpty = 39;
     private const int ErrorSymlinkLoop = 40;
@@ -225,6 +227,58 @@ internal static class WorkspaceFileSystem
         catch { current.Dispose(); throw; }
     }
 
+    // Publication staging. A prepared file is published by renameat2 from its source name, so
+    // that name must stay out of reach of every workspace writer until the rename: a temporary
+    // name inside the execution root can be replaced by a sandboxed command between the last
+    // check and the rename, publishing other bytes under a result that reports the prepared ones.
+    // The staging directory is therefore a sibling of the execution root, created by the service:
+    // <root>/.harness-staging for an agent workspace, projects/<p>/worktrees/.harness-staging for a
+    // worktree. No sandbox policy grants either parent (agent roots grant only <root>/<agent>,
+    // worktree policies only paths beneath worktrees/<c>, repo.git, caches), so sandboxed commands,
+    // language servers, checks and browsers can neither list, read nor change it. The sibling is on
+    // the root's own mount in every supported layout (one workspace volume; a remote share mounted
+    // at projects/<p>); a root that is itself a separate mount is refused at the rename (EXDEV)
+    // instead of falling back to an unprotected name.
+    internal const string PublicationStagingDirectoryName = ".harness-staging";
+    private static readonly TimeSpan AbandonedStagingAge = TimeSpan.FromHours(24);
+    private const int MaximumAbandonedStagingRemovals = 64;
+
+    internal static DirectoryHandle OpenPublicationStaging(string workspace)
+    {
+        RequireLinux();
+        var fullPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
+        var parentPath = Path.GetDirectoryName(fullPath)
+                         ?? throw new IOException("Workspace path has no parent directory for publication staging.");
+        using var parent = OpenHandle(parentPath, OPath | ODirectory | OCloexec);
+        if (MkdirAt(parent, PublicationStagingDirectoryName, 0x1c0) != 0)
+        {
+            var error = Marshal.GetLastPInvokeError();
+            if (error != ErrorAlreadyExists)
+                throw NativeIOException("Could not create the publication staging directory", error);
+        }
+        // No link and no mount crossing: the directory is a plain child on the parent's mount.
+        var staging = new DirectoryHandle(
+            OpenAt2Handle(parent, PublicationStagingDirectoryName, OPath | ODirectory | ONoFollow | OCloexec, 0), ".");
+        try
+        {
+            staging.RemoveAbandonedStagingFiles();
+            return staging;
+        }
+        catch { staging.Dispose(); throw; }
+    }
+
+    internal static string NewStagingName() => $"{Guid.NewGuid():N}.tmp";
+
+    // A refused rename because source and destination are on different mounts.
+    internal static bool IsCrossMountPublication(IOException exception) =>
+        exception is WorkspaceIOException { NativeErrorCode: ErrorCrossDevice };
+
+    internal const string CrossMountPublicationMessage =
+        "Files are published by an atomic rename from a protected staging directory beside the execution root, " +
+        "and that directory is on a different mount than the destination. A workspace or worktree that is its own " +
+        "mount point is not a supported storage layout; mount the whole workspace volume (or a project share at " +
+        "projects/<project-id>) instead. No file was changed.";
+
     internal static async Task<CreatedFile> CreateNewFileAsync(
         string relativePath,
         string workspace,
@@ -232,22 +286,28 @@ internal static class WorkspaceFileSystem
         CancellationToken cancellationToken)
     {
         var parent = OpenParent(workspace, relativePath, createParents: true);
-        var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
-        try
+        DirectoryHandle staging;
+        try { staging = OpenPublicationStaging(workspace); }
+        catch { parent.Dispose(); throw; }
+        using (staging)
         {
-            await using (var stream = parent.CreateNewFile(temporaryName))
+            var temporaryName = NewStagingName();
+            try
             {
-                await stream.WriteAsync(content, cancellationToken);
-                await stream.FlushAsync(cancellationToken);
+                await using (var stream = staging.CreateNewFile(temporaryName))
+                {
+                    await stream.WriteAsync(content, cancellationToken);
+                    await stream.FlushAsync(cancellationToken);
+                }
+                parent.PublishFrom(staging, temporaryName, overwrite: false);
+                return new CreatedFile(parent);
             }
-            parent.Publish(temporaryName, overwrite: false);
-            return new CreatedFile(parent);
-        }
-        catch (Exception operationFailure)
-        {
-            try { CleanupTemporaryFile(parent, temporaryName, operationFailure); }
-            finally { parent.Dispose(); }
-            throw;
+            catch (Exception operationFailure)
+            {
+                try { CleanupTemporaryFile(staging, temporaryName, operationFailure); }
+                finally { parent.Dispose(); }
+                throw;
+            }
         }
     }
 
@@ -439,11 +499,29 @@ internal static class WorkspaceFileSystem
             }
             if (depth > MaximumTreeDepth) throw new IOException("Directory tree exceeds the supported depth.");
             using (var child = OpenExistingDirectory(name))
-                foreach (var entry in child.EnumerateEntryNames().ToArray())
+            {
+                var names = child.EnumerateEntryNames().ToArray();
+                // Unlinking an entry requires write+execute on its directory, not on the entry, so a
+                // read-only directory (0555, or 0500) refuses its own children. Grant ourselves write
+                // on the pinned directory before deleting its contents. The fd is already pinned to
+                // this real directory (opened O_NOFOLLOW), so this never follows a symlink.
+                if (names.Length > 0) child.EnsureOwnerTraversable();
+                foreach (var entry in names)
                     child.DeleteTree(entry, depth + 1);
+            }
             if (UnlinkAt(_handle, name, AtRemoveDirectory) == 0) return;
             var error = Marshal.GetLastPInvokeError();
             if (error != ErrorNotFound) throw NativeIOException("Could not delete workspace directory", error);
+        }
+
+        // Adds owner read/write/execute to this pinned directory (via its /proc/self/fd entry, so the
+        // pinned inode is changed, never a path that could be swapped for a symlink). Used only while
+        // deleting the directory, where its resulting mode has no observable effect.
+        private void EnsureOwnerTraversable()
+        {
+            // 0700: owner rwx is enough to list, traverse and unlink the doomed directory's entries.
+            if (Chmod(DescriptorPath(_handle), 0x1c0) != 0)
+                throw NativeIOException("Could not make workspace directory writable for deletion");
         }
 
         // Allocated bytes beneath an entry (itself included), without following links.
@@ -598,7 +676,45 @@ internal static class WorkspaceFileSystem
             }
         }
 
-        internal void Publish(string temporaryName, bool overwrite) => Publish(temporaryName, FileName, overwrite);
+        // Atomically publishes a file prepared in the publication staging directory as this
+        // handle's FileName: replacement (overwrite) or create-only (RENAME_NOREPLACE).
+        internal void PublishFrom(DirectoryHandle staging, string stagingName, bool overwrite)
+        {
+            if (RenameAt2(staging._handle, stagingName, _handle, FileName, overwrite ? 0 : RenameNoReplace) == 0)
+                return;
+            var error = Marshal.GetLastPInvokeError();
+            if (error == ErrorCrossDevice) throw new WorkspaceIOException(CrossMountPublicationMessage, error);
+            throw NativeIOException("Could not atomically publish workspace file", error);
+        }
+
+        // Files a crashed process left behind. Only this service creates entries here, a live
+        // publication finishes in far less than the age bound, and the removal count is bounded
+        // per open so a large backlog is drained over several publications.
+        internal void RemoveAbandonedStagingFiles()
+        {
+            var cutoff = (DateTimeOffset.UtcNow - AbandonedStagingAge).ToUnixTimeSeconds();
+            var removed = 0;
+            foreach (var name in EnumerateEntryNames().ToArray())
+            {
+                if (removed == MaximumAbandonedStagingRemovals) return;
+                if (!IsStagingName(name)) continue;
+                if (Statx(_handle, name, AtSymlinkNoFollow, StatxType | StatxModificationTime, out var metadata) != 0)
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    if (error == ErrorNotFound) continue;
+                    throw NativeIOException("Could not inspect an abandoned publication staging file", error);
+                }
+                if ((metadata.Mask & (StatxType | StatxModificationTime)) != (StatxType | StatxModificationTime)
+                    || (metadata.Mode & FileTypeMask) != RegularFileType
+                    || metadata.ModificationSeconds > cutoff)
+                    continue;
+                if (TryDeleteFile(name)) removed++;
+            }
+        }
+
+        private static bool IsStagingName(string name) =>
+            name.Length == 36 && name.EndsWith(".tmp", StringComparison.Ordinal)
+            && name.AsSpan(0, 32).IndexOfAnyExcept("0123456789abcdef") < 0;
 
         internal void Publish(string temporaryName, string destinationName, bool overwrite)
         {
@@ -814,6 +930,7 @@ internal static class WorkspaceFileSystem
         [FieldOffset(28)] internal ushort Mode;
         [FieldOffset(40)] internal ulong Size;
         [FieldOffset(48)] internal ulong Blocks;
+        [FieldOffset(112)] internal long ModificationSeconds; // stx_mtime.tv_sec
     }
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
@@ -840,6 +957,11 @@ internal static class WorkspaceFileSystem
         string path,
         ref OpenHow how,
         nuint size);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "chmod", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int Chmod(string path, uint mode);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "mkdirat", SetLastError = true, CharSet = CharSet.Ansi,

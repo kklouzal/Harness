@@ -253,8 +253,10 @@ internal sealed class InteractiveSessionManager(
             {
                 try
                 {
+                    // Only the launcher, through a proved process handle; its PTY hangup then
+                    // ends the command session.
                     if (process is not null && !process.HasExited)
-                        process.Kill(entireProcessTree: true);
+                        _ = StartedProcessSignals.Signal(process, StartedProcessSignals.SigKill);
                 }
                 catch
                 {
@@ -1207,7 +1209,9 @@ internal sealed class InteractiveSession : IAsyncDisposable
             if (!_process.HasExited)
             {
                 Interlocked.Exchange(ref _forcedTermination, 1);
-                _process.Kill(entireProcessTree: true);
+                // Only the launcher, through a proved process handle: its PTY then hangs up the
+                // command session, and the missing cleanup marker leaves settlement unconfirmed.
+                _ = StartedProcessSignals.Signal(_process, StartedProcessSignals.SigKill);
             }
         }
         catch

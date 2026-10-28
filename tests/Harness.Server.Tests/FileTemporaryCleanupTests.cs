@@ -47,26 +47,99 @@ public sealed class FileTemporaryCleanupTests
         BestFitMapping = false, ThrowOnUnmappableChar = true)]
     private static extern int Mkfifo(string path, uint mode);
 
+    // Each fixture owns its own parent, so the publication staging sibling
+    // (<parent>/.harness-staging) is private to that fixture.
+    private static (string Parent, string Workspace, string Staging) NewFixture(string label)
+    {
+        var parent = Path.Combine(Path.GetTempPath(), label, Guid.NewGuid().ToString("N"));
+        var workspace = Path.Combine(parent, "workspace");
+        Directory.CreateDirectory(workspace);
+        return (parent, workspace, Path.Combine(parent, WorkspaceFileSystem.PublicationStagingDirectoryName));
+    }
+
     [Fact]
     public async Task SuccessfulPublicationConsumesStagingOwnershipAndNeverDeletesAReusedName()
     {
-        var workspace = Path.Combine(Path.GetTempPath(), "harness-file-cleanup", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(workspace);
-        var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
-        var replacementPath = Path.Combine(workspace, temporaryName);
+        var (parent, workspace, stagingPath) = NewFixture("harness-file-cleanup");
+        var temporaryName = WorkspaceFileSystem.NewStagingName();
+        var replacementPath = Path.Combine(stagingPath, temporaryName);
         var targetPath = Path.Combine(workspace, "published.txt");
         try
         {
             using var directory = WorkspaceFileSystem.OpenParent(workspace, "published.txt", createParents: false);
-            await using (var staging = directory.CreateNewFile(temporaryName))
-                await staging.WriteAsync(Encoding.UTF8.GetBytes("Published original payload"));
-            directory.Publish(temporaryName, overwrite: false);
+            using var staging = WorkspaceFileSystem.OpenPublicationStaging(workspace);
+            await using (var stream = staging.CreateNewFile(temporaryName))
+                await stream.WriteAsync(Encoding.UTF8.GetBytes("Published original payload"));
+            directory.PublishFrom(staging, temporaryName, overwrite: false);
             await File.WriteAllTextAsync(replacementPath, "Another writer's independent artifact");
-            WorkspaceFileSystem.CleanupTemporaryFile(directory, temporaryName, published: true);
+            WorkspaceFileSystem.CleanupTemporaryFile(staging, temporaryName, published: true);
             Assert.Equal("Published original payload", await File.ReadAllTextAsync(targetPath));
             Assert.Equal("Another writer's independent artifact", await File.ReadAllTextAsync(replacementPath));
         }
-        finally { Directory.Delete(workspace, recursive: true); }
+        finally { Directory.Delete(parent, recursive: true); }
+    }
+
+    [Fact]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public void PublicationStagingIsAPrivateSiblingOfTheRootAndRemovesOnlyAbandonedStagingFiles()
+    {
+        var (parent, workspace, stagingPath) = NewFixture("harness-file-staging");
+        try
+        {
+            using (WorkspaceFileSystem.OpenPublicationStaging(workspace)) { }
+            Assert.True(Directory.Exists(stagingPath));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute,
+                File.GetUnixFileMode(stagingPath) & (UnixFileMode)0x1ff);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(workspace));
+
+            var abandoned = Path.Combine(stagingPath, WorkspaceFileSystem.NewStagingName());
+            var recent = Path.Combine(stagingPath, WorkspaceFileSystem.NewStagingName());
+            var foreign = Path.Combine(stagingPath, "not-a-staging-name.tmp");
+            foreach (var path in new[] { abandoned, recent, foreign }) File.WriteAllText(path, "fixture");
+            File.SetLastWriteTimeUtc(abandoned, DateTime.UtcNow.AddDays(-2));
+            File.SetLastWriteTimeUtc(foreign, DateTime.UtcNow.AddDays(-2));
+            using (WorkspaceFileSystem.OpenPublicationStaging(workspace)) { }
+            Assert.False(File.Exists(abandoned));
+            Assert.True(File.Exists(recent));
+            Assert.True(File.Exists(foreign));
+
+            // A link or non-directory in place of the staging directory is refused, never followed.
+            Directory.Delete(stagingPath, recursive: true);
+            Directory.CreateSymbolicLink(stagingPath, workspace);
+            Assert.ThrowsAny<IOException>(() => WorkspaceFileSystem.OpenPublicationStaging(workspace));
+        }
+        finally { Directory.Delete(parent, recursive: true); }
+    }
+
+    [Fact]
+    public async Task PublicationAcrossMountsIsRefusedWithTheLayoutReason()
+    {
+        var shared = "/dev/shm";
+        Assert.SkipWhen(!Directory.Exists(shared)
+                        || new DriveInfo(shared).Name == new DriveInfo(Path.GetTempPath()).Name,
+            "Needs /dev/shm and the temporary directory on different mounts.");
+        var (parent, workspace, _) = NewFixture("harness-file-mounts");
+        var otherParent = Path.Combine(shared, "harness-file-mounts", Guid.NewGuid().ToString("N"));
+        var otherWorkspace = Path.Combine(otherParent, "workspace");
+        Directory.CreateDirectory(otherWorkspace);
+        try
+        {
+            using var directory = WorkspaceFileSystem.OpenParent(workspace, "published.txt", createParents: false);
+            using var staging = WorkspaceFileSystem.OpenPublicationStaging(otherWorkspace);
+            var temporaryName = WorkspaceFileSystem.NewStagingName();
+            await using (var stream = staging.CreateNewFile(temporaryName))
+                await stream.WriteAsync("payload"u8.ToArray());
+            var refused = Assert.ThrowsAny<IOException>(() => directory.PublishFrom(staging, temporaryName, overwrite: false));
+            Assert.True(WorkspaceFileSystem.IsCrossMountPublication(refused));
+            Assert.Contains("not a supported storage layout", refused.Message, StringComparison.Ordinal);
+            Assert.False(File.Exists(Path.Combine(workspace, "published.txt")));
+            WorkspaceFileSystem.CleanupTemporaryFile(staging, temporaryName, refused);
+        }
+        finally
+        {
+            Directory.Delete(parent, recursive: true);
+            Directory.Delete(otherParent, recursive: true);
+        }
     }
 
     [Theory]
@@ -76,8 +149,7 @@ public sealed class FileTemporaryCleanupTests
     [InlineData(true, true)]
     public async Task CleanupFailureIsExplicitWithoutRecursiveDeletionOrHidingCancellation(bool edit, bool cancel)
     {
-        var workspace = Path.Combine(Path.GetTempPath(), "harness-file-cleanup", Guid.NewGuid().ToString("N"));
-        Directory.CreateDirectory(workspace);
+        var (parent, workspace, stagingPath) = NewFixture("harness-file-cleanup");
         using var cancellation = new CancellationTokenSource();
         var target = Path.Combine(workspace, "result.txt");
         string? temporary = null;
@@ -87,7 +159,11 @@ public sealed class FileTemporaryCleanupTests
             if (edit) await File.WriteAllBytesAsync(target, original);
             Task ReplaceStagedArtifact()
             {
-                temporary = Assert.Single(Directory.EnumerateFiles(workspace, ".harness-*.tmp"));
+                // The staged file lives only in the protected staging sibling. This
+                // trusted fixture (not a sandboxed writer) makes its cleanup fail by
+                // putting a non-empty directory at that name, then fails the operation.
+                Assert.Empty(Directory.EnumerateFiles(workspace, "*.tmp", SearchOption.AllDirectories));
+                temporary = Assert.Single(Directory.EnumerateFiles(stagingPath));
                 File.Delete(temporary);
                 Directory.CreateDirectory(temporary);
                 File.WriteAllText(Path.Combine(temporary, "retained.txt"), "owned adversarial fixture; do not recursively erase during cleanup");
@@ -96,7 +172,7 @@ public sealed class FileTemporaryCleanupTests
                     cancellation.Cancel();
                     throw new OperationCanceledException("Original fixture cancellation", cancellation.Token);
                 }
-                return Task.CompletedTask;
+                throw new IOException("Original fixture publication failure");
             }
             async Task Act()
             {
@@ -126,6 +202,6 @@ public sealed class FileTemporaryCleanupTests
             if (edit) Assert.Equal(original, await File.ReadAllBytesAsync(target));
             else Assert.False(File.Exists(target) || Directory.Exists(target));
         }
-        finally { Directory.Delete(workspace, recursive: true); }
+        finally { Directory.Delete(parent, recursive: true); }
     }
 }

@@ -33,7 +33,16 @@ public sealed class EmbeddingSpaceGuardTests
         var legacy = SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(legacyFields.Select(field =>
             Encoding.UTF8.GetByteCount(field).ToString(CultureInfo.InvariantCulture) + ":" + field))));
 
-        Assert.Equal(legacy, EmbeddingIndexProfile.Fingerprint(provider));
+        // The space identity omits the request timeout (it cannot change a vector); the
+        // former formula survives as the attempt identity of index jobs and failures, and
+        // the schema upgrade relabels vectors from it (MemoryEmbeddingSpacePostgreSqlTests).
+        Assert.Equal(legacy, EmbeddingIndexProfile.AttemptFingerprint(provider));
+        string[] spaceFields = [.. legacyFields.Where((_, index) => index != 6)];
+        var space = SHA256.HashData(Encoding.UTF8.GetBytes(string.Concat(spaceFields.Select(field =>
+            Encoding.UTF8.GetByteCount(field).ToString(CultureInfo.InvariantCulture) + ":" + field))));
+        Assert.Equal(space, EmbeddingIndexProfile.Fingerprint(provider));
+        Assert.Equal(space, EmbeddingIndexProfile.Fingerprint(provider with { RequestTimeout = TimeSpan.FromSeconds(30) }));
+        Assert.NotEqual(legacy, EmbeddingIndexProfile.AttemptFingerprint(provider with { RequestTimeout = TimeSpan.FromSeconds(30) }));
         var first = EmbeddingIndexProfile.Fingerprint(provider with { EmbeddingSpaceGeneration = 1 });
         var second = EmbeddingIndexProfile.Fingerprint(provider with { EmbeddingSpaceGeneration = 2 });
         Assert.NotEqual(legacy, first);

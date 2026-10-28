@@ -314,7 +314,7 @@ internal static class CloakInboundMapper
             content, occurredAt, RepliedTo: ReadReply(value),
             Mentions: ReadMentions(value),
             Attachments: ReadAttachments(value, address), QuestionId: questionId,
-            CommandName: commandName);
+            CommandName: commandName, NativeUserName: Optional(value, "userName", 500));
     }
 
     private static ChannelNativeReply? ReadReply(JsonElement value)
@@ -336,7 +336,8 @@ internal static class CloakInboundMapper
         }
         return new(Required(reply, "messageId", 500),
             Required(reply, "userId", 500), occurredAt,
-            Optional(reply, "content", 4_000), Optional(reply, "userDisplayName", 500));
+            Optional(reply, "content", 4_000), Optional(reply, "userDisplayName", 500),
+            Optional(reply, "userName", 500));
     }
 
     private static IReadOnlyList<ChannelMentionTarget> ReadMentions(JsonElement value)
@@ -1080,7 +1081,7 @@ internal sealed class CloakRuntimeHost(
                 {
                     if (retry.Revision != account.Revision)
                         _retries.Remove(account.Context.Id);
-                    else if (retry.NextAttemptAt > DateTime.UtcNow)
+                    else if (System.Diagnostics.Stopwatch.GetElapsedTime(retry.ScheduledAt) < retry.Delay)
                         continue;
                 }
             }
@@ -2368,7 +2369,7 @@ internal sealed class CloakRuntimeHost(
         var next = CalculateRetry(
             accountId, revision, current?.Revision, current?.AttemptCount ?? 0);
         _retries[accountId] = new(revision, next.AttemptCount,
-            DateTime.UtcNow.Add(next.Delay));
+            System.Diagnostics.Stopwatch.GetTimestamp(), next.Delay);
     }
 
     internal static (int AttemptCount, TimeSpan Delay) CalculateRetry(
@@ -2461,10 +2462,13 @@ internal sealed class CloakRuntimeHost(
         internal bool TargetsOverflowed { get; set; }
     }
 
+    // The backoff is an elapsed interval on the monotonic clock: a wall-clock step neither
+    // stalls nor hastens the next start.
     private sealed record RetryState(
         long Revision,
         int AttemptCount,
-        DateTime NextAttemptAt);
+        long ScheduledAt,
+        TimeSpan Delay);
 
     private sealed record CloakRejection(Guid DeliveryId, int? Code, string Error);
 }

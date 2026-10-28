@@ -311,6 +311,10 @@ internal static class UserNotificationEndpoints
     {
         app.MapGet("/api/notifications/state", GetStateAsync);
         app.MapGet("/api/notifications/events", StreamAsync);
+        // Bounded owned protocol (AttentionPages). Versioned routes fail closed on an
+        // older server instead of silently returning the complete legacy array.
+        app.MapGet("/api/notifications/state/v2", GetStatePageAsync);
+        app.MapGet("/api/notifications/events/v2", StreamInvalidationsAsync);
         app.MapDelete("/api/conversations/{conversationId:guid}/pending-question/{executionId:guid}",
             DismissQuestionAsync);
         app.MapGet("/api/push/configuration", (WebPushSettings settings) => Results.Ok(new
@@ -335,12 +339,65 @@ internal static class UserNotificationEndpoints
                 cancellationToken)
         });
 
-    private static async Task StreamAsync(
+    private static async Task<IResult> GetStatePageAsync(
+        HttpContext context,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        AttentionCursor? cursor = null;
+        Guid? agentId = null, conversationId = null;
+        foreach (var (name, values) in context.Request.Query)
+        {
+            if (values.Count != 1 || values[0] is not { Length: > 0 } value)
+                return Results.BadRequest(new { error = "Each attention query field must appear once with a value." });
+            switch (name)
+            {
+                case "cursor" when AttentionCursor.TryParse(value, out var position):
+                    cursor = position;
+                    break;
+                case "agentId" when Guid.TryParseExact(value, "D", out var agent):
+                    agentId = agent;
+                    break;
+                case "conversationId" when Guid.TryParseExact(value, "D", out var conversation):
+                    conversationId = conversation;
+                    break;
+                case "cursor" or "agentId" or "conversationId":
+                    return Results.BadRequest(new { error = $"The attention {name} is malformed." });
+                default:
+                    return Results.BadRequest(new { error = "The attention query has an unsupported field." });
+            }
+        }
+        return Results.Ok(await AttentionPages.ReadAsync(configuration.GetConnectionString("Postgres"),
+            currentIdentity.User.Id, cursor, agentId, conversationId, cancellationToken));
+    }
+
+    private static Task StreamAsync(
         HttpContext context,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         IHostApplicationLifetime lifetime,
-        UserNotificationBroadcaster broadcaster)
+        UserNotificationBroadcaster broadcaster) =>
+        StreamSubscriptionAsync(context, lifetime, broadcaster, currentIdentity, token => WriteAttentionAsync(context.Response,
+            ReadPendingQuestionsAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, token), token));
+
+    // The bounded protocol never reads questions here: each attention change, the initial
+    // connection and drop recovery send one constant invalidation and the client rereads its page.
+    private static Task StreamInvalidationsAsync(
+        HttpContext context,
+        CurrentIdentity currentIdentity,
+        IHostApplicationLifetime lifetime,
+        UserNotificationBroadcaster broadcaster) =>
+        StreamSubscriptionAsync(context, lifetime, broadcaster, currentIdentity, token => WriteEventAsync(context.Response,
+            "attention-invalidated", new { protocol = AttentionPages.Protocol }, token));
+
+    private static async Task StreamSubscriptionAsync(
+        HttpContext context,
+        IHostApplicationLifetime lifetime,
+        UserNotificationBroadcaster broadcaster,
+        CurrentIdentity currentIdentity,
+        Func<CancellationToken, Task> publishAttention)
     {
         using var subscription = broadcaster.Subscribe(currentIdentity.User.Id);
         if (subscription is null)
@@ -356,16 +413,22 @@ internal static class UserNotificationEndpoints
         context.Response.Headers.CacheControl = "no-cache, no-store";
         context.Response.Headers.Append("X-Accel-Buffering", "no");
         await context.Response.StartAsync(cancellationToken);
-        await StreamEventsAsync(context.Response, subscription,
-            token => ReadPendingQuestionsAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, token),
+        await StreamEventsAsync(context.Response, subscription, publishAttention,
             cancellationToken, TimeProvider.System);
     }
+
+    internal static Task StreamEventsAsync(HttpResponse response,
+        UserNotificationBroadcaster.Subscription subscription,
+        Func<CancellationToken, Task<IReadOnlyList<PendingUserQuestion>>> readAttention,
+        CancellationToken cancellationSignal, TimeProvider clock) =>
+        StreamEventsAsync(response, subscription,
+            token => WriteAttentionAsync(response, readAttention(token), token), cancellationSignal, clock);
 
     // The HTTP owner retains the subscription/signal until this task returns.
     // Only this loop can cancel its private source, retaining the first receipt.
     internal static async Task StreamEventsAsync(HttpResponse response,
         UserNotificationBroadcaster.Subscription subscription,
-        Func<CancellationToken, Task<IReadOnlyList<PendingUserQuestion>>> readAttention,
+        Func<CancellationToken, Task> publishAttention,
         CancellationToken cancellationSignal, TimeProvider clock)
     {
         using var cancellation = new CancellationTokenSource();
@@ -386,7 +449,7 @@ internal static class UserNotificationEndpoints
         try
         {
             await response.WriteAsync("retry: 2000\n\n", cancellationToken);
-            await WriteAttentionAsync(response, await readAttention(cancellationToken), cancellationToken);
+            await publishAttention(cancellationToken);
             heartbeatTimer = new PeriodicTimer(TimeSpan.FromSeconds(15), clock);
             read = subscription.Reader.ReadAsync(cancellationToken).AsTask();
             heartbeat = heartbeatTimer.WaitForNextTickAsync(cancellationToken).AsTask();
@@ -399,7 +462,7 @@ internal static class UserNotificationEndpoints
                     if (item.Notification is not null)
                         await WriteEventAsync(response, "notification", item.Notification, cancellationToken);
                     if (subscription.ShouldRefreshAttention(item))
-                        await WriteAttentionAsync(response, await readAttention(cancellationToken), cancellationToken);
+                        await publishAttention(cancellationToken);
                     read = subscription.Reader.ReadAsync(cancellationToken).AsTask();
                 }
                 if (heartbeat.IsCompleted)
@@ -408,7 +471,7 @@ internal static class UserNotificationEndpoints
                     // A drop callback can finish after the reader has drained the
                     // queue. Recover that invalidation even if no more events arrive.
                     if (subscription.ConsumeDroppedAttention())
-                        await WriteAttentionAsync(response, await readAttention(cancellationToken), cancellationToken);
+                        await publishAttention(cancellationToken);
                     await response.WriteAsync(": keepalive\n\n", cancellationToken);
                     var flush = await response.BodyWriter.FlushAsync(cancellationToken);
                     if (flush.IsCanceled || flush.IsCompleted)
@@ -647,11 +710,11 @@ internal static class UserNotificationEndpoints
         return result;
     }
 
-    private static Task WriteAttentionAsync(
+    private static async Task WriteAttentionAsync(
         HttpResponse response,
-        IReadOnlyList<PendingUserQuestion> questions,
+        Task<IReadOnlyList<PendingUserQuestion>> questions,
         CancellationToken cancellationToken) =>
-        WriteEventAsync(response, "attention-state", new { pendingQuestions = questions },
+        await WriteEventAsync(response, "attention-state", new { pendingQuestions = await questions },
             cancellationToken);
 
     private static async Task WriteEventAsync(
@@ -772,7 +835,9 @@ internal sealed class UserNotificationWorker(
         try
         {
             await readiness.WaitAsync(stoppingToken);
-            var nextCleanupAt = DateTime.MinValue;
+            // Retention cleanup runs every six hours of process uptime (monotonic, so a wall-clock
+            // step neither skips nor repeats it); the retention cutoff itself is database time.
+            long? lastCleanup = null;
             while (!stoppingToken.IsCancellationRequested)
             {
                 try
@@ -780,10 +845,10 @@ internal sealed class UserNotificationWorker(
                     await EnqueueDueRemindersAsync(stoppingToken);
                     await PublishEventsAsync(stoppingToken);
                     if (_push is not null) await DeliverPushAsync(stoppingToken);
-                    if (DateTime.UtcNow >= nextCleanupAt)
+                    if (lastCleanup is not { } last || System.Diagnostics.Stopwatch.GetElapsedTime(last) >= TimeSpan.FromHours(6))
                     {
                         await CleanupAsync(stoppingToken);
-                        nextCleanupAt = DateTime.UtcNow.AddHours(6);
+                        lastCleanup = System.Diagnostics.Stopwatch.GetTimestamp();
                     }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }

@@ -7,6 +7,7 @@ import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { attentionPage } from './attention-test-fixture.mjs'
 import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -270,7 +271,7 @@ const codingSection = (state, conversationId) => {
   const items = state.checkpoints[conversationId] ?? []
   const mode = state.modes[conversationId] ?? { mode: entry.mode, revision: entry.modeRevision }
   return { projectId: entry.projectId, projectName: state.projects.find(item => item.id === entry.projectId).name, branch: entry.branchName,
-    base: 'main', mainCommit: sha('a'), mode: mode.mode, modeRevision: mode.revision, worktreeState: 'present', syncOperation: null,
+    base: 'main', mainCommit: sha('a'), mode: mode.mode, modeRevision: mode.revision, worktreeState: state.worktreeStates?.[conversationId] ?? 'present', syncOperation: null,
     checkpointCount: items.length, latestCheckpoint: items[0] ?? null, pendingRewind: state.rewinds[conversationId] ?? null,
     buildRequested: mode.mode === 'plan' && state.buildRequests[conversationId] ? { questionId: state.buildRequests[conversationId] } : null,
     terminals: (state.terminals[conversationId] ?? []).map(item => ({ id: item.id, mode: item.mode, createdAt: item.createdAt, cleanupError: null })),
@@ -329,7 +330,7 @@ async function route(state, request) {
   if (/^\/api\/providers\/[^/]+\/models$/.test(p)) return json({ providerId: p.split('/')[3], providerType: 'fixture', availability: 'available',
     error: null, models: [{ id: 'fixture-model', name: null, displayName: 'Fixture model', description: null, contextMaximum: 262144,
       supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] })
-  if (p === '/api/notifications/state') return json({ pendingQuestions: state.pendingQuestions })
+  if (p === '/api/notifications/state/v2') return json(attentionPage(url, state.pendingQuestions))
   if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
   if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
     canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
@@ -419,7 +420,9 @@ async function route(state, request) {
     if (tail === 'upstream' && method === 'PUT') {
       const request = body()
       if (request.token && request.credentialAction !== 'replace') return json({ error: 'token only with replace' }, 400)
-      state.upstreams[id] = { ...upstreamView(state, id), url: request.url, defaultBranch: request.defaultBranch ?? 'main', branchPrefix: request.branchPrefix,
+      const [, repositoryOwner, repositoryName] = /^https:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?$/.exec(request.url)
+      state.upstreams[id] = { ...upstreamView(state, id), url: `https://github.com/${repositoryOwner}/${repositoryName}`, repositoryOwner, repositoryName,
+        defaultBranch: request.defaultBranch ?? 'main', branchPrefix: request.branchPrefix,
         autoUpdatePullRequests: request.autoUpdatePullRequests, fetchIntervalSeconds: request.fetchIntervalSeconds,
         revision: (state.upstreams[id]?.revision ?? 0) + 1, configured: true }
       return json(upstreamView(state, id))
@@ -583,6 +586,7 @@ async function route(state, request) {
     }
     if (tail === 'rewind/redo') {
       state.bodies.push({ method, path: p, body: null })
+      if (state.redoFails) return json({ error: 'Controlled redo failure' }, 503)
       const redone = state.rewinds[id].rewindId
       delete state.rewinds[id]
       return json({ rewindId: redone, state: 'redone' })
@@ -597,6 +601,7 @@ async function route(state, request) {
         checks: { state: 'failure', total: 4, failed: 1, partial: true } }
       return json({ pullRequest: state.pullRequests[id], created: true, push: 'created' })
     }
+    if (tail === 'messages' && state.failHistory?.delete(id)) return json({ error: 'Controlled history failure' }, 503)
     if (tail === 'messages') return json(state.transcripts[id]?.messages ?? [{ id: uuid(800), conversationId: id, runId: null, runSequence: null,
       role: 'user', content: 'Build the Coding mode UI.', createdAt: stamp(2) }])
     if (tail === 'runs') return json(state.transcripts[id]?.runs ?? [])
@@ -1009,6 +1014,29 @@ try {
       await inspector.getByRole('button', { name: /Turn commit #6/ }).click()
       await inspector.getByText('Changes in this turn').waitFor()
     })
+    await check('closing the pull request dialog keeps a redo error it does not own', async () => {
+      await inspector.getByRole('button', { name: /Step 2 #3/ }).click()
+      await inspector.getByRole('button', { name: 'Rewind files only' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Rewind to this checkpoint' })
+      await dialog.getByRole('button', { name: 'Rewind files' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await emitState(c1, agentA)
+      state.redoFails = true
+      await page.locator('.rewind-notice').getByRole('button', { name: 'Redo' }).click()
+      const failure = page.locator('.rewind-notice[role="alert"]', { hasText: 'Controlled redo failure' })
+      await failure.waitFor()
+      await bar.getByRole('button', { name: 'Open pull request' }).click()
+      const pullRequest = page.getByRole('dialog', { name: 'Open pull request' })
+      await pullRequest.getByText('This publishes conversation text to GitHub.').waitFor()
+      await page.keyboard.press('Escape')
+      await pullRequest.waitFor({ state: 'detached' })
+      assert.equal(await failure.count(), 1, 'the pull request dialog cleared the redo error')
+      state.redoFails = false
+      await page.locator('.rewind-notice').getByRole('button', { name: 'Redo' }).click()
+      await failure.waitFor({ state: 'detached' })
+      await emitState(c1, agentA)
+      await page.locator('.rewind-notice').waitFor({ state: 'detached' })
+    })
     await check('Files opens on the working tree (uncommitted files included), then browses the branch and main', async () => {
       await inspector.getByRole('tab', { name: /Files/ }).click()
       assert.equal(await inspector.getByRole('button', { name: 'Working tree' }).getAttribute('aria-pressed'), 'true')
@@ -1070,6 +1098,33 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('pr-chip')), true, 'focus returns to the chip')
       assert.equal(await page.getByRole('button', { name: /^merge/i }).count() + await page.getByRole('link', { name: /^merge/i }).count(), 0)
       await page.locator('.project-rail .coding-row[aria-current="true"]').getByText('PR #12 open').waitFor()
+    })
+    await check('project dialog: a drag out of a field keeps it open; with no saved token a repository connects without one', async () => {
+      await page.locator('.project-rail').getByRole('button', { name: 'Settings for Scratch' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Project settings' })
+      const name = dialog.getByLabel('Name')
+      await name.fill('Scratch draft')
+      // A press in the field released on the backdrop (a text selection dragged out) is not a backdrop click.
+      const box = await name.boundingBox()
+      await page.mouse.move(box.x + 8, box.y + box.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(4, 4, { steps: 4 })
+      await page.mouse.up()
+      assert.equal(await dialog.isVisible(), true, 'a drag released on the backdrop closed the dialog')
+      assert.equal(await name.inputValue(), 'Scratch draft')
+      await dialog.getByRole('tab', { name: 'GitHub' }).click()
+      await dialog.getByText('No token', { exact: true }).waitFor()
+      await dialog.getByLabel('Repository URL').fill('https://github.com/example/scratch')
+      await dialog.getByRole('button', { name: 'Connect repository' }).click()
+      await dialog.getByRole('button', { name: 'Save GitHub settings' }).waitFor()
+      const upstream = state.bodies.findLast(item => item.method === 'PUT' && item.path === `/api/projects/${p2}/upstream`).body
+      assert.equal(upstream.credentialAction, 'keep')
+      assert.equal('token' in upstream, false)
+      assert.equal(await dialog.getByRole('alert').count(), 0)
+      // A press that starts on the backdrop still closes it.
+      await page.mouse.click(4, 4)
+      await dialog.waitFor({ state: 'detached' })
+      delete state.upstreams[p2]
     })
     await check('project settings: write-only token, storage quota and the server’s delete refusal', async () => {
       await bar.getByRole('button', { name: 'Settings for Harness web' }).click()
@@ -1253,6 +1308,67 @@ try {
     await context.close()
   }
 
+  // 3d. While the project list cannot be read, the selected conversation's project is shown expanded but
+  // its kind is unknown: the rail must not read its storage on every update (a local project never gets
+  // a storage entry, so each re-run of the rail's effect would read it again).
+  {
+    const { context, page, state, emitState } = await open({ navigation: coding, setup: value => { value.projectsUnavailable = true } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    await check('an unlisted project is not read for storage on every rail update', async () => {
+      await rail.getByRole('alert').getByText('Projects are unavailable while the database restarts.').waitFor()
+      await emitState(c1, agentA)
+      const conversationReads = () => state.requests.filter(r => r.path === `/api/projects/${p1}/conversations`).length
+      await page.waitForFunction(() => document.querySelector('.coding-bar') !== null)
+      // Each new mode revision is a change of the selected row, which re-reads the project's conversations.
+      for (let revision = 2; revision <= 4; revision++) {
+        const before = conversationReads()
+        state.modes[c1] = { mode: 'build', revision }
+        await emitState(c1, agentA)
+        const deadline = Date.now() + 5_000
+        while (conversationReads() <= before && Date.now() < deadline) await page.waitForTimeout(50)
+        assert.ok(conversationReads() > before, 'the rail did not re-read the conversations')
+      }
+      await page.waitForTimeout(200)
+      assert.equal(state.requests.filter(r => r.path === `/api/projects/${p1}/storage`).length, 0)
+    })
+    await check('no unexpected requests or page errors (unlisted project)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 3e. An archived conversation (maintenance removed its worktree and moved its branch to the archive ref):
+  // the coding views say so instead of reading the live tree or the branch, and the checkpoint history stays.
+  {
+    const { context, page, state, emitState } = await open({ navigation: coding, setup: value => { value.worktreeStates = { [c1]: 'removed' } } })
+    const bar = page.locator('.coding-bar')
+    const inspector = page.locator('.coding-inspector')
+    await check('an archived worktree shows its state in the branch, Changes, Files and Plan views', async () => {
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await bar.locator('.branch-chip').getByText('Archived').waitFor()
+      await inspector.getByRole('tab', { name: /^Changes/ }).click()
+      await inspector.getByRole('heading', { name: 'This conversation’s worktree was archived' }).waitFor()
+      await inspector.getByRole('tab', { name: /^Files/ }).click()
+      assert.equal(await inspector.getByRole('button', { name: 'Working tree' }).isDisabled(), true)
+      assert.equal(await inspector.getByRole('button', { name: 'This branch' }).isDisabled(), true)
+      assert.equal(await inspector.getByRole('button', { name: 'main' }).getAttribute('aria-pressed'), 'true')
+      await inspector.getByText(/Its working tree and branch can no longer be read here/).waitFor()
+      await inspector.locator('.file-tree').first().waitFor()
+      await inspector.getByRole('tab', { name: /^Checkpoints/ }).click()
+      await inspector.getByRole('button', { name: /Turn commit #6/ }).waitFor()
+      await bar.getByRole('button', { name: 'Plan file' }).click()
+      const plan = page.getByRole('dialog', { name: 'Plan' })
+      await plan.getByRole('heading', { name: 'This conversation’s worktree was archived' }).waitFor()
+      assert.equal(await plan.getByText('No plan yet').count(), 0)
+      await page.keyboard.press('Escape')
+      await plan.waitFor({ state: 'detached' })
+      assert.equal(state.requests.some(r => r.path === `/api/conversations/${c1}/diff`), false, 'the archived worktree was diffed')
+      assert.equal(state.requests.some(r => r.search.includes('worktree') || r.search.includes('ref=harness')), false,
+        'the archived worktree or branch was read')
+    })
+    await check('no unexpected requests or page errors (archived worktree)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
   // 4. Project terminals: open, stream, type, resize, reconnect by offset, dropped output, exit, Plan refusal, read-only.
   {
     const { context, page, state, emitState, shot } = await open({ navigation: coding })
@@ -1356,6 +1472,27 @@ try {
       await inspector.getByRole('button', { name: 'Close', exact: true }).click()
       await inspector.getByText(/No terminal is open/).waitFor()
       assert.deepEqual(state.bodies.filter(item => item.method === 'DELETE').map(item => item.path), [`/api/conversations/${c1}/terminals/${planTerminal.id}`])
+    })
+    await check('terminal tabs: one Tab stop on the shown terminal; arrows, Home and End move between terminals and show each one', async () => {
+      for (const n of [1, 2]) {
+        await inspector.getByRole('button', { name: 'New terminal' }).click()
+        await inspector.getByRole('tab', { name: new RegExp(`Terminal ${n}`) }).waitFor()
+      }
+      await emitState(c1, agentA)
+      const tabs = inspector.getByRole('tablist', { name: 'Terminals' }).getByRole('tab')
+      const states = () => tabs.evaluateAll(items => items.map(item => [item.textContent.slice(0, 10), item.tabIndex, item.getAttribute('aria-selected')]))
+      assert.deepEqual(await states(), [['Terminal 1', -1, 'false'], ['Terminal 2', 0, 'true']])
+      const shownPanel = async () => (await inspector.locator('.coding-terminal-pane').getByRole('tabpanel').evaluateAll(items => items.map(item => item.getAttribute('aria-labelledby'))
+        .map(id => document.getElementById(id)?.textContent?.slice(0, 10))))
+      assert.deepEqual(await shownPanel(), ['Terminal 2'], 'only the shown terminal’s panel is exposed, named by its tab')
+      await inspector.getByRole('tab', { name: /Terminal 2/ }).focus()
+      for (const [key, expected] of [['ArrowLeft', 'Terminal 1'], ['ArrowLeft', 'Terminal 2'], ['Home', 'Terminal 1'], ['End', 'Terminal 2'], ['ArrowRight', 'Terminal 1']]) {
+        await page.keyboard.press(key)
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent?.slice(0, 10)), expected, `${key} focuses ${expected}`)
+        assert.deepEqual((await states()).map(([name, , selected]) => [name, selected]),
+          [['Terminal 1', String(expected === 'Terminal 1')], ['Terminal 2', String(expected === 'Terminal 2')]])
+        assert.deepEqual(await shownPanel(), [expected])
+      }
     })
     await check('terminals: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -1806,6 +1943,17 @@ try {
         { conversationId: childConversations.running, runId: subagentIds.running, sequence: 0, text: 'Tracing the tokenizer…', reset: true, complete: false }])
       await transcript.locator('.partial-assistant', { hasText: 'Tracing the tokenizer…' }).waitFor()
       await shot('subagents-desktop-drilldown')
+    })
+    await check('subagents: a failed full-history read is shown, and the next complete read clears it', async () => {
+      const match = `/conversations/${childConversations.running}/events`
+      const problem = page.locator('.subagent-view-problem')
+      state.failHistory = new Set([childConversations.running])
+      await page.evaluate(([value, data]) => window.__emit(value, 'conversation-history-invalidated', data), [match, { conversationId: childConversations.running }])
+      await problem.getByText(/The subagent’s full history could not be loaded/).waitFor()
+      await problem.getByRole('button', { name: 'Retry' }).waitFor()
+      await page.evaluate(([value, data]) => window.__emit(value, 'conversation-history-invalidated', data), [match, { conversationId: childConversations.running }])
+      await problem.waitFor({ state: 'detached' })
+      await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
     })
     await check('subagents: the parent snapshot updates the shown child’s status and rate without extra reads', async () => {
       const requestsBefore = state.requests.length

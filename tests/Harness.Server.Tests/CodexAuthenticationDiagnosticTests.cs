@@ -583,7 +583,7 @@ public sealed partial class CodexAppServerClientTests
         Assert.DoesNotContain("auth.json", json, StringComparison.OrdinalIgnoreCase);
     }
 
-    private sealed class DiagnosticEndpointFactory(CodexAuthenticationDiagnosticService service) : WebApplicationFactory<Program>
+    private sealed class DiagnosticEndpointFactory(CodexAuthenticationDiagnosticService service) : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder) => builder.ConfigureServices(services =>
         {

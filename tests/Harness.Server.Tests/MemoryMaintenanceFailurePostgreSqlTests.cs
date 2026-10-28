@@ -100,7 +100,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal("provider_protocol", lastError);
             var warning = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Warning);
             Assert.Contains("failed with category provider_protocol: ProviderProtocolException: "
-                + "edits[0].evidenceMessageIds[0] is not an exact supplied message id.",
+                + "edits[0].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id.",
                 warning.Message, StringComparison.Ordinal);
             Assert.All(logger.Entries, entry =>
                 Assert.DoesNotContain(modelText, entry.Message, StringComparison.Ordinal));

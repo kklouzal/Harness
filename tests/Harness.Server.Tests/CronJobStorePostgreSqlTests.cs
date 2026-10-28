@@ -289,10 +289,11 @@ public sealed partial class CronJobStorePostgreSqlTests
                 await using var pendingQuestion = new NpgsqlCommand("""
                     INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,
                         sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,
-                        provider_result_content,command,status,exit_code,completed_at)
+                        provider_result_content,command,status,exit_code,requested_at,completed_at)
                     VALUES(@question,@owner,@agent,@conversation,@run,1,1,'pending-question',gen_random_uuid(),
                         'ask_user','{"prompt":"Continue?","choices":[{"label":"Yes"},{"label":"No"}]}',
-                        '{"status":"awaiting_user"}','ask_user','succeeded',0,clock_timestamp());
+                        '{"status":"awaiting_user"}','ask_user','succeeded',0,
+                        clock_timestamp() - interval '1 second',clock_timestamp());
                     INSERT INTO pending_user_questions(conversation_id,owner_user_id,run_id,tool_execution_id)
                     VALUES(@conversation,@owner,@run,@question);
                     """, connection);

@@ -47,8 +47,15 @@ const MAX_INFO = 256
 const MAX_PROMPT_TITLE = 200
 const MAX_PROMPT_DESCRIPTION = 2_000
 const MAX_COMMAND_ERROR = 1_000
-export const MCP_MAX_HEADER_NAME = 256
+// Static credential bounds (server McpStaticCredential).
+export const MCP_MAX_HEADER_NAME = 128
+export const MCP_MAX_HEADER_VALUE = 8_192
+const MCP_MAX_HEADERS = 32
 export const MCP_MAX_SECRET = 16_384
+/** Headers the MCP transport sets itself; a credential cannot configure them (with any `mcp-param-` name). */
+const MCP_RESERVED_HEADERS = new Set(['host', 'content-length', 'content-type', 'content-encoding', 'accept', 'accept-encoding',
+  'connection', 'transfer-encoding', 'upgrade', 'te', 'trailer', 'keep-alive', 'proxy-authorization', 'proxy-connection',
+  'expect', 'mcp-session-id', 'mcp-protocol-version', 'mcp-method', 'mcp-name', 'last-event-id'])
 /** UI refresh cadence while the registry reports a connection attempt or a sign-in in progress. */
 export const MCP_STATUS_POLL_MILLISECONDS = 2_000
 // OAuth bounds (M2 wire contract §1-2).
@@ -431,8 +438,9 @@ export function mcpEffectiveCredentialAction(draft: McpServerDraft, saved: McpSe
 }
 
 const integerText = /^\d{1,9}$/
-const controlCharacters = /[\u0000-\u001f\u007f]/
-/** OAuth client_id and client_secret characters (RFC 6749 Appendix A, VSCHAR). */
+/** Tokens, client IDs and client secrets: visible ASCII without spaces (server McpText.IsVisibleAscii). */
+const visibleAscii = /^[\x21-\x7e]+$/
+/** Header values: printable ASCII; the server also refuses surrounding spaces. */
 const printableAscii = /^[\x20-\x7e]+$/
 
 export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer | null): McpServerDraftErrors {
@@ -446,6 +454,7 @@ export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer |
   else if (url.length > MAX_URL || parsed === null || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:'))
     errors.url = 'Enter an absolute https:// URL.'
   else if (parsed.username || parsed.password) errors.url = 'Credentials do not belong in the URL; use the authentication settings below.'
+  else if (url.includes('#')) errors.url = 'Remove the #fragment; the server URL cannot have one.'
   else if (parsed.protocol === 'http:' && !draft.allowPrivateNetwork)
     errors.url = 'Plain http:// is allowed only for a loopback or LAN server, with “Allow private network address” on.'
   const seconds = (value: string, maximum: number | null, label: string) => {
@@ -463,25 +472,32 @@ export function validateMcpServerDraft(draft: McpServerDraft, saved: McpServer |
   if (mcpEffectiveCredentialAction(draft, saved) === 'replace') {
     if (draft.authKind === 'oauth') {
       if (draft.clientId.length === 0) errors.credential = 'Enter the client ID that goes with this client secret.'
-      else if (draft.clientId.length > MCP_MAX_CLIENT_ID || !printableAscii.test(draft.clientId))
-        errors.credential = `The client ID is 1–${MCP_MAX_CLIENT_ID} printable ASCII characters.`
-      else if (draft.clientSecret.length > MCP_MAX_CLIENT_SECRET || (draft.clientSecret.length > 0 && !printableAscii.test(draft.clientSecret)))
-        errors.credential = `The client secret is up to ${MCP_MAX_CLIENT_SECRET} printable ASCII characters.`
+      else if (draft.clientId.length > MCP_MAX_CLIENT_ID || !visibleAscii.test(draft.clientId))
+        errors.credential = `The client ID is 1–${MCP_MAX_CLIENT_ID} ASCII characters without spaces.`
+      else if (draft.clientSecret.length > MCP_MAX_CLIENT_SECRET || (draft.clientSecret.length > 0 && !visibleAscii.test(draft.clientSecret)))
+        errors.credential = `The client secret is up to ${MCP_MAX_CLIENT_SECRET} ASCII characters without spaces.`
     } else if (draft.authKind === 'bearer') {
       if (draft.token.length === 0) errors.credential = 'Enter the bearer token.'
-      else if (controlCharacters.test(draft.token) || draft.token.length > MCP_MAX_SECRET) errors.credential = 'The token cannot contain line breaks or control characters.'
+      else if (draft.token.length > MCP_MAX_SECRET || !visibleAscii.test(draft.token))
+        errors.credential = `The token is 1–${MCP_MAX_SECRET.toLocaleString('en-US')} ASCII characters without spaces or line breaks.`
     } else if (draft.authKind === 'headers') {
       const names = new Set<string>()
       if (draft.headers.length === 0) errors.credential = 'Add at least one header.'
-      for (const header of draft.headers) {
-        const key = header.name.trim().toLowerCase()
-        if (!HEADER_NAME_PATTERN.test(header.name.trim()) || header.name.trim().length > MCP_MAX_HEADER_NAME) {
-          errors.credential = 'Header names use letters, digits and - (for example X-Api-Key).'; break
+      else if (draft.headers.length > MCP_MAX_HEADERS) errors.credential = `At most ${MCP_MAX_HEADERS} headers can be sent.`
+      else for (const header of draft.headers) {
+        const name = header.name.trim()
+        const key = name.toLowerCase()
+        if (!HEADER_NAME_PATTERN.test(name) || name.length > MCP_MAX_HEADER_NAME) {
+          errors.credential = `Header names use letters, digits and - (for example X-Api-Key), up to ${MCP_MAX_HEADER_NAME} characters.`; break
         }
-        if (names.has(key)) { errors.credential = `The header ${header.name.trim()} is listed twice.`; break }
+        if (MCP_RESERVED_HEADERS.has(key) || key.startsWith('mcp-param-')) {
+          errors.credential = `The MCP transport sets the ${name} header itself; it cannot be configured.`; break
+        }
+        if (names.has(key)) { errors.credential = `The header ${name} is listed twice.`; break }
         names.add(key)
-        if (header.value.length === 0 || controlCharacters.test(header.value) || header.value.length > MCP_MAX_SECRET) {
-          errors.credential = `Enter a value for ${header.name.trim()} without line breaks or control characters.`; break
+        if (header.value.length === 0 || header.value.length > MCP_MAX_HEADER_VALUE || !printableAscii.test(header.value)
+            || header.value !== header.value.trim()) {
+          errors.credential = `Enter a value for ${name} of 1–${MCP_MAX_HEADER_VALUE.toLocaleString('en-US')} ASCII characters, without line breaks or surrounding spaces.`; break
         }
       }
     }

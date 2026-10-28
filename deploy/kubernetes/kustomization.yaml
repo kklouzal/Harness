@@ -6,5 +6,6 @@ resources:
   - workspace-storage.yaml
   - storage-credentials.yaml
   - server.yaml
+  - network-policy.yaml
   - web.yaml
   - storage-helper.yaml

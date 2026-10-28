@@ -13,6 +13,7 @@ Harness is a self-hosted agent runtime built with ASP.NET Core, PostgreSQL, and 
 | Workspace tools | Shell commands, interactive terminals, confined file operations, Playwright browser sessions, and persistent per-agent files. |
 | Intent and learning | Persistent hierarchical goals, explicit/factual memory, curated Wiki knowledge, and a shared **Skill Library** available to all your agents. |
 | Interfaces and media | Web Chat, Cloak channel integration, attachments, speech, image generation, visual media input, and browser notifications. |
+| Coding and integrations | Coding projects with per-conversation branches, worktrees, checkpoints and rewinds; local or NFS/SMB project storage; GitHub upstream and pull requests; language packs with diagnostics and navigation; remote MCP servers; slash commands and templates. |
 
 Feature availability depends on configured providers and their verified capabilities. Goal observation, skill learning, and media are separately controlled; a missing capability is not silently replaced with another model or tool.
 
@@ -41,6 +42,8 @@ printf '\n'
 : "${HARNESS_TRUSTED_LAN_IDENTITY_KEY:?Enter a nonempty stable identity key.}"
 export HARNESS_TRUSTED_LAN_IDENTITY_KEY
 export HARNESS_TRUSTED_LAN_DISPLAY_NAME='Local User'
+# The web proxy key (docs/architecture.md#trust-boundaries); keep it with the identity key.
+export HARNESS_PROXY_KEY="${HARNESS_PROXY_KEY:-$(openssl rand -hex 32)}"
 
 docker compose config --quiet
 docker compose up --build -d
@@ -49,7 +52,7 @@ curl --fail http://localhost:8080/api/health/ready
 curl --fail http://localhost:8080/api/provider/status
 ```
 
-Open **http://localhost:8080**, check the selected provider in Settings, and create an agent and conversation. `HARNESS_PORT` changes the published port. A ready database does not prove that a model can accept tools, count its prompt, or complete work.
+Open **http://localhost:8080**, check the selected provider in Settings, and create an agent and conversation. `HARNESS_PORT` changes the published port; it is published on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` says otherwise ([Compose network isolation](docs/setup.md#compose-network-isolation)). A ready database does not prove that a model can accept tools, count its prompt, or complete work.
 
 The [setup guide](docs/setup.md) covers provider reachability, the initial `vector` extension, persistent volumes, upgrades, and shutdown. [Configuration](docs/configuration.md) distinguishes deployment values from one-time provider imports and settings already saved in PostgreSQL. The checked-in [Kubernetes runbook](deploy/kubernetes/README.md) is site-specific, not an assertion about the currently deployed release.
 
@@ -65,6 +68,7 @@ Start at the [documentation index](docs/README.md). The main references are:
 | Understand token accounting and summarization | [Context and compaction](docs/context.md) |
 | Configure goals, procedural learning, or memory | [Goals and skills](docs/goals-and-skills.md), [memory](docs/memory.md) |
 | Integrate channels, browsers, or media | [Channels](docs/channels.md), [browser automation](docs/browser.md), [media](docs/media.md) |
+| Work on code projects or connect tools | [Coding projects](docs/coding.md), [remote storage](docs/remote-storage.md), [GitHub upstream](docs/upstream.md), [language packs](docs/language-packs.md), [MCP servers](docs/mcp.md), [commands](docs/commands.md) |
 | Develop, test, or integrate the API | [Development](docs/development.md), [HTTP and event API](docs/api.md) |
 
 ## Build and verify

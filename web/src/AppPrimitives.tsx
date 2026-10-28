@@ -17,7 +17,7 @@ import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
 import { McpReceiptResourceLinks, type McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { fileToolDiff } from './fileToolDiff.ts'
 import { Icon } from './icons.tsx'
-import { compactByteCount } from './byteCount.ts'
+import { compactByteCount, compactElapsed } from './byteCount.ts'
 import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
 import { isSubagentTool } from './subagents.ts'
 import { mcpProgressText, type McpToolProgress } from './mcp.ts'
@@ -82,14 +82,8 @@ function compactionUsage(
     : `${compactByteCount(usage)} of the ${compactByteCount(maximum)} transcript limit${percentage}`
 }
 
-function compactionDuration(compaction: ConversationCompaction): string | null {
-  if (!compaction.completedAt) return null
-  const milliseconds = Date.parse(compaction.completedAt) - Date.parse(compaction.createdAt)
-  if (!Number.isFinite(milliseconds) || milliseconds < 0) return null
-  return milliseconds < 1_000
-    ? `${milliseconds} ms`
-    : `${(milliseconds / 1_000).toFixed(milliseconds < 10_000 ? 1 : 0)} s`
-}
+const compactionDuration = (compaction: ConversationCompaction): string | null =>
+  compaction.completedAt ? compactElapsed(compaction.createdAt, compaction.completedAt) : null
 
 export function ConversationCompactionBubble({
   compaction,
@@ -458,6 +452,9 @@ export function Dialog({ title, description, onClose, children, footer, size = '
   busy?: boolean
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
+  // A click targets the common ancestor of its press and release, so a drag from a field out
+  // onto the backdrop clicks the dialog itself: only a press that began on the backdrop closes it.
+  const backdropPress = useRef(false)
   const titleId = useId()
   const descriptionId = useId()
   useLayoutEffect(() => {
@@ -478,7 +475,12 @@ export function Dialog({ title, description, onClose, children, footer, size = '
       aria-labelledby={titleId}
       className={workspaceClassName(`app-dialog app-dialog-${size}`, className)}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose() }}
-      onClick={(event) => { if (event.target === dialog.current && !busy) onClose() }}
+      onPointerDown={(event) => { backdropPress.current = event.target === dialog.current }}
+      onClick={(event) => {
+        const backdrop = backdropPress.current && event.target === dialog.current
+        backdropPress.current = false
+        if (backdrop && !busy) onClose()
+      }}
       ref={dialog}
     >
       <header className="app-dialog-header">

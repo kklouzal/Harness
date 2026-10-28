@@ -53,9 +53,13 @@ internal static class StorageHelperHost
 
         var options = new StorageHelperOptions(workspaceRoot)
         {
-            // Authoritative address policy (docs/remote-storage.md "Server addresses").
+            // Authoritative address policy (docs/remote-storage.md "Server addresses"). The node's own
+            // addresses are derived from the helper's interfaces at each mount; peer-node addresses can
+            // be listed here.
             DeniedNetworks = RemoteStorageAddressPolicy.ParseNetworks(
-                Environment.GetEnvironmentVariable("HARNESS_STORAGE_DENIED_NETWORKS"), "HARNESS_STORAGE_DENIED_NETWORKS")
+                Environment.GetEnvironmentVariable("HARNESS_STORAGE_DENIED_NETWORKS"), "HARNESS_STORAGE_DENIED_NETWORKS"),
+            ConfiguredNodeAddresses = RemoteStorageAddressPolicy.ParseAddresses(
+                Environment.GetEnvironmentVariable("HARNESS_STORAGE_NODE_ADDRESSES"), "HARNESS_STORAGE_NODE_ADDRESSES")
         };
         // The workspace root is the host's /srv/harness/workspaces (Bidirectional propagation).
         WorkspaceLayout.Secure(options);

@@ -65,30 +65,54 @@ internal sealed class ClaudeCodeAccountService(
     private bool _quarantined;
     private Task? _disposeTask;
 
+    // Every run's continuation-scope check reads the native status (two native spawns
+    // under the one native account gate, about 0.4-0.7 s together on the audit host).
+    // Serialized, the k-th of k concurrent callers waited k reads within its own 30 s
+    // budget, so a burst of runs could fail as "unavailable" although the account was
+    // fine. Concurrent callers now share the one read in flight: its result reflects the
+    // native state after each joined caller arrived, and no login or account change can
+    // interleave with it (both need the gate and the exclusive account admission).
+    private Task<ProviderAuthenticationStatus>? _statusRead;
+
     public async Task<ProviderAuthenticationStatus> ReadAuthenticationAsync(CancellationToken cancellationToken = default)
     {
         CheckAvailable();
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
-        timeout.CancelAfter(_commandTimeout);
+        Task<ProviderAuthenticationStatus> shared;
+        lock (_stateGate) shared = _statusRead ??= ReadSharedAuthenticationAsync();
+        return await shared.WaitAsync(cancellationToken);
+    }
+
+    private async Task<ProviderAuthenticationStatus> ReadSharedAuthenticationAsync()
+    {
+        await Task.Yield();
         try
         {
-            await _nativeAccountGate.WaitAsync(timeout.Token);
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_shutdown.Token);
+            timeout.CancelAfter(_commandTimeout);
             try
             {
-                CheckAvailable();
-                using var reader = await _accountAdmission.AcquireSharedAsync(timeout.Token);
-                await VerifyVersionAsync(timeout.Token);
-                return await ReadNativeStatusAsync(timeout.Token);
+                await _nativeAccountGate.WaitAsync(timeout.Token);
+                try
+                {
+                    CheckAvailable();
+                    using var reader = await _accountAdmission.AcquireSharedAsync(timeout.Token);
+                    await VerifyVersionAsync(timeout.Token);
+                    return await ReadNativeStatusAsync(timeout.Token);
+                }
+                finally { _nativeAccountGate.Release(); }
             }
-            finally { _nativeAccountGate.Release(); }
+            catch (OperationCanceledException)
+            {
+                throw Unavailable();
+            }
+            catch (Exception exception) when (exception is IOException or System.ComponentModel.Win32Exception or DecoderFallbackException)
+            {
+                throw Unavailable(exception);
+            }
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        finally
         {
-            throw Unavailable();
-        }
-        catch (Exception exception) when (exception is IOException or System.ComponentModel.Win32Exception or DecoderFallbackException)
-        {
-            throw Unavailable(exception);
+            lock (_stateGate) _statusRead = null;
         }
     }
 
@@ -283,7 +307,10 @@ internal sealed class ClaudeCodeAccountService(
                 await exit;
                 await drains.WaitAsync(_cleanupTimeout);
                 contained = true;
-                terminal = ProviderAuthenticationCompletionState.Failed;
+                // An exit and a stop request can complete together; which one WhenAny
+                // observes first is scheduling. A requested stop decides the outcome.
+                terminal = session.Stop.IsCancellationRequested
+                    ? session.RequestedStopState : ProviderAuthenticationCompletionState.Failed;
             }
             // A native success racing cancellation wins. Its published account
             // is preserved and freshly read before reporting success.
@@ -680,6 +707,7 @@ internal sealed class ClaudeCodeAccountService(
         var native = new NativeProcess(process);
         try
         {
+            NativeProcessSignals.Stamp(start);
             if (!process.Start()) throw Unavailable();
             native.MarkStarted();
             return native;
@@ -717,7 +745,7 @@ internal sealed class ClaudeCodeAccountService(
         }
         public int? ExitCode => process.HasExited ? process.ExitCode : null;
         public Task WaitForExitAsync(CancellationToken cancellationToken) => process.WaitForExitAsync(cancellationToken);
-        public void Kill() { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        public void Kill() { if (!process.HasExited) _ = NativeProcessSignals.KillTree(process); }
         public ValueTask DisposeAsync()
         {
             lock (_streamGate) return new(_disposal ??= DisposeOwnedStreamsAsync());
