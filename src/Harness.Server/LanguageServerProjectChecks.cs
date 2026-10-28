@@ -23,8 +23,10 @@ internal sealed record ProjectCheckRoot(string Worktree, string Repository, stri
 /// directory (HOME, TMPDIR, XDG caches and the pack's build caches such as CARGO_TARGET_DIR or
 /// GOCACHE through <c>${scratch}</c>) persists between runs so repeated checks are incremental; it
 /// lives under the project's caches, outside the worktree, and is bounded by size and age and
-/// removed once its worktree is gone. Commands get no network: proxy variables point at a closed
-/// port and the package managers are switched offline. Output is captured up to a byte bound and
+/// removed once its worktree is gone. Commands get no network: the sandbox denies TCP bind and
+/// connect (Landlock ABI 4, Linux 6.7+; older kernels have only the following configuration),
+/// proxy variables point at a closed port and the package managers are switched offline. UDP is
+/// not covered by Landlock. Output is captured up to a byte bound and
 /// parsed by the check's declared parser; findings are bounded per check.
 /// </summary>
 internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager manager)
@@ -299,7 +301,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 new ExecSandboxRule(root.Worktree, ExecSandboxAccess.ReadExecute),
                 new ExecSandboxRule(root.Repository, ExecSandboxAccess.ReadOnly),
                 new ExecSandboxRule(scratch, ExecSandboxAccess.ReadWrite)
-            ], []);
+            ], [], DenyNetwork: true);
         var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["HOME"] = Path.Combine(scratch, "home"),

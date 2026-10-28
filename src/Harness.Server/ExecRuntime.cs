@@ -1277,7 +1277,7 @@ internal static class ExecFileExecution
                     "Trusted supervisor exited without protected process-settlement proof. Owned children remain unconfirmed; controlled isolated-runtime recovery is required. No command was replayed.",
                     stdout, stderr, owner, stdoutTask.IsCompletedSuccessfully && stderrTask.IsCompletedSuccessfully);
             }
-            if (await ExecTool.TerminateRemainingProcessGroupAsync(processGroupId))
+            if (await ExecTool.TerminateRemainingProcessGroupAsync(processGroupId, useTrustedLauncher))
             {
                 await ExecTool.FinishReadersBestEffortAsync(
                     process, readerShutdown, stdoutTask, stderrTask);
