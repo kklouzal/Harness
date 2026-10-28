@@ -51,10 +51,15 @@ internal static partial class LanguagePackCheckOutputs
         _ => new HashSet<int> { 1 }
     };
 
-    /// <summary>Whether this parser reads the tool's standard error instead of its standard output.</summary>
+    /// <summary>Whether this parser also reads the tool's standard error (go vet reports packages that do not compile there).</summary>
     internal static bool ReadsStandardError(string output) => output == GoVetJson;
 
-    internal static Parsed Parse(string output, byte[] data, bool complete, string root, string source)
+    /// <summary>
+    /// Parses a capture of standard output (<paramref name="data"/>) and, for parsers that read it,
+    /// of standard error; <c>complete</c> is false when the capture bound cut the stream.
+    /// </summary>
+    internal static Parsed Parse(string output, byte[] data, bool complete, string root, string source,
+        byte[]? standardError = null, bool standardErrorComplete = true)
     {
         var context = new Context(root, source);
         try
@@ -63,7 +68,10 @@ internal static partial class LanguagePackCheckOutputs
             {
                 case Gcc: ParseGcc(context, Lines(data, complete)); break;
                 case CargoJson: ParseCargo(context, Lines(data, complete)); break;
-                case GoVetJson: ParseGoVet(context, data, complete); break;
+                case GoVetJson:
+                    ParseGoVet(context, data, complete);
+                    if (standardError is not null) ParseGoVet(context, standardError, standardErrorComplete);
+                    break;
                 case StaticcheckJson: ParseStaticcheck(context, Lines(data, complete)); break;
                 case RuffJson: ParseRuff(context, ArrayElements(data, complete, null)); break;
                 case EslintJson: ParseEslint(context, ArrayElements(data, complete, null)); break;
@@ -266,9 +274,10 @@ internal static partial class LanguagePackCheckOutputs
         }
     }
 
-    // go vet -json writes, on standard error, one JSON object per package
-    // ({"pkg": {"analyzer": [{"posn": "file:line:col", "message": ...}]}}) after a "# pkg" line;
-    // packages that do not type-check are reported as plain "file:line:col: message" lines instead.
+    // go vet -json (Go 1.27) writes one JSON object per package to standard output
+    // ({"pkg": {"analyzer": [{"posn": "file:line:col", "message": ...}]}}); packages that do not
+    // type-check are reported on standard error as "# pkg" and "vet: file:line:col: message" lines.
+    // Either stream (or both interleaved, as older releases wrote) is read by the same scanner.
     [GeneratedRegex(@"^(?:vet: )?(?<path>[^:\s#][^:]*\.go):(?<line>\d+):(?:(?<column>\d+):)?\s*(?<message>.+)$", RegexOptions.CultureInvariant)]
     private static partial Regex GoErrorLine();
 

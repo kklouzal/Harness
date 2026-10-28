@@ -299,7 +299,8 @@ public sealed class LanguageServerRuntimeTests
             ["args"] = new JsonArray("${component:server}/fake-lsp-server.mjs", "--marker=" + marker),
             ["memory_limit_mib"] = 128,
             ["startup_timeout_seconds"] = 20,
-            ["when_files"] = new JsonArray("lint.config.*")
+            ["when_files"] = new JsonArray("lint.config.*"),
+            ["settings"] = new JsonObject { ["fake"] = new JsonObject() } // Parsed anew per request; identity is the linter id.
         });
         var pack = fixture.Publish(LanguagePackTestKit.Manifest(linters: linters));
         var token = TestContext.Current.CancellationToken;
@@ -311,6 +312,13 @@ public sealed class LanguageServerRuntimeTests
         File.WriteAllText(Path.Combine(configured.Directory, "lint.config.json"), "{}");
         await fixture.Manager.SyncAsync(configured, pack, "a.fake", "x\n", null, Wait, token);
         Assert.Single(File.ReadAllLines(marker));
+
+        // A configuration created in a root whose session already runs restarts it with the linter.
+        File.WriteAllText(Path.Combine(fixture.Root.Directory, "lint.config.yaml"), "");
+        await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, token);
+        Assert.Equal(2, File.ReadAllLines(marker).Length);
+        await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "y\n", null, Wait, token);
+        Assert.Equal(2, File.ReadAllLines(marker).Length); // Unchanged markers keep the session.
     }
 
     [Fact]

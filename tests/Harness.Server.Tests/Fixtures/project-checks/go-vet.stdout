@@ -1,0 +1,11 @@
+{
+	"example.com/fixture": {
+		"printf": [
+			{
+				"posn": "/src/main.go:7:20",
+				"end": "/src/main.go:7:22",
+				"message": "fmt.Printf format %d has arg name of wrong type string"
+			}
+		]
+	}
+}

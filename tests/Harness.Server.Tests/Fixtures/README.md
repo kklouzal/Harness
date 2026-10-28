@@ -34,7 +34,7 @@ tests (`LanguagePackCheckOutputsTests`). Paths are the fixture roots used at cap
 |---|---|
 | `clang-tidy.txt` | clang-tidy 23.1.4 (PyPI wheel) `-p . --quiet --checks=<the c-cpp pack defaults> ./main.c` (`/tmp/pcfx/c`) |
 | `cargo.jsonl`, `cargo-error.jsonl` | cargo/clippy 1.97.1 `clippy --message-format=json --all-targets --offline` (`/tmp/pcfx/rs`; the error run with a type error added) |
-| `go-vet.stderr` | go 1.27.3 (exec image) `go vet -json ./...`, standard error (`/src`) |
+| `go-vet.stdout`, `go-vet.stderr` | go 1.27.3 (exec image) `go vet -json ./...`, standard output and standard error (`/src`) |
 | `staticcheck.jsonl` | staticcheck 2026.2.2 `-f json ./...` (`/src`) |
 | `ruff.json` | ruff 0.17.3 `check --output-format json --no-cache .` (`/tmp/pcfx/py`) |
 | `eslint.json`, `eslint-fatal.json` | eslint 10.13.0 `-f json .` and `-f json src/broken.js src/main.js` with a syntax error (`/tmp/pcfx/eslint`) |

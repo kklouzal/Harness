@@ -39,14 +39,19 @@ public sealed class LanguagePackCheckOutputsTests
     }
 
     [Fact]
-    public void GoVetJsonOnStandardErrorAndCompileErrors()
+    public void GoVetJsonOnStandardOutputAndCompileErrorsOnStandardError()
     {
         Assert.True(LanguagePackCheckOutputs.ReadsStandardError(LanguagePackCheckOutputs.GoVetJson));
-        var parsed = Parse(LanguagePackCheckOutputs.GoVetJson, "go-vet.stderr", "/src");
+        var parsed = LanguagePackCheckOutputs.Parse(LanguagePackCheckOutputs.GoVetJson, Sample("go-vet.stdout"), true, "/src", "check",
+            Sample("go-vet.stderr"));
         Assert.Equal([("main.go", 7, 20, "warning", "printf", "go vet"), ("util/util.go", 4, 9, "error", "compile", "go")],
             parsed.Items.Select(Shape));
         Assert.Equal("fmt.Printf format %d has arg name of wrong type string", parsed.Items[0].Message);
         Assert.Equal("undefined: undefinedValue", parsed.Items[1].Message);
+        // Both streams interleaved in one capture read the same.
+        var interleaved = LanguagePackCheckOutputs.Parse(LanguagePackCheckOutputs.GoVetJson,
+            [.. Sample("go-vet.stderr"), .. Sample("go-vet.stdout")], true, "/src", "check");
+        Assert.Equal(parsed.Items.Reverse(), interleaved.Items);
     }
 
     [Fact]
@@ -109,7 +114,7 @@ public sealed class LanguagePackCheckOutputsTests
     [InlineData("shellcheck-json1", "shellcheck.json", "/tmp/pcfx/sh")]
     [InlineData("cargo-json", "cargo.jsonl", "/tmp/pcfx/rs")]
     [InlineData("staticcheck-json", "staticcheck.jsonl", "/src")]
-    [InlineData("go-vet-json", "go-vet.stderr", "/src")]
+    [InlineData("go-vet-json", "go-vet.stdout", "/src")]
     [InlineData("gcc", "clang-tidy.txt", "/tmp/pcfx/c")]
     public void ACutCaptureYieldsEveryCompleteFindingBeforeTheCut(string output, string sample, string root)
     {

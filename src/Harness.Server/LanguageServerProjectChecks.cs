@@ -276,7 +276,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         return (found, false);
     }
 
-    private sealed record Run(int ExitCode, byte[] Output, bool OutputComplete, string StderrTail, bool TimedOut,
+    private sealed record Run(int ExitCode, byte[] Output, bool OutputComplete, byte[]? Errors, bool ErrorsComplete, string StderrTail, bool TimedOut,
         string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes);
 
     private async Task<Run> ExecuteAsync(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check,
@@ -305,9 +305,9 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         using var process = LanguageProcess.Start(new LanguageRoot("check:" + root.Worktree, root.Worktree, policy), pack, argv,
             new Dictionary<string, string>(), Options.UseTrustedLauncher, overrides);
         process.StandardInput.Close();
-        var stderrPrimary = LanguagePackCheckOutputs.ReadsStandardError(check.Output);
-        var stdout = new PrefixCapture(stderrPrimary ? 0 : Options.MaximumProjectCheckOutputBytes);
-        var stderr = new PrefixCapture(stderrPrimary ? Options.MaximumProjectCheckOutputBytes : 0, tail: 4_096);
+        var parseErrors = LanguagePackCheckOutputs.ReadsStandardError(check.Output);
+        var stdout = new PrefixCapture(Options.MaximumProjectCheckOutputBytes);
+        var stderr = new PrefixCapture(parseErrors ? Options.MaximumProjectCheckOutputBytes : 0, tail: 4_096);
         var drains = Task.WhenAll(stdout.DrainAsync(process.StandardOutput.BaseStream), stderr.DrainAsync(process.StandardError.BaseStream));
         long? peak = null;
         long? cpu = null;
@@ -349,8 +349,8 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         try { await drains.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None); }
         catch (TimeoutException) { /* A descendant kept a pipe open after the check ended; what was read stands. */ }
         stopwatch.Stop();
-        var primary = stderrPrimary ? stderr : stdout;
-        return new Run(timedOut || killed is not null ? -1 : process.ExitCode, primary.ToArray(), !primary.Overflowed, stderr.Tail,
+        return new Run(timedOut || killed is not null ? -1 : process.ExitCode, stdout.ToArray(), !stdout.Overflowed,
+            parseErrors ? stderr.ToArray() : null, !stderr.Overflowed, stderr.Tail,
             timedOut, killed, stopwatch.ElapsedMilliseconds, cpu, peak);
     }
 
@@ -366,7 +366,8 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         {
             // Findings printed before the stop are still reported (a long clang-tidy or cargo run
             // streams them), marked truncated: the run did not cover everything.
-            var partial = LanguagePackCheckOutputs.Parse(check.Output, run.Output, complete: false, root.Worktree, check.Id);
+            var partial = LanguagePackCheckOutputs.Parse(check.Output, run.Output, complete: false, root.Worktree, check.Id,
+                run.Errors, standardErrorComplete: false);
             return baseline with
             {
                 Status = Timeout,
@@ -378,11 +379,13 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             };
         }
         if (run.Killed is not null) return baseline with { Status = Failed, Message = run.Killed };
-        var parsed = LanguagePackCheckOutputs.Parse(check.Output, run.Output, run.OutputComplete, root.Worktree, check.Id);
+        var parsed = LanguagePackCheckOutputs.Parse(check.Output, run.Output, run.OutputComplete, root.Worktree, check.Id,
+            run.Errors, run.ErrorsComplete);
+        var complete = run.OutputComplete && run.ErrorsComplete;
         var findings = parsed.Items.Count + parsed.OutsideRoot;
         var explained = run.ExitCode == 0
                         || LanguagePackCheckOutputs.FindingsExitCodes(check.Output).Contains(run.ExitCode) && findings > 0;
-        if (!explained || parsed.Malformed && run.OutputComplete)
+        if (!explained || parsed.Malformed && complete)
             return baseline with
             {
                 Status = Failed,
@@ -392,14 +395,14 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             };
         var ordered = Ordered(parsed.Items);
         var notes = new List<string>();
-        if (!run.OutputComplete) notes.Add($"Output beyond {Options.MaximumProjectCheckOutputBytes >> 20} MiB was not read.");
+        if (!complete) notes.Add($"Output beyond {Options.MaximumProjectCheckOutputBytes >> 20} MiB was not read.");
         if (truncatedFiles) notes.Add($"Only the first {Options.MaximumProjectCheckFiles} files were checked.");
         if (parsed.OutsideRoot > 0) notes.Add($"{parsed.OutsideRoot} findings outside the worktree were omitted.");
         return baseline with
         {
             Totals = ProjectCheckTotals.Of(parsed.Items),
             Items = ordered.Take(Options.MaximumProjectCheckItems).ToArray(),
-            Truncated = ordered.Length > Options.MaximumProjectCheckItems || !run.OutputComplete || truncatedFiles,
+            Truncated = ordered.Length > Options.MaximumProjectCheckItems || !complete || truncatedFiles,
             AnalyzedFiles = parsed.AnalysedFiles ?? fileCount,
             Message = notes.Count == 0 ? null : string.Join(" ", notes)
         };

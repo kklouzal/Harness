@@ -268,8 +268,9 @@ await withRuntimeFixture(async ({ workspace, request }) => {
   // caches outside it (a repeated run is incremental) and can be scoped to changed files.
   stage = 'project checks';
   const worktreePath = `/workspaces/projects/${projectId}/worktrees/${conversationId}`;
-  await write('compile_commands.json', JSON.stringify([{ directory: `${worktreePath}/c`, file: 'main.c',
-    command: 'cc -std=c17 -Wall -c main.c' }]) + '\n', hostWorktree);
+  // As CMake writes it: absolute file paths (clang-tidy prints the compile command's own spelling).
+  await write('compile_commands.json', JSON.stringify([{ directory: `${worktreePath}/c`, file: `${worktreePath}/c/main.c`,
+    command: `cc -std=c17 -Wall -c ${worktreePath}/c/main.c` }]) + '\n', hostWorktree);
   await write('c/main.c', '#include <stdlib.h>\n\nint value(int flag) {\n    int *pointer = NULL;\n    if (flag)\n' +
     '        pointer = malloc(sizeof(int));\n    return *pointer;\n}\n\nint main(void) { return value(0) / 2; }\n', hostWorktree);
   await write('py/app.py', 'import os\n\n\ndef handler(value):\n    try:\n        return value + missing_name\n    except:\n        return None\n', hostWorktree);

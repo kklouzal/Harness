@@ -50,7 +50,11 @@ internal sealed class LanguageSession
         _time = time;
         _logger = logger;
         StartedAt = LastUsed = time.GetUtcNow();
+        Linters = ApplicableLinters(root, pack);
     }
+
+    /// <summary>The linters this session runs: those without markers, and those whose marker the root holds.</summary>
+    internal IReadOnlyList<LanguagePackServer> Linters { get; }
 
     internal string Key { get; }
     internal LanguageRoot Root { get; }
@@ -114,8 +118,7 @@ internal sealed class LanguageSession
         try
         {
             started.Add(await LanguageServerInstance.StartAsync(this, Pack.Manifest.LanguageServer, primary: true, _options));
-            foreach (var linter in Pack.Manifest.Linters.Where(linter => linter.WhenFiles.Count == 0
-                         || RootHasMarker(Root.Directory, linter.WhenFiles)))
+            foreach (var linter in Linters)
             {
                 try { started.Add(await LanguageServerInstance.StartAsync(this, linter, primary: false, _options)); }
                 catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -154,7 +157,12 @@ internal sealed class LanguageSession
         return Ready;
     }
 
-    // A linter with marker files (for example an ESLint configuration) runs only in roots that have one.
+    // A linter with marker files (for example an ESLint configuration) runs only in roots that have
+    // one. The manager compares this set on every request, so a marker created or removed later
+    // restarts the session with the right linters.
+    internal static IReadOnlyList<LanguagePackServer> ApplicableLinters(LanguageRoot root, InstalledLanguagePack pack) =>
+        pack.Manifest.Linters.Where(linter => linter.WhenFiles.Count == 0 || RootHasMarker(root.Directory, linter.WhenFiles)).ToArray();
+
     private static bool RootHasMarker(string root, IReadOnlyList<string> markers)
     {
         try

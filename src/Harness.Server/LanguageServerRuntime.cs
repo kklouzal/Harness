@@ -287,14 +287,21 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         {
             if (_stopping.IsCancellationRequested)
                 throw new LanguageOperationException(LanguageStatus.Unavailable, "The execution runtime is stopping.");
+            var linters = pack.Manifest.Linters.Any(linter => linter.WhenFiles.Count > 0)
+                ? LanguageSession.ApplicableLinters(root, pack)
+                : pack.Manifest.Linters;
             if (_sessions.TryGetValue(key, out var existing)
-                && existing.Pack.Manifest.Sha256 == pack.Manifest.Sha256 && existing.Root.Directory == root.Directory)
+                && existing.Pack.Manifest.Sha256 == pack.Manifest.Sha256 && existing.Root.Directory == root.Directory
+                && existing.Linters.Select(linter => linter.Id).SequenceEqual(linters.Select(linter => linter.Id)))
             {
                 existing.Acquire();
                 existing.EnsureRunning();
                 return existing;
             }
-            if (existing is not null && _sessions.TryRemove(key, out _)) retired.Add((existing, "its language pack changed"));
+            if (existing is not null && _sessions.TryRemove(key, out _))
+                retired.Add((existing, existing.Pack.Manifest.Sha256 == pack.Manifest.Sha256 && existing.Root.Directory == root.Directory
+                    ? "a linter's configuration file appeared or was removed"
+                    : "its language pack changed"));
             MakeRoom(pack, retired);
             session = new LanguageSession(key, root, pack, _options, _time, _logger);
             _sessions[key] = session;
