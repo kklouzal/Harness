@@ -206,6 +206,9 @@ public sealed class ExecSandboxPolicyTests : IDisposable
                      ["--policy", "2", "rw", "/x"], ["--policy", "33"], new[] { "--other", "1", "rw", "/x" } })
             Assert.False(ExecSandboxPolicy.TryParseArguments(invalid, 0, out _, out _), string.Join(' ', invalid));
         Assert.Throws<InvalidOperationException>(() => new ExecSandboxPolicy([], []).AppendArguments([]));
+        var offline = new Collection<string>();
+        new ExecSandboxPolicy([rules[0]], [], DenyNetwork: true).AppendArguments(offline);
+        Assert.Equal(["--no-network", "--policy", "1", "rx", _layout.Worktree], offline);
 
         Assert.Equal(_layout.Project, ExecSandboxPolicy.ValidateScope(_layout.Worktree, rules));
         Assert.Equal(_layout.Project, ExecSandboxPolicy.ValidateScope(_layout.Project, rules));
@@ -242,6 +245,46 @@ public sealed class ExecSandboxPolicyTests : IDisposable
             result.Stdout);
         Assert.True(File.Exists(Path.Combine(_layout.Worktree, "built")));
         Assert.True(File.Exists(Path.Combine(_layout.Project, "caches", "ccache", "entry")));
+    }
+
+    [Fact]
+    public async Task ProgramStartPassesEachArgumentSeparatelyBeyondTheSingleStringBound()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Managed sandbox execution is a Linux Landlock contract.");
+        _layout.CreateGitLayout();
+        var prepared = ExecSandboxRoots.Prepare(_layout.Workspaces, _layout.Descriptor(CodingMode.Build));
+        // 6,000 file arguments (about 240 KB): as one shell command string this exceeds the
+        // kernel's 128 KiB bound per argv string (E2BIG); as separate strings it does not.
+        var files = Enumerable.Range(0, 6000).Select(index => $"./src/components/feature/file{index:D5}.tsx").ToArray();
+        var info = ExecSandbox.BuildProgramStartInfo(prepared.WorkingDirectory,
+            ["/bin/sh", "-c", "printf '%s|%s' \"$#\" \"$1\"", "sh", .. files], useTrustedLauncher: false, prepared.Policy);
+        info.RedirectStandardInput = false;
+        using var process = System.Diagnostics.Process.Start(info)!;
+        var output = await process.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
+        await process.WaitForExitAsync(TestContext.Current.CancellationToken);
+        Assert.Equal(0, process.ExitCode);
+        Assert.Equal("6000|./src/components/feature/file00000.tsx", output);
+        Assert.Throws<ArgumentException>(() => ExecSandbox.BuildProgramStartInfo(prepared.WorkingDirectory, ["sh"], false));
+    }
+
+    [Fact]
+    public async Task ManagedSandboxDeniesTcpOnlyWhenThePolicyDeniesNetwork()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || Environment.OSVersion.Version < new Version(6, 7),
+            "Landlock TCP restriction needs Linux 6.7 (ABI 4).");
+        _layout.CreateGitLayout();
+        using var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+        var prepared = ExecSandboxRoots.Prepare(_layout.Workspaces, _layout.Descriptor(CodingMode.Build));
+        var connect = $"exec 3<>/dev/tcp/127.0.0.1/{port}";
+        var open = await ExecTool.ExecuteAsync(connect, prepared.WorkingDirectory, TimeSpan.FromSeconds(30),
+            TestContext.Current.CancellationToken, policy: prepared.Policy);
+        Assert.True(open.Status == "succeeded", open.Stderr + open.Error);
+        var denied = await ExecTool.ExecuteAsync(connect, prepared.WorkingDirectory, TimeSpan.FromSeconds(30),
+            TestContext.Current.CancellationToken, policy: prepared.Policy! with { DenyNetwork = true });
+        Assert.Equal("failed", denied.Status);
+        Assert.Contains("Permission denied", denied.Stderr);
     }
 
     [Fact]

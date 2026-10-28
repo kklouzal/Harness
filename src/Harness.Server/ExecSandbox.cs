@@ -6,6 +6,7 @@ internal static class ExecSandbox
     internal const string InvocationArgument = "--harness-exec-sandbox";
     internal const string TrustedLauncherPath = "/app/harness-exec-launcher";
     internal const string GitExecutable = "/usr/bin/git";
+    internal const string IdentityArgument = "--identity";
 
     private const string SetsidPath = "/usr/bin/setsid";
     private const int OPath = 0x200000;
@@ -40,6 +41,8 @@ internal static class ExecSandbox
     private const ulong Truncate = 1UL << 14;
     private const ulong IoctlDevice = 1UL << 15;
     private const ulong ScopeSignal = 1UL << 1;
+    private const ulong BindTcp = 1UL << 0;
+    private const ulong ConnectTcp = 1UL << 1;
 
     private const ulong ReadOnly = ReadFile | ReadDirectory;
     private const ulong ReadExecute = ReadOnly | Execute;
@@ -88,6 +91,32 @@ internal static class ExecSandbox
     }
 
     /// <summary>
+    /// Runs an absolute program with exact argv (no shell) under a root's confinement. Each
+    /// argument is its own argv string, so a long list (a project check's files) is bounded only
+    /// by the total argv size, not by the 128 KiB of a single shell command string.
+    /// </summary>
+    internal static ProcessStartInfo BuildProgramStartInfo(
+        string workingDirectory,
+        IReadOnlyList<string> argv,
+        bool useTrustedLauncher,
+        ExecSandboxPolicy? policy = null)
+    {
+        if (argv.Count == 0 || !Path.IsPathFullyQualified(argv[0]))
+            throw new ArgumentException("An absolute program path is required.", nameof(argv));
+        ProcessStartInfo startInfo;
+        if (useTrustedLauncher)
+        {
+            startInfo = TrustedStartInfo(workingDirectory, null, policy,
+                "Isolated program execution requires the trusted static launcher.");
+            startInfo.ArgumentList.Add("--exec");
+            startInfo.ArgumentList.Add(workingDirectory);
+        }
+        else startInfo = ManagedStartInfo(workingDirectory, policy);
+        foreach (var argument in argv) startInfo.ArgumentList.Add(argument);
+        return startInfo;
+    }
+
+    /// <summary>
     /// Runs <see cref="GitExecutable"/> with exact argv (no shell) under a root policy. Git roots
     /// are always policy roots (worktree or project setup), never agent workspaces.
     /// </summary>
@@ -126,6 +155,10 @@ internal static class ExecSandbox
             || !File.Exists(TrustedLauncherPath))
             throw new InvalidOperationException(unavailable);
         var startInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
+        // A fresh per-launch token: the launcher ignores it, and it makes this command line
+        // unique, which is what StartedProcessSignals proves before signaling a pinned handle.
+        startInfo.ArgumentList.Add(IdentityArgument);
+        startInfo.ArgumentList.Add(Guid.NewGuid().ToString("N"));
         if (settlementProofPath is not null)
         {
             startInfo.ArgumentList.Add("--settlement-proof");
@@ -168,25 +201,6 @@ internal static class ExecSandbox
         return startInfo;
     }
 
-    internal static ProcessStartInfo BuildPlaywrightStartInfo(
-        string workingDirectory,
-        IReadOnlyList<string> arguments)
-    {
-        var launcher = Environment.GetEnvironmentVariable("HARNESS_EXEC_LAUNCHER");
-        if (!string.Equals(launcher, TrustedLauncherPath, StringComparison.Ordinal)
-            || !File.Exists(TrustedLauncherPath))
-            throw new InvalidOperationException(
-                "Playwright execution requires the trusted static launcher.");
-        if (arguments.Count == 0)
-            throw new ArgumentException("Playwright arguments are required.", nameof(arguments));
-
-        var startInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
-        startInfo.ArgumentList.Add("--playwright");
-        startInfo.ArgumentList.Add(workingDirectory);
-        foreach (var argument in arguments) startInfo.ArgumentList.Add(argument);
-        return startInfo;
-    }
-
     internal static ProcessStartInfo BuildPlaywrightOwnerStartInfo(
         string workingDirectory, string runtimeSession, string proofPath, bool maintenance = false)
     {
@@ -210,9 +224,11 @@ internal static class ExecSandbox
             return Fail("Harness exec requires Linux Landlock filesystem confinement.");
 
         var index = 1;
+        var denyNetwork = arguments[index] == ExecSandboxPolicy.NoNetworkArgument;
+        if (denyNetwork) index++;
         IReadOnlyList<ExecSandboxRule>? rules = null;
-        if (arguments[1] == ExecSandboxPolicy.Argument
-            && !ExecSandboxPolicy.TryParseArguments(arguments, 1, out rules, out index))
+        if (arguments[index] == ExecSandboxPolicy.Argument
+            && !ExecSandboxPolicy.TryParseArguments(arguments, index, out rules, out index))
             return Fail("Harness exec sandbox policy is invalid.");
         if (arguments.Length < index + 2)
             return Fail("Invalid Harness exec sandbox invocation.");
@@ -229,7 +245,7 @@ internal static class ExecSandbox
 
         try
         {
-            ApplyLandlock(workspace, rules);
+            ApplyLandlock(workspace, rules, denyNetwork);
             return Exec(executable, arguments[(index + 1)..]);
         }
         catch (Exception exception)
@@ -251,7 +267,7 @@ internal static class ExecSandbox
     // Mirrors the launcher's policy semantics for the managed fallback (tests and
     // runtime-less development): the same rule classes, scope check and link
     // refusal; only its fixed system list is the smaller managed set.
-    private static void ApplyLandlock(string workspace, IReadOnlyList<ExecSandboxRule>? rules)
+    private static void ApplyLandlock(string workspace, IReadOnlyList<ExecSandboxRule>? rules, bool denyNetwork)
     {
         var abi = checked((int)SyscallCreateRuleset(IntPtr.Zero, 0, LandlockCreateRulesetVersion));
         if (abi < 1)
@@ -267,13 +283,15 @@ internal static class ExecSandbox
         var rulesetAttribute = new RulesetAttribute
         {
             HandledAccessFileSystem = handled,
+            // As the launcher: no network rule is added, so handled TCP rights are denied (ABI 4+).
+            HandledAccessNetwork = denyNetwork && abi >= 4 ? BindTcp | ConnectTcp : 0,
             Scoped = abi >= 6 ? ScopeSignal : 0
         };
         var ruleset = checked((int)SyscallCreateRuleset(
             ref rulesetAttribute,
             abi >= 6
                 ? (nuint)Marshal.SizeOf<RulesetAttribute>()
-                : (nuint)sizeof(ulong),
+                : abi >= 4 ? 2 * (nuint)sizeof(ulong) : (nuint)sizeof(ulong),
             0));
         if (ruleset < 0)
             ThrowLastError("Landlock ruleset creation failed");
@@ -422,7 +440,7 @@ internal static class ExecSandbox
     private struct RulesetAttribute
     {
         internal ulong HandledAccessFileSystem;
-        private ulong _handledAccessNetwork;
+        internal ulong HandledAccessNetwork;
         internal ulong Scoped;
     }
 

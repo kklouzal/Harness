@@ -4,7 +4,7 @@
 // regressions additionally require rejection before any workspace preparation.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile, readdir } from 'node:fs/promises';
+import { chown, mkdir, readFile, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { withRuntimeFixture } from './runtime-test-fixture.mjs';
 
@@ -131,6 +131,33 @@ function settled(result, status) {
     `if touch '${projectPath}/caches/npm/plan' 2>/dev/null; then exit 7; fi`].join('\n')), root: worktreeRoot('plan') }), 'succeeded');
   assert.equal(await readFile(path.join(hostWorktree, 'built.txt'), 'utf8'), 'built');
   assert.equal(await readFile(path.join(hostWorktree, '.harness', 'plans', 'plan.md'), 'utf8'), 'plan');
+  stage = 'publication staging unreachable from sandboxed commands';
+  // File tools stage prepared files beside the execution root (WorkspaceFileSystem.
+  // OpenPublicationStaging). These fixtures belong to the workspace user, so only the
+  // sandbox can deny the command; the staged bytes must stay exactly as prepared.
+  const stagedName = '0123456789abcdef0123456789abcdef.tmp';
+  const stagingDirectories = [path.join(workspace, '.harness-staging'),
+    path.join(workspace, 'projects', projectId, 'worktrees', '.harness-staging')];
+  for (const directory of stagingDirectories) {
+    await mkdir(directory, { mode: 0o700 });
+    await chown(directory, 1654, 1654);
+    await writeFile(path.join(directory, stagedName), 'prepared');
+    await chown(path.join(directory, stagedName), 1654, 1654);
+  }
+  const stagingProbe = ['/workspaces/.harness-staging', `${projectPath}/worktrees/.harness-staging`].flatMap(directory => [
+    `if ls '${directory}' >/dev/null 2>&1; then exit 11; fi`,
+    `if cat '${directory}/${stagedName}' >/dev/null 2>&1; then exit 12; fi`,
+    `if printf substituted > '${directory}/${stagedName}' 2>/dev/null; then exit 13; fi`,
+    `if rm '${directory}/${stagedName}' 2>/dev/null; then exit 14; fi`,
+    `if mv '${directory}/${stagedName}' ./stolen 2>/dev/null; then exit 15; fi`,
+    `if ln -s /tmp '${directory}/planted' 2>/dev/null; then exit 16; fi`,
+    `if touch '${directory}/planted' 2>/dev/null; then exit 17; fi`]).join('\n');
+  settled(await request('/v1/execute', command(agent, randomUUID(), stagingProbe)), 'succeeded');
+  settled(await request('/v1/execute', { ...command(agent, randomUUID(), stagingProbe), root: worktreeRoot('build') }), 'succeeded');
+  for (const directory of stagingDirectories) {
+    assert.deepEqual(await readdir(directory), [stagedName]);
+    assert.equal(await readFile(path.join(directory, stagedName), 'utf8'), 'prepared');
+  }
   await git(worktreeRoot('plan'), ['commit', '--allow-empty', '-m', 'plan'], { environment: identity, expect: 'failed' });
   await git(worktreeRoot('build'), ['add', 'built.txt']);
   await git(worktreeRoot('build'), ['commit', '-m', 'Agent: built'], { environment: identity });
@@ -380,7 +407,7 @@ function settled(result, status) {
     passed: ['prior-proof-cache-only-reclamation', 'closed-scope-no-workspace-effects', 'stale-foreground-no-workspace-effects',
       'stale-background-no-workspace-effects', 'missing-terminal-no-workspace-effects',
       'pid1-owner-descriptor-protection', 'workspace-child-dumpability', 'normal', 'exit-failure', 'timeout',
-      'worktree-build-policy', 'worktree-plan-policy', 'worktree-background-logs', 'worktree-plan-terminal',
+      'worktree-build-policy', 'worktree-plan-policy', 'publication-staging-unreachable', 'worktree-background-logs', 'worktree-plan-terminal',
       'user-terminal-build-window-retention', 'user-terminal-plan-read-only', 'user-terminal-closed-scope',
       'git-project-setup', 'git-worktree-commit', 'git-plan-read-only', 'git-subcommand-and-root-admission', 'scoped-close', 'unrelated-foreground', 'detached-background',
       'interactive-start-authority', 'interactive-pty-lifecycle', 'interactive-closed-scope-late-arrival',
