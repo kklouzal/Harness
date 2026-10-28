@@ -106,7 +106,7 @@ internal sealed class OpenAiCompatibleContextService
             throw;
         }
         catch (Exception exception) when (
-            exception is HttpRequestException or JsonException or ResponseTooLargeException
+            exception is HttpRequestException or IOException or JsonException or ResponseTooLargeException
             || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
             throw new ProviderContextDiagnosticException(
@@ -491,7 +491,7 @@ internal sealed class OpenAiCompatibleContextService
             throw;
         }
         catch (Exception exception) when (
-            exception is HttpRequestException or TimeoutException or JsonException or OverflowException
+            exception is HttpRequestException or IOException or TimeoutException or JsonException or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             throw new ProviderContextDiagnosticException(
@@ -571,6 +571,7 @@ internal sealed class OpenAiCompatibleContextService
         }
         catch (Exception exception) when (
             exception is HttpRequestException
+                or IOException
                 or TimeoutException
                 or JsonException
                 or OverflowException
@@ -629,7 +630,7 @@ internal sealed class OpenAiCompatibleContextService
             throw;
         }
         catch (Exception exception) when (
-            exception is HttpRequestException or TimeoutException or JsonException or OverflowException
+            exception is HttpRequestException or IOException or TimeoutException or JsonException or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             throw new ProviderContextDiagnosticException(
@@ -1009,13 +1010,14 @@ internal sealed class OpenAiCompatibleContextService
         exception switch
         {
             OperationCanceledException or TimeoutException => $"{provider} {stage} timed out.",
-            HttpRequestException => $"{provider} {stage} failed during HTTP transport.",
+            HttpRequestException or IOException => $"{provider} {stage} failed during HTTP transport.",
             ProviderContextUnavailableException => $"{provider} {stage} failed: {exception.Message}",
             _ => $"{provider} {stage} returned invalid data."
         };
 
     private static bool IsProviderUnavailable(Exception exception, CancellationToken callerToken) =>
         exception is HttpRequestException
+            or IOException
             or TimeoutException
             or JsonException
             or ProviderContextUnavailableException
