@@ -26,6 +26,26 @@ public sealed class LanguagePackCheckOutputsTests
         Assert.False(parsed.Malformed);
     }
 
+    // clang-tidy prints a compile command's spelling relative to its entry's directory (build/): read
+    // from the root those paths leave the worktree; read from the entry directory they are the files.
+    [Fact]
+    public void ClangTidyPathsOfABuildDirectoryEntryAreResolvedFromThatDirectory()
+    {
+        var fromRoot = Parse(LanguagePackCheckOutputs.Gcc, "clang-tidy-build-directory.txt", "/w/root");
+        Assert.Equal((0, 4), (fromRoot.Items.Count, fromRoot.OutsideRoot));
+        var parsed = LanguagePackCheckOutputs.Parse(LanguagePackCheckOutputs.Gcc, Sample("clang-tidy-build-directory.txt"), true, "/w/root",
+            "check", relativeBase: "build");
+        Assert.Equal(
+            [
+                ("include/util.h", 1, 36, "warning", "bugprone-integer-division", "check"),
+                ("include/util.h", 3, 19, "warning", "misc-definitions-in-headers", "check"),
+                ("src/x.cpp", 2, 20, "warning", "clang-analyzer-deadcode.DeadStores", "check"),
+                ("src/x.cpp", 2, 26, "warning", "clang-analyzer-core.DivideZero", "check")
+            ],
+            parsed.Items.Select(Shape));
+        Assert.Equal(0, parsed.OutsideRoot);
+    }
+
     [Fact]
     public void CargoJsonReadsPrimarySpansDeduplicatesTargetsAndNamesClippy()
     {
@@ -173,4 +193,16 @@ public sealed class LanguagePackCheckOutputsTests
     [InlineData("/r", "", null)]
     public void RootRelativePaths(string root, string path, string? expected) =>
         Assert.Equal(expected, LanguagePackCheckOutputs.RootRelative(root, path));
+
+    [Theory]
+    [InlineData("build", "../src/x.cpp", "src/x.cpp")]
+    [InlineData("build/sub", "../../include/a.h", "include/a.h")]
+    [InlineData("", "src/./x.cpp", "src/x.cpp")]
+    [InlineData("build", "/r/build/../src/x.cpp", "src/x.cpp")]
+    [InlineData("build", "../../x.cpp", null)]
+    [InlineData("build", "/r/../x.cpp", null)]
+    [InlineData("build", "..", null)]
+    [InlineData("build", "/usr/include/stdio.h", null)]
+    public void RelativePathsOfAnEntryDirectoryStayInsideTheRoot(string relativeBase, string path, string? expected) =>
+        Assert.Equal(expected, LanguagePackCheckOutputs.RootRelative("/r", path, relativeBase));
 }

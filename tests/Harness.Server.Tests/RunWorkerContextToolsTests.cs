@@ -965,6 +965,25 @@ public sealed partial class RunWorkerContextToolsTests
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
+    // A native turn that reported billed usage and then failed still records that
+    // usage once; occupancy-only reports are not billed.
+    [PostgreSqlFact]
+    public async Task FailedNativeTurnRecordsTheBilledUsageItReported()
+    {
+        await using var fixture = await Fixture.CreateAsync(native: true, noPriorHistory: true);
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            request.UsageUpdatedCallback!(new HarnessTurnUsage(1200, 34, 500, 7));
+            throw new ProviderUnavailableException("Native turn failed after consuming tokens.");
+        });
+
+        await Assert.ThrowsAnyAsync<Exception>(() => fixture.ExecuteAsync(executor, null, native: true));
+
+        Assert.Equal(1200L, await fixture.RunUsageAsync("prompt_tokens"));
+        Assert.Equal(34L, await fixture.RunUsageAsync("completion_tokens"));
+        Assert.Equal(500L, await fixture.RunUsageAsync("cached_prompt_tokens"));
+    }
+
     [PostgreSqlFact]
     public async Task BelowPressureIterationsReuseAdmissionCountsWithoutSummarization()
     {
@@ -1285,6 +1304,8 @@ public sealed partial class RunWorkerContextToolsTests
             "SELECT count(*) FROM tool_executions WHERE run_id=@run"));
         internal async Task<string> RunStatusAsync() => (string)(await ScalarAsync(
             "SELECT status FROM runs WHERE id=@run"))!;
+        internal async Task<long?> RunUsageAsync(string column) => await ScalarAsync(
+            $"SELECT {column} FROM runs WHERE id=@run") is long value ? value : null;
         private async Task<object?> ScalarAsync(string sql)
         {
             await using var connection = new NpgsqlConnection(ConnectionString);

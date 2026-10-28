@@ -14,9 +14,10 @@ const htmlName = `.agent-editor-check-${randomUUID()}.html`
 const htmlPath = root + '/web/' + htmlName
 const agentA = '11111111-1111-4111-8111-111111111111'
 const agentB = '22222222-2222-4222-8222-222222222222'
+// As decodeAgent publishes them: an agent without a step limit has stepLimit null.
 const initialAgents = [
-  { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.' },
-  { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.' },
+  { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.', stepLimit: null },
+  { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.', stepLimit: null },
 ]
 const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
 <div id="root"></div><script type="module">
@@ -287,6 +288,42 @@ try {
     await page.getByRole('button', { name: 'Save changes', exact: true }).click()
     await page.getByRole('alert').filter({ hasText: 'The agent was saved, but its response could not be read.' }).waitFor()
     assert.equal(await page.locator('#fixture-acknowledgements').textContent(), '1')
+  })
+
+  await scenario('selecting another agent asks before discarding unsaved edits; Keep editing keeps both, Discard switches', async ({ page, select, writes }) => {
+    const prompt = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+    const current = () => page.locator('[aria-label="Agent directory"] [aria-current="true"]').textContent()
+    // A clean editor switches without asking.
+    await select('Beta agent')
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Beta agent')
+    assert.equal(await prompt.count(), 0)
+    await select('Alpha agent')
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
+    await page.locator('#edit-agent-name').fill('Unsaved alpha')
+    await page.locator('#edit-agent-prompt').fill('Unsaved instructions.')
+    await select('Beta agent')
+    await prompt.waitFor()
+    assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Keep editing')
+    await prompt.getByRole('button', { name: 'Keep editing', exact: true }).click()
+    await prompt.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Unsaved alpha')
+    assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Unsaved instructions.')
+    assert.match(await current(), /Alpha agent/)
+    // Escape also keeps editing.
+    await select('Beta agent')
+    await prompt.waitFor()
+    await page.keyboard.press('Escape')
+    await prompt.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Unsaved alpha')
+    await select('Beta agent')
+    await prompt.getByRole('button', { name: 'Discard', exact: true }).click()
+    await prompt.waitFor({ state: 'detached' })
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Beta agent')
+    assert.match(await current(), /Beta agent/)
+    await select('Alpha agent')
+    assert.equal(await prompt.count(), 0)
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
+    assert.equal(writes.length, 0)
   })
 
   await scenario('displayed prompt limits agree with the actual48KiB UTF8 admission boundary', async ({ page }) => {

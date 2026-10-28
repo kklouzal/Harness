@@ -66,6 +66,46 @@ public sealed class GitRunnerTests
             Assert.Throws<ArgumentException>(() => GitRunRequest.Validate(invalid));
     }
 
+    // Writers the server never issues are refused like transports, whatever the root.
+    [Theory]
+    [InlineData("am")]
+    [InlineData("apply")]
+    [InlineData("bundle")]
+    [InlineData("checkout")]
+    [InlineData("cherry-pick")]
+    [InlineData("commit-graph")]
+    [InlineData("format-patch")]
+    [InlineData("maintenance")]
+    [InlineData("merge-file")]
+    [InlineData("merge-tree")]
+    [InlineData("mv")]
+    [InlineData("notes")]
+    [InlineData("pack-refs")]
+    [InlineData("prune")]
+    [InlineData("prune-packed")]
+    [InlineData("reflog")]
+    [InlineData("repack")]
+    [InlineData("rerere")]
+    [InlineData("revert")]
+    [InlineData("rm")]
+    [InlineData("stash")]
+    [InlineData("switch")]
+    [InlineData("tag")]
+    [InlineData("update-index")]
+    public void SubcommandsTheServerNeverIssuesAreRefused(string subcommand)
+    {
+        var agent = Guid.NewGuid();
+        foreach (var root in new[]
+                 {
+                     ExecRootDescriptor.Worktree(agent, Guid.NewGuid(), Guid.NewGuid(), CodingMode.Build),
+                     ExecRootDescriptor.Project(agent, Guid.NewGuid())
+                 })
+        {
+            var refused = Assert.Throws<ArgumentException>(() => GitRunRequest.Validate(Request(root, subcommand)));
+            Assert.Equal("Git subcommand is not supported by the sandboxed runner.", refused.Message);
+        }
+    }
+
     [Fact]
     public void HardenedArgumentsAndEnvironmentNeverDiscoverRepositoriesOrUserConfiguration()
     {

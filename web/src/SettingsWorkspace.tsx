@@ -65,6 +65,7 @@ import type {
 } from './appTypes.ts'
 import { LazyView } from './ViewLoading.tsx'
 import { pollWhileVisible } from './visiblePolling.ts'
+import { useSkillModeSetting } from './SkillModeSettings.tsx'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 
 const SettingsPanel = lazy(() => import('./SettingsPanel.tsx').then((module) => ({ default: module.SettingsPanel })))
@@ -213,6 +214,8 @@ function useSettingsController({
     acknowledgeContextControlChange, openChannelConversation,
   } = controls
   const [rulesProjectFilter, setRulesProjectFilter] = useState<RulesProjectFilter | null>(null)
+  // Owned here, not by the runtime form, which unmounts while Settings reloads or shows another section.
+  const skillMode = useSkillModeSetting(acknowledgeContextControlChange)
   const [settingsTokens, setSettingsTokens] = useState('')
   const [settingsPercentage, setSettingsPercentage] = useState('')
   const [settingsForegroundExecSeconds, setSettingsForegroundExecSeconds] = useState('')
@@ -1069,6 +1072,7 @@ function useSettingsController({
     openProjectRules,
     loadRuntimeSettings,
     loadStorageStatus,
+    skillMode,
     acknowledgeContextControlChange,
     agents,
     authenticationPlugin,

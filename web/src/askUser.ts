@@ -32,6 +32,21 @@ export function activeQuestionExecutionId(
   return tool?.status === 'succeeded' && tool.question !== null ? tool.id : null
 }
 
+/**
+ * The selected conversation's pending question when its run is outside the loaded history, so
+ * the transcript cannot show its card: the exact receipt read for that question, or null when the
+ * loaded history already has it or the receipt is for another question.
+ */
+export function earlierPendingQuestion(
+  tools: readonly ToolExecution[],
+  pendingExecutionId: string | null,
+  receipt: ToolExecution | null,
+): QuestionTool | null {
+  if (pendingExecutionId === null || receipt === null || receipt.id !== pendingExecutionId) return null
+  if (tools.some((tool) => tool.id === pendingExecutionId)) return null
+  return receipt.status === 'succeeded' && receipt.question !== null ? receipt as QuestionTool : null
+}
+
 export function questionTerminalMessageIds(
   tools: readonly ToolExecution[],
   presentedQuestionIds: ReadonlySet<string>,

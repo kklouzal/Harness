@@ -22,7 +22,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const SOURCE_NAMES = new Map([[1, 'camera'], [2, 'microphone'], [3, 'screen_share'], [4, 'screen_share_audio']])
 const text = value => typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value)
 const identity = value => value.replaceAll('-', '').toLowerCase()
-const reason = value => value instanceof Error ? value : new Error('Cloak media capture was canceled.')
+// The bridge cancels with Errors or with short reason strings (invalidateMediaCaptures); keep either.
+const reason = value => value instanceof Error ? value
+  : new Error(text(value) ? value : 'Cloak media capture was canceled.')
 const abort = signal => { if (signal?.aborted) throw reason(signal.reason) }
 const unconfirmedCleanup = cause => Object.assign(
   new Error('Cloak media cleanup is unconfirmed; bridge settlement is required.', { cause }),
@@ -399,13 +401,15 @@ async function delay(ms, signal) {
   })
 }
 
+// timeoutMs null: the caller's signal alone bounds the wait.
 async function nextFrame(reader, signal, timeoutMs = MEDIA_CAPTURE_LIMITS.noFrameTimeoutMs) {
   abort(signal)
   let timer
   const controller = new AbortController()
   const canceled = () => controller.abort(reason(signal.reason))
   signal.addEventListener('abort', canceled, { once: true })
-  timer = setTimeout(() => controller.abort(new Error('Cloak media produced no frame within five seconds.')), timeoutMs)
+  if (timeoutMs !== null)
+    timer = setTimeout(() => controller.abort(new Error('Cloak media produced no frame within five seconds.')), timeoutMs)
   try {
     const item = await reader.next(controller.signal)
     if (!item) throw new Error('The selected Cloak media track ended before capture completed.')
@@ -467,7 +471,10 @@ async function frameBeforeEnd(reader, signal, end) {
   const canceled = () => controller.abort(reason(signal.reason))
   signal.addEventListener('abort', canceled, { once: true })
   const timer = setTimeout(() => controller.abort(expired), remaining)
-  try { return await nextFrame(reader, controller.signal) }
+  // Inside an established window only its end bounds the wait: a silent gap longer than the
+  // first-frame timeout keeps the PCM received so far (no silence is synthesized), and a window
+  // with no samples at all still fails below.
+  try { return await nextFrame(reader, controller.signal, null) }
   catch (error) { if (error === expired && !signal.aborted) return null; throw error }
   finally { clearTimeout(timer); signal.removeEventListener('abort', canceled) }
 }
@@ -698,7 +705,7 @@ export function createNativeMediaReaders({ ffi, client, cleanupTimeoutMs = 5_000
         acquiringOwnership = false
         if (closing) return // Dispose late owned frames without reading/copying their content.
         assertCurrent()
-        let info = owned.info
+        const info = owned.info
         if (typeof info?.dataPtr !== 'bigint' || info.dataPtr <= 0n) throw new Error('Cloak native media frame has no data.')
         let frame, bytes
         if (video) {
@@ -707,8 +714,7 @@ export function createNativeMediaReaders({ ffi, client, cleanupTimeoutMs = 5_000
               || !Number.isInteger(message.value.rotation) || message.value.rotation < 0 || message.value.rotation > 3
               || typeof message.value.timestampUs !== 'bigint') throw new Error('Cloak native video layout is unsupported.')
           if (queue.length) return // No unbounded ReadableStream or retained pre-call frames.
-          if (info.type !== ffi.VideoBufferType.RGBA || info.stride !== info.width * 4
-              || typeof info.dataPtr !== 'bigint' || info.dataPtr <= 0n)
+          if (info.type !== ffi.VideoBufferType.RGBA || info.stride !== info.width * 4)
             throw new Error('Cloak native RGBA layout is unsupported.')
           bytes = info.width * info.height * 4
           frame = { width: info.width, height: info.height, rotation: message.value.rotation,

@@ -518,13 +518,13 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Assert.Equal(second, await store.GetAsync(ownerA.Id, agentA, "architecture/database"));
             Assert.Null(await store.GetAsync(ownerA.Id, agentB, "architecture/database"));
             Assert.Null(await store.GetAsync(ownerB.Id, agentOtherOwner, "architecture/database"));
-            var result = Assert.Single(await store.SearchAsync(ownerA.Id, agentA, "second", 10));
+            var result = Assert.Single(await store.SearchPagesAsync(ownerA.Id, agentA, "second", 10));
             Assert.Equal(second.Id, result.Id);
-            Assert.Equal("# PostgreSQL\n\nSecond.", result.Content);
-            Assert.Single(await store.SearchAsync(
+            Assert.Equal("# PostgreSQL\n\nSecond.", result.Markdown);
+            Assert.Single(await store.SearchPagesAsync(
                 ownerA.Id, agentA, "what changed in PostgreSQL second", 10));
-            Assert.Empty(await store.SearchAsync(ownerA.Id, agentB, "second", 10));
-            Assert.Empty(await store.SearchAsync(ownerB.Id, agentOtherOwner, "second", 10));
+            Assert.Empty(await store.SearchPagesAsync(ownerA.Id, agentB, "second", 10));
+            Assert.Empty(await store.SearchPagesAsync(ownerB.Id, agentOtherOwner, "second", 10));
 
             var otherAgentPage = await store.UpsertAsync(ownerA.Id, agentB, "architecture/database",
                 "Other agent", "Isolated content");

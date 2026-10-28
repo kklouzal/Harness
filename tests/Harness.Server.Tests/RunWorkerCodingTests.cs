@@ -215,4 +215,47 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
     }
+
+    // A turn in a merged conversation whose worktree reconciliation removed is refused as such
+    // before its root is prepared (nothing reaches the provider), not as a worktree to repair.
+    [PostgreSqlFact]
+    public async Task ATurnAfterTheWorktreeWasRemovedIsRefusedAsRemovedNotAsAWorktreeToRepair()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+        var fixture = await CreateFixture();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            using var rig = await CodingRigAsync(fixture);
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var removed = new NpgsqlCommand(
+                    "UPDATE project_branches SET status = 'merged', worktree_state = 'removed' WHERE conversation_id = @conversation;",
+                    connection);
+                removed.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                await removed.ExecuteNonQueryAsync(token);
+            }
+            var requests = 0;
+            using var client = new HttpClient(new StubHandler(_ =>
+            {
+                requests++;
+                return Task.FromResult(Sse(HttpStatusCode.OK, TextStream("Done.")));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var refusal = await Assert.ThrowsAsync<CodingWorktreeUnavailableException>(() => ExecuteClaimedRunAsync(
+                fixture.ConnectionString, null, rig.Workspaces, client, claim,
+                providerContextService: CreateProviderContextService(contextMaximum: 65_536), execRuntime: rig.Runtime,
+                executionRoots: rig.Roots, coding: rig.Hooks));
+
+            // The hosted worker records exactly this text as the failed run's error.
+            Assert.Equal(0, requests);
+            Assert.Equal(CodingWorktreeUnavailableException.RemovedCode, refusal.Code);
+            var error = RunWorker.FailureText(refusal);
+            Assert.Contains("merged or abandoned", error, StringComparison.Ordinal);
+            Assert.DoesNotContain("repair", error, StringComparison.OrdinalIgnoreCase);
+            Assert.False(Directory.Exists(rig.Worktree));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
 }

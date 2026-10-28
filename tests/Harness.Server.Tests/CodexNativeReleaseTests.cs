@@ -64,7 +64,7 @@ public sealed class CodexNativeReleaseTests
                 "[features]\nrequest_permissions_tool = true\ndeferred_executor = true\n");
             connection = client.CreateConnection(fixture.Options(["app-server", "--stdio"]));
             Assert.True(processFactory.Process!.MayPersistCredentials);
-            Assert.True(connection.HasUnsettledCredentialWriter);
+            Assert.True(connection.HasUnsettledProcessOwnership);
             await CodexAppServerClient.InitializeConnectionAsync(connection,
                 new("harness", "1", "Harness"), TimeSpan.FromSeconds(30), default,
                 new(ExperimentalApi: true));
@@ -108,7 +108,7 @@ public sealed class CodexNativeReleaseTests
             Assert.True(processFactory.Process!.HasExited);
             Assert.Equal(0, processFactory.Process.ExitCode);
             Assert.False(processFactory.Process.KillCalled);
-            Assert.False(connection.HasUnsettledCredentialWriter);
+            Assert.False(connection.HasUnsettledProcessOwnership);
         }
         catch (Exception failure) { primary = failure; }
         // The owned cleanup retains this fixture after a bounded caller wait.

@@ -396,6 +396,10 @@ internal sealed class ConversationWakeStore(
                 WHERE wake.delivered_at IS NULL AND wake.wake_at <= @now
                   AND provider.enabled
                   AND {{AutonomousWakeSql}}
+                  -- Held while a files-and-conversation rewind is pending (TryQueueDueRunAsync rechecks
+                  -- under the conversation lock): a held wake is not polled, so the sweep takes no row
+                  -- lock for it; redo signals the scheduler, and the next turn revokes the wake.
+                  AND NOT {{CodingStore.PendingRewindSql("wake.conversation_id")}}
                   AND NOT (wake.conversation_id=ANY(@excluded_conversation_ids))
                   AND (active.id IS NULL OR active.execution_scope_id=wake.execution_scope_id)
                   AND (active.id IS NULL
@@ -943,7 +947,8 @@ internal sealed class ConversationWakeStore(
                 ON provider.id=conversation.provider_id
                AND provider.owner_user_id=conversation.owner_user_id
             WHERE wake.delivered_at IS NULL AND provider.enabled
-              AND {{AutonomousWakeSql}};
+              AND {{AutonomousWakeSql}}
+              AND NOT {{CodingStore.PendingRewindSql("wake.conversation_id")}};
             """, connection);
         var value = await command.ExecuteScalarAsync(cancellationToken);
         if (value is null or DBNull) return maximumDelay;

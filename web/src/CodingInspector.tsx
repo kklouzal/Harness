@@ -194,7 +194,7 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
 })
 
 /** In place of a pane (or a source) that reads the archived worktree or branch. */
-export function ArchivedWorktree({ view }: { view: 'changes' | 'files' | 'plan' }) {
+function ArchivedWorktree({ view }: { view: 'changes' | 'files' | 'plan' }) {
   return <div className="coding-pane-content workspace-empty" role="status">
     <h3>{ARCHIVED_WORKTREE_TITLE}</h3>
     <p className="muted">{archivedWorktreeDetail(view)}</p>

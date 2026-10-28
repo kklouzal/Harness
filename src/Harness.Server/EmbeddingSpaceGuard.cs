@@ -17,8 +17,10 @@ internal sealed class EmbeddingSpaceGuard
 {
     internal const double SameSpaceMinimumSimilarity = 0.95;
     internal const int SampleCount = 3;
-    // Small retained inputs stay inside one native window, so the fresh first vector
-    // is directly comparable with the stored first vector.
+    // A sample is compared only when both its stored and its fresh embedding are a
+    // single window over the whole input: then both vectors cover exactly the same
+    // tokens whatever the server's context size was or is (a small-context model can
+    // split even a short input). The byte bound only limits verification cost.
     internal const int MaxSampleBytes = 4096;
     internal const string ProbeInput = "Harness embedding space probe.";
     internal static readonly TimeSpan VerificationInterval = TimeSpan.FromMinutes(10);
@@ -31,6 +33,10 @@ internal sealed class EmbeddingSpaceGuard
     private readonly TimeProvider _clock;
     private DateTimeOffset _lastRun = DateTimeOffset.MinValue;
     private DateTimeOffset _nextDue = DateTimeOffset.MinValue;
+    // Owner keyset cursor of the global pass: each pass verifies at most OwnersPerPass owners after
+    // the previous pass's last one and wraps at the end, so every owner is verified once per cycle.
+    private Guid? _ownerCursor;
+    internal int OwnersPerPass { get; init; } = MaxOwnersPerPass;
 
     [ActivatorUtilitiesConstructor]
     public EmbeddingSpaceGuard(
@@ -87,7 +93,9 @@ internal sealed class EmbeddingSpaceGuard
         _lastRun = _clock.GetUtcNow();
         _nextDue = _lastRun + VerificationInterval;
         var adopted = 0;
-        foreach (var (provider, fingerprint) in await ReadDefaultProvidersAsync(ownerUserId, cancellationToken))
+        foreach (var (provider, fingerprint) in ownerUserId is null
+                     ? await NextOwnerPageAsync(cancellationToken)
+                     : await ReadDefaultProvidersAsync(ownerUserId, null, cancellationToken))
         {
             try
             {
@@ -123,7 +131,8 @@ internal sealed class EmbeddingSpaceGuard
                 operation.CancelAfter(provider.RequestTimeout);
                 var vectors = await capability!.EmbedChunksAsync(provider, content, configured, operation.Token);
                 if (vectors.Count < 1) throw new ProviderProtocolException("Embedding chunk count was invalid.");
-                if (sourceId != Guid.Empty) fresh.Add((sourceId, vectors[0]));
+                // A fresh split covers only part of the stored whole-input vector.
+                if (sourceId != Guid.Empty && vectors.Count == 1) fresh.Add((sourceId, vectors[0]));
             }
         }
         catch (EmbeddingDimensionMismatchException mismatch)
@@ -154,8 +163,20 @@ internal sealed class EmbeddingSpaceGuard
         return true;
     }
 
+    // The next page of the global pass. A short page ends the cycle; an empty page after a cursor
+    // restarts it at once instead of spending a whole interval on nothing.
+    internal async Task<IReadOnlyList<(ProviderConfig Provider, byte[] Fingerprint)>> NextOwnerPageAsync(
+        CancellationToken cancellationToken)
+    {
+        var page = await ReadDefaultProvidersAsync(null, _ownerCursor, cancellationToken);
+        if (page.Count == 0 && _ownerCursor is not null)
+            page = await ReadDefaultProvidersAsync(null, null, cancellationToken);
+        _ownerCursor = page.Count < OwnersPerPass ? null : page[^1].Provider.OwnerUserId;
+        return page;
+    }
+
     private async Task<IReadOnlyList<(ProviderConfig Provider, byte[] Fingerprint)>> ReadDefaultProvidersAsync(
-        Guid? ownerUserId, CancellationToken cancellationToken)
+        Guid? ownerUserId, Guid? afterOwnerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model, p.request_timeout_seconds,
@@ -165,6 +186,7 @@ internal sealed class EmbeddingSpaceGuard
             JOIN providers p ON p.id=d.default_embedding_provider_id AND p.owner_user_id=d.owner_user_id
             WHERE p.enabled AND p.embedding_dimensions IS NOT NULL
               AND (@owner::uuid IS NULL OR d.owner_user_id=@owner)
+              AND (@after::uuid IS NULL OR d.owner_user_id>@after)
               -- An owner with nothing indexed or queued has no vectors to protect;
               -- its first failing index attempt requests verification instead.
               AND (EXISTS (SELECT 1 FROM agent_memories am WHERE am.owner_user_id=d.owner_user_id)
@@ -177,8 +199,9 @@ internal sealed class EmbeddingSpaceGuard
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("limit", MaxOwnersPerPass);
+        command.Parameters.AddWithValue("limit", OwnersPerPass);
         command.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, (object?)ownerUserId ?? DBNull.Value);
+        command.Parameters.AddWithValue("after", NpgsqlDbType.Uuid, (object?)afterOwnerUserId ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var providers = new List<(ProviderConfig, byte[])>();
         while (await reader.ReadAsync(cancellationToken))
@@ -202,6 +225,8 @@ internal sealed class EmbeddingSpaceGuard
             FROM agent_memories am
             WHERE am.owner_user_id=@owner AND am.embedding_provider_fingerprint=@fingerprint
               AND am.embedding_dimensions=@dimensions AND octet_length(am.content)<=@max_bytes
+              AND NOT EXISTS (SELECT 1 FROM agent_memory_embedding_chunks chunk
+                              WHERE chunk.source_message_id=am.source_message_id)
             ORDER BY am.embedded_at DESC, am.source_message_id
             LIMIT @limit;
             """;

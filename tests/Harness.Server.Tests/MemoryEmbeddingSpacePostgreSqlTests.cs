@@ -60,6 +60,90 @@ public sealed partial class MemoryStorePostgreSqlTests
         Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
     }
 
+    // A memory stored as several windows has a first vector that covers only part of
+    // its input, so a fresh embedding (at whatever context size the server now has)
+    // is not comparable with it: such a memory is never similarity evidence.
+    [PostgreSqlFact]
+    public async Task MultiWindowMemoriesAreNotSpaceEvidence()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var space = 0;
+        var handler = new EmbeddingHandler(_ => space == 0 ? [1, 0, 0] : [0, 1, 0]);
+        var store = fixture.Store(handler);
+        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "split source");
+        await IndexAsync(fixture, store, source);
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var chunk = new NpgsqlCommand("""
+                INSERT INTO agent_memory_embedding_chunks(source_message_id,owner_user_id,agent_id,provider_fingerprint,dimensions,ordinal,embedding)
+                SELECT source_message_id,owner_user_id,agent_id,embedding_provider_fingerprint,embedding_dimensions,1,'[1,0,0]'::public.vector
+                FROM agent_memories WHERE source_message_id=@source
+                """, connection);
+            chunk.Parameters.AddWithValue("source", source);
+            Assert.Equal(1, await chunk.ExecuteNonQueryAsync());
+        }
+
+        space = 1;
+        var indexed = handler.Inputs.Count;
+        Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+        Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+        // Only the space probe was embedded; the split memory was not sampled.
+        Assert.Equal([EmbeddingSpaceGuard.ProbeInput], handler.Inputs.Skip(indexed));
+    }
+
+    [PostgreSqlFact]
+    public async Task TimeoutChangeKeepsVectorsAndLegacyLabelsAreRelabeledNotRebuilt()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+        var store = fixture.Store(handler);
+        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "steady timeout");
+        await IndexAsync(fixture, store, source);
+        var memory = await fixture.ReadMemoryIdAsync(source);
+
+        // The request timeout cannot change a vector: the index stays current.
+        await QueryAsync("""
+            UPDATE providers p SET request_timeout_seconds=p.request_timeout_seconds+7
+            FROM provider_defaults d WHERE d.owner_user_id=@owner AND p.id=d.default_embedding_provider_id
+            """, fixture.OwnerA);
+        await store.EnqueueBackfillAsync(CancellationToken.None);
+        Assert.False(await fixture.JobExistsAsync(source));
+        Assert.Equal(memory, Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "timeout", 10, CancellationToken.None)).Id);
+
+        // A vector labelled by the former identity formula (which included the
+        // timeout) is relabelled once by the schema upgrade, not rebuilt.
+        await QueryAsync("""
+            UPDATE agent_memories m SET embedding_provider_fingerprint=harness_embedding_attempt_fingerprint(p)
+            FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
+            WHERE d.owner_user_id=@owner AND m.owner_user_id=@owner
+            """, fixture.OwnerA);
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            // The former definition, as an upgraded database still has it.
+            await using (var former = new NpgsqlCommand("""
+                CREATE OR REPLACE FUNCTION harness_embedding_profile_fingerprint(p providers)
+                RETURNS bytea LANGUAGE SQL IMMUTABLE AS $former$
+                    SELECT harness_embedding_attempt_fingerprint(p) -- included p.request_timeout_seconds
+                $former$;
+                """, connection, transaction))
+                await former.ExecuteNonQueryAsync();
+            await using (var upgrade = new NpgsqlCommand(MemoryIndexSchema.Sql, connection, transaction))
+                await upgrade.ExecuteNonQueryAsync();
+            await transaction.CommitAsync();
+        }
+        Assert.Equal(true, await QueryAsync("""
+            SELECT bool_and(m.embedding_provider_fingerprint=harness_embedding_profile_fingerprint(p))
+            FROM agent_memories m JOIN provider_defaults d ON d.owner_user_id=m.owner_user_id
+            JOIN providers p ON p.id=d.default_embedding_provider_id WHERE m.owner_user_id=@owner
+            """, fixture.OwnerA));
+        await store.EnqueueBackfillAsync(CancellationToken.None);
+        Assert.False(await fixture.JobExistsAsync(source));
+        Assert.Equal(memory, Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "timeout", 10, CancellationToken.None)).Id);
+    }
+
     [PostgreSqlFact]
     public async Task ServedWidthChangeAdoptsDimensionsAndRecoversQuarantinedSources()
     {
@@ -170,13 +254,37 @@ public sealed partial class MemoryStorePostgreSqlTests
             fixture.OwnerA))!);
     }
 
+    // The global pass is bounded per pass but pages with an owner cursor, so owners beyond the first
+    // page are verified on later passes instead of never (each pass previously re-read the same page).
+    [PostgreSqlFact]
+    public async Task GlobalVerificationPagesEveryEligibleOwnerAcrossBoundedPasses()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+        var store = fixture.Store(handler);
+        await IndexAsync(fixture, store, await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "owner a"));
+        // A queued job makes the second owner eligible without indexing it.
+        await fixture.InsertMessageAsync(fixture.AgentOtherOwner, fixture.ConversationOtherOwner, "user", "owner b");
+        var guard = SpaceGuard(handler, ownersPerPass: 1);
+        var visited = new HashSet<Guid>();
+        // The shared database holds other owners too; one full cycle ends when an owner repeats.
+        for (var pass = 0; pass < 100_000; pass++)
+        {
+            var page = await guard.NextOwnerPageAsync(CancellationToken.None);
+            Assert.InRange(page.Count, 1, 1);
+            if (!visited.Add(page[0].Provider.OwnerUserId)) break;
+        }
+        Assert.Contains(fixture.OwnerA, visited);
+        Assert.Contains(fixture.OwnerB, visited);
+    }
+
     private static async Task IndexAsync(Fixture fixture, MemoryStore store, Guid sourceId)
     {
         await fixture.PrioritizeJobsAsync(sourceId);
         Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
     }
 
-    private static EmbeddingSpaceGuard SpaceGuard(HttpMessageHandler handler)
+    private static EmbeddingSpaceGuard SpaceGuard(HttpMessageHandler handler, int ownersPerPass = 100)
     {
         var factory = new Factory(handler);
         var context = new OpenAiCompatibleContextService(factory);
@@ -187,7 +295,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             new LlamaCppProviderAdapter(context, status, transport, embeddings),
             new VllmProviderAdapter(context, status, transport, embeddings)]);
         return new EmbeddingSpaceGuard(PostgreSqlFactAttribute.ConnectionString!, catalog,
-            NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System);
+            NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System) { OwnersPerPass = ownersPerPass };
     }
 
     private static async Task<(int Generation, int Dimensions, string? ConfiguredDimensions)> ReadEmbeddingSpaceAsync(Guid owner)

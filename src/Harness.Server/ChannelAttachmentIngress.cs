@@ -1,6 +1,39 @@
 using System.Security.Cryptography;
 using Npgsql;
 
+/// <summary>A file left out of a message, inbound or outbound, by name, size (when known) and the limit
+/// that excluded it. The outbound reasons are the bridge's wire values (bridge.mjs SKIPPED_ATTACHMENT_REASONS).</summary>
+internal sealed record ChannelSkippedAttachment(string FileName, long? ByteLength, string Reason)
+{
+    internal const string FileSize = "file_size";
+    internal const string TurnSize = "turn_size";
+    internal const string FileCount = "file_count";
+    internal const string TotalSize = "total_size";
+}
+
+/// <summary>The staged files of a message, and the ones left out with why.</summary>
+internal sealed record ChannelStagedAttachments(IReadOnlyList<Guid> Ids, IReadOnlyList<ChannelSkippedAttachment> Skipped)
+{
+    internal static readonly ChannelStagedAttachments None = new(Array.Empty<Guid>(), Array.Empty<ChannelSkippedAttachment>());
+
+    /// <summary>
+    /// The note the turn ends with when files were left out (null otherwise), so the model knows
+    /// the user sent them: <c>[Not attached: "clip.mp4" (30.2 MiB), because it is larger than the 25 MiB per-file limit.]</c>.
+    /// Derived from the files' names and sizes only, so a retried event projects the same text.
+    /// </summary>
+    internal string? Note => Skipped.Count == 0 ? null : string.Join("\n", Skipped.Select(item =>
+    {
+        var size = item.ByteLength is { } bytes
+            ? $" ({(bytes / (1024.0 * 1024.0)).ToString("0.#", System.Globalization.CultureInfo.InvariantCulture)} MiB)" : "";
+        var because = item.Reason == ChannelSkippedAttachment.FileSize
+            ? $"it is larger than the {AttachmentLimits.MaxFileBytes / (1024 * 1024)} MiB per-file limit"
+            : $"it would pass the {AttachmentLimits.MaxTurnBytes / (1024 * 1024)} MiB per-message limit";
+        // The name is the sender's text: one line, and it cannot close the quotes.
+        var name = new string(item.FileName.Select(c => char.IsControl(c) ? ' ' : c == '"' ? '\'' : c).ToArray());
+        return $"[Not attached: \"{name}\"{size}, because {because}.]";
+    }));
+}
+
 internal sealed class ChannelAttachmentIngressService(
     IConfiguration configuration,
     IServiceProvider services,
@@ -10,13 +43,18 @@ internal sealed class ChannelAttachmentIngressService(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    internal async Task<IReadOnlyList<Guid>> StageAsync(
+    /// <summary>
+    /// Downloads and stages the message's files. A file over the per-file limit, or one that would
+    /// pass the per-turn total, is skipped by name instead of failing the message
+    /// (<see cref="ChannelStagedAttachments.Note"/>).
+    /// </summary>
+    internal async Task<ChannelStagedAttachments> StageAsync(
         ChannelInboundReceipt receipt,
         Guid conversationId,
         Guid agentId,
         CancellationToken cancellationToken)
     {
-        if (receipt.Attachments.Count == 0) return Array.Empty<Guid>();
+        if (receipt.Attachments.Count == 0) return ChannelStagedAttachments.None;
         // An edited message may reuse a native file ID with changed display or
         // media metadata. Remove any conflicting unclaimed copy before the
         // unique native-source key is reused.
@@ -28,6 +66,7 @@ internal sealed class ChannelAttachmentIngressService(
         var capability = adapters.ResolveCapability<IChannelInboundAttachmentsCapability>(
             account.Type);
         var result = new List<Guid>(receipt.Attachments.Count);
+        var skipped = new List<ChannelSkippedAttachment>();
         long totalBytes = 0;
         foreach (var reference in receipt.Attachments)
         {
@@ -46,21 +85,32 @@ internal sealed class ChannelAttachmentIngressService(
                 continue;
             }
 
-            await using var buffer = new MemoryStream();
-            await using (var bounded = new AttachmentWriteStream(
-                             buffer, AttachmentLimits.MaxFileBytes,
-                             static () => new ChannelAttachmentLimitException("A channel attachment exceeds the per-file size limit.")))
-                await capability.DownloadAsync(
-                    account, reference, bounded, cancellationToken);
-            var bytes = buffer.ToArray();
-            totalBytes = checked(totalBytes + bytes.LongLength);
-            if (totalBytes > AttachmentLimits.MaxTurnBytes)
-                throw new ChannelAttachmentLimitException(
-                    "Channel attachments exceed the per-turn size limit.");
+            byte[] bytes;
+            try
+            {
+                await using var buffer = new MemoryStream();
+                await using (var bounded = new AttachmentWriteStream(
+                                 buffer, AttachmentLimits.MaxFileBytes,
+                                 static () => new ChannelAttachmentTooLargeException("A channel attachment exceeds the per-file size limit.")))
+                    await capability.DownloadAsync(
+                        account, reference, bounded, cancellationToken);
+                bytes = buffer.ToArray();
+            }
+            catch (ChannelAttachmentTooLargeException exception)
+            {
+                skipped.Add(new(reference.FileName, exception.ByteLength, ChannelSkippedAttachment.FileSize));
+                continue;
+            }
+            if (totalBytes + bytes.LongLength > AttachmentLimits.MaxTurnBytes)
+            {
+                skipped.Add(new(reference.FileName, bytes.LongLength, ChannelSkippedAttachment.TurnSize));
+                continue;
+            }
+            totalBytes += bytes.LongLength;
             result.Add(await InsertAsync(receipt, reference, conversationId, agentId,
                 bytes, cancellationToken));
         }
-        return result.AsReadOnly();
+        return new(result.AsReadOnly(), skipped.AsReadOnly());
     }
 
     // Files a command turn carries (an MCP prompt's images and audio), staged under the event like its

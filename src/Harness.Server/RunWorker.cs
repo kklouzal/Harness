@@ -1968,6 +1968,9 @@ internal sealed class RunWorker(
 
             var streamedAssistantBytes = 0;
             var streamedReasoningBytes = 0;
+            // Billed usage the native provider reported for this call so far; recorded
+            // when the call then fails, so a failed turn's consumed tokens are not lost.
+            HarnessTurnUsage? reportedUsage = null;
             HarnessTurnResult result;
             activityTracker?.BeginProviderTurn(claim.Id);
             try
@@ -2044,6 +2047,7 @@ internal sealed class RunWorker(
                             ContinuationScope: continuationScope,
                             UsageUpdatedCallback: usage =>
                             {
+                                reportedUsage = usage;
                                 if (usage.ContextTokens is long occupied && usage.ContextMaximumTokens is long capacity)
                                 {
                                     // Native occupancy belongs to the provider, not a
@@ -2099,17 +2103,35 @@ internal sealed class RunWorker(
                     }
                 }
             }
-            catch (Exception exception) when (
-                exception is IHarnessProviderStreamFailure failure
-                && (exception is not OperationCanceledException
-                    || !cancellationToken.IsCancellationRequested))
+            catch (Exception exception)
             {
-                if (!outputPersistenceFailed)
-                    await PersistPartialProviderTurnAsync(
-                        connectionString, claim, runSequence,
-                        failure.PartialTurn, cancellationToken);
-                deltaBroadcaster?.NotifyDurableStateChanged(
-                    claim.OwnerUserId, claim.ConversationId);
+                // The success path below never runs here, so this is the one record. A
+                // cancelled run still records what it consumed, within a short bound.
+                if (reportedUsage is { PromptTokens: long, CompletionTokens: long } billed)
+                {
+                    using var bound = cancellationToken.IsCancellationRequested
+                        ? new CancellationTokenSource(TimeSpan.FromSeconds(5)) : null;
+                    try
+                    {
+                        await AccumulateAndPersistUsageAsync(connectionString, claim, usageAccumulator, billed,
+                            null, providerDisplayName, bound?.Token ?? cancellationToken);
+                    }
+                    catch (Exception usageFailure)
+                    {
+                        // The provider failure stays primary; the lost record is diagnosed.
+                        LogSecondaryCallbackFailure(logger, claim, exception, usageFailure);
+                    }
+                }
+                if (exception is IHarnessProviderStreamFailure failure
+                    && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
+                {
+                    if (!outputPersistenceFailed)
+                        await PersistPartialProviderTurnAsync(
+                            connectionString, claim, runSequence,
+                            failure.PartialTurn, cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+                }
                 throw;
             }
             finally
@@ -2857,7 +2879,21 @@ internal sealed class RunWorker(
             HarnessToolResult? subset = null;
             Exception? audioFailure = null;
             var statusCode = (original as ProviderContextDiagnosticException)?.StatusCode;
-            if (result.Audio is not null && (result.Image is not null || result.Video is not null)
+            // Video with its audio track can exceed the media budget although the video
+            // alone fits: supply the video and say explicitly that the audio was omitted.
+            var audioOverBudget = reserved == 0 && original is MediaViewBudgetExceededException
+                && result.Audio is not null && (result.Image is not null || result.Video is not null);
+            if (audioOverBudget)
+            {
+                var candidate = result with { Audio = null };
+                try
+                {
+                    budget.Reserve(candidate);
+                    subset = candidate;
+                }
+                catch (MediaViewBudgetExceededException subsetFailure) { visualFailure = subsetFailure; }
+            }
+            else if (result.Audio is not null && (result.Image is not null || result.Video is not null)
                 && statusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity)
             {
                 // A rejected combination is not proof that every modality is
@@ -2907,7 +2943,8 @@ internal sealed class RunWorker(
                     audioFailure is null ? new AggregateException(original, visualFailure) : new AggregateException(original, visualFailure, audioFailure))
                 { StatusCode = statusCode };
             }
-            var status = subset?.Audio is not null ? "audio_only_accepted" : subset is not null ? "visual_only_accepted"
+            var status = subset?.Audio is not null ? "audio_only_accepted"
+                : subset is not null ? audioOverBudget ? "audio_omitted_over_budget" : "visual_only_accepted"
                 : original is ProviderProtocolException ? "invalid_response"
                 : statusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity
                 ? "rejected" : statusCode == System.Net.HttpStatusCode.RequestEntityTooLarge
@@ -2918,7 +2955,9 @@ internal sealed class RunWorker(
             payload["model_video_input"] = subset?.Video is not null;
             payload["model_audio_input"] = subset?.Audio is not null;
             if (subset?.Audio is null) payload["audio_input"] = null;
-            payload["audio_status"] = subset?.Audio is not null
+            const string AudioOmittedForBudget = "Audio was omitted: the video and its audio track together exceed the 28 MiB media budget, so only the video was supplied. The model did not hear this audio; inspect it separately, e.g. as a shorter WAV.";
+            payload["audio_status"] = audioOverBudget && subset is not null ? AudioOmittedForBudget
+                : subset?.Audio is not null
                 ? "The current model admitted raw sound alone; the requested visual combination was rejected."
                 : "Raw sound was retained, but the requested audio-containing input was not admitted. This does not prove that audio alone is unsupported.";
             if (subset?.Image is null && subset?.Video is null) payload["visual_input"] = null;
@@ -2933,7 +2972,8 @@ internal sealed class RunWorker(
                 generation_sent = false,
                 visual_only_error = visualFailure is null ? null : TextBounds.BoundDiagnostic(visualFailure.Message, 500),
                 audio_only_error = audioFailure is null ? null : TextBounds.BoundDiagnostic(audioFailure.Message, 500),
-                note = subset?.Audio is not null
+                note = audioOverBudget && subset is not null ? AudioOmittedForBudget
+                    : subset?.Audio is not null
                     ? "The same model admitted raw sound alone. Video remains available with its rejection diagnostics; no transcript or other model replaced sound."
                     : subset is not null ? "The same model admitted the visual subset; raw audio remains available for a separate inspection. No transcript or other model replaced sound."
                     : "The requested media inputs were not admitted to the current model. Files remain available; no transcript substitutes for audio."
@@ -3894,6 +3934,7 @@ internal sealed class RunWorker(
         if (call.FileSearch is not null) paths.Add(new(call.FileSearch.Path, PathAccess.Read));
         if (call.Attachment is not null) paths.Add(new(call.Attachment.Path, PathAccess.Read));
         if (call.MediaViewPath is not null) paths.Add(new(call.MediaViewPath, PathAccess.Read));
+        if (call.Playwright is not null) paths.AddRange(PlaywrightPageTool.PolicyPaths(call.Playwright));
         // Interactive input after the start command is keystrokes, not analysable shell text.
         var shell = call.Command ?? (call.Interactive is { Action: "start" } ? call.Interactive.Command : null);
         return new(call.Call.Name, shell, paths,

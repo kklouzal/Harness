@@ -241,7 +241,7 @@ internal static class ChannelVoiceCoalescing
     /// superseded: a visible ordinary-context voice turn of this binding and address, active (queued or
     /// running) or terminal with a reply (succeeded or failed), within the bounds, that has not run a tool
     /// with possible side effects (<see cref="ReadOnlyBuiltInTools"/>, read-only MCP tools and MCP
-    /// resource tools aside). A claimed turn's provider must run tools through Harness
+    /// resource tools aside), and not followed by an explicit context reset of its scope. A claimed turn's provider must run tools through Harness
     /// (<see cref="ProviderCapabilities.DeferredToolExecution"/>), where every tool start is recorded
     /// before it executes; a provider that runs tools inside its own process could have started one
     /// unseen. Locks the conversation row (waiting, as every admission does), then the run and its tool
@@ -296,7 +296,11 @@ internal static class ChannelVoiceCoalescing
                    AND NOT EXISTS (SELECT 1 FROM cron_job_runs WHERE run_id=r.id)
                    AND NOT EXISTS (SELECT 1 FROM subagent_tasks WHERE child_conversation_id=r.conversation_id)
                    AND NOT EXISTS (SELECT 1 FROM coding_conversations WHERE conversation_id=r.conversation_id)
-                   AND NOT EXISTS (SELECT 1 FROM coding_rewinds WHERE conversation_id=r.conversation_id AND state='pending'),
+                   AND NOT EXISTS (SELECT 1 FROM coding_rewinds WHERE conversation_id=r.conversation_id AND state='pending')
+                   -- An explicit context reset recorded after this turn was its cutoff or came later:
+                   -- hiding the turn would roll the reset back (TranscriptVisibility), and the next
+                   -- utterance belongs after the reset anyway, so it is its own turn.
+                   AND (scope.context_reset_at IS NULL OR scope.context_reset_at < r.created_at),
                    COALESCE((SELECT generation FROM channel_voice_supersedes WHERE combined_run_id=r.id), 0),
                    COALESCE((SELECT min(e.created_at) FROM channel_inbound_events e
                        WHERE e.run_id=r.id AND e.owner_user_id=r.owner_user_id) > clock_timestamp() - @window, FALSE)

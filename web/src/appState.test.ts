@@ -708,6 +708,21 @@ test('conversation-state validation accepts a bounded provider-neutral user ques
   assert.equal(isConversationState(state, 'conversation-a'), false)
 })
 
+test('a pending-question receipt decodes the conversation\'s current question, whichever it is', async () => {
+  const { decodePendingQuestionReceipt } = await import('./appState.ts')
+  const state = representativeConversationState()
+  const row = { ...state.toolExecutions[0], providerToolName: 'ask_user', status: 'succeeded', exitCode: 0, question: {
+    id: 'question-a', prompt: 'Deploy?', choices: [{ id: '1', label: 'Yes', description: null }, { id: '2', label: 'No', description: null }],
+    allowMultiple: false, allowCustomResponse: false } }
+  assert.equal(decodePendingQuestionReceipt({ question: null }, 'conversation-a'), null)
+  // A newer question than the attention page named is still a valid receipt; the caller shows nothing for it.
+  assert.deepEqual(decodePendingQuestionReceipt({ question: row }, 'conversation-a'), row)
+  for (const value of [{}, { question: row, extra: true }, { question: { ...row, question: null } },
+    { question: { ...row, rewound: true } }, { question: { ...row, status: 'done' } }])
+    assert.throws(() => decodePendingQuestionReceipt(value, 'conversation-a'), /pending question receipt returned an invalid response/)
+  assert.throws(() => decodePendingQuestionReceipt({ question: row }, 'conversation-b'), /invalid response/)
+})
+
 test('conversation-state validation rejects malformed user-question controls', () => {
   const question = {
     id: 'question-a', prompt: 'Choose.',

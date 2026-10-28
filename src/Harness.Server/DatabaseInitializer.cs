@@ -28,6 +28,9 @@ internal sealed class DatabaseInitializer(
     private static readonly string AgentPromptBytesSql =
         FeatureEndpoints.MaxSystemPromptBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
+    private static readonly string ChannelLabelLengthSql =
+        ChannelSenderLabel.MaximumLabelLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
     private static readonly string AttachmentFileBytesSql =
         AttachmentLimits.MaxFileBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
@@ -3147,6 +3150,10 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_current_idx
             ON conversation_goal_ledger_updates
                 (owner_user_id, conversation_id, status, isolated, revision DESC);
+        -- The latest succeeded observation of a scope (GoalGuidanceStore, every guided turn).
+        CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_scope_succeeded_idx
+            ON conversation_goal_ledger_updates (execution_scope_id, revision DESC)
+            WHERE status='succeeded';
 
         DROP INDEX IF EXISTS tool_executions_owner_run_order_idx;
 
@@ -3634,6 +3641,9 @@ internal sealed class DatabaseInitializer(
             WHERE status = 'pending';
         CREATE INDEX IF NOT EXISTS memory_maintenance_runs_status_idx
             ON memory_maintenance_runs (owner_user_id, agent_id, kind, created_at DESC, id DESC);
+        -- The claim's expired-lease branch (the pending branch uses memory_maintenance_runs_claim_idx).
+        CREATE INDEX IF NOT EXISTS memory_maintenance_runs_lease_idx
+            ON memory_maintenance_runs (locked_at) WHERE status = 'processing';
 
         CREATE TABLE IF NOT EXISTS memory_dream_receipts (
             source_message_id uuid PRIMARY KEY REFERENCES messages (id) ON DELETE CASCADE,
@@ -4183,6 +4193,10 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS memory_dream_receipts_stage_scope_idx
             ON memory_dream_receipts (
                 owner_user_id, agent_id, stage, created_at, source_message_id);
+        -- The run FKs' actions (run retention, conversation and agent deletion cascades) and the
+        -- retention predicate look receipts and candidates up by run.
+        CREATE INDEX IF NOT EXISTS memory_dream_receipts_run_idx
+            ON memory_dream_receipts (maintenance_run_id);
 
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS dream_page_id uuid;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS dream_stage smallint;
@@ -4207,6 +4221,9 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS memory_write_candidates_dream_page_idx
             ON memory_write_candidates (dream_page_id, dream_stage, updated_at)
             WHERE origin='dream' AND dream_page_id IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS memory_write_candidates_dream_run_idx
+            ON memory_write_candidates (dream_maintenance_run_id)
+            WHERE dream_maintenance_run_id IS NOT NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS memory_write_candidates_active_dream_page_content_idx
             ON memory_write_candidates (
                 owner_user_id, agent_id, origin, action, content_hash, dream_page_id)
@@ -4684,12 +4701,6 @@ internal sealed class DatabaseInitializer(
         -- adapters translate provider-native command syntax into a command name and
         -- its optional single argument (content) before durable ingress.
         ALTER TABLE channel_inbound_events
-            DROP CONSTRAINT IF EXISTS channel_inbound_events_kind_check;
-        ALTER TABLE channel_inbound_events
-            DROP CONSTRAINT IF EXISTS channel_inbound_events_check;
-        ALTER TABLE channel_inbound_events
-            DROP CONSTRAINT IF EXISTS channel_inbound_events_content_by_kind_check;
-        ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS payload_pruned_at timestamp with time zone;
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS channel_mode text NOT NULL DEFAULT 'text';
@@ -4698,23 +4709,54 @@ internal sealed class DatabaseInitializer(
                 ADD CONSTRAINT channel_inbound_events_channel_mode_check CHECK (
                     channel_mode IN ('text', 'voice'));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        -- Before the generic kind each command was its own kind (/new was start_fresh,
-        -- /stop arrived as cancel). Rows of those kinds, including unprocessed ones,
-        -- become command rows with the same name; the update is a no-op afterwards.
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS command_name text;
-        UPDATE channel_inbound_events
-        SET command_name=CASE kind WHEN 'start_fresh' THEN 'new' ELSE kind END,
-            kind='command'
-        WHERE kind IN ('start_fresh', 'cancel', 'status', 'model', 'think', 'help');
-        ALTER TABLE channel_inbound_events
-            ADD CONSTRAINT channel_inbound_events_kind_check CHECK (kind IN ('message', 'command'));
-        ALTER TABLE channel_inbound_events
-            ADD CONSTRAINT channel_inbound_events_content_by_kind_check CHECK (
+        -- The final kind and content checks are compiled on an empty copy of the table and compared
+        -- with the installed, validated ones. Only a database without that exact pair (a fresh table,
+        -- legacy kinds, an older definition) migrates; otherwise a restart does not revalidate every
+        -- row under an exclusive lock.
+        CREATE TEMPORARY TABLE expected_inbound_event_checks (LIKE channel_inbound_events) ON COMMIT DROP;
+        ALTER TABLE expected_inbound_event_checks
+            ADD CONSTRAINT kind_check CHECK (kind IN ('message', 'command')),
+            ADD CONSTRAINT content_by_kind_check CHECK (
                 (kind = 'message' AND command_name IS NULL
                  AND (content IS NOT NULL OR status = 'ignored' OR payload_pruned_at IS NOT NULL))
                 OR (kind = 'command' AND command_name ~ '^[a-z0-9][a-z0-9_-]{0,31}$'
                     AND (content IS NULL OR char_length(content) BETWEEN 1 AND 500)));
+        DO $inbound_kind$
+        DECLARE
+            expected record;
+        BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='channel_inbound_events'::regclass
+                    AND conname='channel_inbound_events_check')
+               OR (SELECT count(*) FROM pg_constraint installed
+                   JOIN pg_constraint wanted ON wanted.conrelid='expected_inbound_event_checks'::regclass
+                    AND installed.conname='channel_inbound_events_' || wanted.conname
+                    AND pg_get_constraintdef(installed.oid)=pg_get_constraintdef(wanted.oid)
+                   WHERE installed.conrelid='channel_inbound_events'::regclass
+                     AND installed.contype='c' AND installed.convalidated) <> 2 THEN
+                ALTER TABLE channel_inbound_events
+                    DROP CONSTRAINT IF EXISTS channel_inbound_events_kind_check;
+                ALTER TABLE channel_inbound_events
+                    DROP CONSTRAINT IF EXISTS channel_inbound_events_check;
+                ALTER TABLE channel_inbound_events
+                    DROP CONSTRAINT IF EXISTS channel_inbound_events_content_by_kind_check;
+                -- Before the generic kind each command was its own kind (/new was start_fresh,
+                -- /stop arrived as cancel). Rows of those kinds, including unprocessed ones,
+                -- become command rows with the same name.
+                UPDATE channel_inbound_events
+                SET command_name=CASE kind WHEN 'start_fresh' THEN 'new' ELSE kind END,
+                    kind='command'
+                WHERE kind IN ('start_fresh', 'cancel', 'status', 'model', 'think', 'help');
+                FOR expected IN SELECT conname, pg_get_constraintdef(oid) AS definition FROM pg_constraint
+                    WHERE conrelid='expected_inbound_event_checks'::regclass ORDER BY conname DESC
+                LOOP
+                    EXECUTE format('ALTER TABLE channel_inbound_events ADD CONSTRAINT %I %s',
+                        'channel_inbound_events_' || expected.conname, expected.definition);
+                END LOOP;
+            END IF;
+        END
+        $inbound_kind$;
         DO $$ BEGIN
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_pruned_payload_check CHECK (
@@ -4757,7 +4799,7 @@ internal sealed class DatabaseInitializer(
             END IF;
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_sender_label_check CHECK (
-                    sender_label IS NULL OR char_length(sender_label) <= 131);
+                    sender_label IS NULL OR char_length(sender_label) <= {{ChannelLabelLengthSql}});
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         -- The sender's stable handle (for Cloak the username), as the adapter sent it with
         -- the visible name; ChannelSenderLabel shows it when the two differ.
@@ -4776,14 +4818,28 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS native_reply_user_display_name text;
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS reply_label text;
+        -- The replied-to author's username (ChannelSenderLabel.Named): a reply label is a visible
+        -- name followed by the username when the two differ, so the earlier 64-character bound
+        -- is widened once to ChannelSenderLabel.MaximumLabelLength.
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_reply_user_name text;
         DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='channel_inbound_events'::regclass
+                  AND conname='channel_inbound_events_reply_names_check'
+                  AND pg_get_constraintdef(oid) LIKE '%<= 64)%') THEN
+                ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_reply_names_check;
+            END IF;
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_reply_names_check CHECK (
                     (native_reply_user_display_name IS NULL
                      OR native_reply_message_id IS NOT NULL
                         AND char_length(native_reply_user_display_name) BETWEEN 1 AND 500)
+                    AND (native_reply_user_name IS NULL
+                         OR native_reply_message_id IS NOT NULL
+                            AND char_length(native_reply_user_name) BETWEEN 1 AND 500)
                     AND (reply_label IS NULL
-                         OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= 64));
+                         OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= {{ChannelLabelLengthSql}}));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_inbound_events
             DROP CONSTRAINT IF EXISTS channel_inbound_events_native_metadata_check;
@@ -4821,6 +4877,11 @@ internal sealed class DatabaseInitializer(
             ON channel_inbound_events (created_at, id)
             WHERE content IS NOT NULL AND status IN ('admitted', 'ignored')
               AND activity_reaction_cleanup_required=FALSE;
+        -- The Channels page counts an account's unsettled and failed events on every poll;
+        -- settled rows are kept, so only these may be visited (ChannelManagementEndpoints).
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_account_attention_idx
+            ON channel_inbound_events (owner_user_id, account_id, status)
+            WHERE status IN ('received', 'processing', 'failed');
 
         -- Backfill and index channel provenance after inbound events exist. These
         -- are intentionally soft references: deleting a channel account must not
@@ -5140,6 +5201,10 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_outbox_sending_lease_idx
             ON channel_outbox (lease_until, id)
             WHERE status='sending';
+        -- Per-account failure counts of the Channels page (queued/sending use the route index).
+        CREATE INDEX IF NOT EXISTS channel_outbox_account_attention_idx
+            ON channel_outbox (owner_user_id, account_id, status)
+            WHERE status IN ('indeterminate', 'rejected', 'failed');
         -- Message-granular projection is intentionally cut over from the instant
         -- this migration first runs. Without a durable watermark an upgraded
         -- installation would replay every historical intermediate assistant
@@ -5360,6 +5425,9 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_topology_events_work_idx
             ON channel_topology_events (available_at, created_at, id)
             WHERE status IN ('received','processing');
+        CREATE INDEX IF NOT EXISTS channel_topology_events_account_failed_idx
+            ON channel_topology_events (owner_user_id, account_id)
+            WHERE status='failed';
 
         CREATE TABLE IF NOT EXISTS tool_media_previews (
             tool_execution_id uuid PRIMARY KEY REFERENCES tool_executions (id) ON DELETE CASCADE,

@@ -59,6 +59,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT native_reply_user_display_name FROM channel_inbound_events WHERE id=@id", named.Id)));
             await CompleteRunAsync(cs, namedRun, owner.Id, conversation.Id, "ok");
 
+            // A visible name that is not the author's username carries it, as sender labels do;
+            // the stored label fits the widened bound and the username is stored with the event.
+            var longName = new string('n', 64);
+            var (disambiguated, disambiguatedRun) = await AdmitAsync(Envelope("disambiguated", "allowed", "seconded") with
+            { RepliedTo = new("prior-1b", "ann-id", DateTime.UtcNow, "ship it", longName, "ann_b") });
+            Assert.Equal($"[Reply to a message from {longName} (ann_b)]\nship it\n\nseconded", await TurnAsync(disambiguatedRun));
+            Assert.Equal(($"{longName} (ann_b)", "ann_b"), (await ReplyLabelAsync(cs, disambiguated.Id), await ScalarAsync<string>(cs,
+                "SELECT native_reply_user_name FROM channel_inbound_events WHERE id=@id", disambiguated.Id)));
+            await CompleteRunAsync(cs, disambiguatedRun, owner.Id, conversation.Id, "ok");
+
             // Without a name, the owner's allowed-user label (even of a disabled entry) names them.
             var (labelled, labelledRun) = await AdmitAsync(Envelope("labelled", "allowed", "and tests") with
             { RepliedTo = new("prior-2", "ann-id", DateTime.UtcNow, null) });

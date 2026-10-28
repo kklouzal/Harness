@@ -459,6 +459,106 @@ public sealed class CodingProjectsPostgreSqlTests
         }
     }
 
+    // A coding conversation whose worktree is still pending (a channel binding's new conversation,
+    // or one whose creation failed) gets it on the first upload, as before a run, instead of a 500.
+    [PostgreSqlFact]
+    public async Task StagingAnUploadCreatesAPendingWorktreeFirst()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-stage-pending");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, _) = await ProjectWithConversationAsync(harness, agent);
+        var main = (await harness.Store.GetProjectAsync(harness.Owner.Id, project, Token))!.MainCommit!;
+        var conversation = Guid.NewGuid();
+        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var bind = new NpgsqlCommand("""
+                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Pending tree');
+                INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit, worktree_state)
+                VALUES (@conversation, @project, @owner, @agent, @branch, @base, 'pending');
+                INSERT INTO coding_conversations(conversation_id, owner_user_id, project_id) VALUES (@conversation, @owner, @project);
+                """, connection);
+            bind.Parameters.AddWithValue("conversation", conversation);
+            bind.Parameters.AddWithValue("project", project);
+            bind.Parameters.AddWithValue("owner", harness.Owner.Id);
+            bind.Parameters.AddWithValue("agent", agent);
+            bind.Parameters.AddWithValue("branch", CodingSchema.BranchName("Pending tree", conversation));
+            bind.Parameters.AddWithValue("base", main);
+            await bind.ExecuteNonQueryAsync(Token);
+        }
+        using var body = new MultipartFormDataContent();
+        using var bytes = new ByteArrayContent("staged before the first run\n"u8.ToArray());
+        bytes.Headers.ContentType = new("text/plain");
+        body.Add(bytes, "file", "notes.txt");
+        using var response = await harness.Client.PostAsync($"/api/conversations/{conversation}/attachments", body, Token);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var path = (await Json(response)).GetProperty("workspacePath").GetString()!;
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Equal("present", branch.WorktreeState);
+        Assert.StartsWith(".harness/inbox/", path);
+        Assert.Equal("staged before the first run\n",
+            await File.ReadAllTextAsync(Path.Combine(harness.Service.Worktree(branch).ServerPath, path), Token));
+    }
+
+    // A wake held by a pending rewind is not polled (no per-second admission attempt with its
+    // conversation row lock); redo releases it and signals the scheduler.
+    [PostgreSqlFact]
+    public async Task APendingConversationRewindHoldsWakesOutOfTheSchedulerPollUntilRedo()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-wake-hold");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (_, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        var first = await AdmitTurnAsync(harness, conversation, "Write notes");
+        await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "notes.txt"), "one\n", Token);
+        var turn = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, first, Token))!;
+        await FinishRunAsync(harness, first);
+        using (var rewound = await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/rewind",
+                   new { checkpointId = turn.Id, scope = "files_and_conversation" }, Token))
+            Assert.Equal(HttpStatusCode.OK, rewound.StatusCode);
+        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            // A timer scheduled by the first turn (its tool call), due now and with that turn's authority.
+            await using var seed = new NpgsqlCommand("""
+                INSERT INTO tool_executions (id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, provider_turn_id, provider_tool_name, provider_arguments_json, provider_result_content,
+                    command, status, exit_code, requested_at, completed_at)
+                VALUES (@timer, @owner, @agent, @conversation, @run, 900, 900, 'timer-call', gen_random_uuid(), 'timer_schedule',
+                    '{}', '{}', 'timer_schedule', 'succeeded', 0, clock_timestamp() - interval '3 minutes',
+                    clock_timestamp() - interval '2 minutes');
+                INSERT INTO conversation_wakes(id, owner_user_id, conversation_id, kind, source_id, content, wake_at)
+                VALUES (gen_random_uuid(), @owner, @conversation, 'timer', @timer, 'Check back', clock_timestamp() - interval '1 minute');
+                """, connection);
+            seed.Parameters.AddWithValue("owner", harness.Owner.Id);
+            seed.Parameters.AddWithValue("agent", agent);
+            seed.Parameters.AddWithValue("conversation", conversation);
+            seed.Parameters.AddWithValue("run", first);
+            seed.Parameters.AddWithValue("timer", Guid.NewGuid());
+            await seed.ExecuteNonQueryAsync(Token);
+        }
+        var wakes = harness.Factory.Services.GetRequiredService<ConversationWakeStore>();
+        // Every due candidate the scheduler would visit in one sweep (the shared database may hold others).
+        async Task<bool> PolledAsync()
+        {
+            var visited = new HashSet<Guid>();
+            for (var index = 0; index < 1_000; index++)
+            {
+                if (await wakes.PeekDueAsync(DateTime.UtcNow, Token, visited) is not { } candidate) return false;
+                if (candidate.ConversationId == conversation) return true;
+                visited.Add(candidate.ConversationId);
+            }
+            throw new InvalidOperationException("The due-wake sweep did not end.");
+        }
+        Assert.False(await PolledAsync());
+        using (var redo = await harness.Client.PostAsync($"/api/conversations/{conversation}/rewind/redo", null, Token))
+            Assert.Equal(HttpStatusCode.OK, redo.StatusCode);
+        Assert.True(await PolledAsync());
+    }
+
     [PostgreSqlFact]
     public async Task APendingConversationRewindHoldsCronOccurrencesUntilRedo()
     {
@@ -534,6 +634,7 @@ public sealed class CodingProjectsPostgreSqlTests
         await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "late.txt"), "uncommitted\n", Token);
         Assert.Equal(0, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
         Assert.True(File.Exists(Path.Combine(worktree.ServerPath, "late.txt")));
+        var turn = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token))!;
         await FinishRunAsync(harness, run);
         var terminal = Guid.NewGuid();
         await ExecuteAsync($"""
@@ -543,28 +644,48 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Equal(0, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
         Assert.True(Directory.Exists(worktree.ServerPath));
 
-        // Idle: removed and archived.
+        // Idle: removed and archived, and the open conversation stream hears of it at once.
         await ExecuteAsync($"DELETE FROM coding_terminals WHERE id = '{terminal:D}';");
+        using var stream = harness.Factory.Services.GetRequiredService<AssistantDeltaBroadcaster>().Subscribe(harness.Owner.Id, conversation)!;
         Assert.Equal(1, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.True(stream.DurableStateChanges.TryRead(out _));
         Assert.False(Directory.Exists(worktree.ServerPath));
         Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
+        Assert.Equal("removed", (await SnapshotAsync(harness, conversation)).WorktreeState);
 
-        // Everything that needs the worktree is then a conflict (docs/api.md), not a server error.
-        var checkpoint = (await harness.Store.ListCheckpointsAsync(conversation, 1, null, Token))[0].Id;
+        // Checkpoint diffs read the repository, whose checkpoint refs outlive the worktree.
+        using (var diff = await harness.Client.GetAsync($"/api/conversations/{conversation}/checkpoints/{turn.Id}/diff", Token))
+        {
+            Assert.Equal(HttpStatusCode.OK, diff.StatusCode);
+            var body = await Json(diff);
+            Assert.Equal("parent", body.GetProperty("base").GetString());
+            Assert.Contains("+uncommitted", body.GetProperty("diff").GetString(), StringComparison.Ordinal);
+        }
+
+        // Everything that needs the live worktree is then a conflict (docs/api.md), not a server error.
         foreach (var refused in new[]
                  {
                      await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/terminals", new { }, Token),
                      await harness.Client.GetAsync($"/api/conversations/{conversation}/diff", Token),
-                     await harness.Client.GetAsync($"/api/conversations/{conversation}/checkpoints/{checkpoint}/diff", Token),
+                     await harness.Client.GetAsync($"/api/projects/{project}/files?ref=worktree&conversationId={conversation}", Token),
                      await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/rewind",
-                         new { checkpointId = checkpoint, scope = "files" }, Token),
+                         new { checkpointId = turn.Id, scope = "files" }, Token),
                      await harness.Client.PostAsync($"/api/conversations/{conversation}/rewind/redo", null, Token)
                  })
             using (refused)
             {
                 Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-                Assert.Contains("worktree was removed", (await Json(refused)).GetProperty("error").GetString(), StringComparison.Ordinal);
+                var body = await Json(refused);
+                Assert.Contains("worktree was removed", body.GetProperty("error").GetString(), StringComparison.Ordinal);
+                Assert.Equal("worktree_removed", body.GetProperty("code").GetString());
             }
+
+        // A later turn or command is refused as removed before its root is prepared, not as a worktree to repair.
+        var root = await harness.Factory.Services.GetRequiredService<ExecutionRootResolver>().ResolveAsync(agent, conversation, Token);
+        var refusal = await Assert.ThrowsAsync<CodingWorktreeUnavailableException>(() =>
+            harness.Factory.Services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(root, Token));
+        Assert.Equal(CodingWorktreeUnavailableException.RemovedCode, refusal.Code);
+        Assert.Contains("merged or abandoned", refusal.Message, StringComparison.Ordinal);
 
         async Task ExecuteAsync(string sql)
         {
@@ -638,14 +759,16 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Equal(2, conversations.Length);
         var checkCaches = Path.Combine(harness.Service.ProjectPath(project), ExecutionRootLayout.CachesDirectory,
             LanguageProjectCheckRunner.CacheDirectory);
-        // Every conversation's scratch holds a file in a directory its owner cannot modify.
-        var locked = conversations.Select(id => Path.Combine(checkCaches, id.ToString("D"), "rust.clippy")).ToArray();
-        foreach (var directory in locked)
+        // Each conversation's scratch sits in a project-checks directory its owner cannot modify, so
+        // the scratch's own entry cannot be unlinked. (WorkspaceFileSystem.DeleteTree makes the
+        // directories beneath it writable, so a read-only directory inside the scratch no longer fails.)
+        var scratches = conversations.Select(id => Path.Combine(checkCaches, id.ToString("D"))).ToArray();
+        foreach (var directory in scratches)
         {
-            Directory.CreateDirectory(directory);
-            await File.WriteAllTextAsync(Path.Combine(directory, "lock"), "", Token);
-            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            Directory.CreateDirectory(Path.Combine(directory, "rust.clippy"));
+            await File.WriteAllTextAsync(Path.Combine(directory, "rust.clippy", "lock"), "", Token);
         }
+        File.SetUnixFileMode(checkCaches, UnixFileMode.UserRead | UnixFileMode.UserExecute);
         try
         {
             foreach (var conversation in conversations)
@@ -656,12 +779,11 @@ public sealed class CodingProjectsPostgreSqlTests
                 harness.Clock.GetUtcNow().UtcDateTime, Token));
             foreach (var conversation in conversations)
                 Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
-            Assert.All(locked, directory => Assert.True(Directory.Exists(directory)));
+            Assert.All(scratches, directory => Assert.True(Directory.Exists(directory)));
         }
         finally
         {
-            foreach (var directory in locked)
-                if (Directory.Exists(directory)) File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(checkCaches, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
     }
 

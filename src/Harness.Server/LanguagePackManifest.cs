@@ -230,7 +230,7 @@ internal sealed partial record LanguagePackManifest(
         private LanguagePackProjectCheck ProjectCheck(JsonElement element, string path, IReadOnlyList<LanguagePackFilePattern> packFiles)
         {
             var check = Object(element, path, ["id", "name", "command", "args", "file_args", "environment", "output",
-                "timeout_seconds", "when_files", "scope", "files", "requires_paths", "config_files", "default_args"],
+                "timeout_seconds", "when_files", "scope", "files", "requires_paths", "config_files", "default_args", "compile_database"],
                 ["id", "name", "command", "output", "timeout_seconds", "scope"]);
             var id = Identifier(check, path, "id");
             // The project-diagnostics view files the language servers' own findings under this id.
@@ -295,11 +295,25 @@ internal sealed partial record LanguagePackManifest(
             // config_files alone still mark the files whose change re-checks the whole root.
             if (defaults.Length > 0 && configFiles.Length == 0)
                 throw new LanguagePackManifestException(path + ".config_files", "default_args need config_files");
+            var compileDatabase = Optional(check, "compile_database") is { } flag && (flag.ValueKind switch
+            {
+                JsonValueKind.True => true,
+                JsonValueKind.False => false,
+                _ => throw new LanguagePackManifestException(path + ".compile_database", "must be true or false")
+            });
+            // The sidecar writes each run's database to ${scratch}/compile-database and maps the gcc
+            // parser's relative paths by its entry directory (LanguagePackCompileDatabase).
+            if (compileDatabase && (scope != LanguagePackCheckScope.Files || output != LanguagePackCheckOutputs.Gcc
+                                    || !args.Contains(LanguagePackCompileDatabase.Argument, StringComparer.Ordinal)
+                                    || fileArgs?.Contains(LanguagePackCompileDatabase.Argument, StringComparer.Ordinal) == false))
+                throw new LanguagePackManifestException(path + ".compile_database",
+                    $"needs a \"files\" scope gcc check that passes {LanguagePackCompileDatabase.Argument} as a whole argument of args and file_args");
             return new LanguagePackProjectCheck(id, name, command, args, fileArgs, environment, output, timeout, markers, scope,
                 patterns.Select(pattern => pattern.Pattern).ToArray(), required)
             {
                 ConfigFiles = configFiles,
-                DefaultArgs = defaults
+                DefaultArgs = defaults,
+                CompileDatabase = compileDatabase
             };
         }
 
@@ -717,7 +731,9 @@ internal enum LanguagePackCheckScope { Project, Files }
 /// installed linter). <see cref="ConfigFiles"/> name the check's configuration files: a change to
 /// one re-checks the whole root. <see cref="DefaultArgs"/> follow the command only when none of
 /// them exists at the root: the pack's defaults for projects without their own configuration,
-/// never added to a project's configuration.
+/// never added to a project's configuration. <see cref="CompileDatabase"/> checks take their files
+/// from the root's <c>compile_commands.json</c> and run once per entry directory
+/// (<see cref="LanguagePackCompileDatabase"/>).
 /// </summary>
 internal sealed record LanguagePackProjectCheck(
     string Id, string Name, string Command, IReadOnlyList<string> Args, IReadOnlyList<string>? FileArgs,
@@ -726,6 +742,7 @@ internal sealed record LanguagePackProjectCheck(
 {
     internal IReadOnlyList<string> ConfigFiles { get; init; } = [];
     internal IReadOnlyList<string> DefaultArgs { get; init; } = [];
+    internal bool CompileDatabase { get; init; }
 
     internal bool MatchesFile(string fileName) =>
         FilePatterns.Any(pattern => new LanguagePackFilePattern(pattern, "").Matches(fileName));

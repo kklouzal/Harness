@@ -202,7 +202,7 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies, the co
 | `npm run test:wiki-search` | [`test-wiki-web-search.mjs`](../scripts/test-wiki-web-search.mjs) | Memory Wiki and Web Search settings in the App |
 | `npm run test:media` | [`test-media-previews.mjs`](../scripts/test-media-previews.mjs) | Tool media previews: image, video and audio, expand/collapse, broken and slow media (needs FFmpeg) |
 
-The NGINX proxy checks run from the repository root: `node scripts/test-upload-proxy.mjs` and `node scripts/test-web-compression.mjs` (see Verification).
+The NGINX proxy checks run from the repository root: `node scripts/test-upload-proxy.mjs`, `node scripts/test-web-compression.mjs` and `node scripts/test-web-proxy-key.mjs` (see Verification).
 
 `test:mcp` ([`scripts/test-mcp-ui.mjs`](../scripts/test-mcp-ui.mjs); `HARNESS_MCP_SCREENSHOTS=<dir>` saves screenshots) drives Settings → MCP servers and the conversation header's MCP panel against an isolated fixture of the MCP API; it contacts no MCP server.
 
@@ -229,7 +229,7 @@ The native Codex code-mode host check has its own script and prerequisites; read
 
 Use Compose for the complete topology when possible. Running `dotnet run` alone does not create the execution sidecar, authentication state, database extension, or secrets. For split host development, explicitly configure the required server keys, provide the authenticated exec socket/token and workspace mapping, and preserve the same security boundaries. Do not copy an obsolete one-line startup command that omits the sidecar.
 
-The web dev server is started from `web` after `npm ci`. Inspect `vite.config.ts` for the configured API proxy and bind the backend to that intended address. Endpoint defaults differ between container and host loopback; test reachability from the actual caller.
+The web dev server is started from `web` after `npm ci`. Its API proxy (`vite.config.ts`) forwards `/api` to `http://localhost:5080` and adds `X-Harness-Proxy-Key` from `HARNESS_PROXY_KEY`; start the server with the same value as `ApiAccess__ProxyKey` (it refuses to start without a valid key, and refuses requests without it) and bind it to that address. Endpoint defaults differ between container and host loopback; test reachability from the actual caller.
 
 Managed Cloak is narrower than generic split-host API development: use the supported Linux server container with the server itself as PID1 and its private PID namespace. Standalone/non-PID1 launch, verification and destructive account lifecycle operations fail closed; merely installing the helper is not a restart-settlement proof. Credential inspection and other channel adapters remain usable in generic development. Native low-level tests own/join their isolated children, while the matching-image process-role gate must separately demonstrate actual PID1 acceptance. See [channel lifetime contracts](channels.md#cloak-setup-and-private-state).
 

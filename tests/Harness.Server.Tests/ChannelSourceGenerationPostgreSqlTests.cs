@@ -246,7 +246,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 [new("file", "new.txt", "file", "text/plain")]), CancellationToken.None);
             await inbox.RequeueAsync(old, TimeSpan.Zero, "test_reclaim", CancellationToken.None);
             var current = Require(await inbox.ClaimAsync(CancellationToken.None));
-            var staged = Assert.Single(await ingress.StageAsync(current, conversation.Id, conversation.AgentId, CancellationToken.None));
+            var staged = Assert.Single((await ingress.StageAsync(current, conversation.Id, conversation.AgentId, CancellationToken.None)).Ids);
             release.SetResult();
             Assert.False(await staleCleanup);
             Assert.Equal("new.txt", await ScalarAsync<string>(cs, "SELECT original_file_name FROM message_attachments WHERE id=@id", staged));

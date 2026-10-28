@@ -123,19 +123,42 @@ export function streamedBlocksFor(blocks: StreamedBlocks, content: string): Stre
   return content.startsWith(blocks.prefix) ? blocks : NO_STREAMED_BLOCKS
 }
 
+/** Block types that no later line can extend once another block follows them: a heading, a thematic break and
+ * code (a fence that a later block follows is closed; indented code ended at a less indented line). */
+const closedByAnyNextBlock = new Set(['heading', 'thematicBreak', 'code'])
+
+/** Whether the text before `offset` ends with a blank line (the next block's own indentation allowed). */
+function blankLineBefore(source: string, offset: number): boolean {
+  let index = offset - 1
+  while (index >= 0 && (source[index] === ' ' || source[index] === '\t')) index--
+  if (source[index] !== '\n') return false
+  index--
+  while (index >= 0 && (source[index] === ' ' || source[index] === '\t' || source[index] === '\r')) index--
+  return source[index] === '\n'
+}
+
 /**
  * Moves the complete top-level blocks of the tail's last parse into `blocks`, or returns null when the text
  * holds a definition and must be rendered whole. CommonMark parses blocks line by line, and a top-level
  * block that a later block followed is closed for good (only link and footnote definitions reach across
- * blocks): it renders the same alone, and the rest the same as a document starting there. The last block can
- * still grow or change type (a paragraph's next line, a fence's close, `5` becoming the list item `5.`), and
- * a list item it becomes joins a list just before it, so a list before the last block stays in the tail too.
- * The streaming tests check this against whole-text rendering at every prefix.
+ * blocks) once nothing can still extend it: it then renders the same alone, and the rest the same as a
+ * document starting there. A heading, a thematic break and code are closed by any next block. A paragraph,
+ * quote, table or html block is closed for good only by a blank line: until then the next block's unfinished
+ * first line can still turn out to continue it (`#x`, "```js`", `<divx`, `***x`), and a block right after a
+ * paragraph parses unlike one at a document start (`- -`). The last block can still grow or change type (a
+ * paragraph's next line, a fence's close, `5` becoming the list item `5.`), and a list item it becomes joins
+ * a list just before it, so a list before the last block stays in the tail too. The streaming tests check
+ * this against whole-text rendering at every prefix.
  */
 export function promoteStreamedBlocks(blocks: StreamedBlocks, content: string, parse: StreamedTailParse): StreamedBlocks | null {
   if (parse.definitions) return null
   let kept = parse.starts.length - 1
   if (kept > 0 && parse.types[kept - 1] === 'list') kept -= 1
+  for (let index = 0; index < kept; index++) {
+    if (closedByAnyNextBlock.has(parse.types[index] ?? '') || blankLineBefore(parse.source, parse.starts[index + 1] ?? 0)) continue
+    kept = index
+    break
+  }
   if (kept < 1 || !content.startsWith(blocks.prefix + parse.source)) return blocks
   const texts = [...blocks.texts]
   for (let index = 0; index < kept; index++)

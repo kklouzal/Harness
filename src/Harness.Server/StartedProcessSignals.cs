@@ -221,12 +221,14 @@ internal static class StartedProcessSignals
     }
 
     // At most `limit` bytes: a longer line cannot match. Null when the process is gone.
-    private static byte[]? ReadCommandLine(int processId, int limit)
+    private static byte[]? ReadCommandLine(int processId, int limit) => ReadProcFile($"/proc/{processId}/cmdline", limit);
+
+    /// <summary>At most <paramref name="limit"/> bytes of a /proc file; null when the process is gone.</summary>
+    internal static byte[]? ReadProcFile(string path, int limit)
     {
         try
         {
-            using var stream = new FileStream($"/proc/{processId}/cmdline", FileMode.Open, FileAccess.Read,
-                FileShare.ReadWrite, bufferSize: 1);
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 1);
             var buffer = new byte[limit];
             var total = 0;
             int read;

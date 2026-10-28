@@ -39,6 +39,39 @@ public sealed class MediaViewVideoTests
         Assert.Equal(snapshots, Directory.GetDirectories(Path.GetTempPath(), "harness-video-view-*").Order().ToArray());
     }
 
+    // A container's attached cover picture (e.g. an embedded thumbnail) is not video:
+    // the primary video stream is chosen and the original bytes are supplied unchanged.
+    [Fact]
+    public async Task RealProbeIgnoresAnAttachedCoverPicture()
+    {
+        var workspace = Directory.CreateTempSubdirectory("harness-video-test-");
+        try
+        {
+            var bytes = ClipBytes("cover.mp4");
+            await File.WriteAllBytesAsync(Path.Combine(workspace.FullName, "clip.mp4"), bytes);
+            var result = await MediaViewTool.ReadAsync("clip.mp4", workspace.FullName, true, true, CancellationToken.None);
+            Assert.True(result.Success);
+            Assert.Equal($"data:video/mp4;base64,{Convert.ToBase64String(bytes)}", result.Video!.DataUrl);
+            using var receipt = JsonDocument.Parse(result.Content);
+            Assert.Equal(64, receipt.RootElement.GetProperty("width").GetInt32());
+            Assert.Equal(48, receipt.RootElement.GetProperty("height").GetInt32());
+        }
+        finally { workspace.Delete(true); }
+    }
+
+    [Fact]
+    public void CoverPicturesAreNotCountedAsVideoStreams()
+    {
+        static byte[] Metadata(params int[] covers) => JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            streams = covers.Select(cover => new { width = 64, height = 48, disposition = new { attached_pic = cover } }),
+            format = new { duration = "1" }
+        });
+        Assert.Equal(64, VideoMediaReader.ParseMetadata(Metadata(1, 0, 1)).Width);
+        Assert.Contains("cover", Assert.Throws<IOException>(() => VideoMediaReader.ParseMetadata(Metadata(1, 1))).Message);
+        Assert.Contains("exactly one", Assert.Throws<IOException>(() => VideoMediaReader.ParseMetadata(Metadata(0, 1, 0))).Message);
+    }
+
     [Theory]
     [InlineData("audio.mp4")]
     [InlineData("multiple.mp4")]

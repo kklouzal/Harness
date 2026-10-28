@@ -15,12 +15,15 @@ internal sealed class MediaViewBudget
         var length = (long)(result.Image?.DataUrl.Length ?? 0) + (result.Video?.DataUrl.Length ?? 0)
             + (result.Audio?.Data.Length ?? 0);
         if (length > HarnessProviderLimits.MaxMediaInputBytes - _characters)
-            throw new IOException("Harness media-request transport safety budget exceeded (28 MiB encoded image/video/audio data plus text allowance). Inspect media in separate steps.");
+            throw new MediaViewBudgetExceededException();
         _characters += (int)length;
         return (int)length;
     }
     internal void Release(int reservedCharacters) => _characters -= reservedCharacters;
 }
+
+internal sealed class MediaViewBudgetExceededException() : IOException(
+    "Harness media-request transport safety budget exceeded (28 MiB encoded image/video/audio data plus text allowance). Inspect media in separate steps.");
 
 internal static class MediaViewTool
 {

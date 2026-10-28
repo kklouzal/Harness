@@ -375,7 +375,7 @@ internal sealed class CodexAppServerRuntime(
             try
             {
                 result = await CollectAsync(
-                    connection, notifications, threadId, turnId, null,
+                    connection, notifications, threadId, turnId,
                     orderedDynamicToolHandler, onContentDelta, onReasoningDelta,
                     execution.SubagentActivityCallback,
                     execution.OutputCompletedCallback,
@@ -502,8 +502,6 @@ internal sealed class CodexAppServerRuntime(
         CodexAppServerNotificationCollector notifications,
         string threadId,
         string turnId,
-        Func<CodexAppServerProtocol.DynamicToolCallParams, CancellationToken,
-            Task<CodexAppServerProtocol.DynamicToolCallResponse>>? dynamicToolHandler,
         Func<CodexAppServerProtocol.DynamicToolCallParams,
             IReadOnlyList<CodexAppServerOutputItem>, CancellationToken,
             Task<CodexAppServerProtocol.DynamicToolCallResponse>>? orderedDynamicToolHandler,
@@ -553,6 +551,12 @@ internal sealed class CodexAppServerRuntime(
             notifications.ReadAsync(pendingWaits.Token).AsTask();
         Task<SequencedServerRequest> requestWait = notifications
             .ReadServerRequestAsync(pendingWaits.Token).AsTask();
+        // Every request this turn receives is answered: by its handling below, or, when
+        // the turn stops first, by the refusal in finally. A native turn never waits on
+        // a request Harness took and then abandoned.
+        CodexAppServerRequest? unanswered = null;
+        var refusedOutOfOrder = -1L;
+        CodexAppServerProtocol.TokenUsageBreakdown? previousTotal = null;
         try
         {
             while (true)
@@ -768,15 +772,16 @@ internal sealed class CodexAppServerRuntime(
                                     ValidateScope(updated.ThreadId, updated.TurnId, threadId, turnId);
                                     if (updated.TokenUsage is null)
                                         throw new CodexAppServerProtocolException("Codex app-server omitted required token-usage metadata.");
-                                    ValidateTokenUsage(updated.TokenUsage.Total, "total");
+                                    var total = ValidateTokenUsage(updated.TokenUsage.Total, "total");
                                     var latest = ValidateTokenUsage(updated.TokenUsage.Last, "last");
                                     if (updated.TokenUsage.ModelContextWindow is <= 0
                                         or > ProviderTelemetryContract.MaxJsonSafeInteger)
                                         throw new CodexAppServerProtocolException(
                                             "Codex app-server returned an invalid model context window.");
                                     usage = AccumulateUsage(
-                                        usage, latest,
+                                        usage, BilledSince(previousTotal, total, latest), latest.TotalTokens,
                                         updated.TokenUsage.ModelContextWindow);
+                                    previousTotal = total;
                                     onUsageUpdated?.Invoke(usage);
                                     break;
                                 }
@@ -816,6 +821,7 @@ internal sealed class CodexAppServerRuntime(
                         : "Actionable request was queued before turn completion but could not be safely executed.";
                     if (!contextCheckpoint)
                     {
+                        refusedOutOfOrder = outOfOrderRequest.Sequence;
                         await TryRespondErrorAsync(connection, outOfOrderRequest.Value, -32600, errorMessage);
                         throw new CodexAppServerProtocolException(errorMessage);
                     }
@@ -863,6 +869,7 @@ internal sealed class CodexAppServerRuntime(
                     }
                     var request = sequencedRequest.Value;
                     notifications.AcknowledgeRequest(sequencedRequest.Sequence);
+                    unanswered = request;
                     requestWait = notifications.ReadServerRequestAsync(pendingWaits.Token).AsTask();
                     if (contextCheckpoint)
                     {
@@ -871,11 +878,13 @@ internal sealed class CodexAppServerRuntime(
                         await connection.RespondErrorAsync(request, -32600,
                             "Context checkpoint in progress; this tool was not executed.",
                             cancellationToken: pendingWaits.Token);
+                        unanswered = null;
                         continue;
                     }
                     if (!string.Equals(request.Method, CodexAppServerProtocol.DynamicToolCallMethod, StringComparison.Ordinal))
                     {
                         await connection.RespondErrorAsync(request, -32601, "Unsupported Codex app-server request.", cancellationToken: cancellationToken);
+                        unanswered = null;
                         throw new CodexAppServerProtocolException("Codex app-server sent an unknown actionable request.");
                     }
                     CodexAppServerProtocol.DynamicToolCallParams toolCall;
@@ -916,12 +925,14 @@ internal sealed class CodexAppServerRuntime(
                     }
                     catch (CodexAppServerProtocolException)
                     {
+                        unanswered = null;
                         await TryRespondErrorAsync(connection, request, -32602, "Invalid dynamic-tool call parameters.");
                         throw;
                     }
-                    if (dynamicToolHandler is null && orderedDynamicToolHandler is null)
+                    if (orderedDynamicToolHandler is null)
                     {
                         await connection.RespondErrorAsync(request, -32601, "Dynamic tools are not configured.", cancellationToken: cancellationToken);
+                        unanswered = null;
                         throw new CodexAppServerProtocolException("Codex app-server requested an unconfigured dynamic tool.");
                     }
                     if (activeAssistantItemId is not null)
@@ -935,10 +946,7 @@ internal sealed class CodexAppServerRuntime(
                         await onToolComposition(false);
                     var precedingOutput = pendingOutput.ToArray();
                     pendingOutput.Clear();
-                    var handlerTask = orderedDynamicToolHandler is not null
-                        ? orderedDynamicToolHandler(toolCall, precedingOutput, cancellationToken)
-                        : dynamicToolHandler!(toolCall, cancellationToken);
-                    handlerTask = handlerTask
+                    var handlerTask = orderedDynamicToolHandler(toolCall, precedingOutput, cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
                     var response = await handlerTask.WaitAsync(cancellationToken)
                         ?? throw new CodexAppServerProtocolException("Dynamic-tool callback returned no response.");
@@ -953,6 +961,7 @@ internal sealed class CodexAppServerRuntime(
                     await connection.RespondAsync(
                         request, response, timeout: inactivityTimeout,
                         cancellationToken: pendingWaits.Token);
+                    unanswered = null;
                     RetainEvent(events, new("toolCall", threadId, turnId, CallId: toolCall.CallId));
                     guidanceBoundary = !response.ContextCheckpointRequested && !finalAnswer;
                     if (response.ContextCheckpointRequested)
@@ -1025,6 +1034,12 @@ internal sealed class CodexAppServerRuntime(
             pendingWaits.Cancel();
             await IgnoreCancellationAsync(notificationWait);
             await IgnoreCancellationAsync(requestWait);
+            if (unanswered is not null)
+                await TryRespondErrorAsync(connection, unanswered, -32600,
+                    "The Codex turn stopped before this request was answered; it did not complete.");
+            if (requestWait.IsCompletedSuccessfully && requestWait.Result.Sequence != refusedOutOfOrder)
+                await TryRespondErrorAsync(connection, requestWait.Result.Value,
+                    CodexAppServerConnection.UncollectedRequestErrorCode, CodexAppServerConnection.UncollectedRequestError);
             if (composingTools.Count > 0 && onToolComposition is not null)
                 await onToolComposition(false);
         }
@@ -1380,19 +1395,40 @@ internal sealed class CodexAppServerRuntime(
         return usage;
     }
 
+    // Billed usage of one token-usage update: the growth of the thread's cumulative
+    // total since the previous update of this turn. A repeated update (the same total,
+    // e.g. re-sent with a rate-limit change) adds nothing, so a `last` breakdown is
+    // never counted twice. The first update of a turn has no baseline in this turn and
+    // contributes its `last`; so does an update whose total went down (a reset).
+    internal static CodexAppServerProtocol.TokenUsageBreakdown BilledSince(
+        CodexAppServerProtocol.TokenUsageBreakdown? previousTotal,
+        CodexAppServerProtocol.TokenUsageBreakdown total,
+        CodexAppServerProtocol.TokenUsageBreakdown last)
+    {
+        if (previousTotal is null) return last;
+        var input = total.InputTokens - previousTotal.InputTokens;
+        var cached = total.CachedInputTokens - previousTotal.CachedInputTokens;
+        var cacheWrite = total.CacheWriteInputTokens - previousTotal.CacheWriteInputTokens;
+        var output = total.OutputTokens - previousTotal.OutputTokens;
+        var reasoning = total.ReasoningOutputTokens - previousTotal.ReasoningOutputTokens;
+        if (input < 0 || cached < 0 || cacheWrite < 0 || output < 0 || reasoning < 0) return last;
+        return new(input, cached, cacheWrite, output, reasoning, input + output);
+    }
+
     private static HarnessTurnUsage AccumulateUsage(
         HarnessTurnUsage? accumulated,
-        CodexAppServerProtocol.TokenUsageBreakdown latest,
+        CodexAppServerProtocol.TokenUsageBreakdown billed,
+        long contextTokens,
         long? contextMaximumTokens)
     {
         try
         {
             return new(
-                checked((accumulated?.PromptTokens ?? 0) + latest.InputTokens),
-                checked((accumulated?.CompletionTokens ?? 0) + latest.OutputTokens),
-                checked((accumulated?.CachedPromptTokens ?? 0) + latest.CachedInputTokens),
-                checked((accumulated?.CacheWritePromptTokens ?? 0) + latest.CacheWriteInputTokens),
-                contextMaximumTokens.HasValue ? latest.TotalTokens : null,
+                checked((accumulated?.PromptTokens ?? 0) + billed.InputTokens),
+                checked((accumulated?.CompletionTokens ?? 0) + billed.OutputTokens),
+                checked((accumulated?.CachedPromptTokens ?? 0) + billed.CachedInputTokens),
+                checked((accumulated?.CacheWritePromptTokens ?? 0) + billed.CacheWriteInputTokens),
+                contextMaximumTokens.HasValue ? contextTokens : null,
                 contextMaximumTokens);
         }
         catch (OverflowException exception)

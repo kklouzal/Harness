@@ -82,6 +82,23 @@ internal static class WorkspaceFileSystem
         catch { current.Dispose(); throw; }
     }
 
+    /// <summary>
+    /// Removes the entry at <paramref name="path"/> and everything beneath it (<see cref="DirectoryHandle.DeleteTree"/>):
+    /// no link at or below the entry is followed (a link is unlinked, never its target), and read-only
+    /// directories are made owner-writable through their own descriptors first. The parent path is
+    /// resolved as given, so it must be the caller's own. A missing parent or entry is nothing to do.
+    /// </summary>
+    internal static void DeleteTreeAt(string path)
+    {
+        RequireLinux();
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var parentPath = Path.GetDirectoryName(full) ?? throw new IOException("A tree to delete has no parent directory.");
+        DirectoryHandle parent;
+        try { parent = new DirectoryHandle(OpenHandle(parentPath, OPath | ODirectory | OCloexec), "."); }
+        catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return; }
+        using (parent) parent.DeleteTree(Path.GetFileName(full));
+    }
+
     private static SafeFileHandle OpenOrCreateDirectory(SafeFileHandle parent, string name)
     {
         ValidateEntryName(name);
@@ -499,11 +516,29 @@ internal static class WorkspaceFileSystem
             }
             if (depth > MaximumTreeDepth) throw new IOException("Directory tree exceeds the supported depth.");
             using (var child = OpenExistingDirectory(name))
-                foreach (var entry in child.EnumerateEntryNames().ToArray())
+            {
+                var names = child.EnumerateEntryNames().ToArray();
+                // Unlinking an entry requires write+execute on its directory, not on the entry, so a
+                // read-only directory (0555, or 0500) refuses its own children. Grant ourselves write
+                // on the pinned directory before deleting its contents. The fd is already pinned to
+                // this real directory (opened O_NOFOLLOW), so this never follows a symlink.
+                if (names.Length > 0) child.EnsureOwnerTraversable();
+                foreach (var entry in names)
                     child.DeleteTree(entry, depth + 1);
+            }
             if (UnlinkAt(_handle, name, AtRemoveDirectory) == 0) return;
             var error = Marshal.GetLastPInvokeError();
             if (error != ErrorNotFound) throw NativeIOException("Could not delete workspace directory", error);
+        }
+
+        // Adds owner read/write/execute to this pinned directory (via its /proc/self/fd entry, so the
+        // pinned inode is changed, never a path that could be swapped for a symlink). Used only while
+        // deleting the directory, where its resulting mode has no observable effect.
+        private void EnsureOwnerTraversable()
+        {
+            // 0700: owner rwx is enough to list, traverse and unlink the doomed directory's entries.
+            if (Chmod(DescriptorPath(_handle), 0x1c0) != 0)
+                throw NativeIOException("Could not make workspace directory writable for deletion");
         }
 
         // Allocated bytes beneath an entry (itself included), without following links.
@@ -939,6 +974,11 @@ internal static class WorkspaceFileSystem
         string path,
         ref OpenHow how,
         nuint size);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "chmod", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int Chmod(string path, uint mode);
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "mkdirat", SetLastError = true, CharSet = CharSet.Ansi,

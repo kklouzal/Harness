@@ -187,6 +187,47 @@ public sealed class StorageHelperTests : IDisposable
     }
 
     [Fact]
+    public async Task NodeAddressesAreRefusedWhetherDerivedFromInterfacesOrConfigured()
+    {
+        // A share server literal that this node's own interfaces expose is refused.
+        var derived = Options with
+        {
+            LocalAddresses = () => new HashSet<System.Net.IPAddress> { System.Net.IPAddress.Parse("192.168.10.9") }
+        };
+        var request = new StorageMountRequest(new("nfs", "192.168.10.9", Export: "/exports/code"), null);
+        var refused = await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            Manager(derived).MountAsync(_project, request, TestContext.Current.CancellationToken));
+        Assert.Equal("server", refused.Field);
+        Assert.Contains("belongs to a cluster node", refused.Message);
+        Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
+
+        // A configured peer-node address is refused even when it is not a local interface.
+        var configured = Options with
+        {
+            LocalAddresses = () => new HashSet<System.Net.IPAddress>(),
+            ConfiguredNodeAddresses = RemoteStorageAddressPolicy.ParseAddresses("192.168.10.9", "test")
+        };
+        Assert.Contains("belongs to a cluster node", (await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
+            Manager(configured).MountAsync(_project, request, TestContext.Current.CancellationToken))).Message);
+
+        // Without this node's addresses nothing can be checked against them: the mount is refused,
+        // even for a share that names no node, and nothing is mounted.
+        var flaky = Options with
+        {
+            LocalAddresses = () => throw new System.Net.NetworkInformation.NetworkInformationException(),
+            ConfiguredNodeAddresses = RemoteStorageAddressPolicy.ParseAddresses("192.168.10.9", "test")
+        };
+        foreach (var share in new[] { request, NfsRequest() })
+        {
+            var unreadable = await Assert.ThrowsAsync<StorageOperationException>(() =>
+                Manager(flaky).MountAsync(_project, share, TestContext.Current.CancellationToken));
+            Assert.Equal(StorageHelperProtocol.MountFailed, unreadable.Code);
+            Assert.Contains("network addresses could not be read", unreadable.Message);
+        }
+        Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
+    }
+
+    [Fact]
     public async Task AConfiguredDenyListIsAuthoritativeAndAMountMadeByNameIsStillRecognised()
     {
         var denyLan = Options with { DeniedNetworks = RemoteStorageAddressPolicy.ParseNetworks("192.168.10.0/24", "test") };

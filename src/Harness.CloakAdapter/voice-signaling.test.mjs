@@ -42,7 +42,9 @@ test('SDK op-801 rehome rejoins a fresh regional seat that reaches the media han
   const { client, requests, frame } = fixture(t, { joins: [
     regionalJoin(1), regionalJoin(2, 'wss://moved-sfu.example.test')] })
   const config = parseStartup({ mode: 'runtime', token: 'fixture.token.secret',
-    keystorePath: '/tmp/fixture-keys.json', mediaRoot: '/tmp/fixture-voice', commands: [] })
+    keystorePath: '/tmp/fixture-keys.json', mediaRoot: '/tmp/fixture-voice', commands: [],
+    inboundAttachmentMaxBytes: 25 * 1024 * 1024,
+  outboundAttachmentLimits: { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxTotalBytes: 25 * 1024 * 1024 } })
   assert.equal(config.livekitUrl, undefined, 'hosted startup must not override server routing')
   const first = await client.joinVoice('server', 'channel', { groupId: 'group' })
   assert.equal(first.url, 'wss://regional-sfu.example.test')

@@ -3,8 +3,8 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using Npgsql;
 
-// Bounded attention delivery (docs/api.md, "Attention and push"). The legacy routes return every
-// retained question; this owned protocol returns one keyset page plus the exact total, the
+// Bounded attention delivery (docs/api.md, "Attention and push"). Instead of every retained
+// question, this owned protocol returns one keyset page plus the exact total, the
 // pending conversations of one agent (a subset of that agent's directory) and the selected
 // conversation's question, so a browser never materializes the whole retained set.
 internal sealed record AttentionSelected(Guid ConversationId, PendingUserQuestion? PendingQuestion);
@@ -183,6 +183,55 @@ internal static class AttentionPages
         command.Parameters.AddWithValue("at", beyond.CreatedAt);
         command.Parameters.AddWithValue("execution", beyond.ExecutionId);
         return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    /// <summary>
+    /// GET /api/conversations/{id}/pending-question: the exact tool receipt of the conversation's
+    /// current pending question (the row its card renders and answers), or null. The chat reads it when
+    /// that question's run is outside its loaded history window. 404 for a conversation the owner does
+    /// not have. Output columns follow the history reader (ToolOutputColumns, sizes when omitted).
+    /// </summary>
+    internal static async Task<IResult> GetPendingQuestionReceiptAsync(
+        Guid conversationId,
+        HttpContext context,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        context.Response.Headers.CacheControl = "no-store";
+        var sql = $"""
+            SELECT EXISTS (SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner);
+            SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
+                   te.sequence, te.run_sequence, te.provider_call_id, te.provider_turn_id,
+                   te.provider_tool_name, te.provider_arguments_json,
+                   te.command, te.status, {ToolOutputColumns.Output("te", false)},
+                   te.error, te.exit_code, te.requested_at, te.started_at, te.completed_at,
+                   NOT {TranscriptVisibility.ToolSql("te")}{ToolOutputColumns.Sizes("te", false)}
+            FROM pending_user_questions q
+            JOIN tool_executions te ON te.id=q.tool_execution_id AND te.owner_user_id=q.owner_user_id
+                AND te.conversation_id=q.conversation_id AND te.run_id=q.run_id
+            WHERE q.owner_user_id=@owner AND q.conversation_id=@conversation
+              AND te.status='succeeded' AND te.provider_tool_name='ask_user'
+              AND {TranscriptVisibility.ToolSql("te")};
+            """;
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound();
+        await reader.NextResultAsync(cancellationToken);
+        ToolExecutionResponse? question = null;
+        if (await reader.ReadAsync(cancellationToken))
+        {
+            var row = ToolExecutionResponse.Read(reader);
+            // A row whose arguments no longer project a question cannot be answered.
+            // pending_user_questions is keyed by conversation: there is at most one row.
+            if (row.Question is not null) question = row;
+        }
+        return Results.Ok(new { question });
     }
 
     private static PendingUserQuestion ReadQuestion(NpgsqlDataReader reader) => new(

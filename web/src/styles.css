@@ -1425,6 +1425,8 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .coding-notice details { flex: 1 1 100%; color: var(--color-text-soft); }
 .coding-notice details ul { margin: var(--space-1) 0 0; padding-left: 1.1rem; }
 .rewind-notice { margin: 0 max(var(--space-4), (100% - var(--transcript-max-width)) / 2) var(--space-2); flex: none; }
+/* The selected conversation's pending question from a turn outside the loaded history. */
+.earlier-question { margin: 0 max(var(--space-4), (100% - var(--transcript-max-width)) / 2) var(--space-2); flex: none; max-height: 40vh; overflow-y: auto; }
 .rail-notice { margin: 0 var(--space-2) var(--space-2); flex: none; }
 .rail-error { display: grid; gap: var(--space-2); justify-items: start; margin: var(--space-2) var(--space-3); padding: var(--space-2) var(--space-3); border: 1px solid var(--color-danger-border); border-radius: var(--radius-control); color: var(--color-danger); background: var(--color-danger-bg); font-size: var(--text-xs); }
 .rail-error p { margin: 0; }
@@ -1967,7 +1969,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .coding-bar { padding: var(--space-2) var(--space-3); }
   .coding-bar-actions { margin-left: 0; }
   .branch-chip { max-width: 100%; flex: 1 1 100%; }
-  .rewind-notice { margin-inline: var(--space-2); }
+  .rewind-notice, .earlier-question { margin-inline: var(--space-2); }
   .pr-popover { position: fixed; top: auto; right: var(--space-2); bottom: var(--space-2); left: var(--space-2); width: auto; max-height: 70dvh; overflow-y: auto; transform-origin: bottom center; }
   /* Dialogs become full-height sheets. */
   .app-dialog, .app-dialog-small, .app-dialog-large { width: 100%; max-width: none; height: 100dvh; max-height: none; margin: 0; border: 0; border-radius: 0; }

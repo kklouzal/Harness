@@ -50,6 +50,7 @@ import type { ChannelDirectoryEntry } from './channelDiscovery.ts'
 import { BindingAccessPanel } from './BindingAccessPanel.tsx'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
 import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
+import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 
 type AgentOption = { id: string; name: string }
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>
@@ -306,7 +307,11 @@ export function ChannelSettings({
   const [bindingDraft, setBindingDraftState] = useState<BindingDraft>(() =>
     emptyBinding(agents, providers, providerPlugins))
   const bindingDraftRef = useRef(bindingDraft)
-  function setBindingDraft(value: SetStateAction<BindingDraft>) {
+  // Whether the open editor holds user edits; opening, closing or resetting the editor clears it.
+  const bindingDraftEditedRef = useRef(false)
+  /** A `userEdit: false` write fills or adjusts the draft for the user (opening it, canonicalizing
+   * its model selection) and does not make it dirty. */
+  function setBindingDraft(value: SetStateAction<BindingDraft>, userEdit = true) {
     // All draft writes come through this owner. Resolve once before enqueueing
     // React state, so replayed state updaters cannot mutate the ownership epoch.
     const current = bindingDraftRef.current
@@ -314,8 +319,12 @@ export function ChannelSettings({
     if (next === current) return
     bindingDraftRef.current = next
     bindingDraftGenerationRef.current += 1
+    if (userEdit) bindingDraftEditedRef.current = true
     setBindingDraftState(next)
   }
+  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  /** Runs `proceed`, which replaces the binding editor's draft, after the user agrees to lose unsaved edits. */
+  const confirmBindingSwitch = (proceed: () => void) => confirmDiscard(showBindingForm && bindingDraftEditedRef.current, proceed)
   const [providerCatalog, setProviderCatalog] = useState<ProviderModelCatalog | null>(null)
   const [providerCatalogLoading, setProviderCatalogLoading] = useState(false)
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null)
@@ -455,7 +464,8 @@ export function ChannelSettings({
     setShowBindingForm(false)
     setBindingEditRevision(null)
     setBindingWriteUnconfirmed(false)
-    setBindingDraft(emptyBinding(agents, providers, providerPlugins))
+    setBindingDraft(emptyBinding(agents, providers, providerPlugins), false)
+    bindingDraftEditedRef.current = false
   }, [selectedAccountId, selectedPlugin?.type])
 
   useEffect(() => {
@@ -506,7 +516,7 @@ export function ChannelSettings({
         })
         return selection && (selection.providerId !== current.providerId || selection.model !== current.model
           || selection.reasoningEffort !== current.reasoningEffort) ? { ...current, ...selection } : current
-      })
+      }, false)
     }).catch((reason) => {
       if (!controller.signal.aborted) {
         setProviderCatalogError(reason instanceof Error
@@ -754,7 +764,8 @@ export function ChannelSettings({
       ...emptyBinding(agents, providers, providerPlugins),
       conversationKind,
       channelMode: startsAsVoice ? 'voice' : 'text',
-    })
+    }, false)
+    bindingDraftEditedRef.current = false
     setShowBindingForm(true)
     focusNextFrame(() => document.getElementById('channel-binding-name'))
   }
@@ -789,12 +800,14 @@ export function ChannelSettings({
       attachDiff: binding.attachDiff,
       allowedUsers: formatAllowedUsers(binding.allowedUsers),
       enabled: binding.enabled,
-    })
+    }, false)
+    bindingDraftEditedRef.current = false
     setShowBindingForm(true)
     focusNextFrame(() => document.getElementById('channel-binding-name'))
   }
 
   function closeBindingForm() {
+    bindingDraftEditedRef.current = false
     setBindingWriteUnconfirmed(false)
     bindingEditorGenerationRef.current += 1
     const returnFocus = bindingReturnFocusRef.current
@@ -1052,8 +1065,9 @@ export function ChannelSettings({
         return <article className={`provider-rail-card channel-account-card ${account.id === selectedAccountId ? 'selected' : ''}`} key={account.id}>
           <div className="channel-account-card-heading">
             <button aria-current={account.id === selectedAccountId ? 'true' : undefined} className="provider-card-select" disabled={mutation} onClick={() => {
-              setSelectedAccountId(account.id)
-              onSelectAccount()
+              const select = () => { setSelectedAccountId(account.id); onSelectAccount() }
+              if (account.id === selectedAccountId) select()
+              else confirmBindingSwitch(select)
             }} type="button">
               <span><strong>{account.name}</strong><small>{plugins.find((plugin) => plugin.type === account.type)?.displayName ?? account.type} · {authenticationLabels[account.authenticationState]}</small></span>
               <span className={`status-chip ${account.enabled ? 'reachable' : 'unavailable'}`}>{account.enabled ? 'enabled' : 'disabled'}</span>
@@ -1071,9 +1085,11 @@ export function ChannelSettings({
 
   function selectBinding(binding: ChannelBinding) {
     if (mutation || binding.id === selectedBindingId) return
-    closeBindingForm()
-    setSelectedBindingId(binding.id)
-    setSelectedAccountId(binding.accountId)
+    confirmBindingSwitch(() => {
+      closeBindingForm()
+      setSelectedBindingId(binding.id)
+      setSelectedAccountId(binding.accountId)
+    })
   }
 
   function chooseDiscoveredChannel(channel: ChannelDirectoryEntry) {
@@ -1106,7 +1122,7 @@ export function ChannelSettings({
   })
   const bindingRail = <>
     <button aria-label="Add binding" className="rail-action" disabled={mutation || accounts.length === 0 || agents.length === 0}
-      onClick={openNewBinding} type="button"><span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
+      onClick={() => confirmBindingSwitch(openNewBinding)} type="button"><span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add binding</strong><small>Connect a channel to an agent</small></span></button>
     <div className="binding-directory-search"><label htmlFor="binding-search">Find a binding</label>
       <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, account, agent, project or channel" /></div>
@@ -1192,8 +1208,11 @@ export function ChannelSettings({
             <div hidden={!showBindingForm} id="channel-binding-panel">
             {bindingPresentation && activeBindingKind && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
               <label><span>Channel account</span><select aria-label="Channel account" disabled={mutation || editingBindingId !== null} value={selectedAccountId ?? ''} onChange={(event) => {
-                setPendingNewBinding(true)
-                setSelectedAccountId(event.target.value)
+                const accountId = event.target.value
+                confirmBindingSwitch(() => {
+                  setPendingNewBinding(true)
+                  setSelectedAccountId(accountId)
+                })
               }}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
               <label><span>{bindingFieldLabel(bindingPresentation.displayName)}</span><input aria-describedby="channel-binding-name-help" aria-label={bindingFieldLabel(bindingPresentation.displayName)} id="channel-binding-name" maxLength={200} placeholder={bindingPresentation.displayName.placeholder ?? undefined} required={bindingPresentation.displayName.required} value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value })} /><small id="channel-binding-name-help">{bindingPresentation.displayName.helpText}</small></label>
               {bindingDraft.channelMode === 'text' && <label><span>Project</span><select aria-describedby="channel-binding-project-help" aria-label="Project" value={bindingDraft.projectId} onChange={(event) => setBindingProject(event.target.value)}><option value="">No project (conversation binding)</option>{bindingDraft.projectId && !projects.some((project) => project.id === bindingDraft.projectId) && <option value={bindingDraft.projectId}>{bindings.find((binding) => binding.id === editingBindingId)?.projectName ?? 'Saved project'} (unavailable)</option>}{projects.map((project) => <option disabled={!project.ready} key={project.id} value={project.id}>{project.name}{project.ready ? '' : ' (being created)'}</option>)}</select><small id="channel-binding-project-help">{projectsError ? `Projects could not be loaded (${projectsError}); the list may be incomplete. ` : ''}{bindingDraft.projectId ? bindingDraft.routingMode === 'subconversation' ? 'Coding binding: each forum post is a coding conversation of this project with its own branch and worktree. Allowed users can use /plan, /build, /undo and /pr.' : 'Coding binding: the channel is one coding conversation of this project on its own branch; /new starts a fresh branch from the default branch. Allowed users can use /plan, /build, /undo and /pr.' : 'Choose a project to make this a coding binding. Changing the project later starts fresh conversations; earlier branches are kept.'}</small></label>}
@@ -1277,7 +1296,7 @@ export function ChannelSettings({
       </section>}
   </>
 
-  return children({
+  return <>{children({
     accountCount: accounts.length,
     bindingCount: bindings.length,
     actions,
@@ -1287,5 +1306,5 @@ export function ChannelSettings({
       : loading ? 'Fetching configured adapter identities.' : 'External accounts and default-deny routing.',
     rail,
     title: bindingsActive ? showBindingForm && !editingBindingId ? 'New binding' : selectedBinding?.displayName ?? 'Channel bindings' : selectedAccount?.name ?? 'Channel accounts',
-  })
+  })}{discardDialog}</>
 }

@@ -2502,21 +2502,19 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await inbox.ReceiveAsync(account, excessive, CancellationToken.None);
             var excessiveReceipt = Require(await inbox.ClaimAsync(CancellationToken.None));
             await worker.ProcessAsync(excessiveReceipt, CancellationToken.None);
-            Assert.Equal("failed", await ScalarAsync<string>(connectionString,
+            // Files over the per-file limit no longer fail the message (docs/channels.md): each is
+            // skipped by name, nothing is staged, no refusal reply is sent, and the message goes on
+            // to admission: here it waits, still received, behind this conversation's earlier queued turn.
+            Assert.Equal("received", await ScalarAsync<string>(connectionString,
                 "SELECT status FROM channel_inbound_events WHERE id=@id", excessiveReceipt.Id));
-            Assert.Equal("attachment_limit", await ScalarAsync<string>(connectionString,
-                "SELECT disposition FROM channel_inbound_events WHERE id=@id",
-                excessiveReceipt.Id));
             Assert.Equal(0, await ScalarAsync<int>(connectionString,
                 "SELECT count(*)::integer FROM message_attachments WHERE source_channel_event_id=@id",
                 excessiveReceipt.Id));
-            Assert.Equal(
-                "Harness accepts at most 6 files, 25 MiB per file, and 150 MiB total.",
-                await ScalarAsync<string>(connectionString,
-                    "SELECT content FROM channel_outbox WHERE source_event_id=@id",
-                    excessiveReceipt.Id));
-            Assert.Equal(downloadsBeforeLimitAttempt + 1, plugin.DownloadCount);
-            Assert.Equal(5, plugin.DownloadCount);
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM channel_outbox WHERE source_event_id=@id",
+                excessiveReceipt.Id));
+            Assert.Equal(downloadsBeforeLimitAttempt + 3, plugin.DownloadCount);
+            Assert.Equal(7, plugin.DownloadCount);
             Assert.Single(Directory.GetDirectories(Path.Combine(
                 factory.Services.GetRequiredService<WorkspaceSettings>()
                     .EnsureAgentWorkspace(conversation.AgentId),

@@ -72,7 +72,8 @@ internal static class TranscriptVisibility
     /// conversation row lock and has refused active runs and pending compactions. Hides the
     /// later transcript, rolls the active compaction back to the newest one whose cutoff is still
     /// visible, clears the native continuation, resets the goal ledger (evidence epoch), revokes
-    /// autonomous follow-ups (autonomous epoch), drops skill deliveries anchored in hidden rows and
+    /// autonomous follow-ups (autonomous epoch), drops skill deliveries anchored in hidden rows,
+    /// unfinished Dream pages with a hidden member (with their uncurated candidates) and
     /// pending questions asked in hidden runs (in any scope). Violated rewind invariants throw; the caller's transaction then rolls back whole.
     /// A <see cref="PendingConversationRewind.Supersede"/> rewind (a voice turn replaced by the combined
     /// turn that carries its utterances, <see cref="ChannelVoiceCoalescing"/>) hides only its target,
@@ -273,6 +274,17 @@ internal static class TranscriptVisibility
             WHERE id=@scope;
 
             DELETE FROM goal_ledgers WHERE scope_id=@scope AND NOT @supersede;
+
+            -- An unfinished Dream page with a member hidden now is invalidated at once, as a content
+            -- change is: its uncurated candidates are discarded (BEFORE DELETE trigger) before the
+            -- curator can apply them, and its visible members are paged again. Pages that finished all
+            -- stages and curated results stay (they are not retracted).
+            DELETE FROM memory_dream_pages page
+            WHERE page.owner_user_id=@owner AND page.conversation_id=@conversation
+              AND page.stage_three_completed_at IS NULL
+              AND EXISTS (SELECT 1 FROM memory_dream_page_messages item
+                  JOIN messages member ON member.id=item.source_message_id
+                  WHERE item.page_id=page.id AND NOT {MessageSql("member")});
 
             -- Guidance delivered inside hidden rows is no longer in context; its delivery
             -- record would otherwise block the same skill revision in this window.

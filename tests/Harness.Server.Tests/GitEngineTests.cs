@@ -267,14 +267,16 @@ public sealed class GitEngineTests : IDisposable
         var administration = _fixture.Administration(conversation);
         Assert.Empty(await _fixture.Engine.CheckInvariantsAsync(build, administration, "harness/guard-1234abcd", "main", initial, null, Token));
 
-        await _fixture.Git(build, Token, "switch", "--quiet", "-c", "other");
+        // The agent switches branches with its own git; the sandboxed runner does not admit switch.
+        var worktree = _fixture.Worktree(conversation);
+        FixtureGit.Run(administration, "-C", worktree, "switch", "--quiet", "-c", "other");
         var switched = await _fixture.Engine.CheckInvariantsAsync(build, administration, "harness/guard-1234abcd", "main", initial, null, Token);
         Assert.Equal("branch_switched", Assert.Single(switched).Code);
         Assert.Contains("git switch harness/guard-1234abcd", switched[0].Message);
-        await _fixture.Git(build, Token, "switch", "--quiet", "--detach");
+        FixtureGit.Run(administration, "-C", worktree, "switch", "--quiet", "--detach");
         Assert.Equal("detached_head", Assert.Single(await _fixture.Engine.CheckInvariantsAsync(build, administration,
             "harness/guard-1234abcd", "main", initial, null, Token)).Code);
-        await _fixture.Git(build, Token, "switch", "--quiet", "harness/guard-1234abcd");
+        FixtureGit.Run(administration, "-C", worktree, "switch", "--quiet", "harness/guard-1234abcd");
 
         await File.WriteAllTextAsync(Path.Combine(administration, "MERGE_HEAD"), initial + "\n", Token);
         Assert.Equal("operation_in_progress", Assert.Single(await _fixture.Engine.CheckInvariantsAsync(build, administration,

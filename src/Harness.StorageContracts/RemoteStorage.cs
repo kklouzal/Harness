@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 
 namespace Harness.Storage;
@@ -119,17 +120,19 @@ public static class RemoteStorageValidation
 
     /// <summary>
     /// Validates settings against the grammar and, for an IP-literal server, the address policy with
-    /// <paramref name="deniedNetworks"/> (default <see cref="RemoteStorageAddressPolicy.DefaultDeniedNetworks"/>).
+    /// <paramref name="deniedNetworks"/> (default <see cref="RemoteStorageAddressPolicy.DefaultDeniedNetworks"/>)
+    /// and <paramref name="nodeAddresses"/> (none by default).
     /// A hostname is checked by the helper after it resolves it (<see cref="RemoteStorageAddressPolicy"/>).
     /// </summary>
     public static ValidatedRemoteStorage Validate(RemoteStorageSettings? settings, SmbCredential? credential,
-        IReadOnlyList<IPNetwork>? deniedNetworks = null)
+        IReadOnlyList<IPNetwork>? deniedNetworks = null, IReadOnlySet<IPAddress>? nodeAddresses = null)
     {
         if (settings is null) throw new RemoteStorageValidationException("settings", "Remote storage settings are required.");
         var kind = ParseKind(settings.Kind);
         var server = NormalizeServer(settings.Server, out var ipv6);
         if (IPAddress.TryParse(server, out var literal)
-            && RemoteStorageAddressPolicy.Refusal(literal, deniedNetworks ?? RemoteStorageAddressPolicy.DefaultDeniedNetworks) is { } refused)
+            && RemoteStorageAddressPolicy.Refusal(literal, deniedNetworks ?? RemoteStorageAddressPolicy.DefaultDeniedNetworks,
+                nodeAddresses) is { } refused)
             throw new RemoteStorageValidationException("server", refused);
         var subdirectory = settings.Subdirectory is null ? null : ValidateRelativePath(settings.Subdirectory, "subdirectory");
         var options = settings.Options ?? [];
@@ -368,9 +371,11 @@ public static class RemoteStorageValidation
 /// Which server addresses a project share may use (docs/remote-storage.md "Server addresses"). The
 /// helper mounts as root on the node's host network, so a share address could otherwise reach the
 /// node itself, link-local services or the cluster's pod and service networks, none of which a
-/// pod may reach directly. RFC 1918 LAN addresses (a NAS) stay allowed. The helper is
-/// authoritative: it resolves a hostname once, refuses the whole answer if any address is refused,
-/// and mounts by the chosen address literal.
+/// pod may reach directly. Node addresses are not configured cluster facts: the helper derives its
+/// own node's from its interfaces at every mount (<see cref="LocalAddresses"/>), and other nodes'
+/// can be listed (<see cref="ParseAddresses"/>). RFC 1918 LAN addresses (a NAS) stay allowed. The
+/// helper is authoritative: it resolves a hostname once, refuses the whole answer if any address is
+/// refused, and mounts by the chosen address literal.
 /// </summary>
 public static class RemoteStorageAddressPolicy
 {
@@ -403,10 +408,45 @@ public static class RemoteStorageAddressPolicy
         return networks;
     }
 
-    /// <summary>Null when a share may use <paramref name="address"/>; otherwise the reason, safe to show.</summary>
-    public static string? Refusal(IPAddress address, IReadOnlyList<IPNetwork> deniedNetworks)
+    /// <summary>
+    /// A comma- or space-separated list of canonical IP addresses (other cluster nodes, which this
+    /// host cannot see as its own); null or blank means none.
+    /// </summary>
+    public static IReadOnlySet<IPAddress> ParseAddresses(string? text, string setting)
     {
-        if (address.IsIPv4MappedToIPv6) address = address.MapToIPv4();
+        var addresses = new HashSet<IPAddress>();
+        if (string.IsNullOrWhiteSpace(text)) return addresses;
+        foreach (var item in text.Split([',', ' ', '\t', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!IPAddress.TryParse(item, out var address) || address.ToString() != item
+                || address.AddressFamily == AddressFamily.InterNetworkV6 && address.ScopeId != 0)
+                throw new InvalidOperationException(
+                    $"{setting} must list canonical IP addresses such as 172.16.0.11 (comma separated); \"{item}\" is not one.");
+            addresses.Add(Normalize(address));
+        }
+        return addresses;
+    }
+
+    /// <summary>
+    /// The unicast addresses of this host's network interfaces. The helper uses the node's network
+    /// namespace, so these are the node's own addresses (LAN, overlay and, with IPVS, service IPs).
+    /// Fails (rather than returning a partial set) when the interfaces cannot be read.
+    /// </summary>
+    public static IReadOnlySet<IPAddress> LocalAddresses() =>
+        NetworkInterface.GetAllNetworkInterfaces()
+            .SelectMany(item => item.GetIPProperties().UnicastAddresses)
+            .Select(item => Normalize(item.Address))
+            .ToHashSet();
+
+    /// <summary>
+    /// Null when a share may use <paramref name="address"/>; otherwise the reason, safe to show.
+    /// <paramref name="nodeAddresses"/> are this cluster's node addresses (normalized as by
+    /// <see cref="ParseAddresses"/> and <see cref="LocalAddresses"/>).
+    /// </summary>
+    public static string? Refusal(IPAddress address, IReadOnlyList<IPNetwork> deniedNetworks,
+        IReadOnlySet<IPAddress>? nodeAddresses = null)
+    {
+        address = Normalize(address);
         string? fixedClass = null;
         if (address.AddressFamily == AddressFamily.InterNetwork)
         {
@@ -429,9 +469,17 @@ public static class RemoteStorageAddressPolicy
         else return "Server address must be an IPv4 or IPv6 address.";
         if (fixedClass is not null)
             return $"Server address {address} is {fixedClass}; a project share must be on another host on the network.";
+        if (nodeAddresses is not null && nodeAddresses.Contains(address))
+            return $"Server address {address} belongs to a cluster node; a project share must be on another host on the network.";
         foreach (var network in deniedNetworks)
             if (network.Contains(address))
                 return $"Server address {address} is inside {network}, a network Harness does not mount shares from (the cluster's pod or service network by default).";
         return null;
     }
+
+    // IPv4-mapped IPv6 is judged as IPv4; a zone (scope) does not change which host an address names.
+    private static IPAddress Normalize(IPAddress address) =>
+        address.IsIPv4MappedToIPv6 ? address.MapToIPv4()
+        : address.AddressFamily == AddressFamily.InterNetworkV6 && address.ScopeId != 0 ? new IPAddress(address.GetAddressBytes())
+        : address;
 }

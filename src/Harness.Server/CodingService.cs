@@ -23,12 +23,24 @@ internal sealed class CodingEditRestoreKeptException(int checkpointSequence, boo
             : $"The previous files and branch tip are kept under {safetyRef}/files and {safetyRef}/tip."), cause);
 
 /// <summary>
-/// The conversation's worktree is gone (merged or abandoned branch) or could not be created: a
-/// state conflict (HTTP 409), not a server fault. It stays an <see cref="InvalidOperationException"/>
-/// for the callers that treat a missing worktree as a refused run or attachment.
+/// The conversation's worktree is gone (merged or abandoned branch: <see cref="Code"/> is
+/// <see cref="RemovedCode"/>) or could not be created (no code): a state conflict (HTTP 409), not a
+/// server fault. It stays an <see cref="InvalidOperationException"/> for the callers that treat a
+/// missing worktree as a refused run or attachment.
 /// </summary>
-internal sealed class CodingWorktreeUnavailableException(string message, Exception? cause = null)
-    : InvalidOperationException(message, cause);
+internal sealed class CodingWorktreeUnavailableException(string message, Exception? cause = null, string? code = null)
+    : InvalidOperationException(message, cause)
+{
+    internal const string RemovedCode = "worktree_removed";
+
+    internal const string RemovedMessage =
+        "This conversation's worktree was removed (its branch was merged or abandoned), so it can no longer run turns or " +
+        "commands or change files; its checkpoints stay readable. Start a new conversation, or fork one from a checkpoint.";
+
+    internal string? Code { get; } = code;
+
+    internal static CodingWorktreeUnavailableException Removed() => new(RemovedMessage, code: RemovedCode);
+}
 
 internal sealed record CodingProjectCreated(CodingProject Project, ProjectImport.Result? Import, IReadOnlyList<string> OmittedFiles);
 
@@ -130,7 +142,8 @@ internal sealed class CodingService(
     ProjectStorage? projectStorage = null,
     ProjectStorageCredentialStore? storageCredentials = null,
     CodingTerminalService? terminals = null,
-    RunExecutionSettlement? settlement = null)
+    RunExecutionSettlement? settlement = null,
+    ConversationWakeSignal? wakes = null)
 {
     internal const int MaximumCountedProjects = 1024;
 
@@ -203,7 +216,7 @@ internal sealed class CodingService(
             if (projectStorage is null || storageCredentials is null)
                 throw new InvalidOperationException("Remote project storage is unavailable in this server.");
             // Field-level errors before anything is created (the helper re-validates the same grammar).
-            RemoteStorageValidation.Validate(storage, storageCredential, projectStorage.DeniedNetworks);
+            RemoteStorageValidation.Validate(storage, storageCredential, projectStorage.DeniedNetworks, projectStorage.NodeAddresses);
         }
         // The import copies <workspaces>/<agent id>: only an agent of this owner may be the source.
         if (importAgentId is { } source && !await OwnsAgentAsync(ownerUserId, source, cancellationToken))
@@ -213,15 +226,11 @@ internal sealed class CodingService(
         var project = await Store.InsertProjectAsync(ownerUserId, name, defaultBranch, defaultAgentId, defaultProviderId,
             defaultModel, cancellationToken, storage);
         var root = ExecRootDescriptor.Project(setupAgent, project.Id);
-        var ownsShareContent = false;
         try
         {
             GitCompatibilityReport? compatibility = null;
             if (storage is not null)
-            {
                 compatibility = await PrepareRemoteStorageAsync(project.Id, storage, storageCredential, cancellationToken);
-                ownsShareContent = true;
-            }
             if (language is not null) await Store.SetLanguageSettingsAsync(project.Id, language, cancellationToken);
             await engine.InitializeRepositoryAsync(root, defaultBranch, cancellationToken);
             if (compatibility is not null) await engine.ApplyStorageConfigAsync(root, compatibility.GitConfig, cancellationToken);
@@ -269,7 +278,7 @@ internal sealed class CodingService(
         }
         catch (Exception failure)
         {
-            await DiscardProjectAsync(ownerUserId, project.Id, failure, storage is not null, ownsShareContent);
+            await DiscardProjectAsync(ownerUserId, project.Id, failure);
             throw;
         }
     }
@@ -279,6 +288,9 @@ internal sealed class CodingService(
     /// mount the share, probe git compatibility as the workspace user (a refusal stops the
     /// creation with its reason), and require an empty share directory, so Harness never adopts or
     /// overwrites existing files. Returns the report whose git config the repository then uses.
+    /// The report is recorded only after the emptiness check: a recorded report on a project that is
+    /// still <c>creating</c> is the proof that what its layout names on the share is Harness's own
+    /// (<see cref="RemoveCreatedShareContentAsync"/>).
     /// </summary>
     private async Task<GitCompatibilityReport> PrepareRemoteStorageAsync(Guid projectId, RemoteStorageSettings storage,
         SmbCredential? credential, CancellationToken cancellationToken)
@@ -303,40 +315,35 @@ internal sealed class CodingService(
         return report;
     }
 
-    // A project whose setup failed is removed with its directory; the caller reports the error.
-    // A remote project's share keeps everything that was there before; only content this failed
-    // setup created (the share was verified empty first) is removed, then the share is unmounted.
-    private async Task DiscardProjectAsync(Guid ownerUserId, Guid projectId, Exception failure, bool remote = false,
-        bool ownsShareContent = false)
+    // A project whose setup failed is removed like an interrupted creation
+    // (DiscardUnfinishedCreationAsync): its directory, or what it created on its share; the caller
+    // reports the error. When that cannot finish now (the share is unreachable or does not
+    // unmount), the project stays `creating` and the maintenance pass completes the discard later.
+    private async Task DiscardProjectAsync(Guid ownerUserId, Guid projectId, Exception failure)
     {
-        try
-        {
-            await Store.DeleteProjectRowsAsync(ownerUserId, projectId, CancellationToken.None);
-            if (!remote) DeleteProjectDirectory(projectId);
-            else
-            {
-                if (ownsShareContent && await projectStorage!.IsAvailableAsync(projectId, CancellationToken.None))
-                {
-                    using var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
-                        ExecutionRootLayout.ProjectSegments(projectId));
-                    foreach (var entry in directory.EnumerateEntryNames().ToArray()) directory.DeleteTree(entry);
-                }
-                await RemoveRemoteStorageAsync(projectId, CancellationToken.None);
-            }
-        }
+        try { await DiscardUnfinishedCreationAsync(ownerUserId, projectId, CancellationToken.None); }
         catch (Exception cleanup)
         {
             logger.LogError(new AggregateException(failure, cleanup),
-                "Project {ProjectId} setup failed and its partial state could not be removed", projectId);
+                "Project {ProjectId} setup failed and its partial state could not be removed yet; coding maintenance retries", projectId);
         }
     }
 
-    // Failed setup only: no binding or conversation can target a project that never became ready.
-    private async Task RemoveRemoteStorageAsync(Guid projectId, CancellationToken cancellationToken)
+    /// <summary>
+    /// Removes what an unfinished creation of a remote project put on its share: exactly the
+    /// entries of the project layout (<see cref="ExecutionRootLayout.ProjectEntries"/>), and only
+    /// when the creation recorded its compatibility report, which it does after verifying the share
+    /// empty (<see cref="PrepareRemoteStorageAsync"/>). A share that held content when the creation
+    /// began never got that far, so it is never touched. The share is mounted first (with the stored
+    /// SMB credential) when a restart left it unmounted; an unreachable share throws
+    /// <see cref="ProjectStorageOfflineException"/>.
+    /// </summary>
+    private async Task RemoveCreatedShareContentAsync(CodingProject project, CancellationToken cancellationToken)
     {
-        await projectStorage!.UnmountAsync(projectId, removeMountPoint: true, cancellationToken);
-        await storageCredentials!.RemoveAsync(projectId, cancellationToken);
-        projectStorage.Forget(projectId);
+        await projectStorage!.EnsureMountedAsync(project.Id, project.Storage!, cancellationToken);
+        using var directory = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
+            ExecutionRootLayout.ProjectSegments(project.Id));
+        foreach (var entry in ExecutionRootLayout.ProjectEntries) directory.DeleteTree(entry);
     }
 
     internal void DeleteProjectDirectory(Guid projectId)
@@ -384,12 +391,29 @@ internal sealed class CodingService(
     /// <summary>
     /// Deletes a project. A local project's directory is removed. A remote project's share is
     /// unmounted first (refusing the deletion when that fails) and its content is left untouched:
-    /// the repository on the user's share is the user's data. The SMB credential is deleted.
+    /// the repository on the user's share is the user's data. The SMB credential is deleted. A
+    /// project whose creation never finished is the exception: what that creation put on the share
+    /// is removed first (<see cref="RemoveCreatedShareContentAsync"/>); when its share cannot be
+    /// mounted, the user's deletion still proceeds and that content stays (logged).
     /// </summary>
-    internal async Task<bool> DeleteProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken)
+    internal async Task<bool> DeleteProjectAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
+        await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken) is { } project
+        && await DeleteProjectAsync(project, requireShareCleanup: false, cancellationToken);
+
+    /// <summary>
+    /// Discards a project whose creation failed or never finished (a restart during setup): its
+    /// directory, or what the creation put on its share, then its rows and credential, as
+    /// <see cref="DeleteProjectAsync(Guid, Guid, CancellationToken)"/>. Here the share content must
+    /// go: an unreachable share throws and the project stays for a later attempt, so a retry on the
+    /// same share never trips over a partial repository. False for an absent or ready project.
+    /// </summary>
+    internal async Task<bool> DiscardUnfinishedCreationAsync(Guid ownerUserId, Guid projectId, CancellationToken cancellationToken) =>
+        await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken) is { State: "creating" } project
+        && await DeleteProjectAsync(project, requireShareCleanup: true, cancellationToken);
+
+    private async Task<bool> DeleteProjectAsync(CodingProject project, bool requireShareCleanup, CancellationToken cancellationToken)
     {
-        var project = await Store.GetProjectAsync(ownerUserId, projectId, cancellationToken);
-        if (project is null) return false;
+        var (ownerUserId, projectId) = (project.OwnerUserId, project.Id);
         if (!project.IsRemote)
         {
             if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken)) return false;
@@ -401,6 +425,15 @@ internal sealed class CodingService(
         // deletion leaves the project mounted and its credential in place.
         if (projectStorage is null || storageCredentials is null)
             throw new InvalidOperationException("Remote project storage is unavailable in this server.");
+        if (project is { State: "creating", StorageCompatibility: not null })
+            try { await RemoveCreatedShareContentAsync(project, cancellationToken); }
+            catch (Exception unreachable) when (!requireShareCleanup
+                                                && unreachable is ProjectStorageOfflineException or RemoteStorageValidationException)
+            {
+                logger.LogWarning(unreachable,
+                    "Project {ProjectId}, whose creation never finished, is deleted with its partial repository left on the unreachable share",
+                    projectId);
+            }
         if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken, UnmountAsync)) return false;
         // The rows are gone: a cancelled request must not leave the password file behind (local,
         // bounded work under the store's gate).
@@ -595,8 +628,7 @@ internal sealed class CodingService(
     internal async Task<CodingBranch> EnsureWorktreeAsync(CodingBranch branch, CancellationToken cancellationToken)
     {
         if (branch.WorktreeState == "present") return branch;
-        if (branch.WorktreeState == "removed")
-            throw new CodingWorktreeUnavailableException("This conversation's worktree was removed; it can no longer run commands.");
+        if (branch.WorktreeState == "removed") throw CodingWorktreeUnavailableException.Removed();
         // An offline share is refused as such, not recorded as a worktree creation failure.
         await engine.RequireProjectTreeAsync(branch.ProjectId, cancellationToken);
         using var lease = await gates.EnterAsync(branch.ConversationId, cancellationToken);
@@ -617,19 +649,29 @@ internal sealed class CodingService(
                 await Store.InsertCheckpointAsync(new(id, current.ConversationId, CodingCheckpointKind.Base, null, null, reference,
                     current.BaseCommit, tree, "Branch created", 0, 0, 0, []), cancellationToken);
             }
-            await Store.SetWorktreeStateAsync(current.ConversationId, "present", null, cancellationToken);
+            await SetWorktreeStateAsync(current, "present", null, cancellationToken);
             await Store.ResolveDiagnosticsAsync(current.ProjectId, current.ConversationId, ["worktree_unavailable"], null,
                 cancellationToken);
             return (await Store.GetBranchAsync(current.ConversationId, cancellationToken))!;
         }
         catch (Exception failure) when (failure is not OperationCanceledException)
         {
-            await Store.SetWorktreeStateAsync(current.ConversationId, "pending", failure.Message, CancellationToken.None);
+            await SetWorktreeStateAsync(current, "pending", failure.Message, CancellationToken.None);
             await DiagnoseAsync(current, null, "worktree_unavailable", "creation_failed",
                 "The conversation's worktree could not be created: " + failure.Message);
             throw new CodingWorktreeUnavailableException(
                 "This coding conversation's worktree could not be created, so nothing was run: " + failure.Message, failure);
         }
+    }
+
+    /// <summary>
+    /// Records the worktree state and publishes a new conversation snapshot (its
+    /// <c>coding.worktreeState</c>), so an open conversation sees creation, failure and removal live.
+    /// </summary>
+    internal async Task SetWorktreeStateAsync(CodingBranch branch, string state, string? error, CancellationToken cancellationToken)
+    {
+        await Store.SetWorktreeStateAsync(branch.ConversationId, state, error, cancellationToken);
+        Notify(branch.OwnerUserId, branch.ConversationId);
     }
 
     // Snapshots and turn commits -------------------------------------------------------------------
@@ -950,6 +992,8 @@ internal sealed class CodingService(
             throw new CodingConflictException("The rewind changed state while it was being redone.");
         await transaction.CommitAsync(CancellationToken.None);
         Notify(ownerUserId, conversationId);
+        // Wakes held by the pending rewind are due again; the scheduler does not poll held ones.
+        wakes?.Signal();
         return rewind with { State = "redone" };
     }
 
@@ -1311,6 +1355,22 @@ internal sealed class CodingService(
         await using var command = new NpgsqlCommand("SELECT main_commit FROM projects WHERE id = @id;", connection);
         command.Parameters.AddWithValue("id", projectId);
         return await command.ExecuteScalarAsync(cancellationToken) as string;
+    }
+
+    /// <summary>
+    /// The root that reads a conversation's checkpoints: its worktree while it has one (created on
+    /// demand, as <see cref="RequireLiveBranchAsync"/>), else, once the worktree was removed
+    /// (merged or abandoned branch), the project repository, whose checkpoint refs and objects
+    /// outlive the worktree. Checkpoint reads are commit and tree reads, so both roots see the same
+    /// objects.
+    /// </summary>
+    internal async Task<ExecRootDescriptor> CheckpointReadRootAsync(Guid ownerUserId, Guid conversationId,
+        CancellationToken cancellationToken)
+    {
+        var branch = await Store.GetBranchAsync(ownerUserId, conversationId, cancellationToken);
+        if (branch is null || !branch.ConversationExists) throw new KeyNotFoundException("Coding conversation was not found.");
+        if (branch.WorktreeState == "removed") return branch.ProjectRoot;
+        return Worktree(await RequireLiveBranchAsync(ownerUserId, conversationId, cancellationToken)).Root;
     }
 
     internal async Task<CodingBranch> RequireLiveBranchAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken)

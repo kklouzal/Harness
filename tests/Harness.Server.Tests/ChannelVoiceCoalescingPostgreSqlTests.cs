@@ -14,7 +14,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private sealed record VoiceFixture(
         string Cs, Guid Owner, ConversationResponse Conversation, Guid BindingId, ChannelInboxStore Inbox,
         ChannelInboxWorker Worker, ChannelAccountContext Account, ChannelVoiceOutboxStore Outbox,
-        RunCancellationCoordinator Cancellation, string ProviderType, IServiceProvider Services)
+        RunCancellationCoordinator Cancellation, string ProviderType, IServiceProvider Services, HttpClient Client)
     {
         internal Task ReceiveAsync(string key, string user, string? name, string content) =>
             Inbox.ReceiveAsync(Account, Envelope(key, user, content) with
@@ -115,7 +115,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 && !descriptor.Supports(ProviderCapabilities.InlineToolExecution));
             await body(new(cs, owner.Id, conversation, bindingId, inbox, worker,
                 new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { })),
-                factory.Services.GetRequiredService<ChannelVoiceOutboxStore>(), cancellation, providerType, factory.Services));
+                factory.Services.GetRequiredService<ChannelVoiceOutboxStore>(), cancellation, providerType, factory.Services,
+                client));
         }
         finally
         {
@@ -205,6 +206,39 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     "SELECT content IS NULL AND payload_pruned_at IS NOT NULL FROM channel_inbound_events WHERE id=@id", id));
                 Assert.Null(await SenderLabelAsync(voice.Cs, id));
             }
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task AnExplicitContextResetAfterAVoiceTurnIsNeverUndoneByASupersede()
+    {
+        await WithVoiceFixtureAsync("after-reset", async voice =>
+        {
+            // The user clears the context after a voice turn whose reply is still unheard.
+            var first = await voice.SayAsync("a1", "allowed", "james", "Nova, what's the weather?");
+            var r1 = await voice.RunOfAsync(first);
+            await voice.CompleteAsync(r1, "It is sunny.");
+            using (var reset = await voice.Client.PostAsync(
+                       $"/api/conversations/{voice.Conversation.Id}/context-reset", null))
+                Assert.Equal(System.Net.HttpStatusCode.OK, reset.StatusCode);
+            const string ScopeState = """
+                SELECT scope.active_compaction_id::text || ':' || COALESCE(scope.context_reset_at::text, 'null')
+                FROM execution_scopes scope WHERE scope.conversation_id=@id AND scope.kind='ordinary'
+                """;
+            var afterReset = await ScalarAsync<string>(voice.Cs, ScopeState, voice.Conversation.Id);
+
+            // The next utterance in the window starts after the reset: its own turn, the earlier
+            // one stays visible behind the reset, and the reset stays in effect.
+            var second = await voice.SayAsync("b1", "ann", null, "and Berlin?");
+            var r2 = await voice.RunOfAsync(second);
+            Assert.NotEqual(r1, r2);
+            Assert.Equal("succeeded", await voice.RunStateAsync(r1));
+            Assert.Equal(r1, await voice.RunOfAsync(first));
+            Assert.Equal("[user: Ann]: and Berlin?", await voice.InputAsync(r2));
+            Assert.Equal(0L, await voice.SupersedesAsync());
+            Assert.Equal(afterReset, await ScalarAsync<string>(voice.Cs, ScopeState, voice.Conversation.Id));
+            Assert.Equal(0L, await ScalarAsync<long>(voice.Cs,
+                "SELECT count(*) FROM channel_voice_outbox WHERE source_run_id=@id AND status='skipped'", r1));
         });
     }
 
