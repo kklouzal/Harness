@@ -88,14 +88,15 @@ internal sealed class ChannelInboxStore(
                 native_group_id, content, occurred_at, channel_mode,
                 native_reply_message_id, native_reply_user_id,
                 native_reply_occurred_at, native_reply_content, native_reply_user_display_name,
-                native_mentions, native_attachments, question_id, command_name, native_user_name)
+                native_mentions, native_attachments, question_id, command_name, native_user_name,
+                native_reply_user_name)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
                 @user_id, @user_display_name, @message_id, @group_id, @content,
                 @occurred_at, @channel_mode, @reply_message_id, @reply_user_id,
                 @reply_occurred_at, @reply_content, @reply_user_display_name, @mentions, @attachments,
-                @question_id, @command_name, @user_name)
+                @question_id, @command_name, @user_name, @reply_user_name)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -127,6 +128,7 @@ internal sealed class ChannelInboxStore(
             (object?)input.RepliedTo?.OccurredAt ?? DBNull.Value;
         AddNullableText(command, "reply_content", input.RepliedTo?.Content);
         AddNullableText(command, "reply_user_display_name", input.RepliedTo?.NativeUserDisplayName);
+        AddNullableText(command, "reply_user_name", input.RepliedTo?.NativeUserName);
         command.Parameters.Add("mentions", NpgsqlDbType.Jsonb).Value =
             JsonSerializer.Serialize(input.Mentions);
         command.Parameters.Add("attachments", NpgsqlDbType.Jsonb).Value =
@@ -184,7 +186,8 @@ internal sealed class ChannelInboxStore(
                       e.native_reply_occurred_at, e.native_reply_content,
                       e.native_mentions::text, e.native_attachments::text,
                       e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
-                      e.command_name, e.native_reply_user_display_name, e.native_user_name;
+                      e.command_name, e.native_reply_user_display_name, e.native_user_name,
+                      e.native_reply_user_name;
             """;
 
     internal async Task<ChannelInboundReceipt?> ClaimAsync(CancellationToken cancellationToken)
@@ -207,7 +210,8 @@ internal sealed class ChannelInboxStore(
                 reader.GetString(16), reader.GetString(17),
                 reader.IsDBNull(18) ? null : reader.GetDateTime(18),
                 reader.IsDBNull(19) ? null : reader.GetString(19),
-                reader.IsDBNull(28) ? null : reader.GetString(28)),
+                reader.IsDBNull(28) ? null : reader.GetString(28),
+                reader.IsDBNull(30) ? null : reader.GetString(30)),
             DeserializeList<ChannelMentionTarget>(reader.GetString(20)),
             DeserializeList<ChannelAttachmentReference>(reader.GetString(21)),
             reader.GetInt32(22), reader.GetInt32(23), reader.IsDBNull(24) ? null : reader.GetGuid(24),
@@ -907,7 +911,7 @@ internal sealed class ChannelInboxWorker(
             senderLabel ??= ChannelSenderLabel.Decide(multiUser, receipt.NativeUserDisplayName, receipt.NativeUserName,
                 reader.IsDBNull(5) ? null : reader.GetString(5));
             if (receipt.RepliedTo is { } reply)
-                replyLabel ??= ChannelReplyLabel.Decide(reply.NativeUserDisplayName,
+                replyLabel ??= ChannelReplyLabel.Decide(reply.NativeUserDisplayName, reply.NativeUserName,
                     reader.IsDBNull(6) ? null : reader.GetString(6));
         }
         string? agentName = null;
@@ -1430,9 +1434,6 @@ internal sealed class ChannelOutboxStore(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    // Cloak's per-message upload total; a generated file never pushes a reply past it.
-    internal const long MaxGeneratedDeliveryBytes = 25 * 1024 * 1024;
-
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
     private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
 
@@ -1577,8 +1578,10 @@ internal sealed class ChannelOutboxStore(
             count = reader.GetInt64(0);
             bytes = reader.GetInt64(1);
         }
+        // Core's turn contract only: a transport's narrower limits (CloakOutboundAttachmentLimits)
+        // are applied at delivery, which names every file it leaves out.
         return count < AttachmentLimits.MaxFilesPerTurn
-               && bytes + file.Content.Length <= MaxGeneratedDeliveryBytes
+               && bytes + file.Content.Length <= AttachmentLimits.MaxTurnBytes
             ? changes
             : changes with
             {

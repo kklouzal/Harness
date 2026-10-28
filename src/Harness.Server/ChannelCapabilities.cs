@@ -181,7 +181,8 @@ internal sealed record ChannelNativeReply(
     string NativeUserId,
     DateTime? OccurredAt,
     string? Content = null,
-    string? NativeUserDisplayName = null);
+    string? NativeUserDisplayName = null,
+    string? NativeUserName = null);
 
 internal sealed record ChannelMentionTarget(
     string Kind,
@@ -598,7 +599,9 @@ internal static class ChannelInboundContract
                 ChannelManagementValidation.ValidateOptionalText(
                     reply.Content, "Native reply content", 4_000),
                 ChannelManagementValidation.ValidateOptionalText(
-                    reply.NativeUserDisplayName, "Native reply user display name", 500));
+                    reply.NativeUserDisplayName, "Native reply user display name", 500),
+                ChannelManagementValidation.ValidateOptionalText(
+                    reply.NativeUserName, "Native reply user name", 500));
         }
         var mentions = ValidateMentions(input.Mentions, input.Kind);
         var attachments = ValidateAttachments(input.Attachments, input.Kind, address);

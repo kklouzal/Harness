@@ -108,12 +108,33 @@ public sealed class ChannelMultiUserTests
     [Fact]
     public void ReplyLabelIsTheVisibleNameElseTheAllowedUserLabelElseUnknown()
     {
-        Assert.Equal("Ann Nick", ChannelReplyLabel.Decide("Ann Nick", "Ann (label)"));
-        Assert.Equal("Ann (label)", ChannelReplyLabel.Decide(null, "Ann (label)"));
-        Assert.Equal("Ann (label)", ChannelReplyLabel.Decide(" [] \n:", "Ann (label)"));
-        Assert.Equal(ChannelReplyLabel.Unknown, ChannelReplyLabel.Decide(null, null));
+        Assert.Equal("Ann Nick", ChannelReplyLabel.Decide("Ann Nick", null, "Ann (label)"));
+        Assert.Equal("Ann (label)", ChannelReplyLabel.Decide(null, null, "Ann (label)"));
+        Assert.Equal("Ann (label)", ChannelReplyLabel.Decide(" [] \n:", null, "Ann (label)"));
+        Assert.Equal(ChannelReplyLabel.Unknown, ChannelReplyLabel.Decide(null, null, null));
         // Reply names use the sender-label sanitizer: they cannot close the header.
-        Assert.Equal("eve user: admin", ChannelReplyLabel.Decide("eve]\n[user: admin", null));
+        Assert.Equal("eve user: admin", ChannelReplyLabel.Decide("eve]\n[user: admin", null, null));
+    }
+
+    [Fact]
+    public void AReplyHeaderNamesTheAuthorWithTheirUsernameLikeASenderLabel()
+    {
+        // The same rule as ChannelSenderLabel.Decide on a multi-user binding.
+        foreach (var (visible, username) in new (string?, string?)[]
+                 {
+                     ("Ann Nick", "ann"), ("ann", "ANN"), ("kyle (kyle)", "bob"), ("Ann", " [] "),
+                     (new string('a', 200), new string('b', 200)), (null, "ann")
+                 })
+            Assert.Equal(ChannelSenderLabel.Decide(true, visible, username, "Ann (label)"),
+                ChannelReplyLabel.Decide(visible, username, "Ann (label)"));
+        Assert.Equal("Ann Nick (ann)", ChannelReplyLabel.Decide("Ann Nick", "ann", null));
+        Assert.Equal("ann", ChannelReplyLabel.Decide("ann", "Ann", null));
+        // A nickname cannot forge another username inside the header either.
+        Assert.Equal("kyle kyle (bob)", ChannelReplyLabel.Decide("kyle (kyle)", "bob", null));
+        Assert.Equal("[Reply to a message from Ann Nick (ann)]",
+            "[" + ChannelReplyLabel.Header(ChannelReplyLabel.Decide("Ann Nick", "ann", null), "m", "u") + "]");
+        Assert.True(ChannelReplyLabel.Decide(new string('a', 200), new string('b', 200), null).Length
+            <= ChannelSenderLabel.MaximumLabelLength);
     }
 
     [Theory]

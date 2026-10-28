@@ -292,13 +292,14 @@ export function createVisibleNameResolver({
 
 // A name the cache does not know falls back to the one the envelope carried, cleaned like
 // every cached name. The author's username comes from the cache only.
-export function withVisibleNames(envelope, author, repliedTo, authorUsername = null) {
+export function withVisibleNames(envelope, author, repliedTo, authorUsername = null, repliedUsername = null) {
   return {
     ...envelope,
     userDisplayName: author ?? cleanName(envelope.userDisplayName),
     userName: authorUsername ?? cleanName(envelope.userName),
     repliedTo: envelope.repliedTo == null ? null
-      : { ...envelope.repliedTo, userDisplayName: repliedTo ?? cleanName(envelope.repliedTo.userDisplayName) },
+      : { ...envelope.repliedTo, userDisplayName: repliedTo ?? cleanName(envelope.repliedTo.userDisplayName),
+          userName: repliedUsername ?? cleanName(envelope.repliedTo.userName) },
   }
 }
 
@@ -308,12 +309,17 @@ export function envelopeWithVisibleNames(resolver, envelope, { authorHint = null
   const scopeId = envelope.conversationKind === 'direct' ? null : envelope.scopeId
   const author = resolver.resolve(scopeId, envelope.userId, authorHint, allowLookup)
   const repliedUser = envelope.repliedTo?.userId
+  const repliedSelf = repliedUser != null && self && sameId(self.id) === sameId(repliedUser)
   const replied = repliedUser == null ? null : resolver.resolve(scopeId, repliedUser,
-    self && sameId(self.id) === sameId(repliedUser) ? self.username : null, allowLookup)
+    repliedSelf ? self.username : null, allowLookup)
   const username = () => resolver.knownUsername?.(scopeId, envelope.userId) ?? null
-  if (!isPromise(author) && !isPromise(replied)) return withVisibleNames(envelope, author, replied, username())
+  // The replied-to author's username, so the reply header disambiguates like a sender label.
+  const repliedUsername = () => repliedUser == null ? null
+    : resolver.knownUsername?.(scopeId, repliedUser) ?? (repliedSelf ? cleanName(self.username) : null)
+  if (!isPromise(author) && !isPromise(replied))
+    return withVisibleNames(envelope, author, replied, username(), repliedUsername())
   return Promise.all([author, replied]).then(([name, repliedName]) =>
-    withVisibleNames(envelope, name, repliedName, username()))
+    withVisibleNames(envelope, name, repliedName, username(), repliedUsername()))
 }
 
 // Emits values in push order. A pushed promise (an envelope waiting for names) holds
