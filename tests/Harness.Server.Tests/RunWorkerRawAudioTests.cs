@@ -174,6 +174,68 @@ public sealed partial class RunWorkerPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
     }
 
+    // Video whose audio track pushes the pair over the media budget: the video alone is
+    // supplied and the receipt says the audio was omitted for the budget (never silently).
+    [PostgreSqlFact]
+    public async Task VideoIsSuppliedWithAnExplicitNoteWhenItsAudioExceedsTheMediaBudget()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var workspace = Workspace(fixture);
+            var agentWorkspace = workspace.EnsureAgentWorkspace(fixture.AgentId);
+            var bytes = WaveAudioValidationTests.Wave();
+            await File.WriteAllBytesAsync(Path.Combine(agentWorkspace, "captured.wav"), bytes);
+            var raw = AudioMediaReader.Read("captured.wav", bytes);
+            var video = new HarnessVideoInput("data:video/mp4;base64," + Convert.ToBase64String(MediaViewVideoTests.ClipBytes("mp4")));
+            var service = new WorkerCloakTools
+            {
+                Bound = true,
+                Execute = (_, _) => Task.FromResult(raw with
+                {
+                    Video = video,
+                    Audio = raw.Audio! with { Data = new string('A', HarnessProviderLimits.MaxMediaInputBytes) },
+                    Content = JsonSerializer.Serialize(new
+                    {
+                        captured = true,
+                        artifacts = new[] { new { workspace_path = "captured.wav", media_type = "audio/wav" } },
+                        model_audio_input = true,
+                        audio_status = "Prepared raw sound."
+                    })
+                })
+            };
+            var metrics = new RawAudioPromptMetrics();
+            var step = 0;
+            var executor = new DelegateTurnExecutor((_, request, _) =>
+            {
+                if (++step == 1)
+                    return Task.FromResult(new HarnessTurnResult(null, null, null, null,
+                        [new("capture", CloakTools.CaptureName, CaptureArguments().Replace("\"image\"", "\"video\""))],
+                        new(null, null, null), HarnessFinishReason.ToolCalls));
+                var media = Assert.Single(request.Messages, message => message.HasMediaInput);
+                Assert.Equal(video, media.Video);
+                Assert.Null(media.Audio);
+                using var receipt = JsonDocument.Parse(media.Content!);
+                Assert.True(receipt.RootElement.GetProperty("model_video_input").GetBoolean());
+                Assert.False(receipt.RootElement.GetProperty("model_audio_input").GetBoolean());
+                Assert.Contains("Audio was omitted", receipt.RootElement.GetProperty("audio_status").GetString());
+                var admission = receipt.RootElement.GetProperty("media_input_admission");
+                Assert.Equal("audio_omitted_over_budget", admission.GetProperty("status").GetString());
+                Assert.Contains("media budget", admission.GetProperty("note").GetString());
+                return Task.FromResult(new HarnessTurnResult(null, null, "The video was inspected; its audio was omitted for the budget.", null,
+                    [], new(null, null, null), HarnessFinishReason.Completed));
+            }, supportsVideoToolResults: true, supportsAudioToolResults: true);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, claim,
+                providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                providerPromptMetrics: metrics, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100), cloakTools: service);
+            Assert.Equal(2, step);
+            Assert.Empty(metrics.Audio);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
     private sealed class RawAudioPromptMetrics : IProviderPromptMetricsCapability
     {
         internal List<HarnessAudioInput> Audio { get; } = [];
