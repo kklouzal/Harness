@@ -336,7 +336,8 @@ internal static class CloakInboundMapper
         }
         return new(Required(reply, "messageId", 500),
             Required(reply, "userId", 500), occurredAt,
-            Optional(reply, "content", 4_000), Optional(reply, "userDisplayName", 500));
+            Optional(reply, "content", 4_000), Optional(reply, "userDisplayName", 500),
+            Optional(reply, "userName", 500));
     }
 
     private static IReadOnlyList<ChannelMentionTarget> ReadMentions(JsonElement value)

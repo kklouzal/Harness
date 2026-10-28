@@ -217,7 +217,7 @@ internal static class ExecTool
             if (command.Length > MaxCommandLength)
             {
                 command = null;
-                error = $"Exec argument 'command' exceeded {MaxCommandLength} characters.";
+                error = $"Exec argument 'command' exceeded {MaxCommandLength} characters. Write the commands to a workspace script with file_create and run it (for example 'bash scripts/task.sh').";
                 return false;
             }
 

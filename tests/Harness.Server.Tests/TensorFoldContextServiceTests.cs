@@ -170,6 +170,25 @@ public sealed class TensorFoldContextServiceTests
         Assert.Single(factory.Requests);
     }
 
+    // The runtime-system placement probe is an optional capability hint: a stalled
+    // tokenizer fails it within the shared capability bound, not the request timeout.
+    [Fact]
+    public async Task RuntimeSystemRoleProbeIsBoundedByTheCapabilityProbeTimeout()
+    {
+        var factory = new TensorFoldTestHttpClientFactory(async (_, token) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("unreachable");
+        });
+        var provider = Provider() with { RequestTimeout = TimeSpan.FromSeconds(900) };
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory).ProbeRuntimeSystemMessageAsync(provider, TestContext.Current.CancellationToken));
+        var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+        Assert.InRange(elapsed, OpenAiCompatibleContextService.CapabilityTimeout - TimeSpan.FromMilliseconds(100),
+            TimeSpan.FromSeconds(30));
+    }
+
     [Fact]
     public async Task MalformedRuntimeSystemRoleMetadataIsRetriedAndRecoveredSupportIsCached()
     {

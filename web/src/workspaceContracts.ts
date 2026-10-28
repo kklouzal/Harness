@@ -61,7 +61,7 @@ export function decodeCurrentUser(value: unknown): CurrentUser {
   return { id: value.id, displayName: value.displayName }
 }
 
-/** ExecutionScopeEndpoints selects at most101 canonical scope selectors. Keep
+/** ExecutionScopeEndpoints selects at most 101 canonical scope selectors. Keep
  * this endpoint's bound and identities; never infer an ordinary-context default
  * from a malformed or missing response. */
 export function decodeExecutionScopes(value: unknown, conversationId: string): ExecutionScopes {

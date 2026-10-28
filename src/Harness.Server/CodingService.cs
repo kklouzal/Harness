@@ -22,6 +22,14 @@ internal sealed class CodingEditRestoreKeptException(int checkpointSequence, boo
             ? "The rewind stays pending: redo it to return the files, or send a message to keep it."
             : $"The previous files and branch tip are kept under {safetyRef}/files and {safetyRef}/tip."), cause);
 
+/// <summary>
+/// The conversation's worktree is gone (merged or abandoned branch) or could not be created: a
+/// state conflict (HTTP 409), not a server fault. It stays an <see cref="InvalidOperationException"/>
+/// for the callers that treat a missing worktree as a refused run or attachment.
+/// </summary>
+internal sealed class CodingWorktreeUnavailableException(string message, Exception? cause = null)
+    : InvalidOperationException(message, cause);
+
 internal sealed record CodingProjectCreated(CodingProject Project, ProjectImport.Result? Import, IReadOnlyList<string> OmittedFiles);
 
 internal sealed record CodingConversationCreated(CodingBranch Branch, string? WorktreeError);
@@ -195,7 +203,7 @@ internal sealed class CodingService(
             if (projectStorage is null || storageCredentials is null)
                 throw new InvalidOperationException("Remote project storage is unavailable in this server.");
             // Field-level errors before anything is created (the helper re-validates the same grammar).
-            RemoteStorageValidation.Validate(storage, storageCredential, projectStorage.DeniedNetworks);
+            RemoteStorageValidation.Validate(storage, storageCredential, projectStorage.DeniedNetworks, projectStorage.NodeAddresses);
         }
         // The import copies <workspaces>/<agent id>: only an agent of this owner may be the source.
         if (importAgentId is { } source && !await OwnsAgentAsync(ownerUserId, source, cancellationToken))
@@ -394,7 +402,9 @@ internal sealed class CodingService(
         if (projectStorage is null || storageCredentials is null)
             throw new InvalidOperationException("Remote project storage is unavailable in this server.");
         if (!await Store.DeleteProjectRowsAsync(ownerUserId, projectId, cancellationToken, UnmountAsync)) return false;
-        await storageCredentials.RemoveAsync(projectId, cancellationToken);
+        // The rows are gone: a cancelled request must not leave the password file behind (local,
+        // bounded work under the store's gate).
+        await storageCredentials.RemoveAsync(projectId, CancellationToken.None);
         projectStorage.Forget(projectId);
         return true;
 
@@ -416,15 +426,53 @@ internal sealed class CodingService(
     internal async Task<SmbCredentialView> UpdateStorageCredentialAsync(CodingProject project, SmbCredentialUpdate update,
         CancellationToken cancellationToken)
     {
+        ValidateStorageCredentialUpdate(project, update);
+        var view = await storageCredentials!.UpdateAsync(project.Id, update, cancellationToken);
+        if (update.Action == "replace" && !await projectStorage!.IsAvailableAsync(project.Id, cancellationToken))
+            try { await projectStorage.EnsureMountedAsync(project.Id, project.Storage!, cancellationToken); }
+            catch (ProjectStorageOfflineException) { } // The status reports why; the credential is saved.
+        return view;
+    }
+
+    /// <summary>
+    /// The request-level checks of <see cref="UpdateStorageCredentialAsync"/>, without side effects,
+    /// so the settings endpoint refuses an invalid credential before it saves anything else.
+    /// </summary>
+    internal void ValidateStorageCredentialUpdate(CodingProject project, SmbCredentialUpdate update)
+    {
         if (project.Storage?.Kind != "smb" || projectStorage is null || storageCredentials is null)
             throw new ArgumentException("storageCredential applies only to a project on an SMB share.");
         if (update.Action == "remove")
             throw new ArgumentException("An SMB project needs its credential; replace it instead of removing it.");
-        var view = await storageCredentials.UpdateAsync(project.Id, update, cancellationToken);
-        if (update.Action == "replace" && !await projectStorage.IsAvailableAsync(project.Id, cancellationToken))
-            try { await projectStorage.EnsureMountedAsync(project.Id, project.Storage, cancellationToken); }
-            catch (ProjectStorageOfflineException) { } // The status reports why; the credential is saved.
-        return view;
+        ProjectStorageCredentialStore.Validate(update);
+    }
+
+    /// <summary>
+    /// Deletes stored SMB credentials whose project row no longer exists (a crash between the row
+    /// deletion and the file removal, or projects removed with their owner). A file is listed
+    /// before the rows are read and every credential is written after its project row commits,
+    /// so a project being created is never swept. Returns the number removed.
+    /// </summary>
+    internal async Task<int> RemoveOrphanedStorageCredentialsAsync(CancellationToken cancellationToken)
+    {
+        if (storageCredentials is null) return 0;
+        var stored = storageCredentials.ListProjectIds();
+        if (stored.Count == 0) return 0;
+        var existing = new HashSet<Guid>();
+        await using (var connection = await Store.OpenAsync(cancellationToken))
+        await using (var command = new NpgsqlCommand("SELECT id FROM projects WHERE id = ANY(@ids);", connection))
+        {
+            command.Parameters.AddWithValue("ids", stored.ToArray());
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) existing.Add(reader.GetGuid(0));
+        }
+        var removed = 0;
+        foreach (var projectId in stored.Where(id => !existing.Contains(id)))
+        {
+            await storageCredentials.RemoveAsync(projectId, cancellationToken);
+            removed++;
+        }
+        return removed;
     }
 
     /// <summary>
@@ -548,7 +596,7 @@ internal sealed class CodingService(
     {
         if (branch.WorktreeState == "present") return branch;
         if (branch.WorktreeState == "removed")
-            throw new InvalidOperationException("This conversation's worktree was removed; it can no longer run commands.");
+            throw new CodingWorktreeUnavailableException("This conversation's worktree was removed; it can no longer run commands.");
         // An offline share is refused as such, not recorded as a worktree creation failure.
         await engine.RequireProjectTreeAsync(branch.ProjectId, cancellationToken);
         using var lease = await gates.EnterAsync(branch.ConversationId, cancellationToken);
@@ -579,7 +627,7 @@ internal sealed class CodingService(
             await Store.SetWorktreeStateAsync(current.ConversationId, "pending", failure.Message, CancellationToken.None);
             await DiagnoseAsync(current, null, "worktree_unavailable", "creation_failed",
                 "The conversation's worktree could not be created: " + failure.Message);
-            throw new InvalidOperationException(
+            throw new CodingWorktreeUnavailableException(
                 "This coding conversation's worktree could not be created, so nothing was run: " + failure.Message, failure);
         }
     }

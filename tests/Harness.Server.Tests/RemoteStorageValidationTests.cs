@@ -154,6 +154,29 @@ public sealed class RemoteStorageValidationTests
     }
 
     [Fact]
+    public void NodeAddressesAreRefusedWithoutHardcodingThem()
+    {
+        var nodes = RemoteStorageAddressPolicy.ParseAddresses("172.16.0.10, 172.16.0.11 172.16.0.12", "test");
+        Assert.Equal(3, nodes.Count);
+        // A node's LAN IP is otherwise an allowed RFC 1918 address; the node list refuses it.
+        Assert.Equal("nfs4", RemoteStorageValidation.Validate(Nfs(server: "172.16.0.11"), null).FileSystemType);
+        var refused = Assert.Throws<RemoteStorageValidationException>(
+            () => RemoteStorageValidation.Validate(Nfs(server: "172.16.0.11"), null, null, nodes));
+        Assert.Equal("server", refused.Field);
+        Assert.Contains("belongs to a cluster node", refused.Message);
+        // Direct policy check, including the IPv4-mapped IPv6 form; a non-node LAN IP passes.
+        Assert.NotNull(RemoteStorageAddressPolicy.Refusal(System.Net.IPAddress.Parse("::ffff:172.16.0.10"),
+            RemoteStorageAddressPolicy.DefaultDeniedNetworks, nodes));
+        Assert.Null(RemoteStorageAddressPolicy.Refusal(System.Net.IPAddress.Parse("172.16.0.9"),
+            RemoteStorageAddressPolicy.DefaultDeniedNetworks, nodes));
+        // ParseAddresses: blank/null is empty; non-canonical or non-address text is rejected.
+        Assert.Empty(RemoteStorageAddressPolicy.ParseAddresses(null, "test"));
+        Assert.Empty(RemoteStorageAddressPolicy.ParseAddresses("  ", "test"));
+        Assert.Throws<InvalidOperationException>(() => RemoteStorageAddressPolicy.ParseAddresses("172.16.0.300", "test"));
+        Assert.Throws<InvalidOperationException>(() => RemoteStorageAddressPolicy.ParseAddresses("172.16.0.10/32", "test"));
+    }
+
+    [Fact]
     public void SourcesCanNameTheServerByAValidatedAddress()
     {
         var nfs = RemoteStorageValidation.Validate(Nfs(server: "nas.lan"), null);

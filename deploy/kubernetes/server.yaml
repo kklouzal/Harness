@@ -130,6 +130,13 @@ spec:
               value: nginx
             - name: HttpsAutomation__ExternalAddress
               value: 172.16.8.17
+            # Web proxy key (docs/architecture.md#trust-boundaries): every API request except
+            # the probes must carry it. Only this container and the web container receive it.
+            - name: ApiAccess__ProxyKey
+              valueFrom:
+                secretKeyRef:
+                  name: harness-proxy-key
+                  key: proxy-key
             - name: TrustedLan__IdentityKey
               valueFrom:
                 secretKeyRef:
@@ -249,6 +256,11 @@ spec:
             # must equal the storage helper's HARNESS_STORAGE_DENIED_NETWORKS (docs/remote-storage.md).
             - name: ProjectStorage__DeniedNetworks
               value: 172.16.64.0/18,10.96.0.0/12
+            # Cluster node LAN addresses (docs/remote-storage.md "Server addresses"). The server runs
+            # in a Pod and cannot see node addresses, so this list is only an early field error; the
+            # helper derives its own node's addresses at mount time and is authoritative.
+            - name: ProjectStorage__NodeAddresses
+              value: 172.16.0.10,172.16.0.11,172.16.0.12
             - name: CODEX_HOME
               value: /var/lib/harness/codex
             - name: Codex__ExecutablePath

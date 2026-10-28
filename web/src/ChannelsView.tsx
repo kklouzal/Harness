@@ -50,6 +50,7 @@ import type { ChannelDirectoryEntry } from './channelDiscovery.ts'
 import { BindingAccessPanel } from './BindingAccessPanel.tsx'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
 import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
+import { useDiscardConfirmation } from './DiscardChangesDialog.tsx'
 
 type AgentOption = { id: string; name: string }
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>
@@ -68,6 +69,9 @@ type BindingDraft = {
   nativeThreadId: string
   routingMode: 'single' | 'subconversation'
   channelMode: 'text' | 'voice'
+  /** The channel ID `channelMode` was learned from (the edited binding or a directory choice); null
+   * when no channel determined it. Under discovered topology, another typed ID leaves it unknown. */
+  channelModeSourceId: string | null
   requireAgentName: boolean
   multiUser: boolean
   voiceCoalescing: boolean
@@ -109,6 +113,7 @@ const emptyBinding = (
     nativeThreadId: '',
     routingMode: 'single',
     channelMode: 'text',
+    channelModeSourceId: null,
     requireAgentName: false,
     multiUser: false,
     // Saved only for a voice binding, where it is on by default.
@@ -302,7 +307,11 @@ export function ChannelSettings({
   const [bindingDraft, setBindingDraftState] = useState<BindingDraft>(() =>
     emptyBinding(agents, providers, providerPlugins))
   const bindingDraftRef = useRef(bindingDraft)
-  function setBindingDraft(value: SetStateAction<BindingDraft>) {
+  // Whether the open editor holds user edits; opening, closing or resetting the editor clears it.
+  const bindingDraftEditedRef = useRef(false)
+  /** A `userEdit: false` write fills or adjusts the draft for the user (opening it, canonicalizing
+   * its model selection) and does not make it dirty. */
+  function setBindingDraft(value: SetStateAction<BindingDraft>, userEdit = true) {
     // All draft writes come through this owner. Resolve once before enqueueing
     // React state, so replayed state updaters cannot mutate the ownership epoch.
     const current = bindingDraftRef.current
@@ -310,8 +319,12 @@ export function ChannelSettings({
     if (next === current) return
     bindingDraftRef.current = next
     bindingDraftGenerationRef.current += 1
+    if (userEdit) bindingDraftEditedRef.current = true
     setBindingDraftState(next)
   }
+  const { confirmDiscard, dialog: discardDialog } = useDiscardConfirmation()
+  /** Runs `proceed`, which replaces the binding editor's draft, after the user agrees to lose unsaved edits. */
+  const confirmBindingSwitch = (proceed: () => void) => confirmDiscard(showBindingForm && bindingDraftEditedRef.current, proceed)
   const [providerCatalog, setProviderCatalog] = useState<ProviderModelCatalog | null>(null)
   const [providerCatalogLoading, setProviderCatalogLoading] = useState(false)
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null)
@@ -451,7 +464,8 @@ export function ChannelSettings({
     setShowBindingForm(false)
     setBindingEditRevision(null)
     setBindingWriteUnconfirmed(false)
-    setBindingDraft(emptyBinding(agents, providers, providerPlugins))
+    setBindingDraft(emptyBinding(agents, providers, providerPlugins), false)
+    bindingDraftEditedRef.current = false
   }, [selectedAccountId, selectedPlugin?.type])
 
   useEffect(() => {
@@ -502,7 +516,7 @@ export function ChannelSettings({
         })
         return selection && (selection.providerId !== current.providerId || selection.model !== current.model
           || selection.reasoningEffort !== current.reasoningEffort) ? { ...current, ...selection } : current
-      })
+      }, false)
     }).catch((reason) => {
       if (!controller.signal.aborted) {
         setProviderCatalogError(reason instanceof Error
@@ -750,7 +764,8 @@ export function ChannelSettings({
       ...emptyBinding(agents, providers, providerPlugins),
       conversationKind,
       channelMode: startsAsVoice ? 'voice' : 'text',
-    })
+    }, false)
+    bindingDraftEditedRef.current = false
     setShowBindingForm(true)
     focusNextFrame(() => document.getElementById('channel-binding-name'))
   }
@@ -771,6 +786,7 @@ export function ChannelSettings({
       nativeThreadId: binding.nativeThreadId ?? '',
       routingMode: binding.routingMode,
       channelMode: binding.channelMode,
+      channelModeSourceId: binding.nativeConversationId,
       requireAgentName: binding.requireAgentName,
       multiUser: binding.multiUser,
       voiceCoalescing: binding.channelMode === 'voice' ? binding.voiceCoalescing : true,
@@ -784,12 +800,14 @@ export function ChannelSettings({
       attachDiff: binding.attachDiff,
       allowedUsers: formatAllowedUsers(binding.allowedUsers),
       enabled: binding.enabled,
-    })
+    }, false)
+    bindingDraftEditedRef.current = false
     setShowBindingForm(true)
     focusNextFrame(() => document.getElementById('channel-binding-name'))
   }
 
   function closeBindingForm() {
+    bindingDraftEditedRef.current = false
     setBindingWriteUnconfirmed(false)
     bindingEditorGenerationRef.current += 1
     const returnFocus = bindingReturnFocusRef.current
@@ -812,6 +830,7 @@ export function ChannelSettings({
       routingMode: conversationKind === 'group' && kind?.subconversations
         ? bindingDraft.routingMode : 'single',
       channelMode,
+      channelModeSourceId: null,
       requireAgentName: channelMode === 'voice' && bindingDraft.requireAgentName,
       multiUser: conversationKind === 'group' && bindingDraft.multiUser,
       nativeScopeId: kind?.scopeId ? bindingDraft.nativeScopeId : '',
@@ -825,6 +844,7 @@ export function ChannelSettings({
       ...bindingDraft,
       conversationKind: value === 'voice' ? 'group' : bindingDraft.conversationKind,
       channelMode: value === 'voice' ? 'voice' : 'text',
+      channelModeSourceId: null,
       requireAgentName: value === 'voice' && bindingDraft.requireAgentName,
       routingMode: value === 'forum' ? 'subconversation' : 'single',
       nativeThreadId: '',
@@ -879,6 +899,8 @@ export function ChannelSettings({
       return
     }
     let recoveredReceipt = false
+    const voiceUnverified = Boolean(bindingPresentation?.discoverTopology) && bindingDraft.channelMode === 'voice'
+      && bindingDraft.channelModeSourceId !== null && bindingDraft.channelModeSourceId !== bindingDraft.nativeConversationId.trim()
     void mutate(async () => {
       const body = {
         accountId: selectedAccount.id,
@@ -899,12 +921,15 @@ export function ChannelSettings({
         reasoningEffort: bindingDraft.reasoningEffort,
         showThinking: bindingDraft.showThinking,
         showTokenUsage: bindingDraft.showTokenUsage,
-        requireAgentName: bindingDraft.channelMode === 'voice' && bindingDraft.requireAgentName,
+        // A discovered voice format whose channel ID was then retyped is no longer known: the voice-only
+        // options are omitted, so the server keeps or defaults them for the channel it resolves (a text
+        // channel refuses them).
+        ...(voiceUnverified ? {} : { requireAgentName: bindingDraft.channelMode === 'voice' && bindingDraft.requireAgentName }),
         multiUser: bindingDraft.conversationKind === 'group' && bindingDraft.multiUser,
         // When the adapter discovers the format, a draft not known to be voice (its channel ID was typed, not
         // chosen from the directory) omits the option: the server then applies its default, on for a binding
         // that is or becomes voice, instead of an explicit false the user never saw.
-        ...(bindingDraft.channelMode === 'voice' || !bindingPresentation?.discoverTopology
+        ...(!voiceUnverified && (bindingDraft.channelMode === 'voice' || !bindingPresentation?.discoverTopology)
           ? { voiceCoalescing: bindingDraft.channelMode === 'voice' && bindingDraft.voiceCoalescing } : {}),
         // Coding bindings are text channels or forums; a voice binding never targets a project.
         projectId: bindingDraft.channelMode === 'text' && bindingDraft.projectId || null,
@@ -1040,8 +1065,9 @@ export function ChannelSettings({
         return <article className={`provider-rail-card channel-account-card ${account.id === selectedAccountId ? 'selected' : ''}`} key={account.id}>
           <div className="channel-account-card-heading">
             <button aria-current={account.id === selectedAccountId ? 'true' : undefined} className="provider-card-select" disabled={mutation} onClick={() => {
-              setSelectedAccountId(account.id)
-              onSelectAccount()
+              const select = () => { setSelectedAccountId(account.id); onSelectAccount() }
+              if (account.id === selectedAccountId) select()
+              else confirmBindingSwitch(select)
             }} type="button">
               <span><strong>{account.name}</strong><small>{plugins.find((plugin) => plugin.type === account.type)?.displayName ?? account.type} · {authenticationLabels[account.authenticationState]}</small></span>
               <span className={`status-chip ${account.enabled ? 'reachable' : 'unavailable'}`}>{account.enabled ? 'enabled' : 'disabled'}</span>
@@ -1059,9 +1085,11 @@ export function ChannelSettings({
 
   function selectBinding(binding: ChannelBinding) {
     if (mutation || binding.id === selectedBindingId) return
-    closeBindingForm()
-    setSelectedBindingId(binding.id)
-    setSelectedAccountId(binding.accountId)
+    confirmBindingSwitch(() => {
+      closeBindingForm()
+      setSelectedBindingId(binding.id)
+      setSelectedAccountId(binding.accountId)
+    })
   }
 
   function chooseDiscoveredChannel(channel: ChannelDirectoryEntry) {
@@ -1069,26 +1097,22 @@ export function ChannelSettings({
     setBindingDraft((current) => ({ ...current,
       nativeConversationId: channel.nativeConversationId, nativeThreadId: '', conversationKind: 'group',
       channelMode: channel.kind === 'voice' ? 'voice' : 'text',
+      channelModeSourceId: channel.nativeConversationId,
       routingMode: channel.kind === 'forum' ? 'subconversation' : 'single',
       requireAgentName: channel.kind === 'voice' && current.requireAgentName,
       displayName: current.displayName || channel.name,
     }))
   }
 
+  /** Throws why a member cannot be added; the member search shows that beside the member. */
   function stageAllowedMember(user: ChannelDirectoryUser) {
-    try {
-      if (/[\r\n|]/.test(user.nativeUserId)) throw new Error('The selected member ID is invalid.')
-      const users = parseAllowedUsers(bindingDraft.allowedUsers)
-      if (!users.some((entry) => entry.nativeUserId === user.nativeUserId)) {
-        if (users.length >= 1_000) throw new Error('No more than 1,000 allowed users may be configured.')
-        const label = (channelMemberLabel(user) ?? '').replace(/[\r\n]+/g, ' ')
-        const line = label ? `${user.nativeUserId} | ${label}` : user.nativeUserId
-        setBindingDraft((current) => ({ ...current, allowedUsers: [current.allowedUsers.trim(), line].filter(Boolean).join('\n') }))
-      }
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'The member could not be added.')
-      throw reason
-    }
+    if (/[\r\n|]/.test(user.nativeUserId)) throw new Error('The selected member ID is invalid.')
+    const users = parseAllowedUsers(bindingDraft.allowedUsers)
+    if (users.some((entry) => entry.nativeUserId === user.nativeUserId)) return
+    if (users.length >= 1_000) throw new Error('No more than 1,000 allowed users may be configured.')
+    const label = (channelMemberLabel(user) ?? '').replace(/[\r\n]+/g, ' ')
+    const line = label ? `${user.nativeUserId} | ${label}` : user.nativeUserId
+    setBindingDraft((current) => ({ ...current, allowedUsers: [current.allowedUsers.trim(), line].filter(Boolean).join('\n') }))
   }
 
   const query = bindingQuery.trim().toLocaleLowerCase()
@@ -1098,7 +1122,7 @@ export function ChannelSettings({
   })
   const bindingRail = <>
     <button aria-label="Add binding" className="rail-action" disabled={mutation || accounts.length === 0 || agents.length === 0}
-      onClick={openNewBinding} type="button"><span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
+      onClick={() => confirmBindingSwitch(openNewBinding)} type="button"><span className="rail-action-icon" aria-hidden="true"><Icon name="plus" /></span>
       <span><strong>Add binding</strong><small>Connect a channel to an agent</small></span></button>
     <div className="binding-directory-search"><label htmlFor="binding-search">Find a binding</label>
       <input id="binding-search" type="search" maxLength={500} value={bindingQuery} onChange={(event) => setBindingQuery(event.target.value)} placeholder="Name, account, agent, project or channel" /></div>
@@ -1184,8 +1208,11 @@ export function ChannelSettings({
             <div hidden={!showBindingForm} id="channel-binding-panel">
             {bindingPresentation && activeBindingKind && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
               <label><span>Channel account</span><select aria-label="Channel account" disabled={mutation || editingBindingId !== null} value={selectedAccountId ?? ''} onChange={(event) => {
-                setPendingNewBinding(true)
-                setSelectedAccountId(event.target.value)
+                const accountId = event.target.value
+                confirmBindingSwitch(() => {
+                  setPendingNewBinding(true)
+                  setSelectedAccountId(accountId)
+                })
               }}>{accounts.map((account) => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label>
               <label><span>{bindingFieldLabel(bindingPresentation.displayName)}</span><input aria-describedby="channel-binding-name-help" aria-label={bindingFieldLabel(bindingPresentation.displayName)} id="channel-binding-name" maxLength={200} placeholder={bindingPresentation.displayName.placeholder ?? undefined} required={bindingPresentation.displayName.required} value={bindingDraft.displayName} onChange={(event) => setBindingDraft({ ...bindingDraft, displayName: event.target.value })} /><small id="channel-binding-name-help">{bindingPresentation.displayName.helpText}</small></label>
               {bindingDraft.channelMode === 'text' && <label><span>Project</span><select aria-describedby="channel-binding-project-help" aria-label="Project" value={bindingDraft.projectId} onChange={(event) => setBindingProject(event.target.value)}><option value="">No project (conversation binding)</option>{bindingDraft.projectId && !projects.some((project) => project.id === bindingDraft.projectId) && <option value={bindingDraft.projectId}>{bindings.find((binding) => binding.id === editingBindingId)?.projectName ?? 'Saved project'} (unavailable)</option>}{projects.map((project) => <option disabled={!project.ready} key={project.id} value={project.id}>{project.name}{project.ready ? '' : ' (being created)'}</option>)}</select><small id="channel-binding-project-help">{projectsError ? `Projects could not be loaded (${projectsError}); the list may be incomplete. ` : ''}{bindingDraft.projectId ? bindingDraft.routingMode === 'subconversation' ? 'Coding binding: each forum post is a coding conversation of this project with its own branch and worktree. Allowed users can use /plan, /build, /undo and /pr.' : 'Coding binding: the channel is one coding conversation of this project on its own branch; /new starts a fresh branch from the default branch. Allowed users can use /plan, /build, /undo and /pr.' : 'Choose a project to make this a coding binding. Changing the project later starts fresh conversations; earlier branches are kept.'}</small></label>}
@@ -1204,7 +1231,7 @@ export function ChannelSettings({
               <label><span>{bindingFieldLabel(activeBindingKind.conversationId)}</span><input aria-describedby="channel-binding-conversation-help" aria-label={bindingFieldLabel(activeBindingKind.conversationId)} maxLength={500} placeholder={activeBindingKind.conversationId.placeholder ?? undefined} required={activeBindingKind.conversationId.required} value={bindingDraft.nativeConversationId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeConversationId: event.target.value })} /><small id="channel-binding-conversation-help">{activeBindingKind.conversationId.helpText}</small></label>
               {activeBindingKind.threadId && <label><span>{bindingFieldLabel(activeBindingKind.threadId)}</span><input aria-describedby="channel-binding-thread-help" aria-label={bindingFieldLabel(activeBindingKind.threadId)} maxLength={500} placeholder={activeBindingKind.threadId.placeholder ?? undefined} required={activeBindingKind.threadId.required} value={bindingDraft.nativeThreadId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeThreadId: event.target.value })} /><small id="channel-binding-thread-help">{activeBindingKind.threadId.helpText}</small></label>}
               {showBindingForm && selectedAccount.type === 'cloak' && bindingDraft.nativeScopeId && <ChannelMemberSearch
-                accountId={selectedAccount.id} accountRevision={selectedAccount.revision} scopeId={bindingDraft.nativeScopeId} channelId={bindingDraft.nativeConversationId}
+                accountId={selectedAccount.id} accountRevision={selectedAccount.revision} scopeId={bindingDraft.nativeScopeId} channelId={bindingDraft.nativeConversationId.trim() || undefined}
                 disabled={mutation} active={active && bindingsActive && selectedAccount.enabled && accountAuthenticationReady(selectedAccount)} request={request} onSelect={stageAllowedMember} />}
               <label className="channel-users-field"><span>{bindingDraft.channelMode === 'voice' ? 'Allowed speakers' : bindingFieldLabel(bindingPresentation.allowedUsers)}</span><textarea aria-describedby="channel-binding-users-help" aria-label={bindingDraft.channelMode === 'voice' ? 'Allowed speakers' : bindingFieldLabel(bindingPresentation.allowedUsers)} required={bindingPresentation.allowedUsers.required} rows={6} value={bindingDraft.allowedUsers} onChange={(event) => setBindingDraft({ ...bindingDraft, allowedUsers: event.target.value })} placeholder={bindingPresentation.allowedUsers.placeholder ?? undefined} /><small id="channel-binding-users-help">{bindingDraft.channelMode === 'voice' ? 'Exact Cloak user IDs allowed to trigger agent turns. Authorized room speech may also be transcribed into live channel context.' : bindingPresentation.allowedUsers.helpText}</small></label>
               {bindingDraft.channelMode === 'voice' && <label className="checkbox-label"><input aria-describedby="channel-binding-agent-name-help" aria-label="Only respond when agent name is spoken" checked={bindingDraft.requireAgentName} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, requireAgentName: event.target.checked })} /><span>Only respond when agent name is spoken<small id="channel-binding-agent-name-help">Authorized speech is still transcribed. The agent responds only when its configured name appears in the transcript, using a case-insensitive whole-name match.</small></span></label>}
@@ -1269,7 +1296,7 @@ export function ChannelSettings({
       </section>}
   </>
 
-  return children({
+  return <>{children({
     accountCount: accounts.length,
     bindingCount: bindings.length,
     actions,
@@ -1279,5 +1306,5 @@ export function ChannelSettings({
       : loading ? 'Fetching configured adapter identities.' : 'External accounts and default-deny routing.',
     rail,
     title: bindingsActive ? showBindingForm && !editingBindingId ? 'New binding' : selectedBinding?.displayName ?? 'Channel bindings' : selectedAccount?.name ?? 'Channel accounts',
-  })
+  })}{discardDialog}</>
 }

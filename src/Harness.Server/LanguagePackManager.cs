@@ -338,6 +338,10 @@ internal sealed class LanguagePackManager(
     private readonly TaskCompletionSource _recovered = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private volatile IReadOnlyList<InstalledLanguagePack> _installed = [];
     private volatile string? _volumeError = "The tools volume has not been checked yet.";
+    // The volume error is only that the index could not be read after a failed operation: the next
+    // successful read clears it (recovery errors need a restart, which repeats the recovery).
+    private volatile bool _indexUnreadable;
+    private readonly Lock _volumeGate = new();
 
     // Each operation owns its progress entry: a finishing operation removes only its own,
     // never one a later request for the same pack published after the row was released.
@@ -382,12 +386,41 @@ internal sealed class LanguagePackManager(
         }
     }
 
+    // The published packs after an operation; a successful read ends an unreadable-index error.
+    // Serialized: requests and the operation worker both read, and the error and its kind change together.
+    private void ReadInstalled()
+    {
+        lock (_volumeGate)
+        {
+            _installed = installer.Files.ReadInstalled().Packs;
+            if (!_indexUnreadable) return;
+            _indexUnreadable = false;
+            _volumeError = null;
+        }
+    }
+
+    private void RefreshInstalled()
+    {
+        lock (_volumeGate)
+        {
+            try { ReadInstalled(); }
+            catch (Exception readFailure) when (readFailure is not OutOfMemoryException)
+            {
+                // A recovery error stays the reason; an unreadable index is retried by the next install request.
+                if (_volumeError is not null && !_indexUnreadable) return;
+                _volumeError = "The tools volume index could not be read after a failed operation: " + readFailure.Message;
+                _indexUnreadable = true;
+            }
+        }
+    }
+
     internal Task WaitRecoveredAsync(CancellationToken cancellationToken) => _recovered.Task.WaitAsync(cancellationToken);
 
     internal async Task<string> RequestInstallAsync(string id, Guid? requestedBy, CancellationToken cancellationToken)
     {
         await WaitRecoveredAsync(cancellationToken);
         if (catalog.Find(id) is not { } shipped) return "unknown_pack";
+        if (_indexUnreadable) RefreshInstalled();
         if (_volumeError is not null) return "tools_volume_unavailable";
         if (_installed.Any(pack => pack.Id == id && pack.Manifest.Sha256 == shipped.Manifest.Sha256)) return "already_installed";
         var operation = new Operation(id, "install", Guid.NewGuid(), shipped.Manifest, shipped.Bytes,
@@ -432,14 +465,14 @@ internal sealed class LanguagePackManager(
             if (operation.Kind == "install")
             {
                 await installer.InstallAsync(operation.Manifest!, operation.Bytes!, progress, stoppingToken);
-                _installed = installer.Files.ReadInstalled().Packs;
+                ReadInstalled();
                 await store.CompleteInstallAsync(operation.PackId, operation.Id, operation.Manifest!, CancellationToken.None);
             }
             else
             {
                 progress.Set("removing", null);
                 await Task.Run(() => installer.Files.Remove(operation.PackId), stoppingToken);
-                _installed = installer.Files.ReadInstalled().Packs;
+                ReadInstalled();
                 await store.CompleteRemovalAsync(operation.PackId, operation.Id, CancellationToken.None);
             }
             if (logger.IsEnabled(LogLevel.Information))
@@ -454,9 +487,7 @@ internal sealed class LanguagePackManager(
             // Every failure ends the operation: the queue keeps serving and the row is released.
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(exception, "Language pack {Pack} {Kind} failed", operation.PackId, operation.Kind);
-            try { _installed = installer.Files.ReadInstalled().Packs; }
-            catch (Exception readFailure) when (readFailure is not OutOfMemoryException)
-            { _volumeError = "The tools volume index could not be read after a failed operation: " + readFailure.Message; }
+            RefreshInstalled();
             try { await store.FailAsync(operation.PackId, operation.Id, exception.Message, CancellationToken.None); }
             catch (NpgsqlException recordFailure)
             {

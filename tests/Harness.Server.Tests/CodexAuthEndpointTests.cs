@@ -378,7 +378,7 @@ public sealed class CodexAuthEndpointTests
         ICodexAccountService accountService,
         ICodexProviderReconciler? providerReconciler = null,
         TimeProvider? timeProvider = null)
-        : WebApplicationFactory<Program>
+        : HarnessWebApplicationFactory
     {
         internal static CurrentUser User { get; } =
             new(Guid.Parse("19fe4d41-1788-4dbb-b988-f15130c36ac1"), "Codex auth owner");

@@ -174,6 +174,17 @@ test('Cancel is disabled while another job is being cancelled or settled', () =>
   assert.match(cancel(render('job-b')), /disabled=""[^>]*>Cancelling…</)
 })
 
+test('job byte counts use the shared compact byte format', () => {
+  // byteCount.compactByteCount, as everywhere else: whole KiB from 10 KiB, GiB above 1 GiB.
+  const selected = { ...job('job-a', 'succeeded', '2026-01-01T00:00:00Z'), stdoutBytes: 12_595, stderrBytes: 1_610_612_736 }
+  const markup = renderToStaticMarkup(createElement(RuntimeInspector, {
+    open: true, conversationId: 'conversation-a', jobs: [selected], interactiveSessions: [], selectedJobId: selected.id,
+    detail: null, detailLoading: false, error: null, cancellingJobId: null, onToggle() {}, onSelect() {}, onCancel() {},
+  }))
+  assert.match(markup, /12 KiB out · 1\.50 GiB err/)
+  assert.match(markup, /12 KiB stdout · 1\.50 GiB stderr/)
+})
+
 test('the collapsed Runtime toggle name begins with its visible text', async () => {
   const { createElement } = await import('react')
   const { renderToStaticMarkup } = await import('react-dom/server')

@@ -902,6 +902,7 @@ internal sealed partial class MemoryStore
     // pass; a completed sweep of an unchanged generation reads only the profiles. A restart sweeps
     // once more (deployments may change the index version).
     private byte[]? _backfillGeneration;
+    private byte[]? _backfillAttempts;
     private Guid? _backfillCursor;
     private bool _backfillComplete;
 
@@ -910,24 +911,53 @@ internal sealed partial class MemoryStore
     {
         const string profiles = """
             embedding_profiles AS MATERIALIZED (
-                SELECT p.*,d.owner_user_id AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint
+                SELECT p.*,d.owner_user_id AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
+                    harness_embedding_attempt_fingerprint(p) AS attempt_fingerprint
                 FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
                     AND p.owner_user_id=d.owner_user_id AND p.enabled AND p.embedding_dimensions IS NOT NULL
             )
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
+        byte[] attempts;
         await using (var generation = new NpgsqlCommand($"""
             WITH {profiles}
             SELECT sha256(convert_to(@index_version::text || COALESCE(string_agg(
-                profile_owner::text || ':' || encode(profile_fingerprint,'hex'), ',' ORDER BY profile_owner), ''), 'UTF8'))
+                       profile_owner::text || ':' || encode(profile_fingerprint,'hex'), ',' ORDER BY profile_owner), ''), 'UTF8')),
+                   sha256(convert_to(COALESCE(string_agg(
+                       profile_owner::text || ':' || encode(attempt_fingerprint,'hex'), ',' ORDER BY profile_owner), ''), 'UTF8'))
             FROM embedding_profiles;
             """, connection))
         {
             generation.Parameters.AddWithValue("index_version", IndexVersion);
-            var current = (byte[])(await generation.ExecuteScalarAsync(cancellationToken))!;
+            await using var reader = await generation.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            var current = reader.GetFieldValue<byte[]>(0);
+            attempts = reader.GetFieldValue<byte[]>(1);
             if (_backfillGeneration is null || !current.AsSpan().SequenceEqual(_backfillGeneration))
                 (_backfillGeneration, _backfillCursor, _backfillComplete) = (current, null, false);
+        }
+        // A changed attempt identity alone (for example the request timeout, which is not part of
+        // the vector identity) rebuilds nothing, so it starts no sweep; it only re-arms the jobs that
+        // exist (queued or quarantined) under the new identity, once, as the sweep's conflict rule does.
+        if (_backfillAttempts is null || !attempts.AsSpan().SequenceEqual(_backfillAttempts))
+        {
+            if (_backfillAttempts is not null)
+            {
+                await using var rearm = new NpgsqlCommand($"""
+                    WITH {profiles}
+                    UPDATE memory_index_jobs job SET
+                        provider_fingerprint=p.attempt_fingerprint,available_at=clock_timestamp(),
+                        locked_at=NULL,lease_id=NULL,failure_attempts=0,failure_kind=NULL,failure_code=NULL,quarantined_at=NULL,
+                        last_error=CASE WHEN job.provider_fingerprint IS NULL AND job.quarantined_at IS NULL
+                            THEN job.last_error ELSE NULL END,updated_at=clock_timestamp()
+                    FROM messages m JOIN embedding_profiles p ON p.profile_owner=m.owner_user_id
+                    WHERE m.id=job.source_message_id
+                      AND job.provider_fingerprint IS DISTINCT FROM p.attempt_fingerprint;
+                    """, connection);
+                await rearm.ExecuteNonQueryAsync(cancellationToken);
+            }
+            _backfillAttempts = attempts;
         }
         if (_backfillComplete) return 0;
         var sql = $"""
@@ -938,7 +968,7 @@ internal sealed partial class MemoryStore
                 ORDER BY m.id LIMIT @batch
             ), enqueued AS (
                 INSERT INTO memory_index_jobs (source_message_id,provider_fingerprint)
-                SELECT m.id,p.profile_fingerprint
+                SELECT m.id,p.attempt_fingerprint
                 FROM batch
                 JOIN messages m ON m.id = batch.id
                 JOIN conversations c

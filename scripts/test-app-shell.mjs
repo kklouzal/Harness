@@ -347,7 +347,9 @@ try {
         error: null, models: (channels ? ['fixture-model', 'secondary-model'] : ['fixture-model']).map(id => ({ id, name: null, displayName: null, description: null, contextMaximum: 262144,
           supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: id === 'fixture-model' })) })
       if (p === '/api/health/live') return json({ status: 'live' })
-      if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
+      if (p === '/api/health/ready') return state.databaseDown
+        ? json({ error: 'The database is unavailable.', status: 'not_ready', database: 'unavailable' }, 503)
+        : json({ status: 'ready', database: 'ready' })
       if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
       if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
         contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
@@ -792,6 +794,10 @@ try {
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
       assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Unsent editor draft')
       await page.getByRole('button', { name: /^Alpha agent/ }).click()
+      // The edited Beta draft is not discarded silently (owner decision, 2026-10-28): the switch asks first.
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Discard', exact: true }).click()
+      await discard.waitFor({ state: 'detached' })
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Alpha agent')
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       assert.equal(await page.getByRole('combobox', { name: 'Agent', exact: true }).inputValue(), agentB)
@@ -2045,6 +2051,14 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Server ID', 'focus stays where the user moved it')
       await page.getByLabel('Server ID', { exact: true }).fill('server')
       assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'New room')
+      // Members can be searched before a channel is chosen: a blank Channel ID is no channel filter.
+      assert.equal(await page.getByLabel('Channel ID', { exact: true }).inputValue(), '')
+      const blankChannelSearch = page.locator('.channel-binding-form .channel-member-search')
+      await blankChannelSearch.getByLabel('Member name prefix', { exact: true }).fill('Ali')
+      await blankChannelSearch.getByRole('button', { name: 'Search members', exact: true }).click()
+      await blankChannelSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).waitFor()
+      assert.equal(await blankChannelSearch.getByRole('alert').count(), 0)
+      assert.deepEqual(channels.memberReads.at(-1), { scopeId: 'server', query: 'Ali', channelId: null })
       const directory = page.locator('.channel-directory-picker')
       try { await directory.getByRole('button', { name: 'Load channels', exact: true }).click() }
       catch (error) {
@@ -2076,6 +2090,11 @@ try {
       await memberSearch.getByRole('button', { name: 'Search members', exact: true }).click()
       await memberSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).click()
       assert.equal(await page.getByLabel('Allowed users', { exact: true }).inputValue(), 'native-alice | Ali')
+      // A member that cannot be added is reported once, beside the member search.
+      await page.getByLabel('Allowed users', { exact: true }).fill('dup\ndup')
+      await memberSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).click()
+      await memberSearch.getByRole('alert').filter({ hasText: "Allowed user ID 'dup' is repeated." }).waitFor()
+      assert.equal(await page.getByRole('alert').filter({ hasText: 'is repeated' }).count(), 1)
       await page.getByLabel('Allowed users', { exact: true }).fill('native-alice | Ali\nmanual-user')
       assert.deepEqual(channels.memberReads.at(-1), { scopeId: 'server', query: 'Ali', channelId: 'new-room' })
       try {
@@ -2613,6 +2632,27 @@ try {
       assert.deepEqual(state.requests.filter((request) => request.method === 'DELETE').map((request) => request.path), [],
         'the dispatched turn\'s file was deleted')
       assert.equal(await page.locator('.queued-turn-list li').count(), 1)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
+    // Health read unavailable at startup (a database restart) is read again while the page is visible.
+    const { context, page, state, requested } = await open({ clock: true })
+    state.databaseDown = true
+    await page.goto(origin)
+    await check('an unavailable startup health reading recovers without a reload', async () => {
+      const summary = page.locator('.system-status > summary')
+      await summary.filter({ hasText: 'System issue' }).waitFor()
+      const reads = requested(/\/api\/health\/ready$/).length
+      state.databaseDown = false
+      await page.clock.runFor(10_500)
+      await summary.filter({ hasText: 'System ready' }).waitFor()
+      assert.equal(requested(/\/api\/health\/ready$/).length, reads + 1)
+      // Once ready, the next read waits the longer interval.
+      await page.clock.runFor(30_000)
+      assert.equal(requested(/\/api\/health\/ready$/).length, reads + 1)
       assert.deepEqual(state.errors, [])
     })
     await context.close()

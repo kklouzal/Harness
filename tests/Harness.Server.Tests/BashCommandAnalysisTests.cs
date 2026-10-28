@@ -12,7 +12,7 @@ internal sealed class MemoryScriptReader(Dictionary<string, string> files) : ISh
         Reads.Add(relativePath);
         if (!files.TryGetValue(relativePath, out var text)) return new(ShellScriptReadStatus.NotFound);
         var bytes = Encoding.Latin1.GetBytes(text);
-        return bytes.Length > maximumBytes ? new(ShellScriptReadStatus.TooLarge) : new(ShellScriptReadStatus.Found, bytes);
+        return bytes.Length > maximumBytes ? new(ShellScriptReadStatus.TooLarge, bytes[..maximumBytes]) : new(ShellScriptReadStatus.Found, bytes);
     }
 }
 
@@ -29,6 +29,136 @@ public sealed class BashCommandAnalysisTests
 
     private static string[] Paths(BashAnalysis analysis) =>
         analysis.Paths.Select(path => $"{DenyRuleNames.Access(path.Access)}:{path.Path.Literal ?? $"<{path.Path.Source}>"}").ToArray();
+
+    // Each of these ran `git push` while the analysis saw no such command and nothing opaque.
+    [Theory]
+    [InlineData("coproc git push")]
+    [InlineData("mapfile -C 'git push' -c 1 lines < list.txt")]
+    [InlineData("readarray -tC 'git push' lines < list.txt")]
+    [InlineData("cd sub && ./deploy.sh")]
+    [InlineData("pushd sub; ./deploy.sh")]
+    [InlineData("cd sub && bash deploy.sh")]
+    [InlineData("cd /workspaces/agent-1/sub && source deploy.sh")]
+    [InlineData("bash -i --norc -c 'git push'")]
+    public void CommandsHiddenInCoprocCallbacksAndChangedDirectoriesAreAnalysed(string command)
+    {
+        var analysis = Analyze(command, new() { ["sub/deploy.sh"] = "git push origin\n", ["deploy.sh"] = "true\n", ["list.txt"] = "a\n" });
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains(Commands(analysis), line => line.StartsWith("git push", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("BASH_ENV=evil.sh bash ok.sh", "shell startup file variable")]
+    [InlineData("env BASH_ENV=evil.sh bash -c true", "shell startup file variable")]
+    [InlineData("export ENV=evil.sh; sh x.sh", "shell startup file variable")]
+    [InlineData("bash --rcfile \"$rc\" -i", "bash startup file path computed at run time")]
+    [InlineData("echo 'git push' > ~/.profile; bash -lc true", "bash startup file created by the same command")]
+    [InlineData("git${IFS}push", "word split at run time")]
+    [InlineData("git push${IFS}--force", "word split at run time")]
+    [InlineData("cd \"$dir\" && ./deploy.sh", "script run by path after a change to a run-time directory")]
+    [InlineData("cd - && bash deploy.sh", "bash script after a change to a run-time directory")]
+    public void StartupFilesRunTimeSplittingAndUnknownDirectoriesAreOpaque(string command, string construct)
+    {
+        var analysis = Analyze(command, new() { ["ok.sh"] = "true\n", ["x.sh"] = "true\n", ["deploy.sh"] = "true\n" });
+        Assert.Contains(analysis.Opaque, opaque => opaque.Construct == construct);
+    }
+
+    [Theory]
+    [InlineData("bash -i -c true", ".home/.bashrc")]
+    [InlineData("bash -l ok.sh", ".home/.profile")]
+    [InlineData("bash --login -c true", ".home/.bash_profile")]
+    [InlineData("bash -lc true", ".home/.bash_login")]
+    [InlineData("bash --rcfile evil.sh -i", "evil.sh")]
+    [InlineData("sh -l -c true", ".home/.profile")]
+    public void InteractiveAndLoginShellsHaveTheirStartupFilesInspected(string command, string startup)
+    {
+        var scripts = new Dictionary<string, string> { ["ok.sh"] = "true\n", [startup] = "git push origin\n" };
+        var analysis = Analyze(command, scripts);
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains("git push origin", Commands(analysis));
+        // Missing startup files run nothing; --norc/--noprofile skip them.
+        Assert.Empty(Analyze("bash -lic true", new() { ["ok.sh"] = "true\n" }).Opaque);
+        Assert.DoesNotContain("git push origin", Commands(Analyze("bash --norc --noprofile -lic true", scripts)));
+    }
+
+    [Fact]
+    public void QuotedIfsBuiltProgramsAndLargeBinariesStayAllowed()
+    {
+        Assert.Empty(Analyze("\"git${IFS}push\"").Opaque);
+        // A program the command builds after cd is not inspected (it does not exist yet).
+        Assert.Empty(Analyze("cd build && make && ./app", new()).Opaque);
+        // A large binary run by path is not analysed; a large shell script cannot be inspected.
+        var scripts = new Dictionary<string, string>
+        {
+            ["bin/tool"] = "\u007fELF" + new string('\0', BashCommandAnalyzer.MaxScriptBytes + 1),
+            ["bin/big.sh"] = "#!/bin/sh\n" + new string('#', BashCommandAnalyzer.MaxScriptBytes + 1)
+        };
+        Assert.Empty(Analyze("./bin/tool --version", scripts).Opaque);
+        Assert.Contains(Analyze("./bin/big.sh", scripts).Opaque, opaque => opaque.Construct == "script run by path too large to inspect");
+    }
+
+    [Theory]
+    // GNU env short clusters: -u/-C consume the rest of the cluster as their value, so a later 'S'
+    // is that value, not -S; the trailing words are the real command. Long options abbreviate.
+    [InlineData("env -uS git push")]
+    [InlineData("env -CS git push")]
+    [InlineData("env --un X git push")]
+    [InlineData("env --ch sub git push")]
+    [InlineData("env --sp 'git push'")]
+    [InlineData("env --split-str='git push'")]
+    [InlineData("env -vS 'git push'")]
+    public void EnvOptionFormsDoNotHideTheRealCommand(string command)
+    {
+        var analysis = Analyze(command, new());
+        Assert.Empty(analysis.Opaque);
+        Assert.Contains(Commands(analysis), line => line.StartsWith("git push", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    // /dev and /proc paths alias runtime input (/dev/stdin, /dev/fd/0, /proc/self/fd/0) or another
+    // location (/proc/self/cwd), so a shell script or program named by them cannot be inspected.
+    [InlineData("/proc/self/cwd/deploy.sh", "script run by path through a /dev or /proc path")]
+    [InlineData("bash /dev/stdin", "bash script through a /dev or /proc path")]
+    [InlineData("bash /proc/self/fd/0", "bash script through a /dev or /proc path")]
+    [InlineData("sh /dev/fd/0", "sh script through a /dev or /proc path")]
+    public void DevAndProcScriptPathsAreOpaque(string command, string construct)
+    {
+        var analysis = Analyze(command, new() { ["deploy.sh"] = "git push origin\n" });
+        Assert.Contains(analysis.Opaque, opaque => opaque.Construct == construct);
+    }
+
+    [Theory]
+    // A git alias defined in the command itself makes the subcommand name run another command.
+    [InlineData("git -c alias.x=push x")]
+    [InlineData("git -c 'alias.x=!git push' x")]
+    [InlineData("git -C sub -c Alias.p=push p")]
+    [InlineData("git --config-env=alias.x=CMD x")]
+    [InlineData("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=push git x")]
+    [InlineData("env GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0=push GIT_CONFIG_COUNT=1 git x")]
+    [InlineData("export GIT_CONFIG_PARAMETERS=\"'alias.x=push'\"; git x")]
+    public void GitAliasesDefinedInTheCommandAreOpaque(string command) =>
+        Assert.Contains(Analyze(command, new()).Opaque, opaque => opaque.Construct == "git alias defined in the command");
+
+    [Theory]
+    // Ordinary global options and non-alias configuration stay analysable (rules match the words;
+    // the seeded force-push rule is written 'git * push …' to cover them).
+    [InlineData("git -C sub push origin")]
+    [InlineData("git -c core.pager=cat --no-pager log")]
+    [InlineData("GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0=x git status")]
+    public void GitGlobalOptionsWithoutAliasesStayAllowed(string command) =>
+        Assert.Empty(Analyze(command, new()).Opaque);
+
+    [Fact]
+    public void InteractiveShellAliasDefinitionIsOpaque()
+    {
+        // An interactive shell (-i) expands aliases, so an alias defined and used in its code can
+        // rewrite a later command's name and cannot be checked.
+        Assert.Contains(Analyze("bash -ic $'alias g=\"git push\"\\ng'").Opaque,
+            opaque => opaque.Construct == "alias expansion enabled");
+        // A non-interactive alias definition does not expand and stays allowed.
+        Assert.DoesNotContain(Analyze("alias g='git push'; g").Opaque,
+            opaque => opaque.Construct == "alias expansion enabled");
+    }
 
     [Fact]
     public void ExtractsEveryCommandAcrossListsPipesAndSubstitutions()

@@ -96,6 +96,23 @@ public sealed class MemoryIndexBackfillPostgreSqlTests
             await SweepAsync();
             Assert.Equal(3, await QueuedAsync());
             Assert.False(await HiddenQueuedAsync());
+
+            // The request timeout is part of the attempt identity only: changing it rebuilds no
+            // vector, so it starts no sweep, but it re-arms quarantined jobs once.
+            await ExecuteAsync("""
+                UPDATE memory_index_jobs SET quarantined_at=clock_timestamp(), failure_kind='permanent',
+                    failure_code='attempts_exhausted', last_error='quarantined for the test'
+                WHERE source_message_id=ANY(@visible);
+                UPDATE providers p SET request_timeout_seconds=p.request_timeout_seconds + 1
+                FROM provider_defaults d WHERE d.owner_user_id=@owner AND p.id=d.default_embedding_provider_id;
+                """);
+            Assert.Equal(0, await store.EnqueueBackfillAsync(token));
+            await using (var quarantined = new NpgsqlCommand(
+                "SELECT count(*)::integer FROM memory_index_jobs WHERE source_message_id=ANY(@ids) AND quarantined_at IS NULL", connection))
+            {
+                quarantined.Parameters.AddWithValue("ids", visible);
+                Assert.Equal(3, (int)(await quarantined.ExecuteScalarAsync(token))!);
+            }
         }
         finally
         {

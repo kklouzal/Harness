@@ -1,0 +1,52 @@
+# Agent commands run in the server Pod's network namespace, so the Pod's egress is theirs
+# too. The web proxy adds the server's API key to every request it forwards, so nothing in
+# this Pod may connect to it: not to the web Pods, not to the ingress controller in front of
+# them, and not through either Service's LoadBalancer address or NodePort
+# (docs/architecture.md#trust-boundaries). This is a deny-only policy: enableDefaultDeny is
+# off, so every other connection the server or a command makes is unaffected.
+#
+# Cilium (kube-proxy replacement, per-packet load balancing) translates a Service address
+# to the chosen backend Pod before it applies egress policy, so the endpoint rule covers
+# ClusterIP and LoadBalancer connections. The CIDR rule covers the two LoadBalancer
+# addresses should a connection reach them untranslated, and the node rule covers NodePorts
+# on other nodes, which this Pod's datapath does not translate.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: harness-server-egress
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+spec:
+  description: Keep the server Pod (and the agent commands that share its network) away from the Harness web proxy.
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: harness
+      app.kubernetes.io/component: server
+  enableDefaultDeny:
+    egress: false
+    ingress: false
+  egressDeny:
+    - toEndpoints:
+        - matchLabels:
+            app.kubernetes.io/name: harness
+            app.kubernetes.io/component: web
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: ingress-nginx
+            app.kubernetes.io/name: ingress-nginx
+            app.kubernetes.io/component: controller
+    # harness-web-lan and the ingress-nginx controller's LoadBalancer addresses.
+    - toCIDR:
+        - 172.16.8.17/32
+        - 172.16.8.18/32
+    # The Kubernetes NodePort range on every node; the server uses no NodePort.
+    - toEntities:
+        - host
+        - remote-node
+      toPorts:
+        - ports:
+            - port: "30000"
+              endPort: 32767
+              protocol: TCP

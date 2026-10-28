@@ -17,8 +17,10 @@ internal sealed class EmbeddingSpaceGuard
 {
     internal const double SameSpaceMinimumSimilarity = 0.95;
     internal const int SampleCount = 3;
-    // Small retained inputs stay inside one native window, so the fresh first vector
-    // is directly comparable with the stored first vector.
+    // A sample is compared only when both its stored and its fresh embedding are a
+    // single window over the whole input: then both vectors cover exactly the same
+    // tokens whatever the server's context size was or is (a small-context model can
+    // split even a short input). The byte bound only limits verification cost.
     internal const int MaxSampleBytes = 4096;
     internal const string ProbeInput = "Harness embedding space probe.";
     internal static readonly TimeSpan VerificationInterval = TimeSpan.FromMinutes(10);
@@ -129,7 +131,8 @@ internal sealed class EmbeddingSpaceGuard
                 operation.CancelAfter(provider.RequestTimeout);
                 var vectors = await capability!.EmbedChunksAsync(provider, content, configured, operation.Token);
                 if (vectors.Count < 1) throw new ProviderProtocolException("Embedding chunk count was invalid.");
-                if (sourceId != Guid.Empty) fresh.Add((sourceId, vectors[0]));
+                // A fresh split covers only part of the stored whole-input vector.
+                if (sourceId != Guid.Empty && vectors.Count == 1) fresh.Add((sourceId, vectors[0]));
             }
         }
         catch (EmbeddingDimensionMismatchException mismatch)
@@ -222,6 +225,8 @@ internal sealed class EmbeddingSpaceGuard
             FROM agent_memories am
             WHERE am.owner_user_id=@owner AND am.embedding_provider_fingerprint=@fingerprint
               AND am.embedding_dimensions=@dimensions AND octet_length(am.content)<=@max_bytes
+              AND NOT EXISTS (SELECT 1 FROM agent_memory_embedding_chunks chunk
+                              WHERE chunk.source_message_id=am.source_message_id)
             ORDER BY am.embedded_at DESC, am.source_message_id
             LIMIT @limit;
             """;

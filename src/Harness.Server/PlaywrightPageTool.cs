@@ -786,6 +786,18 @@ internal static partial class PlaywrightPageTool
         action is "snapshot" or "screenshot" or "pdf" or "state_save" or "request"
             or "evaluate" or "video_start";
 
+    /// <summary>
+    /// The workspace files an action names, for path deny rules: upload/drop files and a loaded
+    /// state are read (their bytes reach the page or the browser context), output paths are written.
+    /// </summary>
+    internal static IEnumerable<ToolPathAccess> PolicyPaths(Arguments arguments)
+    {
+        foreach (var path in arguments.Paths ?? []) yield return new(path, PathAccess.Read);
+        if (arguments.Path is not { } single) yield break;
+        if (arguments.Action == "state_load") yield return new(single, PathAccess.Read);
+        else if (IsOutputPathAction(arguments.Action)) yield return new(single, PathAccess.Write);
+    }
+
     internal static string SessionLabel(Arguments arguments) => arguments.Session ?? "default";
 
     internal static object ToProviderPayload(PlaywrightPageResult result, string? argumentCorrection = null)

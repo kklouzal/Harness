@@ -21,8 +21,6 @@ internal sealed class McpPromptCatalog(McpStore store, McpConnectionManager conn
     internal async Task<(IReadOnlyList<CommandTemplate> Prompts, IReadOnlyList<CommandDiagnostic> Diagnostics)> LoadAsync(
         CommandRoute route, CancellationToken token)
     {
-        // A delegated transcript runs no turn commands; its parent's selection is not its own to use.
-        if (route.IsSubagentChild) return ([], []);
         var prompts = new List<CommandTemplate>();
         var diagnostics = new List<CommandDiagnostic>();
         foreach (var (prompt, completions) in await store.ListConversationPromptsAsync(route.OwnerUserId, route.ConversationId, token))

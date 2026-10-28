@@ -312,6 +312,24 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(ProjectAnalysisOutcome.NotApplicable, await diagnostics.Executor.AnalyzeAsync(conversation, true, token));
             Assert.Equal(calls, diagnostics.Checks.Calls.Count);
             Assert.Null(await diagnostics.Store.LoadSummaryAsync(conversation, token));
+
+            // A turn of a project without an applicable pack queues no analysis (its frame read is the only work);
+            // once the project selects packs again the next turn queues the first analysis.
+            diagnostics.Scheduler.Forget(conversation);
+            Assert.Null(await diagnostics.Service.FrameAsync(conversation, null, token));
+            Assert.Equal(ProjectAnalysisActivity.Idle, diagnostics.Scheduler.Activity(conversation));
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var all = new NpgsqlCommand("UPDATE projects SET language_packs = NULL WHERE id = @p", connection);
+                all.Parameters.AddWithValue("p", rig.ProjectId);
+                await all.ExecuteNonQueryAsync(token);
+            }
+            Assert.Null(await diagnostics.Service.FrameAsync(conversation, null, token));
+            Assert.Equal(ProjectAnalysisActivity.Queued, diagnostics.Scheduler.Activity(conversation));
+            var stranger = Guid.NewGuid(); // No branch record: nothing queued.
+            Assert.Null(await diagnostics.Service.FrameAsync(stranger, null, token));
+            Assert.Equal(ProjectAnalysisActivity.Idle, diagnostics.Scheduler.Activity(stranger));
         }
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
     }

@@ -87,9 +87,10 @@ node scripts/generate-playwright-owner-protocol.mjs --check
 node scripts/test-fetch-pinned-archive.mjs
 node scripts/test-upload-proxy.mjs
 node scripts/test-web-compression.mjs
+node scripts/test-web-proxy-key.mjs
 (cd web && npm ci && npm test && npm run build)
 (cd src/Harness.CloakAdapter && npm ci && npm test)
-docker compose config --quiet
+HARNESS_PROXY_KEY=$(openssl rand -hex 32) docker compose config --quiet
 git diff --check
 ```
 
@@ -100,6 +101,13 @@ The upload-proxy check requires an existing `nginx` executable (or
 temporary configuration. It verifies the checked-in proxy's exact multipart body
 bound, including chunked overflow; it does not upload to production or certify
 attachment persistence. Missing NGINX is a failed prerequisite, not a passing test.
+
+`scripts/test-web-proxy-key.mjs` uses the same isolated NGINX fixture to verify the
+[proxy key](architecture.md#trust-boundaries): the entrypoint script renders only a valid key, every
+proxied `/api` request reaches the upstream with exactly that key whatever copies the client sent,
+and NGINX does not start without the rendered file. The upload and compression checks render a
+fixture key with the same script. Compose validation needs `HARNESS_PROXY_KEY` set, because the
+stack refuses to start without it.
 
 `scripts/test-web-compression.mjs` uses the same isolated NGINX fixture to verify the web proxy's
 compression contract: build-time precompressed hashed assets (`gzip_static`), gzip for proxied API

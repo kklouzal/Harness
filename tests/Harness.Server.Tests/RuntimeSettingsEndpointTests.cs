@@ -377,7 +377,7 @@ public sealed class RuntimeSettingsEndpointTests
         MemoryRuntimeSettingsStore store,
         MetadataHandler? handler = null,
         ProviderConfig? provider = null,
-        string goalMode = "disabled") : WebApplicationFactory<Program>
+        string goalMode = "disabled") : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {

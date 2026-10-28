@@ -591,6 +591,23 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.False(Directory.Exists(worktree.ServerPath));
         Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
 
+        // Everything that needs the worktree is then a conflict (docs/api.md), not a server error.
+        var checkpoint = (await harness.Store.ListCheckpointsAsync(conversation, 1, null, Token))[0].Id;
+        foreach (var refused in new[]
+                 {
+                     await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/terminals", new { }, Token),
+                     await harness.Client.GetAsync($"/api/conversations/{conversation}/diff", Token),
+                     await harness.Client.GetAsync($"/api/conversations/{conversation}/checkpoints/{checkpoint}/diff", Token),
+                     await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/rewind",
+                         new { checkpointId = checkpoint, scope = "files" }, Token),
+                     await harness.Client.PostAsync($"/api/conversations/{conversation}/rewind/redo", null, Token)
+                 })
+            using (refused)
+            {
+                Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+                Assert.Contains("worktree was removed", (await Json(refused)).GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+
         async Task ExecuteAsync(string sql)
         {
             await using var connection = new NpgsqlConnection(harness.ConnectionString);
@@ -598,6 +615,95 @@ public sealed class CodingProjectsPostgreSqlTests
             await using var command = new NpgsqlCommand(sql, connection);
             command.Parameters.AddWithValue("conversation", conversation);
             await command.ExecuteNonQueryAsync(Token);
+        }
+    }
+
+    // The archive ref is written before the worktree or the branch is removed: a failed write keeps
+    // both (the task fails and is retried), and the retry archives and removes them.
+    [PostgreSqlFact]
+    public async Task AFailedArchiveWriteKeepsTheBranchAndWorktreeForTheRetry()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-archive-failure");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, conversation) = await ProjectWithConversationAsync(harness, agent);
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        var worktree = harness.Service.Worktree(branch);
+        var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
+        var projectRoot = ExecRootDescriptor.Project(agent, project);
+        var now = harness.Clock.GetUtcNow().UtcDateTime;
+        using (var delete = await harness.Client.DeleteAsync($"/api/conversations/{conversation}", Token))
+            Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
+
+        var runtime = (ManagedGitRuntime)harness.Factory.Services.GetRequiredService<IExecRuntime>();
+        var archive = GitEngine.ArchiveRef(conversation);
+        runtime.Intercept = arguments => arguments is ["update-ref", var reference, ..] && reference == archive
+            ? new GitRunResult("failed", 128, [], "fatal: cannot lock ref"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
+            : null;
+        var failure = await Assert.ThrowsAsync<GitOperationException>(() => maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.Contains("archive the branch", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(branch.BaseCommit, await harness.Service.Engine.ResolveAsync(projectRoot, $"refs/heads/{branch.BranchName}", Token));
+        Assert.Null(await harness.Service.Engine.ResolveAsync(projectRoot, archive, Token));
+        Assert.True(Directory.Exists(worktree.ServerPath));
+        Assert.NotEqual("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
+
+        // A failed branch deletion keeps the worktree state for the retry, which completes it.
+        runtime.Intercept = arguments => arguments is ["update-ref", "-d", ..]
+            ? new GitRunResult("failed", 128, [], "fatal: cannot lock ref"u8.ToArray(), false, false, 1, ProcessSettlementConfirmed: true)
+            : null;
+        await Assert.ThrowsAsync<GitOperationException>(() => maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.Equal(branch.BaseCommit, await harness.Service.Engine.ResolveAsync(projectRoot, archive, Token));
+        Assert.NotEqual("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
+
+        runtime.Intercept = null;
+        Assert.Equal(1, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.Equal(branch.BaseCommit, await harness.Service.Engine.ResolveAsync(projectRoot, archive, Token));
+        Assert.Null(await harness.Service.Engine.ResolveAsync(projectRoot, $"refs/heads/{branch.BranchName}", Token));
+        Assert.False(Directory.Exists(worktree.ServerPath));
+        Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
+    }
+
+    // Project-check scratch that cannot be removed (a check still writing it) is left to the sidecar's
+    // prune and never fails the reconcile pass for the other branches.
+    [PostgreSqlFact]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public async Task AProjectCheckScratchThatCannotBeRemovedDoesNotFailReconcile()
+    {
+        SkipWithoutGit();
+        Assert.SkipWhen(Environment.UserName == "root", "Directory permissions do not confine root.");
+        await using var harness = await StartAsync("coding-scratch-failure");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, _) = await ProjectWithConversationAsync(harness, agent);
+        using (var second = await harness.Client.PostAsJsonAsync($"/api/projects/{project}/conversations", new { title = "Second" }, Token))
+            Assert.Equal(HttpStatusCode.Created, second.StatusCode);
+        var conversations = (await harness.Store.ListBranchesAsync(project, includeRetired: false, Token)).Select(b => b.ConversationId).ToArray();
+        Assert.Equal(2, conversations.Length);
+        var checkCaches = Path.Combine(harness.Service.ProjectPath(project), ExecutionRootLayout.CachesDirectory,
+            LanguageProjectCheckRunner.CacheDirectory);
+        // Every conversation's scratch holds a file in a directory its owner cannot modify.
+        var locked = conversations.Select(id => Path.Combine(checkCaches, id.ToString("D"), "rust.clippy")).ToArray();
+        foreach (var directory in locked)
+        {
+            Directory.CreateDirectory(directory);
+            await File.WriteAllTextAsync(Path.Combine(directory, "lock"), "", Token);
+            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+        }
+        try
+        {
+            foreach (var conversation in conversations)
+                using (var delete = await harness.Client.DeleteAsync($"/api/conversations/{conversation}", Token))
+                    Assert.Equal(HttpStatusCode.NoContent, delete.StatusCode);
+            var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
+            Assert.Equal(2, await maintenance.ReconcileAsync(project, ExecRootDescriptor.Project(agent, project),
+                harness.Clock.GetUtcNow().UtcDateTime, Token));
+            foreach (var conversation in conversations)
+                Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
+            Assert.All(locked, directory => Assert.True(Directory.Exists(directory)));
+        }
+        finally
+        {
+            foreach (var directory in locked)
+                if (Directory.Exists(directory)) File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
     }
 
@@ -1347,7 +1453,7 @@ public sealed class CodingProjectsPostgreSqlTests
             await due.ExecuteNonQueryAsync(Token);
         }
         var ran = 0;
-        while (ran < 50 && await maintenance.RunOneAsync(Token)) ran++;
+        while (ran < 50 && await maintenance.RunOneAsync(Token, project)) ran++;
         Assert.True(ran >= 5);
         using var storage = await harness.Client.GetAsync($"/api/projects/{project}/storage", Token);
         var body = await Json(storage);

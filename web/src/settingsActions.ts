@@ -303,7 +303,10 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
           ? (value as { connectionStatus?: unknown }).connectionStatus : null
         setProviderDiscoveryConnectionStatus(status === 'reachable' || status === 'unavailable' ? status : null)
         const model = catalog.models.find((item) => item.isDefault === true) ?? catalog.models[0]
-        if (model) setProviderForm((current) => providerDiscoverySourceMatches(request.source, current) ? { ...current, model: model.id } : current)
+        // A listed model the draft already names stays selected; the catalog
+        // default replaces only a model the provider does not offer.
+        if (model) setProviderForm((current) => !providerDiscoverySourceMatches(request.source, current) ? current
+          : catalog.models.some((item) => item.id === current.model) ? current : { ...current, model: model.id })
         else setProviderError(catalog.error ?? 'Provider returned no selectable models.')
       })
       .catch((error: unknown) => {
@@ -481,6 +484,9 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   settingsWritePendingRef: Ref<boolean>
   /** User edits advance independently from HTTP read/write generations. */
   settingsDraftGenerationRef: Ref<number>
+  /** The draft generation the fields were last filled from the server at; a
+   * different current generation means the fields hold unsaved edits. */
+  settingsDraftPopulatedGenerationRef: Ref<number>
   setRuntimeSettings: Setter<RuntimeSettings | null>
   setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
   /** Why the effective goal-ledger status is unknown (shown with the form). */
@@ -516,7 +522,8 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsGoalLedgerMaxTokens,
     settingsGoalLedgerMode, settingsGoalLedgerEnableThinking, settingsCompactionEnableThinking,
     settingsGoalLedgerPromptCaching, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
-    settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef, setRuntimeSettings,
+    settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef,
+    settingsDraftPopulatedGenerationRef, setRuntimeSettings,
     setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
@@ -542,6 +549,14 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       setGoalLedgerDeployment(ledgerResult.status === 'fulfilled' ? ledgerResult.value : null)
       setGoalLedgerDeploymentError(ledgerResult.status === 'fulfilled' ? null : ledgerResult.reason instanceof Error
         ? ledgerResult.reason.message : 'Goal-ledger status is unavailable.')
+      // Reopening Settings reloads it. Unsaved edits survive while the saved
+      // revision they were made against is still current; a newer revision
+      // replaces them, as a save would be refused with a conflict anyway.
+      const draftGeneration = settingsDraftGenerationRef.current
+      const unsavedEdits = draftGeneration !== settingsDraftPopulatedGenerationRef.current
+      if (unsavedEdits && runtimeSettings?.revision === loaded.revision) return
+      if (unsavedEdits) setSettingsStatus('Runtime settings were changed elsewhere since your unsaved edits; the current saved values are shown.')
+      settingsDraftPopulatedGenerationRef.current = draftGeneration
       setSettingsTokens(String(loaded.reservedCompletionTokens))
       setSettingsForegroundExecSeconds(String(loaded.foregroundExecTimeoutSeconds))
       setSettingsBackgroundExecSeconds(String(loaded.backgroundExecTimeoutSeconds))
@@ -606,6 +621,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       acknowledgeContextControlChange()
       setRuntimeSettings(saved)
       if (settingsDraftGenerationRef.current === draftGeneration) {
+        settingsDraftPopulatedGenerationRef.current = draftGeneration
         setSettingsTokens(String(saved.reservedCompletionTokens))
         setSettingsForegroundExecSeconds(String(saved.foregroundExecTimeoutSeconds))
         setSettingsBackgroundExecSeconds(String(saved.backgroundExecTimeoutSeconds))

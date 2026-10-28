@@ -415,7 +415,11 @@ and native video input is unsupported. Missing model metadata retains
 transport capability without claiming a model capability, while malformed or unavailable
 catalog metadata remains an explicit failure.
 
-Continuation fingerprints include the relevant account, model, instructions, tool definitions and configuration. Durable account identity permits continuation across normal restarts; unidentifiable credential scope stays conservative. A failed/cancelled turn invalidates its continuation without necessarily killing a healthy shared transport. Logout, process exit or actual transport corruption has separate lifecycle handling.
+Continuation fingerprints include the relevant account, model, instructions, tool definitions and configuration. Durable account identity permits continuation across normal restarts; unidentifiable credential scope stays conservative. A failed/cancelled turn invalidates its continuation without necessarily killing a healthy shared transport. Logout, process exit or actual transport corruption has separate lifecycle handling: a connection whose transport failed is retired once its leases drain and replaced on the next acquisition, never leased again.
+
+Every native server request is answered. A request goes to the turn that owns its thread; one that no turn owns (unscoped, or for a finished turn), one still queued when its turn stops, and one a turn took but could not finish are answered with a JSON-RPC error (`-32600`, not executed), so native never waits on an abandoned request. More than 64 refusals waiting for stdin fail the connection. Logout arrives as an `account/updated` notification through a bounded observer queue; after any dropped observer message, the next authenticated acquisition reads the account again instead of trusting its cached state.
+
+Billed usage follows the growth of the thread's cumulative token total, so a repeated `thread/tokenUsage/updated` adds nothing. Usage the native provider reported before a turn failed, timed out or was cancelled is recorded for the run (Claude Code reports it in its failed `result` frame).
 
 Provider inactivity timeout pauses while Core owns a tool callback; caller cancellation still applies. Do not use this to infer an unlimited wall-clock runtime, guaranteed external cancellation, or exactly-once effects. Explicit `context_compact` uses the existing acknowledged checkpoint; ordinary skill/goal changes do not request a new thread or interrupt loop.
 
@@ -590,13 +594,19 @@ account has model entitlement. Native failures remain visible.
 
 Harness advertises only the selected Harness tool schemas through an SDK MCP server,
 including a run's selected [MCP tools](mcp.md#native-providers) (as `mcp__harness__<server>__<tool>`; Claude Code's
-own MCP client stays disabled, so remote servers are reached only through Harness). Native builtin tools, local hooks/plugins/skills, automatic memory and project
+own MCP client stays disabled, so remote servers are reached only through Harness). Descriptions reach the model whole up to
+Harness's 10,000-character bound: the CLI would otherwise cut SDK-server tool descriptions at 4,096 characters, so the
+process starts with `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=10000`. Native builtin tools, local hooks/plugins/skills, automatic memory and project
 instruction discovery are disabled. Inputs are marked client-composed so native
 slash-command and file-mention expansion cannot reinterpret Harness messages. Tool
 calls preserve the native tool-use ID and execute through Harness's authorized
 callback, including supported image results. Native session UUIDs provide continuation;
 failed or cancelled turns cannot publish successful continuation. Native error results
-must pass both result subtype and `is_error` validation.
+must pass both result subtype and `is_error` validation; their reported usage is still
+recorded. A context checkpoint sends its interrupt once. Tool-result echoes (`user`
+frames under `--verbose`) are not retained and do not count against the native stream
+bound, which covers only the frames a turn consumes. Concurrent account checks (one per
+run) share the native status read in flight instead of queueing a read each.
 
 Claude Code handles chat runs, including Harness subagent chat scheduled in the
 background. These scheduler lanes use the same native request interface; they do

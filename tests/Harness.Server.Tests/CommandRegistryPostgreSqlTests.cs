@@ -169,6 +169,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
             WriteTemplate(root, conversation.AgentId, ".harness/commands", "switch.md", "---\nmodel: test-model\n---\nUse $ARGUMENTS");
             WriteTemplate(root, conversation.AgentId, ".harness/commands", "unknown-model.md", "---\nmodel: invented\n---\nx");
             WriteTemplate(root, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore $ARGUMENTS");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "aside-shell.md",
+                "---\nsubagent: true\n---\nExplore !`echo ran > aside-shell.txt`");
 
             var status = await JsonAsync(await CommandAsync(client, conversation.Id, "status"), HttpStatusCode.OK);
             Assert.Equal(("status", "reply", "command_status", "info"),
@@ -215,6 +217,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("conversation_busy", (await JsonAsync(await CommandAsync(client, conversation.Id, "deploy", "prod"),
                 HttpStatusCode.Conflict)).GetProperty("code").GetString());
             Assert.False(File.Exists(Path.Combine(workspace, "runs.txt")));
+            // Also not for a separate-conversation template: its commands run in this conversation's root.
+            Assert.Equal("conversation_busy", (await JsonAsync(await CommandAsync(client, conversation.Id, "aside-shell"),
+                HttpStatusCode.Conflict)).GetProperty("code").GetString());
+            Assert.False(File.Exists(Path.Combine(workspace, "aside-shell.txt")));
             await CompleteRunAsync(connectionString, initRun, owner.Id, conversation.Id, "Wrote AGENTS.md");
 
             var deploy = await JsonAsync(await CommandAsync(client, conversation.Id, "deploy", "prod 'blue green' extra", "deploy-1"),
@@ -265,6 +271,155 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var stop = await JsonAsync(await CommandAsync(client, asideConversation.GetProperty("id").GetGuid(), "cancel"), HttpStatusCode.OK);
             Assert.Equal(("command_run_cancelled", "success"),
                 (stop.GetProperty("disposition").GetString(), stop.GetProperty("tone").GetString()));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task SubagentChildTranscriptsNeitherListNorRunTemplates()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"child-commands-{Guid.NewGuid():N}", "Child Commands"));
+        var root = Directory.CreateTempSubdirectory("harness-child-commands-").FullName;
+        try
+        {
+            await using var factory = CommandFactory(connectionString, owner, root);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var workspace = Path.Combine(root, conversation.AgentId.ToString("D"));
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "mark.md", "Mark !`echo ran > child-marker.txt`");
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "elsewhere.md",
+                "---\nsubagent: true\n---\nExplore $ARGUMENTS");
+            await JsonAsync(await client.PostAsJsonAsync("/api/command-templates",
+                new { name = "owned", content = "Global $ARGUMENTS" }), HttpStatusCode.Created);
+
+            var child = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
+                    SELECT @child,owner_user_id,agent_id,'Delegated child',provider_id,selected_model
+                    FROM conversations WHERE id=@conversation;
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at)
+                    VALUES(@parent,@owner,@conversation,'running',clock_timestamp());
+                    INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                        provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,command,status)
+                    VALUES(@tool,@owner,@agent,@conversation,@parent,1,1,'delegate',gen_random_uuid(),
+                        'subagent_create','{}','subagent_create','pending');
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at)
+                    VALUES(@task,@owner,@child,'running',clock_timestamp());
+                    INSERT INTO subagent_tasks(id,owner_user_id,parent_conversation_id,parent_run_id,
+                        parent_execution_scope_id,child_conversation_id,creation_tool_id,title)
+                    SELECT @task,@owner,@conversation,@parent,execution_scope_id,@child,@tool,'Child task'
+                    FROM runs WHERE id=@parent;
+                    UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id IN (@parent,@task);
+                    """, connection);
+                command.Parameters.AddWithValue("child", child);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("agent", conversation.AgentId);
+                command.Parameters.AddWithValue("parent", Guid.NewGuid());
+                command.Parameters.AddWithValue("tool", Guid.NewGuid());
+                command.Parameters.AddWithValue("task", Guid.NewGuid());
+                await command.ExecuteNonQueryAsync();
+            }
+
+            static string[] Names(JsonElement listing) => listing.GetProperty("commands").EnumerateArray()
+                .Select(command => command.GetProperty("name").GetString()!).ToArray();
+            var parentNames = Names(await JsonAsync(await client.GetAsync($"/api/commands?conversation_id={conversation.Id}"),
+                HttpStatusCode.OK));
+            Assert.Contains("mark", parentNames);
+            Assert.Contains("owned", parentNames);
+
+            // docs/commands.md: in a delegated transcript only /stop, /status and /help.
+            var childListing = await JsonAsync(await client.GetAsync($"/api/commands?conversation_id={child}"), HttpStatusCode.OK);
+            Assert.Equal(["stop", "status", "help"], Names(childListing));
+            Assert.Empty(childListing.GetProperty("diagnostics").EnumerateArray());
+            var help = (await JsonAsync(await CommandAsync(client, child, "help"), HttpStatusCode.OK)).GetProperty("message").GetString()!;
+            Assert.Equal(4, help.Split('\n').Length);
+            foreach (var name in new[] { "mark", "elsewhere", "owned" })
+                Assert.Equal("unknown_command", (await JsonAsync(await CommandAsync(client, child, name, "x", $"child-{name}"),
+                    HttpStatusCode.NotFound)).GetProperty("code").GetString());
+            Assert.Equal("command_unavailable", (await JsonAsync(await CommandAsync(client, child, "mcp"),
+                HttpStatusCode.Conflict)).GetProperty("code").GetString());
+            Assert.False(File.Exists(Path.Combine(workspace, "child-marker.txt")));
+            Assert.Equal(0L, await ScalarAsync<long>(connectionString,
+                "SELECT count(*) FROM conversations WHERE owner_user_id=@id AND title LIKE '/elsewhere%'", owner.Id));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ConcurrentSeparateConversationRetriesReturnTheAdmittedTurn()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"separate-race-{Guid.NewGuid():N}", "Separate Race"));
+        var root = Directory.CreateTempSubdirectory("harness-separate-race-").FullName;
+        try
+        {
+            await using var factory = CommandFactory(connectionString, owner, root);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            WriteTemplate(root, conversation.AgentId, ".harness/commands", "aside.md", "---\nsubagent: true\n---\nExplore $ARGUMENTS");
+            const string requestId = "aside-race";
+            var created = CommandConversationIds.For(conversation.Id, requestId);
+            var content = "[Harness command /aside · .harness/commands/aside.md]\nExplore the logs";
+
+            // The first request's transaction: its conversation and turn are written but not yet committed
+            // when the second request (same requestId) finds no replay and inserts the same conversation.
+            await using var first = new NpgsqlConnection(connectionString);
+            await first.OpenAsync();
+            await using var transaction = await first.BeginTransactionAsync();
+            await using (var insert = new NpgsqlCommand("""
+                INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id, selected_model, reasoning_effort)
+                SELECT @id, owner_user_id, agent_id, '/aside the logs', provider_id, selected_model, reasoning_effort
+                FROM conversations WHERE id=@source;
+                """, first, transaction))
+            {
+                insert.Parameters.AddWithValue("id", created);
+                insert.Parameters.AddWithValue("source", conversation.Id);
+                Assert.Equal(1, await insert.ExecuteNonQueryAsync());
+            }
+            var admitted = await factory.Services.GetRequiredService<ConversationTurnAdmissionService>()
+                .AdmitInTransactionAsync(first, transaction, owner.Id, created, content, requestId, [], CancellationToken.None);
+            Assert.Equal(ConversationTurnAdmissionStatus.Admitted, admitted.Status);
+
+            var second = CommandAsync(client, conversation.Id, "aside", "the logs", requestId);
+            var waiting = false;
+            await using (var observer = new NpgsqlConnection(connectionString))
+            {
+                await observer.OpenAsync();
+                await using var blocked = new NpgsqlCommand("""
+                    SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                        WHERE datname=current_database() AND wait_event_type='Lock'
+                          AND query LIKE '%INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id%')
+                    """, observer);
+                for (var attempt = 0; attempt < 600 && !waiting && !second.IsCompleted; attempt++)
+                {
+                    waiting = (bool)(await blocked.ExecuteScalarAsync())!;
+                    if (!waiting) await Task.Delay(50);
+                }
+            }
+            Assert.True(waiting, "The second request did not reach the conversation insert.");
+            await transaction.CommitAsync();
+
+            var replayed = await JsonAsync(await second, HttpStatusCode.Accepted);
+            Assert.Equal((created, admitted.RunId!.Value),
+                (replayed.GetProperty("conversation").GetProperty("id").GetGuid(),
+                 replayed.GetProperty("turn").GetProperty("run").GetProperty("id").GetGuid()));
+            Assert.Equal(1L, await ScalarAsync<long>(connectionString,
+                "SELECT count(*) FROM runs WHERE conversation_id=@id", created));
         }
         finally
         {

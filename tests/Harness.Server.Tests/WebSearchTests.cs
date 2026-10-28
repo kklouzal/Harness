@@ -177,13 +177,13 @@ public sealed class WebSearchTests
         response.Headers.TryAddWithoutValidation("X-RateLimit-Remaining", "0, 0");
         response.Headers.TryAddWithoutValidation("X-RateLimit-Reset", "1, 1419704");
         response.Headers.TryAddWithoutValidation("X-RateLimit-Policy", "1;w=1, 15000;w=2592000");
-        Assert.Equal(now.AddSeconds(1419704), BraveSearchClient.Rates(response, now).BlockedUntil);
+        Assert.Equal(TimeSpan.FromSeconds(1419704), BraveSearchClient.Rates(response, now).BlockedFor);
         using var unlimited = new HttpResponseMessage(HttpStatusCode.OK);
         unlimited.Headers.TryAddWithoutValidation("X-RateLimit-Limit", "10, 0");
         unlimited.Headers.TryAddWithoutValidation("X-RateLimit-Remaining", "5, 0");
         unlimited.Headers.TryAddWithoutValidation("X-RateLimit-Reset", "1, 2592000");
         unlimited.Headers.TryAddWithoutValidation("X-RateLimit-Policy", "10;w=1, 0;w=2592000");
-        Assert.Null(BraveSearchClient.Rates(unlimited, now).BlockedUntil);
+        Assert.Null(BraveSearchClient.Rates(unlimited, now).BlockedFor);
         Assert.Equal(.1, BraveSearchClient.Rates(unlimited, now).MinimumIntervalSeconds);
     }
 }

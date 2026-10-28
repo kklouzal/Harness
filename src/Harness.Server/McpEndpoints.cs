@@ -60,7 +60,7 @@ internal static class McpEndpoints
             McpConnectionManager connections, McpServerViews views, CancellationToken token) => await HandleAsync(context, async () =>
             {
                 var config = await RevisionAsync(context, store, identity.User.Id, id, token);
-                try { await connections.TestAsync(config, token); }
+                try { await connections.ReconnectAsync(config, token); }
                 catch (McpException failure) when (failure.Code is not ("server_not_found" or "revision_conflict")) { }
                 return await ConnectionResultAsync(store, views, identity.User.Id, id, token);
             }));
@@ -657,14 +657,16 @@ internal static class McpEndpoints
 
 /// <summary>
 /// Builds API server views for one request: the OAuth callback is resolved once per request (it may
-/// read the managed HTTPS hostname).
+/// read the managed HTTPS hostname). Sign-in is also unavailable while the credential key cannot be
+/// used, since its tokens could not be stored: the view then carries no callback and that reason.
 /// </summary>
-internal sealed class McpServerViews(McpConnectionManager connections, McpOAuthService oauth, McpOAuthSettings settings)
+internal sealed class McpServerViews(McpConnectionManager connections, McpOAuthService oauth, McpOAuthSettings settings, McpStore store)
 {
     internal sealed class Request(McpConnectionManager connections, McpOAuthService oauth, (Uri? Redirect, string? Unavailable) redirect)
     {
         internal object Server(McpServerRow row) => McpEndpoints.ServerJson(row, connections, oauth, redirect);
     }
 
-    internal async Task<Request> ForRequestAsync(CancellationToken token) => new(connections, oauth, await settings.RedirectAsync(token));
+    internal async Task<Request> ForRequestAsync(CancellationToken token) => new(connections, oauth,
+        store.CredentialStorageUnavailable() is { } storage ? (null, storage) : await settings.RedirectAsync(token));
 }

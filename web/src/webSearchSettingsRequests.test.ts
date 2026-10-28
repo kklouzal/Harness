@@ -105,3 +105,12 @@ test('a successful test receipt must belong to the exact saved revision but need
   assert.equal(f.state.data.settings.enabled, false)
   assert.equal(f.state.data.availability.state, 'available')
 })
+test('a draft refused before sending reports only its own problem and keeps the typed key', async () => {
+  const f = fixture(); f.state.apiKey = 'bad key'
+  await f.render().perform('save')
+  assert.equal(f.calls.length, 0)
+  assert.equal(f.state.error, 'API keys must be printable ASCII without whitespace, up to 4,096 characters.')
+  assert.equal(f.state.apiKey, 'bad key')
+  assert.equal(f.state.busy, false)
+  assert.equal(f.refs.synchronousBusy.current, false)
+})

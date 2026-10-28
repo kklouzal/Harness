@@ -53,12 +53,19 @@ internal static partial class ChannelManagementEndpoints
         CancellationToken cancellationToken)
     {
         PreventCaching(httpContext);
+        // Polled by the Channels page. Settled events and deliveries are kept, so every count
+        // visits only its partial index's rows (the *_attention / *_failed / work indexes),
+        // never the account's history.
         const string sql = """
             SELECT a.id,
                    COALESCE(r.status, 'stopped'), r.bot_id, r.bot_display_name,
                    r.last_error, r.connected_at, r.updated_at,
-                   count(i.id) FILTER (WHERE i.status IN ('received','processing'))::integer,
-                   count(i.id) FILTER (WHERE i.status='failed')::integer,
+                   (SELECT count(*)::integer FROM channel_inbound_events i
+                    WHERE i.owner_user_id=a.owner_user_id AND i.account_id=a.id
+                      AND i.status IN ('received','processing')),
+                   (SELECT count(*)::integer FROM channel_inbound_events i
+                    WHERE i.owner_user_id=a.owner_user_id AND i.account_id=a.id
+                      AND i.status='failed'),
                    (SELECT count(*)::integer FROM channel_outbox o
                     WHERE o.account_id=a.id AND o.owner_user_id=a.owner_user_id
                       AND o.status IN ('queued','sending')),
@@ -77,11 +84,7 @@ internal static partial class ChannelManagementEndpoints
             FROM channel_accounts a
             LEFT JOIN channel_account_runtime r
               ON r.account_id=a.id AND r.owner_user_id=a.owner_user_id
-            LEFT JOIN channel_inbound_events i
-              ON i.account_id=a.id AND i.owner_user_id=a.owner_user_id
-            WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
-            GROUP BY a.id, r.status, r.bot_id, r.bot_display_name,
-                     r.last_error, r.connected_at, r.updated_at;
+            WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id;
             """;
         await using var connection = await OpenAsync(configuration, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);

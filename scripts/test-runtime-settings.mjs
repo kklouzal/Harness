@@ -15,6 +15,10 @@ const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modul
 const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-runtime-settings-'))
 let server, browser
 const checks = [], failures = []
+const assertEventually = async (predicate, timeout = 10_000) => {
+  const deadline = Date.now() + timeout
+  while (!predicate()) { if (Date.now() > deadline) throw new Error('Condition was not reached.'); await new Promise(resolve => setTimeout(resolve, 20)) }
+}
 try {
   await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
   server = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
@@ -26,6 +30,9 @@ try {
   page.on('pageerror', error => errors.push(error.message))
   let settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'shadow', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   let saveFailure = 0, failStatus = false
+  let skillMode = 'shadow', skillGets = 0, holdSkillPut = false, releaseSkillPut = null
+  const skillPuts = [], failedRequests = []
+  page.on('requestfailed', request => failedRequests.push(request.method() + ' ' + new URL(request.url()).pathname))
   await page.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname
     if (url.origin !== origin) { errors.push('Unexpected external request: ' + url.origin); return route.abort() }
@@ -53,7 +60,14 @@ try {
     if (pathname === '/api/notifications/events/v2') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
     if (pathname === '/api/https') return route.fulfill({ json: { supported: false, configured: false, state: 'unavailable', hostname: null } })
     if (pathname === '/api/storage') return route.fulfill({ status: 503, json: { error: 'Storage is outside this isolated fixture.' } })
-    if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'shadow' } })
+    if (pathname === '/api/skills/settings') {
+      if (request.method() === 'PUT') {
+        skillPuts.push(request.postDataJSON())
+        if (holdSkillPut) { holdSkillPut = false; await new Promise(resolve => { releaseSkillPut = resolve }) }
+        skillMode = request.postDataJSON().mode
+      } else skillGets++
+      return route.fulfill({ json: { mode: skillMode } }).catch(() => {})
+    }
     errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
@@ -102,6 +116,40 @@ try {
   await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
   assert.equal(settings.goalLedgerMode, 'activeCanary'); assert.equal(settings.goalLedgerEnableThinking, true); assert.equal(settings.compactionEnableThinking, false)
   checks.push('Configured canary mode is retained when changing an independent thinking flag')
+  const tokens = page.locator('#settings-reserve-tokens')
+  const savesBefore = puts.length
+  await tokens.fill('5000')
+  await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByRole('banner').getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
+  await mode.waitFor()
+  assert.equal(await tokens.inputValue(), '5000')
+  assert.equal(puts.length, savesBefore)
+  await save.click()
+  await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
+  assert.equal(puts.at(-1).reservedCompletionTokens, 5000)
+  checks.push('Unsaved runtime edits survive leaving and reopening Settings while their revision is current, and then save')
+  const skillSelect = page.getByLabel('Skill use across all agents', { exact: true })
+  await skillSelect.waitFor()
+  for (let tries = 0; await skillSelect.isDisabled(); tries++) { assert.ok(tries < 500, 'skill mode loads'); await page.waitForTimeout(20) }
+  assert.equal(await skillSelect.inputValue(), 'shadow')
+  holdSkillPut = true
+  await skillSelect.selectOption('active')
+  await assertEventually(() => releaseSkillPut !== null)
+  const getsBeforeReopen = skillGets
+  await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByRole('banner').getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
+  await page.getByText('Saving skill mode…', { exact: true }).waitFor()
+  assert.equal(await skillSelect.inputValue(), 'active')
+  releaseSkillPut()
+  await page.getByText('Skill mode saved.', { exact: true }).waitFor()
+  assert.equal(await skillSelect.inputValue(), 'active')
+  assert.equal(skillMode, 'active')
+  assert.deepEqual(skillPuts, [{ mode: 'active' }])
+  assert.equal(skillGets, getsBeforeReopen, 'the reopened form does not read over the pending save')
+  assert.deepEqual(failedRequests, [])
+  checks.push('Reopening Settings neither aborts a pending skill-mode save nor reads over it')
   assert.deepEqual(errors, [])
   const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/SettingsWorkspace.tsx', 'web/src/SettingsPanel.tsx', 'web/src/settingsActions.ts', 'web/src/appTypes.ts', 'web/src/SkillModeSettings.tsx', 'scripts/test-runtime-settings.mjs'].map(async source => [source, createHash('sha256').update(await fs.readFile(root + '/' + source)).digest('hex')])))
   const report = { environment: { node: process.version, chromium: browser.version(), productionBuild: true, mockedHttp: true }, checks, sources }

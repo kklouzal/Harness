@@ -35,7 +35,16 @@ internal static partial class ChannelSenderLabel
     internal static string Decide(bool multiUser, string? inboundName, string? inboundUsername, string? allowedUserName)
     {
         if (!multiUser) return Unlabelled;
-        if (Sanitize(inboundName) is not { } visible) return Sanitize(allowedUserName) ?? UnknownSender;
+        return Named(inboundName, inboundUsername) ?? Sanitize(allowedUserName) ?? UnknownSender;
+    }
+
+    /// <summary>
+    /// The visible name, followed by the username in parentheses when the two differ (ignoring
+    /// case); null without a visible name. Shared by sender labels and reply headers.
+    /// </summary>
+    internal static string? Named(string? inboundName, string? inboundUsername)
+    {
+        if (Sanitize(inboundName) is not { } visible) return null;
         if (Sanitize(inboundUsername) is not { } username
             || string.Equals(visible, username, StringComparison.OrdinalIgnoreCase)) return visible;
         // The parentheses delimit the username: neither part may carry its own.
@@ -183,7 +192,8 @@ internal static partial class ChannelSenderLabel
 /// (docs/channels.md#replies-to-earlier-messages). Like the sender label it is decided once
 /// per inbound event, when the event is first projected, and stored in
 /// <c>channel_inbound_events.reply_label</c>: the sanitized visible name the channel sent for
-/// that author, else the owner's label for that allowed user, else <see cref="Unknown"/>.
+/// that author (with the author's username when it differs, as in sender labels), else the
+/// owner's label for that allowed user, else <see cref="Unknown"/>.
 /// NULL on an event with a reply means it was projected before reply names existed; its
 /// projection keeps the earlier ID-based header so native edits still match it.
 /// </summary>
@@ -192,8 +202,8 @@ internal static class ChannelReplyLabel
     /// <summary>The stored decision for a replied-to author whose name is unknown.</summary>
     internal const string Unknown = "";
 
-    internal static string Decide(string? inboundName, string? allowedUserName) =>
-        ChannelSenderLabel.Sanitize(inboundName) ?? ChannelSenderLabel.Sanitize(allowedUserName) ?? Unknown;
+    internal static string Decide(string? inboundName, string? inboundUsername, string? allowedUserName) =>
+        ChannelSenderLabel.Named(inboundName, inboundUsername) ?? ChannelSenderLabel.Sanitize(allowedUserName) ?? Unknown;
 
     /// <summary>The bracketed header text; <paramref name="label"/> null is the pre-name form.</summary>
     internal static string Header(string? label, string replyMessageId, string? replyUserId) => label switch

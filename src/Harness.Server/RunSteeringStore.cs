@@ -192,7 +192,8 @@ internal static class RunSteeringStore
             SELECT e.id, e.created_at, e.turn_revision, e.content, e.native_reply_message_id,
                    e.native_reply_user_id, e.native_reply_content, b.id,
                    e.sender_label, b.multi_user, e.native_user_display_name, u.display_name,
-                   e.reply_label, e.native_reply_user_display_name, ru.display_name, e.native_user_name
+                   e.reply_label, e.native_reply_user_display_name, ru.display_name, e.native_user_name,
+                   e.native_reply_user_name
             FROM channel_inbound_events e
             INNER JOIN channel_accounts a ON a.id=e.account_id AND a.owner_user_id=e.owner_user_id
             INNER JOIN channel_bindings b ON b.id=e.steering_binding_id
@@ -242,6 +243,7 @@ internal static class RunSteeringStore
                 var replyMessageId = reader.IsDBNull(4) ? null : reader.GetString(4);
                 var replyLabel = replyMessageId is null ? null : reader.IsDBNull(12)
                     ? ChannelReplyLabel.Decide(reader.IsDBNull(13) ? null : reader.GetString(13),
+                        reader.IsDBNull(16) ? null : reader.GetString(16),
                         reader.IsDBNull(14) ? null : reader.GetString(14))
                     : reader.GetString(12);
                 channel.Add((reader.GetGuid(0), reader.GetDateTime(1), $"channel:{reader.GetGuid(0):N}:{reader.GetInt32(2)}",

@@ -22,6 +22,7 @@ RUN apk update \
     && harness-record-container-packages apk
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 COPY deploy/nginx-security-headers.conf /etc/nginx/snippets/harness-security-headers.conf
+COPY --chmod=0755 deploy/nginx-proxy-key.sh /docker-entrypoint.d/15-harness-proxy-key.sh
 COPY --from=build /web/dist /usr/share/nginx/html
 COPY --from=build /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/web-build
 RUN sed -i '/^user /d' /etc/nginx/nginx.conf \

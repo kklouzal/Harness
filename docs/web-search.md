@@ -63,9 +63,9 @@ One call makes at most one uncached upstream request. There is no automatic pagi
 |---|---|
 | Deadline | 20 seconds for configuration read, bounded admission waiting, transport, decoded response and normalization. Caller cancellation remains cancellation. |
 | Waiting work | At most 16 operations share one process-wide request gate. No new scheduler or unbounded queue. |
-| Rate limits | Credentials share hashed rate state. Both short burst and longer reset windows are honored; long waits return `retry_at` rather than consume the deadline in repeated retries. |
+| Rate limits | Credentials share hashed rate state. Both short burst and longer reset windows are honored; long waits return `retry_at` rather than consume the deadline in repeated retries. Request spacing and reset windows (`X-RateLimit-Reset`, `Retry-After`) are measured on monotonic time from the response, so a wall-clock step neither extends nor shortens them; `retry_at` is that remaining time shown as a wall-clock instant. |
 | Upstream response | At most 1 MiB of decoded body, bounded JSON depth and bounded headers. Redirects are not followed with a credential. |
-| Cache | In-memory only, 15 minutes, at most 128 entries / 2 MiB normalized payloads. Identity includes owner, configuration revision, exact query and effective parameters. No failure is cached as empty success. |
+| Cache | In-memory only, 15 minutes of elapsed (monotonic) time, at most 128 entries / 2 MiB normalized payloads. Identity includes owner, configuration revision, exact query and effective parameters. No failure is cached as empty success. |
 | Concurrent same query | A waiting call rechecks completed cache after admission and can reuse the first success. Cancellation/refresh remain explicit, not a shared-task ownership framework. |
 | Configuration changes | Rechecked before the external request. Cache publication and observed-success recording share the settings store's short synchronous revision gate; key/default replacement and cache/status invalidation share its atomic commit boundary. An already admitted remote request cannot be unsent. Its lost response may still have consumed quota. |
 

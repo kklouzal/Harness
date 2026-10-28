@@ -179,13 +179,20 @@ internal sealed partial class MemoryStore
                 return IndexRetryResult.Conflict;
             await using (var schedule = new NpgsqlCommand("""
                 INSERT INTO memory_index_jobs(source_message_id,memory_id,provider_fingerprint)
-                SELECT source,memory,@fingerprint FROM unnest(@ready::uuid[],@memories::uuid[]) AS entry(source,memory)
+                SELECT source,memory,(
+                    -- A job is keyed by its attempt identity (EmbeddingIndexProfile).
+                    SELECT harness_embedding_attempt_fingerprint(provider) FROM provider_defaults defaults
+                    JOIN providers provider ON provider.id=defaults.default_embedding_provider_id
+                        AND provider.owner_user_id=defaults.owner_user_id
+                    WHERE defaults.owner_user_id=@owner AND harness_embedding_profile_fingerprint(provider)=@fingerprint)
+                FROM unnest(@ready::uuid[],@memories::uuid[]) AS entry(source,memory)
                 ON CONFLICT(source_message_id) DO NOTHING;
                 """, connection, transaction))
             {
                 schedule.Parameters.AddWithValue("ready", NpgsqlDbType.Array | NpgsqlDbType.Uuid, readyIds);
                 schedule.Parameters.AddWithValue("memories", NpgsqlDbType.Array | NpgsqlDbType.Uuid, readyIds.Select(id => ready[id].Memory).ToArray());
                 schedule.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
+                schedule.Parameters.AddWithValue("owner", owner);
                 // A backfill/source change may have inserted a new job after
                 // the earlier read. Roll back the whole selection, never revoke it.
                 if (await schedule.ExecuteNonQueryAsync(token) != readyIds.Length) return IndexRetryResult.Conflict;

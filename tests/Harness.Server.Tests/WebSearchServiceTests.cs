@@ -170,6 +170,38 @@ public sealed class WebSearchServiceTests
     }
 
     [Fact]
+    public async Task WallClockStepsDoNotExtendCachesOrRateWindows()
+    {
+        using var f = new Fixture(); await f.Configure();
+        await f.Service.ExecuteAsync(f.Owner, new("q"), f.Token);
+        // Back one hour: the 1 s request spacing must not become an hour-long rate_limited refusal.
+        f.Clock.StepWallClock(TimeSpan.FromHours(-1)); f.Clock.Advance(TimeSpan.FromSeconds(2));
+        await f.Service.ExecuteAsync(f.Owner, new("other"), f.Token);
+        Assert.Equal(2, f.Calls);
+        // ...and the cached "q" must still expire after 15 minutes of elapsed time.
+        f.Clock.Advance(WebSearchService.CacheLifetime);
+        using var expired = JsonDocument.Parse(await f.Service.ExecuteAsync(f.Owner, new("q"), f.Token));
+        Assert.False(expired.RootElement.GetProperty("cached").GetBoolean()); Assert.Equal(3, f.Calls);
+
+        // A reported reset window keeps its length across a forward step, and retry_at is shown in wall time.
+        f.Response = (query, _) =>
+        {
+            var response = Fixture.Success(query);
+            response.Headers.TryAddWithoutValidation("X-RateLimit-Limit", "1, 100");
+            response.Headers.TryAddWithoutValidation("X-RateLimit-Remaining", "0, 0");
+            response.Headers.TryAddWithoutValidation("X-RateLimit-Reset", "1, 600");
+            return Task.FromResult(response);
+        };
+        f.Clock.Advance(TimeSpan.FromSeconds(2));
+        await f.Service.ExecuteAsync(f.Owner, new("third"), f.Token);
+        f.Clock.StepWallClock(TimeSpan.FromHours(2)); f.Clock.Advance(TimeSpan.FromSeconds(60));
+        var limited = await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("fourth"), f.Token));
+        Assert.Equal("rate_limited", limited.Code);
+        Assert.Equal(f.Clock.GetUtcNow().AddSeconds(540), limited.RetryAt);
+        Assert.Equal(4, f.Calls);
+    }
+
+    [Fact]
     public async Task OversizedAndMalformedBodiesHaveNoSecretBearingInnerException()
     {
         using var f = new Fixture(); await f.Configure();
@@ -338,10 +370,16 @@ public sealed class WebSearchServiceTests
     }
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> action) : HttpMessageHandler
     { protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => action(request, cancellationToken); }
+    // Wall and monotonic time advance together; StepWallClock moves only the wall clock (an NTP or
+    // operator correction), which must not change cache lifetime, request spacing or reset windows.
     internal sealed class TestClock : TimeProvider
     {
         private DateTimeOffset now = new(2026, 9, 13, 12, 0, 0, TimeSpan.Zero);
+        private long ticks = 1_000_000_000;
         public override DateTimeOffset GetUtcNow() => now;
-        internal void Advance(TimeSpan value) => now += value;
+        public override long GetTimestamp() => ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        internal void Advance(TimeSpan value) { now += value; ticks += value.Ticks; }
+        internal void StepWallClock(TimeSpan value) => now += value;
     }
 }

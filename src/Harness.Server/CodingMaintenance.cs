@@ -48,8 +48,11 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
     private CodingStore Store => service.Store;
     private GitEngine Engine => service.Engine;
 
-    /// <summary>Runs one due task; false when none is due.</summary>
-    internal async Task<bool> RunOneAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs one due task; false when none is due. <paramref name="project"/> limits the claim to one
+    /// project (tests on a shared database); the worker claims across all projects.
+    /// </summary>
+    internal async Task<bool> RunOneAsync(CancellationToken cancellationToken, Guid? project = null)
     {
         var now = timeProvider.GetUtcNow().UtcDateTime;
         var lease = Guid.NewGuid();
@@ -62,6 +65,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             WHERE (m.project_id, m.task) = (
                 SELECT due.project_id, due.task FROM coding_maintenance due JOIN projects p ON p.id = due.project_id
                 WHERE p.state = 'ready' AND (due.lease_expires_at IS NULL OR due.lease_expires_at < @now)
+                  AND (@project::uuid IS NULL OR due.project_id = @project)
                   AND (due.due_at <= @now OR due.task = 'pack' AND p.snapshots_since_pack >= @pack_after)
                 ORDER BY due.due_at, due.project_id, due.task
                 LIMIT 1 FOR UPDATE OF due SKIP LOCKED)
@@ -72,6 +76,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             claim.Parameters.AddWithValue("now", now);
             claim.Parameters.AddWithValue("expires", now + LeaseDuration);
             claim.Parameters.AddWithValue("pack_after", PackAfterSnapshots);
+            claim.Parameters.Add(new NpgsqlParameter("project", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = project ?? (object)DBNull.Value });
             await using var reader = await claim.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return false;
             projectId = reader.GetGuid(0);
@@ -201,25 +206,35 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
                 if (reader.GetBoolean(0) || service.IsSettling(branch.ConversationId)) continue;
             }
             var tip = await Engine.ResolveAsync(project, $"refs/heads/{branch.BranchName}", cancellationToken);
+            // The archive ref is written before anything is removed: a failed write leaves the
+            // worktree and branch as they were (the task fails and is retried), so the branch's
+            // commits never lose their last ref. A retry after a failed branch deletion finds the
+            // worktree already gone (idempotent) and archives the same tip again.
+            if (tip is not null)
+                Require(await Engine.RunAsync(project, ["update-ref", GitEngine.ArchiveRef(branch.ConversationId), tip],
+                    token: cancellationToken), "archive the branch");
+            // Its analyses stop before the worktree and their scratch go.
+            diagnostics?.Forget(branch.ConversationId);
             await Engine.RemoveWorktreeAsync(project, branch.ConversationId, cancellationToken);
             if (tip is not null)
-            {
-                await Engine.RunAsync(project, ["update-ref", GitEngine.ArchiveRef(branch.ConversationId), tip], token: cancellationToken);
-                await Engine.RunAsync(project, ["update-ref", "-d", $"refs/heads/{branch.BranchName}", tip], token: cancellationToken);
-            }
+                Require(await Engine.RunAsync(project, ["update-ref", "-d", $"refs/heads/{branch.BranchName}", tip],
+                    token: cancellationToken), "delete the archived branch");
             await Store.SetWorktreeStateAsync(branch.ConversationId, "removed", null, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            diagnostics?.Forget(branch.ConversationId);
             RemoveProjectCheckCaches(projectId, branch.ConversationId);
             removed++;
         }
         // Directories under worktrees/ that no branch record owns (an interrupted creation or import).
+        // The directories are listed before the branch records are read: a conversation's record
+        // commits before its worktree is created, so every listed directory of a conversation
+        // created meanwhile is in the owned set and is never removed.
         var worktrees = Path.Combine(service.ProjectPath(projectId), ExecutionRootLayout.WorktreesDirectory);
         if (Directory.Exists(worktrees))
         {
+            var entries = Directory.EnumerateDirectories(worktrees).Select(Path.GetFileName).ToArray();
             var owned = (await Store.ListBranchesAsync(projectId, includeRetired: true, cancellationToken))
                 .Where(branch => branch.WorktreeState != "removed").Select(branch => branch.ConversationId).ToHashSet();
-            foreach (var entry in Directory.EnumerateDirectories(worktrees).Select(Path.GetFileName))
+            foreach (var entry in entries)
             {
                 if (!Guid.TryParseExact(entry, "D", out var id) || owned.Contains(id)) continue;
                 await Engine.RemoveWorktreeAsync(project, id, cancellationToken);
@@ -232,16 +247,34 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         return removed;
     }
 
+    private static void Require(GitRunResult result, string operation)
+    {
+        if (result.Status != "succeeded")
+            throw new GitOperationException($"git could not {operation} ({result.Status}" +
+                $"{(result.ExitCode is { } code ? $", exit {code}" : "")}): " +
+                TextBounds.BoundDiagnostic(result.Error ?? System.Text.Encoding.UTF8.GetString(result.Stderr).Trim(), 600));
+    }
+
     // The worktree's persistent project-check scratch (docs/language-packs.md#project-checks) goes with
-    // it; the sidecar also prunes scratch whose worktree is gone at the project's next check request.
+    // it. A failure (a check still finishing in it) is logged and left to the sidecar, which prunes
+    // scratch whose worktree is gone at the project's next check request; it never fails the pass.
     private void RemoveProjectCheckCaches(Guid projectId, Guid conversationId)
     {
-        using var project = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath, ExecutionRootLayout.ProjectSegments(projectId));
-        if (project.Inspect(ExecutionRootLayout.CachesDirectory).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
-        using var caches = project.OpenExistingDirectory(ExecutionRootLayout.CachesDirectory);
-        if (caches.Inspect(LanguageProjectCheckRunner.CacheDirectory).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
-        using var checks = caches.OpenExistingDirectory(LanguageProjectCheckRunner.CacheDirectory);
-        checks.DeleteTree(conversationId.ToString("D"));
+        try
+        {
+            using var project = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath, ExecutionRootLayout.ProjectSegments(projectId));
+            if (project.Inspect(ExecutionRootLayout.CachesDirectory).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
+            using var caches = project.OpenExistingDirectory(ExecutionRootLayout.CachesDirectory);
+            if (caches.Inspect(LanguageProjectCheckRunner.CacheDirectory).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
+            using var checks = caches.OpenExistingDirectory(LanguageProjectCheckRunner.CacheDirectory);
+            checks.DeleteTree(conversationId.ToString("D"));
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(failure, "The project-check scratch of worktree {ConversationId} in project {ProjectId} could not be removed",
+                    conversationId, projectId);
+        }
     }
 
     internal async Task<int> RetainAsync(Guid projectId, ExecRootDescriptor project, DateTime now, CancellationToken cancellationToken)
@@ -411,7 +444,12 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         ? $"{bytes / (double)(1L << 30):0.0} GiB"
         : $"{bytes / (double)(1L << 20):0.0} MiB";
 
-    /// <summary>Removes projects whose creation never finished (server restart mid-setup).</summary>
+    /// <summary>
+    /// Removes projects whose creation never finished (server restart mid-setup). Each project is
+    /// contained: one that cannot be removed now (its share does not unmount) is logged and
+    /// retried on the next pass, and never blocks the others or the maintenance tasks. Returns
+    /// the number removed.
+    /// </summary>
     internal async Task<int> DiscardStaleCreationsAsync(CancellationToken cancellationToken)
     {
         var stale = new List<(Guid Project, Guid Owner)>();
@@ -423,8 +461,19 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken)) stale.Add((reader.GetGuid(0), reader.GetGuid(1)));
         }
-        foreach (var (project, owner) in stale) await service.DeleteProjectAsync(owner, project, cancellationToken);
-        return stale.Count;
+        var discarded = 0;
+        foreach (var (project, owner) in stale)
+            try
+            {
+                if (await service.DeleteProjectAsync(owner, project, cancellationToken)) discarded++;
+            }
+            catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(failure, "Project {ProjectId}, whose creation never finished, could not be removed; it will be retried",
+                        project);
+            }
+        return discarded;
     }
 
     private async Task<Guid> MaintenanceAgentAsync(Guid projectId, CancellationToken cancellationToken)
@@ -472,8 +521,8 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
 }
 
 /// <summary>Hosted loop over <see cref="CodingMaintenance"/> (StorageGovernanceWorker pattern).</summary>
-internal sealed class CodingMaintenanceWorker(CodingMaintenance maintenance, DatabaseInitializationReadiness readiness,
-    ILogger<CodingMaintenanceWorker> logger) : BackgroundService
+internal sealed class CodingMaintenanceWorker(CodingMaintenance maintenance, CodingService coding,
+    DatabaseInitializationReadiness readiness, ILogger<CodingMaintenanceWorker> logger) : BackgroundService
 {
     private static readonly TimeSpan IdleInterval = TimeSpan.FromMinutes(1);
     private static readonly TimeSpan FailureInterval = TimeSpan.FromMinutes(5);
@@ -481,6 +530,13 @@ internal sealed class CodingMaintenanceWorker(CodingMaintenance maintenance, Dat
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await readiness.WaitAsync(stoppingToken);
+        // Once per start: credential files whose project row is gone.
+        try { await coding.RemoveOrphanedStorageCredentialsAsync(stoppingToken); }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+        catch (Exception exception)
+        {
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Orphaned project storage credentials could not be removed");
+        }
         while (!stoppingToken.IsCancellationRequested)
         {
             var delay = IdleInterval;

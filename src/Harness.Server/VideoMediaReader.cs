@@ -96,7 +96,12 @@ internal static class VideoMediaReader
             using var document = JsonDocument.Parse(json);
             var root = document.RootElement;
             var streams = root.GetProperty("streams");
-            var videoStreams = streams.EnumerateArray().Where(stream => stream.TryGetProperty("width", out _)).ToArray();
+            // An attached picture (cover art) is a still image carried beside the video, not
+            // video: it is neither chosen nor counted. Only a file of covers alone is refused.
+            var visualStreams = streams.EnumerateArray().Where(stream => stream.TryGetProperty("width", out _)).ToArray();
+            var videoStreams = visualStreams.Where(stream => !IsAttachedPicture(stream)).ToArray();
+            if (videoStreams.Length == 0 && visualStreams.Length != 0)
+                throw new IOException("An attached cover image is not a video stream.");
             if (videoStreams.Length != 1)
                 throw new IOException("media_view requires exactly one video stream.");
             var audioStreams = streams.EnumerateArray().Where(stream => stream.TryGetProperty("codec_type", out var kind)
@@ -120,6 +125,11 @@ internal static class VideoMediaReader
             throw new IOException("Video container metadata is missing or malformed.", exception);
         }
     }
+
+    private static bool IsAttachedPicture(JsonElement stream) =>
+        stream.TryGetProperty("disposition", out var disposition)
+        && disposition.TryGetProperty("attached_pic", out var attached)
+        && attached.ValueKind == JsonValueKind.Number && attached.GetInt32() == 1;
 
     private static async Task<Metadata> ProbeAsync(string snapshot, string format, CancellationToken token)
     {

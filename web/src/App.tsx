@@ -43,6 +43,8 @@ import {
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
 import { api } from './appApi.ts'
+import { healthPollDelay, liveHealth, readyHealth } from './shellStatus.ts'
+import { pollWhileVisible } from './visiblePolling.ts'
 import {
   acceptsNavigationTarget,
   conversationMode,
@@ -365,17 +367,18 @@ export function App() {
   useEffect(() => {
     const controller = new AbortController()
 
-    api<{ status: string }>('/api/health/live', { signal: controller.signal })
-      .then((result) => setApiStatus(result.status === 'live' ? 'ready' : 'unavailable'))
-      .catch(() => !controller.signal.aborted && setApiStatus('unavailable'))
-
-    api<{ status: string; database: string }>('/api/health/ready', { signal: controller.signal })
-      .then((result) =>
-        setDatabaseStatus(
-          result.status === 'ready' && result.database === 'ready' ? 'ready' : 'unavailable',
-        ),
-      )
-      .catch(() => !controller.signal.aborted && setDatabaseStatus('unavailable'))
+    // Health is polled while visible, so an unavailable reading recovers without a reload.
+    let health: { api: Health; database: Health } = { api: 'checking', database: 'checking' }
+    pollWhileVisible(async () => {
+      const [apiHealth, databaseHealth] = await Promise.all([
+        api<unknown>('/api/health/live', { signal: controller.signal }).then(liveHealth, () => 'unavailable' as const),
+        api<unknown>('/api/health/ready', { signal: controller.signal }).then(readyHealth, () => 'unavailable' as const),
+      ])
+      if (controller.signal.aborted) return
+      health = { api: apiHealth, database: databaseHealth }
+      setApiStatus(apiHealth)
+      setDatabaseStatus(databaseHealth)
+    }, () => healthPollDelay(health.api, health.database), controller.signal)
 
     refreshProviderStatus()
 

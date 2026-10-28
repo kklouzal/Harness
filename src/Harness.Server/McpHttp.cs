@@ -69,6 +69,9 @@ internal static class McpHttp
 
         internal static ChallengeObservation Begin() => CurrentFlow.Value = new();
 
+        /// <summary>Whether the request flow running now was refused with 403 <c>insufficient_scope</c>.</summary>
+        internal static bool InsufficientScopeObserved => CurrentFlow.Value?.InsufficientScope is not null;
+
         internal static void Record(string scope)
         {
             if (CurrentFlow.Value is { } observation) Volatile.Write(ref observation.scope, scope);

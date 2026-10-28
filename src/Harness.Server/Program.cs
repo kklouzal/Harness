@@ -328,6 +328,10 @@ app.Use((context, next) =>
         }, context.Response);
     return next(context);
 });
+// Every request except the probes must carry the web proxy's key (ApiProxyKeyGate.cs);
+// startup fails when the key is not configured.
+app.Use(ApiProxyKeyGate.FromConfiguration(app.Configuration,
+    app.Services.GetRequiredService<ILogger<ApiProxyKeyGate>>()).InvokeAsync);
 app.UseApiErrors();
 
 app.MapGet("/api/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current }));

@@ -266,8 +266,10 @@ internal sealed record HarnessSubagentActivity(
 // assistant item; accepted items are excluded from later OrderedOutput. The
 // aggregate result content still describes the full provider turn. Composition
 // activity is advisory: native providers may announce tool items late.
-// UsageUpdatedCallback observes validated native usage between tool callbacks;
-// only ContextTokens/ContextMaximumTokens describe occupancy, not cumulative billing.
+// UsageUpdatedCallback observes validated native usage between tool callbacks and
+// before a failed terminal result: its billing fields are the cumulative billed usage
+// of this provider call so far (recorded if the call then fails), and
+// ContextTokens/ContextMaximumTokens describe occupancy.
 internal sealed record HarnessTurnRequest(
     IReadOnlyList<HarnessMessage> Messages,
     string SelectedModel,

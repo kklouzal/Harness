@@ -11,7 +11,8 @@ using System.Text.Json.Nodes;
 /// grace (<c>idle_timeout_minutes</c>, else <see cref="IdleTimeout"/>) so a conversation does not pay
 /// cold starts and re-indexing between turns; memory needs win over warmth: admission evicts the
 /// least recently used idle session, and housekeeping stops idle sessions while the sidecar's
-/// cgroup is above <see cref="MemoryPressureRatio"/> of its limit. Each server's own soft limit
+/// cgroup working set is above <see cref="MemoryPressureRatio"/> of its limit. Housekeeping runs
+/// only while sessions exist. Each server's own soft limit
 /// comes from its manifest (<c>memory_limit_mib</c>). Project checks run one at a time within
 /// the <c>ProjectCheck</c> bounds (docs/language-packs.md#project-checks).
 /// </summary>
@@ -90,7 +91,9 @@ internal sealed class LanguageServerManager : IAsyncDisposable
     private readonly SemaphoreSlim _formatters;
     private readonly CancellationTokenSource _stopping = new();
     private readonly List<Task> _stops = [];
-    private readonly Task _housekeeping;
+    // The housekeeping loop, guarded by _admission: started by the first admission and ended by
+    // the pass that finds no session left, so an unused runtime has no timer and does no work.
+    private Task? _housekeeping;
     private readonly LanguagePackFiles _files;
 
     internal LanguageServerManager(LanguageRuntimeOptions? options = null, TimeProvider? timeProvider = null, ILogger? logger = null)
@@ -100,8 +103,10 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         _logger = logger;
         _files = new LanguagePackFiles(_options.ToolsRoot);
         _formatters = new SemaphoreSlim(_options.MaximumConcurrentFormatters, _options.MaximumConcurrentFormatters);
-        _housekeeping = Task.Run(HousekeepingLoopAsync);
     }
+
+    /// <summary>Whether the housekeeping loop is running (it runs only while sessions exist).</summary>
+    internal bool HousekeepingActive => Volatile.Read(ref _housekeeping) is not null;
 
     internal LanguageRuntimeOptions Options => _options;
 
@@ -234,12 +239,15 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             var input = formatter.Mode == LanguagePackFormatterMode.Stdin
                 ? content ?? ReadDocument(root, path)
                 : null;
-            var (exitCode, stdout, stderr, timedOut) = await LanguageProcess.RunAsync(root, pack, argv, formatter.Environment,
+            var (exitCode, stdout, stderr, timedOut, cleanup) = await LanguageProcess.RunAsync(root, pack, argv, formatter.Environment,
                 input, _options.MaximumDocumentBytes * 2, TimeSpan.FromSeconds(formatter.TimeoutSeconds),
                 _options.UseTrustedLauncher, cancellationToken);
             if (timedOut)
                 return new LanguageFormatResult(LanguageStatus.Timeout, null,
-                    $"Formatter {formatter.Id} exceeded {formatter.TimeoutSeconds} s and was stopped.", stopwatch.ElapsedMilliseconds);
+                    cleanup is null
+                        ? $"Formatter {formatter.Id} exceeded {formatter.TimeoutSeconds} s and was stopped."
+                        : $"Formatter {formatter.Id} exceeded {formatter.TimeoutSeconds} s; it was stopped, but {cleanup}.",
+                    stopwatch.ElapsedMilliseconds);
             if (exitCode != 0)
                 return new LanguageFormatResult(LanguageStatus.Failed, null,
                     $"Formatter {formatter.Id} exited with {exitCode}: {TextBounds.BoundDiagnostic(stderr.Trim(), 1_000)}",
@@ -307,6 +315,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             _sessions[key] = session;
             session.Acquire();
             session.EnsureRunning();
+            _housekeeping ??= Task.Run(HousekeepingLoopAsync);
         }
         finally
         {
@@ -314,6 +323,17 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             foreach (var (victim, reason) in retired) _ = StopDetachedAsync(victim, reason);
         }
         return session;
+    }
+
+    // A background stop has no requester: an unconfirmed cleanup is reported to the sidecar log,
+    // and the next session sweep continues (one session's failure must not stop the others').
+    private async Task StopReportingAsync(LanguageSession session, string reason)
+    {
+        try { await session.StopAsync(reason); }
+        catch (IOException exception)
+        {
+            _logger?.LogWarning(exception, "Language server session {Session} did not stop cleanly", session.Key);
+        }
     }
 
     private async Task StopDetachedAsync(LanguageSession session, string reason)
@@ -387,6 +407,21 @@ internal sealed class LanguageServerManager : IAsyncDisposable
                     // One failed pass must not end idle, unpublish and memory enforcement.
                     _logger?.LogWarning(exception, "Language-server housekeeping pass failed");
                 }
+                // Sessions enter and leave the table under the admission lock, so the next
+                // admission sees the cleared loop and starts a new one.
+                await _admission.WaitAsync(_stopping.Token);
+                try
+                {
+                    if (_sessions.IsEmpty)
+                    {
+                        _housekeeping = null;
+                        return;
+                    }
+                }
+                finally
+                {
+                    _admission.Release();
+                }
             }
         }
         catch (OperationCanceledException) when (_stopping.IsCancellationRequested) { }
@@ -404,7 +439,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             string? reason = null;
             if (index is not null && !index.Any(entry => entry.Id == session.Pack.Id && entry.ManifestSha256 == session.Pack.Manifest.Sha256))
                 reason = "its language pack is no longer published";
-            else if (!session.InUse && now - session.LastUsed >= IdleGrace(session.Pack))
+            else if (session.IsIdleFor(IdleGrace(session.Pack), now))
                 reason = "it was idle";
             else if (session.MeasureMemory() is { } exceeded)
             {
@@ -415,14 +450,15 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             await _admission.WaitAsync();
             try
             {
-                if (session.InUse && reason == "it was idle") continue;
+                // A use (admission, release or a listing's touch) since the check above keeps the session.
+                if (reason == "it was idle" && !session.IsIdleFor(IdleGrace(session.Pack), _time.GetUtcNow())) continue;
                 _sessions.TryRemove(new KeyValuePair<string, LanguageSession>(session.Key, session));
             }
             finally
             {
                 _admission.Release();
             }
-            await session.StopAsync(reason);
+            await StopReportingAsync(session, reason);
         }
         await RelieveMemoryPressureAsync();
     }
@@ -432,8 +468,10 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         pack.Manifest.LanguageServer.IdleTimeoutMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : _options.IdleTimeout;
 
     /// <summary>
-    /// The sidecar cgroup's memory use as a fraction of its limit (cgroup v2 <c>memory.current</c> /
-    /// <c>memory.max</c>); null without a readable, finite limit.
+    /// The sidecar cgroup's working set as a fraction of its limit: cgroup v2 <c>memory.current</c>
+    /// less the <c>inactive_file</c> page cache of <c>memory.stat</c> (what the kubelet counts as the
+    /// working set; the kernel reclaims inactive cache before it OOM-kills), over <c>memory.max</c>.
+    /// Without a readable <c>memory.stat</c> the whole usage counts. Null without a readable, finite limit.
     /// </summary>
     internal double? MemoryPressure()
     {
@@ -443,9 +481,22 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             if (limit == "max" || !long.TryParse(limit, out var maximum) || maximum <= 0) return null;
             if (!long.TryParse(File.ReadAllText(Path.Combine(_options.CgroupDirectory, "memory.current")).Trim(), out var current))
                 return null;
-            return (double)current / maximum;
+            return (double)Math.Max(0, current - InactiveFileBytes()) / maximum;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    private long InactiveFileBytes()
+    {
+        try
+        {
+            foreach (var line in File.ReadLines(Path.Combine(_options.CgroupDirectory, "memory.stat")))
+                if (line.StartsWith("inactive_file ", StringComparison.Ordinal))
+                    return long.TryParse(line.AsSpan("inactive_file ".Length), System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var bytes) ? bytes : 0;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        return 0;
     }
 
     // Warm idle sessions yield to commands: under cgroup memory pressure the least recently used
@@ -468,16 +519,22 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             }
             _logger?.LogInformation("Stopping idle language server session {Session} under sidecar memory pressure ({Pressure:P0})",
                 session.Key, pressure);
-            await session.StopAsync("the execution sidecar needed its memory");
+            await StopReportingAsync(session, "the execution sidecar needed its memory");
         }
     }
 
     public async ValueTask DisposeAsync()
     {
         _stopping.Cancel();
-        try { await _housekeeping; }
-        catch (OperationCanceledException) { }
-        // Admission refuses new sessions once _stopping is set (checked under the admission lock).
+        // Admission refuses new sessions (and loops) once _stopping is set (checked under the admission lock).
+        await _admission.WaitAsync();
+        var housekeeping = _housekeeping;
+        _admission.Release();
+        if (housekeeping is not null)
+        {
+            try { await housekeeping; }
+            catch (OperationCanceledException) { }
+        }
         await _admission.WaitAsync();
         var sessions = _sessions.Values.ToArray();
         _sessions.Clear();
@@ -510,6 +567,20 @@ internal sealed record LanguageSessionStatus(
 /// <summary>Starting confined pack processes (language servers, linters, formatters) and observing their resources.</summary>
 internal static class LanguageProcess
 {
+    /// <summary>
+    /// Bound of a pack process's argv in UTF-8 bytes (each argument plus its terminator). The launcher
+    /// receives every argument as its own argv string (<c>--exec</c>), so the per-string MAX_ARG_STRLEN
+    /// no longer applies; the whole argv and environment share ARG_MAX (a quarter of the 8 MiB stack
+    /// limit, 2 MiB). Half of it leaves the environment and the launcher's own arguments ample room.
+    /// </summary>
+    internal const int MaximumCommandBytes = 1 << 20;
+
+    /// <summary>The bytes <paramref name="argument"/> adds to the argv (UTF-8 with its terminator).</summary>
+    internal static int ArgumentBytes(string argument) => Encoding.UTF8.GetByteCount(argument) + 1;
+
+    /// <summary>The argv bytes of <paramref name="argv"/>.</summary>
+    internal static long CommandBytes(IEnumerable<string> argv) => argv.Sum(argument => (long)ArgumentBytes(argument));
+
     /// <param name="overrides">Already expanded variables applied last (project checks: their scratch HOME and offline settings).</param>
     internal static Process Start(LanguageRoot root, InstalledLanguagePack pack, IReadOnlyList<string> argv,
         IReadOnlyDictionary<string, string> environment, bool useTrustedLauncher, IReadOnlyDictionary<string, string>? overrides = null)
@@ -517,6 +588,10 @@ internal static class LanguageProcess
         if (argv.Count == 0 || !Path.IsPathFullyQualified(argv[0]))
             throw new LanguageOperationException(LanguageStatus.Failed,
                 "The language-pack command does not expand to an absolute program path.");
+        var commandBytes = CommandBytes(argv);
+        if (commandBytes > MaximumCommandBytes)
+            throw new LanguageOperationException(LanguageStatus.Failed,
+                $"The command line is {commandBytes} bytes, above the {MaximumCommandBytes} byte bound.");
         var startInfo = ExecSandbox.BuildProgramStartInfo(root.Directory, argv, useTrustedLauncher, root.Policy);
         ExecTool.ApplyEnvironment(startInfo, root.Directory, root.Policy);
         // The pack's own toolchain applies even before it is visible through the published index.
@@ -541,8 +616,11 @@ internal static class LanguageProcess
         return process;
     }
 
-    /// <summary>Runs a short-lived pack process with bounded stdout and a stderr tail.</summary>
-    internal static async Task<(int ExitCode, byte[] Stdout, string Stderr, bool TimedOut)> RunAsync(LanguageRoot root,
+    /// <summary>
+    /// Runs a short-lived pack process with bounded stdout and a stderr tail. <c>CleanupFailure</c>
+    /// is set when the process had to be stopped and its stop could not be confirmed.
+    /// </summary>
+    internal static async Task<(int ExitCode, byte[] Stdout, string Stderr, bool TimedOut, string? CleanupFailure)> RunAsync(LanguageRoot root,
         InstalledLanguagePack pack, IReadOnlyList<string> argv, IReadOnlyDictionary<string, string> environment,
         string? stdin, int maximumStdout, TimeSpan timeout, bool useTrustedLauncher, CancellationToken cancellationToken)
     {
@@ -569,29 +647,47 @@ internal static class LanguageProcess
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            await StopAsync(process, useTrustedLauncher);
-            return (-1, [], stderr.Text, true);
+            var cleanup = await StopAsync(process, useTrustedLauncher);
+            return (-1, [], stderr.Text, true, cleanup);
         }
-        catch
+        catch (Exception failure)
         {
-            await StopAsync(process, useTrustedLauncher);
+            if (await StopAsync(process, useTrustedLauncher) is { } cleanup) throw WithCleanupFailure(failure, cleanup);
             throw;
         }
         if (stdout.Overflowed)
-            return (-1, [], $"output exceeded {maximumStdout} bytes", false);
-        return (process.ExitCode, stdout.ToArray(), stderr.Text, false);
+            return (-1, [], $"output exceeded {maximumStdout} bytes", false, null);
+        return (process.ExitCode, stdout.ToArray(), stderr.Text, false, null);
     }
 
-    internal static async Task StopAsync(Process process, bool useTrustedLauncher)
+    /// <summary>
+    /// Stops a pack process and its launcher-owned descendants. Null when it had exited or its stop
+    /// was confirmed; otherwise why the stop is unconfirmed, for the caller's own outcome (the
+    /// process and its descendants may still be running).
+    /// </summary>
+    internal static async Task<string?> StopAsync(Process process, bool useTrustedLauncher)
     {
         try
         {
-            if (process.HasExited) return;
+            if (process.HasExited) return null;
             await ExecTool.TerminateExecutionAsync(process, process.Id, useTrustedLauncher);
+            return null;
         }
         catch (Exception exception) when (exception is InvalidOperationException or IOException
                                           or System.ComponentModel.Win32Exception)
-        { }
+        {
+            return "its process could not be confirmed stopped: " + TextBounds.BoundDiagnostic(exception.Message, 300);
+        }
+    }
+
+    /// <summary>The primary failure, kept (cancellation stays cancellation), with the unconfirmed stop beside it.</summary>
+    internal static Exception WithCleanupFailure(Exception primary, string cleanup)
+    {
+        var message = $"{primary.Message} The language-pack process was then stopped, but {cleanup}.";
+        var cause = new AggregateException(primary, new IOException(cleanup));
+        return primary is OperationCanceledException cancelled
+            ? new OperationCanceledException(message, cause, cancelled.CancellationToken)
+            : new IOException(message, cause);
     }
 
     /// <summary>Resident memory of a process and all of its descendants, from /proc; null when unreadable.</summary>
