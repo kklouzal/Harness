@@ -1507,6 +1507,8 @@ internal sealed class RunWorker(
                 message.Kind == HarnessMessageKind.Instruction)?.Content
             ?? throw new InvalidOperationException(
                 "Inline-tool provider transcript did not begin with a system instruction.");
+        // The agent prompt that instruction was built from; only its edit fails the native turn.
+        var agentSystemPrompt = context.AgentSystemPrompt;
         var continuationFingerprint = supportsNativeContinuation
             ? HarnessToolCatalog.ContinuationFingerprint(
                 provider,
@@ -2242,7 +2244,7 @@ internal sealed class RunWorker(
                 pendingTerminalContent is null ? result.ReasoningContent : null,
                 terminalAssistantContent,
                 pendingTerminalContent is null ? result.OrderedOutput : null,
-                continuationFingerprint, systemPrompt,
+                continuationFingerprint, agentSystemPrompt,
                 pendingQuestionExecutionId,
                 cancellationToken, voiceOutboxWakeSignal);
             await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
@@ -4176,7 +4178,7 @@ internal sealed class RunWorker(
         string assistantContent,
         IReadOnlyList<HarnessOutputItem>? orderedOutput,
         string? continuationFingerprint,
-        string expectedSystemPrompt,
+        string expectedAgentSystemPrompt,
         Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
@@ -4186,11 +4188,6 @@ internal sealed class RunWorker(
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (continuationId is not null)
         {
-            var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, claim.ConversationId, cancellationToken);
-            var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, claim.OwnerUserId,
-                claim.ConversationId, claim.Id, cancellationToken);
-            var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, claim.OwnerUserId,
-                claim.ConversationId, claim.Id, cancellationToken);
             await using var command = new NpgsqlCommand("""
             SELECT scope.provider_continuation_id, a.system_prompt
             FROM runs r
@@ -4213,12 +4210,11 @@ internal sealed class RunWorker(
                 && !string.Equals(existingThreadId, continuationId, StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     "Provider continuation ID did not match the conversation's durable state.");
-            if (!string.Equals(
-                    HarnessTranscript.WithCompactionAwareness(
-                        CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions,
-                            multiUserChannel)),
-                    expectedSystemPrompt,
-                    StringComparison.Ordinal))
+            // The turn ran on the agent prompt it was given. Project-level overlay changes
+            // (upstream, language packs, project name) and the run-snapshotted MCP and
+            // multi-user blocks do not fail it; the next run's continuation fingerprint
+            // sees the new overlay and starts a fresh native thread.
+            if (!string.Equals(reader.GetString(1), expectedAgentSystemPrompt, StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     "Agent system prompt changed while the native provider turn was running.");
         }
@@ -5051,7 +5047,8 @@ internal sealed class RunWorker(
         }
 
         var agentId = reader.GetGuid(0);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions,
+        var agentSystemPrompt = reader.GetString(1);
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay, mcpInstructions,
             multiUserChannel);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
@@ -5113,7 +5110,8 @@ internal sealed class RunWorker(
             providerContinuationFingerprint,
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
-                frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames);
+                frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
+            agentSystemPrompt);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -6330,7 +6328,9 @@ internal sealed class RunWorker(
         IReadOnlyList<HarnessDurableToolExecution> DurableTools,
         ProviderReasoningReplayPolicy ReplayPolicy, Guid ScopeId,
         string StatusWindow, Guid StatusAnchor, bool StatusRecorded,
-        IReadOnlyList<RuntimeStatusFrame> Frames)
+        IReadOnlyList<RuntimeStatusFrame> Frames,
+        // The agent's own prompt (agents.system_prompt) the system instruction was built from.
+        string AgentSystemPrompt)
     {
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
             new(StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
