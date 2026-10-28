@@ -36,9 +36,6 @@ spec:
         - name: initialize-workspace-permissions
           image: harness-server:4c621b8264e6
           imagePullPolicy: IfNotPresent
-          env:
-            - name: GoalLedger__Mode
-              value: shadow
           command:
             - /bin/bash
             - -euo
@@ -120,9 +117,9 @@ spec:
         - name: server
           image: harness-server:4c621b8264e6
           imagePullPolicy: IfNotPresent
+          # Listens on 8080 through the base image's ASPNETCORE_HTTP_PORTS; setting
+          # ASPNETCORE_URLS as well only makes ASP.NET Core log an override warning.
           env:
-            - name: ASPNETCORE_URLS
-              value: http://+:8080
             - name: HttpsAutomation__Enabled
               value: "true"
             - name: HttpsAutomation__ApiBaseUrl
@@ -348,8 +345,6 @@ spec:
           image: harness-exec-runtime:4c621b8264e6
           imagePullPolicy: IfNotPresent
           env:
-            - name: GoalLedger__Mode
-              value: shadow
             - name: HARNESS_EXEC_WORKSPACE_ROOT
               value: /workspaces
             - name: HARNESS_EXEC_RUNTIME_SOCKET

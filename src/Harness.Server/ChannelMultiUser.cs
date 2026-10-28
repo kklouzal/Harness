@@ -1,3 +1,4 @@
+using System.Collections.Frozen;
 using System.Globalization;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -69,18 +70,90 @@ internal static partial class ChannelSenderLabel
     /// <summary>
     /// What someone said, as it may appear in a labelled message: every opening bracket of
     /// text shaped like a whole prefix (<c>[user: NAME]:</c> on one line, ignoring case, white
-    /// space and invisible format characters, ASCII or full-width brackets and colons) becomes
-    /// <c>(</c>, so the only prefixes the model sees are the ones Harness places at the start of
-    /// a part. Brackets that cannot read as a prefix, such as <c>items[user:]</c> or
-    /// <c>a[user:x]</c> in code, are the speaker's own and stay unchanged.
+    /// space and invisible characters, and written with any lookalike of its letters, brackets
+    /// and colons) becomes <c>(</c>, so the only prefixes the model sees are the ones Harness
+    /// places at the start of a part. Brackets that cannot read as a prefix, such as
+    /// <c>items[user:]</c> or <c>a[user:x]</c> in code, are the speaker's own and stay unchanged.
+    /// The text is judged by its prefix skeleton (UTS #39 style): invisible code points are
+    /// dropped and each lookalike of a prefix character reads as that character, so full-width
+    /// <c>［ｕｓｅｒ：</c>, mathematical letters or Cyrillic <c>е</c> spell a prefix too.
     /// </summary>
-    internal static string Neutralize(string text) =>
-        text.Contains('[') || text.Contains('\uFF3B') ? PrefixOpening().Replace(text, "(") : text;
+    internal static string Neutralize(string text)
+    {
+        // Every lookalike of '[' is U+FF3B, a single UTF-16 unit like '[' itself.
+        if (!text.Contains('[') && !text.Contains('\uFF3B')) return text;
+        var skeleton = new StringBuilder(text.Length);
+        // The text index of each skeleton character; the skeleton is never longer than the text.
+        var origins = new int[text.Length];
+        for (var index = 0; index < text.Length;)
+        {
+            // An unpaired surrogate decodes as U+FFFD, one unit long.
+            Rune.DecodeFromUtf16(text.AsSpan(index), out var rune, out var consumed);
+            if (!IsInvisible(rune))
+            {
+                origins[skeleton.Length] = index;
+                skeleton.Append(PrefixLookalikes.TryGetValue(rune.Value, out var prototype) ? prototype
+                    : rune.IsBmp ? (char)rune.Value : '\uFFFD');
+            }
+            index += consumed;
+        }
+        var matches = PrefixOpening().Matches(skeleton.ToString());
+        if (matches.Count == 0) return text;
+        var result = new StringBuilder(text.Length);
+        var copied = 0;
+        foreach (Match match in matches)
+        {
+            var opening = origins[match.Index];
+            result.Append(text, copied, opening - copied).Append('(');
+            copied = opening + 1;
+        }
+        return result.Append(text, copied, text.Length - copied).ToString();
+    }
 
-    // Invisible: a BMP format character or a tag character (U+E0000-U+E00FF, a surrogate pair).
-    [GeneratedRegex(@"[\[\uFF3B](?=(?:\s|\p{Cf}|\uDB40[\uDC00-\uDCFF])*u(?:\p{Cf}|\uDB40[\uDC00-\uDCFF])*s(?:\p{Cf}|\uDB40[\uDC00-\uDCFF])*e(?:\p{Cf}|\uDB40[\uDC00-\uDCFF])*r(?:\s|\p{Cf}|\uDB40[\uDC00-\uDCFF])*[:\uFF1A][^\]\uFF3D\r\n]{0,200}[\]\uFF3D](?:\s|\p{Cf}|\uDB40[\uDC00-\uDCFF])*[:\uFF1A])",
-        RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\[(?=\s*user\s*:[^\]\r\n]{0,200}\]\s*:)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PrefixOpening();
+
+    // Invisible in a prefix skeleton: a format character (zero-width, bidi controls, tags) or any other
+    // Default_Ignorable_Code_Point (Unicode 18.0 DerivedCoreProperties.txt): the combining grapheme
+    // joiner, Hangul fillers, Khmer inherent vowels, Mongolian and other variation selectors, and the
+    // reserved ignorable ranges.
+    private static bool IsInvisible(Rune rune) =>
+        Rune.GetUnicodeCategory(rune) == UnicodeCategory.Format || rune.Value is 0x034F or (>= 0x115F and <= 0x1160)
+            or (>= 0x17B4 and <= 0x17B5) or (>= 0x180B and <= 0x180F) or 0x2065 or 0x3164 or (>= 0xFE00 and <= 0xFE0F)
+            or 0xFFA0 or (>= 0xFFF0 and <= 0xFFF8) or (>= 0xE0000 and <= 0xE0FFF);
+
+    // Every single code point that Unicode confusables.txt (UTS #39 security data, version 18.0.0,
+    // 2026-08-06) gives one of the prefix characters as its prototype; case is matched separately.
+    // Regenerate from the lines "<source> ; <prototype> ; MA" whose source is one code point and whose
+    // prototype is u, U, s, S, e, E, r, R, ':', '[' or ']'.
+    private static readonly FrozenDictionary<int, char> PrefixLookalikes = new (char Prototype, string Lookalikes)[]
+    {
+        ('u', "\u028B\u03C5\u057D\u1D1C\uA79F\uAB4E\uAB52\uFF55\U000104F6\U000118D8\U0001D42E\U0001D462" +
+            "\U0001D496\U0001D4CA\U0001D4FE\U0001D532\U0001D566\U0001D59A\U0001D5CE\U0001D602\U0001D636\U0001D66A\U0001D69E\U0001D6D6" +
+            "\U0001D710\U0001D74A\U0001D784\U0001D7BE"),
+        ('U', "\u054D\u1200\u144C\u222A\u22C3\uA4F4\uFF35\U000104CE\U000118B8\U00016F42\U0001CCEA\U0001D414" +
+            "\U0001D448\U0001D47C\U0001D4B0\U0001D4E4\U0001D518\U0001D54C\U0001D580\U0001D5B4\U0001D5E8\U0001D61C\U0001D650\U0001D684"),
+        ('s', "\u01BD\u0455\u0D1F\uA731\uABAA\uFF53\U00010448\U000118C1\U0001D42C\U0001D460\U0001D494\U0001D4C8" +
+            "\U0001D4FC\U0001D530\U0001D564\U0001D598\U0001D5CC\U0001D600\U0001D634\U0001D668\U0001D69C"),
+        ('S', "\u0405\u054F\u10BD\u10FD\u13D5\u13DA\u1CBD\uA4E2\uA576\uFF33\U00010296\U00010420" +
+            "\U00016AD6\U00016F3A\U0001CCE8\U0001D412\U0001D446\U0001D47A\U0001D4AE\U0001D4E2\U0001D516\U0001D54A\U0001D57E\U0001D5B2" +
+            "\U0001D5E6\U0001D61A\U0001D64E\U0001D682"),
+        ('e', "\u0435\u04BD\u212E\u212F\u2147\uAB32\uFF45\U0001D41E\U0001D452\U0001D486\U0001D4EE\U0001D522" +
+            "\U0001D556\U0001D58A\U0001D5BE\U0001D5F2\U0001D626\U0001D65A\U0001D68E"),
+        ('E', "\u0395\u0415\u13AC\u2130\u22FF\u2D39\uA4F0\uA5CB\uFF25\U00010286\U000118A6\U000118AE" +
+            "\U0001CCDA\U0001D404\U0001D438\U0001D46C\U0001D4D4\U0001D508\U0001D53C\U0001D570\U0001D5A4\U0001D5D8\U0001D60C\U0001D640" +
+            "\U0001D674\U0001D6AC\U0001D6E6\U0001D720\U0001D75A\U0001D794\U0001DF81"),
+        ('r', "\u0433\u1D26\u2C85\uAB47\uAB48\uAB81\uFF52\U00016A19\U0001D42B\U0001D45F\U0001D493\U0001D4C7" +
+            "\U0001D4FB\U0001D52F\U0001D563\U0001D597\U0001D5CB\U0001D5FF\U0001D633\U0001D667\U0001D69B"),
+        ('R', "\u01A6\u024C\u13A1\u13D2\u1587\u211B\u211C\u211D\uA4E3\uFF32\U000104B4\U00016F35" +
+            "\U0001CCE7\U0001D216\U0001D411\U0001D445\U0001D479\U0001D4E1\U0001D57D\U0001D5B1\U0001D5E5\U0001D619\U0001D64D\U0001D681"),
+        (':', "\u02D0\u02F8\u0589\u05C3\u0703\u0704\u0831\u0903\u0A83\u1361\u1393\u16EC" +
+            "\u1803\u1809\u205A\u2236\uA4FD\uA789\uFE13\uFE30\uFE55\uFF1A\U0001015B\U00010AF5" +
+            "\U00011002\U00011082\U00011182\U0001123A\U000115BE\U000116AC\U00011838\U00011DD9\U0001D108"),
+        ('[', "\uFF3B"),
+        (']', "\uFF3D")
+    }.SelectMany(entry => entry.Lookalikes.EnumerateRunes().Select(rune => KeyValuePair.Create(rune.Value, entry.Prototype)))
+        .ToFrozenDictionary();
 
     private static string Trim(string text) => text.TrimEnd(' ', ':').TrimStart(' ');
 

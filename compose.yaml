@@ -23,8 +23,8 @@ services:
     build:
       context: .
       dockerfile: src/Harness.Server/Dockerfile
+    # Listens on 8080 through the base image's ASPNETCORE_HTTP_PORTS.
     environment:
-      ASPNETCORE_URLS: http://+:8080
       TrustedLan__IdentityKey: ${HARNESS_TRUSTED_LAN_IDENTITY_KEY:-local-user}
       TrustedLan__DisplayName: ${HARNESS_TRUSTED_LAN_DISPLAY_NAME:-Local User}
       WebPush__PublicKey: ${HARNESS_WEB_PUSH_PUBLIC_KEY:-}

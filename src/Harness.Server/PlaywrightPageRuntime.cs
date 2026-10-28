@@ -69,6 +69,7 @@ internal sealed record PlaywrightSessionClosed(
 internal static partial class PlaywrightPageRunner
 {
     private const string NodeExecutable = "/usr/local/bin/node";
+    private static readonly TimeSpan DaemonShutdownGrace = TimeSpan.FromSeconds(2);
     private const string DaemonScript =
         "/opt/harness-browser/node_modules/playwright-core/lib/entry/cliDaemon.js";
 
@@ -283,7 +284,11 @@ internal static partial class PlaywrightPageRunner
         {
             var processId = FindSessionDaemonProcessId(workspace, runtimeSession);
             if (processId is null) return true;
-            await ExecTool.TerminateProcessGroupAsync(processId.Value);
+            // The daemon leads its own group; it and its browser are stopped through pinned
+            // process handles, never by a numeric group that may have been reused.
+            if (!await StartedProcessSignals.TerminateIdentifiedGroupAsync(processId.Value,
+                    pid => FindSessionDaemonProcessId(workspace, runtimeSession) == pid, DaemonShutdownGrace))
+                return false;
             return FindSessionDaemonProcessId(workspace, runtimeSession) is null;
         }
         catch (Exception exception) when (
@@ -301,39 +306,60 @@ internal static partial class PlaywrightPageRunner
         && string.Equals(parsedSession, runtimeSession, StringComparison.Ordinal);
 
     internal static IReadOnlyList<PlaywrightDaemonSession> EnumerateSessionDaemons(
-        string workspaceRoot)
+        string workspaceRoot) => EnumerateSessionDaemons(workspaceRoot, out _);
+
+    /// <param name="uninspectable">Sessions of live daemons whose working directory or start
+    /// time could not be read: neither absence nor a match is known for them.</param>
+    internal static IReadOnlyList<PlaywrightDaemonSession> EnumerateSessionDaemons(
+        string workspaceRoot, out IReadOnlySet<string> uninspectable)
     {
+        var unknown = new HashSet<string>(StringComparer.Ordinal);
+        uninspectable = unknown;
         if (!OperatingSystem.IsLinux()) return [];
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspaceRoot));
         var sessions = new List<PlaywrightDaemonSession>();
         foreach (var path in Directory.EnumerateDirectories("/proc"))
         {
             if (!int.TryParse(Path.GetFileName(path), out var processId)) continue;
+            Microsoft.Win32.SafeHandles.SafeFileHandle? pinned = null;
+            string? matchedSession = null;
             try
             {
+                // Pinned across the reads below, so command line, directory and start time
+                // all describe one process, not a PID that was reused between them.
+                pinned = StartedProcessSignals.Pin(processId);
+                if (pinned is null) continue;
                 var commandLine = File.ReadAllBytes(Path.Combine(path, "cmdline"));
                 if (!TryParseSessionDaemonCommandLine(commandLine, out var runtimeSession))
                     continue;
+                matchedSession = runtimeSession;
                 var workingDirectory = new DirectoryInfo(
                     Path.Combine(path, "cwd")).ResolveLinkTarget(returnFinalTarget: true);
                 if (workingDirectory is null
                     || !TryGetAgentWorkspace(root, workingDirectory.FullName, out var workspace))
                     continue;
                 using var process = Process.GetProcessById(processId);
-                sessions.Add(new PlaywrightDaemonSession(
-                    processId,
-                    workspace,
-                    runtimeSession,
-                    new DateTimeOffset(process.StartTime.ToUniversalTime())));
+                var startedAt = new DateTimeOffset(process.StartTime.ToUniversalTime());
+                if (!StartedProcessSignals.IsAlive(pinned)) continue;
+                sessions.Add(new PlaywrightDaemonSession(processId, workspace, runtimeSession, startedAt));
             }
             catch (Exception exception) when (
                 exception is IOException or UnauthorizedAccessException
                     or ArgumentException or InvalidOperationException)
             {
-                // Processes routinely exit while /proc is being enumerated.
+                // Processes routinely exit while /proc is being enumerated; a daemon that is
+                // still alive but could not be read is unknown, not absent.
+                if (matchedSession is not null && pinned is not null && IsStillAlive(pinned)) unknown.Add(matchedSession);
             }
+            finally { pinned?.Dispose(); }
         }
         return sessions;
+    }
+
+    private static bool IsStillAlive(Microsoft.Win32.SafeHandles.SafeFileHandle pinned)
+    {
+        try { return StartedProcessSignals.IsAlive(pinned); }
+        catch (IOException) { return true; }
     }
 
     internal static async Task<bool> TerminateDaemonBestEffortAsync(
@@ -349,7 +375,13 @@ internal static partial class PlaywrightPageRunner
                 || !string.Equals(
                     current.RuntimeSession, session.RuntimeSession, StringComparison.Ordinal))
                 return current is null;
-            await ExecTool.TerminateProcessGroupAsync(session.ProcessId);
+            bool IsSameDaemon(int processId) => EnumerateSessionDaemons(workspaceRoot).Any(candidate =>
+                candidate.ProcessId == processId
+                && string.Equals(candidate.Workspace, session.Workspace, StringComparison.Ordinal)
+                && string.Equals(candidate.RuntimeSession, session.RuntimeSession, StringComparison.Ordinal));
+            if (!await StartedProcessSignals.TerminateIdentifiedGroupAsync(session.ProcessId, IsSameDaemon,
+                    DaemonShutdownGrace))
+                return false;
             return EnumerateSessionDaemons(workspaceRoot)
                 .All(candidate => candidate.ProcessId != session.ProcessId);
         }
@@ -367,12 +399,16 @@ internal static partial class PlaywrightPageRunner
     {
         var expectedWorkingDirectory = Path.TrimEndingDirectorySeparator(
             Path.GetFullPath(workspace));
-        return EnumerateSessionDaemons(Path.GetDirectoryName(expectedWorkingDirectory)!)
+        var found = EnumerateSessionDaemons(Path.GetDirectoryName(expectedWorkingDirectory)!, out var uninspectable)
             .FirstOrDefault(candidate =>
                 string.Equals(candidate.Workspace, expectedWorkingDirectory, StringComparison.Ordinal)
                 && string.Equals(
                     candidate.RuntimeSession, runtimeSession, StringComparison.Ordinal))
             ?.ProcessId;
+        // Absence is a cleanup proof only when no live daemon of this session was unreadable.
+        if (found is null && uninspectable.Contains(runtimeSession))
+            throw new IOException("A live browser daemon of this session could not be inspected; its cleanup is unconfirmed.");
+        return found;
     }
 
     private static bool TryParseSessionDaemonCommandLine(

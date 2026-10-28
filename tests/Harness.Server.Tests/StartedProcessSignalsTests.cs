@@ -1,0 +1,120 @@
+using System.Diagnostics;
+using System.Text;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class StartedProcessSignalsTests
+{
+    private static Process StartShell(string script)
+    {
+        var info = new ProcessStartInfo("/bin/sh") { UseShellExecute = false, RedirectStandardInput = true };
+        info.ArgumentList.Add("-c");
+        info.ArgumentList.Add(script);
+        info.ArgumentList.Add("identity-" + Guid.NewGuid().ToString("N"));
+        var process = new Process { StartInfo = info, EnableRaisingEvents = true };
+        Assert.True(process.Start());
+        return process;
+    }
+
+    [Fact]
+    public async Task SignalReachesTheStartedProcessThroughItsProvedHandleThenReportsItsExit()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Process handles are a Linux contract.");
+        // The shell itself blocks in its read builtin: no child, and its command line stays
+        // the started one.
+        using var process = StartShell("read line");
+        Assert.Equal(StartedProcessSignals.Outcome.Delivered, StartedProcessSignals.Signal(process, StartedProcessSignals.SigTerm));
+        await process.WaitForExitAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10),
+            TestContext.Current.CancellationToken);
+        Assert.Equal(143, process.ExitCode);
+        Assert.Equal(StartedProcessSignals.Outcome.Exited, StartedProcessSignals.Signal(process, StartedProcessSignals.SigKill));
+    }
+
+    [Fact]
+    public async Task APidThatNowNamesAnotherProcessIsReportedExitedAndNeverSignaled()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Process handles are a Linux contract.");
+        // A live process stands in for the one a recycled PID names: the started argv expected
+        // for that PID differs (another identity token), so nothing may be delivered to it.
+        using var unrelated = StartShell("read line");
+        try
+        {
+            var expected = new ProcessStartInfo("/bin/sh");
+            expected.ArgumentList.Add("-c");
+            expected.ArgumentList.Add("read line");
+            expected.ArgumentList.Add("identity-" + Guid.NewGuid().ToString("N"));
+            Assert.Equal(StartedProcessSignals.Outcome.Exited,
+                StartedProcessSignals.Signal(unrelated.Id, expected, StartedProcessSignals.SigKill));
+            await Task.Delay(200, TestContext.Current.CancellationToken);
+            Assert.False(unrelated.HasExited);
+        }
+        finally
+        {
+            unrelated.Kill();
+            await unrelated.WaitForExitAsync(TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task IdentifiedGroupTerminationStopsTheGroupOnlyWhileItsLeaderIsRecognized()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists("/usr/bin/setsid"),
+            "Process handles and setsid are Linux contracts.");
+        var info = new ProcessStartInfo("/usr/bin/setsid") { UseShellExecute = false, RedirectStandardOutput = true };
+        info.ArgumentList.Add("/bin/sh");
+        info.ArgumentList.Add("-c");
+        info.ArgumentList.Add("sleep 60 & sleep 60 & echo ready; wait");
+        info.ArgumentList.Add("group-" + Guid.NewGuid().ToString("N"));
+        using var started = Process.Start(info)!;
+        try
+        {
+            // The started process is not a group leader, so setsid execs the shell as the leader
+            // of its own session and group: the group ID is the started PID.
+            Assert.Equal("ready", await started.StandardOutput.ReadLineAsync(TestContext.Current.CancellationToken));
+            var leader = started.Id;
+            Assert.Equal(3, ExecTool.GetLiveProcessGroupMembers(leader).Count);
+
+            // A leader PID that no longer names the identified process: nothing is signaled.
+            Assert.True(await StartedProcessSignals.TerminateIdentifiedGroupAsync(leader, _ => false, TimeSpan.FromSeconds(1)));
+            Assert.Equal(3, ExecTool.GetLiveProcessGroupMembers(leader).Count);
+
+            Assert.True(await StartedProcessSignals.TerminateIdentifiedGroupAsync(leader, pid => pid == leader, TimeSpan.FromSeconds(2)));
+            await started.WaitForExitAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(10),
+                TestContext.Current.CancellationToken);
+            Assert.Empty(ExecTool.GetLiveProcessGroupMembers(leader));
+        }
+        finally
+        {
+            if (!started.HasExited) started.Kill(entireProcessTree: true);
+        }
+    }
+
+    [Fact]
+    public void CommandLineMatchingIsExactExceptForThePathResolvedBareExecutableName()
+    {
+        static byte[] Line(params string[] argv) => Encoding.UTF8.GetBytes(string.Concat(argv.Select(value => value + "\0")));
+        var absolute = new ProcessStartInfo("/app/harness-exec-launcher");
+        absolute.ArgumentList.Add("--identity");
+        absolute.ArgumentList.Add("0123");
+        var (executable, arguments) = StartedProcessSignals.ExpectedCommandLine(absolute);
+        Assert.True(StartedProcessSignals.Matches(Line("/app/harness-exec-launcher", "--identity", "0123"),
+            absolute.FileName, executable, arguments));
+        Assert.False(StartedProcessSignals.Matches(Line("/app/harness-exec-launcher", "--identity", "0124"),
+            absolute.FileName, executable, arguments));
+        Assert.False(StartedProcessSignals.Matches(Line("/other/harness-exec-launcher", "--identity", "0123"),
+            absolute.FileName, executable, arguments));
+        Assert.False(StartedProcessSignals.Matches(Line("/app/harness-exec-launcher", "--identity", "0123", "extra"),
+            absolute.FileName, executable, arguments));
+        Assert.False(StartedProcessSignals.Matches([], absolute.FileName, executable, arguments)); // zombie
+
+        var bare = new ProcessStartInfo("python3");
+        bare.ArgumentList.Add("helper.py");
+        (executable, arguments) = StartedProcessSignals.ExpectedCommandLine(bare);
+        Assert.True(StartedProcessSignals.Matches(Line("/usr/bin/python3", "helper.py"), bare.FileName, executable, arguments));
+        Assert.True(StartedProcessSignals.Matches(Line("python3", "helper.py"), bare.FileName, executable, arguments));
+        Assert.False(StartedProcessSignals.Matches(Line("/usr/bin/notpython3", "helper.py"), bare.FileName, executable, arguments));
+        Assert.Throws<InvalidOperationException>(() => StartedProcessSignals.ExpectedCommandLine(new ProcessStartInfo("bin/tool")));
+        Assert.Throws<InvalidOperationException>(() => StartedProcessSignals.ExpectedCommandLine(new ProcessStartInfo("/bin/tool", "a b")));
+    }
+}

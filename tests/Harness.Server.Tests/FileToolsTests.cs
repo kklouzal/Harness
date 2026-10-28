@@ -7,10 +7,16 @@ namespace Harness.Server.Tests;
 
 public sealed class FileToolsTests : IDisposable
 {
-    private readonly string _workspace = System.IO.Path.Combine(
-        System.IO.Path.GetTempPath(), "harness-file-tools", Guid.NewGuid().ToString("N"));
+    // Each instance owns its parent, which also holds the root's publication staging sibling.
+    private readonly string _root;
+    private readonly string _workspace;
 
-    public FileToolsTests() => Directory.CreateDirectory(_workspace);
+    public FileToolsTests()
+    {
+        _root = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "harness-file-tools", Guid.NewGuid().ToString("N"));
+        _workspace = System.IO.Path.Combine(_root, "workspace");
+        Directory.CreateDirectory(_workspace);
+    }
 
     [Theory]
     [InlineData("{}")]
@@ -748,6 +754,7 @@ public sealed class FileToolsTests : IDisposable
         if (!OperatingSystem.IsWindows())
             Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite, File.GetUnixFileMode(path));
         Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+        AssertNoStagedFiles();
     }
 
     [Fact]
@@ -890,6 +897,7 @@ public sealed class FileToolsTests : IDisposable
             (result.Outcome, result.Code, result.Strategy, result.Changed));
         Assert.Equal("external change", await File.ReadAllTextAsync(path));
         Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+        AssertNoStagedFiles();
     }
 
     [Fact]
@@ -920,6 +928,7 @@ public sealed class FileToolsTests : IDisposable
                 (result.Outcome, result.Code, result.Changed));
             Assert.Equal("private-state", await File.ReadAllTextAsync(privateFile));
             Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+            AssertNoStagedFiles();
         }
         finally
         {
@@ -939,6 +948,7 @@ public sealed class FileToolsTests : IDisposable
         Assert.Null(result.CurrentSha256);
         Assert.Equal(content, await File.ReadAllTextAsync(Path("nested/deeper/new.txt")));
         Assert.Empty(Directory.EnumerateFiles(Path("nested/deeper"), ".*.tmp"));
+        AssertNoStagedFiles();
     }
 
     [Fact]
@@ -951,6 +961,7 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(("success", "written"), (result.Outcome, result.Code));
         Assert.Equal("content", await File.ReadAllTextAsync(Path(fileName)));
         Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+        AssertNoStagedFiles();
     }
 
     [Fact]
@@ -1052,6 +1063,83 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(("conflict", "race_conflict"), (result.Outcome, result.Code));
         Assert.Equal("external change", await File.ReadAllTextAsync(path));
         Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+        AssertNoStagedFiles();
+    }
+
+    [Theory]
+    [InlineData("edit")]
+    [InlineData("replace")]
+    [InlineData("create")]
+    public async Task PublicationNeverReportsPreparedBytesForASubstitutedRegularStagingFile(string operation)
+    {
+        const string relativePath = "regular-staging-substitution.txt";
+        var path = Path(relativePath);
+        var before = Encoding.UTF8.GetBytes("before target after");
+        var prepared = Encoding.UTF8.GetBytes("before prepared after");
+        if (operation != "create") await File.WriteAllBytesAsync(path, before);
+        var substitutedRegularFile = false;
+        var hookRan = false;
+        Task SubstituteVisibleStagingFile()
+        {
+            // The hooks run after the prepared file is staged and before publication. A
+            // workspace writer (any sandboxed command) can replace every name it can see;
+            // a protected source has no name inside the workspace, and the publication
+            // oracle below is the same in either case.
+            hookRan = true;
+            var staging = Directory.EnumerateFiles(_workspace, "*.tmp", SearchOption.AllDirectories).SingleOrDefault();
+            if (staging is not null)
+            {
+                File.Delete(staging);
+                // Same length, valid UTF-8, different regular inode and bytes:
+                // neither a file-kind nor a size check can establish ownership.
+                File.WriteAllBytes(staging, Enumerable.Repeat((byte)'!', prepared.Length).ToArray());
+                substitutedRegularFile = true;
+            }
+            // The prepared bytes are staged beside the root, outside the workspace subtree.
+            var protectedStaging = System.IO.Path.Combine(
+                System.IO.Path.GetDirectoryName(_workspace)!, WorkspaceFileSystem.PublicationStagingDirectoryName);
+            Assert.Contains(Directory.EnumerateFiles(protectedStaging),
+                file => File.ReadAllBytes(file).AsSpan().SequenceEqual(prepared));
+            return Task.CompletedTask;
+        }
+
+        string outcome;
+        string code;
+        string? reportedHash;
+        if (operation == "edit")
+        {
+            var result = await FileTools.EditAsync(
+                new FileTools.EditFileArguments(relativePath, [new("target", "prepared")], Sha(before)),
+                _workspace, beforeRevalidation: SubstituteVisibleStagingFile);
+            (outcome, code, reportedHash) = (result.Outcome, result.Code, result.NewSha256);
+        }
+        else
+        {
+            var result = await FileTools.CreateAsync(
+                new FileTools.CreateFileArguments(relativePath, Encoding.UTF8.GetString(prepared),
+                    operation == "replace" ? Sha(before) : null),
+                _workspace, beforePublish: SubstituteVisibleStagingFile);
+            (outcome, code, reportedHash) = (result.Outcome, result.Code, result.Sha256);
+        }
+
+        Assert.True(hookRan);
+        Assert.False(substitutedRegularFile, "The staged file had a name inside the workspace.");
+        if (outcome == "success")
+        {
+            var actual = await File.ReadAllBytesAsync(path);
+            Assert.True(Sha(actual) == reportedHash,
+                $"{operation} reported prepared sha256 {reportedHash}, but published {Sha(actual)}; " +
+                $"the existing hook substituted a same-length regular staging file: {substitutedRegularFile}.");
+            Assert.Equal(prepared, actual);
+        }
+        else
+        {
+            Assert.Equal("race_conflict", code);
+            if (operation == "create") Assert.False(File.Exists(path));
+            else Assert.Equal(before, await File.ReadAllBytesAsync(path));
+        }
+        Assert.Empty(Directory.EnumerateFiles(_workspace, ".harness-*.tmp"));
+        AssertNoStagedFiles();
     }
 
     [Fact]
@@ -1081,6 +1169,7 @@ public sealed class FileToolsTests : IDisposable
             Assert.Equal(("conflict", "race_conflict"), (result.Outcome, result.Code));
             Assert.Equal("private-state", await File.ReadAllTextAsync(privateFile));
             Assert.Empty(Directory.EnumerateFiles(_workspace, ".*.tmp"));
+            AssertNoStagedFiles();
         }
         finally
         {
@@ -1109,6 +1198,7 @@ public sealed class FileToolsTests : IDisposable
         Assert.False(File.Exists(Path("parent-race/new.txt")));
         Assert.False(File.Exists(Path("parent-race-moved/new.txt")));
         Assert.Empty(Directory.EnumerateFiles(movedParent, ".*.tmp"));
+        AssertNoStagedFiles();
     }
 
     [Fact]
@@ -1195,7 +1285,16 @@ public sealed class FileToolsTests : IDisposable
         new FileTools.CreateFileArguments(path, content, expectedHash), _workspace);
 
     private string Path(string relative) => System.IO.Path.Combine(_workspace, relative);
+
+    // Publication stages files in the protected sibling of the root; nothing may be left there
+    // once an operation has returned.
+    private void AssertNoStagedFiles()
+    {
+        var staging = System.IO.Path.Combine(System.IO.Path.GetDirectoryName(_workspace)!,
+            WorkspaceFileSystem.PublicationStagingDirectoryName);
+        if (Directory.Exists(staging)) Assert.Empty(Directory.EnumerateFileSystemEntries(staging));
+    }
     private static string Sha(byte[] bytes) => Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
 
-    public void Dispose() => Directory.Delete(_workspace, recursive: true);
+    public void Dispose() => Directory.Delete(_root, recursive: true);
 }

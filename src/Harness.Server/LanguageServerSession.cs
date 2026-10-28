@@ -481,14 +481,20 @@ internal sealed class LanguageServerInstance
         }
     }
 
-    // A blocked stdin write: kill the process (its pipes close, the writer fails, the
-    // connection completes and the session records a crash).
+    // A blocked stdin write: stop the process (its pipes close, the writer fails, the
+    // connection completes and the session records a crash). The trusted launcher is asked to
+    // stop the server it owns, through a proved process handle; the managed development
+    // sandbox has no owner and kills the tree.
     private void Kill()
     {
-        try { _process.Kill(entireProcessTree: true); }
+        try
+        {
+            if (_options.UseTrustedLauncher) _ = StartedProcessSignals.Signal(_process, StartedProcessSignals.SigTerm);
+            else _process.Kill(entireProcessTree: true);
+        }
         catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception
-                                          or NotSupportedException)
-        { }
+                                          or NotSupportedException or IOException)
+        { /* An exited process has nothing to stop; the connection's own failure reports the crash. */ }
     }
     private bool _saveNotifications;
     private bool _saveIncludesText;

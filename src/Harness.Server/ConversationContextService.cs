@@ -270,13 +270,16 @@ internal sealed class ConversationContextService(
             cancellationToken, connection, transaction,
             providerAdapters.GetDescriptor(provider.Type).Supports(ProviderCapabilities.NativeContinuation));
         var statusFrames = await RuntimeStatusFrames.LoadAsync(connection, transaction, scopeId, window, cancellationToken);
+        // Every durable input is read. End the snapshot and return its pooled connection before the
+        // model-support lookup, which can be a remote provider request.
+        await transaction.CommitAsync(cancellationToken);
+        await connection.DisposeAsync();
         var replayPolicy = ProviderReasoningReplayPolicy.Unknown;
         if (!providerAdapters.GetDescriptor(provider.Type).Supports(ProviderCapabilities.NativeContinuation)
             && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out var metrics))
             replayPolicy = HarnessProviderModelSupport.Validate(await metrics!.GetModelSupportAsync(provider, cancellationToken)).ReplayPolicy;
         var replayHistory = HarnessReasoningReplay.Project(messages, tools, replayPolicy);
         var projected = ConversationCompactionProjection.Apply(replayHistory.Messages, replayHistory.Tools, compaction);
-        await transaction.CommitAsync(cancellationToken);
         return new(systemPrompt, provider, compaction, projected.Messages, projected.Tools,
             goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills, replayPolicy, statusFrames);
     }

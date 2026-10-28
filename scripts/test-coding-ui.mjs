@@ -597,6 +597,7 @@ async function route(state, request) {
         checks: { state: 'failure', total: 4, failed: 1, partial: true } }
       return json({ pullRequest: state.pullRequests[id], created: true, push: 'created' })
     }
+    if (tail === 'messages' && state.failHistory?.delete(id)) return json({ error: 'Controlled history failure' }, 503)
     if (tail === 'messages') return json(state.transcripts[id]?.messages ?? [{ id: uuid(800), conversationId: id, runId: null, runSequence: null,
       role: 'user', content: 'Build the Coding mode UI.', createdAt: stamp(2) }])
     if (tail === 'runs') return json(state.transcripts[id]?.runs ?? [])
@@ -1806,6 +1807,17 @@ try {
         { conversationId: childConversations.running, runId: subagentIds.running, sequence: 0, text: 'Tracing the tokenizer…', reset: true, complete: false }])
       await transcript.locator('.partial-assistant', { hasText: 'Tracing the tokenizer…' }).waitFor()
       await shot('subagents-desktop-drilldown')
+    })
+    await check('subagents: a failed full-history read is shown, and the next complete read clears it', async () => {
+      const match = `/conversations/${childConversations.running}/events`
+      const problem = page.locator('.subagent-view-problem')
+      state.failHistory = new Set([childConversations.running])
+      await page.evaluate(([value, data]) => window.__emit(value, 'conversation-history-invalidated', data), [match, { conversationId: childConversations.running }])
+      await problem.getByText(/The subagent’s full history could not be loaded/).waitFor()
+      await problem.getByRole('button', { name: 'Retry' }).waitFor()
+      await page.evaluate(([value, data]) => window.__emit(value, 'conversation-history-invalidated', data), [match, { conversationId: childConversations.running }])
+      await problem.waitFor({ state: 'detached' })
+      await page.getByRole('region', { name: 'Subagent transcript' }).getByText('Inspect the parser and report evidence.').waitFor()
     })
     await check('subagents: the parent snapshot updates the shown child’s status and rate without extra reads', async () => {
       const requestsBefore = state.requests.length

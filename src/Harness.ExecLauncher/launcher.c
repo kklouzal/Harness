@@ -35,16 +35,25 @@
 #ifndef LANDLOCK_SCOPE_SIGNAL
 #define LANDLOCK_SCOPE_SIGNAL (1ULL << 1)
 #endif
+#ifndef LANDLOCK_ACCESS_NET_BIND_TCP
+#define LANDLOCK_ACCESS_NET_BIND_TCP (1ULL << 0)
+#endif
+#ifndef LANDLOCK_ACCESS_NET_CONNECT_TCP
+#define LANDLOCK_ACCESS_NET_CONNECT_TCP (1ULL << 1)
+#endif
 #ifndef SYS_openat2
 #define SYS_openat2 437
 #endif
 
 #define INTERACTIVE_ARGUMENT "--interactive"
-#define PLAYWRIGHT_ARGUMENT "--playwright"
+#define IDENTITY_ARGUMENT "--identity"
+#define IDENTITY_TEXT_LENGTH 32
+#define NO_NETWORK_ARGUMENT "--no-network"
 #define PLAYWRIGHT_EXECUTABLE "/usr/local/bin/playwright-cli"
 #define SETTLEMENT_PROOF_ARGUMENT "--settlement-proof"
 #define POLICY_ARGUMENT "--policy"
 #define GIT_ARGUMENT "--git"
+#define EXEC_ARGUMENT "--exec"
 #define GIT_EXECUTABLE "/usr/bin/git"
 #define MAX_POLICY_ENTRIES 32
 #define MAX_PATH_BYTES 4096
@@ -96,6 +105,10 @@ struct policy_entry {
 };
 static const char *execution_root = "/workspaces";
 static int policy_requested = 0;
+// --no-network: TCP bind/connect are denied by Landlock (ABI 4, Linux 6.7) for
+// project checks. Older kernels cannot express it; the caller's offline
+// configuration remains the only control there. UDP is never covered.
+static int network_denied = 0;
 static size_t policy_count = 0;
 static struct policy_entry policy_entries[MAX_POLICY_ENTRIES];
 static char policy_project[MAX_PATH_BYTES];
@@ -365,12 +378,17 @@ static int create_confinement_ruleset(uint64_t *handled_access)
     if (abi >= 5)
         handled |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
 
+    // No network rule is ever added, so every handled network right is denied.
+    uint64_t handled_network = network_denied && abi >= 4
+        ? LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP : 0;
     struct harness_ruleset_attr ruleset_attribute = {
         .handled_access_fs = handled,
-        .handled_access_net = 0,
+        .handled_access_net = handled_network,
         .scoped = abi >= 6 ? LANDLOCK_SCOPE_SIGNAL : 0
     };
-    size_t attribute_size = abi >= 6 ? sizeof(ruleset_attribute) : sizeof(uint64_t);
+    // Each ABI accepts exactly the prefix it knows: fs (1), +net (4), +scoped (6).
+    size_t attribute_size = abi >= 6 ? sizeof(ruleset_attribute)
+        : abi >= 4 ? 2 * sizeof(uint64_t) : sizeof(uint64_t);
     int ruleset = create_ruleset(&ruleset_attribute, attribute_size, 0);
     if (ruleset < 0)
         fail("could not create Landlock ruleset");
@@ -518,17 +536,24 @@ static void exec_command_child(void *context)
     exec_command((const char *)context);
 }
 
+// --exec: an absolute program and its arguments, each its own argv string, without a
+// shell. A long argument list (a project check's files) then needs only the total argv
+// bound, not the 128 KiB bound of the single string a shell command would be.
+static void exec_program(char **arguments)
+{
+    umask(002);
+    execv(arguments[0], arguments);
+    fail("could not execute program");
+}
+
+static void exec_program_child(void *context)
+{
+    exec_program((char **)context);
+}
+
 static void exec_git_child(void *context)
 {
     exec_git((char **)context);
-}
-
-static void exec_playwright(char **arguments)
-{
-    umask(002);
-    arguments[0] = (char *)PLAYWRIGHT_EXECUTABLE;
-    execv(PLAYWRIGHT_EXECUTABLE, arguments);
-    fail("could not execute Playwright CLI");
 }
 
 static int parse_dimension(const char *text)
@@ -958,6 +983,11 @@ static int run_supervised_git(char **arguments)
     return run_supervised(exec_git_child, arguments);
 }
 
+static int run_supervised_program(char **arguments)
+{
+    return run_supervised(exec_program_child, arguments);
+}
+
 static int relay_interactive(pid_t child, int master)
 {
     signal(SIGPIPE, SIG_IGN);
@@ -1234,11 +1264,25 @@ static void invalid_invocation(void)
     fail("invalid invocation");
 }
 
-// Grammar (strictly left to right; anything else fails closed):
-//   [--settlement-proof PROOF] [--policy COUNT {CLASS PATH}xCOUNT] WORKSPACE COMMAND
-//   [--policy COUNT {CLASS PATH}xCOUNT] --interactive WORKSPACE ROWS COLUMNS COMMAND
-//   [--settlement-proof PROOF] --policy COUNT {CLASS PATH}xCOUNT --git WORKSPACE GITARG...
-//   --playwright WORKSPACE ARG...                (agent root, no policy)
+// A per-launch identity token: 32 lowercase hexadecimal characters.
+static int is_identity_token(const char *text)
+{
+    if (strlen(text) != IDENTITY_TEXT_LENGTH)
+        return 0;
+    for (const char *p = text; *p; p++)
+        if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f')))
+            return 0;
+    return 1;
+}
+
+// Grammar (strictly left to right; anything else fails closed). PREFIX is
+// [--identity ID] [--settlement-proof PROOF] [--no-network]; the identity is
+// never interpreted: it makes this launch's command line unique, so the runtime
+// can prove which process a pinned process handle names before signaling it.
+//   PREFIX [--policy COUNT {CLASS PATH}xCOUNT] WORKSPACE COMMAND
+//   [--identity ID] [--no-network] [--policy COUNT {CLASS PATH}xCOUNT] --interactive WORKSPACE ROWS COLUMNS COMMAND
+//   PREFIX --policy COUNT {CLASS PATH}xCOUNT --git WORKSPACE GITARG...
+//   PREFIX [--policy COUNT {CLASS PATH}xCOUNT] --exec WORKSPACE /ABSOLUTE/PROGRAM ARG...
 //   <browser owner mode> PROOF WORKSPACE -s=...  (agent root, no policy)
 int main(int argc, char **argv)
 {
@@ -1257,17 +1301,15 @@ int main(int argc, char **argv)
     }
     if (argc > 1 && (strcmp(argv[1], HPO_MANAGED_MODE) == 0 || strcmp(argv[1], HPO_MAINTENANCE_MODE) == 0))
         invalid_invocation();
-    if (argc > 1 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0) {
-        if (argc < 4)
-            invalid_invocation();
-        enter_workspace(argv[2], workspace);
-        apply_landlock(workspace);
-        if (setsid() < 0)
-            fail("could not create command process group");
-        exec_playwright(&argv[2]);
-    }
 
     int index = 1;
+    if (index < argc && strcmp(argv[index], IDENTITY_ARGUMENT) == 0) {
+        if (index + 1 >= argc || !is_identity_token(argv[index + 1])) {
+            errno = EINVAL;
+            fail("invalid launch identity");
+        }
+        index += 2;
+    }
     int proof_mode = 0;
     if (index < argc && strcmp(argv[index], SETTLEMENT_PROOF_ARGUMENT) == 0) {
         if (index + 1 >= argc)
@@ -1276,11 +1318,16 @@ int main(int argc, char **argv)
         proof_mode = 1;
         index += 2;
     }
+    if (index < argc && strcmp(argv[index], NO_NETWORK_ARGUMENT) == 0) {
+        network_denied = 1;
+        index++;
+    }
     if (index < argc && strcmp(argv[index], POLICY_ARGUMENT) == 0)
         index = parse_policy(argc, argv, index);
     int remaining = argc - index;
     int interactive = remaining >= 1 && strcmp(argv[index], INTERACTIVE_ARGUMENT) == 0;
     int git = remaining >= 1 && strcmp(argv[index], GIT_ARGUMENT) == 0;
+    int program = remaining >= 1 && strcmp(argv[index], EXEC_ARGUMENT) == 0;
     if (interactive) {
         if (proof_mode || remaining != 5)
             invalid_invocation();
@@ -1288,11 +1335,14 @@ int main(int argc, char **argv)
     } else if (git) {
         if (!policy_requested || remaining < 3)
             invalid_invocation();
+    } else if (program) {
+        if (remaining < 3 || argv[index + 2][0] != '/')
+            invalid_invocation();
     } else if (remaining != 2 || strncmp(argv[index], "--", 2) == 0) {
         invalid_invocation();
     }
 
-    enter_workspace(interactive || git ? argv[index + 1] : argv[index], workspace);
+    enter_workspace(interactive || git || program ? argv[index + 1] : argv[index], workspace);
     if (policy_requested)
         open_policy_entries();
     if (interactive)
@@ -1303,5 +1353,7 @@ int main(int argc, char **argv)
         fail("could not create command process group");
     if (git)
         return run_supervised_git(&argv[index + 1]);
+    if (program)
+        return run_supervised_program(&argv[index + 2]);
     return run_supervised_command(argv[index + 1]);
 }

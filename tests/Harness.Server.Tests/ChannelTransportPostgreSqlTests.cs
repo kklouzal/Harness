@@ -3617,10 +3617,18 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
     }
 
+    // One manual clock for both domains: wall time and the monotonic timestamp advance together.
     private sealed class ManualTimeProvider(DateTimeOffset now) : TimeProvider
     {
         private DateTimeOffset _now = now;
+        private long _elapsedTicks;
         public override DateTimeOffset GetUtcNow() => _now;
-        internal void Advance(TimeSpan value) => _now += value;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _elapsedTicks;
+        internal void Advance(TimeSpan value)
+        {
+            _now += value;
+            _elapsedTicks += value.Ticks;
+        }
     }
 }

@@ -32,7 +32,10 @@ the share at the project path:
   get `EACCES` at the project path instead of writing a local tree that would split the history.
   The helper refuses to mount over a project directory that already has local content.
 - Renames between the share and local storage fail with `EXDEV`; temporary files must be created
-  in the directory they are published into (the existing stores already do so).
+  on the mount they are published into. The file tools stage in
+  `projects/<id>/worktrees/.harness-staging`, which is on the share
+  ([file publication](execution.md#output-and-file-operations)); the other stores write beside
+  their target.
 - **Workspace layout.** `mount.nfs`, `mount.cifs` and `umount` resolve the target by path, as
   root, in a separate process, so no directory on that path may be one the workspace user could
   rename or replace by a symbolic link between the helper's checks and the mount (that would mount

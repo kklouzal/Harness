@@ -1157,12 +1157,19 @@ internal static class FileTools
                 return EditError(arguments, "invalid_utf8", "Replacement text is not valid UTF-8 text.", currentHash);
             }
 
-            var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
+            WorkspaceFileSystem.DirectoryHandle staging;
+            try { staging = WorkspaceFileSystem.OpenPublicationStaging(workspace); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return EditError(arguments, "write_failed", Bound(exception.Message), currentHash, strategy);
+            }
+            using var stagingLease = staging;
+            var temporaryName = WorkspaceFileSystem.NewStagingName();
             Exception? operationFailure = null;
             var published = false;
             try
             {
-                await using (var temporary = directory.CreateNewFile(temporaryName))
+                await using (var temporary = staging.CreateNewFile(temporaryName))
                 {
                     await temporary.WriteAsync(newBytes, cancellationToken);
                     await temporary.FlushAsync(cancellationToken);
@@ -1206,12 +1213,10 @@ internal static class FileTools
                             : $"File path changed while the edit was being prepared: {revalidatedMessage}");
                 }
 
-                // Revalidate mutable staging input at publication too: another
-                // workspace writer can replace its name with a directory/link.
-                // The confined opener rejects those instead of publishing a
-                // non-file while reporting the original UTF-8 payload as edited.
-                using (directory.OpenFileForRead(temporaryName)) { }
-                directory.Publish(temporaryName, overwrite: true);
+                // The staged inode is unreachable to workspace writers (see
+                // WorkspaceFileSystem.OpenPublicationStaging), so the rename
+                // publishes exactly the prepared bytes reported below.
+                directory.PublishFrom(staging, temporaryName, overwrite: true);
                 published = true;
                 return new EditFileResult(
                     "success", "edited", arguments.Path, arguments.ExpectedSha256,
@@ -1221,6 +1226,11 @@ internal static class FileTools
                     Diff: UnifiedDiff.Create(currentText, applied.Content, applied.Tracker.Changes()));
             }
             catch (OperationCanceledException exception) { operationFailure = exception; throw; }
+            catch (IOException exception) when (WorkspaceFileSystem.IsCrossMountPublication(exception))
+            {
+                operationFailure = exception;
+                return EditError(arguments, "write_failed", exception.Message, currentHash, strategy);
+            }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 operationFailure = exception;
@@ -1233,7 +1243,7 @@ internal static class FileTools
             catch (Exception exception) { operationFailure = exception; throw; }
             finally
             {
-                WorkspaceFileSystem.CleanupTemporaryFile(directory, temporaryName, operationFailure, published);
+                WorkspaceFileSystem.CleanupTemporaryFile(staging, temporaryName, operationFailure, published);
             }
         }
     }
@@ -1455,12 +1465,19 @@ internal static class FileTools
                 || !directory.IsCurrentParent(workspace, arguments.Path))
                 return CreateError(arguments, code ?? "race_conflict", message ?? "File path changed.");
 
-            var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
+            WorkspaceFileSystem.DirectoryHandle staging;
+            try { staging = WorkspaceFileSystem.OpenPublicationStaging(workspace); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                return CreateError(arguments, "write_failed", Bound(exception.Message), currentHash);
+            }
+            using var stagingLease = staging;
+            var temporaryName = WorkspaceFileSystem.NewStagingName();
             Exception? operationFailure = null;
             var published = false;
             try
             {
-                await using (var temporary = directory.CreateNewFile(temporaryName))
+                await using (var temporary = staging.CreateNewFile(temporaryName))
                 {
                     await temporary.WriteAsync(newBytes, cancellationToken);
                     await temporary.FlushAsync(cancellationToken);
@@ -1510,8 +1527,7 @@ internal static class FileTools
                         "File changed while the write was being prepared; no replacement was made.");
                 }
 
-                using (directory.OpenFileForRead(temporaryName)) { }
-                directory.Publish(temporaryName, overwrite: existed);
+                directory.PublishFrom(staging, temporaryName, overwrite: existed);
                 published = true;
                 return new CreateFileResult(
                     "success", "written", arguments.Path, arguments.ExpectedSha256,
@@ -1520,6 +1536,11 @@ internal static class FileTools
                     Diff: existed ? UnifiedDiff.Create(StrictUtf8.GetString(currentBytes!), arguments.Content, null) : null);
             }
             catch (OperationCanceledException exception) { operationFailure = exception; throw; }
+            catch (IOException exception) when (WorkspaceFileSystem.IsCrossMountPublication(exception))
+            {
+                operationFailure = exception;
+                return CreateError(arguments, "write_failed", exception.Message, currentHash);
+            }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
                 operationFailure = exception;
@@ -1531,7 +1552,7 @@ internal static class FileTools
             catch (Exception exception) { operationFailure = exception; throw; }
             finally
             {
-                WorkspaceFileSystem.CleanupTemporaryFile(directory, temporaryName, operationFailure, published);
+                WorkspaceFileSystem.CleanupTemporaryFile(staging, temporaryName, operationFailure, published);
             }
         }
     }

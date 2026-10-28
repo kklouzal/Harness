@@ -33,6 +33,9 @@ COPY --from=build /usr/share/harness/package-audit /usr/share/harness/package-au
 RUN mkdir -p /run/harness-storage /run/harness-storage-helper/credentials /srv/harness/workspaces
 # Socket, token and credential directory use the helper's built-in defaults
 # (/run/harness-storage/{helper.sock,token}, /run/harness-storage-helper/credentials).
+# The helper listens only on its Unix socket. Kestrel already ignores the base image's
+# HTTP port beside that explicit endpoint; clearing it removes the startup override warning.
 ENV HARNESS_STORAGE_WORKSPACE_ROOT=/srv/harness/workspaces \
-    DOTNET_EnableDiagnostics=0
+    DOTNET_EnableDiagnostics=0 \
+    ASPNETCORE_HTTP_PORTS=
 ENTRYPOINT ["dotnet", "/app/Harness.StorageHelper.dll"]
