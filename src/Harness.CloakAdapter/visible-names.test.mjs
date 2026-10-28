@@ -230,6 +230,9 @@ test('interactions carry the clicker visible name and feed the cache', () => {
   const click = { id: 'click', messageId: 'card', userId: 'u-1', serverId: 'server', channelId: 'channel',
     threadId: null, postId: null, createdAt: null, user }
   assert.equal(interactionInboundEnvelope(click, '1', {}).userDisplayName, 'Annie')
+  assert.equal(interactionInboundEnvelope(click, '1', {}).userName, 'ann')
+  assert.equal(interactionInboundEnvelope({ ...click, user: { ...user, username: null } }, '1', {}).userName, null)
+  assert.equal(interactionInboundEnvelope({ ...click, user: { ...user, id: 'someone-else' } }, '1', {}).userName, null)
   assert.equal(interactionInboundEnvelope({ ...click, serverId: null, channelId: 'dm',
     user: { ...user, nickname: null } }, '1', {}).userDisplayName, 'Ann B')
   assert.equal(interactionInboundEnvelope({ ...click, user: { ...user, id: 'someone-else' } }, '1', {}).userDisplayName, null)
@@ -252,6 +255,7 @@ test('voice utterances carry the cached speaker name and prefetch the room roste
   assert.equal(event('u-1').userDisplayName, null, 'a miss sends no name rather than waiting')
   cache.profile('server', 'u-1', hit('u-1', 'ann', 'Ann B', 'Annie'))
   assert.equal(event('u-1').userDisplayName, 'Annie')
+  assert.equal(event('u-1').userName, 'ann')
   assert.equal(event('u-1').type, 'voice_utterance')
 
   const prefetched = []
@@ -272,6 +276,8 @@ test('message envelopes carry the author and replied-to author visible names', a
     repliedTo: { messageId: 'prior', authorId: 'u-2', content: 'ship it', createdAt: null } }
   const named = envelopeWithVisibleNames(resolver, inboundEnvelope(msg, null), { authorHint: msg.authorName })
   assert.equal(named.userDisplayName, 'Annie')
+  // The username travels beside the visible name; Core shows it when the two differ.
+  assert.equal(named.userName, 'ann')
   assert.deepEqual(named.repliedTo, { messageId: 'prior', userId: 'u-2', occurredAt: null, content: 'ship it',
     userDisplayName: 'Bob B' })
   // The bot's own messages are named by its username hint until a lookup answers.
@@ -283,11 +289,13 @@ test('message envelopes carry the author and replied-to author visible names', a
   assert.deepEqual(fake.calls, [['search', 'server', 'harness-bot', 25]])
   // Unknown names fall back to the author name the message carried, and to null for a reply.
   assert.deepEqual(withVisibleNames({ userDisplayName: 'ann', repliedTo: { userId: 'x', userDisplayName: null } }, null, null),
-    { userDisplayName: 'ann', repliedTo: { userId: 'x', userDisplayName: null } })
+    { userDisplayName: 'ann', userName: null, repliedTo: { userId: 'x', userDisplayName: null } })
+  assert.equal(withVisibleNames({ userDisplayName: 'Ann', userName: ' ann ', repliedTo: null }, null, null).userName, 'ann')
+  assert.equal(withVisibleNames({ userDisplayName: 'Ann', userName: 'stale', repliedTo: null }, null, null, 'ann').userName, 'ann')
   assert.equal(withVisibleNames({ userDisplayName: null, repliedTo: null }, null, 'ignored').repliedTo, null)
   // The carried fallback is cleaned like cached names: a blank one is no name.
   assert.deepEqual(withVisibleNames({ userDisplayName: ' \u0085 ', repliedTo: { userId: 'x', userDisplayName: ' Bo ' } }, null, null),
-    { userDisplayName: null, repliedTo: { userId: 'x', userDisplayName: 'Bo' } })
+    { userDisplayName: null, userName: null, repliedTo: { userId: 'x', userDisplayName: 'Bo' } })
 })
 
 test('the ordered emitter keeps push order while an envelope waits for its names', async () => {

@@ -4746,10 +4746,27 @@ internal sealed class DatabaseInitializer(
         -- steering and edits reuse it, so a later binding toggle never changes it.
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS sender_label text;
+        -- A label is a visible name, followed by the username when the two differ
+        -- (ChannelSenderLabel.MaximumLabelLength): the earlier 64-character bound is widened once.
         DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='channel_inbound_events'::regclass
+                  AND conname='channel_inbound_events_sender_label_check'
+                  AND pg_get_constraintdef(oid) LIKE '%<= 64)%') THEN
+                ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_sender_label_check;
+            END IF;
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_sender_label_check CHECK (
-                    sender_label IS NULL OR char_length(sender_label) <= 64);
+                    sender_label IS NULL OR char_length(sender_label) <= 131);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        -- The sender's stable handle (for Cloak the username), as the adapter sent it with
+        -- the visible name; ChannelSenderLabel shows it when the two differ.
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_user_name text;
+        DO $$ BEGIN
+            ALTER TABLE channel_inbound_events
+                ADD CONSTRAINT channel_inbound_events_native_user_name_check CHECK (
+                    native_user_name IS NULL OR char_length(native_user_name) BETWEEN 1 AND 500);
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         -- A native reply's author by visible name (docs/channels.md#replies-to-earlier-messages):
         -- the name the adapter sent, and the decision made when the event was first projected

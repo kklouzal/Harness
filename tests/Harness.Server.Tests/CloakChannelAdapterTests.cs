@@ -234,6 +234,22 @@ public sealed class CloakChannelAdapterTests
         });
         var message = CloakInboundMapper.Parse(Reply("Ann Nick"));
         Assert.Equal(("Sender Nick", "Ann Nick"), (message.NativeUserDisplayName, message.RepliedTo!.NativeUserDisplayName));
+        // The sender's username travels beside the visible name, under the same bounds.
+        Assert.Null(message.NativeUserName);
+        var withUsername = JsonSerializer.SerializeToElement(new
+        {
+            eventKey = "message:m2",
+            kind = "message",
+            conversationKind = "group",
+            scopeId = "server",
+            conversationId = "channel",
+            userId = "user",
+            userDisplayName = "Sender Nick",
+            userName = "sender",
+            messageId = "m2",
+            content = "hi"
+        });
+        Assert.Equal("sender", ChannelInboundContract.Validate(CloakInboundMapper.Parse(withUsername)).NativeUserName);
         Assert.Null(CloakInboundMapper.Parse(Reply(null)).RepliedTo!.NativeUserDisplayName);
         Assert.Equal(new string('a', 500), CloakInboundMapper.Parse(Reply(new string('a', 500))).RepliedTo!.NativeUserDisplayName);
         foreach (var invalid in new object[] { "", "   ", new string('a', 501), 7 })
@@ -247,6 +263,8 @@ public sealed class CloakChannelAdapterTests
         { NativeUserDisplayName = new string('a', 501), RepliedTo = envelope.RepliedTo! with { NativeUserDisplayName = null } }));
         Assert.Equal("Ann", ChannelInboundContract.Validate(envelope with
         { RepliedTo = envelope.RepliedTo! with { NativeUserDisplayName = "Ann" } }).RepliedTo!.NativeUserDisplayName);
+        Assert.Throws<ChannelManagementValidationException>(() => ChannelInboundContract.Validate(envelope with
+        { NativeUserName = new string('a', 501), RepliedTo = null }));
     }
 
     [Fact]
@@ -710,24 +728,28 @@ public sealed class CloakChannelAdapterTests
             })));
     }
 
-    [Fact]
-    public void VoiceDisplayNameDistinguishesMissingNullAndInvalidPresentValues()
+    [Theory]
+    [InlineData("userDisplayName")]
+    [InlineData("userName")]
+    public void VoiceNamesDistinguishMissingNullAndInvalidPresentValues(string field)
     {
         const string prefix = "{\"eventKey\":\"voice:one\",\"messageId\":\"one\",\"scopeId\":\"server\",\"conversationId\":\"voice\",\"userId\":\"speaker\",\"audioPath\":\"/tmp/one.wav\",\"mediaType\":\"audio/wav\"";
-        foreach (var tail in new[] { "}", ",\"userDisplayName\":null}" })
+        string? Read(CloakVoiceUtterance utterance) =>
+            field == "userName" ? utterance.NativeUserName : utterance.NativeUserDisplayName;
+        foreach (var tail in new[] { "}", $",\"{field}\":null}}" })
         {
             using var document = JsonDocument.Parse(prefix + tail);
-            Assert.Null(CloakVoiceUtterance.Parse(document.RootElement).NativeUserDisplayName);
+            Assert.Null(Read(CloakVoiceUtterance.Parse(document.RootElement)));
         }
         foreach (var raw in new[] { "123", "true", "[]", "\"\"", "\"\\u0000\"", "\"\\uD800\"", JsonSerializer.Serialize(new string('x', 501)) })
         {
-            using var document = JsonDocument.Parse(prefix + ",\"userDisplayName\":" + raw + "}");
+            using var document = JsonDocument.Parse(prefix + $",\"{field}\":" + raw + "}");
             var error = Assert.Throws<ChannelProtocolException>(() => CloakVoiceUtterance.Parse(document.RootElement));
-            Assert.Equal("Cloak returned an invalid voice userDisplayName field.", error.Message);
+            Assert.Equal($"Cloak returned an invalid voice {field} field.", error.Message);
             Assert.Null(error.InnerException);
         }
-        using var valid = JsonDocument.Parse(prefix + ",\"userDisplayName\":\"Speaker 😀\"}");
-        Assert.Equal("Speaker 😀", CloakVoiceUtterance.Parse(valid.RootElement).NativeUserDisplayName);
+        using var valid = JsonDocument.Parse(prefix + $",\"{field}\":\"Speaker 😀\"}}");
+        Assert.Equal("Speaker 😀", Read(CloakVoiceUtterance.Parse(valid.RootElement)));
     }
 
     [Fact]
