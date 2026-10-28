@@ -210,7 +210,7 @@ try {
     runtimeFails: true, authenticationReads: 0 }
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
-    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
+    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: false, projectId: null, projectName: null, attachDiff: false, showThinking: true, showTokenUsage: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [] }
   await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
@@ -559,6 +559,101 @@ try {
       await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
       assert.equal(multiUserSaves.at(-1).multiUser, false)
       assert.equal(multiUserSaves.at(-1).conversationKind, 'direct')
+    })
+  })
+
+  const rapidBinding = { ...voiceBinding, displayName: 'Rapid room', nativeConversationId: 'voice-rapid', voiceCoalescing: true }
+  const rapidBindings = [rapidBinding]
+  const rapidSaves = []
+  await scenario('Combine rapid voice messages option', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
+    if (request.path === '/api/channel-plugins') return { json: [multiUserPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
+    if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
+    if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: rapidBindings }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (request.path.endsWith('/runtime')) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
+      connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
+      indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
+    if (rapidBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
+    if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
+        || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
+      const body = raw.postDataJSON()
+      rapidSaves.push(body)
+      const id = request.method === 'POST' ? `rapid-binding-${rapidSaves.length}` : bindingId
+      const saved = { ...rapidBinding, ...body, id, selectedModel: body.model, nativeScopeId: body.nativeScopeId,
+        revision: (body.expectedRevision ?? 0) + 1,
+        allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: `allowed-${index}`, createdAt: stamp, updatedAt: stamp })) }
+      const index = rapidBindings.findIndex((binding) => binding.id === id)
+      if (index < 0) rapidBindings.push(saved)
+      else rapidBindings[index] = saved
+      return { json: saved }
+    }
+    return null
+  }, async ({ page, check }) => {
+    const option = page.getByRole('checkbox', { name: 'Combine rapid voice messages', exact: true })
+    const summary = (value) => page.getByText(value, { exact: true }).first()
+    const edit = async () => {
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Rapid room/ }).click()
+      await page.getByRole('button', { name: 'Edit Rapid room', exact: true }).click()
+    }
+    const save = async () => {
+      await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+    }
+    await check('voice binding details state whether rapid messages are combined', async () => {
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Rapid room/ }).click()
+      await page.getByText('Rapid voice messages', { exact: true }).waitFor()
+      await summary('combined into one reply').waitFor()
+    })
+    await check('the editor shows the saved option with its description and saves a cleared value', async () => {
+      await edit()
+      assert.equal(await option.isChecked(), true)
+      assert.equal(await accessibleName(option), 'Combine rapid voice messages')
+      assert.match(await page.locator('#channel-binding-voice-coalescing-help').textContent(),
+        /in quick succession, before it starts answering.*one reply/)
+      await page.getByLabel('Allowed speakers', { exact: true }).fill('speaker')
+      await option.uncheck()
+      await save()
+      assert.equal(rapidSaves.at(-1).voiceCoalescing, false)
+      assert.equal(rapidSaves.at(-1).expectedRevision, 1)
+      await summary('answered one by one').waitFor()
+      await edit()
+      assert.equal(await option.isChecked(), false)
+      await option.check()
+      await save()
+      assert.equal(rapidSaves.at(-1).voiceCoalescing, true)
+    })
+    await check('a text format hides the option, its status and submits false', async () => {
+      await edit()
+      await page.getByLabel('Channel format', { exact: true }).selectOption('text')
+      assert.equal(await option.count(), 0)
+      await page.getByLabel('Allowed users', { exact: true }).fill('member')
+      await save()
+      assert.equal(rapidSaves.at(-1).channelMode, 'text')
+      assert.equal(rapidSaves.at(-1).voiceCoalescing, false)
+      assert.equal(await page.getByText('Rapid voice messages', { exact: true }).count(), 0)
+      await edit()
+      await page.getByLabel('Channel format', { exact: true }).selectOption('voice')
+      assert.equal(await option.isChecked(), true)
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    })
+    await check('new voice bindings start checked and submit true', async () => {
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      assert.equal(await option.count(), 0)
+      await page.getByLabel('Display name', { exact: true }).fill('New rapid room')
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('group')
+      await page.getByLabel('Channel format', { exact: true }).selectOption('voice')
+      assert.equal(await option.isChecked(), true)
+      await page.getByLabel('Server ID', { exact: true }).fill('server-1')
+      await page.getByLabel('Channel ID', { exact: true }).fill('new-rapid')
+      await page.getByLabel('Allowed speakers', { exact: true }).fill('speaker')
+      await page.getByRole('button', { name: 'Create binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+      assert.equal(rapidSaves.at(-1).voiceCoalescing, true)
+      assert.equal(rapidSaves.at(-1).channelMode, 'voice')
+      assert.equal(rapidSaves.at(-1).expectedRevision, null)
     })
   })
 

@@ -153,7 +153,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     reasoningEffort: 'high',
     displayName: 'support / triage', conversationKind: 'group', nativeScopeId: 'guild',
     nativeConversationId: 'channel', nativeThreadId: 'thread', routingMode: 'single',
-    channelMode: 'text', requireAgentName: false, multiUser: false,
+    channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false,
     showThinking: false, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true,
@@ -185,7 +185,7 @@ test('multi-user bindings are group bindings with a strict boolean flag', () => 
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
     displayName: 'team room', conversationKind: 'group', nativeScopeId: 'server',
     nativeConversationId: 'channel', nativeThreadId: null, routingMode: 'single',
-    channelMode: 'text', requireAgentName: false, multiUser: true, showThinking: true, showTokenUsage: true,
+    channelMode: 'text', requireAgentName: false, multiUser: true, voiceCoalescing: false, showThinking: true, showTokenUsage: true,
     projectId: null, projectName: null, attachDiff: false,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
@@ -199,6 +199,26 @@ test('multi-user bindings are group bindings with a strict boolean flag', () => 
     assert.throws(() => decodeChannelBindings([{ ...base, multiUser: invalid }]), /bindings response is invalid/)
 })
 
+test('voice coalescing is a strict boolean flag of voice bindings', () => {
+  const base = {
+    id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
+    agentId: 'agent', agentName: 'Helper', conversationId: 'canonical',
+    providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
+    displayName: 'voice room', conversationKind: 'group', nativeScopeId: 'server',
+    nativeConversationId: 'voice', nativeThreadId: null, routingMode: 'single',
+    channelMode: 'voice', requireAgentName: false, multiUser: false, voiceCoalescing: true, showThinking: true, showTokenUsage: true,
+    projectId: null, projectName: null, attachDiff: false,
+    enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
+    revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
+  }
+  assert.equal(decodeChannelBindings([base])[0]?.voiceCoalescing, true)
+  assert.equal(decodeChannelBindings([{ ...base, voiceCoalescing: false }])[0]?.voiceCoalescing, false)
+  assert.equal(decodeChannelBindings([{ ...base, channelMode: 'text', voiceCoalescing: false }])[0]?.voiceCoalescing, false)
+  assert.throws(() => decodeChannelBindings([{ ...base, channelMode: 'text' }]), /bindings response is invalid/)
+  for (const invalid of [undefined, null, 0, 1, 'false', 'true'])
+    assert.throws(() => decodeChannelBindings([{ ...base, voiceCoalescing: invalid }]), /bindings response is invalid/)
+})
+
 test('coding bindings carry their project and diff setting consistently', () => {
   const base = {
     id: 'binding', accountId: 'account', accountName: 'Bot', channelType: 'cloak',
@@ -206,7 +226,7 @@ test('coding bindings carry their project and diff setting consistently', () => 
     providerId: 'provider', providerName: 'Provider', selectedModel: 'model', reasoningEffort: null,
     displayName: 'builds', conversationKind: 'group', nativeScopeId: 'server',
     nativeConversationId: 'forum', nativeThreadId: null, routingMode: 'subconversation',
-    channelMode: 'text', requireAgentName: false, multiUser: false, showThinking: true, showTokenUsage: true,
+    channelMode: 'text', requireAgentName: false, multiUser: false, voiceCoalescing: false, showThinking: true, showTokenUsage: true,
     projectId: 'project', projectName: 'Parser', attachDiff: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null,
     revision: 0, createdAt: timestamp, updatedAt: timestamp, allowedUsers: [],
