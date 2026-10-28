@@ -172,6 +172,33 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         });
     }
 
+    // A rewind that hides the active compaction's cutoff rolls the scope back to the earlier compaction
+    // (TranscriptVisibility.ApplyAsync's UPDATE of active_compaction_id): the trigger removes the
+    // superseded row and records the reactivated compaction's bound as of the rewound history.
+    [PostgreSqlFact]
+    public async Task ARewindRollbackToAnEarlierCompactionRecordsItsFloorAgain()
+    {
+        await WithHistoryAsync(async history =>
+        {
+            var runs = new List<Guid>();
+            for (var index = 0; index < 8; index++) runs.Add(await history.CompletedRunAsync(Minutes(index * 10)));
+            await history.ActiveRunAsync(Minutes(100));
+            await history.CompactAsync(ConversationCompactionProjection.RunKind, runs[2]);
+            var earlier = await history.ScalarAsync<Guid>(
+                "SELECT active_compaction_id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary'");
+            var (first, _) = await history.FloorsAsync();
+            await history.CompactAsync(ConversationCompactionProjection.RunKind, runs[5]);
+            foreach (var hidden in runs.Skip(4)) await history.HideRunAsync(hidden);
+            await history.ExecuteAsync(
+                "UPDATE execution_scopes SET active_compaction_id=@id WHERE conversation_id=@conversation AND kind='ordinary'",
+                earlier);
+            var (restored, computed) = await history.FloorsAsync();
+            Assert.Equal(first, restored);
+            Assert.Equal(computed, restored);
+            Assert.True(await history.AssertEquivalentAsync() > 0);
+        });
+    }
+
     // Option (c): a compaction whose stored prefix payload is below the break-even uses the full-load
     // statements; at the break-even the omitting form. The stored size equals the payload of the rows
     // an omitting load leaves out, and both sides of the threshold equal the full load.
