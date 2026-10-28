@@ -219,7 +219,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             if (tip is not null)
                 Require(await Engine.RunAsync(project, ["update-ref", "-d", $"refs/heads/{branch.BranchName}", tip],
                     token: cancellationToken), "delete the archived branch");
-            await Store.SetWorktreeStateAsync(branch.ConversationId, "removed", null, cancellationToken);
+            await service.SetWorktreeStateAsync(branch, "removed", null, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             RemoveProjectCheckCaches(projectId, branch.ConversationId);
             removed++;
@@ -445,8 +445,10 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         : $"{bytes / (double)(1L << 20):0.0} MiB";
 
     /// <summary>
-    /// Removes projects whose creation never finished (server restart mid-setup). Each project is
-    /// contained: one that cannot be removed now (its share does not unmount) is logged and
+    /// Removes projects whose creation never finished (server restart mid-setup, or a failed setup
+    /// whose cleanup could not finish), with what the creation put on a remote share
+    /// (<see cref="CodingService.DiscardUnfinishedCreationAsync"/>). Each project is contained: one
+    /// that cannot be removed now (its share is unreachable or does not unmount) is logged and
     /// retried on the next pass, and never blocks the others or the maintenance tasks. Returns
     /// the number removed.
     /// </summary>
@@ -465,7 +467,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
         foreach (var (project, owner) in stale)
             try
             {
-                if (await service.DeleteProjectAsync(owner, project, cancellationToken)) discarded++;
+                if (await service.DiscardUnfinishedCreationAsync(owner, project, cancellationToken)) discarded++;
             }
             catch (Exception failure) when (failure is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
             {

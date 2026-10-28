@@ -136,6 +136,14 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         var rootNames = RootEntryNames(root.Worktree);
         if (check.WhenFiles.Count > 0 && !HasMarker(rootNames, check.WhenFiles))
             return Outcome(Skipped, $"No {string.Join(" or ", check.WhenFiles)} at the root of the worktree.");
+        LanguagePackCompileDatabase? database = null;
+        if (check.CompileDatabase)
+        {
+            try { database = LanguagePackCompileDatabase.Read(root.Worktree); }
+            catch (InvalidDataException exception) { return Outcome(Failed, TextBounds.BoundDiagnostic(exception.Message, 1_000)); }
+            if (database is null) return Outcome(Skipped, $"No {LanguagePackCompileDatabase.FileName} at the root of the worktree.");
+        }
+        using var databaseScope = database;
 
         IReadOnlyList<string>? scopedPaths = null;
         IReadOnlyList<string>? files = null;
@@ -149,7 +157,8 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             if (check.Scope == LanguagePackCheckScope.Files && relevant.All(path => IsCheckedFile(check, Path.GetFileName(path))))
             {
                 scopedPaths = relevant;
-                files = scopedPaths.Where(path => IsRegularFile(root.Worktree, path)).ToArray();
+                // A compile-database check can analyse only files with a compile command.
+                files = scopedPaths.Where(path => IsRegularFile(root.Worktree, path) && database?.Lists(path) != false).ToArray();
                 if (files.Count == 0)
                     return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, null) with
                     {
@@ -166,13 +175,8 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         var truncatedFiles = false;
         if (check.Scope == LanguagePackCheckScope.Files && files is null)
         {
-            (files, truncatedFiles) = EnumerateFiles(root.Worktree, pack, check, Options.MaximumProjectCheckFiles);
-            if (files.Count == 0)
-                return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, "No file of this check exists in the worktree.") with
-                {
-                    Scope = scope,
-                    AnalyzedFiles = 0
-                };
+            (files, truncatedFiles) = AllFiles(root, pack, check, database);
+            if (files.Count == 0) return NoFiles(pack, check, database) with { Scope = scope };
         }
 
         // The command line is bounded (LanguageProcess.MaximumCommandBytes). Changed files that do not
@@ -186,18 +190,13 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             if (fitting < files.Count && scopedPaths is not null)
             {
                 scopedPaths = null;
-                (files, truncatedFiles) = EnumerateFiles(root.Worktree, pack, check, Options.MaximumProjectCheckFiles);
-                if (files.Count == 0)
-                    return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, "No file of this check exists in the worktree.") with
-                    {
-                        Scope = scope,
-                        AnalyzedFiles = 0
-                    };
+                (files, truncatedFiles) = AllFiles(root, pack, check, database);
+                if (files.Count == 0) return NoFiles(pack, check, database) with { Scope = scope };
                 template = CommandTemplate(root, pack, check, scratch, rootNames, scoped: false);
                 fitting = FittingFiles(template, files);
             }
             if (fitting == 0)
-                return Outcome(Failed, $"{check.Name}'s command line does not fit {LanguageProcess.MaximumCommandBytes >> 10} KiB even with one file.");
+                return Outcome(Failed, $"{check.Name}'s command line does not fit {LanguageProcess.MaximumCommandBytes >> 20} MiB even with one file.");
             if (fitting < files.Count)
             {
                 files = files.Take(fitting).ToArray();
@@ -215,12 +214,30 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             if (remaining <= TimeSpan.Zero) return Outcome(Timeout, "The request's time budget ended before this check could start.", scopedPaths);
             var timeout = TimeSpan.FromSeconds(check.TimeoutSeconds);
             if (remaining < timeout) timeout = remaining;
-            var argv = template.SelectMany(argument => argument is null ? files!.Select(file => "./" + file) : [argument]).ToArray();
-            Run run;
+            // A compile-database check runs once per entry directory (its output's relative paths are
+            // relative to it); every other check runs once. The runs share the check's time limit.
+            IReadOnlyList<(string? Directory, IReadOnlyList<string>? Files)> plan = database is null
+                ? [(null, files)]
+                : database.Runs(files!).Select(run => ((string?)run.Directory, (IReadOnlyList<string>?)run.Files)).ToArray();
+            var runs = new List<Run>();
             try
             {
                 PrepareScratch(root, pack, check);
-                run = await ExecuteAsync(root, pack, check, argv, scratch, timeout, cancellationToken);
+                var stop = DateTimeOffset.UtcNow + timeout;
+                foreach (var (directory, runFiles) in plan)
+                {
+                    var left = stop - DateTimeOffset.UtcNow;
+                    if (left <= TimeSpan.Zero)
+                    {
+                        runs.Add(new Run(-1, [], true, null, true, "", TimedOut: true, null, 0, null, null, null));
+                        break;
+                    }
+                    if (database is not null) WriteCompileDatabase(root, pack, check, database, directory!, runFiles!);
+                    var argv = template.SelectMany(argument => argument is null ? runFiles!.Select(file => "./" + file) : [argument]).ToArray();
+                    var run = await ExecuteAsync(root, pack, check, argv, scratch, left, cancellationToken) with { Base = directory };
+                    runs.Add(run);
+                    if (run.TimedOut || run.Killed is not null) break;
+                }
             }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException
                                               or System.ComponentModel.Win32Exception or LanguageOperationException)
@@ -230,7 +247,8 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 manager.Logger?.LogWarning(exception, "Project check {Pack}/{Check} could not run", pack.Id, check.Id);
                 return Outcome(Failed, TextBounds.BoundDiagnostic($"{check.Name} could not run: {exception.Message}", 1_000), scopedPaths);
             }
-            var result = Interpret(root, pack, check, run, scopedPaths, files?.Count, truncatedFiles) with { Scope = scope };
+            var result = Interpret(root, pack, check, runs, scopedPaths, files?.Count, truncatedFiles) with { Scope = scope };
+            if (database?.Note is { } refused) result = result with { Message = result.Message is null ? refused : result.Message + " " + refused };
             string? note;
             try { note = EnforceScratchBound(root, pack, check); }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -259,6 +277,43 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             argv.Add(argument == LanguagePackManifest.FilesPlaceholder ? null
                 : pack.Manifest.Expand(argument, pack.Directory, root.Worktree, scratch: scratch));
         return argv;
+    }
+
+    // Every file a full "files" run analyses: the worktree walk, or a compile database's listed files
+    // that the walk would take (the same patterns, skipped directories and no links).
+    private (IReadOnlyList<string> Files, bool Truncated) AllFiles(ProjectCheckRoot root, InstalledLanguagePack pack,
+        LanguagePackProjectCheck check, LanguagePackCompileDatabase? database)
+    {
+        if (database is null) return EnumerateFiles(root.Worktree, pack, check, Options.MaximumProjectCheckFiles);
+        var ignored = IgnoredDirectories(pack);
+        return database.Files(path =>
+        {
+            var segments = path.Split('/');
+            return segments.Length <= 33 && check.MatchesFile(segments[^1])
+                   && segments[..^1].All(segment => !segment.StartsWith('.') && !ignored.Contains(segment))
+                   && IsRegularFile(root.Worktree, path);
+        }, Options.MaximumProjectCheckFiles);
+    }
+
+    private static ProjectCheckResult NoFiles(InstalledLanguagePack pack, LanguagePackProjectCheck check, LanguagePackCompileDatabase? database)
+    {
+        var message = database is null
+            ? "No file of this check exists in the worktree."
+            : $"{LanguagePackCompileDatabase.FileName} lists no file of this check in the worktree."
+              + (database.Note is { } note ? " " + note : "");
+        return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, message) with { AnalyzedFiles = 0 };
+    }
+
+    // The run's database, written fresh on owned descriptors (links refused) beneath the check directory.
+    private static void WriteCompileDatabase(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check,
+        LanguagePackCompileDatabase database, string directory, IReadOnlyList<string> files)
+    {
+        DeleteTree(Path.Combine(ScratchDirectory(root, pack, check), LanguagePackCompileDatabase.ScratchDirectory));
+        using var owner = WorkspaceFileSystem.OpenExistingDirectoryChain(root.ProjectDirectory,
+            [ExecutionRootLayout.CachesDirectory, CacheDirectory, root.ConversationId.ToString("D"), ScratchName(pack, check)]);
+        using var target = owner.EnsureDirectory(LanguagePackCompileDatabase.ScratchDirectory, "project-check compile database");
+        using var stream = target.CreateNewFile(LanguagePackCompileDatabase.FileName);
+        database.Write(stream, root.Worktree, directory, files);
     }
 
     /// <summary>How many of <paramref name="files"/> (in order) fit the command-line bound with the template's other arguments.</summary>
@@ -318,10 +373,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
     internal static (IReadOnlyList<string> Files, bool Truncated) EnumerateFiles(string root, InstalledLanguagePack pack,
         LanguagePackProjectCheck check, int maximum)
     {
-        var ignored = new HashSet<string>(SkippedDirectories, StringComparer.Ordinal);
-        foreach (var pattern in pack.Manifest.DefaultIgnores)
-            if (pattern.EndsWith('/') && pattern.IndexOfAny(['/', '*', '?', '['], 0, pattern.Length - 1) < 0)
-                ignored.Add(pattern[..^1]);
+        var ignored = IgnoredDirectories(pack);
         var found = new List<string>();
         var options = new EnumerationOptions
         {
@@ -361,8 +413,21 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         return (found, false);
     }
 
+    // Directory names a full "files" run never enters: dependency trees and the pack's single-name ignores.
+    private static HashSet<string> IgnoredDirectories(InstalledLanguagePack pack)
+    {
+        var ignored = new HashSet<string>(SkippedDirectories, StringComparer.Ordinal);
+        foreach (var pattern in pack.Manifest.DefaultIgnores)
+            if (pattern.EndsWith('/') && pattern.IndexOfAny(['/', '*', '?', '['], 0, pattern.Length - 1) < 0)
+                ignored.Add(pattern[..^1]);
+        return ignored;
+    }
+
+    // Base: the root-relative directory the run's relative output paths are relative to (a
+    // compile-database entry directory), null for the root.
     private sealed record Run(int ExitCode, byte[] Output, bool OutputComplete, byte[]? Errors, bool ErrorsComplete, string StderrTail, bool TimedOut,
-        string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes, string? CleanupFailure);
+        string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes, string? CleanupFailure,
+        string? Base = null);
 
     private async Task<Run> ExecuteAsync(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check,
         IReadOnlyList<string> argv, string scratch, TimeSpan timeout, CancellationToken cancellationToken)
@@ -441,60 +506,67 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             timedOut, killed, stopwatch.ElapsedMilliseconds, cpu, peak, cleanup);
     }
 
-    private ProjectCheckResult Interpret(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check, Run run,
+    // The runs of one check (one, or one per compile-database directory; only the last can have
+    // timed out or been stopped): each run's exit status must be explained by its own findings.
+    private ProjectCheckResult Interpret(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check, IReadOnlyList<Run> runs,
         IReadOnlyList<string>? scopedPaths, int? fileCount, bool truncatedFiles)
     {
         var baseline = ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, null) with
         {
-            DurationMs = run.DurationMilliseconds,
-            CpuMs = run.CpuMilliseconds,
-            PeakRssBytes = run.PeakResidentBytes,
+            DurationMs = runs.Sum(run => run.DurationMilliseconds),
+            CpuMs = runs.Any(run => run.CpuMilliseconds is not null) ? runs.Sum(run => run.CpuMilliseconds ?? 0) : null,
+            PeakRssBytes = runs.Max(run => run.PeakResidentBytes),
             ScopedPaths = scopedPaths,
             AnalyzedFiles = fileCount
         };
-        if (run.TimedOut)
+        var last = runs[^1];
+        // A stopped run's capture is read as a prefix (its findings printed before the stop are listed).
+        LanguagePackCheckOutputs.Parsed Parse(Run run) => LanguagePackCheckOutputs.Parse(check.Output, run.Output,
+            run.OutputComplete && !run.TimedOut, root.Worktree, check.Id, run.Errors, run.ErrorsComplete && !run.TimedOut, run.Base);
+        if (last.TimedOut)
         {
             // Findings printed before the stop are still reported (a long clang-tidy or cargo run
             // streams them), marked truncated: the run did not cover everything.
-            var partial = LanguagePackCheckOutputs.Parse(check.Output, run.Output, complete: false, root.Worktree, check.Id,
-                run.Errors, standardErrorComplete: false);
+            var partial = Merge(runs.Select(Parse).ToArray());
             return baseline with
             {
                 Status = Timeout,
                 Message = $"{check.Name} exceeded its time limit and was stopped"
                           + (partial.Items.Count > 0 ? $"; {partial.Items.Count} findings printed before the stop are listed." : ".")
-                          + (run.CleanupFailure is null ? "" : $" The stop is unconfirmed: {run.CleanupFailure}."),
+                          + (last.CleanupFailure is null ? "" : $" The stop is unconfirmed: {last.CleanupFailure}."),
                 Totals = ProjectCheckTotals.Of(partial.Items),
                 Items = Ordered(partial.Items).Take(Options.MaximumProjectCheckItems).ToArray(),
                 Truncated = true
             };
         }
-        if (run.Killed is not null)
+        if (last.Killed is not null)
             return baseline with
             {
                 Status = Failed,
-                Message = run.CleanupFailure is null ? run.Killed : $"{run.Killed} The stop is unconfirmed: {run.CleanupFailure}."
+                Message = last.CleanupFailure is null ? last.Killed : $"{last.Killed} The stop is unconfirmed: {last.CleanupFailure}."
             };
-        var parsed = LanguagePackCheckOutputs.Parse(check.Output, run.Output, run.OutputComplete, root.Worktree, check.Id,
-            run.Errors, run.ErrorsComplete);
-        var complete = run.OutputComplete && run.ErrorsComplete;
-        var findings = parsed.Items.Count + parsed.OutsideRoot;
-        var explained = run.ExitCode == 0
-                        || LanguagePackCheckOutputs.FindingsExitCodes(check.Output).Contains(run.ExitCode) && findings > 0;
-        if (!explained || parsed.Malformed && complete)
-            return baseline with
-            {
-                Status = Failed,
-                Message = TextBounds.BoundDiagnostic(
-                    (parsed.Malformed ? $"{check.Name} output could not be read as {check.Output}" : $"{check.Name} exited with {run.ExitCode}")
-                    + (run.StderrTail.Trim().Length > 0 ? ": " + run.StderrTail.Trim() : "."), 1_000)
-            };
+        var parsedRuns = runs.Select(run => (Run: run, Parsed: Parse(run))).ToArray();
+        var parsed = Merge(parsedRuns.Select(pair => pair.Parsed).ToArray());
+        var complete = runs.All(run => run.OutputComplete && run.ErrorsComplete);
+        foreach (var (run, own) in parsedRuns)
+        {
+            var explained = run.ExitCode == 0
+                            || LanguagePackCheckOutputs.FindingsExitCodes(check.Output).Contains(run.ExitCode) && own.Items.Count + own.OutsideRoot > 0;
+            if (!explained || own.Malformed && run.OutputComplete && run.ErrorsComplete)
+                return baseline with
+                {
+                    Status = Failed,
+                    Message = TextBounds.BoundDiagnostic(
+                        (own.Malformed ? $"{check.Name} output could not be read as {check.Output}" : $"{check.Name} exited with {run.ExitCode}")
+                        + (run.StderrTail.Trim().Length > 0 ? ": " + run.StderrTail.Trim() : "."), 1_000)
+                };
+        }
         var ordered = Ordered(parsed.Items);
         var notes = new List<string>();
         if (!complete) notes.Add($"Output beyond {Options.MaximumProjectCheckOutputBytes >> 20} MiB was not read.");
         if (truncatedFiles)
             notes.Add($"Only the first {fileCount} files (in path order) were checked: a run takes at most {Options.MaximumProjectCheckFiles} files "
-                      + $"and {LanguageProcess.MaximumCommandBytes >> 10} KiB of command line.");
+                      + $"and {LanguageProcess.MaximumCommandBytes >> 20} MiB of command line.");
         if (parsed.OutsideRoot > 0) notes.Add($"{parsed.OutsideRoot} findings outside the worktree were omitted.");
         return baseline with
         {
@@ -505,6 +577,13 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             Message = notes.Count == 0 ? null : string.Join(" ", notes)
         };
     }
+
+    // Findings of several runs (a header's finding repeats in every run that includes it: kept once).
+    private static LanguagePackCheckOutputs.Parsed Merge(IReadOnlyList<LanguagePackCheckOutputs.Parsed> parts) =>
+        parts.Count == 1 ? parts[0] : new LanguagePackCheckOutputs.Parsed(
+            parts.SelectMany(part => part.Items).Distinct().ToArray(), parts.Sum(part => part.OutsideRoot),
+            parts.Any(part => part.AnalysedFiles is null) ? null : parts.Sum(part => part.AnalysedFiles),
+            parts.Any(part => part.Malformed));
 
     private static ProjectCheckItem[] Ordered(IEnumerable<ProjectCheckItem> items) => items
         .OrderBy(item => ProjectCheckItem.SeverityRank(item.Severity) ?? 3).ThenBy(item => item.Path, StringComparer.Ordinal)

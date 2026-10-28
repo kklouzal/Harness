@@ -1,4 +1,7 @@
 import test from 'node:test'
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { createVoiceContextPublisher, voiceTrackIdentity } from './voice-context.mjs'
 import { createVoiceInputOwner } from './voice-engine.mjs'
@@ -407,8 +410,86 @@ test('WAV preparation preserves write and stale-file cleanup failures without in
         },
         remove: async () => { throw new Error('remove failed') },
       })
-    await assert.rejects(work, new RegExp(`${failure} failed`))
+    // A failed write now also removes its partial file; when that removal fails too, both are
+    // reported and the write failure stays first.
+    await assert.rejects(work, (error) => failure === 'write'
+      ? error instanceof AggregateError && error.errors[0].message === 'write failed'
+        && error.errors[1].message === 'remove failed'
+      : error.message === 'remove failed')
     assert.equal(published, false)
     assert.equal(budget.retainedBytes, 0)
   }
+})
+
+test('a failed WAV write removes the partial file it left, and never one it did not create', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'harness-voice-spool-'))
+  try {
+    const fence = () => ({ sessionId: 'session', speakerEpoch: {} })
+    const path = join(root, 'utterance.wav')
+    let published = false
+    // The write lands part of the file, then fails (as ENOSPC would).
+    await assert.rejects(prepareVoiceUtteranceSpool(path, Buffer.alloc(6_400), new PcmBufferBudget(), fence,
+      () => { published = true }, { write: async (target, bytes, options) => {
+        await writeFile(target, bytes.subarray(0, 100), options)
+        throw Object.assign(new Error('no space left on device'), { code: 'ENOSPC' })
+      } }), /no space left/)
+    assert.equal(published, false)
+    await assert.rejects(stat(path), { code: 'ENOENT' })
+    // A write that created nothing (ENOENT on removal) reports only its own failure.
+    await assert.rejects(prepareVoiceUtteranceSpool(path, Buffer.alloc(6_400), new PcmBufferBudget(), fence,
+      () => { published = true }, { write: async () => { throw Object.assign(new Error('EIO'), { code: 'EIO' }) } }),
+    (error) => error.code === 'EIO')
+    // EEXIST: the existing file is someone else's and stays.
+    await writeFile(path, 'existing')
+    await assert.rejects(prepareVoiceUtteranceSpool(path, Buffer.alloc(6_400), new PcmBufferBudget(), fence,
+      () => { published = true }), { code: 'EEXIST' })
+    assert.equal(await readFile(path, 'utf8'), 'existing')
+    assert.equal(published, false)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('an unreadable roster or access decision never breaks a lifecycle transition', async () => {
+  let roster = [{ userId: 'allowed' }]
+  let accessThrows = false
+  const failures = []
+  let changes = 0
+  const timers = new Set()
+  const connection = { serverId: 'server', channelId: 'room', joinedAt: new Date(0) }
+  const runtime = createVoiceRuntime({
+    user: { id: 'bot' }, voiceConnection: () => connection, voiceRoster: () => roster,
+    can: () => true, refreshVoiceRoster: async () => {},
+  }, {
+    repair: async () => {}, interrupt: () => {},
+    contextAccess: () => { if (accessThrows) throw new Error('access read failed'); return true },
+    onContextFailure: reason => failures.push(reason.message),
+    onContextChanged: () => { changes++ },
+    setTimer: (operation, delay) => { const timer = { operation, delay }; timers.add(timer); return timer },
+    clearTimer: timer => timers.delete(timer),
+    onError: error => { throw error },
+  })
+  runtime.configure({ ...configuration, followUserId: null })
+  assert.equal(runtime.initialReady(), true)
+  await runtime.settled()
+  assert.equal(runtime.speakerAllowed(connection, 'allowed'), true)
+  // An invalid roster (the SDK validates it today) and a throwing access check are contained:
+  // each transition completes, nobody is admitted to context, and the failure is reported once.
+  roster = { not: 'an array' }
+  assert.doesNotThrow(() => runtime.refreshContextRoster())
+  assert.equal(runtime.speakerAllowed(connection, 'allowed'), false)
+  assert.equal(runtime.disconnected(), true)
+  assert.equal(runtime.reconnected(), true)
+  await runtime.settled()
+  roster = [{ userId: 'allowed' }]
+  accessThrows = true
+  assert.doesNotThrow(() => runtime.refreshContextRoster())
+  assert.equal(runtime.speakerAllowed(connection, 'allowed'), false)
+  // The direct refresh, the reconnect and its first poll each read the bad roster.
+  assert.deepEqual(failures, [...Array(3).fill('Cloak returned an invalid voice context roster.'),
+    'access read failed'])
+  // A readable roster again restores the speakers.
+  accessThrows = false
+  runtime.refreshContextRoster()
+  assert.equal(runtime.speakerAllowed(connection, 'allowed'), true)
+  assert.ok(changes >= 5)
+  runtime.stop()
 })

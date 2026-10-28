@@ -634,6 +634,7 @@ public sealed class CodingProjectsPostgreSqlTests
         await File.WriteAllTextAsync(Path.Combine(worktree.ServerPath, "late.txt"), "uncommitted\n", Token);
         Assert.Equal(0, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
         Assert.True(File.Exists(Path.Combine(worktree.ServerPath, "late.txt")));
+        var turn = (await harness.Service.CommitTurnAsync(worktree, harness.Owner.Id, run, Token))!;
         await FinishRunAsync(harness, run);
         var terminal = Guid.NewGuid();
         await ExecuteAsync($"""
@@ -643,28 +644,48 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Equal(0, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
         Assert.True(Directory.Exists(worktree.ServerPath));
 
-        // Idle: removed and archived.
+        // Idle: removed and archived, and the open conversation stream hears of it at once.
         await ExecuteAsync($"DELETE FROM coding_terminals WHERE id = '{terminal:D}';");
+        using var stream = harness.Factory.Services.GetRequiredService<AssistantDeltaBroadcaster>().Subscribe(harness.Owner.Id, conversation)!;
         Assert.Equal(1, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
+        Assert.True(stream.DurableStateChanges.TryRead(out _));
         Assert.False(Directory.Exists(worktree.ServerPath));
         Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
+        Assert.Equal("removed", (await SnapshotAsync(harness, conversation)).WorktreeState);
 
-        // Everything that needs the worktree is then a conflict (docs/api.md), not a server error.
-        var checkpoint = (await harness.Store.ListCheckpointsAsync(conversation, 1, null, Token))[0].Id;
+        // Checkpoint diffs read the repository, whose checkpoint refs outlive the worktree.
+        using (var diff = await harness.Client.GetAsync($"/api/conversations/{conversation}/checkpoints/{turn.Id}/diff", Token))
+        {
+            Assert.Equal(HttpStatusCode.OK, diff.StatusCode);
+            var body = await Json(diff);
+            Assert.Equal("parent", body.GetProperty("base").GetString());
+            Assert.Contains("+uncommitted", body.GetProperty("diff").GetString(), StringComparison.Ordinal);
+        }
+
+        // Everything that needs the live worktree is then a conflict (docs/api.md), not a server error.
         foreach (var refused in new[]
                  {
                      await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/terminals", new { }, Token),
                      await harness.Client.GetAsync($"/api/conversations/{conversation}/diff", Token),
-                     await harness.Client.GetAsync($"/api/conversations/{conversation}/checkpoints/{checkpoint}/diff", Token),
+                     await harness.Client.GetAsync($"/api/projects/{project}/files?ref=worktree&conversationId={conversation}", Token),
                      await harness.Client.PostAsJsonAsync($"/api/conversations/{conversation}/rewind",
-                         new { checkpointId = checkpoint, scope = "files" }, Token),
+                         new { checkpointId = turn.Id, scope = "files" }, Token),
                      await harness.Client.PostAsync($"/api/conversations/{conversation}/rewind/redo", null, Token)
                  })
             using (refused)
             {
                 Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
-                Assert.Contains("worktree was removed", (await Json(refused)).GetProperty("error").GetString(), StringComparison.Ordinal);
+                var body = await Json(refused);
+                Assert.Contains("worktree was removed", body.GetProperty("error").GetString(), StringComparison.Ordinal);
+                Assert.Equal("worktree_removed", body.GetProperty("code").GetString());
             }
+
+        // A later turn or command is refused as removed before its root is prepared, not as a worktree to repair.
+        var root = await harness.Factory.Services.GetRequiredService<ExecutionRootResolver>().ResolveAsync(agent, conversation, Token);
+        var refusal = await Assert.ThrowsAsync<CodingWorktreeUnavailableException>(() =>
+            harness.Factory.Services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(root, Token));
+        Assert.Equal(CodingWorktreeUnavailableException.RemovedCode, refusal.Code);
+        Assert.Contains("merged or abandoned", refusal.Message, StringComparison.Ordinal);
 
         async Task ExecuteAsync(string sql)
         {
@@ -738,14 +759,16 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Equal(2, conversations.Length);
         var checkCaches = Path.Combine(harness.Service.ProjectPath(project), ExecutionRootLayout.CachesDirectory,
             LanguageProjectCheckRunner.CacheDirectory);
-        // Every conversation's scratch holds a file in a directory its owner cannot modify.
-        var locked = conversations.Select(id => Path.Combine(checkCaches, id.ToString("D"), "rust.clippy")).ToArray();
-        foreach (var directory in locked)
+        // Each conversation's scratch sits in a project-checks directory its owner cannot modify, so
+        // the scratch's own entry cannot be unlinked. (WorkspaceFileSystem.DeleteTree makes the
+        // directories beneath it writable, so a read-only directory inside the scratch no longer fails.)
+        var scratches = conversations.Select(id => Path.Combine(checkCaches, id.ToString("D"))).ToArray();
+        foreach (var directory in scratches)
         {
-            Directory.CreateDirectory(directory);
-            await File.WriteAllTextAsync(Path.Combine(directory, "lock"), "", Token);
-            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            Directory.CreateDirectory(Path.Combine(directory, "rust.clippy"));
+            await File.WriteAllTextAsync(Path.Combine(directory, "rust.clippy", "lock"), "", Token);
         }
+        File.SetUnixFileMode(checkCaches, UnixFileMode.UserRead | UnixFileMode.UserExecute);
         try
         {
             foreach (var conversation in conversations)
@@ -756,12 +779,11 @@ public sealed class CodingProjectsPostgreSqlTests
                 harness.Clock.GetUtcNow().UtcDateTime, Token));
             foreach (var conversation in conversations)
                 Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
-            Assert.All(locked, directory => Assert.True(Directory.Exists(directory)));
+            Assert.All(scratches, directory => Assert.True(Directory.Exists(directory)));
         }
         finally
         {
-            foreach (var directory in locked)
-                if (Directory.Exists(directory)) File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(checkCaches, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
     }
 

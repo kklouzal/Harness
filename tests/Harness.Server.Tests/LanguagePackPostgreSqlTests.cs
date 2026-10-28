@@ -87,10 +87,11 @@ public sealed class LanguagePackPostgreSqlTests
             });
     }
 
-    private static (LanguagePackManifest Manifest, byte[] Bytes, byte[] Archive) FakePack()
+    private static (LanguagePackManifest Manifest, byte[] Bytes, byte[] Archive) FakePack(int? idleMinutes = null)
     {
         var archive = LanguagePackInstallTests.Tar(tar => LanguagePackInstallTests.File(tar, "package/fake-lsp-server.mjs", "// fake\n"));
         var manifest = LanguagePackTestKit.Manifest(id: "fake");
+        if (idleMinutes is not null) manifest["language_server"]!["idle_timeout_minutes"] = idleMinutes;
         var artifact = manifest["components"]![0]!["artifact"]!;
         artifact["bytes"] = archive.Length;
         artifact["sha256"] = Convert.ToHexString(SHA256.HashData(archive)).ToLowerInvariant();
@@ -118,7 +119,8 @@ public sealed class LanguagePackPostgreSqlTests
     {
         var user = await InitializeAsync();
         var tools = Directory.CreateTempSubdirectory("harness-tools-api-");
-        var (manifest, bytes, archive) = FakePack();
+        // The idle grace is reported per pack: the manifest's, or null for the runtime default.
+        var (manifest, bytes, archive) = FakePack(idleMinutes: corrupt ? null : 90);
         var installer = new LanguagePackInstaller(new LanguagePackFiles(tools.FullName),
             new LanguagePackDownloader(new HttpMessageInvoker(new ArtifactHandler(archive, corrupt))));
         try
@@ -144,6 +146,7 @@ public sealed class LanguagePackPostgreSqlTests
                 Assert.Null(listed["installed"]);
                 Assert.Equal("MIT", listed["components"]![0]!["licence"]!.GetValue<string>());
                 Assert.Equal(archive.Length, listed["downloadBytes"]!.GetValue<long>());
+                Assert.Equal(corrupt ? null : 5_400, listed["idleSeconds"]?.GetValue<int>());
 
                 using (var badBody = await client.PostAsync("/api/language-packs/fake/install", new StringContent("{\"version\":\"9\"}",
                            System.Text.Encoding.UTF8, "application/json")))
@@ -169,6 +172,7 @@ public sealed class LanguagePackPostgreSqlTests
                     return;
                 }
                 Assert.Equal((manifest.Version, true), (pack["installed"]!["version"]!.GetValue<string>(), pack["installed"]!["current"]!.GetValue<bool>()));
+                Assert.Equal(5_400, pack["idleSeconds"]!.GetValue<int>());
                 Assert.Null(pack["lastError"]);
                 Assert.Equal("fake", Assert.Single(manager.Installed).Id);
                 Assert.True(await LanguagePackStore.AnyInstalledAsync(ConnectionString, TestContext.Current.CancellationToken));

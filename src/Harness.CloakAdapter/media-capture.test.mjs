@@ -800,3 +800,37 @@ test('cancelling every capture keeps the bridge\'s reason, whether an Error or a
     }
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('a silent gap longer than five seconds inside an audio window keeps the PCM received around it', async t => {
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const fixture = await runtimeFixture(t)
+  const pcm = Buffer.alloc(3840, 1)
+  let pending = null
+  const runtime = createMediaCaptureRuntime({ mediaRoot: fixture.mediaRoot, getSession: () => fixture.session,
+    readers: { ...fixture.readers, openAudio() { let calls = 0; return {
+      next(signal) {
+        signal.throwIfAborted()
+        if (++calls === 1) return Promise.resolve({ samplesPerChannel: 960, data: pcm, receivedAt: 0 })
+        return new Promise((resolve, reject) => {
+          pending = resolve
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+        })
+      },
+      take() { return null },
+      close() {},
+    } } } })
+  const capture = runtime.capture(command('audio', { durationSeconds: 10 }))
+  const settle = async () => { for (let index = 0; index < 20; index++) await new Promise(resolve => setImmediate(resolve)) }
+  await settle()
+  // Six silent seconds: past the first-frame timeout, still inside the ten-second window.
+  now = 6_000; t.mock.timers.tick(6_000); await settle()
+  assert.ok(pending, 'the capture is still waiting for in-window PCM')
+  pending({ samplesPerChannel: 960, data: pcm, receivedAt: 6_000 }); pending = null
+  await settle()
+  now = 10_000; t.mock.timers.tick(4_000); await settle()
+  const result = await capture
+  assert.equal(result.audio.samples, 1920)
+  assert.equal(result.audio.lastAudioOffsetSeconds, 6)
+})

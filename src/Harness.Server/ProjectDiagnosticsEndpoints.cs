@@ -90,6 +90,12 @@ internal static class ProjectDiagnosticsEndpoints
     {
         var branch = await coding.Store.GetBranchAsync(identity.User.Id, conversationId, cancellationToken);
         if (branch is null || !branch.ConversationExists) return Results.NotFound();
+        if (branch.WorktreeState == "removed")
+            return Results.Conflict(new
+            {
+                error = CodingWorktreeUnavailableException.RemovedMessage,
+                code = CodingWorktreeUnavailableException.RemovedCode
+            });
         if (branch.WorktreeState != "present")
             return Results.Conflict(new { error = "The conversation's worktree is not ready yet; it is created at its next turn." });
         if (!await diagnostics.AppliesAsync(branch, cancellationToken))

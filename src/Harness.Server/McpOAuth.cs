@@ -3,7 +3,6 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Web;
 using Npgsql;
-using NpgsqlTypes;
 
 /// <summary>
 /// OAuth configuration (docs/mcp.md#oauth, docs/configuration.md#mcp-oauth): the callback URL
@@ -256,8 +255,7 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
 /// OAuth 2.1 sign-in for <c>oauth</c> servers (docs/mcp.md#oauth). <see cref="StartAsync"/> opens a
 /// sign-in connection through the SDK, which discovers the authorization server, registers or
 /// selects the client and builds the authorization URL; Harness records a durable flow (the state's
-/// SHA-256, expected issuer, resource, expiry of at most ten minutes) and returns the URL for the
-/// browser. The callback route or the pasted address completes it once: Harness consumes the flow
+/// SHA-256 and an expiry of at most ten minutes) and returns the URL for the browser. The callback route or the pasted address completes it once: Harness consumes the flow
 /// by state, then the SDK checks state and the RFC 9207 <c>iss</c> and redeems the code with PKCE
 /// and the resource indicator. The resulting connection becomes the server's connection.
 /// </summary>
@@ -284,7 +282,7 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
         if (redirect is null) throw new McpException("oauth_unavailable", unavailable!);
         foreach (var previous in flows.Values.Where(flow => flow.Owner == server.OwnerUserId && flow.ServerId == server.Id))
             previous.Cancel();
-        var flow = new Flow(this, server, redirect);
+        var flow = new Flow(this, server);
         flows[flow.Id] = flow;
         flow.Completion = Task.Run(async () =>
         {
@@ -387,14 +385,14 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
         return await reader.ReadAsync(token) ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetBoolean(2)) : null;
     }
 
-    private async Task RecordAsync(Flow flow, string state, string? issuer, string? resource, CancellationToken token)
+    private async Task RecordAsync(Flow flow, string state, CancellationToken token)
     {
         await using var connection = await store.OpenAsync(token);
         // Each server keeps only its unexpired flows.
         await using var command = new NpgsqlCommand("""
             DELETE FROM mcp_oauth_flows WHERE server_id=@server AND (expires_at < clock_timestamp() OR consumed_at IS NOT NULL);
-            INSERT INTO mcp_oauth_flows(id, owner_user_id, server_id, state_sha256, expected_issuer, resource, redirect_uri, created_at, expires_at)
-            SELECT @id, @owner, @server, @state, @issuer, @resource, @redirect, now.at, now.at + @lifetime
+            INSERT INTO mcp_oauth_flows(id, owner_user_id, server_id, state_sha256, created_at, expires_at)
+            SELECT @id, @owner, @server, @state, now.at, now.at + @lifetime
             FROM (SELECT clock_timestamp() AS at) now
             RETURNING expires_at
             """, connection);
@@ -402,9 +400,6 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
         command.Parameters.AddWithValue("owner", flow.Owner);
         command.Parameters.AddWithValue("server", flow.ServerId);
         command.Parameters.AddWithValue("state", Sha256(state));
-        command.Parameters.Add("issuer", NpgsqlDbType.Text).Value = issuer is { Length: > 0 and <= 2048 } ? issuer : DBNull.Value;
-        command.Parameters.Add("resource", NpgsqlDbType.Text).Value = resource is { Length: > 0 and <= 2048 } ? resource : DBNull.Value;
-        command.Parameters.AddWithValue("redirect", flow.RedirectUri.AbsoluteUri);
         command.Parameters.AddWithValue("lifetime", McpOAuthSettings.FlowLifetime);
         flow.ExpiresAt = new DateTimeOffset((DateTime)(await command.ExecuteScalarAsync(token))!, TimeSpan.Zero);
     }
@@ -412,7 +407,7 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
     private static string Sha256(string value) => Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(value)));
 
     /// <summary>One sign-in attempt: the SDK's browser step, waiting for the response.</summary>
-    private sealed class Flow(McpOAuthService owner, McpServerConfig server, Uri redirectUri)
+    private sealed class Flow(McpOAuthService owner, McpServerConfig server)
     {
         private readonly TaskCompletionSource<McpAuthorizationResponse> response = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int settled;
@@ -420,7 +415,6 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
         internal Guid Owner => server.OwnerUserId;
         internal Guid ServerId => server.Id;
         internal int ConnectTimeoutSeconds => server.ConnectTimeoutSeconds;
-        internal Uri RedirectUri => redirectUri;
         internal CancellationTokenSource Cancellation { get; } = new(McpOAuthSettings.FlowLifetime + TimeSpan.FromMinutes(1));
         internal TaskCompletionSource<Uri> UrlReady { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Uri? AuthorizationUrl => UrlReady.Task.IsCompletedSuccessfully ? UrlReady.Task.Result : null;
@@ -438,7 +432,7 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
                 throw new McpException("sign_in_failed", $"MCP server '{server.Name}' asked for a second sign-in in one attempt; start the sign-in again.");
             var query = HttpUtility.ParseQueryString(url.Query);
             var state = query["state"] ?? throw new McpException("sign_in_failed", "The authorization request carries no state.");
-            await owner.RecordAsync(this, state, request.AuthorizationServer, query["resource"], token);
+            await owner.RecordAsync(this, state, token);
             UrlReady.TrySetResult(url);
             var remaining = ExpiresAt - DateTimeOffset.UtcNow;
             try { return await response.Task.WaitAsync(remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero, token); }

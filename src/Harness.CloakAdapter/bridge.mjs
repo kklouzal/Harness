@@ -38,8 +38,9 @@ const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024
 const MAX_VOICE_PCM_BYTES = MAX_VOICE_AUDIO_BYTES - 44
 export const MAX_AGGREGATE_PCM_BYTES = 64 * 1024 * 1024
 const PCM_ACCUMULATION_CHUNK_BYTES = 64 * 1_024
-// Inbound downloads read whole bodies into memory; Core's outbound limits arrive at startup.
-const MAX_INBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024
+// Both directions' limits arrive from Core at startup (AttachmentLimits, CloakOutboundAttachmentLimits).
+// SDK 0.7.1 reads a whole download body into memory, so Core's inbound per-file limit is bounded here.
+const MAX_INBOUND_ATTACHMENT_LIMIT_BYTES = 256 * 1024 * 1024
 // Upper bounds on Core's configured outbound limits: every file is read into memory per send.
 const MAX_OUTBOUND_ATTACHMENT_FILES = 32
 const MAX_OUTBOUND_ATTACHMENT_TOTAL_BYTES = 256 * 1024 * 1024
@@ -113,6 +114,9 @@ let mediaRoot = null
 // Core owns the Cloak outbound attachment limits (CloakOutboundAttachmentLimits) and sends
 // them at startup, so Core's partition and this boundary check cannot disagree.
 let outboundAttachmentLimits = null
+// Core's per-file limit for downloads (AttachmentLimits.MaxFileBytes): Cloak's download path has
+// no tier limit, so a file over it is reported too large by size and Core names it as not attached.
+let inboundAttachmentMaxBytes = null
 // One account/startup owns this bridge process. Set before any voice action;
 // the endpoint policy stays fixed until that process and its media owners exit.
 let voiceAllowInsecure = false
@@ -528,7 +532,8 @@ export function parseStartup(value) {
           || value.nativeObservedAtFloor > MAX_NATIVE_OBSERVED_AT)
       || !validString(value.mediaRoot, 4_096)
       || !validNativeCommands(value.commands)
-      || !validOutboundAttachmentLimits(value.outboundAttachmentLimits)) {
+      || !validOutboundAttachmentLimits(value.outboundAttachmentLimits)
+      || !validInboundAttachmentLimit(value.inboundAttachmentMaxBytes)) {
     throw new Error('Invalid Cloak bridge startup message.')
   }
   if (value.nativeObservedAtFloor === MAX_NATIVE_OBSERVED_AT)
@@ -555,6 +560,7 @@ export function parseStartup(value) {
     livekitUrl,
     allowInsecure,
     commands: nativeCommandTable(value.commands),
+    inboundAttachmentMaxBytes: value.inboundAttachmentMaxBytes,
     outboundAttachmentLimits: Object.freeze({
       maxFiles: value.outboundAttachmentLimits.maxFiles,
       maxFileBytes: value.outboundAttachmentLimits.maxFileBytes,
@@ -570,6 +576,15 @@ function validOutboundAttachmentLimits(limits) {
     && Number.isSafeInteger(limits.maxFileBytes) && limits.maxFileBytes >= 1
     && Number.isSafeInteger(limits.maxTotalBytes) && limits.maxTotalBytes >= limits.maxFileBytes
     && limits.maxTotalBytes <= MAX_OUTBOUND_ATTACHMENT_TOTAL_BYTES
+}
+
+function validInboundAttachmentLimit(maxBytes) {
+  return Number.isSafeInteger(maxBytes) && maxBytes >= 1 && maxBytes <= MAX_INBOUND_ATTACHMENT_LIMIT_BYTES
+}
+
+export function configureInboundAttachmentLimit(maxBytes) {
+  if (!validInboundAttachmentLimit(maxBytes)) throw new Error('Invalid Cloak inbound attachment limit.')
+  inboundAttachmentMaxBytes = maxBytes
 }
 
 // Installs the startup-validated limits; tests install them the same way.
@@ -973,7 +988,7 @@ function bindingThreadKey(parentChannelId, threadId) {
   ])
 }
 
-async function inspectBindingThreads(activeClient, scopeId, targets, pageBudget) {
+export async function inspectBindingThreads(activeClient, scopeId, targets, pageBudget) {
   const results = new Map()
   if (targets.length === 0) return results
   if (typeof activeClient.fetchThreads !== 'function')
@@ -992,7 +1007,7 @@ async function inspectBindingThreads(activeClient, scopeId, targets, pageBudget)
       state = {
         parentChannelId: target.conversationId,
         threadIds: new Map(), before: undefined,
-        previousCursor: Number.POSITIVE_INFINITY,
+        pager: createActivityPager((thread) => thread?.threadId, 'thread discovery'),
       }
       parents.set(parentKey, state)
     }
@@ -1032,13 +1047,7 @@ async function inspectBindingThreads(activeClient, scopeId, targets, pageBudget)
         results.set(bindingThreadKey(state.parentChannelId, threadId), false)
       continue
     }
-    const cursorThread = [...page.threads].reverse()
-      .find((thread) => thread?.pinned !== true) ?? page.threads.at(-1)
-    const cursor = forumPostActivityAt(cursorThread)
-    if (cursor === null || cursor >= state.previousCursor)
-      throw new Error('Cloak thread discovery did not advance its cursor.')
-    state.previousCursor = cursor
-    state.before = new Date(cursor)
+    state.before = state.pager.next(page.threads)
     pending.push(state)
   }
   return results
@@ -1989,6 +1998,10 @@ async function attachVoiceMedia(connection) {
   const bufferBudget = new PcmBufferBudget()
   voiceNativeOwner = owner
   let session
+  // Capture may become ready only once this attach has finished cycling subscriptions; a
+  // transport event during that await (FFI 'reconnected', 'connectionStateChanged') must not
+  // advertise it early. The final assignment below reads the state at that point.
+  let attached = false
   try {
     const engine = await loadHarnessVoiceEngine({ ownResource: owner.ownResource, bufferBudget,
       inputEpoch: () => voiceContextEpoch,
@@ -2010,7 +2023,7 @@ async function attachVoiceMedia(connection) {
               voiceContextEpoch = {}
               voiceContextReceiving = true
             }
-            voiceCaptureReady = true
+            if (attached) voiceCaptureReady = true
             voiceRuntime?.refreshContextRoster()
           }
         })
@@ -2100,6 +2113,7 @@ async function attachVoiceMedia(connection) {
   }
   // Initial SDK refresh intentionally cycles allowed microphone subscriptions.
   // Media capture must not observe that intermediate state or alter its taps.
+  attached = true
   voiceCaptureReady = session.scope === 'room' && voiceReceiveError === null
 }
 
@@ -2799,6 +2813,18 @@ export async function prepareVoiceUtteranceSpool(path, pcm, bufferBudget, readFe
   if (!admitted?.sessionId || !admitted.speakerEpoch) return null
   bufferBudget.reserve(pcm.length + 44)
   try { await write(path, pcm16Wave(pcm), { flag: 'wx', mode: 0o600 }) }
+  catch (reason) {
+    // A failed write (ENOSPC, EIO) can leave the partial file it created; never publish or keep
+    // it. EEXIST means this write created nothing, so the existing file is not ours to remove.
+    if (reason?.code !== 'EEXIST') {
+      try { await remove(path) }
+      catch (cleanup) {
+        if (cleanup?.code !== 'ENOENT')
+          throw new AggregateError([reason, cleanup], 'Cloak voice spool write and its cleanup failed.')
+      }
+    }
+    throw reason
+  }
   finally { bufferBudget.release(pcm.length + 44) }
   const current = readFence()
   if (!current || current.sessionId !== admitted.sessionId
@@ -3091,6 +3117,33 @@ export function forumPostActivityAt(post) {
   return Number.isFinite(created) ? created : null
 }
 
+// The cursor of Cloak's activity-sorted thread and forum-post pages. The server continues from
+// the previous page's oldest activity time alone, and rows can share it (or its sub-millisecond
+// part), so a page that stopped inside a tie would skip the rest of it. Each page therefore asks
+// for everything up to and including that millisecond and counts only rows it has not seen: the
+// effective cursor is (activity time, id), and it must strictly advance. Seen IDs are bounded by
+// the caller's page limit.
+export function createActivityPager(rowId, label) {
+  const seen = new Set()
+  let previous = Number.POSITIVE_INFINITY
+  return {
+    // The `before` for the page after `rows` (which must have more).
+    next(rows) {
+      let fresh = 0
+      for (const row of rows) {
+        const id = rowId(row)
+        if (validString(id) && !seen.has(id)) { seen.add(id); fresh++ }
+      }
+      const cursorRow = [...rows].reverse().find((row) => row?.pinned !== true) ?? rows.at(-1)
+      const cursor = forumPostActivityAt(cursorRow)
+      if (cursor === null || fresh === 0 || cursor > previous)
+        throw new Error(`Cloak ${label} did not advance its cursor.`)
+      previous = cursor
+      return new Date(cursor + 1)
+    },
+  }
+}
+
 export async function findThread(
   activeClient, serverId, parentChannelId, threadId,
   maximumPages = MAX_THREAD_DISCOVERY_PAGES,
@@ -3101,7 +3154,7 @@ export async function findThread(
     throw new Error('Invalid Cloak thread-discovery target.')
   }
   let before
-  let previousCursor = Number.POSITIVE_INFINITY
+  const pager = createActivityPager((thread) => thread?.threadId, 'thread discovery')
   for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
     const page = await activeClient.fetchThreads(serverId, parentChannelId, {
       sort: 'activity', includeArchived: true, limit: 50,
@@ -3117,13 +3170,7 @@ export async function findThread(
       return found
     }
     if (!page.hasMore) return null
-    const cursorThread = [...page.threads].reverse()
-      .find((thread) => thread?.pinned !== true) ?? page.threads.at(-1)
-    const cursor = forumPostActivityAt(cursorThread)
-    if (cursor === null || cursor >= previousCursor)
-      throw new Error('Cloak thread discovery did not advance its cursor.')
-    previousCursor = cursor
-    before = new Date(cursor)
+    before = pager.next(page.threads)
   }
   const error = new Error('Cloak thread discovery exceeded its bounded page limit.')
   error.retryable = false
@@ -3187,7 +3234,7 @@ export async function fetchForumRecoveryPosts(
   const posts = []
   const seen = new Set()
   let before
-  let previousCursor = Number.POSITIVE_INFINITY
+  const pager = createActivityPager((post) => post?.postId, 'forum recovery scan')
   for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
     const page = await activeClient.fetchForumPosts(serverId, forumChannelId, {
       sort: 'activity', includeArchived: true, limit: 50,
@@ -3208,13 +3255,7 @@ export async function fetchForumRecoveryPosts(
       .filter((timestamp) => timestamp !== null)
     if (!page.hasMore || minimumActiveAt == null
         || unpinnedTimes.some((timestamp) => timestamp <= minimumActiveAt)) return posts
-    const cursorPost = [...page.posts].reverse()
-      .find((post) => post?.pinned !== true) ?? page.posts.at(-1)
-    const cursor = forumPostActivityAt(cursorPost)
-    if (cursor === null || cursor >= previousCursor)
-      throw new Error('Cloak forum recovery scan did not advance its cursor.')
-    previousCursor = cursor
-    before = new Date(cursor)
+    before = pager.next(page.posts)
   }
   const error = new Error('Cloak forum recovery scan exceeded its bounded page limit.')
   error.retryable = false
@@ -3231,7 +3272,7 @@ export async function findForumPost(
     throw new Error('Invalid Cloak forum-post recovery target.')
   }
   let before
-  let previousCursor = Number.POSITIVE_INFINITY
+  const pager = createActivityPager((post) => post?.postId, 'forum-post recovery')
   for (let pageNumber = 0; pageNumber < maximumPages; pageNumber++) {
     const page = await activeClient.fetchForumPosts(serverId, forumChannelId, {
       sort: 'activity', includeArchived: true, limit: 50,
@@ -3243,13 +3284,7 @@ export async function findForumPost(
     const found = page.posts.find((post) => post?.postId === postId)
     if (found) return found
     if (!page.hasMore) return null
-    const cursorPost = [...page.posts].reverse()
-      .find((post) => post?.pinned !== true) ?? page.posts.at(-1)
-    const cursor = forumPostActivityAt(cursorPost)
-    if (cursor === null || cursor >= previousCursor)
-      throw new Error('Cloak forum-post recovery did not advance its cursor.')
-    previousCursor = cursor
-    before = new Date(cursor)
+    before = pager.next(page.posts)
   }
   const error = new Error('Cloak forum-post recovery exceeded its bounded page limit.')
   error.retryable = false
@@ -4089,10 +4124,19 @@ export async function downloadAttachmentBytes(command, activeClient) {
   // credential/key acquisition or allocation before its full-body read.
   const { bytes } = await activeClient.downloadAttachment(
     command.nativeId, command.scopeId ?? null, { signal: AbortSignal.timeout(90_000) })
-  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_INBOUND_ATTACHMENT_BYTES)
+  if (!Buffer.isBuffer(bytes)) throw new Error('Cloak returned an invalid attachment body.')
+  if (inboundAttachmentMaxBytes == null || bytes.length > inboundAttachmentMaxBytes)
     throw Object.assign(new Error('Cloak attachment exceeds the Harness size limit.'),
-      { permanent: true })
+      { permanent: true, tooLarge: inboundAttachmentMaxBytes != null, observedByteLength: bytes.length })
   return bytes
+}
+
+// A too-large file is permanent and carries its observed size; Core names it as not attached.
+export function attachmentFailureEnvelope(operationId, reason) {
+  return { type: 'attachment_result', operationId: safeCorrelationId(operationId),
+    succeeded: false, retryable: reason?.permanent === true
+      ? false : attachmentErrorRetryable(reason), error: safeError(reason),
+    ...(reason?.tooLarge === true ? { tooLarge: true, observedByteLength: reason.observedByteLength } : {}) }
 }
 
 async function handleAttachmentDownload(command) {
@@ -4103,9 +4147,7 @@ async function handleAttachmentDownload(command) {
     emit({ type: 'attachment_result', operationId: command.operationId,
       succeeded: true, retryable: false, byteLength: bytes.length })
   } catch (reason) {
-    emit({ type: 'attachment_result', operationId: safeCorrelationId(command?.operationId),
-      succeeded: false, retryable: reason?.permanent === true
-        ? false : attachmentErrorRetryable(reason), error: safeError(reason) })
+    emit(attachmentFailureEnvelope(command?.operationId, reason))
   }
 }
 
@@ -4478,6 +4520,8 @@ export function createVoiceRuntime(activeClient, {
   interrupt = () => interruptVoicePlayback(),
   onError = (reason) => emit({ type: 'error', error: safeError(reason) }),
   onContextChanged = () => {},
+  // An unreadable roster or access decision: the bridge invalidates live context and reports it.
+  onContextFailure = onError,
   contextAccess = () => true,
   setTimer = (operation, delay) => globalThis.setTimeout(operation, delay),
   clearTimer = (timer) => globalThis.clearTimeout(timer),
@@ -4485,7 +4529,8 @@ export function createVoiceRuntime(activeClient, {
   if (!activeClient || typeof activeClient.voiceConnection !== 'function'
       || typeof activeClient.voiceRoster !== 'function'
       || typeof activeClient.refreshVoiceRoster !== 'function'
-      || [enqueue, join, leave, repair, interrupt, onError, onContextChanged, contextAccess, setTimer, clearTimer]
+      || [enqueue, join, leave, repair, interrupt, onError, onContextChanged, onContextFailure, contextAccess,
+        setTimer, clearTimer]
         .some((value) => typeof value !== 'function')) {
     throw new Error('Invalid Cloak voice runtime.')
   }
@@ -4531,24 +4576,34 @@ export function createVoiceRuntime(activeClient, {
     && targetForConnection(connection) !== null && !connection.selfDeafened
     && activeClient.can?.('voice_listen', connection.serverId) === true
     && contextAccess(connection)
+  const readContextSpeakers = (current) => {
+    const speakers = new Map()
+    if (!current || !contextTargetAllowed(current)) return speakers
+    const roster = activeClient.voiceRoster(current.channelId)
+    if (!Array.isArray(roster) || roster.length > MAX_VOICE_PARTICIPANTS)
+      throw new Error('Cloak returned an invalid voice context roster.')
+    for (const participant of roster) {
+      if (!validString(participant?.userId)) throw new Error('Cloak returned an invalid voice context participant.')
+      const identity = normalizedCloakId(participant.userId)
+      if (identity !== normalizedCloakId(activeClient.user?.id ?? ''))
+        speakers.set(identity, { epoch: current === contextConnection ? contextSpeakers.get(identity)?.epoch ?? {} : {},
+          muted: participant.muted === true || participant.serverMuted === true })
+    }
+    return speakers
+  }
+  // Never throws: its callers are lifecycle transitions and command results that must complete.
+  // A roster that cannot be read leaves no room speakers (nobody is admitted to context) and
+  // is reported through onContextFailure.
   const refreshContextRoster = () => {
     const current = activeClient.voiceConnection()
-    const speakers = new Map()
-    if (current && contextTargetAllowed(current)) {
-      const roster = activeClient.voiceRoster(current.channelId)
-      if (!Array.isArray(roster) || roster.length > MAX_VOICE_PARTICIPANTS)
-        throw new Error('Cloak returned an invalid voice context roster.')
-      for (const participant of roster) {
-        if (!validString(participant?.userId)) throw new Error('Cloak returned an invalid voice context participant.')
-        const identity = normalizedCloakId(participant.userId)
-        if (identity !== normalizedCloakId(activeClient.user?.id ?? ''))
-          speakers.set(identity, { epoch: current === contextConnection ? contextSpeakers.get(identity)?.epoch ?? {} : {},
-            muted: participant.muted === true || participant.serverMuted === true })
-      }
-    }
-    contextConnection = current
+    let speakers
+    let failure = null
+    try { speakers = readContextSpeakers(current) }
+    catch (reason) { speakers = new Map(); failure = reason }
+    contextConnection = failure === null ? current : null
     contextSpeakers = speakers
     speakerVersion = {}
+    if (failure !== null) onContextFailure(failure)
     onContextChanged()
   }
 
@@ -5260,6 +5315,7 @@ async function start(raw) {
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
   outboundAttachmentLimits = config.outboundAttachmentLimits
+  inboundAttachmentMaxBytes = config.inboundAttachmentMaxBytes
   const names = new VisibleNameCache()
   mediaCommandRuntime = createMediaCommandRuntime({
     getRuntime: ensureMediaCaptureRuntime,
@@ -5328,6 +5384,10 @@ async function start(raw) {
   })
   voiceRuntime = createVoiceRuntime(activeClient, {
     enqueue: (operation) => voiceQueue.runInternal(operation),
+    onContextFailure: (reason) => {
+      invalidateVoiceContext()
+      emit({ type: 'error', error: safeError(reason) })
+    },
     onContextChanged: () => {
       voiceSpeakerInvalidation?.()
       voiceReceiveFrames?.refreshMuteState(identity => voiceRuntime?.speakerMuted(identity) === true)
@@ -5524,11 +5584,7 @@ async function start(raw) {
   })
   const observeVoiceContext = () => {
     prefetchVoiceNames(activeClient, resolver)
-    try { voiceRuntime?.refreshContextRoster() }
-    catch (reason) {
-      invalidateVoiceContext()
-      emit({ type: 'error', error: safeError(reason) })
-    }
+    voiceRuntime?.refreshContextRoster()
   }
   activeClient.on('voiceJoin', (participant) => {
     voiceRuntime?.voiceJoin(participant)

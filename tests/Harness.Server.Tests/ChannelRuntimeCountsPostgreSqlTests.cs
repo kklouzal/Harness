@@ -25,7 +25,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             {
                 using var create = await client.PostAsJsonAsync("/api/channel-accounts", new
                 {
-                    name, type = TestChannelPlugin.Type,
+                    name,
+                    type = TestChannelPlugin.Type,
                     configuration = new { endpoint = "https://channels.example/api/" }
                 });
                 Assert.Equal(HttpStatusCode.Created, create.StatusCode);

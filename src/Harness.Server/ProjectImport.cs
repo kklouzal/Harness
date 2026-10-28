@@ -42,7 +42,16 @@ internal static class ProjectImport
     internal static Result Copy(string workspaceRoot, Guid agentId, string sourcePath, string destinationRoot,
         CancellationToken cancellationToken)
     {
-        using var agent = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaceRoot, [agentId.ToString("D")]);
+        WorkspaceFileSystem.DirectoryHandle agent;
+        // An agent that never ran has no workspace yet: a refused import (400), not a server fault.
+        try { agent = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaceRoot, [agentId.ToString("D")]); }
+        catch (IOException exception)
+        {
+            throw new ImportException(WorkspaceFileSystem.IsSymbolicLinkRefusal(exception)
+                ? "The agent workspace is a symbolic link; it cannot be imported."
+                : "The agent's workspace does not exist yet (the agent has not run); there is nothing to import.");
+        }
+        using var _ = agent;
         var source = agent;
         var owned = new List<WorkspaceFileSystem.DirectoryHandle>();
         try

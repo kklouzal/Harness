@@ -44,6 +44,7 @@ import {
   validQuestionRetireCommand,
   findForumPost,
   findThread,
+  inspectBindingThreads,
   forumRecoveryBatch,
   forumPostActivityAt,
   forumStarterMessage,
@@ -113,6 +114,8 @@ import {
   VoicePlaybackInterlock,
   voiceUtteranceEnvelope,
   configureOutboundAttachmentLimits,
+  configureInboundAttachmentLimit,
+  attachmentFailureEnvelope,
   leaveVoiceSession,
   withSkippedAttachmentNote,
 } from './bridge.mjs'
@@ -121,6 +124,9 @@ import {
 const OUTBOUND_ATTACHMENT_LIMITS = Object.freeze({
   maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxTotalBytes: 25 * 1024 * 1024 })
 configureOutboundAttachmentLimits(OUTBOUND_ATTACHMENT_LIMITS)
+// Core's AttachmentLimits.MaxFileBytes, the inbound per-file limit the bridge receives at startup.
+const INBOUND_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024
+configureInboundAttachmentLimit(INBOUND_ATTACHMENT_MAX_BYTES)
 
 test('custom question responses accept text and reject SDK dropdown arrays', () => {
   assert.equal(questionTextContent({ answer: '  A complete answer.  ' }), 'A complete answer.')
@@ -222,11 +228,14 @@ test('Cloak attachment kinds use a conservative safe fallback', () => {
 
 test('startup validates every Cloak service endpoint and keeps self-hosted REST explicit', () => {
   const base = { mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS }
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS,
+    inboundAttachmentMaxBytes: INBOUND_ATTACHMENT_MAX_BYTES }
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'not-a-token',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS }), /Invalid Cloak bridge startup/)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS,
+    inboundAttachmentMaxBytes: INBOUND_ATTACHMENT_MAX_BYTES }), /Invalid Cloak bridge startup/)
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'a..secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS }), /Invalid Cloak bridge startup/)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS,
+    inboundAttachmentMaxBytes: INBOUND_ATTACHMENT_MAX_BYTES }), /Invalid Cloak bridge startup/)
   assert.equal(parseStartup({ ...base, gatewayUrl: null }).gatewayUrl, undefined)
   assert.throws(() => parseStartup({ ...base,
     gatewayUrl: 'wss://cloak.local:2001' }), /requires its explicit REST URL/)
@@ -526,6 +535,53 @@ test('channel discovery validates exact IDs and preserves authoritative Cloak ty
     /Invalid Cloak channel-resolution/)
 })
 
+// A Cloak-like page source: rows sorted newest first by (activity, id); `before` keeps rows
+// strictly older than it (the exclusive reading of "continues from the oldest sort key").
+function activityPages(rows, key) {
+  const sorted = [...rows].sort((left, right) => right.lastActiveAt - left.lastActiveAt
+    || (left[key] < right[key] ? 1 : left[key] > right[key] ? -1 : 0))
+  return (options) => {
+    const older = options.before === undefined ? sorted
+      : sorted.filter((row) => row.lastActiveAt.getTime() < new Date(options.before).getTime())
+    return { [key === 'threadId' ? 'threads' : 'posts']: older.slice(0, options.limit),
+      hasMore: older.length > options.limit }
+  }
+}
+
+test('paging never skips threads or posts that share the cursor timestamp', async () => {
+  const tied = new Date('2026-01-01T00:00:00.000Z')
+  // 48 newer rows, then four that share one activity time across the page boundary.
+  const rows = (key, extra) => [
+    ...Array.from({ length: 48 }, (_, index) => ({ [key]: `new-${String(index).padStart(2, '0')}`,
+      lastActiveAt: new Date(tied.getTime() + 1000 * (index + 1)), ...extra })),
+    ...['tie-d', 'tie-c', 'tie-b', 'tie-a'].map((id) => ({ [key]: id, lastActiveAt: tied, ...extra }))]
+  const threads = rows('threadId', { serverId: 'server', parentChannelId: 'parent' })
+  const threadPages = activityPages(threads, 'threadId')
+  const requests = []
+  const threadClient = { async fetchThreads(server, parent, options) { requests.push(options.before); return threadPages(options) } }
+  for (const id of ['tie-d', 'tie-c', 'tie-b', 'tie-a'])
+    assert.equal((await findThread(threadClient, 'server', 'parent', id))?.threadId, id)
+  // The second page asks for everything through the tied millisecond.
+  assert.equal(requests.at(-1).getTime(), tied.getTime() + 1)
+  const visible = await inspectBindingThreads(threadClient, 'server',
+    ['tie-b', 'tie-a', 'absent'].map((threadId) => ({ conversationId: 'parent', threadId })), { remaining: 10 })
+  assert.deepEqual([...visible.values()], [true, true, false])
+
+  const posts = rows('postId', { forumChannelId: 'forum' })
+  const postPages = activityPages(posts, 'postId')
+  const postClient = { async fetchForumPosts(server, forum, options) { return postPages(options) } }
+  assert.equal((await findForumPost(postClient, 'server', 'forum', 'tie-a'))?.postId, 'tie-a')
+  const recovered = await fetchForumRecoveryPosts(postClient, 'server', 'forum', tied.getTime() - 1)
+  assert.deepEqual(recovered.map((post) => post.postId).sort(), posts.map((post) => post.postId).sort())
+
+  // More tied rows than a page holds cannot be paged by time alone; that stays an error.
+  const crowd = Array.from({ length: 51 }, (_, index) => ({ threadId: `crowd-${index}`, lastActiveAt: tied,
+    serverId: 'server', parentChannelId: 'parent' }))
+  const crowdPages = activityPages(crowd, 'threadId')
+  await assert.rejects(findThread({ async fetchThreads(server, parent, options) { return crowdPages(options) } },
+    'server', 'parent', 'absent'), /did not advance its cursor/)
+})
+
 test('fixed-thread discovery pages archived threads and verifies the exact parent', async () => {
   const calls = []
   const thread = {
@@ -546,8 +602,9 @@ test('fixed-thread discovery pages archived threads and verifies the exact paren
     'wanted')
   assert.deepEqual(calls, [
     ['server', 'parent', { sort: 'activity', includeArchived: true, limit: 50 }],
+    // The next page includes the cursor's own millisecond (rows can share it; see createActivityPager).
     ['server', 'parent', { sort: 'activity', includeArchived: true, limit: 50,
-      before: new Date('2026-01-03T00:00:00Z') }],
+      before: new Date(new Date('2026-01-03T00:00:00Z').getTime() + 1) }],
   ])
   assert.equal(await findThread({ fetchThreads: async () => ({
     threads: [], hasMore: false,
@@ -1707,7 +1764,7 @@ test('forum polling pages every recent activity row and stops at its recovery fl
     activeClient, 'server', 'forum', floor)
   assert.deepEqual(posts.map((post) => post.postId), ['pinned', 'recent', 'old'])
   assert.equal(calls.length, 2)
-  assert.equal(calls[1].before.getTime(), recentTail.getTime())
+  assert.equal(calls[1].before.getTime(), recentTail.getTime() + 1)
   calls.length = 0
   const firstPageOnly = await fetchForumRecoveryPosts(activeClient, 'server', 'forum')
   assert.equal(firstPageOnly.length, 2)
@@ -1732,7 +1789,7 @@ test('forum activity recovery pages post metadata without an unbounded scan', as
   assert.equal(await findForumPost(activeClient, 'server', 'forum', 'wanted'), wanted)
   assert.equal(calls.length, 2)
   assert.equal(calls[0].before, undefined)
-  assert.equal(calls[1].before.getTime(), firstTail.getTime())
+  assert.equal(calls[1].before.getTime(), firstTail.getTime() + 1)
   await assert.rejects(() => findForumPost({
     fetchForumPosts: async () => ({
       posts: [{ postId: 'other', lastActiveAt: firstTail }], hasMore: true,
@@ -4377,7 +4434,8 @@ test('native registration keeps every current declaration and routes turn comman
 
 test('startup accepts only bounded, well-formed native command registrations', () => {
   const base = { mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS }
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS,
+    inboundAttachmentMaxBytes: INBOUND_ATTACHMENT_MAX_BYTES }
   const config = parseStartup({ ...base, commands: NATIVE_COMMANDS })
   assert.deepEqual([...config.commands.keys()],
     ['new', 'stop', 'cancel', 'model', 'think', 'status', 'help', 'compact', 'init'])
@@ -4467,15 +4525,21 @@ test('multi-file delivery uploads one message with one receipt and no plaintext 
 test('startup requires bounded outbound attachment limits and installs exactly Core values', () => {
   const base = { mode: 'runtime', token: 'a.b.secret', keystorePath: '/state/keys.json',
     mediaRoot: '/tmp/media', commands: [] }
-  assert.deepEqual(parseStartup({ ...base, outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS })
+  assert.deepEqual(parseStartup({ ...base, outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS,
+    inboundAttachmentMaxBytes: INBOUND_ATTACHMENT_MAX_BYTES })
     .outboundAttachmentLimits, OUTBOUND_ATTACHMENT_LIMITS)
+  assert.equal(parseStartup({ ...base, outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS,
+    inboundAttachmentMaxBytes: INBOUND_ATTACHMENT_MAX_BYTES }).inboundAttachmentMaxBytes, INBOUND_ATTACHMENT_MAX_BYTES)
+  for (const inbound of [undefined, 0, 1.5, 257 * 1024 * 1024, '26214400'])
+    assert.throws(() => parseStartup({ ...base, outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS,
+      inboundAttachmentMaxBytes: inbound }), /Invalid Cloak bridge startup/)
   for (const limits of [undefined, null, {}, { ...OUTBOUND_ATTACHMENT_LIMITS, maxFiles: 0 },
     { ...OUTBOUND_ATTACHMENT_LIMITS, maxFiles: 33 }, { ...OUTBOUND_ATTACHMENT_LIMITS, maxFileBytes: 0 },
     { ...OUTBOUND_ATTACHMENT_LIMITS, maxFileBytes: 1.5 },
     { ...OUTBOUND_ATTACHMENT_LIMITS, maxTotalBytes: 1024 },
     { ...OUTBOUND_ATTACHMENT_LIMITS, maxTotalBytes: 257 * 1024 * 1024 }])
-    assert.throws(() => parseStartup({ ...base, outboundAttachmentLimits: limits }),
-      /Invalid Cloak bridge startup/)
+    assert.throws(() => parseStartup({ ...base, outboundAttachmentLimits: limits,
+      inboundAttachmentMaxBytes: INBOUND_ATTACHMENT_MAX_BYTES }), /Invalid Cloak bridge startup/)
   const file = (byteLength) => ({ path: '/private/file', fileName: 'f.bin', kind: 'file',
     mediaType: null, byteLength })
   const command = (attachments, skippedAttachments) => sendFixture({ attachments, skippedAttachments })
@@ -4602,9 +4666,22 @@ test('attachment downloads pass the supported 90-second signal and preserve time
     async downloadAttachment(file, server, options) { options.signal.throwIfAborted() },
   }), (error) => error === expired)
   assert.equal(deadlines, 2)
+  // Core's 25 MiB limit is the one bound: a file at it downloads, one past it is reported too
+  // large with its size so Core can name it in the turn.
+  assert.equal((await downloadAttachmentBytes(command, { ...client,
+    downloadAttachment: async () => ({ bytes: Buffer.alloc(INBOUND_ATTACHMENT_MAX_BYTES) }),
+  })).length, INBOUND_ATTACHMENT_MAX_BYTES)
   await assert.rejects(downloadAttachmentBytes(command, { ...client,
-    downloadAttachment: async () => ({ bytes: Buffer.alloc(10 * 1024 * 1024 + 1) }),
-  }), (error) => error.permanent === true)
+    downloadAttachment: async () => ({ bytes: Buffer.alloc(INBOUND_ATTACHMENT_MAX_BYTES + 1) }),
+  }), (error) => error.permanent === true && error.tooLarge === true
+    && error.observedByteLength === INBOUND_ATTACHMENT_MAX_BYTES + 1)
+  const tooLarge = await downloadAttachmentBytes(command, { ...client,
+    downloadAttachment: async () => ({ bytes: Buffer.alloc(INBOUND_ATTACHMENT_MAX_BYTES + 1) }) }).catch((error) => error)
+  assert.deepEqual(attachmentFailureEnvelope(command.operationId, tooLarge), { type: 'attachment_result',
+    operationId: command.operationId, succeeded: false, retryable: false,
+    error: 'Cloak attachment exceeds the Harness size limit.', tooLarge: true,
+    observedByteLength: INBOUND_ATTACHMENT_MAX_BYTES + 1 })
+  assert.equal('tooLarge' in attachmentFailureEnvelope(command.operationId, expired), false)
 })
 
 test('DM and forum sends validate persisted native routes', async () => {

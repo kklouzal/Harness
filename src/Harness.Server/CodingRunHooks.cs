@@ -14,11 +14,16 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
     internal CodingService Service { get; } = service;
     internal ProjectDiagnosticsService? Diagnostics { get; } = diagnostics;
 
+    /// <summary>
+    /// Before the root is prepared: a pending worktree is created, and a removed one (merged or
+    /// abandoned branch) refuses the turn or command with <see cref="CodingWorktreeUnavailableException.Removed"/>
+    /// instead of reaching <see cref="ExecutionRootResolver.Prepare"/> as a missing directory.
+    /// </summary>
     internal async Task EnsureWorktreeAsync(ExecutionRoot root, CancellationToken cancellationToken)
     {
         if (root.Kind != ExecutionRootKind.Worktree) return;
         var branch = await Service.Store.GetBranchAsync(root.CodingConversationId!.Value, cancellationToken);
-        if (branch is { WorktreeState: "pending" }) await Service.EnsureWorktreeAsync(branch, cancellationToken);
+        if (branch is { WorktreeState: "pending" or "removed" }) await Service.EnsureWorktreeAsync(branch, cancellationToken);
     }
 
     internal async Task<CodingRunSession?> OpenAsync(RunWorker.RunClaim claim, ExecutionRoot root, CancellationToken cancellationToken)

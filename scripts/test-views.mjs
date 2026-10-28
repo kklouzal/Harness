@@ -1081,11 +1081,12 @@ try {
   const pack = (id, language, overrides) => ({ id, language, version: '2026.10.26', summary: `${language} diagnostics and navigation.`,
     fileTypes: ['*.py'], features: { diagnostics: true, navigation: true, formatter: 'ruff-format', linters: ['ruff'] },
     requires: [{ name: 'node', path: '/usr/local/bin/node' }], downloadBytes: 14_600_000, components: [packComponent(`${id}-server`, 4_226_827)],
-    defaultIgnores: ['.venv/'], notes: 'Create a virtual environment first.', installed: null, operation: null, lastError: null, ...overrides })
+    defaultIgnores: ['.venv/'], notes: 'Create a virtual environment first.', idleSeconds: null, installed: null, operation: null, lastError: null,
+    ...overrides })
   await scenario('Language packs settings', 'language-packs', {}, (request) => {
     if (request.path === '/api/language-packs') return { json: { toolsVolume: { available: true, error: null }, packs: [
       pack('python', 'Python', { installed: { version: '2026.10.01', installedAt: stamp, current: false } }),
-      pack('typescript', 'TypeScript and JavaScript', { fileTypes: ['*.ts', '*.tsx'], operation: { kind: 'install', version: '2026.10.26',
+      pack('typescript', 'TypeScript and JavaScript', { fileTypes: ['*.ts', '*.tsx'], idleSeconds: 5_400, operation: { kind: 'install', version: '2026.10.26',
         startedAt: stamp, phase: 'downloading', component: 'typescript', bytesDone: 7_300_000, bytesTotal: 14_600_000 } })] } }
     if (request.path === '/api/language-packs/runtime') return { json: { status: 'available', error: null,
       limits: { maxSessions: 3, memoryBudgetBytes: 1_610_612_736, idleSeconds: 600 },
@@ -1099,6 +1100,12 @@ try {
       const progress = page.getByRole('progressbar', { name: 'TypeScript and JavaScript installation progress' })
       assert.equal(await progress.evaluate((element) => element.value), 0.5)
       await page.getByText('Language server sessions', { exact: true }).waitFor()
+    })
+    await check('each pack shows its own idle grace, or the runtime default', async () => {
+      await page.getByText(/an idle session stops after its pack’s idle grace \(default 10 min\)/).waitFor()
+      const grace = (language) => page.getByRole('article', { name: language }).locator('dt', { hasText: 'Idle sessions stop after' }).locator('xpath=following-sibling::dd')
+      assert.equal(await grace('Python').textContent(), '10 min (runtime default)')
+      assert.equal(await grace('TypeScript and JavaScript').textContent(), '90 min')
     })
     await check('the section fits a phone-width viewport without horizontal scrolling', async () => {
       await page.setViewportSize({ width: 390, height: 844 })

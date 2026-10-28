@@ -109,6 +109,23 @@ public sealed class CloakChannelAdapterTests
         Assert.Empty(skipped);
     }
 
+    [Theory]
+    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":true,\"observedByteLength\":26214401}", true)]
+    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":true,\"observedByteLength\":26214400}", false)]
+    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":true}", false)]
+    [InlineData("{\"succeeded\":false,\"retryable\":true,\"tooLarge\":true,\"observedByteLength\":26214401}", false)]
+    [InlineData("{\"succeeded\":true,\"retryable\":false,\"byteLength\":3,\"tooLarge\":true,\"observedByteLength\":26214401}", false)]
+    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":\"yes\",\"observedByteLength\":26214401}", false)]
+    [InlineData("{\"succeeded\":false,\"retryable\":false,\"tooLarge\":false}", true)]
+    public void TooLargeDownloadsAreAPermanentFailureWithTheirObservedSize(string fields, bool valid)
+    {
+        using var document = JsonDocument.Parse(fields.Insert(1, $"\"operationId\":\"{Guid.NewGuid()}\","));
+        Assert.Equal(valid, CloakBridgeProcess.TryReadAttachmentResult(document.RootElement, out _, out var result));
+        if (!valid) return;
+        Assert.Equal(fields.Contains("\"tooLarge\":true"), result!.TooLarge);
+        Assert.Equal(result.TooLarge ? 26214401 : null, result.ByteLength);
+    }
+
     [Fact]
     public void AccountConfigurationKeepsSelfHostedServiceLanesExplicitAndSecure()
     {

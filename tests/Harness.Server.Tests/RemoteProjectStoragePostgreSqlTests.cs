@@ -28,15 +28,20 @@ public sealed class RemoteProjectStoragePostgreSqlTests
     private sealed class ShareHelper(string workspaceRoot, string shares) : IStorageHelper
     {
         private readonly HashSet<Guid> _mounted = [];
+        private readonly Dictionary<Guid, string> _sources = [];
         internal GitCompatibilityReport Report = SmbLike;
         internal bool Responsive = true;
         internal bool PrepopulateShare;
+        // Projects with the same mount source share one backing directory (a retry on the same
+        // share); otherwise every project has its own.
+        internal bool ShareBySource;
         internal readonly HashSet<Guid> FailUnmount = [];
         internal List<string> Calls { get; } = [];
         internal SmbCredential? LastCredential;
 
         internal string Target(Guid id) => Path.Combine(workspaceRoot, ExecutionRootLayout.ProjectsDirectory, id.ToString("D"));
-        internal string Share(Guid id) => Path.Combine(shares, id.ToString("D"));
+        internal string Share(Guid id) => Path.Combine(shares, _sources.TryGetValue(id, out var source)
+            ? Convert.ToHexString(System.Text.Encoding.UTF8.GetBytes(source)) : id.ToString("D"));
 
         public Task<StorageMountStatus> MountAsync(Guid projectId, RemoteStorageSettings settings, SmbCredential? credential,
             CancellationToken cancellationToken)
@@ -44,6 +49,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             var storage = RemoteStorageValidation.Validate(settings, credential);
             Calls.Add($"mount {storage.Source}");
             LastCredential = credential;
+            if (ShareBySource) _sources[projectId] = storage.Source;
             if (!_mounted.Contains(projectId))
             {
                 Directory.CreateDirectory(Share(projectId));
@@ -388,6 +394,100 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         Assert.True(await maintenance.DiscardStaleCreationsAsync(Token) >= 1);
         Assert.Null(await store.GetProjectAsync(harness.Owner.Id, stuck, Token));
         Assert.Null(await credentials.ReadAsync(stuck, Token));
+    }
+
+    // A restart during setup leaves a `creating` project whose share it verified empty (the recorded
+    // compatibility report) and started writing to, now unmounted. The maintenance pass mounts it
+    // with the stored credential and removes exactly what the creation put there, so creating the
+    // project again on the same share succeeds. A share that was never verified empty (here: user
+    // content, even named like the layout) is left as it is.
+    [PostgreSqlFact]
+    public async Task AnInterruptedCreationIsDiscardedWithWhatItPutOnTheShareAndARetryOnTheSameShareSucceeds()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("remote-interrupted");
+        harness.Helper.ShareBySource = true;
+        var agent = await CreateAgentAsync(harness.Client);
+        var store = harness.Get<CodingStore>();
+        var storage = harness.Get<ProjectStorage>();
+        var credentials = harness.Get<ProjectStorageCredentialStore>();
+        var smb = new RemoteStorageSettings("smb", "files.lan", Share: "code");
+        var foreignShare = new RemoteStorageSettings("smb", "files.lan", Share: "users");
+
+        var interrupted = (await store.InsertProjectAsync(harness.Owner.Id, "Interrupted", "main", agent, null, null, Token, smb)).Id;
+        await credentials.UpdateAsync(interrupted, new("replace", "harness", "pw"), Token);
+        await storage.EnsureMountedAsync(interrupted, smb, Token);
+        await store.SetStorageCompatibilityAsync(interrupted, SmbLike, Token);
+        var partial = harness.Helper.Target(interrupted);
+        Directory.CreateDirectory(Path.Combine(partial, "repo.git", "objects"));
+        Directory.CreateDirectory(Path.Combine(partial, "worktrees", Guid.NewGuid().ToString("D")));
+        Directory.CreateDirectory(Path.Combine(partial, "caches", "npm"));
+        await storage.UnmountAsync(interrupted, removeMountPoint: false, Token);
+
+        var foreign = (await store.InsertProjectAsync(harness.Owner.Id, "Foreign", "main", agent, null, null, Token, foreignShare)).Id;
+        await credentials.UpdateAsync(foreign, new("replace", "harness", "pw"), Token);
+        await storage.EnsureMountedAsync(foreign, foreignShare, Token);
+        Directory.CreateDirectory(Path.Combine(harness.Helper.Target(foreign), "repo.git"));
+        await File.WriteAllTextAsync(Path.Combine(harness.Helper.Target(foreign), "repo.git", "mine.txt"), "user data", Token);
+        await File.WriteAllTextAsync(Path.Combine(harness.Helper.Target(foreign), "notes.txt"), "user data", Token);
+        await storage.UnmountAsync(foreign, removeMountPoint: false, Token);
+
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var age = new NpgsqlCommand(
+                "UPDATE projects SET created_at = created_at - interval '2 hours' WHERE id = ANY(@ids);", connection);
+            age.Parameters.AddWithValue("ids", new[] { interrupted, foreign });
+            await age.ExecuteNonQueryAsync(Token);
+        }
+        harness.Helper.LastCredential = null;
+        Assert.True(await harness.Get<CodingMaintenance>().DiscardStaleCreationsAsync(Token) >= 2);
+
+        Assert.Null(await store.GetProjectAsync(harness.Owner.Id, interrupted, Token));
+        Assert.Null(await store.GetProjectAsync(harness.Owner.Id, foreign, Token));
+        Assert.Null(await credentials.ReadAsync(interrupted, Token));
+        Assert.Equal(new SmbCredential("harness", "pw"), harness.Helper.LastCredential);
+        Assert.False(Directory.Exists(harness.Helper.Target(interrupted)));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(harness.Helper.Share(interrupted)));
+        Assert.Equal(["notes.txt", "repo.git"],
+            Directory.EnumerateFileSystemEntries(harness.Helper.Share(foreign)).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+        Assert.True(File.Exists(Path.Combine(harness.Helper.Share(foreign), "repo.git", "mine.txt")));
+
+        using var retry = await harness.Client.PostAsJsonAsync("/api/projects", new
+        {
+            name = "Interrupted",
+            defaultAgentId = agent,
+            storage = new { kind = "smb", server = "files.lan", share = "code", credential = new { username = "harness", password = "pw" } }
+        }, Token);
+        Assert.Equal(HttpStatusCode.Created, retry.StatusCode);
+        var id = (await Json(retry)).GetProperty("project").GetProperty("id").GetGuid();
+        Assert.Equal(harness.Helper.Share(interrupted), harness.Helper.Share(id));
+        Assert.True(Directory.Exists(Path.Combine(harness.Helper.Target(id), "repo.git")));
+    }
+
+    // A creation that fails after git started (here an import whose source is missing) removes what
+    // it created on the share before unmounting, so the same share takes the next creation.
+    [PostgreSqlFact]
+    public async Task AFailedCreationRemovesWhatItPutOnTheShareAndTheSameShareTakesTheRetry()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("remote-failed-setup");
+        harness.Helper.ShareBySource = true;
+        var agent = await CreateAgentAsync(harness.Client);
+        var storage = new { kind = "nfs", server = "nas.lan", export = "/exports/code", options = Array.Empty<string>() };
+
+        var failing = new { name = "Imported", defaultAgentId = agent, import = new { agentId = agent, path = "missing" }, storage };
+        using (var failed = await harness.Client.PostAsJsonAsync("/api/projects", failing, Token))
+            Assert.Equal(HttpStatusCode.BadRequest, failed.StatusCode);
+        Assert.Contains("compatibility", harness.Helper.Calls);
+        Assert.Empty(await harness.Get<CodingStore>().ListProjectsAsync(harness.Owner.Id, Token));
+        var share = Assert.Single(Directory.GetDirectories(Path.Combine(harness.Root, "shares")));
+        Assert.Empty(Directory.EnumerateFileSystemEntries(share));
+
+        using var retry = await harness.Client.PostAsJsonAsync("/api/projects", new { name = "Imported", defaultAgentId = agent, storage }, Token);
+        Assert.Equal(HttpStatusCode.Created, retry.StatusCode);
+        var id = (await Json(retry)).GetProperty("project").GetProperty("id").GetGuid();
+        Assert.Equal(share, harness.Helper.Share(id));
     }
 
     [PostgreSqlFact]

@@ -691,7 +691,7 @@ public sealed class StorageGovernancePostgreSqlTests
                         """, monitor);
                     waiting.Parameters.AddWithValue("application", application);
                     waiting.Parameters.Add(new NpgsqlParameter("blocker", NpgsqlTypes.NpgsqlDbType.Integer)
-                        { Value = (object?)blocker ?? DBNull.Value });
+                    { Value = (object?)blocker ?? DBNull.Value });
                     while (await waiting.ExecuteScalarAsync(deadline.Token) is not true)
                         await Task.Delay(10, deadline.Token);
                 }

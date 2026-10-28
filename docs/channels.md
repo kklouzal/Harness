@@ -402,7 +402,9 @@ A file over these limits never fails the whole reply. Core keeps, in order, ever
 - extra.bin (9 MiB): would pass Cloak's 25 MiB per-message limit]
 ```
 
-If Cloak refuses an upload with a 413 anyway, no message has been sent yet (SDK 0.7.1 uploads every file before the send and deletes earlier uploads on failure), so the bridge sends the text alone and names every file with Cloak's reason, for example `Cloak refused the upload (file_too_large)`. A reply with a skipped file is sent as plain text, never as a rich card, so the note is always visible. Both cases are also logged as warnings with the delivery ID and the count. Inbound downloads keep their separate 10 MiB bridge bound.
+If Cloak refuses an upload with a 413 anyway, no message has been sent yet (SDK 0.7.1 uploads every file before the send and deletes earlier uploads on failure), so the bridge sends the text alone and names every file with Cloak's reason, for example `Cloak refused the upload (file_too_large)`. A reply with a skipped file is sent as plain text, never as a rich card, so the note is always visible. Both cases are also logged as warnings with the delivery ID and the count.
+
+Inbound files follow Core's own limits (6 files, 25 MiB each, 150 MiB in all). Cloak's download path has no tier limit, so the 25 MiB per-file value (`AttachmentLimits.MaxFileBytes`) is the one bound: Core sends it to the bridge at startup, and the bridge reports a larger download as too large with its observed size (SDK 0.7.1 reads the whole body first, so the bridge bounds what it keeps, not what Cloak sends). A file over the per-file limit, or one that would pass the 150 MiB total, does not fail the message: the other files are attached and the turn ends with one line per skipped file, for example `[Not attached: "clip.mp4" (30.5 MiB), because it is larger than the 25 MiB per-file limit.]`.
 
 ## Known upstream limits
 

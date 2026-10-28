@@ -129,6 +129,9 @@ internal static class LanguagePackEndpoints
             }).ToArray(),
             defaultIgnores = manifest.DefaultIgnores,
             notes = manifest.Notes,
+            // The language server's idle grace as the sidecar applies it (the installed version's
+            // manifest when installed); null: the runtime default, limits.idleSeconds of /runtime.
+            idleSeconds = (installed?.Manifest ?? manifest).LanguageServer.IdleTimeoutMinutes * 60,
             installed = installed is null || row?.InstalledAt is null ? null : (object)new
             {
                 version = installed.Version,
