@@ -659,14 +659,16 @@ public sealed class CodingProjectsPostgreSqlTests
         Assert.Equal(2, conversations.Length);
         var checkCaches = Path.Combine(harness.Service.ProjectPath(project), ExecutionRootLayout.CachesDirectory,
             LanguageProjectCheckRunner.CacheDirectory);
-        // Every conversation's scratch holds a file in a directory its owner cannot modify.
-        var locked = conversations.Select(id => Path.Combine(checkCaches, id.ToString("D"), "rust.clippy")).ToArray();
-        foreach (var directory in locked)
+        // Each conversation's scratch sits in a project-checks directory its owner cannot modify, so
+        // the scratch's own entry cannot be unlinked. (WorkspaceFileSystem.DeleteTree makes the
+        // directories beneath it writable, so a read-only directory inside the scratch no longer fails.)
+        var scratches = conversations.Select(id => Path.Combine(checkCaches, id.ToString("D"))).ToArray();
+        foreach (var directory in scratches)
         {
-            Directory.CreateDirectory(directory);
-            await File.WriteAllTextAsync(Path.Combine(directory, "lock"), "", Token);
-            File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            Directory.CreateDirectory(Path.Combine(directory, "rust.clippy"));
+            await File.WriteAllTextAsync(Path.Combine(directory, "rust.clippy", "lock"), "", Token);
         }
+        File.SetUnixFileMode(checkCaches, UnixFileMode.UserRead | UnixFileMode.UserExecute);
         try
         {
             foreach (var conversation in conversations)
@@ -677,12 +679,11 @@ public sealed class CodingProjectsPostgreSqlTests
                 harness.Clock.GetUtcNow().UtcDateTime, Token));
             foreach (var conversation in conversations)
                 Assert.Equal("removed", (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!.WorktreeState);
-            Assert.All(locked, directory => Assert.True(Directory.Exists(directory)));
+            Assert.All(scratches, directory => Assert.True(Directory.Exists(directory)));
         }
         finally
         {
-            foreach (var directory in locked)
-                if (Directory.Exists(directory)) File.SetUnixFileMode(directory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(checkCaches, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
         }
     }
 
