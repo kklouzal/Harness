@@ -282,7 +282,7 @@ internal static class CompactedHistoryPayload
 
         -- The persisted floor (docs/context.md, history loaders), one row per ACTIVE compaction: its floor
         -- ('-infinity' when no bound is known) and the scope's runs whose user message precedes it, as
-        -- {"run id": true}. Written in the transaction that makes a compaction active (publication, context
+        -- {"run id": true}, and the payload bytes a loader would omit (OmitSql's break-even input). Written in the transaction that makes a compaction active (publication, context
         -- reset, a rewind's rollback to a parent) and removed when it stops being active, so storage is
         -- bounded by the number of execution scopes. A side table, so succeeded compactions stay
         -- immutable. Without a row the loaders compute the same values (recovery). Older images ignore it; the trigger keeps
@@ -290,7 +290,8 @@ internal static class CompactedHistoryPayload
         CREATE TABLE IF NOT EXISTS conversation_compaction_payload_floors (
             payload_compaction_id uuid PRIMARY KEY REFERENCES conversation_compactions(id) ON DELETE CASCADE,
             payload_floor_at timestamptz NOT NULL,
-            payload_prefix_runs jsonb
+            payload_prefix_runs jsonb,
+            payload_prefix_bytes bigint NOT NULL
         );
         -- The loaders' bound: the persisted row, or (recovery: a compaction activated before the table
         -- existed and not yet backfilled) the same values computed. One call per statement.
@@ -319,8 +320,22 @@ internal static class CompactedHistoryPayload
         $function$;
         CREATE OR REPLACE FUNCTION harness_record_compacted_payload_floor(target_scope uuid) RETURNS void
         LANGUAGE sql AS $function$
-            INSERT INTO conversation_compaction_payload_floors (payload_compaction_id, payload_floor_at, payload_prefix_runs)
-            SELECT compaction.id, COALESCE(bound.floor_at, '-infinity'::timestamptz), bound.prefix_runs
+            INSERT INTO conversation_compaction_payload_floors
+                (payload_compaction_id, payload_floor_at, payload_prefix_runs, payload_prefix_bytes)
+            SELECT compaction.id, COALESCE(bound.floor_at, '-infinity'::timestamptz), bound.prefix_runs,
+                   CASE WHEN bound.floor_at IS NULL THEN 0 ELSE (
+                       COALESCE((SELECT sum(octet_length(sized_message.content)::bigint) FROM messages sized_message
+                           WHERE sized_message.execution_scope_id=scope.id
+                             AND CASE WHEN sized_message.run_id IS NULL THEN sized_message.created_at < bound.floor_at
+                                 ELSE COALESCE(bound.prefix_runs ? sized_message.run_id::text, FALSE) END), 0)
+                     + COALESCE((SELECT sum(COALESCE(octet_length(sized_tool.provider_arguments_json), 0)::bigint
+                             + COALESCE(octet_length(sized_tool.provider_result_content), 0)
+                             + COALESCE(octet_length(sized_tool.provider_pair_summary), 0)
+                             + COALESCE(octet_length(sized_tool.provider_received_arguments_json), 0)
+                             + COALESCE(octet_length(sized_tool.provider_correction_note), 0))
+                           FROM tool_executions sized_tool
+                           WHERE sized_tool.conversation_id=scope.conversation_id
+                             AND COALESCE(bound.prefix_runs ? sized_tool.run_id::text, FALSE)), 0))::bigint END
             FROM execution_scopes scope
             JOIN conversation_compactions compaction ON compaction.id=scope.active_compaction_id
              AND compaction.owner_user_id=scope.owner_user_id AND compaction.conversation_id=scope.conversation_id
@@ -351,6 +366,28 @@ internal static class CompactedHistoryPayload
         SELECT harness_record_compacted_payload_floor(scope.id) FROM execution_scopes scope
         WHERE scope.active_compaction_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM conversation_compaction_payload_floors existing
             WHERE existing.payload_compaction_id=scope.active_compaction_id);
+        """;
+
+    // Payload bytes below which a compacted load uses the full-load statements. The omitting form
+    // has a fixed cost of about 0.5 ms per load (same-binary probe, near-empty compaction: paired
+    // omit-full +0.5 ms median; the cross-binary A/B put it about 0.6 ms above the uncompacted
+    // region) and pays back about 6.7-7.8 µs per KB of omitted payload (2000- and 300-run
+    // prefixes), so it breaks even near 0.5 ms / 7.8 µs per KB = 64 KB. Both forms return the same
+    // projection; this only picks the cheaper one.
+    internal const long OmissionBreakEvenBytes = 64 * 1024;
+
+    // A boolean SQL expression: whether a load of the execution scope `scope` should use the
+    // omitting form. That is true when it has an active compaction whose stored prefix payload
+    // reaches the break-even, or has no stored row yet (recovery: the bound is computed and may
+    // omit). It is false without an active compaction. It is read with the claim, the estimate's
+    // scope and the run context header, so it adds no round trip.
+    internal static string OmitSql(string scope) => $"""
+        COALESCE((SELECT omit_scope.active_compaction_id IS NOT NULL
+                AND COALESCE(omit_stored.payload_prefix_bytes >= {OmissionBreakEvenBytes}, TRUE)
+            FROM execution_scopes omit_scope
+            LEFT JOIN conversation_compaction_payload_floors omit_stored
+                ON omit_stored.payload_compaction_id=omit_scope.active_compaction_id
+            WHERE omit_scope.id={scope}), FALSE)
         """;
 
     // FROM-clause addition for the messages (or tool_executions) row aliased rowAlias: the scope's

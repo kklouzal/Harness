@@ -5,13 +5,18 @@ namespace Harness.Server.Tests;
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
-    // The claim reports whether the run's scope has an active compaction, so the run's first
-    // context load can omit compacted-prefix payloads without an extra query.
+    // The claim reports CompactedHistoryPayload.OmitSql for the run's scope, so the run's first
+    // context load picks its form without an extra query: no compaction or a stored prefix below
+    // the break-even uses the full load; a prefix at the break-even, or a compaction without a
+    // stored row (recovery, computed bound), uses the omitting form.
     [PostgreSqlTheory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task ClaimReportsWhetherTheRunScopeHasAnActiveCompaction(bool compacted)
+    [InlineData("none", false)]
+    [InlineData("below", false)]
+    [InlineData("at_break_even", true)]
+    [InlineData("unstored", true)]
+    public async Task ClaimReportsWhetherTheRunScopeHasAnActiveCompaction(string state, bool expected)
     {
+        var compacted = state != "none";
         var fixture = await CreateFixture();
         try
         {
@@ -36,10 +41,26 @@ public sealed partial class RunWorkerPostgreSqlTests
                 command.Parameters.AddWithValue("owner", fixture.UserId);
                 command.Parameters.AddWithValue("conversation", fixture.ConversationId);
                 Assert.Equal(1, await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
+                const string active = """
+                    payload_compaction_id=(SELECT active_compaction_id FROM execution_scopes
+                        WHERE conversation_id=@conversation AND kind='ordinary')
+                    """;
+                await using var stored = new NpgsqlCommand(state switch
+                {
+                    "below" => $"SELECT payload_prefix_bytes < @break_even FROM conversation_compaction_payload_floors WHERE {active}",
+                    "at_break_even" => $"UPDATE conversation_compaction_payload_floors SET payload_prefix_bytes=@break_even WHERE {active}",
+                    _ => $"DELETE FROM conversation_compaction_payload_floors WHERE {active}",
+                }, connection);
+                stored.Parameters.AddWithValue("break_even", CompactedHistoryPayload.OmissionBreakEvenBytes);
+                stored.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                if (state == "below")
+                    Assert.True(Assert.IsType<bool>(await stored.ExecuteScalarAsync(TestContext.Current.CancellationToken)));
+                else
+                    Assert.Equal(1, await stored.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
             }
             var claim = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
             Assert.Equal(fixture.RunId, claim.Id);
-            Assert.Equal(compacted, claim.HasActiveCompaction);
+            Assert.Equal(expected, claim.OmitCompactedPayloads);
         }
         finally
         {

@@ -172,6 +172,34 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         });
     }
 
+    // Option (c): a compaction whose stored prefix payload is below the break-even uses the full-load
+    // statements; at the break-even the omitting form. The stored size equals the payload of the rows
+    // an omitting load leaves out, and both sides of the threshold equal the full load.
+    [PostgreSqlFact]
+    public async Task CompactedPayloadOmissionIsChosenOnlyAtTheBreakEven()
+    {
+        await WithHistoryAsync(async history =>
+        {
+            var runs = new List<Guid>();
+            for (var index = 0; index < 6; index++) runs.Add(await history.CompletedRunAsync(Minutes(index * 10)));
+            await history.RunLessAsync("user", "Earlier note", Minutes(55));
+            await history.ActiveRunAsync(Minutes(100));
+            await history.CompactAsync(ConversationCompactionProjection.RunKind, runs[4]);
+            var stored = await history.StoredBytesAsync();
+            Assert.True(stored > 0);
+            Assert.Equal(await history.OmittedBytesAsync(), stored);
+            Assert.True(stored < CompactedHistoryPayload.OmissionBreakEvenBytes);
+            Assert.False(await history.RunContextOmitsNextAsync());
+            var below = await history.AssertEquivalentAsync();
+            await history.SetStoredBytesAsync(CompactedHistoryPayload.OmissionBreakEvenBytes);
+            Assert.True(await history.RunContextOmitsNextAsync());
+            Assert.Equal(below, await history.AssertEquivalentAsync());
+            Assert.True(below > 0);
+            await history.ClearPersistedFloorAsync();
+            Assert.True(await history.RunContextOmitsNextAsync());
+        });
+    }
+
     // Upgrade: an active compaction stored before the table existed has no row; loaders use the
     // computed path, the schema backfill fills it, and both loads equal the full load.
     [PostgreSqlFact]
@@ -489,6 +517,47 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             (await maintenance.LoadAsync(owner, conversation, activeRun, Token, contextProvider: provider,
                 omitCompactedPayloads: omit))!;
 
+        internal async Task<T> ScalarAsync<T>(string sql, params (string Name, object Value)[] parameters)
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(Token);
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+            return Assert.IsType<T>(await command.ExecuteScalarAsync(Token));
+        }
+
+        private const string ActiveStoredRow = """
+            payload_compaction_id=(SELECT active_compaction_id FROM execution_scopes
+                WHERE conversation_id=@conversation AND kind='ordinary')
+            """;
+
+        internal Task<long> StoredBytesAsync() => ScalarAsync<long>(
+            $"SELECT payload_prefix_bytes FROM conversation_compaction_payload_floors WHERE {ActiveStoredRow}");
+
+        internal Task SetStoredBytesAsync(long bytes) => ScalarAsync<int>(
+            $"WITH updated AS (UPDATE conversation_compaction_payload_floors SET payload_prefix_bytes=@bytes WHERE {ActiveStoredRow} RETURNING 1) SELECT count(*)::int FROM updated",
+            ("bytes", bytes));
+
+        // The payload bytes of the rows a forced omitting load left without payload, summed
+        // independently of the trigger's predicate.
+        internal async Task<long> OmittedBytesAsync()
+        {
+            var loaded = await LoadMaintenanceAsync(omit: true);
+            return await ScalarAsync<long>("""
+                SELECT (COALESCE((SELECT sum(octet_length(content)::bigint) FROM messages WHERE id = ANY(@messages)), 0)
+                     + COALESCE((SELECT sum(COALESCE(octet_length(provider_arguments_json), 0)::bigint
+                         + COALESCE(octet_length(provider_result_content), 0) + COALESCE(octet_length(provider_pair_summary), 0)
+                         + COALESCE(octet_length(provider_received_arguments_json), 0) + COALESCE(octet_length(provider_correction_note), 0))
+                         FROM tool_executions WHERE id = ANY(@tools)), 0))::bigint
+                """, ("messages", loaded.Messages.Where(message => message.PayloadOmitted).Select(message => message.Id).ToArray()),
+                ("tools", loaded.Tools.Where(tool => tool.PayloadOmitted).Select(tool => tool.Id).ToArray()));
+        }
+
+        // The run context header's choice for the next load (CompactedHistoryPayload.OmitSql).
+        internal async Task<bool> RunContextOmitsNextAsync() =>
+            (await RunWorker.LoadContextAsync(connectionString, Claim(), Token)).OmitCompactedPayloads;
+
         private RunWorker.RunClaim Claim() => new(activeRun!.Value, owner, conversation, provider.Id, provider.Name,
             provider.Type, provider.BaseUrl, provider.Model, null, provider.RequestTimeout, provider.ConfigurationJson, agent);
 
@@ -497,12 +566,16 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         internal async Task<int> AssertEquivalentAsync()
         {
             var fullContext = (await contexts.LoadAsync(conversation, owner, Token, null, omitCompactedPayloads: false))!;
-            var context = (await contexts.LoadAsync(conversation, owner, Token, null))!;
-            Assert.Equal(fullContext.SystemPrompt, context.SystemPrompt);
-            Assert.Equal(fullContext.Compaction, context.Compaction);
-            Assert.Equal(fullContext.Messages, context.Messages);
-            Assert.Equal(fullContext.Tools, context.Tools);
-            Assert.NotEmpty(context.Messages);
+            // The scope's own choice (CompactedHistoryPayload.OmitSql) and the omitting form forced.
+            foreach (var omitContext in new bool?[] { null, true })
+            {
+                var context = (await contexts.LoadAsync(conversation, owner, Token, null, omitContext))!;
+                Assert.Equal(fullContext.SystemPrompt, context.SystemPrompt);
+                Assert.Equal(fullContext.Compaction, context.Compaction);
+                Assert.Equal(fullContext.Messages, context.Messages);
+                Assert.Equal(fullContext.Tools, context.Tools);
+                Assert.NotEmpty(context.Messages);
+            }
 
             var fullMaintenance = await LoadMaintenanceAsync(omit: false);
             var loaded = await LoadMaintenanceAsync(omit: true);
@@ -540,7 +613,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         internal async Task AssertSameFailureAsync()
         {
             await Same(() => contexts.LoadAsync(conversation, owner, Token, null, omitCompactedPayloads: false),
-                () => contexts.LoadAsync(conversation, owner, Token, null));
+                () => contexts.LoadAsync(conversation, owner, Token, null, omitCompactedPayloads: true));
             await Same(async () =>
             {
                 var full = await LoadMaintenanceAsync(omit: false);

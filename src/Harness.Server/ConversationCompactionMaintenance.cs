@@ -33,7 +33,7 @@ internal sealed class ConversationCompactionMaintenance(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    // compacted: the caller knows the scope has an active compaction (CompactedHistoryPayload).
+    // compacted: the caller's CompactedHistoryPayload.OmitSql choice for the scope.
     // True when this maintenance adopted a new compaction.
     internal async Task<bool> TryMaintainConversationAsync(
         Guid ownerUserId,
@@ -565,8 +565,8 @@ internal sealed class ConversationCompactionMaintenance(
         }
     }
 
-    // omitCompactedPayloads: the caller knows the scope has an active compaction; then compacted-
-    // prefix payloads are omitted. Otherwise the original full load (the tests' equivalence oracle).
+    // omitCompactedPayloads: the caller's CompactedHistoryPayload.OmitSql choice (or a compaction just
+    // adopted); then compacted-prefix payloads are omitted. Otherwise the original full load (the tests' equivalence oracle).
     internal async Task<LoadedConversation?> LoadAsync(
         Guid ownerUserId,
         Guid conversationId,

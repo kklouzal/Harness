@@ -130,15 +130,16 @@ internal sealed class ConversationContextService(
         bool UseSystem,
         IReadOnlyList<GoalGuidanceFrame> RetainedGoals);
 
-    // Compacted-prefix payloads are omitted when the scope has an active compaction (read with the
-    // scope, no extra round trip); otherwise the statement is the original full load.
-    // omitCompactedPayloads=false forces the full load, the tests' equivalence oracle.
+    // Compacted-prefix payloads are omitted when CompactedHistoryPayload.OmitSql says so for the
+    // scope (read with the scope, no extra round trip); otherwise the statement is the original full load.
+    // omitCompactedPayloads=false forces the full load (the tests' equivalence oracle), true the
+    // omitting form (which omits nothing without an active compaction).
     internal async Task<LoadedConversation?> LoadAsync(
         Guid conversationId,
         Guid ownerUserId,
         CancellationToken cancellationToken,
         Guid? resumeRunId,
-        bool omitCompactedPayloads = true)
+        bool? omitCompactedPayloads = null)
     {
         string Sql(bool payloadOmit)
         {
@@ -225,10 +226,9 @@ internal sealed class ConversationContextService(
         // Resolve once: separate result sets must not switch occurrences if a
         // run starts or finishes while the context estimate is being loaded.
         Guid scopeId;
-        bool compacted;
+        bool omitForScope;
         await using (var selectScope = new NpgsqlCommand($"""
-            SELECT selected.id, (SELECT scope.active_compaction_id IS NOT NULL FROM execution_scopes scope
-                WHERE scope.id=selected.id)
+            SELECT selected.id, {CompactedHistoryPayload.OmitSql("selected.id")}
             FROM (SELECT {ExecutionScopes.ContextSelectionSql} AS id OFFSET 0) selected
             """, connection, transaction))
         {
@@ -238,9 +238,9 @@ internal sealed class ConversationContextService(
             await using var scopeReader = await selectScope.ExecuteReaderAsync(cancellationToken);
             if (!await scopeReader.ReadAsync(cancellationToken) || scopeReader.IsDBNull(0)) return null;
             scopeId = scopeReader.GetGuid(0);
-            compacted = !scopeReader.IsDBNull(1) && scopeReader.GetBoolean(1);
+            omitForScope = scopeReader.GetBoolean(1);
         }
-        var payloadOmit = omitCompactedPayloads && compacted;
+        var payloadOmit = omitCompactedPayloads ?? omitForScope;
         var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, ownerUserId, conversationId,
             resumeRunId, cancellationToken);
