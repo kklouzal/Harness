@@ -141,6 +141,20 @@ public sealed class ProjectDiagnosticsPostgreSqlTests
                 Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
                 Assert.Equal("no_language_pack", (await Json(refused)).GetProperty("code").GetString());
             }
+            // A removed (merged or abandoned) worktree is refused as such, not as "not ready yet".
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(Token);
+                await using var removed = new NpgsqlCommand(
+                    "UPDATE project_branches SET worktree_state = 'removed' WHERE conversation_id = @c", connection);
+                removed.Parameters.AddWithValue("c", conversation);
+                Assert.Equal(1, await removed.ExecuteNonQueryAsync(Token));
+            }
+            using (var archived = await client.PostAsync(url + "/analyze", null, Token))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, archived.StatusCode);
+                Assert.Equal(CodingWorktreeUnavailableException.RemovedCode, (await Json(archived)).GetProperty("code").GetString());
+            }
         }
         finally
         {
