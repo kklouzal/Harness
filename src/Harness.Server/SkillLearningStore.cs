@@ -486,7 +486,11 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             if (sources.Count + carried.Count >= SkillLearningContract.MaxSources
                 && !carried.Any(item => item.Id == descriptor.Id)) break;
             var content = await ReadSourceAsync(connection, transaction, scope, descriptor, token, project: false);
-            if (content is null) throw new InvalidOperationException("Frozen skill source disappeared under the conversation fence.");
+            // Raw-payload and learning-evidence retention retire sources without the conversation
+            // fence, so a descriptor can vanish between these READ COMMITTED statements. Freeze
+            // nothing and let the next pass select a fresh packet (it no longer sees that source);
+            // never record progress or a finished history from this partial read.
+            if (content is null) return new(null, true);
             var source = descriptor with { Hash = content.Value.Hash, Length = content.Value.Length };
             var bytes = JsonSerializer.SerializeToUtf8Bytes(InitialEvidence(source, content.Value.Content, content.Value.Origin)).Length + 1;
             var increment = bytes - carriedBytes.GetValueOrDefault(source.Id);
