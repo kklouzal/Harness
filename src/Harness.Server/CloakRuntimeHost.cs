@@ -1080,7 +1080,7 @@ internal sealed class CloakRuntimeHost(
                 {
                     if (retry.Revision != account.Revision)
                         _retries.Remove(account.Context.Id);
-                    else if (retry.NextAttemptAt > DateTime.UtcNow)
+                    else if (System.Diagnostics.Stopwatch.GetElapsedTime(retry.ScheduledAt) < retry.Delay)
                         continue;
                 }
             }
@@ -2368,7 +2368,7 @@ internal sealed class CloakRuntimeHost(
         var next = CalculateRetry(
             accountId, revision, current?.Revision, current?.AttemptCount ?? 0);
         _retries[accountId] = new(revision, next.AttemptCount,
-            DateTime.UtcNow.Add(next.Delay));
+            System.Diagnostics.Stopwatch.GetTimestamp(), next.Delay);
     }
 
     internal static (int AttemptCount, TimeSpan Delay) CalculateRetry(
@@ -2461,10 +2461,13 @@ internal sealed class CloakRuntimeHost(
         internal bool TargetsOverflowed { get; set; }
     }
 
+    // The backoff is an elapsed interval on the monotonic clock: a wall-clock step neither
+    // stalls nor hastens the next start.
     private sealed record RetryState(
         long Revision,
         int AttemptCount,
-        DateTime NextAttemptAt);
+        long ScheduledAt,
+        TimeSpan Delay);
 
     private sealed record CloakRejection(Guid DeliveryId, int? Code, string Error);
 }

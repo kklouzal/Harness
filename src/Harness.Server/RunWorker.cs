@@ -1970,7 +1970,7 @@ internal sealed class RunWorker(
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
-                var providerFailed = false;
+                Exception? providerFailure = null;
                 try
                 {
                     if (skillSession is not null)
@@ -2061,9 +2061,9 @@ internal sealed class RunWorker(
                     if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
                     await SettleGoalInputAsync(goalSession, true, logger, claim.Id, cancellationToken);
                 }
-                catch
+                catch (Exception failure)
                 {
-                    providerFailed = true;
+                    providerFailure = failure;
                     throw;
                 }
                 finally
@@ -2077,13 +2077,23 @@ internal sealed class RunWorker(
                     // Providers may cancel their await before our tools have finished
                     // cancellation cleanup. Keep turn-owned resources alive until all
                     // admitted first-party callbacks actually settle.
-                    try { await Task.WhenAll(pendingCallbacks); }
-                    catch when (providerFailed) { /* Preserve the original provider failure. */ }
-                    if (!providerFailed)
+                    var callbacksJoined = Task.WhenAll(pendingCallbacks);
+                    try { await callbacksJoined; }
+                    catch when (providerFailure is not null) { /* The provider failure stays primary. */ }
+                    Exception? recordedCallbackFailure;
+                    lock (activeCallbacks) recordedCallbackFailure = callbackFailure;
+                    if (providerFailure is null)
                     {
-                        lock (activeCallbacks)
-                            if (callbackFailure is not null)
-                                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(callbackFailure).Throw();
+                        if (recordedCallbackFailure is not null)
+                            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(recordedCallbackFailure).Throw();
+                    }
+                    else
+                    {
+                        // The provider's failure propagates unchanged; a distinct callback
+                        // failure is still diagnosed rather than silently dropped.
+                        foreach (var secondary in SecondaryCallbackFailures(providerFailure,
+                                     recordedCallbackFailure, callbacksJoined.Exception))
+                            LogSecondaryCallbackFailure(logger, claim, providerFailure, secondary);
                     }
                 }
             }
@@ -2648,6 +2658,46 @@ internal sealed class RunWorker(
             "Run {RunId} tool call {ProviderCallId} ran as {ToolName} after normalization (received name {ReceivedName}, arguments normalized {ArgumentsNormalized})",
             claim.Id, call.Call.ProviderCallId, call.Call.Name, correction.ReceivedName ?? call.Call.Name,
             correction.ReceivedArgumentsJson is not null);
+    }
+
+    // Callback failures of an inline provider turn that already failed: each one
+    // that is neither the provider failure itself (nor one it carries as a cause)
+    // nor a cancellation, which the failed turn's own teardown explains.
+    internal static IReadOnlyList<Exception> SecondaryCallbackFailures(
+        Exception providerFailure, Exception? recordedCallbackFailure, AggregateException? joinedCallbackFailures)
+    {
+        var explained = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
+        var causes = new Stack<Exception>();
+        causes.Push(providerFailure);
+        while (causes.Count > 0)
+        {
+            var cause = causes.Pop();
+            if (!explained.Add(cause)) continue;
+            if (cause is AggregateException aggregate)
+                foreach (var inner in aggregate.InnerExceptions) causes.Push(inner);
+            else if (cause.InnerException is { } inner) causes.Push(inner);
+        }
+        var secondary = new List<Exception>();
+        IEnumerable<Exception> candidates = joinedCallbackFailures?.InnerExceptions ?? [];
+        if (recordedCallbackFailure is not null) candidates = candidates.Prepend(recordedCallbackFailure);
+        foreach (var candidate in candidates)
+        {
+            if (candidate is OperationCanceledException || explained.Contains(candidate)
+                || explained.Contains(candidate.GetBaseException())) continue;
+            explained.Add(candidate);
+            secondary.Add(candidate);
+        }
+        return secondary;
+    }
+
+    // Exception types and the run only; the provider failure itself is reported by the run's owner.
+    private static void LogSecondaryCallbackFailure(ILogger<RunWorker>? logger, RunClaim claim,
+        Exception providerFailure, Exception callbackFailure)
+    {
+        if (logger is null || !logger.IsEnabled(LogLevel.Warning)) return;
+        logger.LogWarning(callbackFailure,
+            "Run {RunId} provider turn failed ({ProviderFailureType}); an admitted tool callback also failed ({CallbackFailureType})",
+            claim.Id, providerFailure.GetType().Name, callbackFailure.GetType().Name);
     }
 
     // Sizes and tool names only: the cut text and arguments stay out of logs.

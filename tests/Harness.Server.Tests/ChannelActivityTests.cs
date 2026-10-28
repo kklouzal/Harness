@@ -141,6 +141,34 @@ public sealed class ChannelActivityTests
     }
 
     [Fact]
+    public void ProviderSilenceIsElapsedTimeThatWallClockStepsDoNotChange()
+    {
+        using var wake = new ChannelActivityWakeSignal();
+        var time = new ManualTimeProvider(new DateTimeOffset(2026, 8, 31, 12, 0, 0, TimeSpan.Zero));
+        var tracker = new RunActivityTracker(wake, time);
+        var worker = new ChannelActivityWorker(
+            new ConfigurationBuilder().AddInMemoryCollection(
+                new Dictionary<string, string?>
+                {
+                    ["ConnectionStrings:Postgres"] = "Host=unused",
+                    ["Channels:Activity:ProviderDelaySeconds"] = "20"
+                }).Build(),
+            new ChannelAdapterCatalog([]), tracker, wake,
+            new DatabaseInitializationReadiness(), time,
+            NullLogger<ChannelActivityWorker>.Instance);
+        var running = Projection("queued") with { RunStatus = "running" };
+        tracker.BeginProviderTurn(running.RunId!.Value);
+
+        // Forward: an hour of wall clock is not an hour of silence.
+        time.StepWallClock(TimeSpan.FromHours(1));
+        Assert.Equal(new(ChannelTurnPhase.Thinking), worker.DesiredActivity(running));
+        // Backward: twenty real seconds of silence still show the delay.
+        time.StepWallClock(TimeSpan.FromHours(-2));
+        time.Advance(TimeSpan.FromSeconds(20));
+        Assert.Equal(new(ChannelTurnPhase.Thinking, IsProviderDelayed: true), worker.DesiredActivity(running));
+    }
+
+    [Fact]
     public void ActivityConfigurationAndSubagentIdentifiersFailClosed()
     {
         using var wake = new ChannelActivityWakeSignal();
@@ -178,10 +206,20 @@ public sealed class ChannelActivityTests
             status, false, false, null);
     }
 
+    // One manual clock for both domains: wall time and the monotonic timestamp advance together.
     private sealed class ManualTimeProvider(DateTimeOffset now) : TimeProvider
     {
         private DateTimeOffset _now = now;
+        private long _elapsedTicks;
         public override DateTimeOffset GetUtcNow() => _now;
-        internal void Advance(TimeSpan value) => _now += value;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => _elapsedTicks;
+        internal void Advance(TimeSpan value)
+        {
+            _now += value;
+            _elapsedTicks += value.Ticks;
+        }
+        // A wall-clock step (NTP correction, manual change): no time elapses.
+        internal void StepWallClock(TimeSpan value) => _now += value;
     }
 }

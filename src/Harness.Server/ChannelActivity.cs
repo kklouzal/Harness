@@ -2,9 +2,11 @@ using Npgsql;
 
 internal sealed class ChannelActivityWakeSignal : CoalescingWakeSignal;
 
+// LastProviderActivityTimestamp is a TimeProvider.GetTimestamp() reading: provider silence is an
+// elapsed interval on the monotonic clock, which a wall-clock step cannot shorten or extend.
 internal sealed record LiveRunActivity(
     bool ProviderAwaiting,
-    DateTime? LastProviderActivityAt,
+    long? LastProviderActivityTimestamp,
     bool Responding,
     int ActiveSubagentCount);
 
@@ -24,7 +26,7 @@ internal sealed class RunActivityTracker(
         {
             var entry = GetOrAdd(runId);
             entry.ProviderAwaiting = true;
-            entry.LastProviderActivityAt = timeProvider.GetUtcNow().UtcDateTime;
+            entry.LastProviderActivityTimestamp = timeProvider.GetTimestamp();
             entry.Responding = false;
         }
         wakeSignal.Signal();
@@ -36,7 +38,7 @@ internal sealed class RunActivityTracker(
         {
             var entry = GetOrAdd(runId);
             entry.ProviderAwaiting = true;
-            entry.LastProviderActivityAt = timeProvider.GetUtcNow().UtcDateTime;
+            entry.LastProviderActivityTimestamp = timeProvider.GetTimestamp();
             if (responding) entry.Responding = true;
         }
         wakeSignal.Signal();
@@ -94,7 +96,7 @@ internal sealed class RunActivityTracker(
             else
                 throw new ProviderProtocolException(
                     "Provider returned an unknown subagent activity kind.");
-            entry.LastProviderActivityAt = timeProvider.GetUtcNow().UtcDateTime;
+            entry.LastProviderActivityTimestamp = timeProvider.GetTimestamp();
         }
         wakeSignal.Signal();
     }
@@ -104,7 +106,7 @@ internal sealed class RunActivityTracker(
         lock (_gate)
         {
             return _entries.TryGetValue(runId, out var entry)
-                ? new(entry.ProviderAwaiting, entry.LastProviderActivityAt,
+                ? new(entry.ProviderAwaiting, entry.LastProviderActivityTimestamp,
                     entry.Responding, entry.ActiveSubagents.Count)
                 : new(false, null, false, 0);
         }
@@ -126,7 +128,7 @@ internal sealed class RunActivityTracker(
     private sealed class Entry
     {
         internal bool ProviderAwaiting;
-        internal DateTime? LastProviderActivityAt;
+        internal long? LastProviderActivityTimestamp;
         internal bool Responding;
         internal HashSet<string> ActiveSubagents { get; } = new(StringComparer.Ordinal);
     }
@@ -206,7 +208,7 @@ internal sealed class ChannelActivityWorker(
                 && previous == desired) continue;
             if (_retries.TryGetValue(projection.EventId, out var retry)
                 && retry.Activity == desired
-                && retry.RetryAt > timeProvider.GetUtcNow()) continue;
+                && timeProvider.GetElapsedTime(retry.FailedAt) < retry.Delay) continue;
 
             if (desired.Phase is not null || desired.IsProviderDelayed
                 || desired.ActiveSubagentCount > 0)
@@ -246,7 +248,7 @@ internal sealed class ChannelActivityWorker(
                 var retryDelay = TimeSpan.FromSeconds(
                     Math.Min(60, 1 << Math.Min(failures - 1, 6)));
                 _retries[projection.EventId] = new(
-                    desired, failures, timeProvider.GetUtcNow() + retryDelay);
+                    desired, failures, timeProvider.GetTimestamp(), retryDelay);
                 // Activity reactions are presentation only. They never change turn,
                 // tool, compaction, or delivery outcomes.
                 if (logger.IsEnabled(LogLevel.Warning))
@@ -276,8 +278,8 @@ internal sealed class ChannelActivityWorker(
         };
         var delayed = (phase is ChannelTurnPhase.Thinking or ChannelTurnPhase.Responding)
                       && live.ProviderAwaiting
-                      && live.LastProviderActivityAt is DateTime last
-                      && timeProvider.GetUtcNow().UtcDateTime - last >= _providerDelay;
+                      && live.LastProviderActivityTimestamp is { } last
+                      && timeProvider.GetElapsedTime(last) >= _providerDelay;
         return phase is null && !delayed && live.ActiveSubagentCount == 0
             ? ChannelTurnActivity.None
             : new(phase, delayed, live.ActiveSubagentCount);
@@ -408,8 +410,10 @@ internal sealed class ChannelActivityWorker(
         return TimeSpan.FromSeconds(seconds);
     }
 
+    // FailedAt is a TimeProvider.GetTimestamp() reading; the backoff is elapsed time.
     private sealed record ActivityRetry(
         ChannelTurnActivity Activity,
         int FailureCount,
-        DateTimeOffset RetryAt);
+        long FailedAt,
+        TimeSpan Delay);
 }

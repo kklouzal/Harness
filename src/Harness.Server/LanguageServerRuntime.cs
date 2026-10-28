@@ -514,8 +514,10 @@ internal static class LanguageProcess
     internal static Process Start(LanguageRoot root, InstalledLanguagePack pack, IReadOnlyList<string> argv,
         IReadOnlyDictionary<string, string> environment, bool useTrustedLauncher, IReadOnlyDictionary<string, string>? overrides = null)
     {
-        var command = "exec " + string.Join(' ', argv.Select(Quote));
-        var startInfo = ExecSandbox.BuildStartInfo(root.Directory, command, useTrustedLauncher, policy: root.Policy);
+        if (argv.Count == 0 || !Path.IsPathFullyQualified(argv[0]))
+            throw new LanguageOperationException(LanguageStatus.Failed,
+                "The language-pack command does not expand to an absolute program path.");
+        var startInfo = ExecSandbox.BuildProgramStartInfo(root.Directory, argv, useTrustedLauncher, root.Policy);
         ExecTool.ApplyEnvironment(startInfo, root.Directory, root.Policy);
         // The pack's own toolchain applies even before it is visible through the published index.
         // Normally already present through the published index; a tools root other than the
@@ -638,8 +640,6 @@ internal static class LanguageProcess
         }
         return total;
     }
-
-    private static string Quote(string value) => "'" + value.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     internal sealed class BoundedBuffer(int limit, bool keepTail = false)
     {

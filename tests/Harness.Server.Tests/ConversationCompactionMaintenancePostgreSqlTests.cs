@@ -1548,6 +1548,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         internal Func<Task>? BeforeCompletion { get; set; }
         internal bool RequireUser { get; set; }
         internal Action<IReadOnlyList<HarnessMessage>>? BeforePromptCount { get; set; }
+        internal Func<Task>? DuringModelSupport { get; set; }
         internal int LimitedContextMaximum { get; set; } = limitedContextMaximum;
         internal int? MeasurementLimit { get; set; } = measurementLimit;
 
@@ -1572,6 +1573,15 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(
             ProviderConfig provider,
             CancellationToken cancellationToken) => GetMetadataAsync(provider, cancellationToken);
+
+        // The interface default's answer; the hook observes the caller while a (remote) lookup is outstanding.
+        public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
+            ProviderConfig provider, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (DuringModelSupport is { } during) await during();
+            return new HarnessProviderModelSupport(false, false);
+        }
 
         public Task<int> CountPromptTokensAsync(
             ProviderConfig provider,

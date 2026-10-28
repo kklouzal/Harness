@@ -1,6 +1,6 @@
 import { wikiLinkPath } from './wikiNavigation.ts'
-import { createElement, memo, useEffect, useRef, useState, type ReactNode } from 'react'
-import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
+import { createElement, memo, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import ReactMarkdown, { defaultUrlTransform, type Components, type Options } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
 type MessageBodyKind = 'assistant' | 'wiki' | 'plain'
@@ -9,7 +9,7 @@ type MessageBodyProps = { content: string; kind: MessageBodyKind; onWikiNavigate
 // ReactMarkdown parses its source on every render. Stable plugin/component inputs plus
 // memo() mean a parent re-render (for example each streamed delta) re-parses only bodies
 // whose props changed. Pass a stable onWikiNavigate to keep wiki bodies memoized too.
-const remarkPlugins = [remarkGfm]
+const remarkPlugins: NonNullable<Options['remarkPlugins']> = [remarkGfm]
 
 const externalLink = (href: string | undefined, props: object, children: ReactNode) =>
   createElement('a', { ...props, ...(href ? { href } : {}), target: '_blank', rel: 'noopener noreferrer' }, children)
@@ -97,3 +97,84 @@ function MessageBodyContent({ content, kind, onWikiNavigate }: MessageBodyProps)
 }
 
 export const MessageBody = memo(MessageBodyContent)
+
+/** What the streamed tail's last parse found: its source, the type and start offset of each top-level block,
+ * and whether any node is a (link or footnote) definition, which applies to references anywhere in the text. */
+export type StreamedTailParse = { source: string; types: readonly string[]; starts: readonly number[]; definitions: boolean }
+/** Complete top-level blocks of a streamed text, already rendered and never re-parsed. */
+export type StreamedBlocks = { readonly texts: readonly string[]; readonly prefix: string }
+export const NO_STREAMED_BLOCKS: StreamedBlocks = { texts: [], prefix: '' }
+
+type MarkdownNode = { type: string; position?: { start: { offset?: number | undefined } } | undefined; children?: MarkdownNode[] }
+const containsDefinition = (node: MarkdownNode): boolean =>
+  node.type === 'definition' || node.type === 'footnoteDefinition' || (node.children?.some(containsDefinition) ?? false)
+
+/** A remark plugin that reports each parse of the tail (it runs inside the render that parses it). */
+export const captureStreamedTail = (report: (parse: StreamedTailParse) => void) => () =>
+  (tree: MarkdownNode, file: { value: unknown }) => {
+    const starts = (tree.children ?? []).map((child) => child.position?.start.offset)
+    const complete = starts.every((offset): offset is number => typeof offset === 'number')
+    report({ source: String(file.value), definitions: containsDefinition(tree), starts: complete ? starts : [],
+      types: complete ? (tree.children ?? []).map((child) => child.type) : [] })
+  }
+
+/** The blocks that still lead `content`; any other change (a reset) starts over. */
+export function streamedBlocksFor(blocks: StreamedBlocks, content: string): StreamedBlocks {
+  return content.startsWith(blocks.prefix) ? blocks : NO_STREAMED_BLOCKS
+}
+
+/**
+ * Moves the complete top-level blocks of the tail's last parse into `blocks`, or returns null when the text
+ * holds a definition and must be rendered whole. CommonMark parses blocks line by line, and a top-level
+ * block that a later block followed is closed for good (only link and footnote definitions reach across
+ * blocks): it renders the same alone, and the rest the same as a document starting there. The last block can
+ * still grow or change type (a paragraph's next line, a fence's close, `5` becoming the list item `5.`), and
+ * a list item it becomes joins a list just before it, so a list before the last block stays in the tail too.
+ * The streaming tests check this against whole-text rendering at every prefix.
+ */
+export function promoteStreamedBlocks(blocks: StreamedBlocks, content: string, parse: StreamedTailParse): StreamedBlocks | null {
+  if (parse.definitions) return null
+  let kept = parse.starts.length - 1
+  if (kept > 0 && parse.types[kept - 1] === 'list') kept -= 1
+  if (kept < 1 || !content.startsWith(blocks.prefix + parse.source)) return blocks
+  const texts = [...blocks.texts]
+  for (let index = 0; index < kept; index++)
+    texts.push(parse.source.slice(index === 0 ? 0 : parse.starts[index], parse.starts[index + 1]))
+  return { texts, prefix: blocks.prefix + parse.source.slice(0, parse.starts[kept]) }
+}
+
+const markdown = (content: string) => createElement(ReactMarkdown,
+  { remarkPlugins, urlTransform: defaultUrlTransform, components: assistantComponents }, content)
+const StreamedBlock = memo(function StreamedBlock({ text }: { text: string }) { return markdown(text) })
+
+/**
+ * A streamed assistant response, rendered as MessageBody renders it whole. Markdown parses its whole source on
+ * every render, so re-rendering the response for each delta costs time that grows with its length: a long
+ * response keeps the main thread busy and delays input. Here complete top-level blocks are rendered once
+ * (promoteStreamedBlocks) and each delta re-parses only the last block. A text with a definition is
+ * rendered whole, as are wiki and durable messages (MessageBody).
+ */
+export const StreamingAssistantBody = memo(function StreamingAssistantBody({ content }: { content: string }) {
+  const [blocks, setBlocks] = useState(NO_STREAMED_BLOCKS)
+  const [whole, setWhole] = useState(false)
+  const parsed = useRef<StreamedTailParse | null>(null)
+  const [capture] = useState<NonNullable<Options['remarkPlugins']>>(() => [...remarkPlugins, captureStreamedTail((parse) => { parsed.current = parse })])
+  const current = whole ? NO_STREAMED_BLOCKS : streamedBlocksFor(blocks, content)
+  // Before paint: a definition re-renders the text whole, and complete blocks leave the re-parsed tail.
+  useLayoutEffect(() => {
+    const parse = parsed.current
+    parsed.current = null
+    if (whole || parse === null) return
+    const next = promoteStreamedBlocks(current, content, parse)
+    if (next === null) setWhole(true)
+    else if (next !== blocks) setBlocks(next)
+  })
+  if (whole) return createElement('div', { className: 'assistant-message-body' }, markdown(content))
+  // Markdown separates top-level elements with a line break; the pieces keep that markup.
+  const tail = content.slice(current.prefix.length)
+  const children: ReactNode[] = []
+  current.texts.forEach((text, index) => { if (index > 0) children.push('\n'); children.push(createElement(StreamedBlock, { key: index, text })) })
+  if (children.length > 0 && /[^ \t\r\n]/.test(tail)) children.push('\n')
+  children.push(createElement(ReactMarkdown, { key: 'tail', remarkPlugins: capture, urlTransform: defaultUrlTransform, components: assistantComponents }, tail))
+  return createElement('div', { className: 'assistant-message-body' }, children)
+})

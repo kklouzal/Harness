@@ -22,7 +22,7 @@ The fixed catalogue and each tool’s parser are authoritative for exact fields.
 
 `exec` invokes `/bin/bash --noprofile --norc -c` in the conversation's persistent execution root (see [Execution roots and sandbox policy](#execution-roots-and-sandbox-policy)): the selected agent’s workspace, or a coding conversation's project worktree. `command` is a nonblank bounded string. Optional `background`, `parallel`, and `steer_on_complete` default to false. `parallel` applies only to compatible foreground siblings in one batch; steering on completion applies only to a background job. `timeout_seconds` is a JSON integer, not a quoted string (`60`, not `"60"`): a positive override or `-1` for explicitly unlimited background work only. A rejected argument has not dispatched a command; correct the matching tool submission rather than coercing the value or treating the field as unavailable.
 
-Foreground/background default timeouts are 900/3,600 seconds and are adjustable in Runtime Settings. A foreground shell that leaves owned descendants behind fails and those descendants are terminated. Cancellation/timeouts target the complete owned process group; a successful shell exit alone is not permission to retain untracked daemon work.
+Foreground/background default timeouts are 900/3,600 seconds and are adjustable in Runtime Settings. A foreground shell that leaves owned descendants behind fails and those descendants are terminated. Cancellation/timeouts target every owned descendant (the launcher's command session and its adopted children); a successful shell exit alone is not permission to retain untracked daemon work.
 
 The command environment is deliberately bounded: Bash and trusted tool PATH, the root’s `.tools/bin`, `.home`, `.tmp`, locale/time zone, and the documented noninteractive/Playwright settings; a worktree root adds its project's dependency-cache variables; installed [language packs](language-packs.md) add their toolchains (for example `dotnet` with `DOTNET_ROOT`, placed after `.tools/bin` on PATH). No server/database/identity/Codex/channel secrets, `BASH_ENV`, profile or arbitrary workspace environment file is inherited. `TMPDIR` is persistent per-agent scratch; global `/tmp` and `/dev/shm` remain bounded shared volatile mounts.
 
@@ -63,7 +63,9 @@ An `exec` success means the process exited successfully, not that every printed 
 
 `playwright_page` permits absolute HTTP(S) URLs without embedded credentials and `about:blank`, not `file://`. Serve workspace artifacts over HTTP, establish that the tracked server job has started, and independently verify its endpoint is ready. A queued receipt is not a running service, and a running process is not proof that its HTTP endpoint is listening. Use `open` to establish a browser session before `goto`, then inspect the page and relevant console/request failures. Keep any server foreground inside its tracked background command; shell-detached descendants are terminated after their owning command exits.
 
-Landlock confines persistent access to the root's policy plus permitted immutable tools/configuration and standard devices. Other agents’ workspaces and server-control files remain denied. The sidecar still shares its network, PID/user environment and volatile filesystems among commands; this is not a hostile-tenant VM boundary.
+Landlock confines persistent access to the root's policy plus permitted immutable tools/configuration and standard devices. Other agents’ workspaces and server-control files remain denied. The sidecar still shares its network, PID/user environment and volatile filesystems among commands; this is not a hostile-tenant VM boundary. Language-pack project checks additionally run with TCP bind and connect denied by Landlock (kernel ABI 4, Linux 6.7 or later; on older kernels only their offline configuration applies); Landlock does not restrict UDP.
+
+The runtime signals a process it started (a launcher to cancel, time out or stop) only through a Linux process handle (pidfd) that it has proved still names that process by its exact command line, which carries a per-launch `--identity` token; it never signals a numeric PID or process group, which an unrelated process may hold once the started one has exited. Descendants are stopped by their launcher, which pins each one the same way; a launcher that has to be killed writes no settlement proof, so its descendants stay unconfirmed and keep their ownership.
 
 The trusted PID1 runtime and native supervisors disable their own dumpability so
 same-UID workspace commands cannot reopen their process descriptors or debug
@@ -161,6 +163,18 @@ serialized and revalidated before atomic replacement. This is optimistic conflic
 detection, not a filesystem transaction with arbitrary `exec` processes or external
 writers; coordinate concurrent writers instead of relying on a revision hash as a
 cross-process lock.
+
+The prepared content is written in a service-only staging directory beside the root
+(`Workspaces:RootPath/.harness-staging` for an agent workspace,
+`projects/<id>/worktrees/.harness-staging` for a worktree) and published by one atomic
+rename. No sandbox policy grants those parents, so no command, language server, check or
+browser can see or replace the staged file: a successful result's sha256 is the content
+that was published. This also covers attachment and media files Harness writes into a
+root. The staging directory is on the root's own mount in the supported layouts (the
+whole workspace volume, a project share mounted at `projects/<id>`); a root that is
+itself a separate mount point is not supported, and publication into it fails with
+`write_failed` naming the layout instead of falling back to a name inside the root.
+Files left there by a crash are removed after 24 hours.
 
 ## Background jobs and wakes
 
