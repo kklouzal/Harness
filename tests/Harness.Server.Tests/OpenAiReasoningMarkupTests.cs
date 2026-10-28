@@ -204,6 +204,50 @@ public sealed class OpenAiReasoningMarkupTests
     }
 
     [Fact]
+    public void ToolArgumentNeutralizationMatchesAnAlwaysDecodingOracle()
+    {
+        // Independent oracle: decode every complete JSON string literal (escaped or
+        // not), neutralize it, and re-encode it when that changed it. The shipped
+        // path decodes only literals with a \u escape; outputs must be identical.
+        string[] pieces = ["<|turn>", "<turn|>", "<|channel>", "<channel|>", "<|think|>", "\\n", "\\\"", "\\\\",
+            "\\/", "\\t", "\\u003c", "\\u003C", "\\u007c", "\\u003e", "|", "<", ">", "turn", "channel", "think",
+            "x", " ", "\\u00e9", "\\ud83c\\udf04", "{", "}", ":", ","];
+        var random = new Random(20261028);
+        for (var sample = 0; sample < 4000; sample++)
+        {
+            var key = string.Concat(Enumerable.Range(0, random.Next(0, 4)).Select(_ => pieces[random.Next(pieces.Length)]));
+            var value = string.Concat(Enumerable.Range(0, random.Next(0, 12)).Select(_ => pieces[random.Next(pieces.Length)]));
+            var json = "{\"" + key + "\":\"" + value + "\",\"n\":1}";
+            Assert.Equal(AlwaysDecodingOracle(json), GemmaControlTokens.NeutralizeJson(json));
+        }
+
+        static string AlwaysDecodingOracle(string json)
+        {
+            var text = GemmaControlTokens.Neutralize(json);
+            var result = new StringBuilder();
+            var copied = 0;
+            for (var start = text.IndexOf('"'); start >= 0; start = text.IndexOf('"', start + 1))
+            {
+                var end = start + 1;
+                for (; end < text.Length && text[end] != '"'; end++)
+                    if (text[end] == '\\') end++;
+                if (end >= text.Length) break;
+                string? decoded;
+                try { decoded = JsonSerializer.Deserialize<string>(text.AsSpan(start, end + 1 - start)); }
+                catch (JsonException) { decoded = null; }
+                if (decoded is not null && GemmaControlTokens.Neutralize(decoded) is var neutral
+                    && !ReferenceEquals(neutral, decoded))
+                {
+                    result.Append(text, copied, start - copied).Append(ModelInputJson.Serialize(neutral));
+                    copied = end + 1;
+                }
+                start = end;
+            }
+            return result.Append(text, copied, text.Length - copied).ToString();
+        }
+    }
+
+    [Fact]
     public void HostedProviderHistoryIsNotNormalizedOrNeutralized()
     {
         // Native Codex input is built without the OpenAI-compatible translator.
