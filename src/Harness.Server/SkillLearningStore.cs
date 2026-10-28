@@ -81,6 +81,14 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             WHERE completed_at IS NOT NULL;
         CREATE INDEX IF NOT EXISTS skill_learning_source_refs ON skill_learning_jobs USING gin((state->'Sources'));
         CREATE INDEX IF NOT EXISTS skill_learning_open_source_refs ON skill_learning_scopes USING gin(open_sources);
+        -- Measured (review/whole-audit-20261028/data.md, C-IDX): the job FK cascade of the terminal purge,
+        -- the purge and changed-packet scans of every selection pass, and the scope rotation.
+        CREATE INDEX IF NOT EXISTS skill_learning_calls_job_idx ON skill_learning_calls(job_id);
+        CREATE INDEX IF NOT EXISTS skill_learning_jobs_terminal_idx ON skill_learning_jobs(updated_at,id)
+            WHERE stage IN ('done','failed','stale');
+        CREATE INDEX IF NOT EXISTS skill_learning_jobs_source_changed_idx ON skill_learning_jobs(updated_at,id)
+            WHERE stage='stale' AND failure_category='source_changed';
+        CREATE INDEX IF NOT EXISTS skill_learning_scopes_checked_idx ON skill_learning_scopes(last_checked_at,scope_id);
         CREATE OR REPLACE FUNCTION invalidate_skill_learning_source() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN
             IF TG_OP='UPDATE' THEN
@@ -96,10 +104,16 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             END IF;
             -- Cascading scope deletion may remove the parent before source triggers fire.
             -- Do not update its doomed children and recheck an already-removed FK parent.
+            -- Two GIN probes joined by UNION ALL: an OR of the containment with a subquery
+            -- cannot use either index and scanned every cursor on each source change.
             UPDATE skill_learning_scopes cursor SET unresolved='[]',open_sources='[]'
             WHERE EXISTS(SELECT 1 FROM execution_scopes parent WHERE parent.id=cursor.scope_id)
-              AND (open_sources @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id))
-              OR scope_id IN (SELECT scope_id FROM skill_learning_jobs WHERE state->'Sources' @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id))));
+              AND scope_id IN (
+                SELECT open_scope.scope_id FROM skill_learning_scopes open_scope
+                WHERE open_scope.open_sources @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id))
+                UNION ALL
+                SELECT packet.scope_id FROM skill_learning_jobs packet
+                WHERE packet.state->'Sources' @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id)));
             UPDATE skill_learning_jobs job SET
               stage=CASE WHEN stage IN ('discovery','distill','review','publish') THEN 'stale' ELSE stage END,
               state=state || '{"Candidate":null,"Routines":[],"Unresolved":[],"CandidateEvidence":[],"Reads":[]}'::jsonb,
@@ -770,11 +784,37 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         await command.ExecuteNonQueryAsync(token);
     }
 
+    // Lock order: the conversation fence (FOR UPDATE: it deliberately waits for every evidence
+    // writer holding the conversation's key share), then the job, then the evidence rows.
+    // Steering and steer wakes lock the run's user message first and take the conversation key
+    // share in its BEFORE UPDATE trigger; rewind admission locks the conversation and then
+    // updates messages. Waiting on a source row after the fence would form a cycle with the
+    // former, and locking sources before the fence a cycle with the latter, so the job and the
+    // sources are locked here without waiting: a row held by a writer defers the publication
+    // (that writer usually invalidates the job), and nothing is published.
     internal async Task PublishAsync(SkillLearningJob job, CancellationToken token)
+    {
+        if (!await TryPublishAsync(job, token)) await DeferAsync(job, token);
+    }
+
+    // False when a row it needs was held by another writer; nothing was written.
+    private async Task<bool> TryPublishAsync(SkillLearningJob job, CancellationToken token)
     {
         await using var connection = await OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
-        if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return;
+        if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return true;
+        await using (var lockJob = new NpgsqlCommand("""
+            SELECT stage='publish' AND evidence_epoch=@epoch FROM skill_learning_jobs
+            WHERE id=@id FOR UPDATE SKIP LOCKED;
+            """, connection, transaction))
+        {
+            lockJob.Parameters.AddWithValue("id", job.Id); lockJob.Parameters.AddWithValue("epoch", job.Epoch);
+            switch (await lockJob.ExecuteScalarAsync(token))
+            {
+                case false: return true; // No longer this publication (made stale or advanced meanwhile).
+                case null: return false; // Locked by a writer (or gone: deferring it is then a no-op).
+            }
+        }
         var current = await CurrentAsync(connection, transaction, job, token);
         StoredSkill? published = null;
         if (current)
@@ -782,6 +822,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             var refs = job.State.CandidateEvidence.ToHashSet(StringComparer.Ordinal);
             var proofs = job.State.Sources.Where(s => refs.Contains(s.Id.ToString("D")))
                 .Select(s => new SkillSourceProof(s.Kind, s.Id, s.Hash)).ToArray();
+            if (!await SkillStore.TryShareLockSourcesAsync(connection, transaction, proofs, token)) return false;
             published = await catalog.PublishAsync(connection, transaction, job.Owner, job.Agent, job.State.Candidate!, proofs, job.Mode == "shadow", token, job.State.ExistingSkillId, job.State.ExpectedRevision);
         }
         var next = NextRoutine(job.State);
@@ -791,7 +832,12 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         update.Parameters.AddWithValue("disposition", !current ? "stale" : published is null ? "duplicate_or_stale" : "published");
         update.Parameters.AddWithValue("id", job.Id); update.Parameters.AddWithValue("stage", current ? next.Stage : "stale");
         update.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(next.State));
-        await update.ExecuteNonQueryAsync(token); await transaction.CommitAsync(token);
+        // The job row is locked at this stage, so anything but one row is a broken invariant:
+        // a publication never commits without its job transition.
+        if (await update.ExecuteNonQueryAsync(token) != 1)
+            throw new InvalidOperationException("A locked publishing skill-learning job did not advance.");
+        await transaction.CommitAsync(token);
+        return true;
     }
 
     internal static (string Stage, SkillLearningState State) NextRoutine(SkillLearningState state)
