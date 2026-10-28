@@ -68,7 +68,8 @@
       "output": "staticcheck-json",
       "timeout_seconds": 300,
       "scope": "project",
-      "when_files": ["go.mod"]
+      "when_files": ["go.mod"],
+      "config_files": ["staticcheck.conf"]
     }
   ]
 }

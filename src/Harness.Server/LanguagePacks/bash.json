@@ -71,7 +71,8 @@
       "args": ["-f", "json1", "-x", "${files}"],
       "output": "shellcheck-json1",
       "timeout_seconds": 120,
-      "scope": "files"
+      "scope": "files",
+      "config_files": [".shellcheckrc"]
     }
   ]
 }

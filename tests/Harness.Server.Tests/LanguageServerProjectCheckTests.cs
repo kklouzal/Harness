@@ -157,9 +157,12 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
     public async Task ConfigurationAndPackFilesTheCheckDoesNotTakeReCheckEveryFile()
     {
         var manifest = LanguagePackTestKit.Manifest("fake", patterns: ["*.fake", "*.fakeh"]);
-        manifest["project_checks"] = new JsonArray(Check("lint", "files", ["files", "${files}"], whenFiles: ["fake.toml"], files: ["*.fake"]));
+        var check = Check("lint", "files", ["files", "${files}"], whenFiles: ["fake.toml"], files: ["*.fake"]);
+        check["config_files"] = new JsonArray(".fakelintrc");
+        manifest["project_checks"] = new JsonArray(check);
         _runtime.Publish(manifest);
         Write("fake.toml");
+        Write("sub/.fakelintrc");
         Write("a.fake");
         Write("b.fake");
         Write("inc.fakeh");
@@ -172,6 +175,9 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         Assert.Equal(("ok", null, 2), (lint.Status, lint.ScopedPaths, lint.Items.Count));
         // So can a marker that changed together with a checked file.
         lint = await Lint("fake.toml", "a.fake");
+        Assert.Equal(("ok", null, 2), (lint.Status, lint.ScopedPaths, lint.Items.Count));
+        // And a configuration file of the check, wherever it is.
+        lint = await Lint("sub/.fakelintrc");
         Assert.Equal(("ok", null, 2), (lint.Status, lint.ScopedPaths, lint.Items.Count));
         lint = await Lint("a.fake");
         Assert.Equal(["a.fake"], lint.ScopedPaths);

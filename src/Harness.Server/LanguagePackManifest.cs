@@ -291,9 +291,10 @@ internal sealed partial record LanguagePackManifest(
                 ? WhenFiles(configElement, path + ".config_files")
                 : [];
             var defaults = CheckArguments(check, path, "default_args", LanguagePackCheckScope.Project);
-            if (defaults.Length > 0 != configFiles.Length > 0)
-                throw new LanguagePackManifestException(path + (configFiles.Length > 0 ? ".default_args" : ".config_files"),
-                    "config_files and default_args are declared together");
+            // Defaults apply only to projects without their own configuration, so they need config_files;
+            // config_files alone still mark the files whose change re-checks the whole root.
+            if (defaults.Length > 0 && configFiles.Length == 0)
+                throw new LanguagePackManifestException(path + ".config_files", "default_args need config_files");
             return new LanguagePackProjectCheck(id, name, command, args, fileArgs, environment, output, timeout, markers, scope,
                 patterns.Select(pattern => pattern.Pattern).ToArray(), required)
             {
@@ -713,9 +714,10 @@ internal enum LanguagePackCheckScope { Project, Files }
 /// run (<see cref="FileArgs"/>, default <see cref="Args"/>). <see cref="Output"/> names the parser
 /// (<see cref="LanguagePackCheckOutputs"/>). <see cref="WhenFiles"/> are root marker names, any of
 /// which must exist; <see cref="RequiresPaths"/> must all exist (for example the project's own
-/// installed linter). <see cref="DefaultArgs"/> follow the command only when none of
-/// <see cref="ConfigFiles"/> exists at the root: the pack's defaults for projects without their
-/// own configuration, never added to a project's configuration.
+/// installed linter). <see cref="ConfigFiles"/> name the check's configuration files: a change to
+/// one re-checks the whole root. <see cref="DefaultArgs"/> follow the command only when none of
+/// them exists at the root: the pack's defaults for projects without their own configuration,
+/// never added to a project's configuration.
 /// </summary>
 internal sealed record LanguagePackProjectCheck(
     string Id, string Name, string Command, IReadOnlyList<string> Args, IReadOnlyList<string>? FileArgs,

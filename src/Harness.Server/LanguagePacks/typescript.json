@@ -130,7 +130,8 @@
       "output": "tsc",
       "timeout_seconds": 300,
       "scope": "project",
-      "when_files": ["tsconfig.json"]
+      "when_files": ["tsconfig.json"],
+      "config_files": ["tsconfig.*.json"]
     },
     {
       "id": "eslint",

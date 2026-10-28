@@ -84,7 +84,8 @@
       "file_args": ["check", "--output-format", "json", "--cache-dir", "${scratch}/ruff-cache", "--force-exclude", "${files}"],
       "output": "ruff-json",
       "timeout_seconds": 120,
-      "scope": "files"
+      "scope": "files",
+      "config_files": ["pyproject.toml", "ruff.toml", ".ruff.toml"]
     }
   ]
 }

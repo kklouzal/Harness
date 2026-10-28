@@ -74,7 +74,8 @@
       "output": "cargo-json",
       "timeout_seconds": 600,
       "scope": "project",
-      "when_files": ["Cargo.toml"]
+      "when_files": ["Cargo.toml"],
+      "config_files": ["clippy.toml", ".clippy.toml"]
     }
   ]
 }

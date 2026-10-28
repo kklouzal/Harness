@@ -83,6 +83,12 @@ public sealed class LanguagePackManifestTests
         Assert.Equal(["node_modules/fake/bin.js"], lint.RequiresPaths);
         Assert.Equal([".fake-lint"], lint.ConfigFiles);
         Assert.Equal(["--rules=default"], lint.DefaultArgs);
+        // Configuration files without defaults only mark the files whose change re-checks the whole root.
+        var configOnly = Valid();
+        Check(configOnly).Remove("default_args");
+        var configured = LanguagePackManifest.Parse(System.Text.Encoding.UTF8.GetBytes(configOnly.ToJsonString())).ProjectChecks[0];
+        Assert.Equal([".fake-lint"], configured.ConfigFiles);
+        Assert.Empty(configured.DefaultArgs);
         Assert.True(lint.MatchesFile("Fakefile") && lint.MatchesFile("a.fake") && !lint.MatchesFile("a.txt"));
         Assert.Equal("/s/cache", manifest.Expand(lint.Args[1], "/p", "/r", scratch: "/s"));
         var build = manifest.ProjectChecks[1];
@@ -188,5 +194,20 @@ public sealed class LanguagePackManifestTests
             });
             LanguagePackInstaller.RejectConflicts(manifest, catalog.Packs.Select(pack => pack.Manifest).Where(other => other.Id != manifest.Id));
         }
+    }
+
+    [Fact]
+    public void TheCatalogueBoundsTheProjectDiagnosticsRowsOfAWorktree()
+    {
+        // One language-server row per pack plus its project checks (at most two each).
+        var shipped = LanguagePackCatalog.LoadShipped().Packs;
+        Assert.True(shipped.Sum(pack => 1 + pack.Manifest.ProjectChecks.Count) <= ProjectDiagnostics.MaximumChecksPerAnalysis);
+        var pack = LanguagePackManifest.Parse(System.Text.Encoding.UTF8.GetBytes(Valid().ToJsonString()));
+        var rows = 1 + pack.ProjectChecks.Count;
+        var fits = Enumerable.Range(0, ProjectDiagnostics.MaximumChecksPerAnalysis / rows)
+            .Select(index => (pack with { Id = $"p{index}" }, Array.Empty<byte>())).ToArray();
+        Assert.Equal(fits.Length, new LanguagePackCatalog(fits).Packs.Count);
+        Assert.Contains("more than", Assert.Throws<InvalidOperationException>(() =>
+            new LanguagePackCatalog(fits.Append((pack with { Id = "over" }, Array.Empty<byte>())))).Message);
     }
 }

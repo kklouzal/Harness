@@ -123,7 +123,7 @@ A pack may declare up to two project checks: command-line analysers that look at
 | `when_files` | Root marker names (`*` wildcards), one of which must exist, else the check is `skipped`. |
 | `files` | File-name patterns of the check (default: the pack's `files`). |
 | `requires_paths` | Root-relative paths that must all exist (for example `node_modules/eslint/bin/eslint.js`), else `unavailable` with the path named. |
-| `config_files`, `default_args` | Declared together: `default_args` follow the command only when none of the `config_files` exists at the root, so a project's own configuration (a `.clang-tidy`) is never extended with the pack's defaults. |
+| `config_files`, `default_args` | `config_files` name the check's configuration files: file names with optional `*` wildcards (`pyproject.toml`, `.shellcheckrc`, `.clang-tidy`). A change to one re-checks the whole root. `default_args` need `config_files`: they follow the command only when none of the `config_files` exists at the root, so a project's own configuration is never extended with the pack's defaults. |
 | `environment` | Variables for the check (for example `CARGO_TARGET_DIR=${scratch}/target`, `GOCACHE=${scratch}/go-build`); the reserved names of the other environments stay refused. |
 
 Severities are normalized to `error`, `warning`, `info` and `hint`: ESLint 2 → error and 1 → warning (a fatal parse error is an error); ShellCheck `style` → hint; ruff findings are warnings (syntax errors errors); staticcheck labels every finding `error` unless configured, so its findings are warnings and only packages that do not compile are errors; go vet findings are warnings and type errors errors.

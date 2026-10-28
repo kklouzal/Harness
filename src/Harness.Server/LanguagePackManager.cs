@@ -10,6 +10,12 @@ internal sealed class LanguagePackCatalog
         Packs = packs.OrderBy(pack => pack.Manifest.Id, StringComparer.Ordinal).ToArray();
         if (Packs.Select(pack => pack.Manifest.Id).Distinct(StringComparer.Ordinal).Count() != Packs.Count)
             throw new InvalidOperationException("Shipped language packs must have unique ids.");
+        // Packs install only from this catalogue, so it bounds a worktree's project-diagnostics rows
+        // (one language-server row per pack plus its checks), which the cached summary and the
+        // Problems view size for.
+        if (Packs.Sum(pack => 1 + pack.Manifest.ProjectChecks.Count) > ProjectDiagnostics.MaximumChecksPerAnalysis)
+            throw new InvalidOperationException(
+                $"Shipped language packs declare more than {ProjectDiagnostics.MaximumChecksPerAnalysis} project-diagnostics checks.");
     }
 
     internal IReadOnlyList<(LanguagePackManifest Manifest, byte[] Bytes)> Packs { get; }
