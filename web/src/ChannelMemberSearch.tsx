@@ -8,7 +8,7 @@ export type ChannelMemberSearchProps = {
   accountId: string
   accountRevision: number
   scopeId: string
-  channelId?: string
+  channelId?: string | undefined
   disabled: boolean
   request: ChannelDiscoveryRequest
   onSelect: (user: ChannelDirectoryUser) => Promise<void> | void

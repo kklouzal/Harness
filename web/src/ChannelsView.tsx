@@ -68,6 +68,9 @@ type BindingDraft = {
   nativeThreadId: string
   routingMode: 'single' | 'subconversation'
   channelMode: 'text' | 'voice'
+  /** The channel ID `channelMode` was learned from (the edited binding or a directory choice); null
+   * when no channel determined it. Under discovered topology, another typed ID leaves it unknown. */
+  channelModeSourceId: string | null
   requireAgentName: boolean
   multiUser: boolean
   voiceCoalescing: boolean
@@ -109,6 +112,7 @@ const emptyBinding = (
     nativeThreadId: '',
     routingMode: 'single',
     channelMode: 'text',
+    channelModeSourceId: null,
     requireAgentName: false,
     multiUser: false,
     // Saved only for a voice binding, where it is on by default.
@@ -771,6 +775,7 @@ export function ChannelSettings({
       nativeThreadId: binding.nativeThreadId ?? '',
       routingMode: binding.routingMode,
       channelMode: binding.channelMode,
+      channelModeSourceId: binding.nativeConversationId,
       requireAgentName: binding.requireAgentName,
       multiUser: binding.multiUser,
       voiceCoalescing: binding.channelMode === 'voice' ? binding.voiceCoalescing : true,
@@ -812,6 +817,7 @@ export function ChannelSettings({
       routingMode: conversationKind === 'group' && kind?.subconversations
         ? bindingDraft.routingMode : 'single',
       channelMode,
+      channelModeSourceId: null,
       requireAgentName: channelMode === 'voice' && bindingDraft.requireAgentName,
       multiUser: conversationKind === 'group' && bindingDraft.multiUser,
       nativeScopeId: kind?.scopeId ? bindingDraft.nativeScopeId : '',
@@ -825,6 +831,7 @@ export function ChannelSettings({
       ...bindingDraft,
       conversationKind: value === 'voice' ? 'group' : bindingDraft.conversationKind,
       channelMode: value === 'voice' ? 'voice' : 'text',
+      channelModeSourceId: null,
       requireAgentName: value === 'voice' && bindingDraft.requireAgentName,
       routingMode: value === 'forum' ? 'subconversation' : 'single',
       nativeThreadId: '',
@@ -879,6 +886,8 @@ export function ChannelSettings({
       return
     }
     let recoveredReceipt = false
+    const voiceUnverified = Boolean(bindingPresentation?.discoverTopology) && bindingDraft.channelMode === 'voice'
+      && bindingDraft.channelModeSourceId !== null && bindingDraft.channelModeSourceId !== bindingDraft.nativeConversationId.trim()
     void mutate(async () => {
       const body = {
         accountId: selectedAccount.id,
@@ -899,12 +908,15 @@ export function ChannelSettings({
         reasoningEffort: bindingDraft.reasoningEffort,
         showThinking: bindingDraft.showThinking,
         showTokenUsage: bindingDraft.showTokenUsage,
-        requireAgentName: bindingDraft.channelMode === 'voice' && bindingDraft.requireAgentName,
+        // A discovered voice format whose channel ID was then retyped is no longer known: the voice-only
+        // options are omitted, so the server keeps or defaults them for the channel it resolves (a text
+        // channel refuses them).
+        ...(voiceUnverified ? {} : { requireAgentName: bindingDraft.channelMode === 'voice' && bindingDraft.requireAgentName }),
         multiUser: bindingDraft.conversationKind === 'group' && bindingDraft.multiUser,
         // When the adapter discovers the format, a draft not known to be voice (its channel ID was typed, not
         // chosen from the directory) omits the option: the server then applies its default, on for a binding
         // that is or becomes voice, instead of an explicit false the user never saw.
-        ...(bindingDraft.channelMode === 'voice' || !bindingPresentation?.discoverTopology
+        ...(!voiceUnverified && (bindingDraft.channelMode === 'voice' || !bindingPresentation?.discoverTopology)
           ? { voiceCoalescing: bindingDraft.channelMode === 'voice' && bindingDraft.voiceCoalescing } : {}),
         // Coding bindings are text channels or forums; a voice binding never targets a project.
         projectId: bindingDraft.channelMode === 'text' && bindingDraft.projectId || null,
@@ -1069,26 +1081,22 @@ export function ChannelSettings({
     setBindingDraft((current) => ({ ...current,
       nativeConversationId: channel.nativeConversationId, nativeThreadId: '', conversationKind: 'group',
       channelMode: channel.kind === 'voice' ? 'voice' : 'text',
+      channelModeSourceId: channel.nativeConversationId,
       routingMode: channel.kind === 'forum' ? 'subconversation' : 'single',
       requireAgentName: channel.kind === 'voice' && current.requireAgentName,
       displayName: current.displayName || channel.name,
     }))
   }
 
+  /** Throws why a member cannot be added; the member search shows that beside the member. */
   function stageAllowedMember(user: ChannelDirectoryUser) {
-    try {
-      if (/[\r\n|]/.test(user.nativeUserId)) throw new Error('The selected member ID is invalid.')
-      const users = parseAllowedUsers(bindingDraft.allowedUsers)
-      if (!users.some((entry) => entry.nativeUserId === user.nativeUserId)) {
-        if (users.length >= 1_000) throw new Error('No more than 1,000 allowed users may be configured.')
-        const label = (channelMemberLabel(user) ?? '').replace(/[\r\n]+/g, ' ')
-        const line = label ? `${user.nativeUserId} | ${label}` : user.nativeUserId
-        setBindingDraft((current) => ({ ...current, allowedUsers: [current.allowedUsers.trim(), line].filter(Boolean).join('\n') }))
-      }
-    } catch (reason) {
-      setError(reason instanceof Error ? reason.message : 'The member could not be added.')
-      throw reason
-    }
+    if (/[\r\n|]/.test(user.nativeUserId)) throw new Error('The selected member ID is invalid.')
+    const users = parseAllowedUsers(bindingDraft.allowedUsers)
+    if (users.some((entry) => entry.nativeUserId === user.nativeUserId)) return
+    if (users.length >= 1_000) throw new Error('No more than 1,000 allowed users may be configured.')
+    const label = (channelMemberLabel(user) ?? '').replace(/[\r\n]+/g, ' ')
+    const line = label ? `${user.nativeUserId} | ${label}` : user.nativeUserId
+    setBindingDraft((current) => ({ ...current, allowedUsers: [current.allowedUsers.trim(), line].filter(Boolean).join('\n') }))
   }
 
   const query = bindingQuery.trim().toLocaleLowerCase()
@@ -1204,7 +1212,7 @@ export function ChannelSettings({
               <label><span>{bindingFieldLabel(activeBindingKind.conversationId)}</span><input aria-describedby="channel-binding-conversation-help" aria-label={bindingFieldLabel(activeBindingKind.conversationId)} maxLength={500} placeholder={activeBindingKind.conversationId.placeholder ?? undefined} required={activeBindingKind.conversationId.required} value={bindingDraft.nativeConversationId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeConversationId: event.target.value })} /><small id="channel-binding-conversation-help">{activeBindingKind.conversationId.helpText}</small></label>
               {activeBindingKind.threadId && <label><span>{bindingFieldLabel(activeBindingKind.threadId)}</span><input aria-describedby="channel-binding-thread-help" aria-label={bindingFieldLabel(activeBindingKind.threadId)} maxLength={500} placeholder={activeBindingKind.threadId.placeholder ?? undefined} required={activeBindingKind.threadId.required} value={bindingDraft.nativeThreadId} onChange={(event) => setBindingDraft({ ...bindingDraft, nativeThreadId: event.target.value })} /><small id="channel-binding-thread-help">{activeBindingKind.threadId.helpText}</small></label>}
               {showBindingForm && selectedAccount.type === 'cloak' && bindingDraft.nativeScopeId && <ChannelMemberSearch
-                accountId={selectedAccount.id} accountRevision={selectedAccount.revision} scopeId={bindingDraft.nativeScopeId} channelId={bindingDraft.nativeConversationId}
+                accountId={selectedAccount.id} accountRevision={selectedAccount.revision} scopeId={bindingDraft.nativeScopeId} channelId={bindingDraft.nativeConversationId.trim() || undefined}
                 disabled={mutation} active={active && bindingsActive && selectedAccount.enabled && accountAuthenticationReady(selectedAccount)} request={request} onSelect={stageAllowedMember} />}
               <label className="channel-users-field"><span>{bindingDraft.channelMode === 'voice' ? 'Allowed speakers' : bindingFieldLabel(bindingPresentation.allowedUsers)}</span><textarea aria-describedby="channel-binding-users-help" aria-label={bindingDraft.channelMode === 'voice' ? 'Allowed speakers' : bindingFieldLabel(bindingPresentation.allowedUsers)} required={bindingPresentation.allowedUsers.required} rows={6} value={bindingDraft.allowedUsers} onChange={(event) => setBindingDraft({ ...bindingDraft, allowedUsers: event.target.value })} placeholder={bindingPresentation.allowedUsers.placeholder ?? undefined} /><small id="channel-binding-users-help">{bindingDraft.channelMode === 'voice' ? 'Exact Cloak user IDs allowed to trigger agent turns. Authorized room speech may also be transcribed into live channel context.' : bindingPresentation.allowedUsers.helpText}</small></label>
               {bindingDraft.channelMode === 'voice' && <label className="checkbox-label"><input aria-describedby="channel-binding-agent-name-help" aria-label="Only respond when agent name is spoken" checked={bindingDraft.requireAgentName} type="checkbox" onChange={(event) => setBindingDraft({ ...bindingDraft, requireAgentName: event.target.checked })} /><span>Only respond when agent name is spoken<small id="channel-binding-agent-name-help">Authorized speech is still transcribed. The agent responds only when its configured name appears in the transcript, using a case-insensitive whole-name match.</small></span></label>}

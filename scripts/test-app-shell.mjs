@@ -2045,6 +2045,14 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-label')), 'Server ID', 'focus stays where the user moved it')
       await page.getByLabel('Server ID', { exact: true }).fill('server')
       assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'New room')
+      // Members can be searched before a channel is chosen: a blank Channel ID is no channel filter.
+      assert.equal(await page.getByLabel('Channel ID', { exact: true }).inputValue(), '')
+      const blankChannelSearch = page.locator('.channel-binding-form .channel-member-search')
+      await blankChannelSearch.getByLabel('Member name prefix', { exact: true }).fill('Ali')
+      await blankChannelSearch.getByRole('button', { name: 'Search members', exact: true }).click()
+      await blankChannelSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).waitFor()
+      assert.equal(await blankChannelSearch.getByRole('alert').count(), 0)
+      assert.deepEqual(channels.memberReads.at(-1), { scopeId: 'server', query: 'Ali', channelId: null })
       const directory = page.locator('.channel-directory-picker')
       try { await directory.getByRole('button', { name: 'Load channels', exact: true }).click() }
       catch (error) {
@@ -2076,6 +2084,11 @@ try {
       await memberSearch.getByRole('button', { name: 'Search members', exact: true }).click()
       await memberSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).click()
       assert.equal(await page.getByLabel('Allowed users', { exact: true }).inputValue(), 'native-alice | Ali')
+      // A member that cannot be added is reported once, beside the member search.
+      await page.getByLabel('Allowed users', { exact: true }).fill('dup\ndup')
+      await memberSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).click()
+      await memberSearch.getByRole('alert').filter({ hasText: "Allowed user ID 'dup' is repeated." }).waitFor()
+      assert.equal(await page.getByRole('alert').filter({ hasText: 'is repeated' }).count(), 1)
       await page.getByLabel('Allowed users', { exact: true }).fill('native-alice | Ali\nmanual-user')
       assert.deepEqual(channels.memberReads.at(-1), { scopeId: 'server', query: 'Ali', channelId: 'new-room' })
       try {
