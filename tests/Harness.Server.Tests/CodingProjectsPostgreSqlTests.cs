@@ -459,6 +459,48 @@ public sealed class CodingProjectsPostgreSqlTests
         }
     }
 
+    // A coding conversation whose worktree is still pending (a channel binding's new conversation,
+    // or one whose creation failed) gets it on the first upload, as before a run, instead of a 500.
+    [PostgreSqlFact]
+    public async Task StagingAnUploadCreatesAPendingWorktreeFirst()
+    {
+        SkipWithoutGit();
+        await using var harness = await StartAsync("coding-stage-pending");
+        var agent = await CreateAgentAsync(harness.Client);
+        var (project, _) = await ProjectWithConversationAsync(harness, agent);
+        var main = (await harness.Store.GetProjectAsync(harness.Owner.Id, project, Token))!.MainCommit!;
+        var conversation = Guid.NewGuid();
+        await using (var connection = new NpgsqlConnection(harness.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var bind = new NpgsqlCommand("""
+                INSERT INTO conversations (id, owner_user_id, agent_id, title) VALUES (@conversation, @owner, @agent, 'Pending tree');
+                INSERT INTO project_branches(conversation_id, project_id, owner_user_id, agent_id, branch_name, base_commit, worktree_state)
+                VALUES (@conversation, @project, @owner, @agent, @branch, @base, 'pending');
+                INSERT INTO coding_conversations(conversation_id, owner_user_id, project_id) VALUES (@conversation, @owner, @project);
+                """, connection);
+            bind.Parameters.AddWithValue("conversation", conversation);
+            bind.Parameters.AddWithValue("project", project);
+            bind.Parameters.AddWithValue("owner", harness.Owner.Id);
+            bind.Parameters.AddWithValue("agent", agent);
+            bind.Parameters.AddWithValue("branch", CodingSchema.BranchName("Pending tree", conversation));
+            bind.Parameters.AddWithValue("base", main);
+            await bind.ExecuteNonQueryAsync(Token);
+        }
+        using var body = new MultipartFormDataContent();
+        using var bytes = new ByteArrayContent("staged before the first run\n"u8.ToArray());
+        bytes.Headers.ContentType = new("text/plain");
+        body.Add(bytes, "file", "notes.txt");
+        using var response = await harness.Client.PostAsync($"/api/conversations/{conversation}/attachments", body, Token);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+        var path = (await Json(response)).GetProperty("workspacePath").GetString()!;
+        var branch = (await harness.Store.GetBranchAsync(harness.Owner.Id, conversation, Token))!;
+        Assert.Equal("present", branch.WorktreeState);
+        Assert.StartsWith(".harness/inbox/", path);
+        Assert.Equal("staged before the first run\n",
+            await File.ReadAllTextAsync(Path.Combine(harness.Service.Worktree(branch).ServerPath, path), Token));
+    }
+
     [PostgreSqlFact]
     public async Task APendingConversationRewindHoldsCronOccurrencesUntilRedo()
     {
