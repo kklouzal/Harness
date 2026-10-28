@@ -40,7 +40,10 @@ internal static class CodingEndpoints
 
     internal sealed record ImportRequest(Guid? AgentId, string? Path);
 
-    internal sealed record CloneRequest(string? Url, string? Token);
+    internal sealed record CloneRequest(string? Url, string? Token)
+    {
+        public override string ToString() => $"CloneRequest {{ Url = {Url}, Token = [redacted] }}";
+    }
 
     internal sealed record CreateProjectRequest(string? Name, string? DefaultBranch, Guid? DefaultAgentId, Guid? DefaultProviderId,
         string? DefaultModel, ImportRequest? Import,
@@ -86,6 +89,7 @@ internal static class CodingEndpoints
         }
         catch (CodingSettlingException exception) { return Results.Conflict(new { error = exception.Message, code = "turn_settling" }); }
         catch (CodingConflictException exception) { return Results.Conflict(new { error = exception.Message }); }
+        catch (CodingWorktreeUnavailableException exception) { return Results.Conflict(new { error = exception.Message }); }
         catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }
         catch (ProjectImport.ImportException exception) { return Invalid(exception.Message); }
         catch (RemoteStorageValidationException exception)
@@ -287,8 +291,9 @@ internal static class CodingEndpoints
                     code = "storage_change_unsupported"
                 });
         }
-        if (request.StorageCredential is { Action: not "keep" } && current.Storage?.Kind != "smb")
-            return Invalid("storageCredential applies only to a project on an SMB share.");
+        // The credential is checked before the row is saved, so a refused credential changes nothing.
+        if (request.StorageCredential is { Action: not "keep" } credentialUpdate)
+            service.ValidateStorageCredentialUpdate(current, credentialUpdate);
         var project = await service.Store.UpdateProjectAsync(identity.User.Id, projectId, request.Revision.Value, name,
             request.DefaultAgentId, request.DefaultProviderId, model, quota, cancellationToken, language);
         if (project is null) return Results.NotFound();

@@ -31,6 +31,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         internal GitCompatibilityReport Report = SmbLike;
         internal bool Responsive = true;
         internal bool PrepopulateShare;
+        internal readonly HashSet<Guid> FailUnmount = [];
         internal List<string> Calls { get; } = [];
         internal SmbCredential? LastCredential;
 
@@ -63,6 +64,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         public Task<StorageUnmountResult> UnmountAsync(Guid projectId, bool force, bool removeMountPoint, CancellationToken cancellationToken)
         {
             Calls.Add($"unmount force={force} removeMountPoint={removeMountPoint}");
+            if (FailUnmount.Contains(projectId)) throw new StorageHelperException("busy", "The share is busy.");
             var was = _mounted.Remove(projectId);
             if (was) Directory.Move(Target(projectId), Share(projectId));
             return Task.FromResult(new StorageUnmountResult(projectId, was, force, removeMountPoint, null));
@@ -307,6 +309,20 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             Assert.True(credential.GetProperty("configured").GetBoolean());
             Assert.Equal("harness", credential.GetProperty("username").GetString());
         }
+        // A refused credential leaves the whole update unsaved (the name and the revision too).
+        using (var refused = await harness.Client.PutAsJsonAsync($"/api/projects/{id}", new
+        {
+            revision = project.GetProperty("revision").GetInt64(),
+            name = "Renamed",
+            storageCredential = new { action = "replace", username = "harness" }
+        }, Token))
+            Assert.Equal(HttpStatusCode.BadRequest, refused.StatusCode);
+        using (var unchanged = await harness.Client.GetAsync($"/api/projects/{id}", Token))
+        {
+            var body = await Json(unchanged);
+            Assert.Equal(("Smb", project.GetProperty("revision").GetInt64()),
+                (body.GetProperty("name").GetString(), body.GetProperty("revision").GetInt64()));
+        }
         using (var rotate = await harness.Client.PutAsJsonAsync($"/api/projects/{id}", new
         {
             revision = project.GetProperty("revision").GetInt64(),
@@ -324,6 +340,50 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         // The repository stays on the user's share; only the Harness project is gone.
         Assert.True(Directory.Exists(Path.Combine(harness.Helper.Share(id), "repo.git")));
         Assert.False(Directory.Exists(harness.Helper.Target(id)));
+    }
+
+    // A stale creation whose share does not unmount is retried later and never blocks the others;
+    // credential files whose project row is gone are swept, those of existing projects kept.
+    [PostgreSqlFact]
+    public async Task StaleCreationsAreDiscardedOneByOneAndOrphanedCredentialsAreSwept()
+    {
+        await using var harness = await StartAsync("remote-stale");
+        var store = harness.Get<CodingStore>();
+        var credentials = harness.Get<ProjectStorageCredentialStore>();
+        var smb = new RemoteStorageSettings("smb", "files.lan", Share: "code");
+        var stuck = (await store.InsertProjectAsync(harness.Owner.Id, "Stuck", "main", null, null, null, Token, smb)).Id;
+        var stale = (await store.InsertProjectAsync(harness.Owner.Id, "Stale", "main", null, null, null, Token, smb)).Id;
+        foreach (var id in new[] { stuck, stale })
+            await credentials.UpdateAsync(id, new("replace", "harness", "pw"), Token);
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(Token);
+            await using var age = new NpgsqlCommand(
+                "UPDATE projects SET created_at = created_at - interval '2 hours' WHERE id = ANY(@ids);", connection);
+            age.Parameters.AddWithValue("ids", new[] { stuck, stale });
+            await age.ExecuteNonQueryAsync(Token);
+        }
+        harness.Helper.FailUnmount.Add(stuck);
+
+        var maintenance = harness.Get<CodingMaintenance>();
+        Assert.Equal(1, await maintenance.DiscardStaleCreationsAsync(Token));
+        Assert.NotNull(await store.GetProjectAsync(harness.Owner.Id, stuck, Token));
+        Assert.Null(await store.GetProjectAsync(harness.Owner.Id, stale, Token));
+        Assert.NotNull(await credentials.ReadAsync(stuck, Token));
+        Assert.Null(await credentials.ReadAsync(stale, Token));
+        // The failure repeats on the next pass without throwing.
+        Assert.Equal(0, await maintenance.DiscardStaleCreationsAsync(Token));
+
+        var orphan = Guid.NewGuid();
+        await credentials.UpdateAsync(orphan, new("replace", "harness", "pw"), Token);
+        Assert.Equal(1, await harness.Get<CodingService>().RemoveOrphanedStorageCredentialsAsync(Token));
+        Assert.Null(await credentials.ReadAsync(orphan, Token));
+        Assert.NotNull(await credentials.ReadAsync(stuck, Token));
+        Assert.Equal(0, await harness.Get<CodingService>().RemoveOrphanedStorageCredentialsAsync(Token));
+
+        harness.Helper.FailUnmount.Clear();
+        Assert.Equal(1, await maintenance.DiscardStaleCreationsAsync(Token));
+        Assert.Null(await credentials.ReadAsync(stuck, Token));
     }
 
     [PostgreSqlFact]
