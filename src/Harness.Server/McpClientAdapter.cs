@@ -64,8 +64,8 @@ internal sealed record McpOAuthOptions(Uri RedirectUri, McpOAuthClient? Client, 
     Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> Authorize,
     Func<IReadOnlyCollection<string>?, IEnumerable<string>?> SelectScopes);
 
-/// <param name="AuthorizationServer">The issuer the SDK selected (its metadata issuer must equal it).</param>
-internal sealed record McpAuthorizationRequest(Uri AuthorizationUrl, Uri RedirectUri, string? AuthorizationServer);
+/// <summary>The SDK's browser step: the authorization URL and the redirect it registered.</summary>
+internal sealed record McpAuthorizationRequest(Uri AuthorizationUrl, Uri RedirectUri);
 
 /// <summary>The authorization response's parameters; the SDK checks state and iss before redeeming the code.</summary>
 internal sealed record McpAuthorizationResponse(string Code, string State, string? Issuer)
@@ -207,33 +207,23 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
         };
     }
 
-    // The SDK selects the first authorization server the resource lists and requires that server's
-    // metadata issuer to equal it exactly; Harness records the choice as the flow's expected issuer.
-    private static ClientOAuthOptions OAuthOptions(McpOAuthOptions oauth)
+    // The SDK's default selector takes the first authorization server the resource lists and
+    // requires that server's metadata issuer to equal it exactly.
+    private static ClientOAuthOptions OAuthOptions(McpOAuthOptions oauth) => new()
     {
-        string? selected = null;
-        return new ClientOAuthOptions
+        RedirectUri = oauth.RedirectUri,
+        ClientId = oauth.Client?.ClientId,
+        ClientSecret = oauth.Client?.ClientSecret,
+        ClientMetadataDocumentUri = oauth.ClientMetadataUrl,
+        DynamicClientRegistration = new DynamicClientRegistrationOptions { ClientName = "Harness" },
+        TokenCache = new TokenCacheBridge(oauth.Tokens),
+        ScopeSelector = scopes => oauth.SelectScopes(scopes),
+        AuthorizationCallbackHandler = async (context, token) =>
         {
-            RedirectUri = oauth.RedirectUri,
-            ClientId = oauth.Client?.ClientId,
-            ClientSecret = oauth.Client?.ClientSecret,
-            ClientMetadataDocumentUri = oauth.ClientMetadataUrl,
-            DynamicClientRegistration = new DynamicClientRegistrationOptions { ClientName = "Harness" },
-            TokenCache = new TokenCacheBridge(oauth.Tokens),
-            ScopeSelector = scopes => oauth.SelectScopes(scopes),
-            AuthServerSelector = servers =>
-            {
-                var server = servers.Count > 0 ? servers[0] : null;
-                selected = server?.OriginalString;
-                return server;
-            },
-            AuthorizationCallbackHandler = async (context, token) =>
-            {
-                var response = await oauth.Authorize(new(context.AuthorizationUri, context.RedirectUri, selected), token);
-                return new AuthorizationResult { Code = response.Code, State = response.State, Iss = response.Issuer };
-            }
-        };
-    }
+            var response = await oauth.Authorize(new(context.AuthorizationUri, context.RedirectUri), token);
+            return new AuthorizationResult { Code = response.Code, State = response.State, Iss = response.Issuer };
+        }
+    };
 
     // Elicitation (form and URL) is the only client capability: sampling, roots and logging are
     // never offered.

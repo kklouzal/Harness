@@ -66,23 +66,23 @@ internal static class McpSchema
             FOREIGN KEY (server_id, owner_user_id) REFERENCES mcp_servers(id, owner_user_id) ON DELETE CASCADE
         );
 
-        -- One browser sign-in (docs/mcp.md#oauth): the SHA-256 of its state, the issuer the SDK
-        -- selected and the resource it requested, at most ten minutes, used once (consumed_at). The
-        -- PKCE verifier stays in the SDK's memory, so a flow outlives neither its process nor expiry.
+        -- One browser sign-in (docs/mcp.md#oauth): the SHA-256 of its state, at most ten minutes,
+        -- used once (consumed_at). The PKCE verifier stays in the SDK's memory, so a flow outlives
+        -- neither its process nor expiry. The SDK itself checks the issuer and sends the resource
+        -- and callback, so the flow does not record them; the columns that once did are dropped.
         CREATE TABLE IF NOT EXISTS mcp_oauth_flows (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL,
             server_id uuid NOT NULL,
             state_sha256 text NOT NULL UNIQUE CHECK (state_sha256 ~ '^[0-9a-f]{64}$'),
-            expected_issuer text CHECK (expected_issuer IS NULL OR char_length(expected_issuer) BETWEEN 1 AND 2048),
-            resource text CHECK (resource IS NULL OR char_length(resource) BETWEEN 1 AND 2048),
-            redirect_uri text NOT NULL CHECK (char_length(redirect_uri) BETWEEN 8 AND 2048),
             created_at timestamptz NOT NULL,
             expires_at timestamptz NOT NULL,
             consumed_at timestamptz,
             CHECK (expires_at > created_at AND expires_at <= created_at + interval '10 minutes'),
             FOREIGN KEY (server_id, owner_user_id) REFERENCES mcp_servers(id, owner_user_id) ON DELETE CASCADE
         );
+        ALTER TABLE mcp_oauth_flows DROP COLUMN IF EXISTS expected_issuer, DROP COLUMN IF EXISTS resource,
+            DROP COLUMN IF EXISTS redirect_uri;
         CREATE INDEX IF NOT EXISTS mcp_oauth_flows_server_idx ON mcp_oauth_flows(server_id);
 
         -- A server's request for user input during one tool call (docs/mcp.md#elicitation): form
