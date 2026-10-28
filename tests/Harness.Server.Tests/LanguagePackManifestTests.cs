@@ -25,8 +25,38 @@ public sealed class LanguagePackManifestTests
             ["command"] = "${tool:node}",
             ["args"] = new JsonArray("${component:server}/fake-lsp-server.mjs"),
             ["memory_limit_mib"] = 128,
-            ["startup_timeout_seconds"] = 5
+            ["startup_timeout_seconds"] = 5,
+            ["when_files"] = new JsonArray("fake.lint.*")
         });
+        manifest["language_server"]!["idle_timeout_minutes"] = 90;
+        manifest["project_checks"] = new JsonArray(
+            new JsonObject
+            {
+                ["id"] = "lint",
+                ["name"] = "Fake lint",
+                ["command"] = "${component:server}/bin/lint",
+                ["args"] = new JsonArray("--cache", "${scratch}/cache", "${files}"),
+                ["file_args"] = new JsonArray("--changed", "${files}"),
+                ["environment"] = new JsonObject { ["FAKE_CACHE"] = "${scratch}/c", ["FAKE_ROOT"] = "${root}" },
+                ["output"] = "gcc",
+                ["timeout_seconds"] = 60,
+                ["scope"] = "files",
+                ["files"] = new JsonArray("*.fake", "Fakefile"),
+                ["when_files"] = new JsonArray("fake.toml", ".fakerc*"),
+                ["requires_paths"] = new JsonArray("node_modules/fake/bin.js"),
+                ["config_files"] = new JsonArray(".fake-lint"),
+                ["default_args"] = new JsonArray("--rules=default")
+            },
+            new JsonObject
+            {
+                ["id"] = "build",
+                ["name"] = "Fake build",
+                ["command"] = "${tool:node}",
+                ["args"] = new JsonArray("${root}/build.js"),
+                ["output"] = "cargo-json",
+                ["timeout_seconds"] = 600,
+                ["scope"] = "project"
+            });
         return manifest;
     }
 
@@ -43,7 +73,24 @@ public sealed class LanguagePackManifestTests
         Assert.Equal("/r/a.fake", manifest.Expand("${root}/a.fake", "/p", "/r"));
         Assert.Equal(LanguagePackFormatterMode.Stdin, manifest.Formatter!.Mode);
         Assert.Equal("fake-lint", Assert.Single(manifest.Linters).Id);
+        Assert.Equal(["fake.lint.*"], manifest.Linters[0].WhenFiles);
+        Assert.Equal((90, (int?)null), (manifest.LanguageServer.IdleTimeoutMinutes, manifest.Linters[0].IdleTimeoutMinutes));
         Assert.Equal(64, manifest.Sha256.Length);
+        var lint = manifest.ProjectChecks[0];
+        Assert.Equal((LanguagePackCheckScope.Files, "gcc", 60), (lint.Scope, lint.Output, lint.TimeoutSeconds));
+        Assert.Equal(["--changed", "${files}"], lint.FileArgs);
+        Assert.Equal(["fake.toml", ".fakerc*"], lint.WhenFiles);
+        Assert.Equal(["node_modules/fake/bin.js"], lint.RequiresPaths);
+        Assert.Equal([".fake-lint"], lint.ConfigFiles);
+        Assert.Equal(["--rules=default"], lint.DefaultArgs);
+        Assert.True(lint.MatchesFile("Fakefile") && lint.MatchesFile("a.fake") && !lint.MatchesFile("a.txt"));
+        Assert.Equal("/s/cache", manifest.Expand(lint.Args[1], "/p", "/r", scratch: "/s"));
+        var build = manifest.ProjectChecks[1];
+        Assert.Equal(LanguagePackCheckScope.Project, build.Scope);
+        Assert.Null(build.FileArgs);
+        Assert.Equal(["*.fake"], build.FilePatterns);
+        Assert.True(LanguageProjectCheckRunner.MarkerMatches(".fakerc*", ".fakerc.json"));
+        Assert.False(LanguageProjectCheckRunner.MarkerMatches("fake.toml", "fake.tomlx"));
     }
 
     public static IEnumerable<object[]> Invalid()
@@ -74,12 +121,35 @@ public sealed class LanguagePackManifestTests
             ("path pattern", m => m["files"]![0]!["pattern"] = "src/*.fake", "$.files[0].pattern"),
             ("toolchain outside component", m => m["toolchain"] = new JsonObject { ["path"] = new JsonArray("/usr/bin") }, "$.toolchain.path[0]"),
             ("relative requirement", m => m["requires"]![0]!["path"] = "node", "$.requires[0].path"),
-            ("negated ignore", m => m["default_ignores"] = new JsonArray("!keep"), "$.default_ignores[0]")
+            ("negated ignore", m => m["default_ignores"] = new JsonArray("!keep"), "$.default_ignores[0]"),
+            ("linter idle grace", m => m["linters"]![0]!["idle_timeout_minutes"] = 5, "$.linters[0].idle_timeout_minutes"),
+            ("server markers", m => m["language_server"]!["when_files"] = new JsonArray("x"), "$.language_server.when_files"),
+            ("idle grace range", m => m["language_server"]!["idle_timeout_minutes"] = 0, "$.language_server.idle_timeout_minutes"),
+            ("marker path", m => m["linters"]![0]!["when_files"] = new JsonArray("src/x"), "$.linters[0].when_files[0]"),
+            ("scratch in server", m => m["language_server"]!["args"] = new JsonArray("${scratch}/x"), "$.language_server.args[0]"),
+            ("files in server", m => m["language_server"]!["args"] = new JsonArray("${files}"), "$.language_server.args[0]"),
+            ("unknown parser", m => Check(m)["output"] = "sarif", "$.project_checks[0].output"),
+            ("unknown scope", m => Check(m)["scope"] = "package", "$.project_checks[0].scope"),
+            ("check timeout", m => Check(m)["timeout_seconds"] = 601, "$.project_checks[0].timeout_seconds"),
+            ("partial files argument", m => Check(m)["args"] = new JsonArray("--files=${files}"), "$.project_checks[0].args[0]"),
+            ("files in project scope", m => Check(m, 1)["args"] = new JsonArray("${files}"), "$.project_checks[1].args[0]"),
+            ("file args in project scope", m => Check(m, 1)["file_args"] = new JsonArray("${files}"), "$.project_checks[1].file_args"),
+            ("files check without list", m => Check(m)["file_args"] = new JsonArray("--changed"), "$.project_checks[0].file_args"),
+            ("files in default args", m => Check(m)["default_args"] = new JsonArray("${files}"), "$.project_checks[0].default_args[0]"),
+            ("defaults without config", m => Check(m).Remove("config_files"), "$.project_checks[0].config_files"),
+            ("file placeholder in check", m => Check(m, 1)["args"] = new JsonArray("${file}"), "$.project_checks[1].args[0]"),
+            ("traversing required path", m => Check(m)["requires_paths"] = new JsonArray("../x"), "$.project_checks[0].requires_paths[0]"),
+            ("duplicate check id", m => Check(m, 1)["id"] = "lint", "$.project_checks"),
+            ("three checks", m => m["project_checks"]!.AsArray().Add(Check(m, 1).DeepClone()), "$.project_checks"),
+            ("unknown check property", m => Check(m)["parallel"] = true, "$.project_checks[0].parallel"),
+            ("bad check pattern", m => Check(m)["files"] = new JsonArray("src/*.fake"), "$.project_checks[0].files[0]")
         ];
         return cases.Select(item => new object[] { item.Name, item.Mutate, item.Path });
     }
 
     private static JsonObject Component(JsonObject manifest) => manifest["components"]![0]!.AsObject();
+
+    private static JsonObject Check(JsonObject manifest, int index = 0) => manifest["project_checks"]![index]!.AsObject();
 
     [Theory]
     [MemberData(nameof(Invalid))]
@@ -105,7 +175,7 @@ public sealed class LanguagePackManifestTests
     public void ShippedPacksAreValidPinnedAndMutuallyCompatible()
     {
         var catalog = LanguagePackCatalog.LoadShipped();
-        Assert.Equal(["c-cpp", "csharp", "python", "typescript"], catalog.Packs.Select(pack => pack.Manifest.Id));
+        Assert.Equal(["bash", "c-cpp", "csharp", "go", "json", "python", "rust", "typescript", "yaml"], catalog.Packs.Select(pack => pack.Manifest.Id));
         foreach (var (manifest, bytes) in catalog.Packs)
         {
             Assert.Equal(manifest.Sha256, LanguagePackManifest.Parse(bytes).Sha256);

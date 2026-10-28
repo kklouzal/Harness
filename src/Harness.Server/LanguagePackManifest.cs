@@ -224,7 +224,7 @@ internal sealed partial record LanguagePackManifest(
         private LanguagePackProjectCheck ProjectCheck(JsonElement element, string path, IReadOnlyList<LanguagePackFilePattern> packFiles)
         {
             var check = Object(element, path, ["id", "name", "command", "args", "file_args", "environment", "output",
-                "timeout_seconds", "when_files", "scope", "files", "requires_paths"],
+                "timeout_seconds", "when_files", "scope", "files", "requires_paths", "config_files", "default_args"],
                 ["id", "name", "command", "output", "timeout_seconds", "scope"]);
             var id = Identifier(check, path, "id");
             var name = Text(check, path, "name", 64);
@@ -278,8 +278,19 @@ internal sealed partial record LanguagePackManifest(
                     return value;
                 }).ToArray()
                 : [];
+            var configFiles = Optional(check, "config_files") is { } configElement
+                ? WhenFiles(configElement, path + ".config_files")
+                : [];
+            var defaults = CheckArguments(check, path, "default_args", LanguagePackCheckScope.Project);
+            if (defaults.Length > 0 != configFiles.Length > 0)
+                throw new LanguagePackManifestException(path + (configFiles.Length > 0 ? ".default_args" : ".config_files"),
+                    "config_files and default_args are declared together");
             return new LanguagePackProjectCheck(id, name, command, args, fileArgs, environment, output, timeout, markers, scope,
-                patterns.Select(pattern => pattern.Pattern).ToArray(), required);
+                patterns.Select(pattern => pattern.Pattern).ToArray(), required)
+            {
+                ConfigFiles = configFiles,
+                DefaultArgs = defaults
+            };
         }
 
         private string[] CheckArguments(Dictionary<string, JsonElement> owner, string path, string name, LanguagePackCheckScope scope) =>
@@ -693,13 +704,18 @@ internal enum LanguagePackCheckScope { Project, Files }
 /// run (<see cref="FileArgs"/>, default <see cref="Args"/>). <see cref="Output"/> names the parser
 /// (<see cref="LanguagePackCheckOutputs"/>). <see cref="WhenFiles"/> are root marker names, any of
 /// which must exist; <see cref="RequiresPaths"/> must all exist (for example the project's own
-/// installed linter).
+/// installed linter). <see cref="DefaultArgs"/> follow the command only when none of
+/// <see cref="ConfigFiles"/> exists at the root: the pack's defaults for projects without their
+/// own configuration, never added to a project's configuration.
 /// </summary>
 internal sealed record LanguagePackProjectCheck(
     string Id, string Name, string Command, IReadOnlyList<string> Args, IReadOnlyList<string>? FileArgs,
     IReadOnlyDictionary<string, string> Environment, string Output, int TimeoutSeconds, IReadOnlyList<string> WhenFiles,
     LanguagePackCheckScope Scope, IReadOnlyList<string> FilePatterns, IReadOnlyList<string> RequiresPaths)
 {
+    internal IReadOnlyList<string> ConfigFiles { get; init; } = [];
+    internal IReadOnlyList<string> DefaultArgs { get; init; } = [];
+
     internal bool MatchesFile(string fileName) =>
         FilePatterns.Any(pattern => new LanguagePackFilePattern(pattern, "").Matches(fileName));
 }

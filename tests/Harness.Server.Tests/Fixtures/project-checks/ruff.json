@@ -1,0 +1,75 @@
+[
+  {
+    "cell": null,
+    "code": "F401",
+    "end_location": {
+      "column": 10,
+      "row": 1
+    },
+    "filename": "/tmp/pcfx/py/app.py",
+    "fix": {
+      "applicability": "safe",
+      "edits": [
+        {
+          "content": "",
+          "end_location": {
+            "column": 1,
+            "row": 2
+          },
+          "location": {
+            "column": 1,
+            "row": 1
+          }
+        }
+      ],
+      "message": "Remove unused import: `os`"
+    },
+    "location": {
+      "column": 8,
+      "row": 1
+    },
+    "message": "`os` imported but unused",
+    "name": "unused-import",
+    "noqa_row": 1,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/unused-import"
+  },
+  {
+    "cell": null,
+    "code": "F821",
+    "end_location": {
+      "column": 36,
+      "row": 6
+    },
+    "filename": "/tmp/pcfx/py/app.py",
+    "fix": null,
+    "location": {
+      "column": 24,
+      "row": 6
+    },
+    "message": "Undefined name `missing_name`",
+    "name": "undefined-name",
+    "noqa_row": 6,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/undefined-name"
+  },
+  {
+    "cell": null,
+    "code": "E722",
+    "end_location": {
+      "column": 11,
+      "row": 7
+    },
+    "filename": "/tmp/pcfx/py/app.py",
+    "fix": null,
+    "location": {
+      "column": 5,
+      "row": 7
+    },
+    "message": "Do not use bare `except`",
+    "name": "bare-except",
+    "noqa_row": 7,
+    "severity": "error",
+    "url": "https://docs.astral.sh/ruff/rules/bare-except"
+  }
+]

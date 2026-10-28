@@ -101,7 +101,7 @@ public sealed class LanguagePackEndToEndTests
             }
             var (packs, problems) = installer.Files.ReadInstalled();
             Assert.Empty(problems);
-            Assert.Equal(["c-cpp", "csharp", "python", "typescript"], packs.Select(pack => pack.Id).Order());
+            Assert.Equal(["bash", "c-cpp", "csharp", "go", "json", "python", "rust", "typescript", "yaml"], packs.Select(pack => pack.Id).Order());
             foreach (var pack in packs)
                 foreach (var component in pack.Manifest.Components)
                     foreach (var executable in component.Executables)

@@ -140,7 +140,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 scopedPaths = relevant.Where(path => check.MatchesFile(Path.GetFileName(path))).ToArray();
                 files = scopedPaths.Where(path => IsRegularFile(root.Worktree, path)).ToArray();
                 // Only markers (configuration) changed: re-check every file.
-                if (scopedPaths.Count == 0) scopedPaths = null;
+                if (scopedPaths.Count == 0) (scopedPaths, files) = (null, null);
                 else if (files.Count == 0)
                     return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, null) with
                     {
@@ -177,6 +177,8 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             var arguments = scopedPaths is not null ? check.FileArgs ?? check.Args : check.Args;
             var argv = new List<string> { NiceExecutable, "-n", NiceLevel.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 pack.Manifest.Expand(check.Command, pack.Directory, root.Worktree, scratch: scratch) };
+            if (!rootNames.Any(name => check.ConfigFiles.Any(marker => MarkerMatches(marker, name))))
+                argv.AddRange(check.DefaultArgs.Select(argument => pack.Manifest.Expand(argument, pack.Directory, root.Worktree, scratch: scratch)));
             foreach (var argument in arguments)
             {
                 if (argument == LanguagePackManifest.FilesPlaceholder) argv.AddRange(files!.Select(file => "./" + file));

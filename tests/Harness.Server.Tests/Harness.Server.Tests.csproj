@@ -23,6 +23,8 @@
     <Content Include="Fixtures/gemma4-google-4d7ae498.jinja" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/fake-lsp-server.mjs" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/fake-formatter.mjs" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Fixtures/fake-check.mjs" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Fixtures/project-checks/*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 
   <ItemGroup>

@@ -1,0 +1,73 @@
+{
+  "schema": "harness.language-pack/1",
+  "id": "go",
+  "version": "2026.10.28",
+  "language": "Go",
+  "summary": "gopls 0.24.0 diagnostics and navigation (built into the image), gofmt formatting, go vet and staticcheck 2026.2.2 project checks.",
+  "files": [
+    { "pattern": "*.go", "language_id": "go" },
+    { "pattern": "go.mod", "language_id": "go.mod" },
+    { "pattern": "go.work", "language_id": "go.work" }
+  ],
+  "requires": [
+    { "name": "go", "path": "/opt/go/bin/go" },
+    { "name": "gofmt", "path": "/opt/go/bin/gofmt" },
+    { "name": "gopls", "path": "/opt/harness-go-tools/bin/gopls" }
+  ],
+  "components": [
+    {
+      "id": "staticcheck",
+      "name": "staticcheck",
+      "version": "2026.2.2",
+      "licence": "MIT",
+      "licence_url": "https://github.com/dominikh/go-tools/blob/master/LICENSE",
+      "artifact": {
+        "url": "https://github.com/dominikh/go-tools/releases/download/2026.2.2/staticcheck_linux_amd64.tar.gz",
+        "bytes": 9440403,
+        "sha256": "14c081e0f0d05b5a4d4c53fd3d357d4a5af9d20501465fefc9024ee828d3aa5c",
+        "archive": "tar.gz",
+        "strip_prefix": "staticcheck/",
+        "max_unpacked_bytes": 32000000,
+        "max_entries": 16
+      },
+      "executables": ["staticcheck"]
+    }
+  ],
+  "language_server": {
+    "id": "gopls",
+    "command": "${tool:gopls}",
+    "args": ["serve"],
+    "environment": { "GOTOOLCHAIN": "local", "GOTELEMETRY": "off" },
+    "memory_limit_mib": 1024,
+    "startup_timeout_seconds": 30,
+    "idle_timeout_minutes": 90
+  },
+  "formatter": { "id": "gofmt", "command": "${tool:gofmt}", "mode": "stdin", "timeout_seconds": 10 },
+  "toolchain": { "path": ["${component:staticcheck}"] },
+  "default_ignores": ["vendor/"],
+  "notes": "gopls uses go 1.27.3 from the execution image; download the module's dependencies first (go mod download with exec) so imports resolve. staticcheck is on PATH. The go vet and staticcheck project checks run offline against the module cache under .home/go/pkg/mod, with their build caches kept outside the worktree between runs; staticcheck reports every finding as a warning except packages that do not compile.",
+  "project_checks": [
+    {
+      "id": "vet",
+      "name": "go vet",
+      "command": "${tool:go}",
+      "args": ["vet", "-json", "./..."],
+      "environment": { "GOCACHE": "${scratch}/go-build", "GOMODCACHE": "${root}/.home/go/pkg/mod", "GOTELEMETRY": "off" },
+      "output": "go-vet-json",
+      "timeout_seconds": 300,
+      "scope": "project",
+      "when_files": ["go.mod"]
+    },
+    {
+      "id": "staticcheck",
+      "name": "staticcheck",
+      "command": "${component:staticcheck}/staticcheck",
+      "args": ["-f", "json", "./..."],
+      "environment": { "GOCACHE": "${scratch}/go-build", "GOMODCACHE": "${root}/.home/go/pkg/mod", "GOTELEMETRY": "off" },
+      "output": "staticcheck-json",
+      "timeout_seconds": 300,
+      "scope": "project",
+      "when_files": ["go.mod"]
+    }
+  ]
+}

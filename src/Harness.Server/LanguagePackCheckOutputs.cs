@@ -342,6 +342,20 @@ internal static partial class LanguagePackCheckOutputs
             if (reported == "ignored") continue;
             var severity = code == "compile" ? "error" : reported == "info" ? "info" : "warning";
             var location = Child(item, "location");
+            // A package that does not type-check is one "compile" finding without a location whose
+            // message carries the compiler's "# package" header and "file:line:col: message" lines.
+            if (code == "compile" && string.IsNullOrEmpty(Text(location, "file")))
+            {
+                foreach (var compilerLine in (Text(item, "message") ?? "").Split('\n'))
+                {
+                    var error = GoErrorLine().Match(compilerLine);
+                    if (error.Success)
+                        context.Add(error.Groups["path"].Value, Integer(error.Groups["line"].Value),
+                            error.Groups["column"].Success ? Integer(error.Groups["column"].Value) : 1, "error",
+                            error.Groups["message"].Value, "staticcheck", code);
+                }
+                continue;
+            }
             context.Add(Text(location, "file"), Number(location, "line"), Number(location, "column"), severity, Text(item, "message"),
                 "staticcheck", code);
         }

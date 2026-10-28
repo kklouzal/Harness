@@ -1,0 +1,18 @@
+main.c:7:12: warning: Dereference of null pointer (loaded from variable 'pointer') [clang-analyzer-core.NullDereference]
+    7 |     return *pointer;
+      |            ^
+main.c:10:25: note: Calling 'value'
+   10 | int main(void) { return value(0) / 2; }
+      |                         ^~~~~~~~
+main.c:4:5: note: 'pointer' initialized to a null pointer value
+    4 |     int *pointer = NULL;
+      |     ^~~~~~~~~~~~
+main.c:5:9: note: 'flag' is 0
+    5 |     if (flag)
+      |         ^~~~
+main.c:5:5: note: Taking false branch
+    5 |     if (flag)
+      |     ^
+main.c:7:12: note: Dereference of null pointer (loaded from variable 'pointer')
+    7 |     return *pointer;
+      |            ^~~~~~~~
