@@ -270,7 +270,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             async Task<JsonObject> ToolAsync(string json)
             {
                 Assert.True(LanguageTools.TryParseDiagnosticsArguments(json, out var arguments, out var error), error);
-                var (content, success) = await diagnostics.Service.ToolAsync(root, arguments!, token);
+                var (content, success) = await diagnostics.Service.ToolAsync(root, rig.Worktree, arguments!, token);
                 var result = JsonNode.Parse(content)!.AsObject();
                 Assert.Equal(success, result["status"]!.GetValue<string>() == "ok");
                 return result;
@@ -306,6 +306,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                 .Select(item => item!["message"]!.GetValue<string>()));
             var directory = await ToolAsync("{\"scope\":\"project\",\"path\":\"./src/\"}");
             Assert.Equal(["src/a.rs", "src/b/c.rs"], directory["files"]!.AsArray().Select(file => file!["path"]!.GetValue<string>()));
+            var absolute = await ToolAsync($"{{\"scope\":\"project\",\"path\":{JsonSerializer.Serialize(Path.Combine(rig.Worktree, "src"))}}}");
+            Assert.Equal(2, absolute["files"]!.AsArray().Count);
+            Assert.Contains("workspace-relative path 'src'", absolute["path_note"]!.GetValue<string>());
             var file = await ToolAsync("{\"scope\":\"project\",\"path\":\"src/b\"}");
             Assert.Equal(["src/b/c.rs"], file["files"]!.AsArray().Select(entry => entry!["path"]!.GetValue<string>()));
             Assert.Empty((await ToolAsync("{\"scope\":\"project\",\"path\":\"src/a\"}"))["files"]!.AsArray()); // a prefix is not a directory
@@ -336,7 +339,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             // Agent roots have no project scope.
             Assert.True(LanguageTools.TryParseDiagnosticsArguments("{\"scope\":\"project\"}", out var arguments, out _));
-            var (agentContent, agentSuccess) = await diagnostics.Service.ToolAsync(ExecRootDescriptor.Agent(fixture.AgentId), arguments!, token);
+            var (agentContent, agentSuccess) = await diagnostics.Service.ToolAsync(ExecRootDescriptor.Agent(fixture.AgentId), rig.Worktree, arguments!, token);
             Assert.False(agentSuccess);
             Assert.Contains("coding conversations only", agentContent);
         }

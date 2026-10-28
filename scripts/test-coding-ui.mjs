@@ -1,7 +1,7 @@
 // Coding mode of the Chat page in isolated Chromium: the real App (vite dev server, StrictMode)
 // against a stateful localhost-only HTTP/EventSource fixture of the coding API (projects,
 // conversations, coding state, mode, checkpoints, diffs, rewinds, files, storage, upstream and
-// pull requests). Never contacts a live service; every external request fails the run.
+// pull requests, project problems). Never contacts a live service; every external request fails the run.
 // Run: npm --prefix web run test:coding. HARNESS_CODING_SCREENSHOTS=<dir> also saves key states.
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
@@ -100,6 +100,8 @@ function fixture() {
     shares: {},
     /** Conversation -> its snapshot's subagent list (addSubagents); every child, and each tool row's linked children. */
     subagents: {}, allSubagents: {}, subagentLinks: {},
+    /** Conversation -> its cached project problems (GET .../project-diagnostics): applies, activity, analysis, checks and flat items. */
+    problems: {},
   }
 }
 
@@ -112,6 +114,49 @@ function addRemoteProject(state) {
   state.checkpoints[c4] = [checkpoint(2, 'turn', runA, 'Coder: Cache the toolchain', 20), checkpoint(1, 'base', null, null, 1, 0, 0, 0)]
   state.shares[p4] = { state: 'offline', reason: 'The share did not answer a probe within 5 s.', checkedAt: stamp(30), credential: null }
   state.slowFirstStorageRead = new Set([p4])
+}
+// Project problems of the fixture: a stale analysis (one check timed out with older results) whose 203 problems span two pages.
+const problemItem = (n, path, severity, line, column, message, extra = {}) => ({ path, id: String(n), severity, line, column, message,
+  source: 'ruff', code: 'F821', pack: 'python', check: 'ruff', ...extra })
+const problemCheck = (check, overrides = {}) => ({ pack: 'python', check, status: 'ok', message: null, attemptedAt: stamp(29), durationMs: 640,
+  analyzedAt: stamp(29), current: true, coverage: 'root', analyzedFiles: 41, truncated: false,
+  totals: { error: 0, warning: 0, information: 0, hint: 0 }, ...overrides })
+function addProblems(state) {
+  state.problems[c1] = { applies: true, activity: 'idle',
+    analysis: { state: 'stale', commit: sha('c'), uncommittedChanges: true, analyzedAt: stamp(29), filesChangedSince: false, revision: 4, files: 3,
+      totals: { error: 2, warning: 200, information: 0, hint: 1 } },
+    checks: [problemCheck('language-server', { coverage: 'open_files', analyzedFiles: 2, totals: { error: 0, warning: 0, information: 0, hint: 1 } }),
+      problemCheck('mypy', { status: 'timeout', message: 'mypy did not finish within 120 s; its earlier results are kept.', durationMs: 120_000,
+        analyzedAt: stamp(20), current: false }),
+      problemCheck('ruff', { totals: { error: 2, warning: 200, information: 0, hint: 0 } })],
+    items: [problemItem(1, 'src/app.py', 'error', 3, 7, 'Undefined name `parse`.'),
+      problemItem(2, 'src/app.py', 'error', 9, 0, 'Missing return statement.', { source: null, code: null }),
+      ...Array.from({ length: 200 }, (_, i) => problemItem(10 + i, 'src/big.py', 'warning', i + 1, 101, `Line too long (${120 + i} > 100 characters).`,
+        { code: 'E501' })),
+      problemItem(300, 'tests/test_app.py', 'hint', 0, 0, 'Unused import `os`.', { source: null, code: null, check: 'language-server' })] }
+}
+/** GET .../project-diagnostics: the server's paging (path order, severity ceiling, revision-bound cursor). */
+function problemsPage(state, conversationId, url) {
+  const view = state.problems[conversationId] ?? { applies: false, activity: 'idle', analysis: null, checks: [], items: [] }
+  if (!view.applies || !view.analysis) return { status: 200, json: { applies: view.applies, activity: view.activity, analysis: null, checks: [], files: [], nextCursor: null } }
+  const limit = Number(url.searchParams.get('limit') ?? 200), cursor = url.searchParams.get('cursor')
+  const ceiling = { error: 0, warning: 1, all: 3 }[url.searchParams.get('severity') ?? 'all']
+  let start = 0
+  if (cursor !== null) {
+    const [revision, index] = Buffer.from(cursor, 'base64url').toString('utf8').split(':').map(Number)
+    if (revision !== view.analysis.revision)
+      return { status: 400, json: { error: 'The cached results changed since this cursor was issued; call again without cursor.' } }
+    start = index
+  }
+  const rank = { error: 0, warning: 1, information: 2, hint: 3 }
+  const matching = view.items.filter(item => rank[item.severity] <= ceiling)
+  const files = []
+  for (const { path, ...problem } of matching.slice(start, start + limit)) {
+    if (files.at(-1)?.path !== path) files.push({ path, problems: [] })
+    files.at(-1).problems.push(problem)
+  }
+  return { status: 200, json: { applies: true, activity: view.activity, analysis: view.analysis, checks: view.checks, files,
+    nextCursor: start + limit < matching.length ? Buffer.from(`${view.analysis.revision}:${start + limit}`).toString('base64url') : null } }
 }
 const shareOffline = (state, projectId) => state.shares[projectId]?.state === 'offline'
 const offlineRefusal = (state, projectId) => ({ status: 503, json: { code: 'project_storage_offline',
@@ -229,6 +274,7 @@ const codingSection = (state, conversationId) => {
     checkpointCount: items.length, latestCheckpoint: items[0] ?? null, pendingRewind: state.rewinds[conversationId] ?? null,
     buildRequested: mode.mode === 'plan' && state.buildRequests[conversationId] ? { questionId: state.buildRequests[conversationId] } : null,
     terminals: (state.terminals[conversationId] ?? []).map(item => ({ id: item.id, mode: item.mode, createdAt: item.createdAt, cleanupError: null })),
+    projectDiagnosticsRevision: state.problems[conversationId]?.analysis?.revision ?? null,
     diagnostics: entry.projectId === p1 ? [{ id: uuid(71), projectId: p1, conversationId: null, runId: null, kind: 'storage_warning',
       code: 'project_quota', message: 'The project uses 10.4 GiB, above its soft quota of 10.0 GiB. Remove finished conversations or raise the quota.',
       occurrences: 1, createdAt: stamp(4), lastSeenAt: stamp(4) }] : [] }
@@ -504,6 +550,14 @@ async function route(state, request) {
       const request = body()
       if (terminalMatch[2] === 'resize') Object.assign(terminal, { columns: request.columns, rows: request.rows })
       return { status: 204 }
+    }
+    if (tail === 'project-diagnostics' && method === 'GET') return problemsPage(state, id, url)
+    if (tail === 'project-diagnostics/analyze' && method === 'POST') {
+      state.bodies.push({ method, path: p, body: request.postData() })
+      const view = state.problems[id]
+      if (!view?.applies) return json({ error: 'No installed language pack applies to this project.', code: 'no_language_pack' }, 409)
+      if (view.activity === 'idle') view.activity = 'queued'
+      return json({ activity: view.activity }, 202)
     }
     if (tail === 'checkpoints') return json({ checkpoints: state.checkpoints[id] ?? [], more: false })
     if (/^checkpoints\/[^/]+\/diff$/.test(tail)) {
@@ -1307,6 +1361,145 @@ try {
     await context.close()
   }
 
+  // 4b. Problems: cached project-wide diagnostics, freshness, checks, grouping, filter, paging, re-run polling and empty states.
+  {
+    const { context, page, state, emitState, shot } = await open({ navigation: coding, setup: addProblems })
+    const inspector = page.locator('.coding-inspector')
+    const pane = inspector.locator('.problems-pane')
+    await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+    await emitState(c1, agentA)
+    const reads = () => state.requests.filter(r => r.method === 'GET' && r.path === `/api/conversations/${c1}/project-diagnostics`)
+    const groups = () => pane.locator('.problem-file-path').evaluateAll(items => items.map(item =>
+      [item.getAttribute('title'), Number(item.querySelector('.coding-tab-count').textContent)]))
+    const waitFor = async (predicate, message, timeout = 10_000) => {
+      for (const until = Date.now() + timeout; Date.now() < until; await page.waitForTimeout(50)) if (predicate()) return
+      assert.fail(message)
+    }
+    await check('Problems is read only when shown', async () => {
+      await inspector.getByRole('tab', { name: /^Changes/ }).waitFor()
+      await inspector.getByText('3 files changed').waitFor()
+      assert.equal(reads().length, 0, 'no read before the pane is shown')
+    })
+    await check('Problems: freshness, totals, checks and problems grouped by file', async () => {
+      await inspector.getByRole('tab', { name: /^Problems/ }).click()
+      const freshness = pane.locator('.problems-freshness')
+      await freshness.getByText('Stale — 1 check is not current').waitFor()
+      assert.match(await freshness.textContent(), /^Analysed cccccccccc with uncommitted changes .+ ago \(10\/26\/2026, .+\)Stale — 1 check is not current$/)
+      assert.equal(await freshness.locator('time').getAttribute('datetime'), stamp(29))
+      assert.equal(await pane.locator('.diff-summary').textContent(), '2 errors · 200 warnings · 1 hintin 3 files')
+      assert.equal(reads()[0].search, '?severity=all&limit=200')
+      // A check needing attention opens the list: status, message for non-OK and what the results cover.
+      const checksList = pane.locator('.problems-checks')
+      assert.equal(await checksList.getAttribute('open'), '')
+      assert.equal(await checksList.locator('summary').textContent(), '3 checks · 1 needs attention')
+      assert.deepEqual(await checksList.getByRole('listitem').evaluateAll(items => items.map(item => item.textContent)), [
+        'python · language serversOKopen files only · 2 files',
+        'python · mypyTimed out41 files · older resultsmypy did not finish within 120 s; its earlier results are kept.',
+        'python · ruffOK41 files'])
+      // The first page: both errors of src/app.py and the first 198 warnings of src/big.py.
+      assert.deepEqual(await groups(), [['src/app.py', 2], ['src/big.py', 198]])
+      const app = pane.getByRole('list', { name: 'Problems in src/app.py' }).getByRole('listitem')
+      assert.deepEqual(await app.evaluateAll(items => items.map(item => [...item.children].map(child => child.textContent))), [
+        ['Error', '3:7', 'Undefined name `parse`.', 'ruff F821 · python · ruff'], ['Error', '9', 'Missing return statement.', 'python · ruff']])
+      await shot('desktop-problems')
+    })
+    await check('Load more continues the file split across pages and stops at the last page', async () => {
+      await pane.getByRole('button', { name: 'Load more problems' }).click()
+      await pane.getByRole('list', { name: 'Problems in tests/test_app.py' }).waitFor()
+      assert.deepEqual(await groups(), [['src/app.py', 2], ['src/big.py', 200], ['tests/test_app.py', 1]])
+      const cursor = new URLSearchParams(reads().at(-1).search).get('cursor')
+      assert.equal(Buffer.from(cursor, 'base64url').toString('utf8'), '4:200')
+      assert.equal(await pane.getByRole('button', { name: 'Load more problems' }).count(), 0)
+      const hint = pane.getByRole('list', { name: 'Problems in tests/test_app.py' }).getByRole('listitem')
+      assert.equal(await hint.locator('.problem-position').textContent(), '—No position')
+      assert.equal(await hint.locator('.problem-meta').textContent(), 'python · language servers')
+    })
+    await check('the severity filter reads errors only, then everything again', async () => {
+      await pane.getByRole('group', { name: 'Show' }).getByRole('button', { name: 'Errors', exact: true }).click()
+      await waitFor(() => reads().at(-1).search === '?severity=error&limit=200', 'an errors-only read')
+      await pane.getByRole('list', { name: 'Problems by file' }).waitFor()
+      await page.waitForFunction(() => document.querySelectorAll('.problems-pane .problem-file-path').length === 1)
+      assert.deepEqual(await groups(), [['src/app.py', 2]])
+      assert.equal(await pane.getByRole('button', { name: 'Load more problems' }).count(), 0)
+      await pane.getByRole('group', { name: 'Show' }).getByRole('button', { name: 'All', exact: true }).click()
+      await waitFor(() => reads().at(-1).search === '?severity=all&limit=200', 'a read of every severity')
+      await pane.getByRole('button', { name: 'Load more problems' }).waitFor()
+      assert.deepEqual(await groups(), [['src/app.py', 2], ['src/big.py', 198]])
+    })
+    await check('a further page refused because the results changed restarts from the first page', async () => {
+      // Another analysis was recorded, but its snapshot has not arrived yet: the old cursor is refused (400).
+      state.problems[c1].analysis = { ...state.problems[c1].analysis, revision: 5 }
+      const before = reads().length
+      await pane.getByRole('button', { name: 'Load more problems' }).click()
+      await pane.getByText('The results changed while more were loading; the list starts again from the first page.').waitFor()
+      await waitFor(() => reads().length === before + 2 && !reads().at(-1).search.includes('cursor'), 'the first page read again')
+      await pane.getByRole('button', { name: 'Load more problems' }).waitFor()
+      assert.deepEqual(await groups(), [['src/app.py', 2], ['src/big.py', 198]])
+      assert.equal(await pane.locator('.pane-error').count(), 0)
+    })
+    await check('Re-run queues an analysis; the pane polls at most every 3 s while queued or running, then stops', async () => {
+      const rerun = pane.getByRole('button', { name: 'Re-run' })
+      const before = reads().length
+      await rerun.click()
+      await pane.getByRole('status').filter({ hasText: 'Analysis queued…' }).waitFor()
+      assert.deepEqual(state.bodies.filter(item => item.path.endsWith('/project-diagnostics/analyze')).map(item => [item.method, item.body]), [['POST', null]])
+      assert.equal(await rerun.isDisabled(), true, 'no second request while one is queued')
+      state.problems[c1].activity = 'running'
+      await pane.getByRole('status').filter({ hasText: 'Analysis running…' }).waitFor({ timeout: 8_000 })
+      // The analysis finishes: one error left, every check current.
+      Object.assign(state.problems[c1], { activity: 'idle',
+        analysis: { ...state.problems[c1].analysis, state: 'current', uncommittedChanges: false, analyzedAt: new Date().toISOString(), revision: 6,
+          files: 1, totals: { error: 1, warning: 0, information: 0, hint: 0 } },
+        checks: state.problems[c1].checks.map(item => ({ ...item, status: 'ok', message: null, current: true, analyzedAt: stamp(40) })),
+        items: [problemItem(400, 'src/app.py', 'error', 3, 7, 'Undefined name `parse`.')] })
+      await pane.locator('.problems-freshness').getByText('Current', { exact: true }).waitFor({ timeout: 8_000 })
+      await pane.getByText('just now').waitFor()
+      assert.equal(await pane.locator('.diff-summary').textContent(), '1 errorin 1 file')
+      assert.equal(await pane.locator('.problems-checks summary').textContent(), '3 checks · all OK')
+      assert.equal(await rerun.isDisabled(), false)
+      const polls = reads().slice(before).map(r => r.at)
+      assert.ok(polls.length >= 2, `polled while active (${polls.length})`)
+      const gaps = polls.slice(1).map((at, index) => at - polls[index])
+      assert.ok(gaps.every(gap => gap >= 2_900), `poll gaps ${JSON.stringify(gaps)}`)
+      const settled = reads().length
+      await page.waitForTimeout(3_500)
+      assert.equal(reads().length, settled, 'no polling once the analysis is idle')
+    })
+    await check('a newly recorded analysis in the snapshot reads the pane again', async () => {
+      Object.assign(state.problems[c1], { analysis: { ...state.problems[c1].analysis, revision: 7, files: 1, totals: { error: 0, warning: 1, information: 0, hint: 0 } },
+        items: [problemItem(500, 'src/util/io.py', 'warning', 12, 1, 'Unused variable `buffer`.', { code: 'F841' })] })
+      const before = reads().length
+      await emitState(c1, agentA)
+      await pane.getByRole('list', { name: 'Problems in src/util/io.py' }).waitFor()
+      assert.equal(reads().length, before + 1)
+      assert.deepEqual(await groups(), [['src/util/io.py', 1]])
+    })
+    await check('unsupported, not analysed and clean projects explain themselves', async () => {
+      const refresh = () => pane.getByRole('button', { name: 'Refresh problems' }).click()
+      state.problems[c1] = { applies: false, activity: 'idle', analysis: null, checks: [], items: [] }
+      await refresh()
+      await pane.getByText('No installed language pack applies to this project, so it is not analysed.', { exact: false }).waitFor()
+      await pane.getByText('Settings → Language packs', { exact: false }).waitFor()
+      assert.equal(await pane.getByRole('button', { name: 'Re-run' }).count(), 0)
+      assert.equal(await pane.getByRole('group', { name: 'Show' }).count(), 0)
+      state.problems[c1] = { applies: true, activity: 'idle', analysis: null, checks: [], items: [] }
+      await refresh()
+      await pane.getByText('Not analysed yet — analysis runs after a turn changes files; Re-run starts one now.').waitFor()
+      assert.equal(await pane.getByRole('button', { name: 'Re-run' }).isDisabled(), false)
+      state.problems[c1] = { applies: true, activity: 'idle', checks: [problemCheck('ruff')], items: [],
+        analysis: { state: 'current', commit: sha('d'), uncommittedChanges: false, analyzedAt: stamp(45), filesChangedSince: false, revision: 8, files: 0,
+          totals: { error: 0, warning: 0, information: 0, hint: 0 } } }
+      await refresh()
+      await pane.getByText('No problems found.').waitFor()
+      assert.equal(await pane.locator('.diff-summary').textContent(), 'No problems')
+      assert.match(await pane.locator('.problems-freshness').textContent(), /^Analysed dddddddddd .+Current$/)
+      assert.equal(await pane.locator('.problems-checks').getAttribute('open'), null, 'all checks OK: the list starts closed')
+      await shot('desktop-problems-clean')
+    })
+    await check('problems: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
   // 5. Remote project storage: NFS and SMB creation, settings, credential replacement, offline state and recovery.
   {
     const { context, page, state, shot } = await open()
@@ -1471,6 +1664,9 @@ try {
       assert.equal(await inspector.locator('.pane-error').count(), 0, 'no generic error')
       await inspector.getByRole('tab', { name: /Files/ }).click()
       await inspector.getByText('Files are read from the share.', { exact: false }).waitFor()
+      await inspector.getByRole('tab', { name: /^Problems/ }).click()
+      await inspector.getByText('Problems are read with the project’s language settings on the share.', { exact: false }).waitFor()
+      assert.equal(state.requests.filter(r => r.path.includes('/project-diagnostics')).length, 0, 'Problems waits for the share too')
       await inspector.getByRole('tab', { name: /Checkpoints/ }).click()
       await inspector.getByRole('button', { name: /Turn commit #2/ }).click()
       assert.equal(await inspector.getByRole('button', { name: 'Rewind files only' }).isDisabled(), true)
@@ -1786,7 +1982,7 @@ try {
     await context.close()
   }
   for (const width of [390, 320]) {
-    const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding })
+    const { context, page, state, emitState, shot, overflow } = await open({ viewport: { width, height: 844 }, navigation: coding, setup: addProblems })
     await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
     await emitState(c1, agentA)
     await check(`phone ${width}px: one pane at a time, no horizontal overflow`, async () => {
@@ -1815,6 +2011,10 @@ try {
       await inspector.getByRole('tab', { name: /^Terminal/ }).click()
       await inspector.getByText(/No terminal is open/).waitFor()
       assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await inspector.getByRole('tab', { name: /^Problems/ }).click()
+      await inspector.getByRole('list', { name: 'Problems in src/big.py' }).waitFor()
+      assert.deepEqual(await overflow(), { scroll: 0, wide: [] })
+      await shot(`phone-${width}-problems`)
       await inspector.getByRole('button', { name: 'Back to the conversation' }).click()
       await page.locator('[data-view="chat"] > .workspace-content').waitFor()
       await page.locator('.coding-bar').getByRole('button', { name: 'Settings for Harness web' }).click()

@@ -173,8 +173,8 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
     }
 
     /// <summary>The <c>diagnostics</c> tool with <c>scope: "project"</c>: the cached results, never blocking on an analysis.</summary>
-    internal async Task<(string Content, bool Success)> ToolAsync(ExecRootDescriptor root, LanguageTools.DiagnosticsArguments arguments,
-        CancellationToken cancellationToken)
+    internal async Task<(string Content, bool Success)> ToolAsync(ExecRootDescriptor root, string workspace,
+        LanguageTools.DiagnosticsArguments arguments, CancellationToken cancellationToken)
     {
         if (root.Kind != ExecRootDescriptor.WorktreeKind || root.ConversationId is not { } worktree)
             return Receipt(LanguageStatus.Unsupported, "Project scope is available in coding conversations only; use diagnostics with a path here.");
@@ -183,9 +183,10 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
         if (languageTools.Applicable(await languageTools.SettingsAsync(root, cancellationToken)).Count == 0)
             return Receipt(LanguageStatus.Unavailable, "This project's settings select no installed language pack.");
         string? path = null;
+        string? pathNote = null;
         if (arguments.Path is { } requested)
         {
-            path = requested.Trim().TrimEnd('/');
+            path = WorkspacePathNormalization.Normalize(requested, workspace, out pathNote).TrimEnd('/');
             if (path.StartsWith("./", StringComparison.Ordinal)) path = path[2..];
             if (path is "" or ".") path = null;
             else if (!ProjectDiagnostics.IsRootRelativePath(path))
@@ -247,6 +248,7 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
             });
         result["files"] = files;
         if (page.Next is { } next) result["next_cursor"] = next.Encode();
+        if (pathNote is not null) result["path_note"] = pathNote;
         result["note"] = (stale ? "These results are not current for the files on disk" + (started is null ? "." : "; a new analysis has started, call again later.") + " "
                              : arguments.Refresh ? "The results are current; a refresh re-analyses only when the files or packs changed or a check did not finish. " : "")
                          + "Problems are listed by path and line; a check marked coverage open_files saw only the files its language server had open.";

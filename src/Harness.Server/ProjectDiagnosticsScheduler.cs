@@ -175,7 +175,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         while (!stoppingToken.IsCancellationRequested)
         {
             Guid worktree;
-            Entry entry;
+            Entry? entry;
             bool requested;
             TimeSpan? wait;
             lock (_lock)
@@ -209,7 +209,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
 
     // The earliest due entry that may start now (an urgent one even while its worktree is busy),
     // else how long until the earliest becomes due (null: wait for a signal).
-    private (Guid, Entry, TimeSpan?) Next(DateTimeOffset now)
+    private (Guid, Entry?, TimeSpan?) Next(DateTimeOffset now)
     {
         Entry? best = null;
         var bestKey = Guid.Empty;
@@ -229,7 +229,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
                 bestKey = key;
             }
         }
-        return (bestKey, best!, best is null && earliest is { } due ? due - now : null);
+        return (bestKey, best, best is null && earliest is { } due ? due - now : null);
     }
 
     private async Task RunAsync(Guid worktree, Entry entry, bool requested, CancellationToken stoppingToken)
@@ -260,11 +260,8 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         }
     }
 
-    public override void Dispose()
-    {
-        _signal.Dispose();
-        base.Dispose();
-    }
+    // _signal is never disposed: runs settling after shutdown still call TurnEnded, which must not throw,
+    // and a SemaphoreSlim whose wait handle is never used holds no unmanaged resource.
 }
 
 /// <summary>

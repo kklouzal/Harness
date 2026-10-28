@@ -253,6 +253,12 @@ public sealed class ProjectDiagnosticsSchedulerTests
             await WaitAsync(executor.Started);
             await scheduler.StopAsync(Token);
             Assert.Equal([worktree], executor.Cancelled);
+            // Runs that settle after shutdown still report their turns; that must never throw.
+            scheduler.Dispose();
+            var late = Guid.NewGuid();
+            scheduler.TurnStarted(late, worktree);
+            scheduler.TurnEnded(late, changedFiles: true);
+            Assert.Equal(ProjectAnalysisActivity.Queued, scheduler.Activity(worktree));
         }
     }
 

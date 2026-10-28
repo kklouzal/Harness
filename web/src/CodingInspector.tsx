@@ -1,14 +1,21 @@
 import { createContext, memo, useContext, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from 'react'
-import { api, failureText } from './appApi.ts'
+import { ApiError, api, failureText } from './appApi.ts'
 import {
-  codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing, MAX_DIFF_BYTES,
+  codingPaths, decodeCheckpointDiff, decodeCheckpointPage, decodeCodingDiff, decodeFileContent, decodeFileListing, decodeProblemsAnalyze,
+  decodeProjectProblems, MAX_DIFF_BYTES,
   type CodingCheckpoint, type CodingDiagnostic, type CodingDiff, type CodingMode, type CodingTerminalEntry,
-  type FileEntry, type FileListing, type FileSource, type InvariantViolation, type PendingRewindView, type RewindScope,
+  type FileEntry, type FileListing, type FileSource, type InvariantViolation, type PendingRewindView, type ProblemCheck, type ProblemFile,
+  type ProblemsActivity, type ProblemsFilter, type ProjectProblems, type RewindScope,
 } from './codingApi.ts'
 import {
   changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, diffBlocks, groupCheckpoints, joinPath, orderEntries,
   rewindSummary, type CheckpointGroup, type ProjectStorageView,
 } from './codingModel.ts'
+import {
+  appendProblemPage, problemCheckName, problemCheckNotes, problemCheckStatusLabel, problemPosition, problemSeverityLabel, problemsFreshness,
+  problemTotal, problemTotalsText, relativeAge,
+} from './problemsModel.ts'
+import { pollWhileVisible } from './visiblePolling.ts'
 import type { Loadable } from './codingHooks.ts'
 import { parseGitPatch, splitPath, type ParsedPatch, type PatchFile } from './gitPatch.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
@@ -19,12 +26,13 @@ import { KeyboardScrollable } from './messageBody.ts'
 import { Icon, type IconName } from './icons.tsx'
 import { TerminalPane } from './CodingTerminals.tsx'
 
-export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'terminal' | 'runtime'
+export type CodingInspectorTab = 'changes' | 'checkpoints' | 'files' | 'problems' | 'terminal' | 'runtime'
 
 const tabs: readonly { id: CodingInspectorTab; label: string; icon: IconName }[] = [
   { id: 'changes', label: 'Changes', icon: 'diff' },
   { id: 'checkpoints', label: 'Checkpoints', icon: 'checkpoint' },
   { id: 'files', label: 'Files', icon: 'folder' },
+  { id: 'problems', label: 'Problems', icon: 'problems' },
   { id: 'terminal', label: 'Terminal', icon: 'console' },
   { id: 'runtime', label: 'Runtime', icon: 'terminal' },
 ]
@@ -56,6 +64,8 @@ type CodingInspectorProps = {
   mode: CodingMode
   /** The snapshot's open project terminals. */
   terminals: readonly CodingTerminalEntry[]
+  /** The snapshot's recorded project-diagnostics analysis (null: none yet); Problems reads again when it changes. */
+  problemsRevision: number | null
   /** The project's share (null on the workspace disk). While it is offline, panes that read the tree wait for it. */
   storage: ProjectStorageView | null
   /** Why the tree may not be read yet (codingModel `treeWait`), or null: tree panes and checkpoint diffs wait for it. */
@@ -99,8 +109,8 @@ function usePaneRead<T>(path: string | null, decode: (value: unknown) => T, fall
 /**
  * The chat inspector of a coding conversation: Changes (diff against the base or the last turn
  * commit), Checkpoints (turns and tool-group snapshots, both rewinds, redo), Files (read-only
- * browser of the live working tree, the branch or the base), Terminal (the user's shells in the
- * worktree) and the existing Runtime panel. Panes read over REST on
+ * browser of the live working tree, the branch or the base), Problems (the cached project-wide
+ * diagnostics), Terminal (the user's shells in the worktree) and the existing Runtime panel. Panes read over REST on
  * demand and abort their reads when they close or the conversation changes. On narrow layouts
  * an open inspector takes the content pane's place (styles.css).
  */
@@ -112,6 +122,8 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
     runtime: runtimeCount }
   const issues = props.violations.length + historyDiagnostics(props.diagnostics).length
   const offline = props.storage?.state === 'offline' ? props.storage : null
+  /** Panes that read the share (the worktree, or the project's language settings in it) wait for it. */
+  const treePane = tab === 'changes' || tab === 'files' || tab === 'problems'
   const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
     const index = tabs.findIndex(item => item.id === tab)
     const next = event.key === 'ArrowRight' ? (index + 1) % tabs.length : event.key === 'ArrowLeft' ? (index + tabs.length - 1) % tabs.length
@@ -159,15 +171,16 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
         <StorageReport.Provider value={props.reportStorageFailure}>
           {offline && tab !== 'runtime' && <div className="coding-pane-content storage-offline-pane">
             <StorageOfflineNotice check={props.checkStorage} compact storage={offline} />
-            {(tab === 'changes' || tab === 'files') && <p className="muted pane-status">
-              {tab === 'changes' ? 'Changes are read from the worktree on the share.' : 'Files are read from the share.'} This pane
-              loads again when the share answers.</p>}
+            {treePane && <p className="muted pane-status">
+              {tab === 'changes' ? 'Changes are read from the worktree on the share.' : tab === 'files' ? 'Files are read from the share.'
+                : 'Problems are read with the project’s language settings on the share.'} This pane loads again when the share answers.</p>}
           </div>}
-          {(tab === 'changes' || tab === 'files') && !offline && props.treeWait !== null && <p className="muted pane-status" role="status">
+          {treePane && !offline && props.treeWait !== null && <p className="muted pane-status" role="status">
             {props.treeWait === 'project' ? 'Loading the project…' : 'Checking the project’s share…'}</p>}
           {tab === 'changes' && props.treeWait === null && <ChangesPane {...props} />}
           {tab === 'checkpoints' && <CheckpointsPane {...props} />}
           {tab === 'files' && props.treeWait === null && <FilesPane {...props} />}
+          {tab === 'problems' && props.treeWait === null && <ProblemsPane {...props} />}
           {tab === 'terminal' && <TerminalPane conversationId={conversationId} mode={props.mode} offline={offline !== null}
             reportStorageFailure={props.reportStorageFailure} terminals={props.terminals} />}
           {tab === 'runtime' && props.runtime}
@@ -657,4 +670,215 @@ function FileViewer({ projectId, source, path, back }: { projectId: string; sour
         {state.value.truncated && <p className="muted pane-status">Only the first 256 KiB of this file are shown.</p>}
       </>)}
   </div>
+}
+
+// Problems -----------------------------------------------------------------------------------
+
+/** Problems per page (the server's default page size); Load more reads the next one. */
+const PROBLEMS_PAGE = 200
+/** While an analysis is queued or running, the shown pane reads again at most this often (and not while the page is hidden). */
+const PROBLEMS_POLL_MS = 3_000
+
+const problemFilters: readonly { value: ProblemsFilter; label: string; title: string }[] = [
+  { value: 'all', label: 'All', title: 'Errors, warnings, information and hints' },
+  { value: 'warning', label: 'Errors & warnings', title: 'Errors and warnings only' },
+  { value: 'error', label: 'Errors', title: 'Errors only' },
+]
+
+/** A re-read of the analysis already shown keeps the further pages loaded for it; another analysis replaces them. */
+const sameAnalysis = (shown: ProjectProblems, read: ProjectProblems) =>
+  shown.analysis !== null && read.analysis !== null && shown.analysis.revision === read.analysis.revision
+
+const activityText: Record<Exclude<ProblemsActivity, 'idle'>, string> = { queued: 'Analysis queued…', running: 'Analysis running…' }
+
+/**
+ * The cached project-wide diagnostics of the conversation's worktree (docs/language-packs.md#project-wide-diagnostics):
+ * freshness, totals, every check's state and the problems grouped by file. It reads when shown, when the
+ * snapshot records another analysis, and every {@link PROBLEMS_POLL_MS} only while the server reports one queued or
+ * running. Re-run only queues an analysis; the results arrive through those reads.
+ */
+function ProblemsPane({ conversationId, problemsRevision }: CodingInspectorProps) {
+  const [severity, setSeverity] = useState<ProblemsFilter>('all')
+  const [attempt, setAttempt] = useState(0)
+  const [data, setData] = useState<Loadable<ProjectProblems>>({ status: 'loading' })
+  /** The further page being read (by the cursor it continues), or its failure. */
+  const [more, setMore] = useState<{ cursor: string; error: string | null } | null>(null)
+  /** Set when a further page was refused because the results changed: the list restarted from its first page. */
+  const [restarted, setRestarted] = useState(false)
+  const [rerun, setRerun] = useState<{ busy: boolean; error: string | null; notQueued: boolean }>({ busy: false, error: null, notQueued: false })
+  const readFailure = useReadFailure()
+  const loaded = data.status === 'loaded' ? data.value : null
+  const active = loaded?.activity === 'queued' || loaded?.activity === 'running'
+  const shownRevision = loaded?.analysis?.revision ?? null
+  const restart = () => { setData({ status: 'loading' }); setAttempt(value => value + 1) }
+
+  const readFirstPage = (signal: AbortSignal) =>
+    api<unknown>(codingPaths.projectDiagnostics(conversationId, { severity, limit: PROBLEMS_PAGE }), { signal })
+      .then(value => {
+        const page = decodeProjectProblems(value, PROBLEMS_PAGE)
+        if (signal.aborted) return
+        setData(current => current.status === 'loaded' && sameAnalysis(current.value, page)
+          ? { status: 'loaded', value: { ...page, files: current.value.files, nextCursor: current.value.nextCursor } }
+          : { status: 'loaded', value: page })
+      })
+      .catch(failure => { if (!signal.aborted) setData({ status: 'failed', error: readFailure(failure, 'Problems could not be read.') }) })
+
+  useEffect(() => {
+    const controller = new AbortController()
+    void readFirstPage(controller.signal)
+    return () => controller.abort()
+    // The filter, explicit refreshes and each newly recorded analysis read the first page again.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [attempt, conversationId, problemsRevision, severity])
+
+  useEffect(() => {
+    if (!active) return
+    const controller = new AbortController()
+    let first = true
+    // The read that reported the activity has just settled, so the first poll waits one interval.
+    pollWhileVisible(async () => { if (first) { first = false; return } await readFirstPage(controller.signal) },
+      () => PROBLEMS_POLL_MS, controller.signal)
+    return () => controller.abort()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, conversationId, severity])
+
+  // Another analysis (or filter) replaces the list: a further page of the previous one is abandoned.
+  useEffect(() => { setMore(null) }, [shownRevision, severity])
+
+  useEffect(() => {
+    if (more === null || more.error !== null) return
+    const controller = new AbortController()
+    const { cursor } = more
+    api<unknown>(codingPaths.projectDiagnostics(conversationId, { severity, limit: PROBLEMS_PAGE, cursor }), { signal: controller.signal })
+      .then(value => {
+        const page = decodeProjectProblems(value, PROBLEMS_PAGE)
+        setData(current => current.status === 'loaded' && current.value.nextCursor === cursor && sameAnalysis(current.value, page)
+          ? { status: 'loaded', value: { ...current.value, files: appendProblemPage(current.value.files, page.files), nextCursor: page.nextCursor } }
+          : current)
+        setMore(null)
+      })
+      .catch(failure => {
+        if (controller.signal.aborted) return
+        // The cursor belongs to an analysis that was replaced since: start again from the first page.
+        if (failure instanceof ApiError && failure.status === 400) { setMore(null); setRestarted(true); restart(); return }
+        setMore({ cursor, error: readFailure(failure, 'More problems could not be read.') })
+      })
+    return () => controller.abort()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [conversationId, more, severity])
+
+  const analyze = () => {
+    setRerun({ busy: true, error: null, notQueued: false })
+    api<unknown>(codingPaths.projectDiagnosticsAnalyze(conversationId), { method: 'POST' })
+      .then(value => {
+        const activity = decodeProblemsAnalyze(value)
+        setRerun({ busy: false, error: null, notQueued: activity === 'idle' })
+        setData(current => current.status === 'loaded' ? { status: 'loaded', value: { ...current.value, activity } } : current)
+      })
+      .catch(failure => {
+        setRerun({ busy: false, error: readFailure(failure, 'The analysis could not be requested.'), notQueued: false })
+        // The project's packs changed since the pane read them: show what applies now.
+        if (failure instanceof ApiError && failure.code === 'no_language_pack') setAttempt(value => value + 1)
+      })
+  }
+
+  const analysis = loaded?.analysis ?? null
+  return <div className="coding-pane-content problems-pane">
+    <div className="coding-pane-toolbar">
+      {analysis && <SegmentedControl label="Show" onChange={value => { setSeverity(value); setRestarted(false); setData({ status: 'loading' }) }}
+        options={problemFilters} value={severity} />}
+      {loaded?.applies && <button className="secondary-button problems-rerun" disabled={rerun.busy || active} onClick={analyze}
+        title="Analyse the whole project now" type="button"><Icon name="refresh" />{rerun.busy ? 'Requesting…' : 'Re-run'}</button>}
+      <span className="problems-activity" role="status">{loaded && active ? activityText[loaded.activity as Exclude<ProblemsActivity, 'idle'>] : ''}</span>
+      <button aria-label="Refresh problems" className="icon-button" onClick={() => setAttempt(value => value + 1)} title="Refresh" type="button">
+        <Icon name="refresh" /></button>
+    </div>
+    {rerun.notQueued && <p className="coding-notice warning compact" role="status">The analysis could not be queued: the server’s analysis
+      queue is full. Try again in a moment.</p>}
+    {rerun.error && <p className="coding-notice danger compact" role="alert">{rerun.error}</p>}
+    {data.status === 'loading' && <p className="muted pane-status" role="status">Reading problems…</p>}
+    {data.status === 'failed' && <PaneError message={data.error} retry={restart} />}
+    {loaded && !loaded.applies && <p className="muted pane-status">No installed language pack applies to this project, so it is not analysed.
+      Install one in Settings → Language packs, or check the language packs chosen in this project’s settings (General).</p>}
+    {loaded?.applies && analysis === null && <p className="muted pane-status">Not analysed yet — analysis runs after a turn changes files;
+      Re-run starts one now.</p>}
+    {loaded && analysis && <>
+      <ProblemsSummary analysis={analysis} checks={loaded.checks} />
+      {loaded.checks.length > 0 && <ProblemChecks checks={loaded.checks} />}
+      {restarted && <p className="coding-notice info compact">The results changed while more were loading; the list starts again from the first page.</p>}
+      {loaded.files.length === 0
+        ? <p className="muted pane-status">{problemTotal(analysis.totals) === 0 ? 'No problems found.' : 'No problems at this severity.'}</p>
+        : <ProblemFiles files={loaded.files} />}
+      {loaded.nextCursor !== null && <>
+        {more?.error && <PaneError message={more.error} retry={() => setMore({ cursor: more.cursor, error: null })} />}
+        {!more?.error && <button className="secondary-button load-earlier" disabled={more !== null}
+          onClick={() => setMore({ cursor: loaded.nextCursor!, error: null })} type="button">{more ? 'Loading…' : 'Load more problems'}</button>}
+      </>}
+    </>}
+  </div>
+}
+
+function ProblemsSummary({ analysis, checks }: { analysis: NonNullable<ProjectProblems['analysis']>; checks: readonly ProblemCheck[] }) {
+  const freshness = problemsFreshness(analysis, checks)
+  const totals = problemTotalsText(analysis.totals)
+  return <div className="problems-summary">
+    <p className="problems-freshness">
+      <span>Analysed <code title={analysis.commit}>{analysis.commit.slice(0, 10)}</code>
+        {analysis.uncommittedChanges && ' with uncommitted changes'}{' '}
+        <time dateTime={analysis.analyzedAt} title={new Date(analysis.analyzedAt).toLocaleString()}>{relativeAge(analysis.analyzedAt, Date.now())}</time>
+        <small> ({new Date(analysis.analyzedAt).toLocaleString()})</small></span>
+      <span className={`tone-badge tone-${freshness.tone}`}>{freshness.text}</span>
+    </p>
+    <p className="diff-summary">{totals === '' ? <strong>No problems</strong>
+      : <><strong>{totals}</strong><span>in {analysis.files.toLocaleString('en-US')} {analysis.files === 1 ? 'file' : 'files'}</span></>}</p>
+  </div>
+}
+
+function ProblemChecks({ checks }: { checks: readonly ProblemCheck[] }) {
+  const attention = checks.filter(check => check.status !== 'ok' || !check.current).length
+  // Opened at first when some check needs a look; the user's choice stands after that.
+  const [open, setOpen] = useState(attention > 0)
+  return <details className="problems-checks" onToggle={event => setOpen(event.currentTarget.open)} open={open}>
+    <summary>{checks.length} {checks.length === 1 ? 'check' : 'checks'}{attention > 0 ? ` · ${attention} need${attention === 1 ? 's' : ''} attention` : ' · all OK'}</summary>
+    <ul aria-label="Checks">
+      {checks.map(check => {
+        const status = problemCheckStatusLabel[check.status]
+        const notes = problemCheckNotes(check)
+        return <li className="problem-check" key={`${check.pack}/${check.check}`}>
+          <span className="problem-check-name">{problemCheckName(check)}</span>
+          <span className={`tone-badge tone-${status.tone}`}>{status.label}</span>
+          {notes.length > 0 && <small className="problem-check-notes">{notes.join(' · ')}</small>}
+          {check.status !== 'ok' && check.message && <p className="problem-check-message">{check.message}</p>}
+        </li>
+      })}
+    </ul>
+  </details>
+}
+
+function ProblemFiles({ files }: { files: readonly ProblemFile[] }) {
+  return <ul aria-label="Problems by file" className="problem-files">
+    {files.map(file => {
+      const { directory, name } = splitPath(file.path)
+      return <li key={file.path}>
+        <p className="problem-file-path" title={file.path}>
+          <Icon name="file" /><span className="diff-file-path">{directory && <span className="diff-file-directory">{directory}</span>}
+            <span className="diff-file-name">{name}</span></span>
+          <span className="coding-tab-count">{file.problems.length}</span>
+        </p>
+        <ul aria-label={`Problems in ${file.path}`} className="problem-list">
+          {file.problems.map(problem => {
+            const position = problemPosition(problem.line, problem.column)
+            const severity = problemSeverityLabel[problem.severity]
+            const label = [problem.source, problem.code].filter(Boolean).join(' ')
+            return <li className="problem-row" data-severity={problem.severity} key={problem.id}>
+              <span className={`tone-badge tone-${severity.tone} problem-severity`}>{severity.badge}</span>
+              <span className="problem-position">{position ?? <><span aria-hidden="true">—</span><span className="visually-hidden">No position</span></>}</span>
+              <span className="problem-message">{problem.message}</span>
+              <small className="problem-meta">{label && <>{label} · </>}{problemCheckName(problem)}</small>
+            </li>
+          })}
+        </ul>
+      </li>
+    })}
+  </ul>
 }

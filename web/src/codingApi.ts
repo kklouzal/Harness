@@ -40,6 +40,7 @@ const isTimestamp = (value: unknown): value is string =>
   typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value))
 const optionalTimestamp = (value: unknown): value is string | null => value === null || isTimestamp(value)
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
+const isRevision = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 1
 const isText = (value: unknown, maximum: number): value is string =>
   typeof value === 'string' && value.length >= 1 && value.length <= maximum
 const optionalText = (value: unknown, maximum: number): value is string | null => value === null || isText(value, maximum)
@@ -511,6 +512,8 @@ export type CodingSnapshot = {
   diagnostics: CodingDiagnostic[]
   /** Open (or cleanup-unconfirmed) project terminals; live state comes from the terminal API. */
   terminals: CodingTerminalEntry[]
+  /** The recorded project-diagnostics analysis (it grows with each one recorded); null before the first. */
+  projectDiagnosticsRevision: number | null
 }
 
 export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
@@ -522,7 +525,8 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
     || (value.modeRevision as number) < 1 || !isOneOf(worktreeStates, value.worktreeState)
     || !(value.syncOperation === null || isOneOf(syncOperations, value.syncOperation)) || !isCount(value.checkpointCount)
     || !Array.isArray(value.diagnostics) || value.diagnostics.length > 10
-    || !Array.isArray(value.terminals) || value.terminals.length > MAX_CODING_TERMINALS)
+    || !Array.isArray(value.terminals) || value.terminals.length > MAX_CODING_TERMINALS
+    || !(value.projectDiagnosticsRevision === null || isRevision(value.projectDiagnosticsRevision)))
     invalid(label)
   const latestCheckpoint = value.latestCheckpoint === null ? null : decodeCheckpoint(value.latestCheckpoint)
   if ((latestCheckpoint === null) !== (value.checkpointCount === 0)) invalid(label)
@@ -534,6 +538,7 @@ export function decodeCodingSnapshot(value: unknown): CodingSnapshot {
     buildRequested: decodeBuildRequest(value.buildRequested, label),
     diagnostics: list(value.diagnostics, decodeDiagnostic, label, item => item.id),
     terminals: list(value.terminals, decodeTerminalEntry, label, item => item.id),
+    projectDiagnosticsRevision: value.projectDiagnosticsRevision as number | null,
   }
 }
 
@@ -1143,6 +1148,155 @@ export function terminalInputBody(bytes: Uint8Array): { data: string } {
   return { data: btoa(binary) }
 }
 
+// Project-wide diagnostics (docs/api.md#project-diagnostics) ---------------------------------
+
+/** ProjectDiagnosticsEndpoints.MaximumLimit: the most problems one page may carry. */
+export const MAX_PROBLEMS_PAGE = 500
+/** The largest check list a response carries (packs × checks, bounded by the server). */
+const MAX_PROBLEM_CHECKS = 128
+/** ProjectDiagnostics.MaximumPathLength / MaximumMessageLength / MaximumLabelLength. */
+const MAX_PROBLEM_PATH_LENGTH = 1024
+const MAX_PROBLEM_MESSAGE_LENGTH = 500
+const MAX_PROBLEM_LABEL_LENGTH = 100
+/** ProjectDiagnosticsCursor.Decode: base64url without padding, at most 2,048 characters. */
+const problemsCursorPattern = /^[A-Za-z0-9_-]{1,2048}$/
+const problemCheckPattern = /^[a-z][a-z0-9_.-]{0,63}$/
+const problemIdPattern = /^[0-9]{1,20}$/
+
+export const problemSeverities = ['error', 'warning', 'information', 'hint'] as const
+export type ProblemSeverity = typeof problemSeverities[number]
+/** The page filter: errors only, errors and warnings, or every severity. */
+export type ProblemsFilter = 'error' | 'warning' | 'all'
+export const problemActivities = ['idle', 'queued', 'running'] as const
+/** The server scheduler's in-memory state for the conversation's worktree. */
+export type ProblemsActivity = typeof problemActivities[number]
+export const problemCheckStatuses = ['ok', 'timeout', 'failed', 'unavailable', 'skipped'] as const
+export type ProblemCheckStatus = typeof problemCheckStatuses[number]
+const problemCoverages = ['root', 'files', 'open_files'] as const
+/** The pseudo-check of the running language servers' already-known diagnostics. */
+export const LANGUAGE_SERVER_CHECK = 'language-server'
+
+export type ProblemTotals = Record<ProblemSeverity, number>
+
+export type ProblemsAnalysis = {
+  /** `stale`: files changed since it was analysed, or some check's results are older. */
+  state: 'current' | 'stale'
+  commit: string
+  uncommittedChanges: boolean
+  analyzedAt: string
+  filesChangedSince: boolean
+  revision: number
+  files: number
+  totals: ProblemTotals
+}
+
+export type ProblemCheck = {
+  pack: string
+  check: string
+  status: ProblemCheckStatus
+  message: string | null
+  attemptedAt: string
+  durationMs: number
+  /** When its kept results were produced; null when it never produced any. */
+  analyzedAt: string | null
+  current: boolean
+  coverage: typeof problemCoverages[number] | null
+  analyzedFiles: number | null
+  truncated: boolean
+  totals: ProblemTotals
+}
+
+/** `line`/`column` are 1-based; 0 means no position. */
+export type Problem = {
+  id: string
+  severity: ProblemSeverity
+  line: number
+  column: number
+  message: string
+  source: string | null
+  code: string | null
+  pack: string
+  check: string
+}
+
+export type ProblemFile = { path: string; problems: Problem[] }
+
+/** GET /api/conversations/{id}/project-diagnostics: one page of the cached problems with every check's state. */
+export type ProjectProblems = {
+  /** False: no installed language pack applies to this project. */
+  applies: boolean
+  activity: ProblemsActivity
+  /** Null when nothing applies or nothing was analysed yet (then there are no checks or files). */
+  analysis: ProblemsAnalysis | null
+  checks: ProblemCheck[]
+  files: ProblemFile[]
+  nextCursor: string | null
+}
+
+const isPackId = (value: unknown): value is string => typeof value === 'string' && LANGUAGE_PACK_ID_PATTERN.test(value)
+const isCheckId = (value: unknown): value is string => typeof value === 'string' && problemCheckPattern.test(value)
+
+function decodeProblemTotals(value: unknown, label: string): ProblemTotals {
+  if (!isRecord(value) || !problemSeverities.every(severity => isCount(value[severity]))) invalid(label)
+  return { error: value.error as number, warning: value.warning as number, information: value.information as number, hint: value.hint as number }
+}
+
+function decodeProblemsAnalysis(value: unknown, label: string): ProblemsAnalysis | null {
+  if (value === null) return null
+  if (!isRecord(value) || !isOneOf(['current', 'stale'] as const, value.state) || !isSha(value.commit)
+    || typeof value.uncommittedChanges !== 'boolean' || !isTimestamp(value.analyzedAt) || typeof value.filesChangedSince !== 'boolean'
+    || (value.filesChangedSince && value.state !== 'stale') || !isRevision(value.revision) || !isCount(value.files)) invalid(label)
+  return { state: value.state, commit: value.commit, uncommittedChanges: value.uncommittedChanges, analyzedAt: value.analyzedAt,
+    filesChangedSince: value.filesChangedSince, revision: value.revision, files: value.files, totals: decodeProblemTotals(value.totals, label) }
+}
+
+function decodeProblemCheck(value: unknown, label: string): ProblemCheck {
+  if (!isRecord(value) || !isPackId(value.pack) || !isCheckId(value.check) || !isOneOf(problemCheckStatuses, value.status)
+    || !optionalText(value.message, 1000) || !isTimestamp(value.attemptedAt) || !isCount(value.durationMs)
+    || !optionalTimestamp(value.analyzedAt) || typeof value.current !== 'boolean'
+    || !(value.coverage === null || isOneOf(problemCoverages, value.coverage))
+    || !(value.analyzedFiles === null || isCount(value.analyzedFiles)) || typeof value.truncated !== 'boolean') invalid(label)
+  return { pack: value.pack, check: value.check, status: value.status, message: value.message, attemptedAt: value.attemptedAt,
+    durationMs: value.durationMs, analyzedAt: value.analyzedAt, current: value.current, coverage: value.coverage,
+    analyzedFiles: value.analyzedFiles as number | null, truncated: value.truncated, totals: decodeProblemTotals(value.totals, label) }
+}
+
+function decodeProblem(value: unknown, label: string): Problem {
+  if (!isRecord(value) || typeof value.id !== 'string' || !problemIdPattern.test(value.id) || !isOneOf(problemSeverities, value.severity)
+    || !isCount(value.line) || !isCount(value.column) || !isText(value.message, MAX_PROBLEM_MESSAGE_LENGTH)
+    || !optionalText(value.source, MAX_PROBLEM_LABEL_LENGTH) || !optionalText(value.code, MAX_PROBLEM_LABEL_LENGTH)
+    || !isPackId(value.pack) || !isCheckId(value.check)) invalid(label)
+  return { id: value.id, severity: value.severity, line: value.line, column: value.column, message: value.message,
+    source: value.source, code: value.code, pack: value.pack, check: value.check }
+}
+
+/** `limit` is the page size the request asked for: a page never carries more problems. */
+export function decodeProjectProblems(value: unknown, limit: number): ProjectProblems {
+  const label = 'The project problems'
+  if (!isRecord(value) || typeof value.applies !== 'boolean' || !isOneOf(problemActivities, value.activity)
+    || !Array.isArray(value.checks) || value.checks.length > MAX_PROBLEM_CHECKS || !Array.isArray(value.files) || value.files.length > limit
+    || !(value.nextCursor === null || typeof value.nextCursor === 'string' && problemsCursorPattern.test(value.nextCursor))) invalid(label)
+  const analysis = decodeProblemsAnalysis(value.analysis, label)
+  // Nothing applies, or nothing was analysed yet: no checks, problems or further pages.
+  if ((!value.applies && analysis !== null)
+    || (analysis === null && (value.checks.length > 0 || value.files.length > 0 || value.nextCursor !== null))) invalid(label)
+  const checks = list(value.checks, item => decodeProblemCheck(item, label), label, item => `${item.pack}/${item.check}`)
+  let count = 0
+  const files = list(value.files, item => {
+    if (!isRecord(item) || !isText(item.path, MAX_PROBLEM_PATH_LENGTH) || !Array.isArray(item.problems) || item.problems.length === 0
+      || (count += item.problems.length) > limit) invalid(label)
+    return { path: item.path, problems: item.problems.map(problem => decodeProblem(problem, label)) }
+  }, label, item => item.path)
+  if (new Set(files.flatMap(file => file.problems.map(problem => problem.id))).size !== count) invalid(label)
+  return { applies: value.applies, activity: value.activity, analysis, checks, files, nextCursor: value.nextCursor as string | null }
+}
+
+/** POST .../project-diagnostics/analyze (202): the scheduler's state after the request; `idle` means it could not be queued. */
+export function decodeProblemsAnalyze(value: unknown): ProblemsActivity {
+  if (!isRecord(value) || !isOneOf(problemActivities, value.activity)) invalid('The analysis request')
+  return value.activity
+}
+
 // Paths ---------------------------------------------------------------------------------------
 
 const segment = encodeURIComponent
@@ -1182,4 +1336,11 @@ export const codingPaths = {
     `/api/conversations/${segment(conversationId)}/terminals/${segment(terminalId)}/resize`,
   terminalEvents: (conversationId: string, terminalId: string, offset: number) =>
     `/api/conversations/${segment(conversationId)}/terminals/${segment(terminalId)}/events?offset=${offset}`,
+  projectDiagnostics: (conversationId: string, { severity, limit, cursor, path }: { severity: ProblemsFilter; limit: number;
+    cursor?: string; path?: string }) => {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_PROBLEMS_PAGE) throw new RangeError('The problems page size is out of bounds.')
+    return `/api/conversations/${segment(conversationId)}/project-diagnostics?severity=${severity}&limit=${limit}`
+      + (path === undefined ? '' : `&path=${segment(path)}`) + (cursor === undefined ? '' : `&cursor=${segment(cursor)}`)
+  },
+  projectDiagnosticsAnalyze: (conversationId: string) => `/api/conversations/${segment(conversationId)}/project-diagnostics/analyze`,
 } as const

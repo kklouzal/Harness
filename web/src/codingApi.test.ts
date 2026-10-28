@@ -2,7 +2,8 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   codingConversationBody, codingPaths, decodeCheckpointDiff, defaultBranchBody, decodeCheckpointPage, decodeCodingConversations, decodeCodingDiff,
-  decodeCodingSnapshot, decodeCodingState, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProject, decodeProjectCreated,
+  decodeCodingSnapshot, decodeCodingState, decodeCodingTerminal, decodeCodingTerminals, decodeFileContent, decodeFileListing, decodeModeResult, decodeProblemsAnalyze,
+  decodeProject, decodeProjectCreated, decodeProjectProblems,
   decodeProjects, decodePullRequestOpened, decodePullRequestRead, decodeRedoOutcome, decodeRewindOutcome, decodeStorageLocation, decodeStorageReport,
   decodeUpstream, decodeUpstreamSync, emptyProjectDraft, isCodingSnapshot, projectCreateBody, projectSettingsDraft, projectUpdateBody,
   MAX_TERMINAL_INPUT_BYTES, runningJobsRefusal, terminalInputBody, upstreamDraft, upstreamRequestBody,
@@ -33,7 +34,7 @@ const snapshot = (overrides: Record<string, unknown> = {}) => ({
   projectId: id(1), projectName: 'Harness', branch: 'harness/add-tests-0000', base: 'main', mode: 'plan', modeRevision: 2,
   mainCommit: sha('a'), worktreeState: 'present', syncOperation: null, checkpointCount: 3, latestCheckpoint: checkpoint(3),
   pendingRewind: null, buildRequested: null, diagnostics: [diagnostic()],
-  terminals: [{ id: id(400), mode: 'build', createdAt: stamp, cleanupError: null }], ...overrides,
+  terminals: [{ id: id(400), mode: 'build', createdAt: stamp, cleanupError: null }], projectDiagnosticsRevision: null, ...overrides,
 })
 const row = (overrides: Record<string, unknown> = {}) => ({ ...branch(), ahead: 2, behind: 0, pullRequest: null, ...overrides })
 const pendingRewind = (overrides: Record<string, unknown> = {}) => ({ rewindId: id(400), scope: 'files_and_conversation',
@@ -153,8 +154,11 @@ test('the snapshot coding section is strict and bounded', () => {
     { terminals: [1, 2, 3].map(n => ({ id: id(400 + n), mode: 'build', createdAt: stamp, cleanupError: null })) },
     { terminals: [{ id: id(400), mode: 'review', createdAt: stamp, cleanupError: null }] }, { mainCommit: 'main' },
     { pendingRewind: pendingRewind({ scope: 'all' }) }, { pendingRewind: pendingRewind({ sequence: 0 }) }, { buildRequested: { questionId: 'q' } },
-    { redoAvailable: true, pendingRewind: undefined }])
+    { redoAvailable: true, pendingRewind: undefined }, { projectDiagnosticsRevision: undefined }, { projectDiagnosticsRevision: 0 },
+    { projectDiagnosticsRevision: 1.5 }, { projectDiagnosticsRevision: '3' }, { projectDiagnosticsRevision: 2 ** 53 }])
     assert.equal(isCodingSnapshot(snapshot(change)), false, JSON.stringify(change))
+  assert.equal(decodeCodingSnapshot(snapshot()).projectDiagnosticsRevision, null)
+  assert.equal(decodeCodingSnapshot(snapshot({ projectDiagnosticsRevision: 7 })).projectDiagnosticsRevision, 7)
   assert.deepEqual(decodeCodingSnapshot(snapshot()).terminals, [{ id: id(400), mode: 'build', createdAt: stamp, cleanupError: null }])
   const rewound = decodeCodingSnapshot(snapshot({ pendingRewind: pendingRewind(), buildRequested: { questionId: id(500) } }))
   assert.deepEqual([rewound.pendingRewind?.sequence, rewound.pendingRewind?.scope, rewound.buildRequested?.questionId],
@@ -403,4 +407,81 @@ test('paths encode their parameters', () => {
     assert.throws(() => defaultBranchBody(name, 4), /simple branch/, name)
   assert.equal(codingPaths.diff(id(10), 'head', { path: 'x.ts' }), `/api/conversations/${id(10)}/diff?base=head&maxBytes=131072&path=x.ts`)
   assert.equal(codingPaths.checkpoints(id(10), 7), `/api/conversations/${id(10)}/checkpoints?limit=50&before=7`)
+})
+
+const totals = (overrides: Record<string, unknown> = {}) => ({ error: 1, warning: 1, information: 0, hint: 0, ...overrides })
+const problemCheck = (overrides: Record<string, unknown> = {}) => ({ pack: 'python', check: 'ruff', status: 'ok', message: null,
+  attemptedAt: stamp, durationMs: 840, analyzedAt: stamp, current: true, coverage: 'root', analyzedFiles: 12, truncated: false,
+  totals: totals(), ...overrides })
+const problem = (n: number, overrides: Record<string, unknown> = {}) => ({ id: String(n), severity: 'error', line: 3, column: 7,
+  message: 'Undefined name `parse`.', source: 'ruff', code: 'F821', pack: 'python', check: 'ruff', ...overrides })
+const problems = (overrides: Record<string, unknown> = {}) => ({ applies: true, activity: 'idle',
+  analysis: { state: 'current', commit: sha('c'), uncommittedChanges: true, analyzedAt: stamp, filesChangedSince: false, revision: 4,
+    files: 2, totals: totals() },
+  checks: [problemCheck(), problemCheck({ check: 'language-server', status: 'unavailable', message: 'No reply.', analyzedAt: null,
+    current: false, coverage: null, analyzedFiles: null, totals: totals({ error: 0, warning: 0 }) })],
+  files: [{ path: 'src/app.py', problems: [problem(11)] }, { path: 'src/util/io.py', problems: [problem(12, { severity: 'warning', line: 0,
+    column: 0, source: null, code: null })] }],
+  nextCursor: 'NAp0cmVl_-', ...overrides })
+
+test('project problems decode strictly, with their page bound', () => {
+  const page = decodeProjectProblems(problems(), 200)
+  assert.equal(page.analysis?.revision, 4)
+  assert.deepEqual(page.files.map(file => [file.path, file.problems.map(item => [item.id, item.severity, item.line, item.column])]),
+    [['src/app.py', [['11', 'error', 3, 7]]], ['src/util/io.py', [['12', 'warning', 0, 0]]]])
+  assert.deepEqual(page.checks.map(check => [check.check, check.status, check.coverage]), [['ruff', 'ok', 'root'], ['language-server', 'unavailable', null]])
+  assert.equal(page.nextCursor, 'NAp0cmVl_-')
+  // A stale analysis says why only when files changed; it may also be stale for a check that is not current.
+  assert.equal(decodeProjectProblems(problems({ analysis: { ...problems().analysis, state: 'stale', filesChangedSince: true } }), 200).analysis?.state, 'stale')
+  assert.equal(decodeProjectProblems(problems({ analysis: { ...problems().analysis, state: 'stale' } }), 200).analysis?.filesChangedSince, false)
+  assert.equal(decodeProjectProblems(problems({ activity: 'running' }), 200).activity, 'running')
+  // The page carries at most the requested limit of problems.
+  assert.throws(() => decodeProjectProblems(problems(), 1), /invalid/)
+  assert.equal(decodeProjectProblems(problems(), 2).files.length, 2)
+})
+
+test('project problems: not analysed yet and no applicable pack carry no results', () => {
+  const empty = { analysis: null, checks: [], files: [], nextCursor: null }
+  assert.deepEqual(decodeProjectProblems(problems({ ...empty, activity: 'queued' }), 200),
+    { applies: true, activity: 'queued', analysis: null, checks: [], files: [], nextCursor: null })
+  assert.equal(decodeProjectProblems(problems({ ...empty, applies: false }), 200).applies, false)
+  assert.deepEqual(decodeProjectProblems(problems({ files: [], nextCursor: null }), 200).files, [])
+  for (const change of [{ applies: false }, { ...empty, checks: [problemCheck()] }, { ...empty, files: [{ path: 'a.py', problems: [problem(1)] }] },
+    { ...empty, nextCursor: 'abc' }, { ...empty, applies: false, analysis: problems().analysis }])
+    assert.throws(() => decodeProjectProblems(problems(change), 200), JSON.stringify(change))
+})
+
+test('project problems reject malformed shapes, enums and bounds', () => {
+  const analysis = problems().analysis
+  for (const change of [{ applies: 'yes' }, { activity: 'busy' }, { checks: undefined }, { files: {} }, { nextCursor: 'has space' },
+    { nextCursor: 'x'.repeat(2049) }, { nextCursor: '' },
+    { analysis: { ...analysis, state: 'old' } }, { analysis: { ...analysis, commit: 'main' } }, { analysis: { ...analysis, revision: 0 } },
+    { analysis: { ...analysis, filesChangedSince: true } }, { analysis: { ...analysis, analyzedAt: 'today' } }, { analysis: { ...analysis, files: -1 } },
+    { analysis: { ...analysis, totals: totals({ hint: -1 }) } }, { analysis: { ...analysis, totals: { error: 1, warning: 0, information: 0 } } },
+    { checks: [problemCheck({ pack: 'Python' })] }, { checks: [problemCheck({ check: 'Ruff' })] }, { checks: [problemCheck({ status: 'crashed' })] },
+    { checks: [problemCheck({ coverage: 'some' })] }, { checks: [problemCheck({ message: 'x'.repeat(1001) })] }, { checks: [problemCheck({ durationMs: -1 })] },
+    { checks: [problemCheck({ analyzedFiles: 1.5 })] }, { checks: [problemCheck({ current: 'yes' })] }, { checks: [problemCheck(), problemCheck()] },
+    { checks: Array.from({ length: 129 }, (_, n) => problemCheck({ check: `c${n}` })) },
+    { files: [{ path: '', problems: [problem(1)] }] }, { files: [{ path: 'a'.repeat(1025), problems: [problem(1)] }] },
+    { files: [{ path: 'a.py', problems: [] }] }, { files: [{ path: 'a.py', problems: [problem(1)] }, { path: 'a.py', problems: [problem(2)] }] },
+    { files: [{ path: 'a.py', problems: [problem(1)] }, { path: 'b.py', problems: [problem(1)] }] },
+    { files: [{ path: 'a.py', problems: [problem(1, { id: 'p1' })] }] }, { files: [{ path: 'a.py', problems: [problem(1, { severity: 'fatal' })] }] },
+    { files: [{ path: 'a.py', problems: [problem(1, { line: -1 })] }] }, { files: [{ path: 'a.py', problems: [problem(1, { message: '' })] }] },
+    { files: [{ path: 'a.py', problems: [problem(1, { message: 'x'.repeat(501) })] }] },
+    { files: [{ path: 'a.py', problems: [problem(1, { source: 'x'.repeat(101) })] }] }, { files: [{ path: 'a.py', problems: [problem(1, { code: '' })] }] },
+    { files: [{ path: 'a.py', problems: [problem(1, { pack: undefined })] }] }])
+    assert.throws(() => decodeProjectProblems(problems(change), 200), JSON.stringify(change).slice(0, 200))
+})
+
+test('the analysis request decodes its activity, and the problems routes are bounded', () => {
+  assert.equal(decodeProblemsAnalyze({ activity: 'queued' }), 'queued')
+  assert.equal(decodeProblemsAnalyze({ activity: 'idle' }), 'idle')
+  assert.throws(() => decodeProblemsAnalyze({ activity: 'done' }), /invalid/)
+  assert.throws(() => decodeProblemsAnalyze(null), /invalid/)
+  assert.equal(codingPaths.projectDiagnostics(id(10), { severity: 'all', limit: 200 }),
+    `/api/conversations/${id(10)}/project-diagnostics?severity=all&limit=200`)
+  assert.equal(codingPaths.projectDiagnostics(id(10), { severity: 'warning', limit: 50, cursor: 'a_b-c', path: 'src/a b.py' }),
+    `/api/conversations/${id(10)}/project-diagnostics?severity=warning&limit=50&path=src%2Fa%20b.py&cursor=a_b-c`)
+  for (const limit of [0, 501, 1.5]) assert.throws(() => codingPaths.projectDiagnostics(id(10), { severity: 'all', limit }), RangeError)
+  assert.equal(codingPaths.projectDiagnosticsAnalyze(id(10)), `/api/conversations/${id(10)}/project-diagnostics/analyze`)
 })

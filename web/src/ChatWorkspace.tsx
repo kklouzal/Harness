@@ -3397,6 +3397,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         mode={codingSession.mode?.mode ?? selectedCoding.mode}
         open={codingInspector.open}
         pendingRewind={codingSession.pendingRewind}
+        problemsRevision={selectedCoding.projectDiagnosticsRevision}
         projectId={selectedCoding.projectId}
         pullRequestOpen={codingSession.pullRequest?.value?.state === 'open'}
         redo={codingSession.redo}

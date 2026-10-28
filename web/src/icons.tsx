@@ -32,6 +32,7 @@ const paths = {
   redo: 'M20 9.5H9.5a5 5 0 0 0 0 10H13M16 5.5l4 4-4 4',
   external: 'M14 4h6v6M20 4l-8.5 8.5M18 14v4.5a1.5 1.5 0 0 1-1.5 1.5h-11A1.5 1.5 0 0 1 4 18.5v-11A1.5 1.5 0 0 1 5.5 6H10',
   warning: 'M12 4.5l8.5 15h-17zM12 10.5v4M12 17h.01',
+  problems: 'M12 3.5a8.5 8.5 0 1 1 0 17 8.5 8.5 0 0 1 0-17zM12 7.5v5M12 16h.01',
 } as const
 
 export type IconName = keyof typeof paths
