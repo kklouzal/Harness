@@ -7,7 +7,8 @@ using System.Text.Json;
 /// configuration revision changes. Each connection lists the server's tools when it opens (the
 /// listing is reconciled into the pinned registry) and again on list-change notifications. A failed
 /// connect is retried after an exponential backoff (1, 2, 4, 8 s); five failures within ten minutes
-/// mark the server failed until the owner reconnects it. Calls never retry: a call whose connection
+/// mark the server failed until the owner reconnects it (a configuration refusal before the server is
+/// contacted is not a failure). Calls never retry: a call whose connection
 /// breaks has an uncertain outcome. An <c>oauth</c> server connects only with stored tokens (its
 /// connection refreshes them through <see cref="McpOAuthTokenCache"/>); when the server needs a
 /// browser sign-in the connection stops and the server reports <c>sign_in_required</c> until
@@ -95,6 +96,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
             }
             else Reset(entry, server.Revision);
             entry.State = McpStatus.Connecting;
+            var contacted = false;
             try
             {
                 entry.Credential = server.AuthKind is McpAuthKinds.Headers or McpAuthKinds.Bearer
@@ -115,6 +117,7 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                 // (a change replaces both in one transaction): never send one revision's credential to another's URL.
                 if (await store.GetConfigAsync(server.OwnerUserId, server.Id, token) is not { } current || current.Revision != server.Revision)
                     throw RevisionConflict(server);
+                contacted = true;
                 var session = await ConnectAsync(server, entry, oauth, null, token);
                 try { await InstallAsync(server, entry, session, token); }
                 catch when (!ReferenceEquals(entry.Session, session))
@@ -131,10 +134,20 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
                 await CloseAsync(entry);
                 entry.State = McpStatus.NeedsAuth;
                 entry.Error = McpFailure.SignInRequired(failure)!.StepUp || entry.Secrets.Count > 0
-                    ? $"MCP server '{server.Name}' did not accept the saved sign-in. Sign in again in Settings → MCP servers."
-                    : SignInPrompt(server);
+                    ? SignInNotAccepted(server) : SignInPrompt(server);
                 await RecordAsync(server, entry);
                 throw new McpException("needs_auth", entry.Error);
+            }
+            catch (McpException refusal) when (!contacted && refusal.Code != "revision_conflict")
+            {
+                // A configuration refusal before the server was contacted (no saved credential, an
+                // unusable credential key, no OAuth callback): not a connection failure, so it neither
+                // counts toward the pause nor backs off; the next use checks the configuration again.
+                await CloseAsync(entry);
+                entry.State = McpStatus.Error;
+                entry.Error = Describe(server, refusal, Redactions(entry));
+                await RecordAsync(server, entry);
+                throw;
             }
             catch (Exception failure) when (failure is not McpException { Code: "revision_conflict" }
                 && (failure is not OperationCanceledException || !token.IsCancellationRequested))
@@ -262,13 +275,15 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
     }
 
     // The browser step of a connection that must not open one: it reports the sign-in the server
-    // needs (a step-up once the connection is established) after invalidating unrefreshable tokens.
+    // needs after invalidating unrefreshable tokens. It is a step-up (with the scopes the SDK would
+    // request) only on an established connection whose request was refused with 403
+    // insufficient_scope; otherwise the saved sign-in itself was not accepted (expired, revoked).
     private static Func<McpAuthorizationRequest, CancellationToken, Task<McpAuthorizationResponse>> NoBrowser(Entry entry,
         McpOAuthTokenCache tokens) => async (request, cancellation) =>
     {
-        var established = ReferenceEquals(entry.Tokens, tokens) && entry.Session is not null;
+        var stepUp = ReferenceEquals(entry.Tokens, tokens) && entry.Session is not null && McpHttp.ChallengeObservation.InsufficientScopeObserved;
         await tokens.AuthorizationNeededAsync(cancellation);
-        throw new McpSignInRequiredException(System.Web.HttpUtility.ParseQueryString(request.AuthorizationUrl.Query)["scope"], established);
+        throw new McpSignInRequiredException(stepUp ? System.Web.HttpUtility.ParseQueryString(request.AuthorizationUrl.Query)["scope"] : null, stepUp);
     };
 
     /// <summary>
@@ -405,15 +420,6 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         _ => $"the connection failed ({failure.SocketError})."
     };
 
-    /// <summary>Opens a fresh connection now, regardless of backoff or the failed state.</summary>
-    internal async Task<(IMcpSession Session, IReadOnlyList<McpAdvertisedTool> Tools)> TestAsync(McpServerConfig server,
-        CancellationToken token)
-    {
-        var (session, _) = await AcquireAsync(server, token, force: true);
-        using var listing = ListingDeadline(server, token);
-        return (session, await session.ListToolsAsync(listing.Token));
-    }
-
     /// <summary>Re-lists the server's tools (and prompts and resource counts) on its connection and reconciles them.</summary>
     internal async Task<McpStore.ReconcileOutcome> RefreshAsync(McpServerConfig server, CancellationToken token)
     {
@@ -531,11 +537,18 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         }
         catch (Exception failure) when (McpFailure.SignInRequired(failure) is { } required)
         {
-            // The server refused the call (401/403) and wants a browser sign-in, for a step-up the
-            // scope it asked for; the connection stays for other tools.
-            if (required.Scope is { Length: > 0 } scope) entry.StepUpScope = scope;
-            var reason = required.Scope is { Length: > 0 } ? StepUpPrompt(server, required.Scope) : SignInPrompt(server);
-            await RecordStatusAsync(server, McpStatus.NeedsAuth, reason);
+            // The server refused the request and wants a browser sign-in. A step-up (403
+            // insufficient_scope) remembers the scope it asked for and keeps the connection for other
+            // tools; a sign-in it no longer accepts closes the connection, so nothing more is sent
+            // until the owner signs in again.
+            string reason;
+            if (required.StepUp)
+            {
+                if (required.Scope is { Length: > 0 } scope) entry.StepUpScope = scope;
+                reason = required.Scope is { Length: > 0 } ? StepUpPrompt(server, required.Scope) : SignInPrompt(server);
+                await RecordStatusAsync(server, McpStatus.NeedsAuth, reason);
+            }
+            else reason = await SignInRefusedAsync(server, entry, session);
             throw new McpCallRefusedException("needs_auth", $"{reason} The server refused the request, so nothing ran.");
         }
         catch (Exception failure) when (failure is not (OperationCanceledException or McpCallTimeoutException or McpCallInterruptedException or McpException))
@@ -567,7 +580,10 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         }
     }
 
-    /// <summary>Clears backoff and the failed state and opens a fresh connection.</summary>
+    /// <summary>
+    /// Clears backoff and the failed state and opens a fresh connection now (Test and Reconnect); the
+    /// new connection's listing is reconciled as it is installed.
+    /// </summary>
     internal async Task<IMcpSession> ReconnectAsync(McpServerConfig server, CancellationToken token) =>
         (await AcquireAsync(server, token, force: true)).Session;
 
@@ -579,6 +595,26 @@ internal sealed class McpConnectionManager(McpStore store, IMcpClientFactory fac
         try { await CloseAsync(entry); }
         finally { entry.Gate.Release(); }
     }
+
+    // An established connection's saved sign-in was refused: the connection closes and the server
+    // needs a sign-in (AcquireAsync then refuses without contacting it).
+    private async Task<string> SignInRefusedAsync(McpServerConfig server, Entry entry, IMcpSession session)
+    {
+        await entry.Gate.WaitAsync(CancellationToken.None);
+        try
+        {
+            if (!ReferenceEquals(entry.Session, session)) return SignInPrompt(server);
+            await CloseAsync(entry);
+            entry.State = McpStatus.NeedsAuth;
+            entry.Error = SignInNotAccepted(server);
+            await RecordAsync(server, entry);
+            return entry.Error;
+        }
+        finally { entry.Gate.Release(); }
+    }
+
+    private static string SignInNotAccepted(McpServerConfig server) =>
+        $"MCP server '{server.Name}' did not accept the saved sign-in. Sign in again in Settings → MCP servers.";
 
     private async Task DropAsync(Entry entry, IMcpSession session)
     {

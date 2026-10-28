@@ -180,16 +180,39 @@ internal sealed class McpToolExecutor(McpStore store, McpConnectionManager conne
             var full = $"{OutputDirectory}/{request.ExecutionId:N}/result.json";
             var bytes = Encoding.UTF8.GetBytes(text);
             await SaveAsync(request.Workspace, full, bytes, token);
-            var total = listed.Count;
             receipt["truncated"] = true;
             receipt["full_result"] = full;
             receipt["note"] = $"Only the first entries of this page fit in {server.ResultModelBytes} bytes. Read the full page at {full} with file_read or file_search.";
-            while (listed.Count > 0 && Encoding.UTF8.GetByteCount(receipt.ToJsonString(ModelInputJson.Options)) > server.ResultModelBytes)
-                listed.RemoveAt(listed.Count - 1);
-            receipt["entries_omitted"] = total - listed.Count;
-            text = receipt.ToJsonString(ModelInputJson.Options);
+            text = FitListing(receipt, listed, server.ResultModelBytes);
         }
         return new(text, true);
+    }
+
+    /// <summary>
+    /// The receipt with the longest prefix of <paramref name="listed"/> whose serialization, its
+    /// <c>entries_omitted</c> count included, fits <paramref name="limit"/> (none when even the
+    /// envelope does not fit). The caller knows the whole list does not fit. Found by bisection: each
+    /// kept entry adds at least three bytes while the omitted count shrinks by at most one digit, so
+    /// the size grows with every entry and this is the prefix that dropping trailing entries one at a
+    /// time would keep, with O(log n) serializations instead of O(n).
+    /// </summary>
+    internal static string FitListing(JsonObject receipt, JsonArray listed, int limit)
+    {
+        var all = listed.ToArray();
+        string Keep(int count)
+        {
+            listed.Clear();
+            foreach (var entry in all.Take(count)) listed.Add(entry);
+            receipt["entries_omitted"] = all.Length - count;
+            return receipt.ToJsonString(ModelInputJson.Options);
+        }
+        int low = 0, high = all.Length - 1;
+        while (low < high)
+        {
+            var mid = (low + high + 1) / 2;
+            if (Encoding.UTF8.GetByteCount(Keep(mid)) <= limit) low = mid; else high = mid - 1;
+        }
+        return Keep(Math.Max(low, 0));
     }
 
     // Latest wins: at most one report per interval, the last one delivered when the interval ends.

@@ -288,22 +288,26 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
         // resolved inside that call's request (MRTR), so the call is known exactly.
         private static readonly AsyncLocal<IMcpElicitor?> CurrentElicitor = new();
         private readonly CancellationTokenSource listening = new();
-        private readonly ConcurrentDictionary<Guid, IMcpElicitor> inFlight = new();
+        // Every request in flight on this connection (calls, listings, reads, prompts, completions),
+        // with the calling tool's elicitor or null.
+        private readonly ConcurrentDictionary<Guid, IMcpElicitor?> inFlight = new();
         private Task? listener;
         internal McpClient Client { get; set; } = null!;
 
         // Legacy sessions send elicitation/create as a server request that names no client request,
-        // so it is attributed to the connection's only call in flight; with none or several it is
-        // declined (an unrelated or ambiguous request never reaches a user).
+        // so it is attributed to the connection's only request in flight when that is a tool call with
+        // an elicitor; with none, several (another conversation's read or prompt on the same owner's
+        // connection included) or one without an elicitor it is declined (an unrelated or ambiguous
+        // request never reaches a user).
         internal async ValueTask<ElicitResult> ElicitAsync(ElicitRequestParams? request, CancellationToken token)
         {
             if (request is null) return new ElicitResult { Action = "decline" };
             var elicitor = CurrentElicitor.Value;
             if (elicitor is null)
             {
-                var calls = inFlight.Values.Take(2).ToArray();
-                if (calls.Length != 1) return new ElicitResult { Action = "decline" };
-                elicitor = calls[0];
+                var requests = inFlight.Values.Take(2).ToArray();
+                if (requests is not [{ } only]) return new ElicitResult { Action = "decline" };
+                elicitor = only;
             }
             var schema = request.RequestedSchema is { } requested
                 ? JsonSerializer.SerializeToElement(requested, McpJsonUtilities.DefaultOptions) : (JsonElement?)null;
@@ -372,8 +376,14 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
         {
             const int maximum = McpStore.MaxToolsPerServer + 1;
             await listing.WaitAsync(token);
+            var request = Guid.NewGuid();
+            inFlight[request] = null;
             try { return Advertised(await ListAsync(maximum, token)); }
-            finally { listing.Release(); }
+            finally
+            {
+                inFlight.TryRemove(request, out _);
+                listing.Release();
+            }
         }
 
         private async Task<List<Tool>> ListAsync(int maximum, CancellationToken token)
@@ -410,19 +420,13 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
         public async Task<McpCallResult> CallToolAsync(string name, JsonElement arguments, IProgress<McpProgress>? progress,
             IMcpElicitor? elicitor, CancellationToken token)
         {
-            var call = Guid.NewGuid();
-            if (elicitor is not null) inFlight[call] = elicitor;
             CurrentElicitor.Value = elicitor;
-            try { return await CallAsync(name, arguments, progress, token); }
-            finally
-            {
-                CurrentElicitor.Value = null;
-                inFlight.TryRemove(call, out _);
-            }
+            try { return await CallAsync(name, arguments, progress, elicitor, token); }
+            finally { CurrentElicitor.Value = null; }
         }
 
         private async Task<McpCallResult> CallAsync(string name, JsonElement arguments, IProgress<McpProgress>? progress,
-            CancellationToken token)
+            IMcpElicitor? elicitor, CancellationToken token)
         {
             var progressToken = Guid.NewGuid().ToString("N");
             var parameters = new JsonObject { ["name"] = name, ["arguments"] = JsonNode.Parse(arguments.GetRawText()) };
@@ -435,18 +439,22 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
                         progress.Report(new(update.Progress.Progress, update.Progress.Total, update.Progress.Message));
                     return default;
                 });
-            var result = await RequestAsync<CallToolResult>(RequestMethods.ToolsCall, parameters, token);
+            var result = await RequestAsync<CallToolResult>(RequestMethods.ToolsCall, parameters, token, elicitor);
             return new(result.Content.Select(Map).ToArray(), result.StructuredContent, result.IsError == true);
         }
 
         // Every request goes through the client's request path with a Harness request ID, so a
         // cancelled request on a legacy session can be named in notifications/cancelled.
-        private async Task<TResult> RequestAsync<TResult>(RequestId id, string method, JsonObject parameters, CancellationToken token)
-            where TResult : class
+        // A tool call passes its elicitor, which a legacy elicitation/create may be attributed to.
+        private async Task<TResult> RequestAsync<TResult>(string method, JsonObject parameters, CancellationToken token,
+            IMcpElicitor? elicitor = null) where TResult : class
         {
+            var request = Guid.NewGuid();
+            var id = new RequestId("harness-" + request.ToString("N"));
             using var cancellation = Client.NegotiatedProtocolVersion == "2026-07-28"
                 ? default : token.Register(() => _ = SendCancelledAsync(id));
             var challenge = McpHttp.ChallengeObservation.Begin();
+            inFlight[request] = elicitor;
             JsonRpcResponse response;
             try { response = await Client.SendRequestAsync(new JsonRpcRequest { Id = id, Method = method, Params = parameters }, token); }
             catch (ModelContextProtocol.McpException failure) when (McpFailure.SignInRequired(failure) is null
@@ -456,12 +464,10 @@ internal sealed class McpSdkClientFactory(McpHttp.AddressPolicy policy) : IMcpCl
                 // scope again) is still a refusal: the server did not run the request.
                 throw new McpSignInRequiredException(scope.Length > 0 ? scope : null, stepUp: true);
             }
+            finally { inFlight.TryRemove(request, out _); }
             return response.Result?.Deserialize<TResult>(McpJsonUtilities.DefaultOptions)
                 ?? throw new McpProtocolException($"The MCP server returned an empty {method} result.", McpErrorCode.InternalError);
         }
-
-        private Task<TResult> RequestAsync<TResult>(string method, JsonObject parameters, CancellationToken token) where TResult : class =>
-            RequestAsync<TResult>(new RequestId("harness-" + Guid.NewGuid().ToString("N")), method, parameters, token);
 
         private static JsonObject Page(string? cursor) => cursor is null ? [] : new JsonObject { ["cursor"] = cursor };
 
