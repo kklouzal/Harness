@@ -792,6 +792,10 @@ try {
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
       assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Unsent editor draft')
       await page.getByRole('button', { name: /^Alpha agent/ }).click()
+      // The edited Beta draft is not discarded silently (owner decision, 2026-10-28): the switch asks first.
+      const discard = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+      await discard.getByRole('button', { name: 'Discard', exact: true }).click()
+      await discard.waitFor({ state: 'detached' })
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Alpha agent')
       await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
       assert.equal(await page.getByRole('combobox', { name: 'Agent', exact: true }).inputValue(), agentB)
