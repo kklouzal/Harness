@@ -648,7 +648,9 @@ try {
       await form.getByRole('button', { name: 'Add server' }).click()
       await form.getByText('Use 1–32 lowercase letters, digits and hyphens, starting with a letter or digit.').waitFor()
       await form.getByText('Enter the server’s MCP endpoint URL.').waitFor()
-      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-invalid')), 'true', 'focus moves to the first invalid field')
+      // The app moves focus on the next animation frame after rendering the errors.
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-invalid') === 'true', null, { timeout: 5000 })
+        .catch(() => assert.fail('focus moves to the first invalid field'))
       assert.equal(state.bodies.some(item => item.path === '/api/mcp/servers'), false)
       await form.getByLabel('Name').fill('lan-wiki')
       await form.getByText('lan-wiki__search').waitFor()
@@ -1066,7 +1068,9 @@ try {
       await form.getByRole('button', { name: 'Review answer' }).click()
       // A required text is sent even when empty, so its minimum is what refuses it.
       await form.getByText('Enter at least 3 characters.').waitFor()
-      assert.equal(await page.evaluate(() => document.activeElement?.getAttribute('aria-invalid')), 'true', 'focus moves to the first invalid field')
+      // The app moves focus on the next animation frame after rendering the errors.
+      await page.waitForFunction(() => document.activeElement?.getAttribute('aria-invalid') === 'true', null, { timeout: 5000 })
+        .catch(() => assert.fail('focus moves to the first invalid field'))
       await form.getByLabel(/^Repository/).fill('ab')
       await form.getByText('Enter at least 3 characters.').waitFor()
       await form.getByLabel(/^Repository/).fill('harness/web')
