@@ -66,6 +66,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
     {
         internal bool Pending;
         internal bool Requested;
+        internal bool Urgent;
         internal DateTimeOffset DueAt;
         internal long Sequence;
         internal CancellationTokenSource? Running;
@@ -117,7 +118,8 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
             entry.DueAt = !entry.Pending ? due : trigger == ProjectAnalysisTrigger.Changed ? Max(entry.DueAt, due) : Min(entry.DueAt, due);
             entry.Pending = true;
             entry.Sequence = ++_sequence;
-            entry.Requested |= trigger != ProjectAnalysisTrigger.Changed;
+            entry.Requested |= trigger == ProjectAnalysisTrigger.Requested;
+            entry.Urgent |= trigger != ProjectAnalysisTrigger.Changed;
             if (trigger == ProjectAnalysisTrigger.Changed && entry.Running is { } running && !entry.Superseded)
             {
                 entry.Superseded = true;
@@ -185,6 +187,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
                 {
                     entry.Pending = false;
                     entry.Requested = false;
+                    entry.Urgent = false;
                     entry.Superseded = false;
                     entry.Running = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
                     entry.Running.CancelAfter(_options.AnalysisBudget);
@@ -204,7 +207,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         }
     }
 
-    // The earliest due entry that may start now (a requested one even while its worktree is busy),
+    // The earliest due entry that may start now (an urgent one even while its worktree is busy),
     // else how long until the earliest becomes due (null: wait for a signal).
     private (Guid, Entry, TimeSpan?) Next(DateTimeOffset now)
     {
@@ -214,7 +217,7 @@ internal sealed class ProjectDiagnosticsScheduler(IProjectAnalysisExecutor execu
         foreach (var (key, candidate) in _entries)
         {
             if (!candidate.Pending || candidate.Running is not null) continue;
-            if (!candidate.Requested && _busy.ContainsKey(key)) continue;
+            if (!candidate.Urgent && _busy.ContainsKey(key)) continue;
             if (candidate.DueAt > now)
             {
                 if (earliest is null || candidate.DueAt < earliest) earliest = candidate.DueAt;
@@ -350,7 +353,8 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         }
         var complete = answered && outcomes.All(outcome => outcome.Status is "ok" or "skipped");
         var persisted = await store.PersistAsync(conversationId, identity, packsKey, packIds, reportedAll, complete, state.Attempted?.Tree,
-            outcomes, _time.GetUtcNow().UtcDateTime, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, cancellationToken);
+            outcomes, _time.GetUtcNow().UtcDateTime, (long)Stopwatch.GetElapsedTime(started).TotalMilliseconds, state.LatestCheckpointSequence,
+            cancellationToken);
         if (persisted) coding.NotifyChanged(branch.OwnerUserId, conversationId);
         return persisted ? ProjectAnalysisOutcome.Analyzed : ProjectAnalysisOutcome.NotApplicable;
     }

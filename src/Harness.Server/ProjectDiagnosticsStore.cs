@@ -12,7 +12,7 @@ internal sealed record StoredCheckState(string Pack, string Check, string Status
 
 /// <summary>The last attempted analysis of a worktree and the newest tree Harness recorded for it.</summary>
 internal sealed record ProjectAnalysisState(ProjectSourceIdentity? Attempted, string? PacksKey, bool Complete, long Revision,
-    IReadOnlyList<StoredCheckState> Checks, string? LatestCheckpointTree);
+    IReadOnlyList<StoredCheckState> Checks, string? LatestCheckpointTree, int LatestCheckpointSequence);
 
 internal sealed record SummaryFile(string Path, int Error, int Warning, int Information, int Hint);
 
@@ -29,10 +29,18 @@ internal sealed record ProjectDiagnosticsSummary(string Commit, string Tree, boo
     LanguageDiagnosticTotals Totals, int Files, IReadOnlyList<SummaryFile> TopFiles, IReadOnlyList<SummaryItem> Samples,
     IReadOnlyList<SummaryCheck> Checks);
 
-/// <summary>The summary a turn's frame renders, with its change key and the freshness inputs.</summary>
-internal sealed record ProjectSummaryState(ProjectDiagnosticsSummary Summary, string Key, long Revision, string? LatestCheckpointTree)
+/// <summary>
+/// The summary a turn's frame renders, with its change key and the freshness inputs: the checkpoint
+/// that was newest when the analysis captured the worktree, and the newest one now.
+/// </summary>
+internal sealed record ProjectSummaryState(ProjectDiagnosticsSummary Summary, string Key, long Revision, int AnalysedCheckpointSequence,
+    int LatestCheckpointSequence, string? LatestCheckpointTree)
 {
-    internal bool FilesChangedSince => LatestCheckpointTree is not null && LatestCheckpointTree != Summary.Tree;
+    /// <summary>
+    /// Harness recorded a checkpoint after the analysis whose files differ from the analysed tree. A
+    /// difference to an older checkpoint is not staleness: the analysis then saw newer, uncheckpointed files.
+    /// </summary>
+    internal bool FilesChangedSince => LatestCheckpointSequence > AnalysedCheckpointSequence && LatestCheckpointTree != Summary.Tree;
 }
 
 internal sealed record ProjectDiagnosticsPageFilter(string? Path, int MaximumSeverity, int Limit, ProjectDiagnosticsCursor? Cursor);
@@ -99,6 +107,7 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
             complete boolean NOT NULL,
             attempted_at timestamptz NOT NULL,
             duration_ms bigint NOT NULL CHECK (duration_ms >= 0),
+            checkpoint_sequence integer NOT NULL CHECK (checkpoint_sequence >= 0),
             summary jsonb NOT NULL CHECK (jsonb_typeof(summary) = 'object' AND octet_length(summary::text) <= {{MaximumSummaryBytes}}),
             summary_key text NOT NULL CHECK (summary_key ~ '^[0-9a-f]{64}$'),
             revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0)
@@ -179,9 +188,10 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT a.commit_sha, a.tree_sha, a.dirty, a.packs_key, a.complete, a.revision,
-                   (SELECT k.tree_sha FROM coding_checkpoints k WHERE k.conversation_id = @c ORDER BY k.sequence DESC LIMIT 1)
-            FROM (SELECT 1) one LEFT JOIN project_diagnostic_analyses a ON a.conversation_id = @c;
+            SELECT a.commit_sha, a.tree_sha, a.dirty, a.packs_key, a.complete, a.revision, k.tree_sha, coalesce(k.sequence, 0)
+            FROM (SELECT 1) one LEFT JOIN project_diagnostic_analyses a ON a.conversation_id = @c
+            LEFT JOIN LATERAL (SELECT tree_sha, sequence FROM coding_checkpoints WHERE conversation_id = @c
+                               ORDER BY sequence DESC LIMIT 1) k ON true;
             SELECT pack_id, check_id, status, tree_sha, coverage, truncated FROM project_diagnostic_checks
             WHERE conversation_id = @c ORDER BY pack_id, check_id;
             """, connection);
@@ -193,12 +203,13 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
         var complete = !reader.IsDBNull(4) && reader.GetBoolean(4);
         var revision = reader.IsDBNull(5) ? 0 : reader.GetInt64(5);
         var latest = reader.IsDBNull(6) ? null : reader.GetString(6);
+        var sequence = reader.GetInt32(7);
         await reader.NextResultAsync(cancellationToken);
         var checks = new List<StoredCheckState>();
         while (await reader.ReadAsync(cancellationToken))
             checks.Add(new(reader.GetString(0), reader.GetString(1), reader.GetString(2), reader.IsDBNull(3) ? null : reader.GetString(3),
                 reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetBoolean(5)));
-        return new(attempted, packsKey, complete, revision, checks, latest);
+        return new(attempted, packsKey, complete, revision, checks, latest, sequence);
     }
 
     /// <summary>The stored summary and the newest recorded worktree tree, in one round trip; null before any analysis.</summary>
@@ -212,16 +223,19 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
         Guid conversationId, CancellationToken cancellationToken)
     {
         await using var command = new NpgsqlCommand("""
-            SELECT a.summary::text, a.summary_key, a.revision,
-                   (SELECT k.tree_sha FROM coding_checkpoints k WHERE k.conversation_id = a.conversation_id ORDER BY k.sequence DESC LIMIT 1)
-            FROM project_diagnostic_analyses a WHERE a.conversation_id = @c;
+            SELECT a.summary::text, a.summary_key, a.revision, a.checkpoint_sequence, coalesce(k.sequence, 0), k.tree_sha
+            FROM project_diagnostic_analyses a
+            LEFT JOIN LATERAL (SELECT tree_sha, sequence FROM coding_checkpoints WHERE conversation_id = a.conversation_id
+                               ORDER BY sequence DESC LIMIT 1) k ON true
+            WHERE a.conversation_id = @c;
             """, connection, transaction);
         command.Parameters.AddWithValue("c", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var summary = JsonSerializer.Deserialize<ProjectDiagnosticsSummary>(reader.GetString(0), SummaryJson)
                       ?? throw new InvalidOperationException("A stored project-diagnostics summary is empty.");
-        return new(summary, reader.GetString(1), reader.GetInt64(2), reader.IsDBNull(3) ? null : reader.GetString(3));
+        return new(summary, reader.GetString(1), reader.GetInt64(2), reader.GetInt32(3), reader.GetInt32(4),
+            reader.IsDBNull(5) ? null : reader.GetString(5));
     }
 
     internal async Task DeleteAsync(Guid conversationId, CancellationToken cancellationToken)
@@ -242,7 +256,7 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
     /// </summary>
     internal async Task<bool> PersistAsync(Guid conversationId, ProjectSourceIdentity identity, string packsKey,
         IReadOnlyList<string> applicablePacks, bool reportedAllChecks, bool complete, string? previousTree, IReadOnlyList<CheckOutcome> outcomes,
-        DateTime attemptedAt, long durationMs, CancellationToken cancellationToken)
+        DateTime attemptedAt, long durationMs, int checkpointSequence, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -256,11 +270,12 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
         }
         await using (var analysis = new NpgsqlCommand("""
             INSERT INTO project_diagnostic_analyses(conversation_id, commit_sha, tree_sha, dirty, packs_key, complete, attempted_at,
-                duration_ms, summary, summary_key)
-            VALUES (@c, @commit, @tree, @dirty, @packs, @complete, @at, @duration, '{}'::jsonb, repeat('0', 64))
+                duration_ms, checkpoint_sequence, summary, summary_key)
+            VALUES (@c, @commit, @tree, @dirty, @packs, @complete, @at, @duration, @sequence, '{}'::jsonb, repeat('0', 64))
             ON CONFLICT (conversation_id) DO UPDATE SET commit_sha = EXCLUDED.commit_sha, tree_sha = EXCLUDED.tree_sha,
                 dirty = EXCLUDED.dirty, packs_key = EXCLUDED.packs_key, complete = EXCLUDED.complete,
                 attempted_at = EXCLUDED.attempted_at, duration_ms = EXCLUDED.duration_ms,
+                checkpoint_sequence = EXCLUDED.checkpoint_sequence,
                 revision = project_diagnostic_analyses.revision + 1;
             DELETE FROM project_diagnostic_checks WHERE conversation_id = @c AND NOT (pack_id = ANY(@applicable));
             """, connection, transaction))
@@ -273,6 +288,7 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
             analysis.Parameters.AddWithValue("complete", complete);
             analysis.Parameters.AddWithValue("at", attemptedAt);
             analysis.Parameters.AddWithValue("duration", durationMs);
+            analysis.Parameters.AddWithValue("sequence", checkpointSequence);
             analysis.Parameters.AddWithValue("applicable", applicablePacks.ToArray());
             await analysis.ExecuteNonQueryAsync(cancellationToken);
         }
