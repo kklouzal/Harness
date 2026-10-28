@@ -138,15 +138,16 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         IReadOnlyList<string>? files = null;
         if (changedPaths is not null)
         {
-            var relevant = changedPaths.Where(path => IsRelevant(check, path)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+            var relevant = changedPaths.Where(path => IsRelevant(pack, check, Path.GetFileName(path))).Distinct(StringComparer.Ordinal)
+                .Order(StringComparer.Ordinal).ToArray();
             if (relevant.Length == 0) return Outcome(Skipped, "No changed file is relevant to this check.");
-            if (check.Scope == LanguagePackCheckScope.Files)
+            // A changed marker or configuration file, or a file of the pack the check does not take
+            // itself (a header for clang-tidy), can change the findings of any file: re-check every file.
+            if (check.Scope == LanguagePackCheckScope.Files && relevant.All(path => IsCheckedFile(check, Path.GetFileName(path))))
             {
-                scopedPaths = relevant.Where(path => check.MatchesFile(Path.GetFileName(path))).ToArray();
+                scopedPaths = relevant;
                 files = scopedPaths.Where(path => IsRegularFile(root.Worktree, path)).ToArray();
-                // Only markers (configuration) changed: re-check every file.
-                if (scopedPaths.Count == 0) (scopedPaths, files) = (null, null);
-                else if (files.Count == 0)
+                if (files.Count == 0)
                     return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, null) with
                     {
                         Scope = scope,
@@ -203,12 +204,14 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         }
     }
 
-    private static bool IsRelevant(LanguagePackProjectCheck check, string path)
-    {
-        var name = Path.GetFileName(path);
-        if (check.MatchesFile(name)) return true;
-        return check.WhenFiles.Any(marker => MarkerMatches(marker, name));
-    }
+    // A changed path concerns a check when it is one of the check's files or its pack's, or one of
+    // its marker or configuration files.
+    private static bool IsRelevant(InstalledLanguagePack pack, LanguagePackProjectCheck check, string name) =>
+        check.MatchesFile(name) || pack.Manifest.Files.Any(pattern => pattern.Matches(name))
+        || HasMarker([name], check.WhenFiles) || HasMarker([name], check.ConfigFiles);
+
+    private static bool IsCheckedFile(LanguagePackProjectCheck check, string name) =>
+        check.MatchesFile(name) && !HasMarker([name], check.WhenFiles) && !HasMarker([name], check.ConfigFiles);
 
     private static bool IsRegularFile(string root, string path)
     {

@@ -154,6 +154,31 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ConfigurationAndPackFilesTheCheckDoesNotTakeReCheckEveryFile()
+    {
+        var manifest = LanguagePackTestKit.Manifest("fake", patterns: ["*.fake", "*.fakeh"]);
+        manifest["project_checks"] = new JsonArray(Check("lint", "files", ["files", "${files}"], whenFiles: ["fake.toml"], files: ["*.fake"]));
+        _runtime.Publish(manifest);
+        Write("fake.toml");
+        Write("a.fake");
+        Write("b.fake");
+        Write("inc.fakeh");
+        var runner = new LanguageProjectCheckRunner(_runtime.Manager);
+        async Task<ProjectCheckResult> Lint(params string[] changed) =>
+            Assert.Single((await runner.RunAsync(Root(), ["fake"], changed, TimeSpan.FromSeconds(60), Token)).Packs);
+
+        // A file of the pack that the check does not take itself (a header) can change any file's findings.
+        var lint = await Lint("inc.fakeh");
+        Assert.Equal(("ok", null, 2), (lint.Status, lint.ScopedPaths, lint.Items.Count));
+        // So can a marker that changed together with a checked file.
+        lint = await Lint("fake.toml", "a.fake");
+        Assert.Equal(("ok", null, 2), (lint.Status, lint.ScopedPaths, lint.Items.Count));
+        lint = await Lint("a.fake");
+        Assert.Equal(["a.fake"], lint.ScopedPaths);
+        Assert.Equal("a.fake", Assert.Single(lint.Items).Path);
+    }
+
+    [Fact]
     public async Task MissingMarkersRequiredPathsToolsAndPacksAreReportedWithoutRunning()
     {
         Publish("fake",
