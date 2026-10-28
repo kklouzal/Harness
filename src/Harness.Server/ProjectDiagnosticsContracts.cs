@@ -132,10 +132,10 @@ internal static class ProjectCheckReplies
     internal static CheckOutcome? FromLanguageServer(string pack, LanguageDiagnosticsReply? reply, string? failure, long durationMs)
     {
         if (failure is not null || reply is null)
-            return new(pack, ProjectDiagnostics.LanguageServerCheck, "unavailable", TextBounds.BoundDiagnostic(failure ?? "no reply", 1000), durationMs, null);
+            return new(pack, ProjectDiagnostics.LanguageServerCheck, "unavailable", TextBounds.BoundDiagnostic(failure ?? "no reply", CodingSchema.MaximumDiagnosticMessageLength), durationMs, null);
         if (reply.Status != LanguageStatus.Ok)
             return new(pack, ProjectDiagnostics.LanguageServerCheck, "failed",
-                TextBounds.BoundDiagnostic(reply.Message ?? reply.Status, 1000), durationMs, null);
+                TextBounds.BoundDiagnostic(reply.Message ?? reply.Status, CodingSchema.MaximumDiagnosticMessageLength), durationMs, null);
         if (reply.Files.Count == 0) return null;
         var items = new List<CachedDiagnostic>();
         var truncated = reply.Truncated;

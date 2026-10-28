@@ -204,7 +204,7 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
         // The agent asking is a trigger: a missing cache, files changed since it, or refresh queue an
         // analysis at once (a check that keeps failing at an unchanged tree is retried only on refresh).
         var outdated = page is null || page.Summary.FilesChangedSince;
-        var stale = outdated || page!.Checks.Any(check => check.Tree != page.Summary.Summary.Tree);
+        var stale = page is null || page.Stale;
         ProjectAnalysisActivity? started = outdated || arguments.Refresh ? scheduler.Request(worktree, ProjectAnalysisTrigger.Requested) : null;
         var activity = started ?? scheduler.Activity(worktree);
         var result = new JsonObject { ["status"] = LanguageStatus.Ok, ["scope"] = "project" };
@@ -225,7 +225,7 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
             ["running"] = activity != ProjectAnalysisActivity.Idle
         };
         result["totals"] = Totals(summary.Totals);
-        result["checks"] = new JsonArray(page.Checks.Select(check => (JsonNode)ToolCheck(check, summary.Tree)).ToArray());
+        result["checks"] = new JsonArray(page.Checks.Select(check => (JsonNode)ToolCheck(check, page.IsCurrent(check))).ToArray());
         var files = new JsonArray();
         foreach (var group in page.Items.GroupBy(item => item.Path))
             files.Add(new JsonObject
@@ -255,13 +255,13 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
         return (result.ToJsonString(ModelInputJson.Options), true);
     }
 
-    private static JsonObject ToolCheck(StoredCheck check, string tree)
+    private static JsonObject ToolCheck(StoredCheck check, bool current)
     {
         var entry = new JsonObject
         {
             ["check"] = $"{check.Pack}/{check.Check}",
             ["status"] = check.Status,
-            ["current"] = check.Tree == tree,
+            ["current"] = current,
             ["coverage"] = check.Coverage,
             ["truncated"] = check.Truncated,
             ["totals"] = Totals(check.Totals)

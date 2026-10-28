@@ -347,7 +347,7 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
                         // A whole pack that could not run: each of its checks keeps its stored results, labelled.
                         ? Unavailable(state, packs.Where(pack => pack.Id == result.Pack),
                             result.Status is "failed" or "timeout" ? result.Status : "unavailable",
-                            result.Message ?? "The pack's project checks could not run.")
+                            result.Message is { Length: > 0 } reason ? reason : "The pack's project checks could not run.")
                         : [ProjectCheckReplies.Validate(result, changed is not null)]);
                 reportedAll = changed is null;
                 answered = true;
@@ -409,7 +409,7 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         string message) => packs.SelectMany(pack => pack.Manifest.ProjectChecks.Select(check => check.Id)
             .Union(state.Checks.Where(check => check.Pack == pack.Id && check.Check != ProjectDiagnostics.LanguageServerCheck)
                 .Select(check => check.Check), StringComparer.Ordinal)
-            .Select(check => new CheckOutcome(pack.Id, check, status, TextBounds.BoundDiagnostic(message, 1000), 0, null)));
+            .Select(check => new CheckOutcome(pack.Id, check, status, TextBounds.BoundDiagnostic(message, CodingSchema.MaximumDiagnosticMessageLength), 0, null)));
 
     /// <summary>The applicable pack set (id, version, manifest digest): a change re-analyses an unchanged tree.</summary>
     internal static string PacksKey(IEnumerable<InstalledLanguagePack> packs)

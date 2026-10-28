@@ -81,7 +81,13 @@ internal sealed record StoredCheck(string Pack, string Check, string Status, str
     string? Commit, string? Tree, DateTime? AnalyzedAt, string? Coverage, int? AnalyzedFiles, bool Truncated, LanguageDiagnosticTotals Totals);
 
 internal sealed record ProjectDiagnosticsPage(ProjectSummaryState Summary, IReadOnlyList<StoredCheck> Checks, IReadOnlyList<PagedDiagnostic> Items,
-    ProjectDiagnosticsCursor? Next);
+    ProjectDiagnosticsCursor? Next)
+{
+    /// <summary>Not current for the files on disk: files changed since the analysis, or a check's results are older than it.</summary>
+    internal bool Stale => Summary.FilesChangedSince || Checks.Any(check => !IsCurrent(check));
+
+    internal bool IsCurrent(StoredCheck check) => check.Tree == Summary.Summary.Tree;
+}
 
 /// <summary>
 /// Persistence of the project-diagnostics cache (ledger §B2). One analysis row per worktree (its

@@ -294,6 +294,11 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(("unavailable", "The language pack is not installed."), (fmt.Status, fmt.Message));
             Assert.DoesNotContain(packDown.Checks, check => check.Check.Length == 0);
             Assert.False((await diagnostics.Store.LoadStateAsync(conversation, token)).Complete);
+            // An empty reason from the runtime is not stored as one (the cache refuses empty messages).
+            diagnostics.Checks.Reply = _ => new([new("rust", "", "failed", 0, null, false, ProjectCheckTotals.Zero, [], "")]);
+            Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(conversation, true, token));
+            fmt = Assert.Single((await diagnostics.Store.PageAsync(conversation, new(null, 3, 50, null), token))!.Checks, check => check.Check == "fmt");
+            Assert.Equal(("failed", "The pack's project checks could not run."), (fmt.Status, fmt.Message));
 
             // The project selects no pack: the cache goes, and nothing is analysed.
             await using (var connection = new NpgsqlConnection(fixture.ConnectionString))

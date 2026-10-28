@@ -35,14 +35,13 @@ internal static class ProjectDiagnosticsEndpoints
             if (page is null)
                 return Results.Ok(new { applies = true, activity, analysis = (object?)null, checks = Array.Empty<object>(), files = Array.Empty<object>(), nextCursor = (string?)null });
             var summary = page.Summary.Summary;
-            var stale = page.Summary.FilesChangedSince || page.Checks.Any(check => check.Tree != summary.Tree);
             return Results.Ok(new
             {
                 applies = true,
                 activity,
                 analysis = new
                 {
-                    state = stale ? "stale" : "current",
+                    state = page.Stale ? "stale" : "current",
                     commit = summary.Commit,
                     uncommittedChanges = summary.Dirty,
                     analyzedAt = summary.AnalyzedAt,
@@ -60,7 +59,7 @@ internal static class ProjectDiagnosticsEndpoints
                     attemptedAt = check.AttemptedAt,
                     durationMs = check.DurationMs,
                     analyzedAt = check.AnalyzedAt,
-                    current = check.Tree is not null && check.Tree == summary.Tree,
+                    current = page.IsCurrent(check),
                     coverage = check.Coverage,
                     analyzedFiles = check.AnalyzedFiles,
                     truncated = check.Truncated,
