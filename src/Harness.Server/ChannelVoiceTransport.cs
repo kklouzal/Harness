@@ -616,10 +616,13 @@ internal sealed class ChannelVoiceOutboxWorker(
                 await WriteOwnedAudioAsync(spool, async (destination, token) =>
                     await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), lifetime.Token);
                 // A superseded reply is never heard: its synthesized audio is discarded unplayed.
-                if (first && !await store.MarkFirstAudioAsync(item, lifetime.Token)) return;
+                if (!await HandOverAsync(first, () => store.MarkFirstAudioAsync(item, lifetime.Token), async () =>
+                    {
+                        transferred = true;
+                        await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, lifetime.Token);
+                    }))
+                    return;
                 first = false;
-                transferred = true;
-                await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, lifetime.Token);
             }
             catch (Exception exception) { primary = exception; throw; }
             finally
@@ -634,6 +637,18 @@ internal sealed class ChannelVoiceOutboxWorker(
             }
         }
         await store.CompleteAsync(item, "played", null, cancellationToken);
+    }
+
+    /// <summary>
+    /// Hands one synthesized chunk to the bridge. Before the first chunk the first-audio marker is set by
+    /// compare-and-set (<see cref="ChannelVoiceOutboxStore.MarkFirstAudioAsync"/>); when that fails, a
+    /// combined voice turn superseded this reply, and nothing is played (false).
+    /// </summary>
+    internal static async Task<bool> HandOverAsync(bool firstChunk, Func<Task<bool>> markFirstAudio, Func<Task> play)
+    {
+        if (firstChunk && !await markFirstAudio()) return false;
+        await play();
+        return true;
     }
 
     // Caller already owns the account lease; it retains ownership across both
