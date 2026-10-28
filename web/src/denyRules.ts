@@ -1,4 +1,5 @@
 import { isOneOf, isRecord } from './jsonValues.ts'
+import { compareTimestamps } from './timestampOrder.ts'
 
 export type RuleScope = 'global' | 'project' | 'agent'
 export type RuleKind = 'tool' | 'shell' | 'path' | 'network'
@@ -72,13 +73,18 @@ export function readDenyRuleList(value: unknown): DenyRuleList {
 
 export type RuleGroup = { key: string; scope: RuleScope; title: string; description: string; rules: DenyRule[] }
 
+// Server timestamps trim trailing fractional zeros, so their text order is not chronological.
+// Rules from a project file have no creation time and sort first, as before.
+const compareCreated = (left: string | null, right: string | null) =>
+  left === null || right === null ? (left === null ? 0 : 1) - (right === null ? 0 : 1) : compareTimestamps(left, right)
+
 /** Rules grouped by scope in evaluation order: global, then projects, then agents. */
 export function groupRules(rules: readonly DenyRule[], agents: readonly { id: string; name: string }[]): RuleGroup[] {
   const groups = new Map<string, RuleGroup>()
   groups.set('global', { key: 'global', scope: 'global', title: 'Global', description: 'Every agent and conversation.', rules: [] })
   const ordered = [...rules].sort((left, right) => scopes.indexOf(left.scope) - scopes.indexOf(right.scope) ||
     (left.projectId ?? left.agentId ?? '').localeCompare(right.projectId ?? right.agentId ?? '') ||
-    left.position - right.position || (left.createdAt ?? '').localeCompare(right.createdAt ?? ''))
+    left.position - right.position || compareCreated(left.createdAt, right.createdAt))
   for (const rule of ordered) {
     const key = rule.scope === 'global' ? 'global' : `${rule.scope}:${rule.projectId ?? rule.agentId}`
     let group = groups.get(key)

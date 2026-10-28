@@ -52,6 +52,14 @@ test('groups follow evaluation order and name agents', () => {
   assert.deepEqual(groupRules([], []).map(group => group.key), ['global'])
 })
 
+test('rules at the same position keep their creation order, not their timestamp text order', () => {
+  // The server trims trailing fractional zeros: a whole second has no fraction, and 'Z' sorts after '.1Z' as text.
+  const later = rule({ id: '10000000-0000-4000-8000-000000000011', position: 4, createdAt: '2026-10-01T12:00:00.1Z' })
+  const earlier = rule({ id: '10000000-0000-4000-8000-000000000012', position: 4, createdAt: '2026-10-01T12:00:00Z' })
+  const fileRule = rule({ id: null, position: 4, source: 'project_file', createdAt: null })
+  assert.deepEqual(groupRules([later, earlier, fileRule], [])[0].rules.map(item => item.createdAt), [null, earlier.createdAt, later.createdAt])
+})
+
 test('drafts become validated create and update bodies', () => {
   const draft = { ...emptyRuleDraft(), pattern: 'git push *', note: 'Ask first.' }
   assert.deepEqual(ruleRequestBody(draft), {
