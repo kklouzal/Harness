@@ -664,8 +664,9 @@ internal sealed class ChannelInboxWorker(
 
         if (await StageOrRespondAsync(receipt, () => attachmentIngress.StageAsync(
                 receipt, prepared.ConversationId!.Value, prepared.AgentId!.Value, cancellationToken),
-                "Harness could not securely download one or more attached files.", cancellationToken) is not { } attachmentIds)
+                "Harness could not securely download one or more attached files.", cancellationToken) is not { } staged)
             return;
+        var attachmentIds = staged.Ids;
         // "/name args" text naming a turn command (a template, /init) is admitted as
         // that command's expanded turn, keeping this message's provenance and order.
         var messageCommand = await commandService.ResolveMessageAsync(receipt, cancellationToken);
@@ -697,7 +698,7 @@ internal sealed class ChannelInboxWorker(
         // A command turn is never delivered as steering: it is its own turn.
         var (admission, steeringTarget) = messageCommand?.Contention is { } contention
             ? (new ConversationTurnAdmissionOutcome(contention), null)
-            : await AdmitTurnAsync(receipt, attachmentIds, messageCommand?.Turn, cancellationToken);
+            : await AdmitTurnAsync(receipt, attachmentIds, messageCommand?.Turn, staged.Note, cancellationToken);
         switch (admission.Status)
         {
             case ConversationTurnAdmissionStatus.Admitted:
@@ -780,10 +781,11 @@ internal sealed class ChannelInboxWorker(
         ChannelInboundReceipt receipt,
         IReadOnlyList<Guid> attachmentIds,
         CommandTurn? commandTurn,
+        string? attachmentNote,
         CancellationToken cancellationToken)
     {
         var steering = (ChannelSteeringTarget?)null;
-        var outcome = await AdmitTurnAsync(receipt, attachmentIds, commandTurn,
+        var outcome = await AdmitTurnAsync(receipt, attachmentIds, commandTurn, attachmentNote,
             target => steering = target, cancellationToken);
         return (outcome, steering);
     }
@@ -792,6 +794,7 @@ internal sealed class ChannelInboxWorker(
         ChannelInboundReceipt receipt,
         IReadOnlyList<Guid> attachmentIds,
         CommandTurn? commandTurn,
+        string? attachmentNote,
         Action<ChannelSteeringTarget> steerable,
         CancellationToken cancellationToken)
     {
@@ -942,8 +945,11 @@ internal sealed class ChannelInboxWorker(
                 senderLabel, cancellationToken);
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId,
-            ProjectContent(commandTurn is null ? receipt : receipt with { Content = commandTurn.Content }, senderLabel,
-                replyLabel),
+            ProjectContent(receipt with
+            {
+                // Files left out at staging are named after the text, so the model knows they were sent.
+                Content = (commandTurn?.Content ?? receipt.Content!) + (attachmentNote is null ? "" : "\n\n" + attachmentNote)
+            }, senderLabel, replyLabel),
             $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
             cancellationToken, receipt.QuestionId, modelSelection: commandTurn?.Model);
         if (outcome.Status == ConversationTurnAdmissionStatus.Busy && commandTurn is null
@@ -1139,11 +1145,12 @@ internal sealed class ChannelInboxWorker(
     }
 
     // Stages an event's files; null when a failure was answered (or requeued) instead.
-    private async Task<IReadOnlyList<Guid>?> StageOrRespondAsync(
+    private async Task<T?> StageOrRespondAsync<T>(
         ChannelInboundReceipt receipt,
-        Func<Task<IReadOnlyList<Guid>>> stage,
+        Func<Task<T>> stage,
         string unavailable,
         CancellationToken cancellationToken)
+        where T : class
     {
         try
         {

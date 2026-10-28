@@ -401,13 +401,15 @@ async function delay(ms, signal) {
   })
 }
 
+// timeoutMs null: the caller's signal alone bounds the wait.
 async function nextFrame(reader, signal, timeoutMs = MEDIA_CAPTURE_LIMITS.noFrameTimeoutMs) {
   abort(signal)
   let timer
   const controller = new AbortController()
   const canceled = () => controller.abort(reason(signal.reason))
   signal.addEventListener('abort', canceled, { once: true })
-  timer = setTimeout(() => controller.abort(new Error('Cloak media produced no frame within five seconds.')), timeoutMs)
+  if (timeoutMs !== null)
+    timer = setTimeout(() => controller.abort(new Error('Cloak media produced no frame within five seconds.')), timeoutMs)
   try {
     const item = await reader.next(controller.signal)
     if (!item) throw new Error('The selected Cloak media track ended before capture completed.')
@@ -469,7 +471,10 @@ async function frameBeforeEnd(reader, signal, end) {
   const canceled = () => controller.abort(reason(signal.reason))
   signal.addEventListener('abort', canceled, { once: true })
   const timer = setTimeout(() => controller.abort(expired), remaining)
-  try { return await nextFrame(reader, controller.signal) }
+  // Inside an established window only its end bounds the wait: a silent gap longer than the
+  // first-frame timeout keeps the PCM received so far (no silence is synthesized), and a window
+  // with no samples at all still fails below.
+  try { return await nextFrame(reader, controller.signal, null) }
   catch (error) { if (error === expired && !signal.aborted) return null; throw error }
   finally { clearTimeout(timer); signal.removeEventListener('abort', canceled) }
 }

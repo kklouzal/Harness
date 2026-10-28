@@ -39,6 +39,45 @@ public sealed partial class ChannelTransportPostgreSqlTests
         Assert.Equal(2, plugin.DownloadCount);
     }
 
+    [PostgreSqlFact]
+    public async Task AFileOverThePerFileLimitIsNamedInTheTurnAndTheRestIsDelivered()
+    {
+        var plugin = new AttachmentPlugin("first staged bytes"u8.ToArray());
+        await using var fixture = await NativeFixture.CreateAsync(plugin: plugin);
+        // The adapter reports the second file too large (Cloak's bridge does, by observed size).
+        plugin.BeforeDownload = _ => plugin.DownloadCount == 2
+            ? Task.FromException(new ChannelAttachmentTooLargeException("too large", 30 * 1024 * 1024 + 512 * 1024))
+            : Task.CompletedTask;
+        var inbox = fixture.Factory.Services.GetRequiredService<ChannelInboxStore>();
+        await inbox.ReceiveAsync(fixture.AccountContext, TwoFiles("one-too-large"), CancellationToken.None);
+        var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+        await CreateInboxWorker(fixture.Factory, inbox, Ingress(fixture, plugin)).ProcessAsync(receipt, CancellationToken.None);
+        Assert.Equal("admitted", await fixture.ScalarAsync<string>("SELECT status FROM channel_inbound_events WHERE id=@source", ("source", receipt.Id)));
+        var run = await fixture.ScalarAsync<Guid>("SELECT run_id FROM channel_inbound_events WHERE id=@source", ("source", receipt.Id));
+        Assert.Equal("retain both exact files\n\n[Not attached: \"second.txt\" (30.5 MiB), because it is larger than the 25 MiB per-file limit.]",
+            await fixture.ScalarAsync<string>("SELECT content FROM messages WHERE run_id=@run AND role='user'", ("run", run)));
+        Assert.Equal("first.txt", await fixture.ScalarAsync<string>("""
+            SELECT string_agg(a.original_file_name, ',') FROM message_attachments a
+            JOIN messages m ON m.id=a.message_id WHERE m.run_id=@run
+            """, ("run", run)));
+        Assert.Equal(2, plugin.DownloadCount);
+    }
+
+    [Fact]
+    public void SkippedFilesAreNamedWithTheirSizeAndLimitOnOneLineEach()
+    {
+        Assert.Null(ChannelStagedAttachments.None.Note);
+        var staged = new ChannelStagedAttachments([], [
+            new("clip \"final\"\n.mp4", 26 * 1024 * 1024, ChannelSkippedAttachment.FileSize),
+            new("big.bin", null, ChannelSkippedAttachment.FileSize),
+            new("tail.zip", 20 * 1024 * 1024, ChannelSkippedAttachment.TurnSize)]);
+        Assert.Equal(
+            "[Not attached: \"clip 'final' .mp4\" (26 MiB), because it is larger than the 25 MiB per-file limit.]\n"
+            + "[Not attached: \"big.bin\", because it is larger than the 25 MiB per-file limit.]\n"
+            + "[Not attached: \"tail.zip\" (20 MiB), because it would pass the 150 MiB per-message limit.]",
+            staged.Note);
+    }
+
     [PostgreSqlTheory]
     [InlineData(false)]
     [InlineData(true)]

@@ -442,6 +442,8 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
                 BufferSize = 4_096,
                 Options = FileOptions.Asynchronous | FileOptions.WriteThrough
             };
+            // CreateNew applies this mode atomically at creation (the umask can only remove
+            // bits), so no credential byte is ever written to a group- or world-readable file.
             if (!OperatingSystem.IsWindows())
                 options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
             var stream = new FileStream(temporary, options);
@@ -449,8 +451,6 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
             Exception? writeFailure = null;
             try
             {
-                // Set the restrictive mode before any credential bytes are written.
-                SetFileMode(temporary);
                 var bytes = Encoding.UTF8.GetBytes(content);
                 await stream.WriteAsync(bytes, cancellationToken);
                 stream.Flush(flushToDisk: true);
@@ -492,12 +492,6 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite |
                                       UnixFileMode.UserExecute);
-    }
-
-    private static void SetFileMode(string path)
-    {
-        if (!OperatingSystem.IsWindows())
-            File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
     }
 }
 
@@ -1064,6 +1058,8 @@ internal sealed class CloakBridgeLauncher(
                 requireExistingIdentity = await credentials.ReadIdentityAsync(account, cancellationToken) is not null,
                 keystorePath,
                 mediaRoot,
+                // Harness's own per-file limit; Cloak's download path has no tier limit.
+                inboundAttachmentMaxBytes = AttachmentLimits.MaxFileBytes,
                 outboundAttachmentLimits = new
                 {
                     maxFiles = CloakOutboundAttachmentLimits.MaxFiles,
@@ -1870,6 +1866,9 @@ internal sealed partial class CloakBridgeProcess(
             }, cancellationToken, beforeWrite: () => spool.Dispatched = true);
             var result = await completion.Task.WaitAsync(
                 TimeSpan.FromMinutes(2), cancellationToken);
+            if (result.TooLarge)
+                throw new ChannelAttachmentTooLargeException(
+                    "The Cloak attachment exceeds the per-file size limit.", result.ByteLength);
             if (!result.Succeeded)
                 throw new ChannelAttachmentUnavailableException(
                     result.Error ?? "Cloak could not download the attachment.",
@@ -2459,11 +2458,27 @@ internal sealed partial class CloakBridgeProcess(
             byteLength = parsed;
         }
         var didSucceed = succeeded.GetBoolean();
-        if (didSucceed != byteLength.HasValue) return false;
-        result = new(didSucceed, retryable.GetBoolean(), byteLength,
+        // A download over the per-file limit is a permanent failure that names its observed size.
+        var tooLarge = false;
+        if (value.TryGetProperty("tooLarge", out var tooLargeValue))
+        {
+            if (tooLargeValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False)) return false;
+            tooLarge = tooLargeValue.GetBoolean();
+        }
+        long? observed = null;
+        if (tooLarge)
+        {
+            if (didSucceed || retryable.GetBoolean() || byteLength.HasValue
+                || !value.TryGetProperty("observedByteLength", out var observedValue)
+                || !observedValue.TryGetInt64(out var observedLength)
+                || observedLength <= AttachmentLimits.MaxFileBytes) return false;
+            observed = observedLength;
+        }
+        else if (didSucceed != byteLength.HasValue) return false;
+        result = new(didSucceed, retryable.GetBoolean(), byteLength ?? observed,
             value.TryGetProperty("error", out var error)
             && error.ValueKind == JsonValueKind.String
-                ? CloakBridgeLauncher.Bound(error.GetString()!, 1_000) : null);
+                ? CloakBridgeLauncher.Bound(error.GetString()!, 1_000) : null, tooLarge);
         return true;
     }
 
@@ -2831,7 +2846,8 @@ internal sealed record AttachmentOperationResult(
     bool Succeeded,
     bool Retryable,
     long? ByteLength,
-    string? Error);
+    string? Error,
+    bool TooLarge = false);
 
 internal sealed record CloakChannelResolution(
     string Id,
