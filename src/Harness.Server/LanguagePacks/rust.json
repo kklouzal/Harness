@@ -3,32 +3,16 @@
   "id": "rust",
   "version": "2026.10.28",
   "language": "Rust",
-  "summary": "rust-analyzer 1.99.1 diagnostics and navigation, rustfmt formatting, cargo clippy project check (toolchain from the image).",
+  "summary": "rust-analyzer 1.99.1 diagnostics and navigation, rustfmt formatting, cargo clippy project check (toolchain and rust-analyzer from the image).",
   "files": [
     { "pattern": "*.rs", "language_id": "rust" }
   ],
   "requires": [
+    { "name": "rust-analyzer", "path": "/opt/harness-rust/bin/rust-analyzer" },
     { "name": "cargo", "path": "/opt/harness-rust/bin/cargo" },
     { "name": "rustfmt", "path": "/opt/harness-rust/bin/rustfmt" }
   ],
   "components": [
-    {
-      "id": "rust-analyzer",
-      "name": "rust-analyzer",
-      "version": "1.99.1",
-      "licence": "MIT OR Apache-2.0",
-      "licence_url": "https://github.com/rust-lang/rust-analyzer/blob/master/LICENSE-MIT",
-      "artifact": {
-        "url": "https://static.rust-lang.org/dist/2026-10-15/rust-analyzer-1.99.1-x86_64-unknown-linux-gnu.tar.gz",
-        "bytes": 14400297,
-        "sha256": "48e50cc4a7b6b1a2917651f0849b6e1e80ac036b522a4fbcd6249fb71a14ff00",
-        "archive": "tar.gz",
-        "strip_prefix": "rust-analyzer-1.99.1-x86_64-unknown-linux-gnu/",
-        "max_unpacked_bytes": 64000000,
-        "max_entries": 64
-      },
-      "executables": ["rust-analyzer-preview/bin/rust-analyzer"]
-    },
     {
       "id": "rust-src",
       "name": "Rust standard library source",
@@ -48,7 +32,7 @@
   ],
   "language_server": {
     "id": "rust-analyzer",
-    "command": "${component:rust-analyzer}/rust-analyzer-preview/bin/rust-analyzer",
+    "command": "${tool:rust-analyzer}",
     "environment": { "RUST_SRC_PATH": "${component:rust-src}/rust-src/lib/rustlib/src/rust/library" },
     "initialization_options": {
       "cargo": { "targetDir": "${root}/.home/.cache/rust-analyzer/target" },
@@ -62,7 +46,7 @@
         "checkOnSave": false
       }
     },
-    "memory_limit_mib": 1536,
+    "memory_limit_mib": 1024,
     "startup_timeout_seconds": 60,
     "idle_timeout_minutes": 90
   },
@@ -74,7 +58,7 @@
     "timeout_seconds": 15
   },
   "default_ignores": ["target/"],
-  "notes": "rust-analyzer uses cargo and rustc 1.99.1 from the execution image and the standard library source from this pack; it reads Cargo.toml and needs the dependencies fetched (cargo fetch with exec) to resolve them. Build scripts and proc macros run in the worktree sandbox with their output under .home/.cache/rust-analyzer, not target/. The clippy project check (cargo clippy --all-targets --offline) uses the committed Cargo.lock and the dependencies already fetched under .home/.cargo; its build cache is kept outside the worktree between runs. rustfmt follows rustfmt.toml; files are formatted as edition 2021 unless rustfmt.toml sets one.",
+  "notes": "rust-analyzer, cargo and rustc 1.99.1 come from the execution image (rust-analyzer links the toolchain's own rustc library) and the standard library source from this pack; it reads Cargo.toml and needs the dependencies fetched (cargo fetch with exec) to resolve them. Build scripts and proc macros run in the worktree sandbox with their output under .home/.cache/rust-analyzer, not target/. The clippy project check (cargo clippy --all-targets --offline) uses the committed Cargo.lock and the dependencies already fetched under .home/.cargo; its build cache is kept outside the worktree between runs. rustfmt follows rustfmt.toml; formatting after edits parses files as edition 2021.",
   "project_checks": [
     {
       "id": "clippy",

@@ -6,7 +6,7 @@
 // --malformed-header, --bad-json, --slow-init=MS, --never-publish, --hang-shutdown,
 // --marker=PATH (append one line per start, for restart counting), --allocate=MB (hold that
 // much resident memory), --exit-after=MS (exit that long after initialized), --null-version
-// (publish "version": null), --reencode-uris (publish URIs re-encoded with encodeURI), --many=N
+// (publish "version": null), --watch-parent (exit unless initialize names no parent processId), --reencode-uris (publish URIs re-encoded with encodeURI), --many=N
 // (N extra error diagnostics per document).
 import { appendFileSync } from 'node:fs'
 import { randomFillSync } from 'node:crypto'
@@ -87,6 +87,8 @@ function handle(message) {
   const reply = result => send({ jsonrpc: '2.0', id, result })
   switch (method) {
     case 'initialize': {
+      // Like vscode-languageserver's parent watchdog, which fails inside the signal-scoped sandbox.
+      if (flags.has('--watch-parent') && params.processId !== null) process.exit(1)
       const answer = () => reply({
         capabilities: {
           positionEncoding: encoding,

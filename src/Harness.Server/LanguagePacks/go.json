@@ -38,6 +38,7 @@
     "command": "${tool:gopls}",
     "args": ["serve"],
     "environment": { "GOTOOLCHAIN": "local", "GOTELEMETRY": "off" },
+    "settings": { "gopls": { "diagnosticsDelay": "0s" } },
     "memory_limit_mib": 1024,
     "startup_timeout_seconds": 30,
     "idle_timeout_minutes": 90

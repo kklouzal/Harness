@@ -190,6 +190,16 @@ public sealed class LanguageServerRuntimeTests
     }
 
     [Fact]
+    public async Task InitializeNamesNoParentProcessForServersToWatch()
+    {
+        await using var fixture = new LanguageRuntimeFixture();
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest(serverArgs: ["--watch-parent"]));
+        var result = await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "ERROR: x\n", null, Wait, TestContext.Current.CancellationToken);
+        Assert.Equal(LanguageStatus.Ok, result.Status);
+        Assert.Equal("ready", Assert.Single(fixture.Manager.Status()).State);
+    }
+
+    [Fact]
     public async Task ListingAnalysedFilesNeverStartsAServer()
     {
         await using var fixture = new LanguageRuntimeFixture();

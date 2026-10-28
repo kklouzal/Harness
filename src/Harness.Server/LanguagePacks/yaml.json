@@ -46,6 +46,7 @@
     "id": "yaml-language-server",
     "command": "${tool:node}",
     "args": ["${component:vscode-yaml}/extension/dist/languageserver.js", "--stdio"],
+    "initialization_options": { "l10nPath": "${component:vscode-yaml}/extension/dist/l10n" },
     "settings": {
       "yaml": {
         "validate": true,

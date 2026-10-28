@@ -80,6 +80,11 @@ internal sealed class LanguagePackProjectChecks(ILanguagePackSource packs, IExec
     internal Task<ProjectCheckReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds, CancellationToken token) =>
         RunAsync(root, packIds, null, DefaultTimeout, token);
 
+    /// <summary>Runs the checks scoped to <paramref name="changedPaths"/> (null: a full run) within the default budget.</summary>
+    internal Task<ProjectCheckReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds,
+        IReadOnlyList<string>? changedPaths, CancellationToken token) =>
+        RunAsync(root, packIds, changedPaths, DefaultTimeout, token);
+
     /// <summary>
     /// Runs the checks scoped to <paramref name="changedPaths"/> (root-relative; null for a full run)
     /// within <paramref name="timeout"/> (1 s to 30 min, shared by every check of the request).

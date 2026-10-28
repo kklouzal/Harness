@@ -113,6 +113,9 @@ internal sealed partial record LanguagePackManifest(
     [GeneratedRegex(@"\$\{(?<kind>component|tool|pack|root|file|scratch)(?::(?<name>[a-z][a-z0-9-]{0,31}))?\}", RegexOptions.CultureInvariant)]
     private static partial Regex PlaceholderPattern();
 
+    /// <summary>The check id the project-diagnostics view uses for language-server findings; no pack check may use it.</summary>
+    internal const string ReservedCheckId = "language-server";
+
     /// <summary>A project check's file list: one whole argument that becomes one argument per file.</summary>
     internal const string FilesPlaceholder = "${files}";
 
@@ -227,6 +230,9 @@ internal sealed partial record LanguagePackManifest(
                 "timeout_seconds", "when_files", "scope", "files", "requires_paths", "config_files", "default_args"],
                 ["id", "name", "command", "output", "timeout_seconds", "scope"]);
             var id = Identifier(check, path, "id");
+            // The project-diagnostics view files the language servers' own findings under this id.
+            if (id == ReservedCheckId)
+                throw new LanguagePackManifestException(path + ".id", $"\"{ReservedCheckId}\" is reserved");
             var name = Text(check, path, "name", 64);
             var command = Command(check, path);
             var scope = String(check, path, "scope", 16) switch

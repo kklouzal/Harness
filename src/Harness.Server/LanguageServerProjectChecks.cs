@@ -71,7 +71,12 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         var deadline = DateTimeOffset.UtcNow + budget;
         var packs = ResolvePacks(packIds);
         var results = new List<ProjectCheckResult>();
-        PruneScratch(root);
+        try { PruneScratch(root); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            // Pruning bounds the caches; a failed pass leaves them for the next request and never blocks the checks.
+            manager.Logger?.LogWarning(exception, "Project-check cache pruning failed for {Project}", root.ProjectDirectory);
+        }
         foreach (var (id, pack, problem) in packs)
         {
             if (pack is null)
@@ -358,7 +363,20 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             ScopedPaths = scopedPaths, AnalyzedFiles = fileCount
         };
         if (run.TimedOut)
-            return baseline with { Status = Timeout, Message = $"{check.Name} exceeded its time limit and was stopped." };
+        {
+            // Findings printed before the stop are still reported (a long clang-tidy or cargo run
+            // streams them), marked truncated: the run did not cover everything.
+            var partial = LanguagePackCheckOutputs.Parse(check.Output, run.Output, complete: false, root.Worktree, check.Id);
+            return baseline with
+            {
+                Status = Timeout,
+                Message = $"{check.Name} exceeded its time limit and was stopped"
+                          + (partial.Items.Count > 0 ? $"; {partial.Items.Count} findings printed before the stop are listed." : "."),
+                Totals = ProjectCheckTotals.Of(partial.Items),
+                Items = Ordered(partial.Items).Take(Options.MaximumProjectCheckItems).ToArray(),
+                Truncated = true
+            };
+        }
         if (run.Killed is not null) return baseline with { Status = Failed, Message = run.Killed };
         var parsed = LanguagePackCheckOutputs.Parse(check.Output, run.Output, run.OutputComplete, root.Worktree, check.Id);
         var findings = parsed.Items.Count + parsed.OutsideRoot;
@@ -372,9 +390,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                     (parsed.Malformed ? $"{check.Name} output could not be read as {check.Output}" : $"{check.Name} exited with {run.ExitCode}")
                     + (run.StderrTail.Trim().Length > 0 ? ": " + run.StderrTail.Trim() : "."), 1_000)
             };
-        var ordered = parsed.Items
-            .OrderBy(item => SeverityRank(item.Severity)).ThenBy(item => item.Path, StringComparer.Ordinal)
-            .ThenBy(item => item.Line).ThenBy(item => item.Column).ToArray();
+        var ordered = Ordered(parsed.Items);
         var notes = new List<string>();
         if (!run.OutputComplete) notes.Add($"Output beyond {Options.MaximumProjectCheckOutputBytes >> 20} MiB was not read.");
         if (truncatedFiles) notes.Add($"Only the first {Options.MaximumProjectCheckFiles} files were checked.");
@@ -388,6 +404,10 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             Message = notes.Count == 0 ? null : string.Join(" ", notes)
         };
     }
+
+    private static ProjectCheckItem[] Ordered(IEnumerable<ProjectCheckItem> items) => items
+        .OrderBy(item => SeverityRank(item.Severity)).ThenBy(item => item.Path, StringComparer.Ordinal)
+        .ThenBy(item => item.Line).ThenBy(item => item.Column).ToArray();
 
     internal static int SeverityRank(string severity) => severity switch
     {
@@ -533,7 +553,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                     var fields = stat[(stat.LastIndexOf(')') + 2)..].Split(' ');
                     // Fields after the command: state(0) ppid(1) ... utime(11) stime(12) cutime(13) cstime(14).
                     if (fields.Length > 14 && int.TryParse(fields[1], out var parent))
-                        stats[pid] = (parent, long.Parse(fields[11]) + long.Parse(fields[12]) + long.Parse(fields[13]) + long.Parse(fields[14]));
+                        stats[pid] = (parent, fields[11..15].Sum(field => long.Parse(field, System.Globalization.CultureInfo.InvariantCulture)));
                 }
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or FormatException) { }
             }

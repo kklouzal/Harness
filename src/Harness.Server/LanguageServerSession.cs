@@ -527,7 +527,11 @@ internal sealed class LanguageServerInstance
         var rootUri = LanguageUri.FromPath(_session.Root.Directory);
         var parameters = new JsonObject
         {
-            ["processId"] = Environment.ProcessId,
+            // Null, not the sidecar's pid: vscode-languageserver servers (Pyright, bash, YAML, JSON,
+            // ESLint) poll kill(processId, 0) every 3 s and exit when it fails, and Landlock's signal
+            // scoping makes that probe fail from inside the sandbox (EPERM). The sidecar owns server
+            // lifetime itself; the servers end with the sidecar's container.
+            ["processId"] = null,
             ["clientInfo"] = new JsonObject { ["name"] = "Harness" },
             ["locale"] = "en",
             ["rootPath"] = _session.Root.Directory,

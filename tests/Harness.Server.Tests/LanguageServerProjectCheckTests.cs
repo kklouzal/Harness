@@ -182,7 +182,8 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         runtime.Publish(manifest);
         var started = DateTimeOffset.UtcNow;
         var reply = await new LanguageProjectCheckRunner(runtime.Manager).RunAsync(Root(), ["fake"], null, TimeSpan.FromSeconds(60), Token);
-        Assert.Equal("timeout", reply.Packs[0].Status);
+        Assert.Equal(("timeout", true), (reply.Packs[0].Status, reply.Packs[0].Truncated));
+        Assert.Equal("early.fake", Assert.Single(reply.Packs[0].Items).Path); // Printed before the stop.
         Assert.True(DateTimeOffset.UtcNow - started < TimeSpan.FromSeconds(20));
         Assert.Equal("failed", reply.Packs[1].Status);
         Assert.Contains("exited with 3", reply.Packs[1].Message);
@@ -305,6 +306,8 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
 
         reply = await client.RunAsync(_layout.Descriptor(CodingMode.Build), ["fake"], ["a.fake"], TimeSpan.FromSeconds(30), Token);
         Assert.Equal(["a.fake"], Assert.Single(reply.Packs).ScopedPaths);
+        reply = await client.RunAsync(_layout.Descriptor(CodingMode.Plan), ["fake"], ["notes.txt"], Token);
+        Assert.Equal("skipped", Assert.Single(reply.Packs).Status);
 
         await Assert.ThrowsAsync<ArgumentException>(() => client.RunAsync(ExecRootDescriptor.Agent(_layout.AgentId), null, Token));
         using var http = app.GetTestClient();

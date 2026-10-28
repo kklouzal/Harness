@@ -2,7 +2,7 @@
 // GCC-style findings ("path:line:col: severity: message [code]") and probes its sandbox.
 // Modes: files (one warning per file, the message names HOME), probe (tries to write into the
 // working directory and into HOME, counts runs in a HOME file, reports each outcome), many N
-// (N distinct findings), flood MB (MB mebibytes of findings), sleep MS (then one finding),
+// (N distinct findings), flood MB (MB mebibytes of findings), sleep MS (one finding, the wait, another),
 // span (prints its start and end time, waiting ARG ms between), fail (stderr only, exit 3),
 // allocate MB (holds that much resident memory for 10 s).
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
@@ -46,6 +46,7 @@ switch (mode) {
     break
   }
   case 'sleep':
+    out('early.fake:1:1: warning: printed before the wait [early]')
     await sleep(Number(argument))
     out('slow.fake:1:1: warning: finished [slow]')
     break

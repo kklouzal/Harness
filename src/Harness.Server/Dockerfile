@@ -182,11 +182,11 @@ RUN --mount=type=cache,id=harness-language-archives,target=/var/cache/harness-la
         "${RUST_ARCHIVE_BYTES}" "${RUST_SHA256}" /var/cache/harness-language-archives/rust.tar.xz 900 \
     && tar -xJf /var/cache/harness-language-archives/rust.tar.xz --strip-components=1 -C /tmp/rust \
     && /tmp/rust/install.sh --prefix=/opt/harness-rust --disable-ldconfig \
-        --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu,rustfmt-preview,clippy-preview \
+        --components=rustc,cargo,rust-std-x86_64-unknown-linux-gnu,rustfmt-preview,clippy-preview,rust-analyzer-preview \
     && harness-fetch-pinned-archive "https://go.dev/dl/go${GO_VERSION}.linux-amd64.tar.gz" \
         "${GO_ARCHIVE_BYTES}" "${GO_SHA256}" /var/cache/harness-language-archives/go.tar.gz \
     && tar -xzf /var/cache/harness-language-archives/go.tar.gz -C /opt \
-    && /opt/harness-rust/bin/rustc --version && /opt/go/bin/go version \
+    && /opt/harness-rust/bin/rustc --version && /opt/harness-rust/bin/rust-analyzer --version && /opt/go/bin/go version \
     && harness-record-container-packages apt \
     && rm -rf /tmp/rust /var/lib/apt/lists/*
 # gopls (the go language pack's server) has no official prebuilt binary; it is built here from the

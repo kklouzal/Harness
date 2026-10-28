@@ -140,6 +140,7 @@ public sealed class LanguagePackManifestTests
             ("file placeholder in check", m => Check(m, 1)["args"] = new JsonArray("${file}"), "$.project_checks[1].args[0]"),
             ("traversing required path", m => Check(m)["requires_paths"] = new JsonArray("../x"), "$.project_checks[0].requires_paths[0]"),
             ("duplicate check id", m => Check(m, 1)["id"] = "lint", "$.project_checks"),
+            ("reserved check id", m => Check(m, 1)["id"] = "language-server", "$.project_checks[1].id"),
             ("three checks", m => m["project_checks"]!.AsArray().Add(Check(m, 1).DeepClone()), "$.project_checks"),
             ("unknown check property", m => Check(m)["parallel"] = true, "$.project_checks[0].parallel"),
             ("bad check pattern", m => Check(m)["files"] = new JsonArray("src/*.fake"), "$.project_checks[0].files[0]")

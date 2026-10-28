@@ -105,6 +105,8 @@ internal sealed class LanguageServerManager : IAsyncDisposable
 
     internal LanguageRuntimeOptions Options => _options;
 
+    internal ILogger? Logger => _logger;
+
     /// <summary>Resolves a published pack by id and exact version; a changed index is reported, not followed.</summary>
     internal InstalledLanguagePack ResolvePack(string id, string version)
     {
