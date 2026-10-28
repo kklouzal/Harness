@@ -184,8 +184,10 @@ internal sealed class WorkspaceShellScriptReader(string workspace, ShellPathRoot
                 int read;
                 while (total < buffer.Length && (read = stream.Read(buffer, total, buffer.Length - total)) > 0)
                     total += read;
+                // A file over the bound still reports its first bytes: the caller decides from
+                // them whether it is shell text at all (a large binary is never analysed).
                 return total > maximumBytes
-                    ? new(ShellScriptReadStatus.TooLarge)
+                    ? new(ShellScriptReadStatus.TooLarge, buffer[..maximumBytes])
                     : new(ShellScriptReadStatus.Found, buffer[..total]);
             }
             catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception))
@@ -211,7 +213,7 @@ internal sealed record ShellPathRoot(string ExecVisibleRoot, string? ServerRoot)
 /// and well-known file commands read or write, and the constructs whose commands are only
 /// known at run time. It never runs anything. See docs/execution.md "Deny rules".
 /// </summary>
-internal sealed class BashCommandAnalyzer
+internal sealed partial class BashCommandAnalyzer
 {
     internal const int MaxDepth = 4;
     internal const int MaxScriptBytes = 256 * 1024;
@@ -273,6 +275,10 @@ internal sealed class BashCommandAnalyzer
         /// <summary>Alias definitions; opaque only when <see cref="ExpandAliases"/> also appears.</summary>
         internal readonly List<(string Source, string Origin)> AliasDefinitions = [];
         internal bool ExpandAliases;
+        /// <summary>Root-relative directories cd/pushd may have changed to, in text order.</summary>
+        internal readonly List<string> DirectoryChanges = [];
+        /// <summary>A cd/pushd/popd whose target is only known at run time.</summary>
+        internal bool ComputedDirectoryChange;
         internal int TotalBytes;
         internal int Scripts;
         internal bool CommandLimitReported;
@@ -345,12 +351,25 @@ internal sealed class BashCommandAnalyzer
                 case "file_redirect":
                     ProcessRedirect(scope, node);
                     break;
+                case "variable_assignment":
+                    CheckStartupVariable(scope, tree.ChildByField(node, "name") is { } assigned ? tree.Text(assigned) : null,
+                        tree.Text(node));
+                    break;
             }
         }
         // Functions never called here may still run (traps, other scripts): analyse with unknown parameters.
         foreach (var function in bindings.AllFunctions.Where(function => !scope.Inlined.Contains(function)).ToArray())
             foreach (var command in bindings.DeferredCommands(function))
                 ProcessCommand(scope with { Positional = null, PositionalOwner = function }, command);
+    }
+
+    // BASH_ENV (non-interactive bash) and ENV (sh, interactive bash) name a file the next shell
+    // runs before its own commands; that file is not part of the analysed text.
+    private void CheckStartupVariable(Scope scope, string? name, string source)
+    {
+        if (name is "BASH_ENV" or "ENV")
+            Opaque(scope, "shell startup file variable", source,
+                $"{name} makes a later shell run a startup file before its commands, and that file cannot be inspected here. Run the file as a script (bash <file>) instead of naming it in {name}.");
     }
 
     private void ProcessRedirect(Scope scope, int node)
@@ -469,6 +488,14 @@ internal sealed class BashCommandAnalyzer
                 $"The command name '{name.Source}' contains an unquoted glob or brace that bash expands before running, so the program that runs cannot be checked against the shell and path rules. Write the command name literally.");
             return;
         }
+        // An unquoted $IFS splits its word when the command runs (git${IFS}push is two words), so
+        // neither the program nor its arguments can be matched as written.
+        if (argv.Any(word => word.Parts.Any(part => part.Dynamic && !part.Quoted) && IfsReference().IsMatch(word.Source)))
+        {
+            Opaque(scope, "word split at run time", source,
+                "A word contains an unquoted $IFS, so how the command splits into words is only known when it runs. Write the words separately.");
+            return;
+        }
         string command;
         var literalName = name.Literal;
         if (literalName is null)
@@ -489,7 +516,20 @@ internal sealed class BashCommandAnalyzer
         switch (command)
         {
             case "env":
+                foreach (var assignment in arguments.TakeWhile(word => word.Literal is { } literal && (literal.StartsWith('-') || literal.Contains('='))))
+                    if (assignment.Literal is { } literal && literal.IndexOf('=') is > 0 and var equals)
+                        CheckStartupVariable(scope, literal[..equals], source);
                 UnwrapEnv(scope, node, arguments, source);
+                return;
+            case "coproc":
+                // coproc [NAME] COMMAND: a simple command runs as written (NAME is only for compounds).
+                Continue(scope, node, arguments, source);
+                return;
+            case "mapfile" or "readarray":
+                InspectMapfileCallback(scope, arguments, source);
+                return;
+            case "cd" or "pushd" or "popd":
+                RecordDirectoryChange(scope, command, arguments);
                 return;
             case "command":
                 if (arguments.TakeWhile(IsOption).Any(word => word.Literal is "-v" or "-V" or "-vp" or "-pv" or "-Vp" or "-pV")) return;
@@ -631,6 +671,48 @@ internal sealed class BashCommandAnalyzer
             InspectScript(scope, name, source, "script run by path", arguments, requireShellInterpreter: true);
         CollectOperandPaths(scope, command, arguments);
     }
+
+    // mapfile/readarray -C CALLBACK evaluates CALLBACK (with index and line appended) as shell code.
+    private void InspectMapfileCallback(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
+    {
+        for (var index = 0; index < arguments.Count && IsOption(arguments[index]); index++)
+        {
+            var flags = arguments[index].Literal!.AsSpan(1);
+            for (var position = 0; position < flags.Length; position++)
+            {
+                if (!"dnOsucC".Contains(flags[position])) continue;
+                var attached = flags[(position + 1)..];
+                ShellWord? value = attached.Length > 0 ? ShellWord.FromLiteral(attached.ToString())
+                    : index + 1 < arguments.Count ? arguments[++index] : null;
+                if (flags[position] == 'C' && value is not null)
+                    AnalyzeCode(scope, [value], source, "mapfile callback",
+                        "Write the callback literally, or process the lines in a loop instead of a callback.");
+                break;
+            }
+        }
+    }
+
+    // cd/pushd change the directory later relative paths resolve from; the analysis resolves
+    // scripts from the root and from every literal directory the text may have changed to.
+    private void RecordDirectoryChange(Scope scope, string command, IReadOnlyList<ShellWord> arguments)
+    {
+        var state = scope.State;
+        var operands = arguments.SkipWhile(word => command == "cd" ? IsOption(word) : word.Literal is "-n").ToArray();
+        if (command == "popd" || operands.Length > 1) { state.ComputedDirectoryChange = true; return; }
+        var target = operands.Length == 0 ? (command == "cd" ? "~" : null) : operands[0].Literal;
+        if (target is null or "-" || target.StartsWith('+') || target.StartsWith('-')) { state.ComputedDirectoryChange = true; return; }
+        string? relative;
+        if (target == "~" || target.StartsWith("~/", StringComparison.Ordinal)) relative = ".home" + target[1..];
+        else if (target.StartsWith('/')) relative = _root is null ? null : WorkspaceRelative(target, _root);
+        else relative = state.DirectoryChanges.Count > 0 ? state.DirectoryChanges[^1] + "/" + target : target;
+        if (relative is null || NormalizeRelative(relative) is not { } normalized) { state.ComputedDirectoryChange = true; return; }
+        if (!state.DirectoryChanges.Contains(normalized)) state.DirectoryChanges.Add(normalized);
+    }
+
+    // A word that expands IFS and has an unquoted run-time part (quoting is per part, so a quoted
+    // "${IFS}" next to another unquoted value also counts: rare, and refusal is the safe side).
+    [System.Text.RegularExpressions.GeneratedRegex(@"\$\{?[#!]?IFS(?:$|[^A-Za-z0-9_])", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex IfsReference();
 
     private static readonly HashSet<string> CodeRunningCommands = new(StringComparer.Ordinal)
     {
@@ -1025,6 +1107,8 @@ internal sealed class BashCommandAnalyzer
         var index = 0;
         var commandString = false;
         var readStdin = false;
+        bool interactive = false, login = false, noRc = false, noProfile = false;
+        ShellWord? rcFile = null;
         while (index < arguments.Count)
         {
             var literal = arguments[index].Literal;
@@ -1037,14 +1121,35 @@ internal sealed class BashCommandAnalyzer
             if (literal.Length < 2 || literal[0] is not ('-' or '+')) break;
             if (literal.StartsWith("--", StringComparison.Ordinal))
             {
+                interactive |= literal == "--interactive";
+                login |= literal == "--login";
+                noRc |= literal == "--norc";
+                noProfile |= literal == "--noprofile";
+                if (literal is "--rcfile" or "--init-file" && index + 1 < arguments.Count) rcFile = arguments[index + 1];
                 index += literal is "--rcfile" or "--init-file" ? 2 : 1;
                 continue;
             }
             var flags = literal.AsSpan(1);
             if (literal[0] == '-' && flags.Contains('c')) commandString = true;
             if (literal[0] == '-' && (flags.Contains('s') || flags.Contains('i'))) readStdin = true;
+            interactive |= literal[0] == '-' && flags.Contains('i');
+            login |= literal[0] == '-' && flags.Contains('l');
             // -o/-O (and +o/+O) take the next word as an option name.
             index += flags.ContainsAny("oO") ? 2 : 1;
+        }
+        // An interactive bash runs its rc file (~/.bashrc, or --rcfile) and a login shell its profile
+        // (~/.bash_profile, ~/.bash_login, ~/.profile) before any command. HOME is the root's .home,
+        // which commands can write, so those files are inspected like sourced scripts (a missing
+        // one runs nothing; one written by the same command is opaque). $ENV is refused where assigned.
+        if (_scripts is not null)
+        {
+            var startup = new List<ShellWord>();
+            if (login && !noProfile)
+                startup.AddRange((shell == "bash" ? new[] { ".bash_profile", ".bash_login", ".profile" } : [".profile"])
+                    .Select(name => ShellWord.FromLiteral(".home/" + name)));
+            if (interactive && !noRc && shell == "bash") startup.Add(rcFile ?? ShellWord.FromLiteral(".home/.bashrc"));
+            foreach (var file in startup)
+                InspectScriptAt(scope, file, source, $"{shell} startup file", null, requireShellInterpreter: true);
         }
         var operands = arguments.Skip(index).ToArray();
         if (commandString)
@@ -1143,11 +1248,36 @@ internal sealed class BashCommandAnalyzer
         return parent >= 0 && tree.Kind(parent) == "pipeline" && tree.NamedChildren(parent).First() != current;
     }
 
-    /// <summary>Reads and analyses a workspace script named by <paramref name="path"/>.</summary>
+    /// <summary>
+    /// Reads and analyses a workspace script named by <paramref name="path"/>. After a cd/pushd in
+    /// the same text, a relative path is resolved from the root and from every literal directory
+    /// the text may have changed to; after a change to a run-time directory it cannot be resolved.
+    /// </summary>
     private void InspectScript(Scope scope, ShellWord path, string source, string construct,
         IReadOnlyList<ShellWord>? arguments, bool requireShellInterpreter = false)
     {
         if (path.Resolved is [var resolvedPath]) path = resolvedPath;
+        var state = scope.State;
+        if (path.Literal is not { } literal || literal.StartsWith('/') || literal.StartsWith('~')
+            || state.DirectoryChanges.Count == 0 && !state.ComputedDirectoryChange)
+        {
+            InspectScriptAt(scope, path, source, construct, arguments, requireShellInterpreter);
+            return;
+        }
+        if (state.ComputedDirectoryChange)
+        {
+            Opaque(scope, construct + " after a change to a run-time directory", source,
+                $"'{literal}' is run after cd to a directory only known at run time, so which file runs cannot be inspected. Run it by its path from the workspace root.");
+            return;
+        }
+        foreach (var directory in state.DirectoryChanges.ToArray().Prepend(""))
+            InspectScriptAt(scope, directory.Length == 0 ? path : ShellWord.FromLiteral(directory + "/" + literal),
+                source, construct, arguments, requireShellInterpreter);
+    }
+
+    private void InspectScriptAt(Scope scope, ShellWord path, string source, string construct,
+        IReadOnlyList<ShellWord>? arguments, bool requireShellInterpreter)
+    {
         // A script's $@ is bound when its invocation's words are all known (count and bounds).
         if (arguments is not null && (arguments.Count > MaxPositionalWords || arguments.Any(word => word.UnknownWordCount))) arguments = null;
         if (path.Literal is not { } literal)
@@ -1204,6 +1334,8 @@ internal sealed class BashCommandAnalyzer
                     Opaque(scope, construct + " outside the workspace", source,
                         $"'{resolved}' links to '{read.Target}' in a temporary directory, which cannot be inspected. Keep scripts inside the workspace.");
                 return;
+            case ShellScriptReadStatus.TooLarge when requireShellInterpreter && read.Content is { } prefix && !IsShellScript(prefix):
+                return; // A program run by path that is not shell (a built binary, a Python script) is not analysed.
             case ShellScriptReadStatus.TooLarge:
                 Opaque(scope, construct + " too large to inspect", source,
                     $"'{resolved}' exceeds {MaxScriptBytes / 1024} KiB. Split it into smaller scripts.");

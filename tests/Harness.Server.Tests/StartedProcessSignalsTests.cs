@@ -118,3 +118,45 @@ public sealed class StartedProcessSignalsTests
         Assert.Throws<InvalidOperationException>(() => StartedProcessSignals.ExpectedCommandLine(new ProcessStartInfo("/bin/tool", "a b")));
     }
 }
+
+public sealed class LanguageProcessStopTests
+{
+    [Fact]
+    public async Task AnUnconfirmedStopIsReturnedForTheOwningOutcomeNotSwallowed()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Process handles are a Linux contract.");
+        // A start whose argv is a single Arguments string cannot be proved by its command line,
+        // so supervised termination refuses it: the stop is unconfirmed and nothing is signaled.
+        using var process = Process.Start(new ProcessStartInfo("/bin/sleep", "60") { UseShellExecute = false })!;
+        try
+        {
+            var cleanup = await LanguageProcess.StopAsync(process, useTrustedLauncher: true);
+            Assert.NotNull(cleanup);
+            Assert.Contains("could not be confirmed stopped", cleanup);
+            Assert.False(process.HasExited);
+        }
+        finally
+        {
+            process.Kill();
+            await process.WaitForExitAsync(TestContext.Current.CancellationToken);
+        }
+        Assert.Null(await LanguageProcess.StopAsync(process, useTrustedLauncher: true)); // exited: nothing to stop
+    }
+
+    [Fact]
+    public void CleanupFailureKeepsThePrimaryFailureAndCancellation()
+    {
+        using var source = new CancellationTokenSource();
+        source.Cancel();
+        var cancelled = Assert.IsType<OperationCanceledException>(
+            LanguageProcess.WithCleanupFailure(new OperationCanceledException("cancelled", source.Token), "stuck"), exactMatch: false);
+        Assert.Equal(source.Token, cancelled.CancellationToken);
+        var cause = Assert.IsType<AggregateException>(cancelled.InnerException);
+        Assert.Equal(2, cause.InnerExceptions.Count);
+        var primary = new InvalidDataException("broken output");
+        var failed = Assert.IsType<IOException>(LanguageProcess.WithCleanupFailure(primary, "stuck"));
+        Assert.Contains("broken output", failed.Message);
+        Assert.Contains("stuck", failed.Message);
+        Assert.Same(primary, Assert.IsType<AggregateException>(failed.InnerException).InnerExceptions[0]);
+    }
+}

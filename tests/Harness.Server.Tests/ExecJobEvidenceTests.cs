@@ -99,6 +99,42 @@ public sealed class ExecJobEvidenceTests
         Assert.False(snapshot.RootElement.GetProperty("output_finalized").GetBoolean());
     }
 
+    private sealed class CodingBinding(Guid conversation) : ICodingRootSource
+    {
+        internal Guid Project { get; } = Guid.NewGuid();
+
+        public Task<CodingRootBinding?> FindCodingConversationAsync(Guid conversationId, CancellationToken cancellationToken) =>
+            Task.FromResult(conversationId == conversation ? new CodingRootBinding(Project, conversation, CodingMode.Build) : null);
+
+        public Task<Guid?> FindSubagentParentAsync(Guid conversationId, CancellationToken cancellationToken) =>
+            Task.FromResult<Guid?>(null);
+    }
+
+    private sealed class OfflineTrees : IProjectTreeGate
+    {
+        public Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken) =>
+            throw new ProjectStorageOfflineException(projectId, "The share did not answer.");
+    }
+
+    [PostgreSqlFact]
+    public async Task AnUnavailableRootLeavesEvidencePendingAsAnIOFailureNotAWorkerCrash()
+    {
+        await using var fixture = await Fixture.Create();
+        var token = TestContext.Current.CancellationToken;
+        await new SkillStore(fixture.ConnectionString).SetModeAsync(fixture.Owner, SkillMode.Active, token);
+        var job = await fixture.Job("execution_failed", true);
+        var offline = new ExecutionRootResolver(fixture.Workspaces, new CodingBinding(fixture.Conversation), new OfflineTrees());
+        // The worker reports IOException from capture and keeps running; before, the offline
+        // share's InvalidOperationException escaped and stopped the background job service.
+        var failure = await Assert.ThrowsAsync<IOException>(() =>
+            ExecJobEvidence.CaptureAsync(fixture.ConnectionString, offline, job, true, token));
+        Assert.IsType<ProjectStorageOfflineException>(failure.InnerException);
+        await Assert.ThrowsAsync<IOException>(() => ExecJobEvidence.BackfillAsync(fixture.ConnectionString, offline, token));
+        Assert.Null(await fixture.Snapshot(job));
+        await ExecJobEvidence.CaptureAsync(fixture.ConnectionString, fixture.Workspaces.AgentRoots(), job, true, token);
+        Assert.NotNull(await fixture.Snapshot(job)); // Still pending, so captured once the root is available.
+    }
+
     [PostgreSqlFact]
     public async Task RecoveryCapturesOnlyPreexistingStartedCancellationWithoutClaimingDrainedOutput()
     {
