@@ -353,7 +353,8 @@ internal sealed partial class BashCommandAnalyzer
                     break;
                 case "variable_assignment":
                     CheckStartupVariable(scope, tree.ChildByField(node, "name") is { } assigned ? tree.Text(assigned) : null,
-                        tree.Text(node));
+                        tree.Text(node), tree.ChildByField(node, "value") is { } assignedValue
+                            ? EvaluateWord(tree, assignedValue) : ShellWord.FromLiteral(""));
                     break;
             }
         }
@@ -365,11 +366,51 @@ internal sealed partial class BashCommandAnalyzer
 
     // BASH_ENV (non-interactive bash) and ENV (sh, interactive bash) name a file the next shell
     // runs before its own commands; that file is not part of the analysed text.
-    private void CheckStartupVariable(Scope scope, string? name, string source)
+    private void CheckStartupVariable(Scope scope, string? name, string source, ShellWord value)
     {
         if (name is "BASH_ENV" or "ENV")
             Opaque(scope, "shell startup file variable", source,
                 $"{name} makes a later shell run a startup file before its commands, and that file cannot be inspected here. Run the file as a script (bash <file>) instead of naming it in {name}.");
+        // GIT_CONFIG_KEY_<n> and GIT_CONFIG_PARAMETERS add git configuration for the git it runs; an
+        // alias.* entry makes a git subcommand name run another command (or shell code).
+        else if (name is not null && (name == "GIT_CONFIG_PARAMETERS" || GitConfigKeyVariable().IsMatch(name))
+                 && (value.Literal is not { } literal || literal.Contains("alias.", StringComparison.OrdinalIgnoreCase)))
+            GitAliasOpaque(scope, source);
+    }
+
+    [System.Text.RegularExpressions.GeneratedRegex(@"^GIT_CONFIG_KEY_[0-9]+$", System.Text.RegularExpressions.RegexOptions.CultureInvariant)]
+    private static partial System.Text.RegularExpressions.Regex GitConfigKeyVariable();
+
+    private void GitAliasOpaque(Scope scope, string source) =>
+        Opaque(scope, "git alias defined in the command", source,
+            "This command defines a git alias (alias.* through -c, --config-env or GIT_CONFIG_*), so the git subcommand that runs cannot be checked against the rules. Run the real git subcommand instead of an alias.");
+
+    // git's global options before the subcommand: -c NAME=VALUE and --config-env=NAME=ENVVAR set
+    // configuration for this run, so an alias.* entry turns the subcommand into another command.
+    private void InspectGitGlobalOptions(Scope scope, IReadOnlyList<ShellWord> arguments, string source)
+    {
+        for (var index = 0; index < arguments.Count; index++)
+        {
+            var literal = arguments[index].Literal;
+            if (literal is null || literal == "--" || !literal.StartsWith('-')) return; // the subcommand
+            ShellWord? setting = null;
+            if (literal is "-c" or "--config-env")
+                setting = index + 1 < arguments.Count ? arguments[++index] : null;
+            else if (literal.StartsWith("--config-env=", StringComparison.Ordinal))
+                setting = ShellWord.FromLiteral(literal["--config-env=".Length..]);
+            else if (literal is "-C" or "--git-dir" or "--work-tree" or "--namespace" or "--super-prefix" or "--exec-path"
+                     && !literal.Contains('='))
+            {
+                index++; // a separate value
+                continue;
+            }
+            if (setting is null) continue;
+            if (setting.Literal is not { } key || key.StartsWith("alias.", StringComparison.OrdinalIgnoreCase))
+            {
+                GitAliasOpaque(scope, source);
+                return;
+            }
+        }
     }
 
     private void ProcessRedirect(Scope scope, int node)
@@ -518,7 +559,7 @@ internal sealed partial class BashCommandAnalyzer
             case "env":
                 foreach (var assignment in arguments.TakeWhile(word => word.Literal is { } literal && (literal.StartsWith('-') || literal.Contains('='))))
                     if (assignment.Literal is { } literal && literal.IndexOf('=') is > 0 and var equals)
-                        CheckStartupVariable(scope, literal[..equals], source);
+                        CheckStartupVariable(scope, literal[..equals], source, ShellWord.FromLiteral(literal[(equals + 1)..]));
                 UnwrapEnv(scope, node, arguments, source);
                 return;
             case "coproc":
@@ -633,6 +674,9 @@ internal sealed partial class BashCommandAnalyzer
                 return;
             case "curl" or "wget":
                 CollectDownloadOutputs(scope, command, arguments);
+                break;
+            case "git":
+                InspectGitGlobalOptions(scope, arguments, source);
                 break;
             case "eval":
                 AnalyzeCode(scope, arguments, source, "eval",
@@ -873,43 +917,69 @@ internal sealed partial class BashCommandAnalyzer
         return index;
     }
 
+    // GNU env's required-argument long options; the target image is Debian coreutils, whose
+    // getopt_long accepts any unambiguous prefix (--un, --ch, --sp). Each has a unique first
+    // letter among env's options, so the prefix is never ambiguous.
+    private static readonly string[] EnvValuedLongOptions = ["--unset", "--chdir", "--split-string", "--argv0"];
+
+    private static string? EnvValuedLongOption(string name) =>
+        name.Length > 2 ? EnvValuedLongOptions.FirstOrDefault(option => option.StartsWith(name, StringComparison.Ordinal)) : null;
+
     private void UnwrapEnv(Scope scope, int node, IReadOnlyList<ShellWord> arguments, string source)
     {
+        const string suggestion = "Run the command directly instead of through env -S.";
         var index = 0;
         while (index < arguments.Count)
         {
             var literal = arguments[index].Literal;
+            if (literal is null) break; // A run-time option word: stop; the remainder is checked as written.
             if (literal == "--") { index++; break; }
-            if (literal?.StartsWith("--split-string=", StringComparison.Ordinal) == true)
+            if (literal.StartsWith("--", StringComparison.Ordinal))
             {
-                AnalyzeCode(scope, [ShellWord.FromLiteral(literal["--split-string=".Length..])], source, "env -S",
-                    "Run the command directly instead of through env -S.");
-                return;
+                var equals = literal.IndexOf('=');
+                var name = equals >= 0 ? literal[..equals] : literal;
+                var option = EnvValuedLongOption(name);
+                if (option == "--split-string")
+                {
+                    var code = equals >= 0 ? ShellWord.FromLiteral(literal[(equals + 1)..])
+                        : index + 1 < arguments.Count ? arguments[index + 1] : null;
+                    if (code is not null) AnalyzeCode(scope, [code], source, "env -S", suggestion);
+                    return;
+                }
+                // --unset/--chdir/--argv0 take the next word (unless an =value is attached); a value
+                // is never mistaken for the command. Any other long option takes no command-relevant
+                // operand (optional-argument options only accept the =value form).
+                index += option is not null && equals < 0 ? 2 : 1;
+                continue;
             }
-            // -S/--split-string, including a short cluster (-vS) and an attached value (-S'a b').
-            if (literal is "--split-string" && index + 1 < arguments.Count)
+            if (literal is { Length: > 1 } && literal[0] == '-')
             {
-                AnalyzeCode(scope, arguments.Skip(index + 1).Take(1).ToArray(), source, "env -S",
-                    "Run the command directly instead of through env -S.");
-                return;
+                // A short cluster, read left to right as getopt does: i/0/v take no value; u/C/S take
+                // one (the rest of the cluster, or the next word). Only -S runs shell code; -u/-C
+                // consume their value so a later 'S' in the same cluster is that value, not -S.
+                var consumesNextWord = false;
+                for (var position = 1; position < literal.Length; position++)
+                {
+                    var flag = literal[position];
+                    if (flag is not ('u' or 'C' or 'S')) continue;
+                    var attached = literal[(position + 1)..];
+                    if (flag == 'S')
+                    {
+                        var code = attached.Length > 0 ? ShellWord.FromLiteral(attached)
+                            : index + 1 < arguments.Count ? arguments[index + 1] : null;
+                        if (code is not null) AnalyzeCode(scope, [code], source, "env -S", suggestion);
+                        return;
+                    }
+                    consumesNextWord = attached.Length == 0;
+                    break;
+                }
+                index += consumesNextWord ? 2 : 1;
+                continue;
             }
-            if (literal is { Length: > 1 } && literal[0] == '-' && !literal.StartsWith("--", StringComparison.Ordinal)
-                && literal.IndexOf('S', 1) is var split && split >= 0)
-            {
-                var attached = literal[(split + 1)..];
-                var code = attached.Length > 0 ? ShellWord.FromLiteral(attached)
-                    : index + 1 < arguments.Count ? arguments[index + 1] : null;
-                if (code is not null)
-                    AnalyzeCode(scope, [code], source, "env -S",
-                        "Run the command directly instead of through env -S.");
-                return;
-            }
-            if (literal is "-u" or "-C" or "--unset" or "--chdir") { index += 2; continue; }
-            if (literal is { Length: > 1 } && literal[0] == '-') { index++; continue; }
             // NAME=value assignments precede the command.
             if (arguments[index].Parts.Count > 0 && !arguments[index].Parts[0].Dynamic
-                && arguments[index].Parts[0].Text.IndexOf('=') is > 0 and var equals
-                && IsVariableName(arguments[index].Parts[0].Text[..equals]))
+                && arguments[index].Parts[0].Text.IndexOf('=') is > 0 and var assignment
+                && IsVariableName(arguments[index].Parts[0].Text[..assignment]))
             {
                 index++;
                 continue;
@@ -1137,6 +1207,9 @@ internal sealed partial class BashCommandAnalyzer
             // -o/-O (and +o/+O) take the next word as an option name.
             index += flags.ContainsAny("oO") ? 2 : 1;
         }
+        // An interactive shell expands aliases by default, so an alias defined and used in its own
+        // code (bash -i -c '…') rewrites a later command's name just as `shopt -s expand_aliases` does.
+        if (interactive) scope.State.ExpandAliases = true;
         // An interactive bash runs its rc file (~/.bashrc, or --rcfile) and a login shell its profile
         // (~/.bash_profile, ~/.bash_login, ~/.profile) before any command. HOME is the root's .home,
         // which commands can write, so those files are inspected like sourced scripts (a missing
@@ -1292,6 +1365,12 @@ internal sealed partial class BashCommandAnalyzer
             if (outsideKind == ScriptLocation.WritableTemporary)
                 Opaque(scope, construct + " outside the workspace", source,
                     $"'{literal}' is in a temporary directory and cannot be inspected. Save the script inside the workspace and run it from there.");
+            else if (outsideKind == ScriptLocation.RuntimeOrAlias)
+                // /dev and /proc paths alias runtime input or other locations (/dev/stdin and
+                // /dev/fd/N feed a here-document, here-string or pipe; /proc/self/cwd reaches the
+                // working directory), so what would run cannot be inspected.
+                Opaque(scope, construct + " through a /dev or /proc path", source,
+                    $"'{literal}' names a /dev or /proc path, which aliases runtime input or another location and cannot be inspected. Run a literal workspace script instead.");
             return; // System files (for example /usr/bin tools) are part of the image, not agent-written code.
         }
         if (_scripts is null)
@@ -1350,7 +1429,9 @@ internal sealed partial class BashCommandAnalyzer
         AnalyzeSource(content, $"{construct} '{resolved}'", scope.Depth + 1, state, arguments);
     }
 
-    private enum ScriptLocation { Workspace, WritableTemporary, System }
+    private enum ScriptLocation { Workspace, WritableTemporary, System, RuntimeOrAlias }
+
+    private static readonly string[] RuntimeOrAliasRoots = ["/dev", "/proc"];
 
     private string? ResolveScriptPath(string literal, out ScriptLocation location)
     {
@@ -1362,8 +1443,10 @@ internal sealed partial class BashCommandAnalyzer
             var relative = _root is null ? null : WorkspaceRelative(path, _root);
             if (relative is null)
             {
-                location = WritableTemporaryRoots.Any(root => path == root || path.StartsWith(root + "/", StringComparison.Ordinal))
-                    ? ScriptLocation.WritableTemporary : ScriptLocation.System;
+                location = RuntimeOrAliasRoots.Any(root => path == root || path.StartsWith(root + "/", StringComparison.Ordinal))
+                    ? ScriptLocation.RuntimeOrAlias
+                    : WritableTemporaryRoots.Any(root => path == root || path.StartsWith(root + "/", StringComparison.Ordinal))
+                        ? ScriptLocation.WritableTemporary : ScriptLocation.System;
                 return null;
             }
             path = relative;

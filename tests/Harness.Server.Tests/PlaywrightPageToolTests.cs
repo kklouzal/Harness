@@ -1,3 +1,4 @@
+using System.Linq;
 using System.Text;
 using System.Text.Json;
 using Xunit;
@@ -1526,5 +1527,27 @@ public sealed class PlaywrightPageToolTests : IDisposable
     public void Dispose()
     {
         if (Directory.Exists(_workspaceRoot)) Directory.Delete(_workspaceRoot, recursive: true);
+    }
+
+    [Fact]
+    public void PolicyPathsReportReadAndWriteWorkspaceFiles()
+    {
+        static (string, PathAccess)[] Paths(string json)
+        {
+            Assert.True(PlaywrightPageTool.TryParseArguments(json, out var arguments, out var error), error);
+            return PlaywrightPageTool.PolicyPaths(arguments!).Select(path => (path.Path, path.Access)).ToArray();
+        }
+
+        // Uploads and dropped files are read (their bytes reach the page/context).
+        Assert.Equal([("a.txt", PathAccess.Read), ("b.txt", PathAccess.Read)],
+            Paths("{\"action\":\"upload\",\"paths\":[\"a.txt\",\"b.txt\"]}"));
+        Assert.Equal([("f.txt", PathAccess.Read)],
+            Paths("{\"action\":\"drop\",\"target\":\"e1\",\"paths\":[\"f.txt\"],\"text\":\"x\"}"));
+        // state_load reads a saved session; output actions write their file.
+        Assert.Equal([("auth/state.json", PathAccess.Read)], Paths("{\"action\":\"state_load\",\"path\":\"auth/state.json\"}"));
+        Assert.Equal([("out/p.png", PathAccess.Write)], Paths("{\"action\":\"screenshot\",\"path\":\"out/p.png\"}"));
+        Assert.Equal([("auth/s.json", PathAccess.Write)], Paths("{\"action\":\"state_save\",\"path\":\"auth/s.json\"}"));
+        // A plain action names no file.
+        Assert.Empty(Paths("{\"action\":\"reload\"}"));
     }
 }
