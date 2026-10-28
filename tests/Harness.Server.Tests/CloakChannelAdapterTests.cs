@@ -273,6 +273,28 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void InboundMapperReadsTheRepliedToAuthorsUsernameWithTheSenderNameBounds()
+    {
+        JsonElement Reply(object? userName) => JsonSerializer.SerializeToElement(new
+        {
+            eventKey = "message:m1",
+            kind = "message",
+            conversationKind = "group",
+            scopeId = "server",
+            conversationId = "channel",
+            userId = "user",
+            messageId = "m1",
+            content = "agreed",
+            repliedTo = new { messageId = "prior", userId = "other", userDisplayName = "Ann Nick", userName }
+        });
+        Assert.Equal("ann", CloakInboundMapper.Parse(Reply("ann")).RepliedTo!.NativeUserName);
+        Assert.Null(CloakInboundMapper.Parse(Reply(null)).RepliedTo!.NativeUserName);
+        Assert.Equal(500, CloakInboundMapper.Parse(Reply(new string('a', 500))).RepliedTo!.NativeUserName!.Length);
+        Assert.Throws<ChannelProtocolException>(() => CloakInboundMapper.Parse(Reply(new string('a', 501))));
+        Assert.Throws<ChannelProtocolException>(() => CloakInboundMapper.Parse(Reply(7)));
+    }
+
+    [Fact]
     public void InboundMapperReadsTheRepliedToAuthorsVisibleNameWithTheSenderNameBounds()
     {
         JsonElement Reply(object? name) => JsonSerializer.SerializeToElement(new

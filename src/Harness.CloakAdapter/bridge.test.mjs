@@ -4135,7 +4135,7 @@ test('inbound native reply, mention, and attachment metadata stay structured', (
   }, 'group')
   assert.equal(event.content, 'look <@bot>')
   assert.deepEqual(event.repliedTo, { messageId: 'prior', userId: 'other',
-    occurredAt: '2026-09-01T12:00:00.000Z', content: 'context', userDisplayName: null })
+    occurredAt: '2026-09-01T12:00:00.000Z', content: 'context', userDisplayName: null, userName: null })
   assert.deepEqual(event.mentions, [
     { kind: 'user', nativeId: 'bot' }, { kind: 'here', nativeId: null },
   ])

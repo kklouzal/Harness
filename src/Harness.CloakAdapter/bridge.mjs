@@ -3026,8 +3026,9 @@ export function inboundReply(reply) {
     userId: reply.authorId,
     occurredAt: reply.createdAt instanceof Date ? reply.createdAt.toISOString() : null,
     content: validString(reply.content, 4_000) ? reply.content : null,
-    // The replied-to author's visible name, filled by envelopeWithVisibleNames.
+    // The replied-to author's visible name and username, filled by envelopeWithVisibleNames.
     userDisplayName: null,
+    userName: null,
   }
 }
 

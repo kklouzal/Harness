@@ -278,24 +278,26 @@ test('message envelopes carry the author and replied-to author visible names', a
   assert.equal(named.userDisplayName, 'Annie')
   // The username travels beside the visible name; Core shows it when the two differ.
   assert.equal(named.userName, 'ann')
+  // The replied-to author's username travels too: Core names them like a sender label.
   assert.deepEqual(named.repliedTo, { messageId: 'prior', userId: 'u-2', occurredAt: null, content: 'ship it',
-    userDisplayName: 'Bob B' })
+    userDisplayName: 'Bob B', userName: 'bob' })
   // The bot's own messages are named by its username hint until a lookup answers.
   const fake = fakeClient({ members: [hit('bot', 'harness-bot', '', 'Harness')] })
   const looked = await envelopeWithVisibleNames(resolverFor(fake, cache), inboundEnvelope({ ...msg,
     repliedTo: { messageId: 'own', authorId: 'bot', content: 'hi', createdAt: null } }, null),
   { authorHint: msg.authorName, self: { id: 'bot', username: 'harness-bot' } })
   assert.equal(looked.repliedTo.userDisplayName, 'Harness')
+  assert.equal(looked.repliedTo.userName, 'harness-bot')
   assert.deepEqual(fake.calls, [['search', 'server', 'harness-bot', 25]])
   // Unknown names fall back to the author name the message carried, and to null for a reply.
   assert.deepEqual(withVisibleNames({ userDisplayName: 'ann', repliedTo: { userId: 'x', userDisplayName: null } }, null, null),
-    { userDisplayName: 'ann', userName: null, repliedTo: { userId: 'x', userDisplayName: null } })
+    { userDisplayName: 'ann', userName: null, repliedTo: { userId: 'x', userDisplayName: null, userName: null } })
   assert.equal(withVisibleNames({ userDisplayName: 'Ann', userName: ' ann ', repliedTo: null }, null, null).userName, 'ann')
   assert.equal(withVisibleNames({ userDisplayName: 'Ann', userName: 'stale', repliedTo: null }, null, null, 'ann').userName, 'ann')
   assert.equal(withVisibleNames({ userDisplayName: null, repliedTo: null }, null, 'ignored').repliedTo, null)
   // The carried fallback is cleaned like cached names: a blank one is no name.
   assert.deepEqual(withVisibleNames({ userDisplayName: ' \u0085 ', repliedTo: { userId: 'x', userDisplayName: ' Bo ' } }, null, null),
-    { userDisplayName: null, userName: null, repliedTo: { userId: 'x', userDisplayName: 'Bo' } })
+    { userDisplayName: null, userName: null, repliedTo: { userId: 'x', userDisplayName: 'Bo', userName: null } })
 })
 
 test('the ordered emitter keeps push order while an envelope waits for its names', async () => {

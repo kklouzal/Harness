@@ -4776,14 +4776,28 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS native_reply_user_display_name text;
         ALTER TABLE channel_inbound_events
             ADD COLUMN IF NOT EXISTS reply_label text;
+        -- The replied-to author's username (ChannelSenderLabel.Named): a reply label is a visible
+        -- name followed by the username when the two differ, so the earlier 64-character bound
+        -- is widened once to ChannelSenderLabel.MaximumLabelLength.
+        ALTER TABLE channel_inbound_events
+            ADD COLUMN IF NOT EXISTS native_reply_user_name text;
         DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid='channel_inbound_events'::regclass
+                  AND conname='channel_inbound_events_reply_names_check'
+                  AND pg_get_constraintdef(oid) LIKE '%<= 64)%') THEN
+                ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_reply_names_check;
+            END IF;
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_reply_names_check CHECK (
                     (native_reply_user_display_name IS NULL
                      OR native_reply_message_id IS NOT NULL
                         AND char_length(native_reply_user_display_name) BETWEEN 1 AND 500)
+                    AND (native_reply_user_name IS NULL
+                         OR native_reply_message_id IS NOT NULL
+                            AND char_length(native_reply_user_name) BETWEEN 1 AND 500)
                     AND (reply_label IS NULL
-                         OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= 64));
+                         OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= 131));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_inbound_events
             DROP CONSTRAINT IF EXISTS channel_inbound_events_native_metadata_check;
