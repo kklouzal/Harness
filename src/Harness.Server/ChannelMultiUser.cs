@@ -16,6 +16,9 @@ internal static partial class ChannelSenderLabel
 {
     internal const int MaximumLength = 64;
 
+    /// <summary>The longest label: a visible name and a username, as <c>VISIBLE (username)</c>.</summary>
+    internal const int MaximumLabelLength = 2 * MaximumLength + 3;
+
     /// <summary>The stored decision of an event projected without a label.</summary>
     internal const string Unlabelled = "";
 
@@ -23,15 +26,28 @@ internal static partial class ChannelSenderLabel
     internal const string UnknownSender = "unknown user";
 
     /// <summary>
-    /// The label for a newly projected event: the visible name the channel sent (for Cloak
-    /// the server nickname, display name or username), else the owner's label for the
-    /// allowed user, else <see cref="UnknownSender"/>.
+    /// The label for a newly projected event: the visible name the channel sent (for Cloak the
+    /// server nickname, display name or username), followed by the sender's username in
+    /// parentheses when the two differ (ignoring case), so a chosen name can never pass for
+    /// another person: <c>James (james_b)</c>, but just <c>james</c> when they match. Without a
+    /// visible name, the owner's label for the allowed user, else <see cref="UnknownSender"/>.
     /// </summary>
-    internal static string Decide(bool multiUser, string? inboundName, string? allowedUserName)
+    internal static string Decide(bool multiUser, string? inboundName, string? inboundUsername, string? allowedUserName)
     {
         if (!multiUser) return Unlabelled;
-        return Sanitize(inboundName) ?? Sanitize(allowedUserName) ?? UnknownSender;
+        if (Sanitize(inboundName) is not { } visible) return Sanitize(allowedUserName) ?? UnknownSender;
+        if (Sanitize(inboundUsername) is not { } username
+            || string.Equals(visible, username, StringComparison.OrdinalIgnoreCase)) return visible;
+        // The parentheses delimit the username: neither part may carry its own.
+        var name = Sanitize(WithoutParentheses(visible));
+        var identity = Sanitize(WithoutParentheses(username));
+        return identity is null ? visible
+            : name is null || string.Equals(name, identity, StringComparison.OrdinalIgnoreCase) ? identity
+            : $"{name} ({identity})";
     }
+
+    private static string WithoutParentheses(string name) =>
+        name.Replace('(', ' ').Replace(')', ' ').Replace('\uFF08', ' ').Replace('\uFF09', ' ');
 
     /// <summary>
     /// The name as it may appear inside the prefix: no brackets (it cannot close or open a
@@ -207,6 +223,9 @@ internal static class MultiUserChannel
         "Harness labels who said what:\n" +
         "- Each person's words begin with a prefix in exactly this form: [user: NAME]: MESSAGE. For example, " +
         "\"[user: james]: hello there!\" means james said \"hello there!\" to you.\n" +
+        "- A display name that differs from the person's username is followed by the username in parentheses, " +
+        "as in \"[user: James (james_b)]: hi\". The username is the person's stable identity: display names are " +
+        "chosen freely and two people can share one, so tell people apart by username.\n" +
         "- When several people speak in quick succession, their words arrive together in one message: in the order " +
         "spoken, separated by a blank line, each speaker's part starting with their own prefix. Answer everyone in a " +
         "single reply.\n" +

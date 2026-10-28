@@ -2289,13 +2289,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!conversationId || conversationContextEmpty || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
     setManualCompacting(true)
     setChannelError('mutation', null)
-    void api<{ status: string; reason: string }>(
+    // The only success is 202 "pending": the durable-state event shows the compaction, and
+    // every refusal (409/503) arrives as an error.
+    void api<unknown>(
       `/api/conversations/${encodeURIComponent(conversationId)}/compactions`,
       { method: 'POST' },
-    ).then((outcome) => {
-      if (selectedConversationIdRef.current !== conversationId) return
-      if (outcome.status === 'failed') setChannelError('mutation', outcome.reason)
-    }).catch((reason: unknown) => {
+    ).catch((reason: unknown) => {
       if (selectedConversationIdRef.current === conversationId)
         setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not compact conversation context.')
     }).finally(() => {
@@ -2348,9 +2347,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setChannelError('mutation', null)
   }
 
+  // dispatchQueuedHead takes its guard synchronously, before the head's 'dispatching' phase
+  // renders: a click handled with the previous commit's queue must not discard or edit it.
+  const queuedHeadDispatching = (conversationId: string, turnId: string) =>
+    dispatchingConversationIdsRef.current.has(conversationId)
+    && queuedTurnsByConversation[conversationId]?.[0]?.id === turnId
+
   function discardQueuedTurn(turnId: string) {
     if (!selectedConversationId) return
     const conversationId = selectedConversationId
+    if (queuedHeadDispatching(conversationId, turnId)) return
     const discarded = (queuedTurnsByConversation[conversationId] ?? [])
       .find((turn) => turn.id === turnId)
     if (editingQueuedTurn?.conversationId === conversationId
@@ -2446,7 +2452,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   function beginQueuedTurnEdit(turn: QueuedTurn) {
     const conversationId = selectedConversationId
-    if (!conversationId || turn.phase === 'dispatching') return
+    if (!conversationId || turn.phase === 'dispatching' || queuedHeadDispatching(conversationId, turn.id)) return
     if (turn.steerRunId) {
       setChannelError(
         'mutation',
@@ -3175,7 +3181,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         />
         {selectedCoding && codingSession.mode && <LazyView label="Coding controls" wrap={content => <div className="coding-bar">{content}</div>}><CodingBar
           dismissModeSwitch={codingSession.dismissModeSwitch}
-          dismissPullRequestError={codingSession.dismissAction}
+          dismissPullRequestError={codingSession.dismissPullRequestError}
           mode={codingSession.mode}
           modeSwitch={codingSession.modeSwitch}
           openPullRequest={codingSession.openPullRequest}

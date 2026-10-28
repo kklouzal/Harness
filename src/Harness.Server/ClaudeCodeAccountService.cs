@@ -680,6 +680,7 @@ internal sealed class ClaudeCodeAccountService(
         var native = new NativeProcess(process);
         try
         {
+            NativeProcessSignals.Stamp(start);
             if (!process.Start()) throw Unavailable();
             native.MarkStarted();
             return native;
@@ -717,7 +718,7 @@ internal sealed class ClaudeCodeAccountService(
         }
         public int? ExitCode => process.HasExited ? process.ExitCode : null;
         public Task WaitForExitAsync(CancellationToken cancellationToken) => process.WaitForExitAsync(cancellationToken);
-        public void Kill() { if (!process.HasExited) process.Kill(entireProcessTree: true); }
+        public void Kill() { if (!process.HasExited) _ = NativeProcessSignals.KillTree(process); }
         public ValueTask DisposeAsync()
         {
             lock (_streamGate) return new(_disposal ??= DisposeOwnedStreamsAsync());

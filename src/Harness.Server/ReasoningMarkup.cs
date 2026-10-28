@@ -74,21 +74,24 @@ internal static class GemmaControlTokens
     internal static string NeutralizeJson(string json)
     {
         var text = Neutralize(json);
-        if (!text.Contains('\\')) return text;
+        if (!text.Contains("\\u", StringComparison.Ordinal)) return text;
         StringBuilder? result = null;
         var copied = 0;
         for (var start = text.IndexOf('"'); start >= 0; start = text.IndexOf('"', start + 1))
         {
             var end = start + 1;
-            var escaped = false;
+            // Only a \u escape can decode to a token character: the other escapes
+            // yield one of " \ / \b \f \n \r \t, which no token contains, so without
+            // \u every decoded token was already literal text, neutralized above.
+            var unicodeEscape = false;
             for (; end < text.Length && text[end] != '"'; end++)
                 if (text[end] == '\\')
                 {
-                    escaped = true;
+                    if (end + 1 < text.Length && text[end + 1] == 'u') unicodeEscape = true;
                     end++;
                 }
             if (end >= text.Length) break;
-            if (escaped && Decode(text.AsSpan(start, end + 1 - start)) is { } value
+            if (unicodeEscape && Decode(text.AsSpan(start, end + 1 - start)) is { } value
                 && Neutralize(value) is var neutral && !ReferenceEquals(neutral, value))
             {
                 result ??= new StringBuilder(text.Length + 8);

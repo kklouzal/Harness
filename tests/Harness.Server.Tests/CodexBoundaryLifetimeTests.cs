@@ -434,6 +434,100 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Fact]
+    public async Task FailedTransportOfProtectedNativeProcessIsRetiredNotReusedByTheNextTurn()
+    {
+        // A native process may persist credentials, so a transport failure keeps it
+        // alive (no kill). That connection can carry no further requests: the next
+        // turn must gracefully retire it and start a new process, not reuse it.
+        var starts = 0;
+        var inner = RuntimeFactory(async process =>
+        {
+            var start = Interlocked.Increment(ref starts);
+            process.AuthenticationGracefulClosure = true;
+            using var thread = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, thread, new { thread = new { id = $"thread-{start}" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new { id = $"turn-{start}", status = "inProgress", items = Array.Empty<object>() }
+            });
+            if (start == 1) await process.WriteRawServerLineAsync("{not json");
+            else
+            {
+                await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-2", turnId = "turn-2", item = new { id = "answer", type = "agentMessage", text = "recovered" } } });
+                await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-2", turn = new { id = "turn-2", status = "completed", items = Array.Empty<object>() } } });
+            }
+            await process.ServerLifetime;
+        });
+        var factory = new NativeWriterFactory(inner);
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        // The transport failure itself is reported, not the collector channel closure.
+        var failure = await Assert.ThrowsAnyAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new("hello"), timeout: TimeSpan.FromSeconds(5)));
+        Assert.Contains("malformed JSON", failure.Message);
+        var first = factory.Processes.Single();
+        var result = await runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new("again"), timeout: TimeSpan.FromSeconds(5));
+        Assert.Equal("recovered", result.AssistantText);
+        Assert.Equal(2, factory.Processes.Count);
+        Assert.False(first.KillCalled);
+        Assert.True(first.HasExited);
+        Assert.True(first.Disposed);
+    }
+
+    [Fact]
+    public async Task FailedNativeTurnErrorTextIsBoundedLikeOtherNativeErrors()
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var thread = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, thread, new { thread = new { id = "thread-failed" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new { id = "turn-failed", status = "inProgress", items = Array.Empty<object>() }
+            });
+            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new { threadId = "thread-failed", turn = new { id = "turn-failed", status = "failed", items = Array.Empty<object>(), error = new { message = new string('e', 20_000) } } } });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var failure = await Assert.ThrowsAnyAsync<CodexAppServerProtocolException>(() => runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo, new("hello"), timeout: TimeSpan.FromSeconds(5)));
+        Assert.Equal(new string('e', CodexAppServerClient.MaxErrorLength), failure.Message);
+    }
+
+    private sealed class NativeWriterFactory(FakeProcessFactory inner) : ICodexAppServerProcessFactory
+    {
+        internal List<NativeWriterProcess> Processes { get; } = [];
+        public ICodexAppServerProcess Start(CodexAppServerLaunchOptions options)
+        {
+            var process = new NativeWriterProcess((FakeProcess)inner.Start(options));
+            lock (Processes) Processes.Add(process);
+            return process;
+        }
+    }
+
+    private sealed class NativeWriterProcess(FakeProcess inner) : ICodexAppServerProcess
+    {
+        public bool MayPersistCredentials => true;
+        public Stream StandardInput => inner.StandardInput;
+        public Stream StandardOutput => inner.StandardOutput;
+        public Stream StandardError => inner.StandardError;
+        public bool HasExited => inner.HasExited;
+        public int? ExitCode => inner.ExitCode;
+        internal bool KillCalled { get; private set; }
+        internal bool Disposed { get; private set; }
+        public Task WaitForExitAsync(CancellationToken cancellationToken) => inner.WaitForExitAsync(cancellationToken);
+        public void CloseStandardInput() => ((ICodexAppServerProcess)inner).CloseStandardInput();
+        public void Kill() { KillCalled = true; inner.Kill(); }
+        public async ValueTask DisposeAsync()
+        {
+            await inner.DisposeAsync();
+            Disposed = true;
+        }
+    }
+
+    [Fact]
     public async Task MalformedCompletionCannotRetireWriterThroughBoundedDisposalAlone()
     {
         var sendMalformed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

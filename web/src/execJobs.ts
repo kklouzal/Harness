@@ -260,7 +260,8 @@ export function RuntimeInspectorBody({
         ),
         canCancelExecJob(selectedJob.status) && createElement('button', {
           className: 'danger-button',
-          disabled: cancellingJobId === selectedJob.id,
+          // One cancel or settle runs at a time (createExecJobActions ignores another).
+          disabled: cancellingJobId !== null,
           onClick: () => onCancel(selectedJob),
           type: 'button',
         }, cancellingJobId === selectedJob.id ? 'Cancelling…' : 'Cancel'),

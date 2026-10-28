@@ -198,6 +198,9 @@ internal static class StartedProcessSignals
 
     internal static bool IsAlive(SafeFileHandle pinned) => Send(pinned, 0);
 
+    /// <summary>Signals a pinned process; false when it has exited.</summary>
+    internal static bool Signal(SafeFileHandle pinned, int signal) => Send(pinned, signal);
+
     private static SafeFileHandle? Open(int processId)
     {
         if (!OperatingSystem.IsLinux())

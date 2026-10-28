@@ -78,6 +78,7 @@ internal sealed class CodexAppServerProcessFactory : ICodexAppServerProcessFacto
             }
             var info = BuildStartInfo(options);
             _configureStartInfo?.Invoke(info);
+            NativeProcessSignals.Stamp(info);
             var process = new Process { StartInfo = info, EnableRaisingEvents = true };
             var result = new SystemCodexAppServerProcess(process);
             // Publish the owner before the externally controlled Start boundary.
@@ -261,7 +262,7 @@ internal sealed class CodexAppServerProcessFactory : ICodexAppServerProcessFacto
         public void CloseStandardInput() => _input!.Close();
         public void Kill()
         {
-            if (!process.HasExited) process.Kill(entireProcessTree: true);
+            if (!process.HasExited) _ = NativeProcessSignals.KillTree(process);
         }
         public async ValueTask DisposeAsync()
         {
