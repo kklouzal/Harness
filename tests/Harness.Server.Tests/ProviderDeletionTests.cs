@@ -46,6 +46,48 @@ public sealed class ProviderDeletionTests
     });
 
     [PostgreSqlFact]
+    public Task DeleteClearsAProjectPinnedToTheProviderAndItsModel() => WithFixture(async fixture =>
+    {
+        var project = Guid.NewGuid();
+        await fixture.Execute("""
+            INSERT INTO projects(id, owner_user_id, name, default_branch, state, main_commit,
+                default_provider_id, default_model, revision)
+            VALUES (@project, @owner, 'Pinned project', 'main', 'ready', repeat('a', 40), @old, 'retired-model', 3)
+            """, ("project", project));
+        await AssertStatus(HttpStatusCode.NoContent, fixture.Delete());
+        Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM providers WHERE id=@old"));
+        Assert.Equal(1L, await fixture.Scalar<long>($"""
+            SELECT count(*) FROM projects WHERE id='{project}' AND default_provider_id IS NULL
+                AND default_model IS NULL AND revision=4
+            """));
+    });
+
+    [PostgreSqlFact]
+    public Task DefaultSelectionWithoutADefaultsRowIsSavedOrRefusedNeverSilentlyDropped() => WithFixture(async fixture =>
+    {
+        // A registry without the bootstrap provider or a Codex sign-in has no defaults row.
+        await fixture.Execute("DELETE FROM provider_defaults WHERE owner_user_id=@owner");
+        using (var refused = await fixture.Client.PutAsync($"/api/providers/default-compaction/{fixture.DefaultProvider}", null))
+        {
+            Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+            Assert.Contains("default chat provider", await refused.Content.ReadAsStringAsync());
+        }
+        Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM provider_defaults WHERE owner_user_id=@owner"));
+        await AssertStatus(HttpStatusCode.NoContent,
+            fixture.Client.PutAsync($"/api/providers/default-chat/{fixture.OldProvider}", null));
+        Assert.Equal(fixture.OldProvider, await fixture.Scalar<Guid>(
+            "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id=@owner"));
+        await AssertStatus(HttpStatusCode.NoContent,
+            fixture.Client.PutAsync($"/api/providers/default-chat/{fixture.DefaultProvider}", null));
+        Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
+            "SELECT default_chat_provider_id FROM provider_defaults WHERE owner_user_id=@owner"));
+        await AssertStatus(HttpStatusCode.NoContent,
+            fixture.Client.PutAsync($"/api/providers/default-compaction/{fixture.DefaultProvider}", null));
+        Assert.Equal(fixture.DefaultProvider, await fixture.Scalar<Guid>(
+            "SELECT default_compaction_provider_id FROM provider_defaults WHERE owner_user_id=@owner"));
+    });
+
+    [PostgreSqlFact]
     public Task Delete_MigratesConversationsAndInvalidatesDependentEditors() => WithFixture(async fixture =>
     {
         var ordinary = await fixture.CreateConversation();
