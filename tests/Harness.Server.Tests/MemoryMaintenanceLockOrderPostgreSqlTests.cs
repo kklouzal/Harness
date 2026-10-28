@@ -182,7 +182,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             }
             var application = $"maintenance-consolidate-{Guid.NewGuid():N}";
             var store = new MemoryMaintenanceStore(new NpgsqlConnectionStringBuilder(connectionString)
-                { ApplicationName = application }.ConnectionString);
+            { ApplicationName = application }.ConnectionString);
             MemoryMaintenanceStore.MaintenanceRun run;
             while ((run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync())).AgentId != agent)
                 Assert.True(await store.CompleteAsync(run));
@@ -199,7 +199,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
             var deleteApplication = $"maintenance-agent-delete-{Guid.NewGuid():N}";
             await using var deleter = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connectionString)
-                { ApplicationName = deleteApplication }.ConnectionString);
+            { ApplicationName = deleteApplication }.ConnectionString);
             await deleter.OpenAsync(deadline.Token);
             await using var deleteTransaction = await deleter.BeginTransactionAsync(deadline.Token);
             var deletion = Task.Run(async () =>
@@ -233,7 +233,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     {
         var application = $"maintenance-dream-{Guid.NewGuid():N}";
         var store = new MemoryMaintenanceStore(new NpgsqlConnectionStringBuilder(connectionString)
-            { ApplicationName = application }.ConnectionString);
+        { ApplicationName = application }.ConnectionString);
         await store.EnsureDueRunsAsync();
         // The shared test database may hold other scopes' due runs; settle them first.
         MemoryMaintenanceStore.MaintenanceRun run;
@@ -255,7 +255,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             new RunExecutionSettlement(), new NoopExecRuntime(), new RunWorkerWakeSignal(),
             NullLogger<ConversationDeletionSettlement>.Instance);
         var deleter = connection = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connectionString)
-            { ApplicationName = application }.ConnectionString);
+        { ApplicationName = application }.ConnectionString);
         return Task.Run(async () =>
         {
             await deleter.OpenAsync(token);
@@ -283,7 +283,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             """, monitor);
         waiting.Parameters.AddWithValue("application", application);
         waiting.Parameters.Add(new NpgsqlParameter("blocker", NpgsqlTypes.NpgsqlDbType.Integer)
-            { Value = (object?)blocker ?? DBNull.Value });
+        { Value = (object?)blocker ?? DBNull.Value });
         while (await waiting.ExecuteScalarAsync(token) is not true)
             await Task.Delay(10, token);
     }

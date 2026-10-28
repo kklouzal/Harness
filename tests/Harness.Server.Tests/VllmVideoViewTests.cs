@@ -59,7 +59,7 @@ public sealed class VllmVideoViewTests
         var budget = new MediaViewBudget();
         budget.Reserve(new HarnessToolResult("receipt", true, Image: new(data)));
         budget.Reserve(new HarnessToolResult("receipt", true, Video: new(data)));
-        Assert.Throws<IOException>(() => budget.Reserve(new HarnessToolResult("receipt", true, Video: new("A"))));
+        Assert.Throws<MediaViewBudgetExceededException>(() => budget.Reserve(new HarnessToolResult("receipt", true, Video: new("A"))));
         // Media within the encoded allowance plus multi-MiB transcript text exceeds
         // the text request bound; the request uses the visual envelope instead.
         var video = new string('A', HarnessProviderLimits.MaxMediaInputBytes - 1024);

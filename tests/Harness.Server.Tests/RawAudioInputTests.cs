@@ -98,11 +98,11 @@ public sealed class RawAudioInputTests
     public void CombinedMediaBudgetIsAtomicAndIncludesAudio()
     {
         var budget = new MediaViewBudget();
-        Assert.Throws<IOException>(() => budget.Reserve(new HarnessToolResult("receipt", true,
+        Assert.Throws<MediaViewBudgetExceededException>(() => budget.Reserve(new HarnessToolResult("receipt", true,
             Video: new(new string('A', 14 * 1024 * 1024)), Audio: new(new string('A', 15 * 1024 * 1024)))));
         var reservation = budget.Reserve(new HarnessToolResult("receipt", true,
             Audio: new(new string('A', HarnessProviderLimits.MaxMediaInputBytes))));
-        Assert.Throws<IOException>(() => budget.Reserve(new HarnessToolResult("receipt", true, Audio: new("A"))));
+        Assert.Throws<MediaViewBudgetExceededException>(() => budget.Reserve(new HarnessToolResult("receipt", true, Audio: new("A"))));
         budget.Release(reservation);
         budget.Reserve(new HarnessToolResult("receipt", true, Audio: new("AAAA")));
     }

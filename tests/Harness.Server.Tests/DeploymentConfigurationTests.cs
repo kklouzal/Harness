@@ -231,6 +231,9 @@ public sealed class DeploymentConfigurationTests
             RepositoryRoot, "src/Harness.BrowserRuntime/playwright-cli"));
         var sandboxLauncher = File.ReadAllText(Path.Combine(
             RepositoryRoot, "src/Harness.ExecLauncher/launcher.c"));
+        // The launcher includes the Playwright owner, which execs the pinned CLI.
+        var playwrightOwner = File.ReadAllText(Path.Combine(
+            RepositoryRoot, "src/Harness.ExecLauncher/playwright-owner.h"));
         using var package = JsonDocument.Parse(packageJson);
         using var locked = JsonDocument.Parse(packageLock);
 
@@ -256,7 +259,8 @@ public sealed class DeploymentConfigurationTests
             StringComparison.Ordinal);
         Assert.Contains("#define PLAYWRIGHT_EXECUTABLE \"/usr/local/bin/playwright-cli\"",
             sandboxLauncher, StringComparison.Ordinal);
-        Assert.Contains("execv(PLAYWRIGHT_EXECUTABLE, arguments)", sandboxLauncher,
+        Assert.Contains("#include \"playwright-owner.h\"", sandboxLauncher, StringComparison.Ordinal);
+        Assert.Contains("execv(PLAYWRIGHT_EXECUTABLE, arguments)", playwrightOwner,
             StringComparison.Ordinal);
         Assert.Equal("playwright_page", PlaywrightPageTool.ToolDefinition.Name);
     }

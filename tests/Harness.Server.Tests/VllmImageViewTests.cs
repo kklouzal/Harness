@@ -61,7 +61,7 @@ public sealed class VllmImageViewTests
         var budget = new MediaViewBudget();
         budget.Reserve(new HarnessToolResult("receipt", true, Image: image));
         budget.Reserve(new HarnessToolResult("receipt", true, Image: image));
-        Assert.Throws<IOException>(() => budget.Reserve(new HarnessToolResult("receipt", true, Image: image)));
+        Assert.Throws<MediaViewBudgetExceededException>(() => budget.Reserve(new HarnessToolResult("receipt", true, Image: image)));
         Assert.True(OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", Messages(image), true, 64).Length
             < HarnessProviderLimits.MaxMediaRequestBytes);
         var small = new HarnessImageInput("data:image/png;base64,AAAA");
@@ -77,7 +77,7 @@ public sealed class VllmImageViewTests
         var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(
             Enumerable.Repeat((byte)251, MediaViewTool.MaxBytes).ToArray()));
         Assert.True(image.DataUrl.Length > HarnessProviderLimits.MaxMediaInputBytes);
-        Assert.Throws<IOException>(() => new MediaViewBudget().Reserve(new HarnessToolResult("receipt", true, Image: image)));
+        Assert.Throws<MediaViewBudgetExceededException>(() => new MediaViewBudget().Reserve(new HarnessToolResult("receipt", true, Image: image)));
         // The visual wire limit is the conversation request bound plus the
         // unchanged encoded allowance, so one ceiling-sized file fits the wire
         // and is rejected by the group budget above; two cannot bypass the wire.

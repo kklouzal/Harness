@@ -295,7 +295,8 @@ public sealed partial class MemoryStorePostgreSqlTests
             new LlamaCppProviderAdapter(context, status, transport, embeddings),
             new VllmProviderAdapter(context, status, transport, embeddings)]);
         return new EmbeddingSpaceGuard(PostgreSqlFactAttribute.ConnectionString!, catalog,
-            NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System) { OwnersPerPass = ownersPerPass };
+            NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System)
+        { OwnersPerPass = ownersPerPass };
     }
 
     private static async Task<(int Generation, int Dimensions, string? ConfiguredDimensions)> ReadEmbeddingSpaceAsync(Guid owner)

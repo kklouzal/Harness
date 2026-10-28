@@ -143,8 +143,8 @@ internal sealed class ConversationContextService(
     {
         string Sql(bool payloadOmit)
         {
-        var payloadScope = payloadOmit ? "@scope_id" : null;
-        return $"""
+            var payloadScope = payloadOmit ? "@scope_id" : null;
+            return $"""
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
                    p.configuration::text,

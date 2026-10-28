@@ -507,11 +507,11 @@ internal sealed class ToolPairCompactionMaintenance(
             var replayHistory = HarnessReasoningReplay.Project(
             messages.Select(message => new HarnessDurableMessage(message.Id, message.RunId, message.RunSequence,
                     message.Role, message.Content, message.CreatedAt, message.ReasoningContent, message.ReasoningSource)
-                { PayloadOmitted = message.PayloadOmitted }).ToArray(),
+            { PayloadOmitted = message.PayloadOmitted }).ToArray(),
             tools.Select(tool => new HarnessDurableToolExecution(tool.Id, tool.RunId, tool.RunSequence,
                 tool.ProviderCallId, tool.ToolName, tool.ArgumentsJson, tool.ResultContent, false,
                     tool.TurnGroupId, tool.AssistantMessageId, tool.CreatedAt, tool.ReceivedToolName, tool.ReasoningContent, tool.ReasoningSource)
-                { PayloadOmitted = tool.PayloadOmitted }).ToArray(),
+            { PayloadOmitted = tool.PayloadOmitted }).ToArray(),
             replayPolicy);
             var retainedMessageReasoning = replayHistory.Messages.ToDictionary(message => message.Id, message => message.ReasoningContent);
             var retainedToolReasoning = replayHistory.Tools.ToDictionary(tool => tool.Id, tool => tool.ReasoningContent);
@@ -527,7 +527,7 @@ internal sealed class ToolPairCompactionMaintenance(
             var durableMessages = messages.Select(message => new HarnessDurableMessage(
                 message.Id, message.RunId, message.RunSequence, message.Role,
                     message.Content, message.CreatedAt, message.ReasoningContent, message.ReasoningSource)
-                { PayloadOmitted = message.PayloadOmitted }).ToArray();
+            { PayloadOmitted = message.PayloadOmitted }).ToArray();
             var durableTools = tools
                 .Where(tool => tool.Status is not ("pending" or "running"))
                 .Select(tool => new HarnessDurableToolExecution(

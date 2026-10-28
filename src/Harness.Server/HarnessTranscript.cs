@@ -525,7 +525,8 @@ internal sealed record HarnessDurableMessage(
             ? new(reader.GetGuid(0),
                 reader.IsDBNull(1) ? null : reader.GetGuid(1),
                 reader.IsDBNull(2) ? null : reader.GetInt32(2),
-                reader.GetString(3), "", reader.GetDateTime(5)) { PayloadOmitted = true }
+                reader.GetString(3), "", reader.GetDateTime(5))
+            { PayloadOmitted = true }
             : new(reader.GetGuid(0),
                 reader.IsDBNull(1) ? null : reader.GetGuid(1),
                 reader.IsDBNull(2) ? null : reader.GetInt32(2),
