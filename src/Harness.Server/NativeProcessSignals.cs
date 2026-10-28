@@ -106,7 +106,7 @@ internal static class NativeProcessSignals
     {
         for (var attempt = 0; ; attempt++)
         {
-            try { return ReadBounded($"/proc/{processId}/environ", MaxEnvironmentBytes); }
+            try { return StartedProcessSignals.ReadProcFile($"/proc/{processId}/environ", MaxEnvironmentBytes); }
             catch (UnauthorizedAccessException) when (attempt < 20)
             {
                 if (!StartedProcessSignals.IsAlive(root)) return null;
@@ -118,7 +118,7 @@ internal static class NativeProcessSignals
     // /proc/<pid>/stat is "pid (comm) state ppid ..."; comm may itself contain spaces or ')'.
     private static int? ReadParent(int processId)
     {
-        var stat = ReadBounded($"/proc/{processId}/stat", 4096);
+        var stat = StartedProcessSignals.ReadProcFile($"/proc/{processId}/stat", 4096);
         if (stat is null) return null;
         var text = Encoding.ASCII.GetString(stat);
         var close = text.LastIndexOf(')');
@@ -133,24 +133,5 @@ internal static class NativeProcessSignals
         foreach (var range in environment.AsSpan().Split((byte)0))
             if (environment.AsSpan(range).SequenceEqual(expected)) return true;
         return false;
-    }
-
-    // Null when the process is gone. A file longer than the limit is cut there.
-    private static byte[]? ReadBounded(string path, int limit)
-    {
-        try
-        {
-            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, bufferSize: 1);
-            var buffer = new byte[limit];
-            var total = 0;
-            int read;
-            while (total < limit && (read = stream.Read(buffer, total, limit - total)) > 0) total += read;
-            return buffer[..total];
-        }
-        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException
-                                          || exception is IOException { HResult: 3 or 2 })
-        {
-            return null;
-        }
     }
 }

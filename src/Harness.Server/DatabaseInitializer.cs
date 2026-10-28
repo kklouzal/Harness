@@ -28,6 +28,9 @@ internal sealed class DatabaseInitializer(
     private static readonly string AgentPromptBytesSql =
         FeatureEndpoints.MaxSystemPromptBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
+    private static readonly string ChannelLabelLengthSql =
+        ChannelSenderLabel.MaximumLabelLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
     private static readonly string AttachmentFileBytesSql =
         AttachmentLimits.MaxFileBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
@@ -4796,7 +4799,7 @@ internal sealed class DatabaseInitializer(
             END IF;
             ALTER TABLE channel_inbound_events
                 ADD CONSTRAINT channel_inbound_events_sender_label_check CHECK (
-                    sender_label IS NULL OR char_length(sender_label) <= 131);
+                    sender_label IS NULL OR char_length(sender_label) <= {{ChannelLabelLengthSql}});
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         -- The sender's stable handle (for Cloak the username), as the adapter sent it with
         -- the visible name; ChannelSenderLabel shows it when the two differ.
@@ -4836,7 +4839,7 @@ internal sealed class DatabaseInitializer(
                          OR native_reply_message_id IS NOT NULL
                             AND char_length(native_reply_user_name) BETWEEN 1 AND 500)
                     AND (reply_label IS NULL
-                         OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= 131));
+                         OR native_reply_message_id IS NOT NULL AND char_length(reply_label) <= {{ChannelLabelLengthSql}}));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_inbound_events
             DROP CONSTRAINT IF EXISTS channel_inbound_events_native_metadata_check;
