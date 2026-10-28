@@ -577,12 +577,13 @@ try {
     if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
     if (rapidBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
       participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
-    if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
+    const rapidEdited = rapidBindings.find((binding) => request.path === `/api/channel-bindings/${binding.id}`)
+    if ((rapidEdited && request.method === 'PUT')
         || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
       const body = raw.postDataJSON()
       rapidSaves.push(body)
-      const id = request.method === 'POST' ? `rapid-binding-${rapidSaves.length}` : bindingId
-      const saved = { ...rapidBinding, ...body, id, selectedModel: body.model, nativeScopeId: body.nativeScopeId,
+      const id = request.method === 'POST' ? `rapid-binding-${rapidSaves.length}` : rapidEdited.id
+      const saved = { ...(rapidEdited ?? rapidBinding), ...body, id, selectedModel: body.model, nativeScopeId: body.nativeScopeId,
         revision: (body.expectedRevision ?? 0) + 1,
         allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: `allowed-${index}`, createdAt: stamp, updatedAt: stamp })) }
       const index = rapidBindings.findIndex((binding) => binding.id === id)
@@ -654,6 +655,32 @@ try {
       assert.equal(rapidSaves.at(-1).voiceCoalescing, true)
       assert.equal(rapidSaves.at(-1).channelMode, 'voice')
       assert.equal(rapidSaves.at(-1).expectedRevision, null)
+    })
+    await check('discovered topology: a typed channel ID leaves the option to the server, a discovered voice edit submits it', async () => {
+      // The adapter, not the draft, decides the format: an explicit false would turn the option off for a typed
+      // voice channel ID although the user never saw it (the server's default is on for a binding that is or becomes voice).
+      multiUserPlugin.bindingPresentation.discoverTopology = true
+      await page.reload()
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      await page.getByLabel('Display name', { exact: true }).fill('Typed room')
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('group')
+      assert.equal(await option.count(), 0)
+      await page.getByLabel('Server ID', { exact: true }).fill('server-1')
+      await page.getByLabel('Channel ID', { exact: true }).fill('typed-voice')
+      await page.getByLabel('Allowed users', { exact: true }).fill('speaker')
+      await page.getByRole('button', { name: 'Create binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+      const typed = rapidSaves.at(-1)
+      assert.equal(typed.nativeConversationId, 'typed-voice')
+      assert.equal(Object.hasOwn(typed, 'channelMode'), false)
+      assert.equal(Object.hasOwn(typed, 'voiceCoalescing'), false)
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^New rapid room/ }).click()
+      await page.getByRole('button', { name: 'Edit New rapid room', exact: true }).click()
+      assert.equal(await option.isChecked(), true)
+      await option.uncheck()
+      await save()
+      assert.equal(rapidSaves.at(-1).voiceCoalescing, false)
+      assert.equal(Object.hasOwn(rapidSaves.at(-1), 'channelMode'), false)
     })
   })
 

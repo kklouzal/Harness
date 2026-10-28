@@ -211,6 +211,9 @@ try {
     }
     if (['reasoning-messages', 'exec-jobs'].some(endpoint => pathname === `/api/conversations/${conversationId}/${endpoint}`)
       || ['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(pathname)) return route.fulfill({ json: [] })
+    // The conversation header's MCP control reads the selection (mcp.ts); this fixture registers no MCP servers.
+    if (pathname === `/api/conversations/${conversationId}/mcp` && request.method() === 'GET')
+      return route.fulfill({ json: { readOnly: false, servers: [], totals: { enabledTools: 0, tokenEstimate: 0 } } })
     errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)
     return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
   })
