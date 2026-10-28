@@ -3153,7 +3153,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
         bool showThinking = true,
         bool showTokenUsage = true,
         bool requireAgentName = false,
-        bool multiUser = false)
+        bool multiUser = false,
+        bool voiceCoalescing = false)
     {
         const string sql = """
             INSERT INTO channel_accounts (
@@ -3165,10 +3166,11 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_scope_id,
                 native_conversation_id, routing_mode, channel_mode,
-                show_thinking, show_token_usage, require_agent_name, multi_user, enabled)
+                show_thinking, show_token_usage, require_agent_name, multi_user, voice_coalescing, enabled)
             VALUES (@binding, @owner, @account, @agent, @conversation,
                     'Cloak channel', 'group', 'server', 'channel', @routing_mode,
-                    @channel_mode, @show_thinking, @show_token_usage, @require_agent_name, @multi_user, TRUE);
+                    @channel_mode, @show_thinking, @show_token_usage, @require_agent_name, @multi_user,
+                    @voice_coalescing, TRUE);
             INSERT INTO channel_allowed_users (
                 id, owner_user_id, binding_id, native_user_id, display_name, enabled)
             VALUES (gen_random_uuid(), @owner, @binding, 'allowed', 'Allowed', TRUE);
@@ -3188,6 +3190,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         command.Parameters.AddWithValue("show_token_usage", showTokenUsage);
         command.Parameters.AddWithValue("require_agent_name", requireAgentName);
         command.Parameters.AddWithValue("multi_user", multiUser);
+        command.Parameters.AddWithValue("voice_coalescing", voiceCoalescing);
         await command.ExecuteNonQueryAsync();
     }
 
