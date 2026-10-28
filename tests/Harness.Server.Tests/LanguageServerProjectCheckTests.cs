@@ -342,6 +342,51 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         Assert.Equal("a.other", Assert.Single(lint.Items).Path);
     }
 
+    // clang-tidy prints each compile command's own spelling relative to the entry's directory: a
+    // separate build directory's ../src/x.cpp. The check runs once per entry directory, so those
+    // paths map to root-relative files; entries outside the worktree are refused and named.
+    [Fact]
+    public async Task ACompileDatabaseCheckMapsEntryDirectoryPathsAndRefusesForeignEntries()
+    {
+        var check = Check("tidy", "files", ["cdb", "${scratch}/compile-database", "${files}"], whenFiles: ["compile_commands.json"]);
+        check["compile_database"] = true;
+        Publish("fake", check);
+        foreach (var path in new[] { "src/x.fake", "app/y.fake", "include/common.fake", "src/unlisted.fake", "generated/g.fake" }) Write(path);
+        string Entry(string directory, string file, string arguments) =>
+            $$"""{"directory":"{{directory}}","file":"{{file}}",{{arguments}}}""";
+        Write("compile_commands.json", "[" + string.Join(",",
+            Entry("build", "../src/x.fake", """ "arguments":["cc","-I../include","-c","../src/x.fake"] """),
+            Entry(Path.Combine(_layout.Worktree, "app"), "y.fake", """ "command":"cc -I../include -c y.fake" """),
+            Entry("/elsewhere/build", "../src/z.fake", """ "arguments":["cc","-c","../src/z.fake"] """),
+            Entry("build", "../../outside.fake", """ "arguments":["cc","-c","../../outside.fake"] """),
+            Entry("generated", "g.fake", """ "arguments":["cc","-c","g.fake"] """)) + "]");
+
+        var result = await RunOneAsync("fake");
+        Assert.Equal(("ok", 2, false), (result.Status, result.AnalyzedFiles, result.Truncated));
+        Assert.Equal(
+            [("app/y.fake", "compiled in app"), ("include/common.fake", "included"), ("src/x.fake", "compiled in build")],
+            result.Items.Select(item => (item.Path, item.Message)));
+        Assert.Equal("2 compile_commands.json entries lie outside the worktree and were not checked (first: directory /elsewhere/build).",
+            result.Message);
+
+        var scoped = await RunOneAsync("fake", changed: ["src/x.fake"]);
+        Assert.Equal(["src/x.fake"], scoped.ScopedPaths);
+        Assert.Equal(1, scoped.AnalyzedFiles);
+        Assert.Equal(["include/common.fake", "src/x.fake"], scoped.Items.Select(item => item.Path));
+        // A changed file without a compile command cannot be analysed.
+        var unlisted = await RunOneAsync("fake", changed: ["src/unlisted.fake"]);
+        Assert.Equal(("ok", 0), (unlisted.Status, unlisted.AnalyzedFiles));
+
+        Write("compile_commands.json", """[{"directory":"build","file":"x.fake"}]""");
+        var malformed = await RunOneAsync("fake");
+        Assert.Equal(("failed", "compile_commands.json entry 0 has no \"command\" string."), (malformed.Status, malformed.Message));
+        File.Delete(Path.Combine(_layout.Worktree, "compile_commands.json"));
+        File.CreateSymbolicLink(Path.Combine(_layout.Worktree, "compile_commands.json"), "/etc/hostname");
+        var linked = await RunOneAsync("fake");
+        Assert.Equal("failed", linked.Status);
+        Assert.Contains("is a link", linked.Message);
+    }
+
     [Fact]
     public async Task LongFileListsStayWithinTheCommandLineBound()
     {

@@ -82,13 +82,13 @@
     "timeout_seconds": 10
   },
   "default_ignores": ["build/", ".cache/"],
-  "notes": "clangd reads compile_commands.json (or compile_flags.txt) from the project root or a parent directory; generate it with cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON or bear. Without one, files are parsed with default flags and project include paths are not found. Background indexing is off to fit the execution sidecar, so references cover the open files and their headers. clangd runs the project's .clang-tidy checks, or without one clangd's own low-noise defaults. The clang-tidy project check (needs compile_commands.json at the root) analyses source files with the project's .clang-tidy, or without one the Clang static analyzer core/unix/deadcode checks plus the clangd defaults. Compilers (gcc, g++, make, cmake) come from the execution image; clang-format follows .clang-format files.",
+  "notes": "clangd reads compile_commands.json (or compile_flags.txt) from the project root or a parent directory; generate it with cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON or bear. Without one, files are parsed with default flags and project include paths are not found. Background indexing is off to fit the execution sidecar, so references cover the open files and their headers. clangd runs the project's .clang-tidy checks, or without one clangd's own low-noise defaults. The clang-tidy project check (needs compile_commands.json at the root; entries may compile in a separate build directory inside the worktree, entries outside it are not checked) analyses the database's source files with the project's .clang-tidy, or without one the Clang static analyzer core/unix/deadcode checks plus the clangd defaults. Compilers (gcc, g++, make, cmake) come from the execution image; clang-format follows .clang-format files.",
   "project_checks": [
     {
       "id": "clang-tidy",
       "name": "clang-tidy",
       "command": "${component:clang-tidy}/clang_tidy/data/bin/clang-tidy",
-      "args": ["-p", ".", "--quiet", "${files}"],
+      "args": ["-p", "${scratch}/compile-database", "--quiet", "${files}"],
       "config_files": [".clang-tidy"],
       "default_args": [
         "--checks=-*,clang-analyzer-core.*,clang-analyzer-unix.*,clang-analyzer-deadcode.*,bugprone-integer-division,bugprone-sizeof-expression,bugprone-suspicious-missing-comma,bugprone-unused-raii,bugprone-unused-return-value,misc-unused-using-decls,misc-unused-alias-decls,misc-definitions-in-headers,readability-misleading-indentation"
@@ -97,7 +97,8 @@
       "timeout_seconds": 600,
       "scope": "files",
       "files": ["*.c", "*.cc", "*.cpp", "*.cxx"],
-      "when_files": ["compile_commands.json"]
+      "when_files": ["compile_commands.json"],
+      "compile_database": true
     }
   ]
 }

@@ -83,6 +83,14 @@ public sealed class LanguagePackManifestTests
         Assert.Equal(["node_modules/fake/bin.js"], lint.RequiresPaths);
         Assert.Equal([".fake-lint"], lint.ConfigFiles);
         Assert.Equal(["--rules=default"], lint.DefaultArgs);
+        Assert.False(lint.CompileDatabase);
+        // A compile-database check passes the run's database directory in both argument lists.
+        var database = Valid();
+        Check(database)["compile_database"] = true;
+        Check(database)["args"] = new JsonArray("-p", "${scratch}/compile-database", "${files}");
+        Check(database)["file_args"] = new JsonArray("-p", "${scratch}/compile-database", "--changed", "${files}");
+        Assert.True(LanguagePackManifest.Parse(System.Text.Encoding.UTF8.GetBytes(database.ToJsonString())).ProjectChecks[0].CompileDatabase);
+        Assert.True(LanguagePackCatalog.LoadShipped().Find("c-cpp")!.Value.Manifest.ProjectChecks.Single().CompileDatabase);
         // Configuration files without defaults only mark the files whose change re-checks the whole root.
         var configOnly = Valid();
         Check(configOnly).Remove("default_args");
@@ -149,7 +157,19 @@ public sealed class LanguagePackManifestTests
             ("reserved check id", m => Check(m, 1)["id"] = "language-server", "$.project_checks[1].id"),
             ("three checks", m => m["project_checks"]!.AsArray().Add(Check(m, 1).DeepClone()), "$.project_checks"),
             ("unknown check property", m => Check(m)["parallel"] = true, "$.project_checks[0].parallel"),
-            ("bad check pattern", m => Check(m)["files"] = new JsonArray("src/*.fake"), "$.project_checks[0].files[0]")
+            ("bad check pattern", m => Check(m)["files"] = new JsonArray("src/*.fake"), "$.project_checks[0].files[0]"),
+            ("compile database flag text", m => Check(m)["compile_database"] = "yes", "$.project_checks[0].compile_database"),
+            ("compile database without its directory", m => Check(m)["compile_database"] = true, "$.project_checks[0].compile_database"),
+            ("compile database missing from file args", m =>
+            {
+                Check(m)["compile_database"] = true;
+                Check(m)["args"] = new JsonArray("-p", "${scratch}/compile-database", "${files}");
+            }, "$.project_checks[0].compile_database"),
+            ("compile database for a project check", m =>
+            {
+                Check(m, 1)["compile_database"] = true;
+                Check(m, 1)["args"] = new JsonArray("-p", "${scratch}/compile-database");
+            }, "$.project_checks[1].compile_database")
         ];
         return cases.Select(item => new object[] { item.Name, item.Mutate, item.Path });
     }

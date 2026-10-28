@@ -525,7 +525,7 @@ internal static class CodingTerminalEndpoints
         try { return await action(); }
         catch (CodingTerminalUnavailableException exception) { return Results.Json(new { error = exception.Message }, statusCode: 503); }
         catch (CodingConflictException exception) { return Results.Conflict(new { error = exception.Message }); }
-        catch (CodingWorktreeUnavailableException exception) { return Results.Conflict(new { error = exception.Message }); }
+        catch (CodingWorktreeUnavailableException exception) { return CodingEndpoints.WorktreeUnavailable(exception); }
         catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }
         catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
         catch (GitOperationException exception) { return Results.Conflict(new { error = exception.Message }); }

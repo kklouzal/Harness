@@ -4,7 +4,9 @@
 // working directory and into HOME, counts runs in a HOME file, reports each outcome), many N
 // (N distinct findings), flood MB (MB mebibytes of findings), sleep MS (one finding, the wait, another),
 // span (prints its start and end time, waiting ARG ms between), fail (stderr only, exit 3),
-// allocate MB (holds that much resident memory for 10 s).
+// allocate MB (holds that much resident memory for 10 s), cdb DIR (like clang-tidy -p DIR: one warning per
+// compile command of each file, printed with the entry's own file spelling, relative to its directory,
+// plus one for each -I directory's common.fake).
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { randomFillSync } from 'node:crypto'
 import path from 'node:path'
@@ -64,6 +66,19 @@ switch (mode) {
     globalThis.held = Array.from({ length: Number(argument) }, () => randomFillSync(Buffer.allocUnsafeSlow(1048576)))
     await sleep(10_000)
     out('allocate.fake:1:1: warning: done [allocate]')
+    break
+  }
+  case 'cdb': {
+    const entries = JSON.parse(readFileSync(path.join(argument, 'compile_commands.json'), 'utf8'))
+    for (const file of rest) {
+      const compiled = entries.filter(entry => path.resolve(entry.directory, entry.file) === path.resolve(file))
+      if (compiled.length === 0) process.stderr.write(`Skipping ${file}. Compile command not found.\n`)
+      for (const entry of compiled) {
+        out(`${entry.file}:1:1: warning: compiled in ${path.relative(process.cwd(), entry.directory) || '.'} [fake-cdb]`)
+        const args = entry.arguments ?? entry.command.split(' ')
+        for (const include of args.filter(arg => arg.startsWith('-I'))) out(`${include.slice(2)}/common.fake:2:1: warning: included [fake-header]`)
+      }
+    }
     break
   }
   default:

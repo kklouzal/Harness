@@ -24,19 +24,21 @@ internal sealed record GitRunRequest(
     internal const int MaximumTimeoutSeconds = 900;
     internal const int MaximumEnvironmentValueLength = 256;
 
-    // Local repository operations only. Transports (clone/fetch/pull/push/
-    // remote/ls-remote/submodule/archive --remote), credential helpers,
-    // daemons and interactive tools are not reachable through this runner.
+    // The subcommands the server issues (GitEngine and its coding-mode callers) plus read-only
+    // inspection. Transports (clone/fetch/pull/push/remote/ls-remote/submodule/archive --remote),
+    // credential helpers, daemons and interactive tools are not reachable through this runner, nor
+    // is any writer the server does not issue (patch, stash, tag, notes, checkout, history-rewrite,
+    // index-flag or repository-maintenance commands such as maintenance, repack and prune).
     internal static readonly FrozenSet<string> Subcommands = new[]
     {
-        "add", "am", "apply", "blame", "branch", "bundle", "cat-file", "check-attr", "check-ignore", "checkout",
-        "cherry", "cherry-pick", "clean", "commit", "commit-graph", "commit-tree", "config", "count-objects",
-        "describe", "diff", "diff-files", "diff-index", "diff-tree", "for-each-ref", "format-patch", "fsck", "gc",
-        "grep", "hash-object", "init", "log", "ls-files", "ls-tree", "maintenance", "merge", "merge-base",
-        "merge-file", "merge-tree", "mktree", "mv", "name-rev", "notes", "pack-refs", "prune", "prune-packed",
-        "read-tree", "rebase", "reflog", "repack", "rerere", "reset", "restore", "rev-list", "rev-parse", "revert",
-        "rm", "shortlog", "show", "show-ref", "stash", "status", "switch", "symbolic-ref", "tag", "update-index",
-        "update-ref", "verify-pack", "version", "worktree", "write-tree"
+        // Issued by the server.
+        "add", "branch", "cat-file", "clean", "commit", "commit-tree", "config", "diff", "diff-tree", "for-each-ref",
+        "gc", "grep", "hash-object", "init", "ls-files", "ls-tree", "merge", "merge-base", "mktree", "read-tree",
+        "rebase", "reset", "restore", "rev-list", "rev-parse", "show", "status", "symbolic-ref", "update-ref",
+        "worktree", "write-tree",
+        // Inspection, read-only (fsck writes only with --lost-found).
+        "blame", "check-attr", "check-ignore", "cherry", "count-objects", "describe", "diff-files", "diff-index",
+        "fsck", "log", "name-rev", "shortlog", "show-ref", "verify-pack", "version"
     }.ToFrozenSet(StringComparer.Ordinal);
 
     internal const string IndexFileVariable = "GIT_INDEX_FILE";
@@ -141,7 +143,7 @@ internal static class GitRunner
 
     private static readonly FrozenSet<string> DiffSubcommands = new[]
     {
-        "diff", "diff-files", "diff-index", "diff-tree", "format-patch", "log", "show"
+        "diff", "diff-files", "diff-index", "diff-tree", "log", "show"
     }.ToFrozenSet(StringComparer.Ordinal);
 
     /// <summary>Hardened global options, then the subcommand, then (for diff output) no external drivers.</summary>

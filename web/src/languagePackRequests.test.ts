@@ -36,7 +36,7 @@ function fixture() {
 const samplePack = {
   id: 'python', language: 'Python', version: '2026.10.1', summary: '', fileTypes: ['*.py'],
   features: { diagnostics: true, navigation: true, formatter: null, linters: [] }, requires: [], downloadBytes: 0,
-  components: [], defaultIgnores: [], notes: '', installed: null, operation: null, lastError: null,
+  components: [], defaultIgnores: [], notes: '', idleSeconds: null, installed: null, operation: null, lastError: null,
 }
 const pack = (change: Record<string, unknown> = {}) => ({ ...structuredClone(samplePack), ...change })
 const catalog = (...packs: unknown[]) => ({ toolsVolume: { available: true, error: null }, packs: packs.length ? packs : [pack()] })

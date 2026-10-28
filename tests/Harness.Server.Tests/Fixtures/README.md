@@ -35,6 +35,7 @@ tests (`LanguagePackCheckOutputsTests`). Paths are the fixture roots used at cap
 | File | Tool and command (working directory) |
 |---|---|
 | `clang-tidy.txt` | clang-tidy 23.1.4 (PyPI wheel) `-p . --quiet --checks=<the c-cpp pack defaults> ./main.c` (`/tmp/pcfx/c`) |
+| `clang-tidy-build-directory.txt` | clang-tidy 23.1.4 (PyPI wheel) `-p <scratch>/compile-database --quiet --checks=<the c-cpp pack defaults> ./src/x.cpp` (the root; the database entry compiles `../src/x.cpp` with `-I../include` in `<root>/build`, so every path is printed relative to `build/`) |
 | `cargo.jsonl`, `cargo-error.jsonl` | cargo/clippy 1.97.1 `clippy --message-format=json --all-targets --offline` (`/tmp/pcfx/rs`; the error run with a type error added) |
 | `go-vet.stdout`, `go-vet.stderr` | go 1.27.3 (exec image) `go vet -json ./...`, standard output and standard error (`/src`) |
 | `staticcheck.jsonl` | staticcheck 2026.2.2 `-f json ./...` (`/src`) |
