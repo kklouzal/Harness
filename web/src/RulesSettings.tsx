@@ -28,12 +28,15 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
   const [evaluation, setEvaluation] = useState<RuleEvaluation | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
   const [testing, setTesting] = useState(false)
+  // What the busy state is doing, for its status line: a reload is not a save.
+  const [busyLabel, setBusyLabel] = useState('Loading rules…')
   const active = useRef<AbortController | null>(null)
 
-  async function run<T>(work: (signal: AbortSignal) => Promise<T>): Promise<T | undefined> {
+  async function run<T>(work: (signal: AbortSignal) => Promise<T>, label = 'Saving rules…'): Promise<T | undefined> {
     active.current?.abort()
     const controller = new AbortController()
     active.current = controller
+    setBusyLabel(label)
     setBusy(true)
     try {
       return await work(controller.signal)
@@ -48,7 +51,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
       await run(async signal => {
         const next = readDenyRuleList(await request<unknown>('/api/rules', { signal }))
         if (!signal.aborted) setData(next)
-      })
+      }, 'Loading rules…')
     } catch (failure) {
       if (!(failure instanceof DOMException && failure.name === 'AbortError')) setError(failureText(failure, 'Rules could not be loaded.'))
     }
@@ -119,7 +122,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
     setTestError(null); setEvaluation(null)
     let body: ReturnType<typeof evaluationRequestBody>
     try {
-      body = evaluationRequestBody(test)
+      body = evaluationRequestBody(test, projectFilter?.id ?? null)
     } catch (failure) {
       setTestError(failureText(failure, 'Check the test input.'))
       return
@@ -152,7 +155,7 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
     {data && !data.parser.available && <p className="error" role="alert">The shell parser is unavailable ({data.parser.error}). Every exec call is refused while shell or path rules apply.</p>}
     {error && <p className="error" role="alert">{error}</p>}
     {notice && <p className="workspace-success" role="status">{notice}</p>}
-    {busy && <p role="status">{data ? 'Saving rules…' : 'Loading rules…'}</p>}
+    {busy && <p role="status">{busyLabel}</p>}
     {!data && !busy && <button type="button" onClick={() => void load()}>Reload rules</button>}
     {data && <>
       <div className="settings-actions">
@@ -211,7 +214,8 @@ export function RulesSettings({ agents, request = api, projectFilter = null, cle
                 <option value="read">Read</option><option value="write">Write</option><option value="read_write">Read and write</option>
               </select></label>
           </>}
-          <small>Nothing is run. Scripts named by the command are read from the chosen agent's workspace.</small>
+          <small>Nothing is run. Scripts named by the command are read from the chosen agent's workspace.{projectFilter
+            ? ` Rules of project ${projectFilter.name} are included.` : ''}</small>
           <div className="settings-actions"><button type="submit">Test against rules</button></div>
         </fieldset>
         {testError && <p className="error" role="alert">{testError}</p>}
@@ -254,11 +258,10 @@ function RuleEditor({ agents, busy, draft, error, isNew, knownTools, onCancel, o
           <option value="read_write">Read and write</option><option value="read">Read</option><option value="write">Write</option>
         </select></label>}
       {draft.kind === 'tool'
-        ? <label>Tool
-          <select value={draft.pattern} onChange={event => set({ pattern: event.target.value })}>
-            <option value="">Choose a tool</option>
-            {knownTools.map(tool => <option key={tool} value={tool}>{tool}</option>)}
-          </select></label>
+        ? <><label>Tool
+          <input value={draft.pattern} maxLength={100} spellCheck={false} autoCapitalize="none" autoComplete="off"
+            list="rule-known-tools" onChange={event => set({ pattern: event.target.value })} aria-describedby="rule-pattern-help" /></label>
+          <datalist id="rule-known-tools">{knownTools.map(tool => <option key={tool} value={tool} />)}</datalist></>
         : <label>Pattern
           <input value={draft.pattern} maxLength={1000} spellCheck={false} onChange={event => set({ pattern: event.target.value })}
             aria-describedby="rule-pattern-help" /></label>}
@@ -266,7 +269,7 @@ function RuleEditor({ agents, busy, draft, error, isNew, knownTools, onCancel, o
         ? "Words of the command, quoting removed: a lone * matches any words ('git push *' also matches 'git push'); inside a word * ? [...] and {a,b} match text; \\ escapes."
         : draft.kind === 'path'
           ? "Gitignore-style, relative to the workspace root: '.env*' matches at any depth, 'secrets/**' only at the root; a match also covers everything inside it."
-          : 'The exact tool name.'}</small>
+          : "A Harness tool's exact name, or MCP tools as '<server>__<tool>', where * matches any characters ('github__*', '*__delete_*')."}</small>
       <label>Note <textarea rows={2} maxLength={2000} value={draft.note} onChange={event => set({ note: event.target.value })} /></label>
       <small>Shown to the agent when the rule refuses a call.</small>
       <label>Order in scope (optional)

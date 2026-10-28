@@ -206,13 +206,16 @@ export function readRuleEvaluation(value: unknown): RuleEvaluation {
 
 export type EvaluationDraft = { subject: 'command' | 'tool' | 'path'; text: string; access: RulePathAccess; agentId: string }
 
-export function evaluationRequestBody(draft: EvaluationDraft) {
-  if (draft.text.length === 0) throw new Error(`Enter a ${draft.subject} to test.`)
+/** The POST /api/rules/evaluate body. With `projectId`, that project's rules apply as well. */
+export function evaluationRequestBody(draft: EvaluationDraft, projectId: string | null = null) {
+  if (draft.text.length === 0) throw new Error(draft.subject === 'tool' ? 'Choose a tool to test.' : `Enter a ${draft.subject} to test.`)
   if (draft.agentId !== '' && !uuid.test(draft.agentId)) throw new Error('Choose a listed agent.')
+  if (projectId !== null && !uuid.test(projectId)) throw new Error('The project filter is not a valid project.')
   const agentId = draft.agentId === '' ? null : draft.agentId
-  return draft.subject === 'command' ? { agentId, command: draft.text }
-    : draft.subject === 'tool' ? { agentId, tool: draft.text }
-      : { agentId, path: draft.text, access: draft.access }
+  const scope = projectId === null ? { agentId } : { agentId, projectId }
+  return draft.subject === 'command' ? { ...scope, command: draft.text }
+    : draft.subject === 'tool' ? { ...scope, tool: draft.text }
+      : { ...scope, path: draft.text, access: draft.access }
 }
 
 export const ruleKindLabel = (rule: Pick<DenyRule, 'kind' | 'access'>) =>

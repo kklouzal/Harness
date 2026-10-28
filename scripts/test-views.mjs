@@ -1024,13 +1024,18 @@ try {
     posted: [],
   }
   const ruleList = () => ({ rules: rulesState.rules, parser: { available: true, error: null }, knownTools: ['exec', 'file_read'] })
+  let holdRules = false, releaseRules = () => {}
   await scenario('Rules settings', 'rules', { agents: [{ id: agentId, name: 'Fixture agent' }] }, (request, raw) => {
-    if (request.path === '/api/rules' && request.method === 'GET') return { json: ruleList() }
+    if (request.path === '/api/rules' && request.method === 'GET') {
+      if (!holdRules) return { json: ruleList() }
+      holdRules = false
+      return new Promise(resolve => { releaseRules = () => resolve({ json: ruleList() }) })
+    }
     if (request.path === '/api/rules' && request.method === 'POST') {
       const body = raw.postDataJSON()
       rulesState.posted.push(body)
       if (body.pattern === 'git [push') return { status: 400, json: { error: "Token 'git [push' has an unterminated or empty [...] class." } }
-      const created = { ...ruleBase, id: '30000000-0000-4000-8000-000000000003', ...body, position: 2 }
+      const created = { ...ruleBase, id: `30000000-0000-4000-8000-00000000000${rulesState.rules.length + 1}`, ...body, position: 2 }
       rulesState.rules = [...rulesState.rules, created]
       return { status: 201, json: created }
     }
@@ -1070,6 +1075,25 @@ try {
       await page.locator('.deny-rule code', { hasText: 'git push *' }).waitFor()
       assert.deepEqual(rulesState.posted.at(-1), { scope: 'global', agentId: null, projectId: null, kind: 'shell', effect: 'deny', access: null,
         pattern: 'git push *', note: 'Ask before pushing.', enabled: true })
+    })
+    await check('an MCP tool pattern can be entered as a tool rule', async () => {
+      await page.getByRole('button', { name: 'Add rule', exact: true }).first().click()
+      const editor = page.locator('form').filter({ hasText: 'New rule' })
+      await editor.getByLabel('Kind').selectOption('tool')
+      assert.deepEqual(await editor.locator('#rule-known-tools option').evaluateAll(options => options.map(option => option.value)), ['exec', 'file_read'])
+      await editor.getByLabel('Tool', { exact: true }).fill('github__*')
+      await editor.getByRole('button', { name: 'Add rule', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: "Rule 'github__*' added." }).waitFor()
+      assert.deepEqual(rulesState.posted.at(-1), { scope: 'global', agentId: null, projectId: null, kind: 'tool', effect: 'deny', access: null,
+        pattern: 'github__*', note: '', enabled: true })
+    })
+    await check('reloading the rules is announced as loading, not saving', async () => {
+      holdRules = true
+      await page.getByRole('button', { name: 'Reload rules', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Loading rules…' }).waitFor()
+      assert.equal(await page.getByText('Saving rules…').count(), 0)
+      releaseRules()
+      await page.getByRole('button', { name: 'Reload rules', exact: true }).and(page.locator(':enabled')).waitFor()
     })
     await check('disabling sends the current revision and shows the rule as disabled', async () => {
       const card = page.locator('.deny-rule').filter({ hasText: 'Vault copies only.' })

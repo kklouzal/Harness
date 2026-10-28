@@ -108,3 +108,12 @@ test('evaluation requests carry exactly one subject', () => {
   assert.throws(() => evaluationRequestBody({ subject: 'command', text: '', access: 'read', agentId: '' }))
   assert.throws(() => evaluationRequestBody({ subject: 'command', text: 'ls', access: 'read', agentId: 'not-an-id' }))
 })
+test('evaluation from a project-filtered view includes that project, so its rules apply', () => {
+  const projectId = '20000000-0000-4000-8000-000000000009'
+  assert.deepEqual(evaluationRequestBody({ subject: 'command', text: 'ls', access: 'read', agentId: '' }, projectId),
+    { agentId: null, projectId, command: 'ls' })
+  assert.deepEqual(evaluationRequestBody({ subject: 'path', text: '.env', access: 'write', agentId }, projectId),
+    { agentId, projectId, path: '.env', access: 'write' })
+  assert.throws(() => evaluationRequestBody({ subject: 'tool', text: '', access: 'read', agentId: '' }, projectId), /Choose a tool to test/)
+  assert.throws(() => evaluationRequestBody({ subject: 'tool', text: 'exec', access: 'read', agentId: '' }, 'project'), /not a valid project/)
+})
