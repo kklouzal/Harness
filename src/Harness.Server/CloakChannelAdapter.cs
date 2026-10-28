@@ -73,23 +73,21 @@ internal static class CloakOutboundAttachmentLimits
     internal const long MaxFileBytes = 10 * 1024 * 1024;
     internal const long MaxTotalBytes = 25 * 1024 * 1024;
 
-    internal sealed record Skipped(string FileName, long ByteLength, string Reason);
-
     /// <summary>
     /// Keeps, in order, every attachment that still fits; the rest are reported by name with
     /// the limit that excluded them instead of failing the whole delivery.
     /// </summary>
-    internal static (IReadOnlyList<ChannelAttachmentUpload> Included, IReadOnlyList<Skipped> Skipped)
+    internal static (IReadOnlyList<ChannelAttachmentUpload> Included, IReadOnlyList<ChannelSkippedAttachment> Skipped)
         Partition(IReadOnlyList<ChannelAttachmentUpload> attachments)
     {
         var included = new List<ChannelAttachmentUpload>();
-        var skipped = new List<Skipped>();
+        var skipped = new List<ChannelSkippedAttachment>();
         long includedBytes = 0;
         foreach (var attachment in attachments)
         {
-            var reason = attachment.ByteLength > MaxFileBytes ? "file_size"
-                : included.Count >= MaxFiles ? "file_count"
-                : includedBytes + attachment.ByteLength > MaxTotalBytes ? "total_size"
+            var reason = attachment.ByteLength > MaxFileBytes ? ChannelSkippedAttachment.FileSize
+                : included.Count >= MaxFiles ? ChannelSkippedAttachment.FileCount
+                : includedBytes + attachment.ByteLength > MaxTotalBytes ? ChannelSkippedAttachment.TotalSize
                 : null;
             if (reason is null)
             {

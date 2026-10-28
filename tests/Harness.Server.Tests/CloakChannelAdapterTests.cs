@@ -91,7 +91,7 @@ public sealed class CloakChannelAdapterTests
         Assert.Equal(new[] { "a.txt", "b.bin", "c.bin", "e.bin" }, included.Select(item => item.FileName));
         Assert.Equal(CloakOutboundAttachmentLimits.MaxTotalBytes, included.Sum(item => item.ByteLength));
         Assert.Equal(
-            new CloakOutboundAttachmentLimits.Skipped[]
+            new ChannelSkippedAttachment[]
             {
                 new("clip.mp4", 12 * MiB, "file_size"), new("d.bin", 9 * MiB, "total_size")
             },

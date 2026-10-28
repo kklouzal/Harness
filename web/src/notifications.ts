@@ -41,8 +41,8 @@ export type AttentionPage = {
 
 export type AttentionRequest = { cursor: string | null, agentId: string | null, conversationId: string | null }
 
-export const attentionPageSize = 50
-export const attentionProtocol = 'attention-pages-v1'
+const attentionPageSize = 50
+const attentionProtocol = 'attention-pages-v1'
 const attentionCursorShape = /^[ab](0|-?[1-9][0-9]{0,18})\.[0-9a-f]{32}$/
 
 export function attentionPagePath(request: AttentionRequest): string {
