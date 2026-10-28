@@ -3529,8 +3529,10 @@ export function interactionInboundEnvelope(interaction, content, activeClient) {
   if (!validString(conversationId))
     throw inboundError('Cloak did not provide a complete interaction address.',
       'invalid_native_address')
+  // Core names a question by its GUID: an ask_user question in the 32-digit form (its tool
+  // execution), an MCP elicitation in the hyphenated form. Core parses and checks either.
   const questionId = typeof interaction.customId === 'string'
-    ? /^harness:q:(?:one|many|modal):([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
+    ? /^harness:q:(?:one|many|modal):([0-9a-f]{12}[1-5][0-9a-f]{3}[89ab][0-9a-f]{15}|[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
       .exec(interaction.customId)?.[1] : null
   if (interaction.customId != null && !questionId)
     throw inboundError('Cloak did not provide a valid Harness question identity.')
