@@ -155,6 +155,7 @@ internal static class FileEditMatcher
     private static CandidateSet Candidates(string text, string needle, View? view, bool endAtLineEnd,
         CancellationToken cancellationToken)
     {
+        if (view is not null) return ViewCandidates(text, needle, view, endAtLineEnd, cancellationToken);
         var count = 0;
         var listed = 0;
         var first = -1;
@@ -177,6 +178,49 @@ internal static class FileEditMatcher
             offset = at + 1;
             var end = at + needle.Length;
             if (view is not null && !view.IsBoundary(at, end)) continue;
+            count++;
+            if (first < 0) first = at;
+            if (lines.Count < MaxListedLines)
+            {
+                line += text.AsSpan(lineOffset, at - lineOffset).Count('\n');
+                lineOffset = at;
+                if (lines.Count == 0 || lines[^1] != line) lines.Add(line);
+                listed = count;
+            }
+        }
+        return new(count, first, lines, listed);
+    }
+
+    // A view match must start and end on group boundaries, so an occurrence of the needle can be
+    // rejected; when nearly every position is an occurrence (a run of "…" against a run of "."),
+    // re-searching after each rejection costs O(text × needle). Knuth-Morris-Pratt enumerates
+    // every occurrence, overlapping ones included, in O(text + needle) instead.
+    private static CandidateSet ViewCandidates(string text, string needle, View view, bool endAtLineEnd,
+        CancellationToken cancellationToken)
+    {
+        var count = 0;
+        var listed = 0;
+        var first = -1;
+        var lines = new List<int>(MaxListedLines);
+        var line = 1;
+        var lineOffset = 0;
+        var failure = new int[needle.Length];
+        for (int index = 1, matched = 0; index < needle.Length; index++)
+        {
+            while (matched > 0 && needle[index] != needle[matched]) matched = failure[matched - 1];
+            if (needle[index] == needle[matched]) matched++;
+            failure[index] = matched;
+        }
+        for (int index = 0, matched = 0; index < text.Length && count < MaxCountedMatches; index++)
+        {
+            if ((index & 0xffff) == 0) cancellationToken.ThrowIfCancellationRequested();
+            while (matched > 0 && text[index] != needle[matched]) matched = failure[matched - 1];
+            if (text[index] == needle[matched]) matched++;
+            if (matched < needle.Length) continue;
+            matched = failure[matched - 1];
+            var end = index + 1;
+            var at = end - needle.Length;
+            if (endAtLineEnd && end < text.Length && text[end] != '\n' || !view.IsBoundary(at, end)) continue;
             count++;
             if (first < 0) first = at;
             if (lines.Count < MaxListedLines)
