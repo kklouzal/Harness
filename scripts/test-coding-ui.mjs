@@ -419,7 +419,9 @@ async function route(state, request) {
     if (tail === 'upstream' && method === 'PUT') {
       const request = body()
       if (request.token && request.credentialAction !== 'replace') return json({ error: 'token only with replace' }, 400)
-      state.upstreams[id] = { ...upstreamView(state, id), url: request.url, defaultBranch: request.defaultBranch ?? 'main', branchPrefix: request.branchPrefix,
+      const [, repositoryOwner, repositoryName] = /^https:\/\/github\.com\/([^/]+)\/([^/]+?)(?:\.git)?$/.exec(request.url)
+      state.upstreams[id] = { ...upstreamView(state, id), url: `https://github.com/${repositoryOwner}/${repositoryName}`, repositoryOwner, repositoryName,
+        defaultBranch: request.defaultBranch ?? 'main', branchPrefix: request.branchPrefix,
         autoUpdatePullRequests: request.autoUpdatePullRequests, fetchIntervalSeconds: request.fetchIntervalSeconds,
         revision: (state.upstreams[id]?.revision ?? 0) + 1, configured: true }
       return json(upstreamView(state, id))
@@ -583,6 +585,7 @@ async function route(state, request) {
     }
     if (tail === 'rewind/redo') {
       state.bodies.push({ method, path: p, body: null })
+      if (state.redoFails) return json({ error: 'Controlled redo failure' }, 503)
       const redone = state.rewinds[id].rewindId
       delete state.rewinds[id]
       return json({ rewindId: redone, state: 'redone' })
@@ -1010,6 +1013,29 @@ try {
       await inspector.getByRole('button', { name: /Turn commit #6/ }).click()
       await inspector.getByText('Changes in this turn').waitFor()
     })
+    await check('closing the pull request dialog keeps a redo error it does not own', async () => {
+      await inspector.getByRole('button', { name: /Step 2 #3/ }).click()
+      await inspector.getByRole('button', { name: 'Rewind files only' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Rewind to this checkpoint' })
+      await dialog.getByRole('button', { name: 'Rewind files' }).click()
+      await dialog.waitFor({ state: 'detached' })
+      await emitState(c1, agentA)
+      state.redoFails = true
+      await page.locator('.rewind-notice').getByRole('button', { name: 'Redo' }).click()
+      const failure = page.locator('.rewind-notice[role="alert"]', { hasText: 'Controlled redo failure' })
+      await failure.waitFor()
+      await bar.getByRole('button', { name: 'Open pull request' }).click()
+      const pullRequest = page.getByRole('dialog', { name: 'Open pull request' })
+      await pullRequest.getByText('This publishes conversation text to GitHub.').waitFor()
+      await page.keyboard.press('Escape')
+      await pullRequest.waitFor({ state: 'detached' })
+      assert.equal(await failure.count(), 1, 'the pull request dialog cleared the redo error')
+      state.redoFails = false
+      await page.locator('.rewind-notice').getByRole('button', { name: 'Redo' }).click()
+      await failure.waitFor({ state: 'detached' })
+      await emitState(c1, agentA)
+      await page.locator('.rewind-notice').waitFor({ state: 'detached' })
+    })
     await check('Files opens on the working tree (uncommitted files included), then browses the branch and main', async () => {
       await inspector.getByRole('tab', { name: /Files/ }).click()
       assert.equal(await inspector.getByRole('button', { name: 'Working tree' }).getAttribute('aria-pressed'), 'true')
@@ -1071,6 +1097,33 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.classList.contains('pr-chip')), true, 'focus returns to the chip')
       assert.equal(await page.getByRole('button', { name: /^merge/i }).count() + await page.getByRole('link', { name: /^merge/i }).count(), 0)
       await page.locator('.project-rail .coding-row[aria-current="true"]').getByText('PR #12 open').waitFor()
+    })
+    await check('project dialog: a drag out of a field keeps it open; with no saved token a repository connects without one', async () => {
+      await page.locator('.project-rail').getByRole('button', { name: 'Settings for Scratch' }).click()
+      const dialog = page.getByRole('dialog', { name: 'Project settings' })
+      const name = dialog.getByLabel('Name')
+      await name.fill('Scratch draft')
+      // A press in the field released on the backdrop (a text selection dragged out) is not a backdrop click.
+      const box = await name.boundingBox()
+      await page.mouse.move(box.x + 8, box.y + box.height / 2)
+      await page.mouse.down()
+      await page.mouse.move(4, 4, { steps: 4 })
+      await page.mouse.up()
+      assert.equal(await dialog.isVisible(), true, 'a drag released on the backdrop closed the dialog')
+      assert.equal(await name.inputValue(), 'Scratch draft')
+      await dialog.getByRole('tab', { name: 'GitHub' }).click()
+      await dialog.getByText('No token', { exact: true }).waitFor()
+      await dialog.getByLabel('Repository URL').fill('https://github.com/example/scratch')
+      await dialog.getByRole('button', { name: 'Connect repository' }).click()
+      await dialog.getByRole('button', { name: 'Save GitHub settings' }).waitFor()
+      const upstream = state.bodies.findLast(item => item.method === 'PUT' && item.path === `/api/projects/${p2}/upstream`).body
+      assert.equal(upstream.credentialAction, 'keep')
+      assert.equal('token' in upstream, false)
+      assert.equal(await dialog.getByRole('alert').count(), 0)
+      // A press that starts on the backdrop still closes it.
+      await page.mouse.click(4, 4)
+      await dialog.waitFor({ state: 'detached' })
+      delete state.upstreams[p2]
     })
     await check('project settings: write-only token, storage quota and the server’s delete refusal', async () => {
       await bar.getByRole('button', { name: 'Settings for Harness web' }).click()

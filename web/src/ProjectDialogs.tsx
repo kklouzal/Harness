@@ -475,6 +475,14 @@ export function ProjectSettingsDialog({ project, agents, providers, upstream, in
   const [saving, setSaving] = useState(false)
   const [notice, setNotice] = useState<{ tone: 'success' | 'error'; text: string } | null>(null)
   const baseId = useId()
+  // The rail reads a project's upstream only once the project is expanded; settings opened from a
+  // collapsed project read it here, else the GitHub tab waits forever. The owner's reload is a
+  // per-render closure over this dialog's fixed project, so only the missing value triggers it.
+  const upstreamKnown = upstream !== undefined
+  useEffect(() => {
+    if (!upstreamKnown) reloadUpstream()
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [upstreamKnown])
   const dirty = JSON.stringify(draft) !== JSON.stringify(projectSettingsDraft(project))
   async function save() {
     setNotice(null)
@@ -712,7 +720,7 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
   const save = (event: FormEvent) => {
     event.preventDefault()
     void run('save', async () => {
-      const body = upstreamRequestBody(draft, view.revision)
+      const body = upstreamRequestBody(draft, view.revision, view.credentialConfigured)
       const saved = decodeUpstream(await api<unknown>(codingPaths.upstream(project.id), jsonRequest(body, 'PUT')), project.id)
       setDraft(upstreamDraft(saved))
       changed(saved)
@@ -771,7 +779,7 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
             <span>{action === 'keep' ? 'Keep the saved token' : action === 'replace' ? 'Replace it' : 'Remove it'}</span>
           </label>)}
         </div>}
-        {draft.credentialAction === 'replace' && <label>{view.credentialConfigured ? 'New token' : 'Token'}
+        {draft.credentialAction === 'replace' && <label>{view.credentialConfigured ? 'New token' : 'Token (optional for a public repository)'}
           <input autoComplete="off" disabled={!view.credentialStorageAvailable} onChange={event => set({ token: event.target.value })}
             placeholder="github_pat_…" spellCheck={false} type="password" value={draft.token} /></label>}
         <small>Write-only: Harness stores it encrypted and never shows it again, and agents never see it. Use a fine-grained token

@@ -955,8 +955,10 @@ export const upstreamDraft = (view: UpstreamView): UpstreamDraft => ({
 })
 
 
-/** PUT /api/projects/{id}/upstream. The token is sent only with action `replace` and never kept. */
-export function upstreamRequestBody(draft: UpstreamDraft, expectedRevision: number | null) {
+/** PUT /api/projects/{id}/upstream. The token is sent only with action `replace` and never kept.
+ * With no saved token the form offers only a new one, which is optional (a public repository
+ * syncs anonymously): left blank, the request keeps the absent token. */
+export function upstreamRequestBody(draft: UpstreamDraft, expectedRevision: number | null, credentialConfigured = true) {
   const url = draft.url.trim()
   if (!githubUrl.test(url)) throw new Error('Enter the repository as https://github.com/OWNER/REPOSITORY.')
   const defaultBranch = draft.defaultBranch.trim()
@@ -965,13 +967,15 @@ export function upstreamRequestBody(draft: UpstreamDraft, expectedRevision: numb
   if (draft.fetchIntervalSeconds !== null && !(Number.isSafeInteger(draft.fetchIntervalSeconds)
     && draft.fetchIntervalSeconds >= 60 && draft.fetchIntervalSeconds <= 86_400))
     throw new Error('The fetch interval must be from 1 minute to 24 hours, or manual.')
-  if (draft.credentialAction === 'replace' && draft.token.trim() === '') throw new Error('Paste the new token, or keep the saved one.')
+  const credentialAction = !credentialConfigured && draft.credentialAction === 'replace' && draft.token.trim() === ''
+    ? 'keep' : draft.credentialAction
+  if (credentialAction === 'replace' && draft.token.trim() === '') throw new Error('Paste the new token, or keep the saved one.')
   if (/\s/.test(draft.token.trim())) throw new Error('A token contains no spaces or line breaks.')
   return {
     expectedRevision, url, defaultBranch: defaultBranch === '' ? null : defaultBranch,
     branchPrefix: branchPrefix === '' ? null : branchPrefix, autoUpdatePullRequests: draft.autoUpdatePullRequests,
-    fetchIntervalSeconds: draft.fetchIntervalSeconds, credentialAction: draft.credentialAction,
-    ...(draft.credentialAction === 'replace' ? { token: draft.token.trim() } : {}),
+    fetchIntervalSeconds: draft.fetchIntervalSeconds, credentialAction,
+    ...(credentialAction === 'replace' ? { token: draft.token.trim() } : {}),
   }
 }
 
