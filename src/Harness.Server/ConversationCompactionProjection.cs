@@ -150,6 +150,19 @@ internal static class ConversationCompactionProjection
         IReadOnlyList<HarnessDurableToolExecution> tools,
         ActiveConversationCompaction? compaction)
     {
+        var projected = Project(messages, tools, compaction);
+        // CompactedHistoryPayload omits only rows that strictly precede the cutoff group; a
+        // retained one would mean its bound was wrong, and its empty payload must never be sent.
+        if (projected.Messages.Any(message => message.PayloadOmitted) || projected.Tools.Any(tool => tool.PayloadOmitted))
+            throw new InvalidOperationException("Compacted history retained a row that was loaded without its payload.");
+        return projected;
+    }
+
+    private static ProjectedConversationHistory Project(
+        IReadOnlyList<HarnessDurableMessage> messages,
+        IReadOnlyList<HarnessDurableToolExecution> tools,
+        ActiveConversationCompaction? compaction)
+    {
         if (compaction is null) return new(messages, tools);
 
         Guid? splitRunId = null;
@@ -201,4 +214,81 @@ internal static class ConversationCompactionProjection
             []), 0, last.Id, 0));
         pending.Clear();
     }
+}
+
+// Compacted-prefix payload omission for the four history loaders (foreground run context,
+// context estimate, conversation and tool-pair maintenance). Every row's metadata is still
+// selected, so ConversationCompactionProjection groups, validates and cuts exactly as with a
+// full load; only the payload (content, arguments, results, reasoning references) of rows that
+// cannot survive the cut is left out. Proof, with S the cutoff group's CreatedAt:
+// - Groups are ordered by CreatedAt first, so a group whose CreatedAt is strictly below S
+//   precedes the cutoff group and is dropped. The provider-turn split's retained anchor has
+//   CreatedAt = S, as does every group of the split run, so it is never strictly below.
+// - harness_compacted_payload_floor is a lower bound T <= S: a run cutoff's (or the split run's) user message is its
+//   sequence-zero anchor (one user message per run); for an ordinary cutoff it is the latest
+//   in-scope visible run-less user message strictly before the cutoff message (or the cutoff
+//   message itself), a subset of the users that can start that group. Ties never omit.
+// - A row's group CreatedAt is at most its bound: a run row's run user message, a run-less
+//   message's own created_at (an ordinary group starts at its earliest message).
+// So bound < T implies the row's group precedes the cutoff group. Apply rejects any omitted
+// row it would return. Payload decoding of omitted rows is not performed: those rows are never
+// rendered, measured or sent.
+internal static class CompactedHistoryPayload
+{
+    // A timestamptz lower bound of the active compaction's cutoff-group start for an execution
+    // scope, or NULL (no active compaction, or no bound known: nothing is omitted). A PL/pgSQL
+    // function so the loaders' statements do not plan its three branches on every load.
+    internal static readonly string SchemaSql = $"""
+        CREATE OR REPLACE FUNCTION harness_compacted_payload_floor(target_scope uuid) RETURNS timestamptz
+        LANGUAGE plpgsql STABLE AS $function$
+        BEGIN
+            RETURN (SELECT CASE floor_cc.cutoff_kind
+                WHEN '{ConversationCompactionProjection.RunKind}' THEN (SELECT floor_anchor.created_at
+                    FROM messages floor_anchor
+                    WHERE floor_anchor.run_id=floor_cc.cutoff_source_id AND floor_anchor.role='user')
+                WHEN '{ConversationCompactionProjection.ProviderTurnKind}' THEN (SELECT min(floor_anchor.created_at)
+                    FROM tool_executions floor_tool
+                    JOIN messages floor_anchor ON floor_anchor.run_id=floor_tool.run_id AND floor_anchor.role='user'
+                    WHERE floor_tool.provider_turn_id=floor_cc.cutoff_source_id
+                      AND floor_tool.conversation_id=floor_cc.conversation_id)
+                WHEN '{ConversationCompactionProjection.OrdinaryTurnKind}' THEN (SELECT max(floor_user.created_at)
+                    FROM messages floor_cut
+                    JOIN messages floor_user ON floor_user.conversation_id=floor_cut.conversation_id
+                        AND floor_user.owner_user_id=floor_cut.owner_user_id
+                        AND floor_user.run_id IS NULL AND floor_user.role='user'
+                        AND floor_user.execution_scope_id=floor_scope.id
+                        AND {TranscriptVisibility.MessageSql("floor_user")}
+                        AND (floor_user.created_at < floor_cut.created_at OR floor_user.id=floor_cut.id)
+                    WHERE floor_cut.id=floor_cc.cutoff_source_id AND floor_cut.conversation_id=floor_cc.conversation_id)
+             END
+             FROM execution_scopes floor_scope
+             JOIN conversation_compactions floor_cc ON floor_cc.id=floor_scope.active_compaction_id
+                AND floor_cc.owner_user_id=floor_scope.owner_user_id
+                AND floor_cc.conversation_id=floor_scope.conversation_id
+                AND floor_cc.status='succeeded'
+             WHERE floor_scope.id=target_scope);
+        END
+        $function$;
+        """;
+
+    // OFFSET 0 keeps both subqueries from being pulled up: inlined, the floor and the per-row
+    // anchor lookup were copied into every payload column (planned and evaluated once each).
+    // FROM-clause addition for the messages (or tool_executions) row aliased rowAlias: one floor
+    // relation and the per-row `payload.omitted` flag. keep is a predicate that never omits
+    // (e.g. the active run's own rows); messages need isMessage for their run-less bound. A null
+    // scope omits nothing: the loader's full load, kept as the equivalence oracle of the tests.
+    internal static string Join(string rowAlias, string? scope, bool isMessage, string? keep = null) => $"""
+        CROSS JOIN (SELECT {(scope is null ? "NULL::timestamptz" : $"harness_compacted_payload_floor({scope})")} AS at OFFSET 0) payload_floor
+        CROSS JOIN LATERAL (SELECT CASE
+            WHEN payload_floor.at IS NULL{(keep is null ? "" : $" OR ({keep})")} THEN FALSE
+            {(isMessage ? $"WHEN {rowAlias}.run_id IS NULL THEN {rowAlias}.created_at < payload_floor.at" : "")}
+            ELSE COALESCE((SELECT payload_anchor.created_at FROM messages payload_anchor
+                WHERE payload_anchor.run_id={rowAlias}.run_id AND payload_anchor.role='user') < payload_floor.at, FALSE)
+            END AS omitted OFFSET 0) payload
+        """;
+
+    // A payload column, NULL for an omitted row (CASE evaluates the column only when kept).
+    internal static string Column(string expression) => $"CASE WHEN payload.omitted THEN NULL ELSE {expression} END";
+
+    internal const string Flag = "payload.omitted";
 }

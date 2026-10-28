@@ -559,13 +559,15 @@ internal sealed class ConversationCompactionMaintenance(
         }
     }
 
-    private async Task<LoadedConversation?> LoadAsync(
+    // omitCompactedPayloads=false is the full load, the tests' equivalence oracle.
+    internal async Task<LoadedConversation?> LoadAsync(
         Guid ownerUserId,
         Guid conversationId,
         Guid? triggerRunId,
         CancellationToken cancellationToken,
         NpgsqlConnection? existingConnection = null,
-        NpgsqlTransaction? transaction = null, ProviderConfig? contextProvider = null)
+        NpgsqlTransaction? transaction = null, ProviderConfig? contextProvider = null,
+        bool omitCompactedPayloads = true)
     {
         var scopeSelection = triggerRunId.HasValue
             ? ExecutionScopes.ContextSelectionSql
@@ -620,20 +622,28 @@ internal sealed class ConversationCompactionMaintenance(
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
-                   {AttachmentSql.MessageContent},
-                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
+                   {CompactedHistoryPayload.Column(AttachmentSql.MessageContent)},
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent},
+                   {CompactedHistoryPayload.Column(HarnessReasoningReplaySql.MessageReference)}, {CompactedHistoryPayload.Flag}
             FROM messages m
+            {CompactedHistoryPayload.Join("m", omitCompactedPayloads ? scopeSelection : null, isMessage: true)}
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
               AND m.execution_scope_id={scopeSelection}
               AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
-                   provider_arguments_json, provider_result_content, provider_pair_summary,
+                   {CompactedHistoryPayload.Column("provider_arguments_json")},
+                   {CompactedHistoryPayload.Column("provider_result_content")},
+                   {CompactedHistoryPayload.Column("provider_pair_summary")},
                    provider_turn_id, assistant_message_id, requested_at, completed_at,
-                   provider_received_tool_name, provider_received_arguments_json, provider_correction_note,
-                   {HarnessReasoningReplaySql.ToolContent("tool_executions")}, {HarnessReasoningReplaySql.ToolReference("tool_executions")}
+                   {CompactedHistoryPayload.Column("provider_received_tool_name")},
+                   {CompactedHistoryPayload.Column("provider_received_arguments_json")},
+                   {CompactedHistoryPayload.Column("provider_correction_note")},
+                   {HarnessReasoningReplaySql.ToolContent("tool_executions")},
+                   {CompactedHistoryPayload.Column(HarnessReasoningReplaySql.ToolReference("tool_executions"))}, {CompactedHistoryPayload.Flag}
             FROM tool_executions
+            {CompactedHistoryPayload.Join("tool_executions", omitCompactedPayloads ? scopeSelection : null, isMessage: false)}
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={scopeSelection})
               AND {TranscriptVisibility.ToolSql("tool_executions")}
@@ -684,13 +694,13 @@ internal sealed class ConversationCompactionMaintenance(
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            messages.Add(HarnessDurableMessage.Read(reader));
+            messages.Add(HarnessDurableMessage.Read(reader, 8));
 
         var tools = new List<HarnessDurableToolExecution>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
+            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt, 17));
         }
         var replayHistory = HarnessReasoningReplay.Project(messages, tools, replayPolicy);
         messages = replayHistory.Messages.ToList();
@@ -1125,7 +1135,7 @@ internal sealed class ConversationCompactionMaintenance(
         return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     }
 
-    private sealed record LoadedConversation(
+    internal sealed record LoadedConversation(
         string SystemPrompt,
         ActiveConversationCompaction? ActiveCompaction,
         IReadOnlyList<HarnessDurableMessage> Messages,

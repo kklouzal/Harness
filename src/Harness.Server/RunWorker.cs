@@ -4935,14 +4935,20 @@ internal sealed class RunWorker(
 
     // maximumContentBytes is the selected provider transport's conversation text
     // bound; native continuation keeps its 1 MiB history-injection bound.
-    private static async Task<RunContext> LoadContextAsync(
+    // The claimed run's execution scope, for the compacted-history payload floor.
+    private const string ActiveRunScopeSql = "(SELECT execution_scope_id FROM runs WHERE id=@run_id)";
+
+    // omitCompactedPayloads=false is the full load, the tests' equivalence oracle.
+    internal static async Task<RunContext> LoadContextAsync(
         string connectionString,
         RunClaim claim,
         CancellationToken cancellationToken,
         bool completedGroupsOnly = false,
         int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes,
-        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
+        bool omitCompactedPayloads = true)
     {
+        var payloadScope = omitCompactedPayloads ? ActiveRunScopeSql : null;
         var sql = $"""
             SELECT a.id, a.system_prompt, scope.provider_continuation_id,
                    scope.provider_continuation_fingerprint,
@@ -4967,10 +4973,12 @@ internal sealed class RunWorker(
               AND r.status = 'running';
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
-                   {AttachmentSql.MessageContent},
-                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
+                   {CompactedHistoryPayload.Column(AttachmentSql.MessageContent)},
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent},
+                   {CompactedHistoryPayload.Column(HarnessReasoningReplaySql.MessageReference)}, {CompactedHistoryPayload.Flag}
             FROM messages m
             INNER JOIN runs r ON r.conversation_id = m.conversation_id
+            {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true, keep: "m.run_id = @run_id")}
             WHERE r.id = @run_id
               AND r.owner_user_id = @owner_user_id
               AND r.status = 'running'
@@ -4982,14 +4990,19 @@ internal sealed class RunWorker(
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
-                   te.provider_tool_name, te.provider_arguments_json,
-                   te.provider_result_content, te.provider_pair_summary,
+                   te.provider_tool_name, {CompactedHistoryPayload.Column("te.provider_arguments_json")},
+                   {CompactedHistoryPayload.Column("te.provider_result_content")},
+                   {CompactedHistoryPayload.Column("te.provider_pair_summary")},
                    te.provider_turn_id,
                    te.assistant_message_id, te.requested_at, te.completed_at,
-                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note,
-                   {HarnessReasoningReplaySql.ToolContent("te")}, {HarnessReasoningReplaySql.ToolReference("te")}
+                   {CompactedHistoryPayload.Column("te.provider_received_tool_name")},
+                   {CompactedHistoryPayload.Column("te.provider_received_arguments_json")},
+                   {CompactedHistoryPayload.Column("te.provider_correction_note")},
+                   {HarnessReasoningReplaySql.ToolContent("te")},
+                   {CompactedHistoryPayload.Column(HarnessReasoningReplaySql.ToolReference("te"))}, {CompactedHistoryPayload.Flag}
             FROM tool_executions te
             INNER JOIN runs active_run ON active_run.conversation_id = te.conversation_id
+            {CompactedHistoryPayload.Join("te", payloadScope, isMessage: false, keep: "te.run_id = @run_id")}
             WHERE active_run.id = @run_id
               AND active_run.owner_user_id = @owner_user_id
               AND active_run.status = 'running'
@@ -5023,7 +5036,9 @@ internal sealed class RunWorker(
             claim.Id, cancellationToken);
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, null, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        // One snapshot: the payload floor must come from the compaction the header returns.
+        await using var snapshot = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection, snapshot);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
@@ -5051,14 +5066,14 @@ internal sealed class RunWorker(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            durableMessages.Add(HarnessDurableMessage.Read(reader));
+            durableMessages.Add(HarnessDurableMessage.Read(reader, 8));
         }
 
         var durableTools = new List<HarnessDurableToolExecution>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            durableTools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
+            durableTools.Add(HarnessDurableToolExecution.Read(reader, compactedAt, 17));
         }
 
         // Other windows are retired when this run records; the scope holds few rows.
@@ -5070,10 +5085,15 @@ internal sealed class RunWorker(
         {
             if (reader.GetString(0) == statusWindow) statusFrames.Add(RuntimeStatusFrames.Read(reader, 1));
         }
+        await reader.DisposeAsync();
+        await snapshot.CommitAsync(cancellationToken);
 
         var statusAnchor = durableMessages.SingleOrDefault(message =>
                 message.RunId == claim.Id && message.RunSequence == 0 && message.Role == "user")?.Id
             ?? throw new InvalidOperationException("Claimed run did not contain its durable user input.");
+        // The run's own rows are always loaded whole (CurrentRunMessages below).
+        if (durableMessages.Any(message => message.RunId == claim.Id && message.PayloadOmitted))
+            throw new InvalidOperationException("The claimed run's own input was loaded without its payload.");
         var replayHistory = HarnessReasoningReplay.Project(durableMessages, durableTools, replayPolicy);
         durableMessages = replayHistory.Messages.ToList();
         durableTools = replayHistory.Tools.ToList();
@@ -6299,7 +6319,7 @@ internal sealed class RunWorker(
         return selected.ToList();
     }
 
-    private sealed record RunContext(
+    internal sealed record RunContext(
         Guid AgentId,
         List<HarnessMessage> Messages,
         List<HarnessMessage> CurrentRunMessages,

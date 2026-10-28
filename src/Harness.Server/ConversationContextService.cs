@@ -130,12 +130,15 @@ internal sealed class ConversationContextService(
         bool UseSystem,
         IReadOnlyList<GoalGuidanceFrame> RetainedGoals);
 
-    private async Task<LoadedConversation?> LoadAsync(
+    // omitCompactedPayloads=false is the full load, the tests' equivalence oracle.
+    internal async Task<LoadedConversation?> LoadAsync(
         Guid conversationId,
         Guid ownerUserId,
         CancellationToken cancellationToken,
-        Guid? resumeRunId)
+        Guid? resumeRunId,
+        bool omitCompactedPayloads = true)
     {
+        var payloadScope = omitCompactedPayloads ? "@scope_id" : null;
         var sql = $"""
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
@@ -174,10 +177,12 @@ internal sealed class ConversationContextService(
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
-                   {AttachmentSql.MessageContent},
-                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
+                   {CompactedHistoryPayload.Column(AttachmentSql.MessageContent)},
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent},
+                   {CompactedHistoryPayload.Column(HarnessReasoningReplaySql.MessageReference)}, {CompactedHistoryPayload.Flag}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
+            {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true)}
             WHERE m.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
               AND m.execution_scope_id=@scope_id
@@ -185,12 +190,17 @@ internal sealed class ConversationContextService(
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
-                   te.provider_tool_name, te.provider_arguments_json,
-                   te.provider_result_content, te.provider_pair_summary,
+                   te.provider_tool_name, {CompactedHistoryPayload.Column("te.provider_arguments_json")},
+                   {CompactedHistoryPayload.Column("te.provider_result_content")},
+                   {CompactedHistoryPayload.Column("te.provider_pair_summary")},
                    te.provider_turn_id, te.assistant_message_id, te.requested_at, te.completed_at,
-                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note, {HarnessReasoningReplaySql.ToolContent("te")}, {HarnessReasoningReplaySql.ToolReference("te")}
+                   {CompactedHistoryPayload.Column("te.provider_received_tool_name")},
+                   {CompactedHistoryPayload.Column("te.provider_received_arguments_json")},
+                   {CompactedHistoryPayload.Column("te.provider_correction_note")}, {HarnessReasoningReplaySql.ToolContent("te")},
+                   {CompactedHistoryPayload.Column(HarnessReasoningReplaySql.ToolReference("te"))}, {CompactedHistoryPayload.Flag}
             FROM tool_executions te
             INNER JOIN conversations c ON c.id = te.conversation_id
+            {CompactedHistoryPayload.Join("te", payloadScope, isMessage: false)}
             WHERE te.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
               AND EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=te.run_id
@@ -252,14 +262,14 @@ internal sealed class ConversationContextService(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            messages.Add(HarnessDurableMessage.Read(reader));
+            messages.Add(HarnessDurableMessage.Read(reader, 8));
         }
 
         var tools = new List<HarnessDurableToolExecution>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
+            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt, 17));
         }
 
         await reader.DisposeAsync();
@@ -284,7 +294,7 @@ internal sealed class ConversationContextService(
             goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills, replayPolicy, statusFrames);
     }
 
-    private sealed record LoadedConversation(
+    internal sealed record LoadedConversation(
         string SystemPrompt,
         ProviderConfig Provider,
         ActiveConversationCompaction? Compaction,
