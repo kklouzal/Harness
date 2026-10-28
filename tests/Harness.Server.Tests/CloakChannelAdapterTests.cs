@@ -53,6 +53,62 @@ public sealed class CloakChannelAdapterTests
         Assert.False(CloakBridgeProcess.TryReadSendResult(document.RootElement, out _, out _));
     }
 
+    [Theory]
+    [InlineData("\"skippedAttachments\":2", true, 2)]
+    [InlineData("\"skippedAttachments\":0", false, 0)]
+    [InlineData("\"skippedAttachments\":65", false, 0)]
+    [InlineData("\"skippedAttachments\":\"2\"", false, 0)]
+    [InlineData("\"skippedAttachments\":1.5", false, 0)]
+    public void SkippedAttachmentCountsRideOnlyBoundedSuccessfulReceipts(string field, bool valid, int expected)
+    {
+        using var document = JsonDocument.Parse($$"""
+            {"deliveryId":"{{Guid.NewGuid()}}","outcome":"sent","externalMessageId":"native",{{field}}}
+            """);
+        Assert.Equal(valid, CloakBridgeProcess.TryReadSendResult(
+            document.RootElement, out _, out _, out var skipped));
+        Assert.Equal(expected, skipped);
+        using var failed = JsonDocument.Parse($$"""
+            {"deliveryId":"{{Guid.NewGuid()}}","outcome":"failed","error":"x","skippedAttachments":1}
+            """);
+        Assert.False(CloakBridgeProcess.TryReadSendResult(failed.RootElement, out _, out _, out _));
+    }
+
+    [Fact]
+    public void OutboundAttachmentsOverTheCloakLimitsAreSkippedByNameNotFailed()
+    {
+        static ChannelAttachmentUpload File(string name, long bytes) =>
+            new(name, "file", null, bytes, _ => Task.FromResult<Stream>(Stream.Null));
+        const long MiB = 1024 * 1024;
+        var (included, skipped) = CloakOutboundAttachmentLimits.Partition(
+        [
+            File("a.txt", 3),
+            File("clip.mp4", 12 * MiB),
+            File("b.bin", 10 * MiB),
+            File("c.bin", 10 * MiB),
+            File("d.bin", 9 * MiB),
+            File("e.bin", 5 * MiB - 3)
+        ]);
+        Assert.Equal(new[] { "a.txt", "b.bin", "c.bin", "e.bin" }, included.Select(item => item.FileName));
+        Assert.Equal(CloakOutboundAttachmentLimits.MaxTotalBytes, included.Sum(item => item.ByteLength));
+        Assert.Equal(
+            new CloakOutboundAttachmentLimits.Skipped[]
+            {
+                new("clip.mp4", 12 * MiB, "file_size"), new("d.bin", 9 * MiB, "total_size")
+            },
+            skipped);
+
+        var many = Enumerable.Range(0, CloakOutboundAttachmentLimits.MaxFiles + 2)
+            .Select(index => File($"{index}.txt", 1)).ToArray();
+        (included, skipped) = CloakOutboundAttachmentLimits.Partition(many);
+        Assert.Equal(CloakOutboundAttachmentLimits.MaxFiles, included.Count);
+        Assert.All(skipped, item => Assert.Equal("file_count", item.Reason));
+        Assert.Equal(2, skipped.Count);
+
+        (included, skipped) = CloakOutboundAttachmentLimits.Partition([]);
+        Assert.Empty(included);
+        Assert.Empty(skipped);
+    }
+
     [Fact]
     public void AccountConfigurationKeepsSelfHostedServiceLanesExplicitAndSecure()
     {

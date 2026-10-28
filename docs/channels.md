@@ -158,7 +158,7 @@ A text binding can target a [coding project](coding.md) of its owner (**Channel 
 - **Changing the project** starts a fresh canonical conversation and retires child mappings (after the same active-work checks as an agent change). Removing the project keeps all earlier conversations and branches in the project. A project bound by any binding cannot be deleted. The delete is refused with the binding names rather than detaching the bindings silently: detaching would turn the next channel message into a non-coding turn without the owner noticing.
 - **Commands.** `/plan`, `/build`, `/undo`, `/redo`, `/checkpoints`, `/diff` and, with a GitHub upstream, `/pr` are ordinary registry built-ins, available because the route's conversation is a coding conversation. They are registered natively with the other built-ins (within the limit of 40 names and aliases). Anyone on the binding's allowed-user list can use them. Harness adds no role list; restrict access on the Cloak side.
 - **Change summary.** After a turn that produced a turn commit, the run's final reply ends with a compact summary. It lists the files changed and the line counts, the branch and short commit, up to 10 paths (control characters replaced, 160 characters each, then "… and N more"), and the open pull request's link. In rich presentations the summary is a `Changes` detail section. The reply waits in the outbox until the turn commit was attempted (`coding_turn_settlements`, written for channel-originated runs). After 120 seconds without that record (for example a restart between the run's success and its commit) it is sent without a summary. A failed run's failure notice carries the summary the same way. The summary is written into the outbox row once, before the first send attempt, so retries resend exactly the same reply. Only file names, counts and the patch itself leave Harness; tool output and reasoning follow the normal presentation rules.
-- **Diff attachment.** With `attachDiff` the reply also carries the turn commit's patch as `<branch-slug>-<commit12>.diff` (`text/x-diff`). The exact patch bytes are cut at a line boundary at 256 KiB with a trailing marker naming the full commit, and stored with the outbox row. The diff is left out, with a note in the summary, when the reply already carries six files or the total would exceed Cloak's 25 MiB per-message upload; a reply too long to take the summary (1,048,576 characters) is sent without both. A git failure while listing files or reading the patch (each read is bounded to 15 seconds, since the summary is prepared in the outbox's single producer pass) is stated in the summary instead of delaying the reply.
+- **Diff attachment.** With `attachDiff` the reply also carries the turn commit's patch as `<branch-slug>-<commit12>.diff` (`text/x-diff`). The exact patch bytes are cut at a line boundary at 256 KiB with a trailing marker naming the full commit, and stored with the outbox row. The diff is left out, with a note in the summary, when the reply already carries six files or the total would exceed the 150 MiB turn limit (a diff past Cloak's narrower limits is named in the delivered text like any other skipped file, see [Outbound attachment limits](#outbound-attachment-limits)); a reply too long to take the summary (1,048,576 characters) is sent without both. A git failure while listing files or reading the patch (each read is bounded to 15 seconds, since the summary is prepared in the outbox's single producer pass) is stated in the summary instead of delaying the reply.
 
 ## Multi-user channels
 
@@ -389,6 +389,20 @@ A failed warning-clear persistence attempt keeps the warning pending so later
 success can retry it. Existing serial ingress/delivery and durable reconciliation
 policies remain in place. Experiments that did not establish a complete latency
 improvement are retained in the review bundle rather than enabled by default.
+
+### Outbound attachment limits
+
+Core accepts 6 files, 25 MiB each and 150 MiB in all on an assistant turn. A Cloak delivery carries less: at most **8 files, 10 MiB each and 25 MiB in all** (`CloakOutboundAttachmentLimits` in `CloakChannelAdapter.cs`). These values have one source: Core sends them to the bridge at startup, and the bridge enforces exactly those at its boundary. They are conservative because Cloak's real per-file and storage limits are the bot owner's subscription tier, which neither SDK 0.7.1 nor any API states in advance; the server reports them only by refusing an upload with a 413 (`file_too_large`, `storage_exceeded`).
+
+A file over these limits never fails the whole reply. Core keeps, in order, every file that still fits and passes the rest to the bridge by name, and the delivered text ends with a note naming each one:
+
+```text
+[2 files were not attached:
+- clip.mp4 (12 MiB): larger than Cloak's 10 MiB per-file limit
+- extra.bin (9 MiB): would pass Cloak's 25 MiB per-message limit]
+```
+
+If Cloak refuses an upload with a 413 anyway, no message has been sent yet (SDK 0.7.1 uploads every file before the send and deletes earlier uploads on failure), so the bridge sends the text alone and names every file with Cloak's reason, for example `Cloak refused the upload (file_too_large)`. A reply with a skipped file is sent as plain text, never as a rich card, so the note is always visible. Both cases are also logged as warnings with the delivery ID and the count. Inbound downloads keep their separate 10 MiB bridge bound.
 
 ## Known upstream limits
 

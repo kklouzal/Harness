@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Writable } from 'node:stream'
-import { ChannelType, CloakActionError, CloakSendTimeoutError, CommandRegistry, Op } from '@cloak-software/bot-sdk'
+import { ChannelType, CloakActionError, CloakRestError, CloakSendTimeoutError, CommandRegistry, Op } from '@cloak-software/bot-sdk'
 import { selectThreadRecoveryMessages } from './thread-recovery.mjs'
 import {
   classifySendError,
@@ -112,7 +112,14 @@ import {
   voiceFollowTargetPresent,
   VoicePlaybackInterlock,
   voiceUtteranceEnvelope,
+  configureOutboundAttachmentLimits,
+  withSkippedAttachmentNote,
 } from './bridge.mjs'
+
+// Core's CloakOutboundAttachmentLimits, as the bridge receives them at startup.
+const OUTBOUND_ATTACHMENT_LIMITS = Object.freeze({
+  maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxTotalBytes: 25 * 1024 * 1024 })
+configureOutboundAttachmentLimits(OUTBOUND_ATTACHMENT_LIMITS)
 
 test('custom question responses accept text and reject SDK dropdown arrays', () => {
   assert.equal(questionTextContent({ answer: '  A complete answer.  ' }), 'A complete answer.')
@@ -214,11 +221,11 @@ test('Cloak attachment kinds use a conservative safe fallback', () => {
 
 test('startup validates every Cloak service endpoint and keeps self-hosted REST explicit', () => {
   const base = { mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [] }
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS }
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'not-a-token',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [] }), /Invalid Cloak bridge startup/)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS }), /Invalid Cloak bridge startup/)
   assert.throws(() => parseStartup({ mode: 'runtime', token: 'a..secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [] }), /Invalid Cloak bridge startup/)
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', commands: [], outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS }), /Invalid Cloak bridge startup/)
   assert.equal(parseStartup({ ...base, gatewayUrl: null }).gatewayUrl, undefined)
   assert.throws(() => parseStartup({ ...base,
     gatewayUrl: 'wss://cloak.local:2001' }), /requires its explicit REST URL/)
@@ -4289,7 +4296,7 @@ test('native registration keeps every current declaration and routes turn comman
 
 test('startup accepts only bounded, well-formed native command registrations', () => {
   const base = { mode: 'runtime', token: 'a.b.secret',
-    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media' }
+    keystorePath: '/state/keys.json', mediaRoot: '/tmp/media', outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS }
   const config = parseStartup({ ...base, commands: NATIVE_COMMANDS })
   assert.deepEqual([...config.commands.keys()],
     ['new', 'stop', 'cancel', 'model', 'think', 'status', 'help', 'compact', 'init'])
@@ -4374,6 +4381,101 @@ test('multi-file delivery uploads one message with one receipt and no plaintext 
   }, async (attachment) => ({ name: attachment.fileName, bytes: Buffer.from('abc') }))
   assert.equal(calls, 1)
   assert.deepEqual(result, { outcome: 'sent', externalMessageId: 'persisted' })
+})
+
+test('startup requires bounded outbound attachment limits and installs exactly Core values', () => {
+  const base = { mode: 'runtime', token: 'a.b.secret', keystorePath: '/state/keys.json',
+    mediaRoot: '/tmp/media', commands: [] }
+  assert.deepEqual(parseStartup({ ...base, outboundAttachmentLimits: OUTBOUND_ATTACHMENT_LIMITS })
+    .outboundAttachmentLimits, OUTBOUND_ATTACHMENT_LIMITS)
+  for (const limits of [undefined, null, {}, { ...OUTBOUND_ATTACHMENT_LIMITS, maxFiles: 0 },
+    { ...OUTBOUND_ATTACHMENT_LIMITS, maxFiles: 33 }, { ...OUTBOUND_ATTACHMENT_LIMITS, maxFileBytes: 0 },
+    { ...OUTBOUND_ATTACHMENT_LIMITS, maxFileBytes: 1.5 },
+    { ...OUTBOUND_ATTACHMENT_LIMITS, maxTotalBytes: 1024 },
+    { ...OUTBOUND_ATTACHMENT_LIMITS, maxTotalBytes: 257 * 1024 * 1024 }])
+    assert.throws(() => parseStartup({ ...base, outboundAttachmentLimits: limits }),
+      /Invalid Cloak bridge startup/)
+  const file = (byteLength) => ({ path: '/private/file', fileName: 'f.bin', kind: 'file',
+    mediaType: null, byteLength })
+  const command = (attachments, skippedAttachments) => sendFixture({ attachments, skippedAttachments })
+  assert.equal(validateSendCommand(command([file(10 * 1024 * 1024)])).attachments.length, 1)
+  assert.throws(() => validateSendCommand(command([file(10 * 1024 * 1024 + 1)])), /Invalid Cloak send/)
+  assert.throws(() => validateSendCommand(command(Array.from({ length: 3 }, () => file(9 * 1024 * 1024)))),
+    /Invalid Cloak send/)
+  assert.throws(() => validateSendCommand(command(Array.from({ length: 9 }, () => file(1)))),
+    /Invalid Cloak send/)
+  assert.equal(validateSendCommand(command([], [{ fileName: 'big.mp4', byteLength: 1, reason: 'file_size' }]))
+    .skippedAttachments.length, 1)
+  for (const skipped of [[{ fileName: '', byteLength: 1, reason: 'file_size' }],
+    [{ fileName: 'a', byteLength: -1, reason: 'file_size' }],
+    [{ fileName: 'a', byteLength: 1, reason: 'rejected' }], [null], {}])
+    assert.throws(() => validateSendCommand(command([], skipped)), /Invalid Cloak send/)
+})
+
+test('a delivery over the Cloak limits sends its text and the files that fit, naming every skipped file', async () => {
+  const skippedAttachments = [
+    { fileName: 'clip.mp4', byteLength: 12 * 1024 * 1024, reason: 'file_size' },
+    { fileName: 'second.bin', byteLength: 9 * 1024 * 1024, reason: 'total_size' },
+    { fileName: 'ninth.txt', byteLength: 3, reason: 'file_count' }]
+  const attachments = [{ path: '/private/one', fileName: 'one.txt', kind: 'file', byteLength: 3,
+    mediaType: 'text/plain' }]
+  let caption = null
+  const result = await executeSend(sendFixture({ attachments, skippedAttachments }), {
+    user: { id: 'bot' }, async sendFiles(server, channel, files, options) {
+      assert.deepEqual(files.map((item) => item.name), ['one.txt'])
+      caption = options.text
+      return receiptFixture()
+    },
+  }, async (attachment) => ({ name: attachment.fileName, bytes: Buffer.from('abc') }))
+  assert.deepEqual(result, { outcome: 'sent', externalMessageId: 'persisted', skippedAttachments: 3 })
+  assert.equal(caption, 'hello\n\n[3 files were not attached:\n'
+    + "- clip.mp4 (12 MiB): larger than Cloak's 10 MiB per-file limit\n"
+    + "- second.bin (9 MiB): would pass Cloak's 25 MiB per-message limit\n"
+    + "- ninth.txt (3 B): over Cloak's 8-file per-message limit]")
+
+  // Nothing fits: plain text still goes out (never as a card, which could not show the note).
+  const presentation = {
+    kind: 'turn_result', title: 'Harness response', summary: 'Answer', tone: 'success',
+    footer: null, metrics: [], question: null,
+    sections: [{ kind: 'answer', heading: 'Response', content: 'Answer',
+      collapsible: false, initiallyExpanded: true, truncated: false }] }
+  const only = sendFixture({ attachments: [], skippedAttachments: skippedAttachments.slice(0, 1), presentation })
+  assert.equal(cloakCardProjection(only), null)
+  const sent = []
+  assert.deepEqual(await executeSend(only, { user: { id: 'bot' },
+    async sendCard() { assert.fail('A skipped-file note never rides a card') },
+    async sendFiles() { assert.fail('No upload without an included file') },
+    async send(server, channel, text) { sent.push(text); return receiptFixture() },
+  }), { outcome: 'sent', externalMessageId: 'persisted', skippedAttachments: 1 })
+  assert.deepEqual(sent, ["hello\n\n[1 file was not attached:\n- clip.mp4 (12 MiB): larger than Cloak's 10 MiB per-file limit]"])
+  assert.equal(withSkippedAttachmentNote('hello', []), 'hello')
+})
+
+test('an upload the owner tier refuses as too large still delivers the text and names the files', async () => {
+  const attachments = ['one', 'two'].map((name) => ({ path: `/private/${name}`,
+    fileName: `${name}.png`, kind: 'image', byteLength: 2 * 1024 * 1024, mediaType: 'image/png' }))
+  const sent = []
+  const result = await executeSend(sendFixture({ attachments, replyTo: {
+    messageId: 'source', userId: 'peer', occurredAt: '2026-10-28T00:00:00.000Z' } }), {
+    user: { id: 'bot' },
+    async sendFiles() {
+      throw new CloakRestError(413, '/api/files/upload', 'File too large', 'file_too_large', '{}')
+    },
+    async send(server, channel, text, options) {
+      sent.push({ text, replyTo: options?.replyTo?.messageId ?? null }); return receiptFixture()
+    },
+  }, async (attachment) => ({ name: attachment.fileName, bytes: Buffer.alloc(1) }))
+  assert.deepEqual(result, { outcome: 'sent', externalMessageId: 'persisted', skippedAttachments: 2 })
+  assert.deepEqual(sent, [{ replyTo: 'source', text: 'hello\n\n[2 files were not attached:\n'
+    + '- one.png (2 MiB): Cloak refused the upload (file_too_large)\n'
+    + '- two.png (2 MiB): Cloak refused the upload (file_too_large)]' }])
+  // Any other upload failure keeps its classification; nothing is resent as text.
+  let texts = 0
+  assert.equal((await executeSend(sendFixture({ attachments }), { user: { id: 'bot' },
+    async sendFiles() { throw new CloakRestError(500, '/api/files/upload', 'Server error') },
+    async send() { texts++; return receiptFixture() },
+  }, async (attachment) => ({ name: attachment.fileName, bytes: Buffer.alloc(1) }))).outcome, 'indeterminate')
+  assert.equal(texts, 0)
 })
 
 test('partial multipart acknowledgements are indeterminate without automatic resend', async () => {

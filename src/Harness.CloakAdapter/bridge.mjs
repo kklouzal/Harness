@@ -14,7 +14,8 @@ import { VisibleNameCache, cleanName, createNamedLane, createVisibleNameResolver
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
-  ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakSendTimeoutError,
+  ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakRestError,
+  CloakSendTimeoutError,
   Op, VoiceMediaSession,
   assertCardMessage, encodeBotEmbed,
   channelTypeName, ffmpegResource, pcmFrameBytes,
@@ -24,6 +25,9 @@ import {
 const MAX_LINE_BYTES = 8_388_608
 const MAX_CONTENT_CHARS = 1_048_576
 const MAX_INBOUND_CONTENT_CHARS = 20_000
+// Core's text plus what the projection adds: mention prefixes (at most 100 ids) and the
+// skipped-attachment note (at most MAX_OUTBOUND_ATTACHMENT_FILES lines).
+const MAX_PROJECTED_CONTENT_CHARS = MAX_CONTENT_CHARS + 131_072
 const MAX_CONTROL_ARGUMENT_CHARS = 500
 // Server-supplied native registrations (registry built-ins). Cloak caps a bot at 50;
 // names and option names use its command grammar, descriptions 1-100 characters.
@@ -34,7 +38,12 @@ const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024
 const MAX_VOICE_PCM_BYTES = MAX_VOICE_AUDIO_BYTES - 44
 export const MAX_AGGREGATE_PCM_BYTES = 64 * 1024 * 1024
 const PCM_ACCUMULATION_CHUNK_BYTES = 64 * 1_024
-const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
+// Inbound downloads read whole bodies into memory; Core's outbound limits arrive at startup.
+const MAX_INBOUND_ATTACHMENT_BYTES = 10 * 1024 * 1024
+// Upper bounds on Core's configured outbound limits: every file is read into memory per send.
+const MAX_OUTBOUND_ATTACHMENT_FILES = 32
+const MAX_OUTBOUND_ATTACHMENT_TOTAL_BYTES = 256 * 1024 * 1024
+const SKIPPED_ATTACHMENT_REASONS = new Set(['file_size', 'total_size', 'file_count'])
 const MAX_SEND_CHUNK_BYTES = 524_288
 const VOICE_RECEIVE_SAMPLE_RATE = 16_000
 const VOICE_RECEIVE_CHANNELS = 1
@@ -99,6 +108,9 @@ let quiescing = null
 let shutdownTask = null
 let credentialToRedact = null
 let mediaRoot = null
+// Core owns the Cloak outbound attachment limits (CloakOutboundAttachmentLimits) and sends
+// them at startup, so Core's partition and this boundary check cannot disagree.
+let outboundAttachmentLimits = null
 // One account/startup owns this bridge process. Set before any voice action;
 // the endpoint policy stays fixed until that process and its media owners exit.
 let voiceAllowInsecure = false
@@ -513,7 +525,8 @@ export function parseStartup(value) {
         && (!Number.isSafeInteger(value.nativeObservedAtFloor) || value.nativeObservedAtFloor < MIN_NATIVE_OBSERVED_AT
           || value.nativeObservedAtFloor > MAX_NATIVE_OBSERVED_AT)
       || !validString(value.mediaRoot, 4_096)
-      || !validNativeCommands(value.commands)) {
+      || !validNativeCommands(value.commands)
+      || !validOutboundAttachmentLimits(value.outboundAttachmentLimits)) {
     throw new Error('Invalid Cloak bridge startup message.')
   }
   if (value.nativeObservedAtFloor === MAX_NATIVE_OBSERVED_AT)
@@ -540,7 +553,29 @@ export function parseStartup(value) {
     livekitUrl,
     allowInsecure,
     commands: nativeCommandTable(value.commands),
+    outboundAttachmentLimits: Object.freeze({
+      maxFiles: value.outboundAttachmentLimits.maxFiles,
+      maxFileBytes: value.outboundAttachmentLimits.maxFileBytes,
+      maxTotalBytes: value.outboundAttachmentLimits.maxTotalBytes,
+    }),
   }
+}
+
+function validOutboundAttachmentLimits(limits) {
+  return limits != null && typeof limits === 'object'
+    && Number.isSafeInteger(limits.maxFiles)
+    && limits.maxFiles >= 1 && limits.maxFiles <= MAX_OUTBOUND_ATTACHMENT_FILES
+    && Number.isSafeInteger(limits.maxFileBytes) && limits.maxFileBytes >= 1
+    && Number.isSafeInteger(limits.maxTotalBytes) && limits.maxTotalBytes >= limits.maxFileBytes
+    && limits.maxTotalBytes <= MAX_OUTBOUND_ATTACHMENT_TOTAL_BYTES
+}
+
+// Installs the startup-validated limits; tests install them the same way.
+export function configureOutboundAttachmentLimits(limits) {
+  if (!validOutboundAttachmentLimits(limits))
+    throw new Error('Invalid Cloak outbound attachment limits.')
+  outboundAttachmentLimits = Object.freeze({ maxFiles: limits.maxFiles,
+    maxFileBytes: limits.maxFileBytes, maxTotalBytes: limits.maxTotalBytes })
 }
 
 function validNativeCommands(commands) {
@@ -584,17 +619,8 @@ export function validateSendCommand(command) {
       || !Array.isArray(command.mentions) || command.mentions.length > 100
       || command.mentions.some((mention) => mention?.kind !== 'user'
           || !validString(mention.nativeId))
-      || command.attachments != null && !Array.isArray(command.attachments)
-      || (command.attachments ?? []).length > 8
-      || (command.attachments ?? []).some((attachment) => !attachment
-          || !validString(attachment.path, 4_096)
-          || !validString(attachment.fileName, 255)
-          || !['file', 'image', 'video', 'audio'].includes(attachment.kind)
-          || attachment.mediaType != null && !validString(attachment.mediaType, 200)
-          || !Number.isSafeInteger(attachment.byteLength)
-          || attachment.byteLength < 0 || attachment.byteLength > MAX_ATTACHMENT_BYTES)
-      || (command.attachments ?? []).reduce(
-        (total, attachment) => total + attachment.byteLength, 0) > 25 * 1024 * 1024) {
+      || !validOutboundAttachments(command.attachments)
+      || !validSkippedAttachments(command.skippedAttachments)) {
     throw new Error('Invalid Cloak send command.')
   }
   validatePresentation(command.presentation)
@@ -607,6 +633,69 @@ export function validateSendCommand(command) {
     throw new Error('Invalid group Cloak delivery target.')
   }
   return command
+}
+
+function validOutboundAttachments(attachments) {
+  if (attachments == null) return true
+  if (!Array.isArray(attachments)) return false
+  if (attachments.length === 0) return true
+  // Core partitions by these same limits; anything over them is a protocol violation.
+  const limits = outboundAttachmentLimits
+  if (limits == null || attachments.length > limits.maxFiles) return false
+  let total = 0
+  for (const attachment of attachments) {
+    if (!attachment
+        || !validString(attachment.path, 4_096)
+        || !validString(attachment.fileName, 255)
+        || !['file', 'image', 'video', 'audio'].includes(attachment.kind)
+        || attachment.mediaType != null && !validString(attachment.mediaType, 200)
+        || !Number.isSafeInteger(attachment.byteLength)
+        || attachment.byteLength < 0 || attachment.byteLength > limits.maxFileBytes)
+      return false
+    total += attachment.byteLength
+  }
+  return total <= limits.maxTotalBytes
+}
+
+function validSkippedAttachments(skipped) {
+  return skipped == null || Array.isArray(skipped)
+    && skipped.length <= MAX_OUTBOUND_ATTACHMENT_FILES
+    && skipped.every((attachment) => attachment != null && typeof attachment === 'object'
+      && validString(attachment.fileName, 255)
+      && Number.isSafeInteger(attachment.byteLength) && attachment.byteLength >= 0
+      && SKIPPED_ATTACHMENT_REASONS.has(attachment.reason))
+}
+
+function formatAttachmentBytes(bytes) {
+  const mebibytes = bytes / (1024 * 1024)
+  if (mebibytes >= 1) return `${mebibytes.toFixed(1).replace(/\.0$/, '')} MiB`
+  return bytes < 1024 ? `${bytes} B` : `${Math.ceil(bytes / 1024)} KiB`
+}
+
+function skippedAttachmentReason(attachment, limits) {
+  switch (attachment.reason) {
+    case 'file_size': return `larger than Cloak's ${formatAttachmentBytes(limits.maxFileBytes)} per-file limit`
+    case 'total_size': return `would pass Cloak's ${formatAttachmentBytes(limits.maxTotalBytes)} per-message limit`
+    case 'file_count': return `over Cloak's ${limits.maxFiles}-file per-message limit`
+    default: return attachment.errorCode
+      ? `Cloak refused the upload (${attachment.errorCode})` : 'Cloak refused the upload as too large'
+  }
+}
+
+// The visible record of every file a delivery left out, appended to the text it carries.
+export function withSkippedAttachmentNote(content, skipped, limits = outboundAttachmentLimits) {
+  if (skipped.length === 0) return content
+  const lines = skipped.map((attachment) =>
+    `- ${attachment.fileName} (${formatAttachmentBytes(attachment.byteLength)}): ${skippedAttachmentReason(attachment, limits)}`)
+  const noun = skipped.length === 1 ? 'file was' : 'files were'
+  return `${content}\n\n[${skipped.length} ${noun} not attached:\n${lines.join('\n')}]`
+}
+
+// SDK 0.7.1 uploads every file over REST before the message send starts and deletes its earlier
+// uploads when one fails, so a 413 from sendFiles proves no message was sent. The per-file and
+// storage limits are the bot owner's Cloak tier, which no API states in advance.
+function uploadRefusedAsTooLarge(reason) {
+  return reason instanceof CloakRestError && reason.status === 413
 }
 
 export function messageMutationEnvelope(event, kind, observationId = randomUUID()) {
@@ -3296,7 +3385,7 @@ export function parseRecoveredServerControl(content, commands) {
 }
 
 export function splitForSend(content, maximumBytes = MAX_SEND_CHUNK_BYTES) {
-  if (!validString(content, MAX_CONTENT_CHARS) || !Number.isInteger(maximumBytes)
+  if (!validString(content, MAX_PROJECTED_CONTENT_CHARS) || !Number.isInteger(maximumBytes)
       || maximumBytes < 1) throw new Error('Invalid Cloak outbound content.')
   const chunks = []
   let current = ''
@@ -3418,7 +3507,9 @@ function presentationMetric(metric) {
 export function cloakCardProjection(command, native = null, subconversationKind = 'thread') {
   validateSendCommand(command)
   const presentation = validatePresentation(command.presentation)
-  if (presentation == null || (command.attachments ?? []).length > 0) return null
+  // A card cannot carry files or the note that lists skipped ones; the text path carries both.
+  if (presentation == null || (command.attachments ?? []).length > 0
+      || (command.skippedAttachments ?? []).length > 0) return null
   native ??= nativeSendProjection(command)
   const description = presentationDescription(presentation)
   if (!description) return null
@@ -3853,7 +3944,7 @@ async function readOutboundAttachment(attachment) {
     throw new Error('Cloak outbound attachment escaped its private spool.')
   const stat = await lstat(path)
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size !== attachment.byteLength
-      || stat.size > MAX_ATTACHMENT_BYTES)
+      || outboundAttachmentLimits == null || stat.size > outboundAttachmentLimits.maxFileBytes)
     throw new Error('Cloak outbound attachment spool is invalid.')
   const bytes = await readFile(path)
   if (bytes.length !== attachment.byteLength)
@@ -3913,8 +4004,9 @@ export async function executeSend(command, activeClient, readAttachment = readOu
         { ...card, ...acknowledgement() }))
       return { outcome: 'sent', externalMessageId }
     }
-    const chunks = splitForSend(native.content)
     const attachments = command.attachments ?? []
+    const skipped = [...(command.skippedAttachments ?? [])]
+    let chunks = splitForSend(withSkippedAttachmentNote(native.content, skipped))
     let index = 0
     if (attachments.length > 0) {
       const files = []
@@ -3923,17 +4015,27 @@ export async function executeSend(command, activeClient, readAttachment = readOu
       // time for its receipt; never race an un-cancellable send then retry it.
       const signal = AbortSignal.timeout(Math.max(1, Math.floor(deadline - performance.now()) - 15_000))
       remoteAttempted = true
-      if (command.conversationKind === 'direct') {
-        accept(await activeClient.sendFilesDM(command.targetUserId, files, {
-          ...acknowledgement(), signal, text: chunks[0], ...(native.replyTo ? { replyTo: native.replyTo } : {}),
-        }))
-      } else {
-        accept(await activeClient.sendFiles(command.scopeId, command.conversationId, files, {
-          ...acknowledgement(), signal,
-          ...(groupSendOptions(command, native, subconversationKind) ?? {}), text: chunks[0],
-        }))
+      try {
+        if (command.conversationKind === 'direct') {
+          accept(await activeClient.sendFilesDM(command.targetUserId, files, {
+            ...acknowledgement(), signal, text: chunks[0], ...(native.replyTo ? { replyTo: native.replyTo } : {}),
+          }))
+        } else {
+          accept(await activeClient.sendFiles(command.scopeId, command.conversationId, files, {
+            ...acknowledgement(), signal,
+            ...(groupSendOptions(command, native, subconversationKind) ?? {}), text: chunks[0],
+          }))
+        }
+        index = 1
+      } catch (reason) {
+        // The owner's tier refused an upload: deliver the text and name every file left out.
+        if (dispatched || !uploadRefusedAsTooLarge(reason)) throw reason
+        const errorCode = /^[a-z][a-z0-9_]{0,63}$/.test(reason.errorCode ?? '') ? reason.errorCode : null
+        for (const attachment of attachments)
+          skipped.push({ fileName: attachment.fileName, byteLength: attachment.byteLength,
+            reason: 'rejected', errorCode })
+        chunks = splitForSend(withSkippedAttachmentNote(native.content, skipped))
       }
-      index = 1
     }
     for (; index < chunks.length; index++) {
       const chunk = chunks[index]
@@ -3947,7 +4049,8 @@ export async function executeSend(command, activeClient, readAttachment = readOu
           { ...groupSendOptions(command, first, subconversationKind), ...acknowledgement() }))
       }
     }
-    return { outcome: 'sent', externalMessageId }
+    return { outcome: 'sent', externalMessageId,
+      ...(skipped.length > 0 ? { skippedAttachments: skipped.length } : {}) }
   } catch (reason) {
     return dispatched
         ? { outcome: 'indeterminate', error: `A multi-part Cloak send may be partial: ${safeError(reason)}` }
@@ -3985,7 +4088,7 @@ export async function downloadAttachmentBytes(command, activeClient) {
   // credential/key acquisition or allocation before its full-body read.
   const { bytes } = await activeClient.downloadAttachment(
     command.nativeId, command.scopeId ?? null, { signal: AbortSignal.timeout(90_000) })
-  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_ATTACHMENT_BYTES)
+  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_INBOUND_ATTACHMENT_BYTES)
     throw Object.assign(new Error('Cloak attachment exceeds the Harness size limit.'),
       { permanent: true })
   return bytes
@@ -5149,6 +5252,7 @@ async function start(raw) {
   seedNativeObservedAt(config.nativeObservedAtFloor)
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
+  outboundAttachmentLimits = config.outboundAttachmentLimits
   const names = new VisibleNameCache()
   mediaCommandRuntime = createMediaCommandRuntime({
     getRuntime: ensureMediaCaptureRuntime,

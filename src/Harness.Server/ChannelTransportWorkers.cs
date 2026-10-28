@@ -1430,9 +1430,6 @@ internal sealed class ChannelOutboxStore(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    // Cloak's per-message upload total; a generated file never pushes a reply past it.
-    internal const long MaxGeneratedDeliveryBytes = 25 * 1024 * 1024;
-
     private readonly string _presentationSelectSql = BuildPresentationSelectSql(turnChanges);
     private readonly string _projectResponsesSql = BuildProjectResponsesSql(turnChanges);
 
@@ -1577,8 +1574,10 @@ internal sealed class ChannelOutboxStore(
             count = reader.GetInt64(0);
             bytes = reader.GetInt64(1);
         }
+        // Core's turn contract only: a transport's narrower limits (CloakOutboundAttachmentLimits)
+        // are applied at delivery, which names every file it leaves out.
         return count < AttachmentLimits.MaxFilesPerTurn
-               && bytes + file.Content.Length <= MaxGeneratedDeliveryBytes
+               && bytes + file.Content.Length <= AttachmentLimits.MaxTurnBytes
             ? changes
             : changes with
             {
