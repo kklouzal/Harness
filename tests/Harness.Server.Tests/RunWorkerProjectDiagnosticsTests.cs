@@ -167,6 +167,54 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ProjectDiagnosticsMergesKeepTheItemBoundAndTheSummaryHoldsWhatTheFrameShows()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");
+        var fixture = await CreateFixture();
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            using var rig = await CodingRigAsync(fixture);
+            var diagnostics = DiagnosticsRigFor(rig, fixture.ConnectionString);
+            await RunCodingTurnAsync(fixture, diagnostics.Coding, null,
+                FunctionCall(0, "a", FileTools.CreateName, new { path = "a.rs", content = "a\n" }),
+                FunctionCall(1, "b", FileTools.CreateName, new { path = "b.rs", content = "b\n" }));
+            var conversation = fixture.ConversationId;
+            var longPath = string.Join('/', Enumerable.Repeat(new string('p', 200), 4)) + ".rs";
+            diagnostics.Checks.Reply = _ => new([Clippy(null, [
+                new ProjectCheckItem(longPath, 1, 1, "error", "first line\n" + new string('m', 400), "rustc", null),
+                .. Enumerable.Range(1, 1_500).Select(line => new ProjectCheckItem("a.rs", line, 1, "warning", "a", "clippy", null))])]);
+            Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(conversation, false, token));
+            var first = (await diagnostics.Store.LoadSummaryAsync(conversation, token))!;
+            // Stored as the frame shows them: paths at 100 and messages at 160 characters, on one line.
+            var sample = first.Summary.Samples[0];
+            Assert.Equal((ProjectDiagnosticsFrames.MaximumPath, ProjectDiagnosticsFrames.MaximumSampleMessage), (sample.Path.Length, sample.Message.Length));
+            Assert.StartsWith("first line m", sample.Message);
+            Assert.All(first.Summary.TopFiles, file => Assert.True(file.Path.Length <= ProjectDiagnosticsFrames.MaximumPath));
+
+            // A scoped result merged into it would exceed 2,000 items: the lowest-ranked go, totals count every finding.
+            await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "b.rs"), "b changed\n", token);
+            diagnostics.Checks.Reply = changed => new([Clippy(changed,
+                [.. Enumerable.Range(1, 1_000).Select(line => new ProjectCheckItem("b.rs", line, 1, "warning", "b", "clippy", null))])]);
+            Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(conversation, true, token));
+            Assert.Equal(["b.rs"], diagnostics.Checks.Calls.Last().Changed);
+            var merged = (await diagnostics.Store.LoadSummaryAsync(conversation, token))!;
+            Assert.Equal(new LanguageDiagnosticTotals(1, 2_500, 0, 0), merged.Summary.Totals);
+            Assert.True(Assert.Single(merged.Summary.Checks).Truncated);
+            Assert.Equal(ProjectDiagnostics.MaximumItemsPerCheck, await CountAsync(fixture.ConnectionString,
+                "SELECT count(*) FROM project_diagnostic_items WHERE conversation_id = @c", conversation));
+            Assert.Equal(1L, await CountAsync(fixture.ConnectionString,
+                "SELECT count(*) FROM project_diagnostic_items WHERE conversation_id = @c AND severity = 0", conversation));
+
+            // A truncated result cannot take a merge: the next analysis covers the whole root.
+            await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "a.rs"), "a changed\n", token);
+            Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(conversation, true, token));
+            Assert.Null(diagnostics.Checks.Calls.Last().Changed);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
     public async Task ProjectDiagnosticsScopedRunsMergeFailuresKeepEarlierResultsAndAbsentChecksGo()
     {
         Assert.SkipWhen(!OperatingSystem.IsLinux() || !File.Exists(ExecSandbox.GitExecutable), "Sandboxed git needs Linux Landlock and /usr/bin/git.");

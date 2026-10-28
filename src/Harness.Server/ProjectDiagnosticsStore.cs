@@ -94,7 +94,11 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
 {
     internal const int MaximumTopFiles = 5;
     internal const int MaximumSamples = 5;
-    private const int MaximumSummaryBytes = 16_384;
+
+    // The summary keeps what the frame shows: paths and sample messages at the frame's widths, labels
+    // at the item bound. Worst case (every character escaped as \uXXXX) the files and samples take
+    // under 16 KiB; each check adds about 200 bytes, so 64 KiB holds more than 200 checks.
+    private const int MaximumSummaryBytes = 65_536;
     private static readonly JsonSerializerOptions SummaryJson = new(JsonSerializerDefaults.Web);
 
     internal static readonly string SchemaSql = $$"""
@@ -352,6 +356,7 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
         var totals = results.Totals;
         var truncated = results.Truncated;
         int[]? removed = null;
+        var overflow = false;
         if (results.ReplacePaths is { } paths)
         {
             // A scoped result merges only into a complete whole-root result of the previous identity.
@@ -384,6 +389,9 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
                 coverage = ProjectDiagnosticCoverage.Root;
                 totals = new(old[0] - removed[0] + totals.Error, old[1] - removed[1] + totals.Warning,
                     old[2] - removed[2] + totals.Information, old[3] - removed[3] + totals.Hint);
+                // The stored result was complete (not truncated), so its totals are its item count.
+                overflow = old.Sum() - removed.Sum() + results.Items.Count > ProjectDiagnostics.MaximumItemsPerCheck;
+                truncated |= overflow;
             }
         }
         if (removed is null)
@@ -428,6 +436,19 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
             record.Parameters.Add(new NpgsqlParameter("codes", NpgsqlDbType.Array | NpgsqlDbType.Text) { Value = results.Items.Select(item => item.Code).ToArray() });
             await record.ExecuteNonQueryAsync(cancellationToken);
         }
+        if (!overflow) return;
+        // A merge keeps the per-check item bound: the lowest-ranked items go (the order the packs
+        // truncate in); the totals still count every finding and the result is marked truncated.
+        await using var trim = new NpgsqlCommand("""
+            DELETE FROM project_diagnostic_items WHERE id IN (
+                SELECT id FROM project_diagnostic_items WHERE conversation_id = @c AND pack_id = @pack AND check_id = @check
+                ORDER BY severity, path, line, column_number, id OFFSET @maximum);
+            """, connection, transaction);
+        trim.Parameters.AddWithValue("c", conversationId);
+        trim.Parameters.AddWithValue("pack", outcome.Pack);
+        trim.Parameters.AddWithValue("check", outcome.Check);
+        trim.Parameters.AddWithValue("maximum", ProjectDiagnostics.MaximumItemsPerCheck);
+        await trim.ExecuteNonQueryAsync(cancellationToken);
     }
 
     private static async Task<ProjectDiagnosticsSummary> SummarizeAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
@@ -458,12 +479,15 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
         await reader.NextResultAsync(cancellationToken);
         var top = new List<SummaryFile>();
         while (await reader.ReadAsync(cancellationToken))
-            top.Add(new(reader.GetString(0), reader.GetInt32(1), reader.GetInt32(2), reader.GetInt32(3), reader.GetInt32(4)));
+            top.Add(new(TextBounds.BoundDiagnostic(reader.GetString(0), ProjectDiagnosticsFrames.MaximumPath), reader.GetInt32(1), reader.GetInt32(2),
+                reader.GetInt32(3), reader.GetInt32(4)));
         await reader.NextResultAsync(cancellationToken);
         var samples = new List<SummaryItem>();
         while (await reader.ReadAsync(cancellationToken))
-            samples.Add(new(reader.GetString(0), reader.GetInt32(1), reader.GetInt32(2), ProjectDiagnostics.SeverityNames[reader.GetInt16(3)],
-                reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6)));
+            samples.Add(new(TextBounds.BoundDiagnostic(reader.GetString(0), ProjectDiagnosticsFrames.MaximumPath), reader.GetInt32(1), reader.GetInt32(2),
+                ProjectDiagnostics.SeverityNames[reader.GetInt16(3)],
+                TextBounds.BoundDiagnostic(reader.GetString(4).ReplaceLineEndings(" "), ProjectDiagnosticsFrames.MaximumSampleMessage),
+                reader.IsDBNull(5) ? null : reader.GetString(5), reader.IsDBNull(6) ? null : reader.GetString(6)));
         await reader.NextResultAsync(cancellationToken);
         var checks = new List<SummaryCheck>();
         while (await reader.ReadAsync(cancellationToken))

@@ -15,8 +15,8 @@ internal static class ProjectDiagnosticsFrames
     internal const string BlockOpen = "[Harness project diagnostics]";
     internal const string BlockClose = "[/Harness project diagnostics]";
     internal const int MaximumContentBytes = 1_536;
-    private const int MaximumSampleMessage = 160;
-    private const int MaximumPath = 100;
+    internal const int MaximumSampleMessage = 160;
+    internal const int MaximumPath = 100;
     private const int MaximumNotCurrent = 300;
 
     internal const string DetailsLine =

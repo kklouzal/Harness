@@ -35,8 +35,14 @@ internal sealed record ProjectDiagnosticsSchedulerOptions
     /// <summary>Quiet time after the last file-changing turn before an analysis starts.</summary>
     internal TimeSpan ChangeDebounce { get; init; } = TimeSpan.FromSeconds(2);
 
-    /// <summary>Wall-clock bound of one analysis (project checks bound themselves at 600 s each).</summary>
-    internal TimeSpan AnalysisBudget { get; init; } = TimeSpan.FromMinutes(15);
+    /// <summary>
+    /// Wall-clock bound of one analysis: the project checks' request budget
+    /// (<see cref="LanguagePackProjectChecks.DefaultTimeout"/>, which the checks share and which ends
+    /// in recorded <c>timeout</c> results) plus 5 minutes for its transport grace, the worktree
+    /// capture, the language-server listings and the persist, so a slow check is recorded rather than
+    /// cancelled with the whole analysis (and then re-run by every trigger).
+    /// </summary>
+    internal TimeSpan AnalysisBudget { get; init; } = LanguagePackProjectChecks.DefaultTimeout + TimeSpan.FromMinutes(5);
 
     /// <summary>Worktrees with queued work; the oldest automatic request is dropped beyond it.</summary>
     internal int MaximumQueued { get; init; } = 1_024;
