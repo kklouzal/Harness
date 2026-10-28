@@ -23,21 +23,6 @@ const parseTail = (tail: string): StreamedTailParse => {
 const pieceCache = new Map<string, string>()
 const piece = (text: string) => { let html = pieceCache.get(text); if (html === undefined) pieceCache.set(text, html = inner(whole(text))); return html }
 
-/**
- * The prefixes a stream is checked at. A complete block can only change when the last block starts and takes
- * its type (`5` becoming the list item `5.` and joining the list before it, a fence opening, a quote marker), so
- * every prefix within `window` characters of a line start is checked, and every `stride`th prefix elsewhere.
- */
-function checkedLengths(document: string, from: number, to: number, window = 10, stride = 4): number[] {
-  const lengths: number[] = []
-  let lineStart = document.lastIndexOf('\n', from - 1) + 1
-  for (let length = from; length <= to; length++) {
-    if (document[length - 1] === '\n') lineStart = length
-    if (length - lineStart <= window || length % stride === 0 || length === to) lengths.push(length)
-  }
-  return lengths
-}
-
 /** One streamed render as StreamingAssistantBody performs it, its layout-effect promotions included. */
 function stream(blocks: StreamedBlocks, content: string): { blocks: StreamedBlocks | null; html: string } {
   let current = streamedBlocksFor(blocks, content)
@@ -68,12 +53,17 @@ const documents: Record<string, string> = {
   definitions: 'See [the docs][docs] and a footnote[^1].\n\nMore text.\n\n[docs]: https://example.com/docs\n\n[^1]: The note.',
   spaces: 'Para.\n\n\u00a0\n\n\t\n\nNext \u00a0 para.',
   hardBreaks: 'Line one  \nline two\\\nline three\n\n*emphasis\nacross lines*\n\nEnd',
+  // A line that starts like a new block but turns out to continue the paragraph or quote above it, and a
+  // block right after a paragraph, which parses unlike one at a document start.
+  interruptions: 'Some text\n#hashtag continues it\n\nText\n```js`x` is inline code\n\nText\n<divx> is not html\n\n'
+    + 'Text\n<blockquotex is not html either\n\nText\n***x is emphasis\n\nText\n- -\n\n> quoted\n#tag lazily continues\n\n'
+    + '| a |\n| - |\n| 1 |\n#x is a row\n\n# Heading\n#x after a heading\n\n---\n#x after a break',
 }
 
-test('a streamed response renders exactly as the whole text near every line start', () => {
+test('a streamed response renders exactly as the whole text at every prefix', () => {
   for (const [name, document] of Object.entries(documents)) {
     let blocks: StreamedBlocks | null = NO_STREAMED_BLOCKS
-    for (const length of checkedLengths(document, 1, document.length)) {
+    for (let length = 1; length <= document.length; length++) {
       const content = document.slice(0, length)
       const step = blocks === null ? { blocks: null, html: whole(content) } : stream(blocks, content)
       assert.equal(step.html, whole(content), `${name} at ${length}: ${JSON.stringify(content)}`)
@@ -84,13 +74,13 @@ test('a streamed response renders exactly as the whole text near every line star
 
 test('every pair of document kinds streams exactly where one ends and the next begins', () => {
   // Adjacent kinds meet at block boundaries (a list before a paragraph that becomes a list item, a quote before
-  // a fence, ...): each pair is checked at every prefix from the blank line through the second kind's first
-  // 12 characters (it starts at 42). Definitions render whole and are covered above.
+  // a fence, ...): each pair is checked at every prefix around the junction (the second kind starts at 42).
+  // Definitions render whole and are covered above.
   const kinds = Object.entries(documents).filter(([name]) => name !== 'definitions').map(([, text]) => text)
   for (const first of kinds) for (const second of kinds) {
     const document = first.slice(-40) + '\n\n' + second.slice(0, 60)
     let blocks: StreamedBlocks | null = NO_STREAMED_BLOCKS
-    for (let length = 40; length <= Math.min(document.length, 54); length++) {
+    for (let length = 40; length <= Math.min(document.length, 64); length++) {
       const content = document.slice(0, length)
       const step = blocks === null ? { blocks: null, html: whole(content) } : stream(blocks, content)
       assert.equal(step.html, whole(content), JSON.stringify(content))
