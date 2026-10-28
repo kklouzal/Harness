@@ -671,14 +671,16 @@ export const decodeConversationRuns = (value: unknown, conversationId: string): 
 export const decodeConversationToolExecutions = (value: unknown, conversationId: string): SnapshotToolExecution[] =>
   decodeRows(value, (row): row is SnapshotToolExecution => isToolExecution(row, conversationId), 'tool executions')
 /** GET .../pending-question: the selected conversation's exact pending question receipt, or null.
- * A receipt for another conversation or question, or one that is not an answerable question, is invalid. */
-export function decodePendingQuestionReceipt(value: unknown, conversationId: string, executionId: string): SnapshotToolExecution | null {
+ * A receipt for another conversation, or one that is not an answerable question, is invalid. The server
+ * returns the conversation's current question, which can already be a newer one than the page named
+ * (a new ask_user replaced it before the attention reread): that receipt is valid, and the caller shows
+ * nothing for it (earlierPendingQuestion) until the page names it. */
+export function decodePendingQuestionReceipt(value: unknown, conversationId: string): SnapshotToolExecution | null {
   if (!isRecord(value) || Object.keys(value).length !== 1 || !('question' in value))
     throw new Error('The pending question receipt returned an invalid response.')
   const question = value.question
   if (question === null) return null
-  if (!isToolExecution(question, conversationId) || question.id !== executionId || question.question === null
-      || question.rewound === true)
+  if (!isToolExecution(question, conversationId) || question.question === null || question.rewound === true)
     throw new Error('The pending question receipt returned an invalid response.')
   return question
 }

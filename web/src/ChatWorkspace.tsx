@@ -665,7 +665,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const controller = new AbortController()
     api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question`, { signal: controller.signal })
       .then((value) => setQuestionReceipt({
-        conversationId, executionId, tool: decodePendingQuestionReceipt(value, conversationId, executionId), error: null,
+        conversationId, executionId, tool: decodePendingQuestionReceipt(value, conversationId), error: null,
       }))
       .catch((error: unknown) => {
         if (!controller.signal.aborted) setQuestionReceipt({
