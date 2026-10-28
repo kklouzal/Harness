@@ -436,7 +436,6 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                                 && name.Contains("inpaint", StringComparison.OrdinalIgnoreCase)))
                         {
                             item["enabled"] = false;
-                            item.Remove("image");
                         }
                         else
                         {
@@ -445,8 +444,6 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                             item["image"] = sourceImage;
                             ValidateInputImage(item["image"], ref inputBytes);
                         }
-                        item.Remove("mask");
-                        item.Remove("effective_region_mask");
                         item["inpaint_crop_input_image"] = false;
                     }
                     break;
