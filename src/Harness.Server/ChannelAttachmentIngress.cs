@@ -1,10 +1,14 @@
 using System.Security.Cryptography;
 using Npgsql;
 
+/// <summary>A file left out of a message, inbound or outbound, by name, size (when known) and the limit
+/// that excluded it. The outbound reasons are the bridge's wire values (bridge.mjs SKIPPED_ATTACHMENT_REASONS).</summary>
 internal sealed record ChannelSkippedAttachment(string FileName, long? ByteLength, string Reason)
 {
     internal const string FileSize = "file_size";
     internal const string TurnSize = "turn_size";
+    internal const string FileCount = "file_count";
+    internal const string TotalSize = "total_size";
 }
 
 /// <summary>The staged files of a message, and the ones left out with why.</summary>

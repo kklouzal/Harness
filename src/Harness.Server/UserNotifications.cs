@@ -309,10 +309,8 @@ internal static class UserNotificationEndpoints
 
     internal static void MapUserNotifications(this WebApplication app)
     {
-        app.MapGet("/api/notifications/state", GetStateAsync);
-        app.MapGet("/api/notifications/events", StreamAsync);
         // Bounded owned protocol (AttentionPages). Versioned routes fail closed on an
-        // older server instead of silently returning the complete legacy array.
+        // older server instead of silently returning a complete question array.
         app.MapGet("/api/notifications/state/v2", GetStatePageAsync);
         app.MapGet("/api/notifications/events/v2", StreamInvalidationsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/pending-question",
@@ -329,17 +327,6 @@ internal static class UserNotificationEndpoints
         app.MapPost("/api/push/subscriptions", SaveSubscriptionAsync);
         app.MapDelete("/api/push/subscriptions/{subscriptionId:guid}", DeleteSubscriptionAsync);
     }
-
-    private static async Task<IResult> GetStateAsync(
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        CancellationToken cancellationToken) =>
-        Results.Ok(new
-        {
-            pendingQuestions = await ReadPendingQuestionsAsync(
-                configuration.GetConnectionString("Postgres"), currentIdentity.User.Id,
-                cancellationToken)
-        });
 
     private static async Task<IResult> GetStatePageAsync(
         HttpContext context,
@@ -375,15 +362,6 @@ internal static class UserNotificationEndpoints
             currentIdentity.User.Id, cursor, agentId, conversationId, cancellationToken));
     }
 
-    private static Task StreamAsync(
-        HttpContext context,
-        IConfiguration configuration,
-        CurrentIdentity currentIdentity,
-        IHostApplicationLifetime lifetime,
-        UserNotificationBroadcaster broadcaster) =>
-        StreamSubscriptionAsync(context, lifetime, broadcaster, currentIdentity, token => WriteAttentionAsync(context.Response,
-            ReadPendingQuestionsAsync(configuration.GetConnectionString("Postgres"), currentIdentity.User.Id, token), token));
-
     // The bounded protocol never reads questions here: each attention change, the initial
     // connection and drop recovery send one constant invalidation and the client rereads its page.
     private static Task StreamInvalidationsAsync(
@@ -391,8 +369,11 @@ internal static class UserNotificationEndpoints
         CurrentIdentity currentIdentity,
         IHostApplicationLifetime lifetime,
         UserNotificationBroadcaster broadcaster) =>
-        StreamSubscriptionAsync(context, lifetime, broadcaster, currentIdentity, token => WriteEventAsync(context.Response,
-            "attention-invalidated", new { protocol = AttentionPages.Protocol }, token));
+        StreamSubscriptionAsync(context, lifetime, broadcaster, currentIdentity,
+            token => PublishInvalidationAsync(context.Response, token));
+
+    internal static Task PublishInvalidationAsync(HttpResponse response, CancellationToken cancellationToken) =>
+        WriteEventAsync(response, "attention-invalidated", new { protocol = AttentionPages.Protocol }, cancellationToken);
 
     private static async Task StreamSubscriptionAsync(
         HttpContext context,
@@ -418,13 +399,6 @@ internal static class UserNotificationEndpoints
         await StreamEventsAsync(context.Response, subscription, publishAttention,
             cancellationToken, TimeProvider.System);
     }
-
-    internal static Task StreamEventsAsync(HttpResponse response,
-        UserNotificationBroadcaster.Subscription subscription,
-        Func<CancellationToken, Task<IReadOnlyList<PendingUserQuestion>>> readAttention,
-        CancellationToken cancellationSignal, TimeProvider clock) =>
-        StreamEventsAsync(response, subscription,
-            token => WriteAttentionAsync(response, readAttention(token), token), cancellationSignal, clock);
 
     // The HTTP owner retains the subscription/signal until this task returns.
     // Only this loop can cancel its private source, retaining the first receipt.
@@ -683,41 +657,6 @@ internal static class UserNotificationEndpoints
         || host.Equals("push.services.mozilla.com", StringComparison.OrdinalIgnoreCase)
         || host.Equals("web.push.apple.com", StringComparison.OrdinalIgnoreCase)
         || host.EndsWith(".notify.windows.com", StringComparison.OrdinalIgnoreCase);
-
-    internal static async Task<IReadOnlyList<PendingUserQuestion>> ReadPendingQuestionsAsync(
-        string? connectionString,
-        Guid ownerUserId,
-        CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT q.conversation_id, c.agent_id, q.run_id, q.tool_execution_id,
-                   c.title, a.name, q.created_at, q.reminder_due_at
-            FROM pending_user_questions q
-            JOIN conversations c ON c.id=q.conversation_id
-              AND c.owner_user_id=q.owner_user_id
-            JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
-            WHERE q.owner_user_id=@owner
-            ORDER BY q.created_at, q.tool_execution_id;
-            """;
-        var result = new List<PendingUserQuestion>();
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("owner", ownerUserId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
-            result.Add(new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
-                reader.GetGuid(3), reader.GetString(4), reader.GetString(5),
-                reader.GetDateTime(6), reader.GetDateTime(7)));
-        return result;
-    }
-
-    private static async Task WriteAttentionAsync(
-        HttpResponse response,
-        Task<IReadOnlyList<PendingUserQuestion>> questions,
-        CancellationToken cancellationToken) =>
-        await WriteEventAsync(response, "attention-state", new { pendingQuestions = await questions },
-            cancellationToken);
 
     private static async Task WriteEventAsync(
         HttpResponse response,

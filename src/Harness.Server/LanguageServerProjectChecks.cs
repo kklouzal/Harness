@@ -687,74 +687,11 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
 
     /// <summary>
     /// Removes <paramref name="path"/> and everything beneath it. Its parent path is the sidecar's own
-    /// (checks cannot write it); beneath it check processes wrote freely, so every entry is opened
-    /// relative to its parent's descriptor without following links: a link (also at
-    /// <paramref name="path"/> itself) is unlinked, never its target, and each directory is made
-    /// owner-writable through its own descriptor (check output may hold read-only directories)
-    /// before its entries are removed. A missing path is nothing to do.
+    /// (checks cannot write it); beneath it check processes wrote freely, so the tree is removed without
+    /// following links and through read-only directories (<see cref="WorkspaceFileSystem.DeleteTreeAt"/>).
+    /// A missing path is nothing to do.
     /// </summary>
-    internal static void DeleteTree(string path)
-    {
-        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
-        using var parent = OpenDirectoryHandle(AtCurrentDirectory, Path.GetDirectoryName(full)
-            ?? throw new IOException("A project-check cache has no parent directory."), follow: true);
-        if (parent is null) return;
-        DeleteEntry(parent, Path.GetFileName(full), 0);
-    }
-
-    private const int AtCurrentDirectory = -100;
-    private const int OpenPathDirectoryNoFollow = 0x200000 | 0x10000 | 0x20000 | 0x80000; // O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
-    private const int AtRemoveDirectory = 0x200;
-    private const int ErrorNotFound = 2;
-    private const int ErrorNotDirectory = 20;
-    private const int ErrorSymlinkLoop = 40;
-    private const int MaximumDeleteDepth = 256;
-
-    private static void DeleteEntry(SafeHandle parent, string name, int depth)
-    {
-        using (var directory = OpenDirectoryHandle(Descriptor(parent), name, follow: false))
-        {
-            if (directory is null)
-            {
-                // Not a directory (a file, a link or a special file): the entry itself goes.
-                Unlink(parent, name, 0);
-                return;
-            }
-            if (depth >= MaximumDeleteDepth) throw new IOException($"A project-check cache is nested deeper than {MaximumDeleteDepth} directories.");
-            var pinned = $"/proc/self/fd/{Descriptor(directory)}";
-            // chmod through the descriptor's own /proc link reaches exactly the opened directory.
-            File.SetUnixFileMode(pinned, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            foreach (var entry in Directory.EnumerateFileSystemEntries(pinned).Select(Path.GetFileName).ToArray())
-                DeleteEntry(directory, entry!, depth + 1);
-        }
-        Unlink(parent, name, AtRemoveDirectory);
-    }
-
-    // A directory descriptor, or null when the entry is missing or (without following) not a directory.
-    private static SafeFileHandle? OpenDirectoryHandle(int parent, string name, bool follow)
-    {
-        var descriptor = OpenAt(parent, name, follow ? OpenPathDirectoryNoFollow & ~0x20000 : OpenPathDirectoryNoFollow);
-        if (descriptor >= 0) return new SafeFileHandle(descriptor, ownsHandle: true);
-        var error = Marshal.GetLastPInvokeError();
-        if (error == ErrorNotFound || (error is ErrorNotDirectory or ErrorSymlinkLoop && !follow)) return null;
-        throw new IOException($"Could not open project-check cache entry {name}: {new System.ComponentModel.Win32Exception(error).Message}.");
-    }
-
-    private static void Unlink(SafeHandle parent, string name, int flags)
-    {
-        if (UnlinkAt(Descriptor(parent), name, flags) == 0) return;
-        var error = Marshal.GetLastPInvokeError();
-        if (error != ErrorNotFound)
-            throw new IOException($"Could not remove project-check cache entry {name}: {new System.ComponentModel.Win32Exception(error).Message}.");
-    }
-
-    private static int Descriptor(SafeHandle handle) => handle.DangerousGetHandle().ToInt32();
-
-    [LibraryImport("libc", EntryPoint = "openat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial int OpenAt(int directory, string path, int flags);
-
-    [LibraryImport("libc", EntryPoint = "unlinkat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
-    private static partial int UnlinkAt(int directory, string path, int flags);
+    internal static void DeleteTree(string path) => WorkspaceFileSystem.DeleteTreeAt(path);
 
     // ---- Resource sampling ----
 

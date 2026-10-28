@@ -82,6 +82,23 @@ internal static class WorkspaceFileSystem
         catch { current.Dispose(); throw; }
     }
 
+    /// <summary>
+    /// Removes the entry at <paramref name="path"/> and everything beneath it (<see cref="DirectoryHandle.DeleteTree"/>):
+    /// no link at or below the entry is followed (a link is unlinked, never its target), and read-only
+    /// directories are made owner-writable through their own descriptors first. The parent path is
+    /// resolved as given, so it must be the caller's own. A missing parent or entry is nothing to do.
+    /// </summary>
+    internal static void DeleteTreeAt(string path)
+    {
+        RequireLinux();
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        var parentPath = Path.GetDirectoryName(full) ?? throw new IOException("A tree to delete has no parent directory.");
+        DirectoryHandle parent;
+        try { parent = new DirectoryHandle(OpenHandle(parentPath, OPath | ODirectory | OCloexec), "."); }
+        catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return; }
+        using (parent) parent.DeleteTree(Path.GetFileName(full));
+    }
+
     private static SafeFileHandle OpenOrCreateDirectory(SafeFileHandle parent, string name)
     {
         ValidateEntryName(name);

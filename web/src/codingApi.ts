@@ -17,7 +17,7 @@ const branchPattern = /^harness\/[a-z0-9][a-z0-9-]{0,62}$/
 /** A project's default branch (CodingSchema.IsValidDefaultBranch). */
 const DEFAULT_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
 /** CodingSchema.IsValidDefaultBranch: the pattern, and not `*.lock`, `..` or `HEAD`. */
-export const isDefaultBranchName = (name: string) =>
+const isDefaultBranchName = (name: string) =>
   DEFAULT_BRANCH_PATTERN.test(name) && !name.endsWith('.lock') && !name.includes('..') && name !== 'HEAD'
 const defaultBranchError = 'The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”, at most 63 characters.'
 const codePattern = /^[a-z][a-z_]{0,63}$/

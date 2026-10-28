@@ -87,7 +87,7 @@ public sealed class UserNotificationSseOwnershipTests
         using var foreign = new CancellationTokenSource();
         foreign.Cancel();
         var original = new OperationCanceledException(foreign.Token);
-        fixture.Start(_ => Task.FromException<IReadOnlyList<PendingUserQuestion>>(original));
+        fixture.Start(_ => Task.FromException(original));
         var failure = await fixture.ExpectFailureAsync<OperationCanceledException>();
         Assert.Same(original, failure);
         Assert.False(fixture.Clock.Created.Task.IsCompleted);
@@ -150,12 +150,12 @@ public sealed class UserNotificationSseOwnershipTests
             context.Features.Set<IHttpResponseBodyFeature>(new ResponseBody(Body, Writer));
         }
 
-        internal void Start(Func<CancellationToken, Task<IReadOnlyList<PendingUserQuestion>>>? attention = null) =>
+        internal void Start(Func<CancellationToken, Task>? attention = null) =>
             Stream = UserNotificationEndpoints.StreamEventsAsync(context.Response, Subscription, token =>
             {
                 OwnedToken = token;
                 if (OnCancellation is { } callback) cancellationRegistration = token.Register(callback);
-                return attention is null ? Task.FromResult<IReadOnlyList<PendingUserQuestion>>([]) : attention(token);
+                return attention is null ? UserNotificationEndpoints.PublishInvalidationAsync(context.Response, token) : attention(token);
             }, Lifetime.Token, Clock);
         internal void BeginCancellation() => externalCancellation = Lifetime.CancelAsync();
         internal async Task<T> ExpectFailureAsync<T>() where T : Exception

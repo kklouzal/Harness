@@ -275,7 +275,7 @@ public sealed class UserNotificationsPostgreSqlTests
                 connectionString, owner.Id, conversation);
 
             using (var state = await ownerClient.GetAsync(
-                       "/api/notifications/state", TestContext.Current.CancellationToken))
+                       "/api/notifications/state/v2", TestContext.Current.CancellationToken))
             {
                 state.EnsureSuccessStatusCode();
                 using var body = await JsonDocument.ParseAsync(
@@ -287,7 +287,7 @@ public sealed class UserNotificationsPostgreSqlTests
                 Assert.Equal(conversation.Id, question.GetProperty("conversationId").GetGuid());
             }
             using (var state = await otherClient.GetAsync(
-                       "/api/notifications/state", TestContext.Current.CancellationToken))
+                       "/api/notifications/state/v2", TestContext.Current.CancellationToken))
             {
                 state.EnsureSuccessStatusCode();
                 using var body = await JsonDocument.ParseAsync(
@@ -654,9 +654,20 @@ public sealed class UserNotificationsPostgreSqlTests
                 Assert.Equal(53, await stamp.ExecuteNonQueryAsync(token));
             }
 
-            using var legacy = await GetJsonAsync(ownerClient, "/api/notifications/state", token);
-            var expected = legacy.RootElement.GetProperty("pendingQuestions").EnumerateArray()
-                .Select(question => question.GetProperty("executionId").GetGuid()).ToArray();
+            // Independent oracle: every owned question in (created_at, execution) order, read directly.
+            var ordered = new List<Guid>();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var all = new NpgsqlCommand("""
+                    SELECT tool_execution_id FROM pending_user_questions WHERE owner_user_id=@owner
+                    ORDER BY created_at, tool_execution_id;
+                    """, connection);
+                all.Parameters.AddWithValue("owner", owner.Id);
+                await using var reader = await all.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token)) ordered.Add(reader.GetGuid(0));
+            }
+            var expected = ordered.ToArray();
             Assert.Equal(53, expected.Length);
 
             using var firstPage = await GetJsonAsync(ownerClient, "/api/notifications/state/v2", token);

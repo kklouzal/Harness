@@ -3,8 +3,8 @@ using System.Globalization;
 using System.Text.RegularExpressions;
 using Npgsql;
 
-// Bounded attention delivery (docs/api.md, "Attention and push"). The legacy routes return every
-// retained question; this owned protocol returns one keyset page plus the exact total, the
+// Bounded attention delivery (docs/api.md, "Attention and push"). Instead of every retained
+// question, this owned protocol returns one keyset page plus the exact total, the
 // pending conversations of one agent (a subset of that agent's directory) and the selected
 // conversation's question, so a browser never materializes the whole retained set.
 internal sealed record AttentionSelected(Guid ConversationId, PendingUserQuestion? PendingQuestion);
