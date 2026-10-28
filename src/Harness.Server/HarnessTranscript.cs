@@ -514,13 +514,23 @@ internal sealed record HarnessDurableMessage(
     string? ReasoningContent = null,
     HarnessReasoningReference? ReasoningSource = null)
 {
+    // A compacted-prefix row loaded without its payload (CompactedHistoryPayload): its
+    // metadata keeps grouping exact; ConversationCompactionProjection.Apply never returns it.
+    internal bool PayloadOmitted { get; init; }
+
     // Shared by foreground context, context estimates and conversation compaction.
-    internal static HarnessDurableMessage Read(DbDataReader reader) => new(
-        reader.GetGuid(0),
-        reader.IsDBNull(1) ? null : reader.GetGuid(1),
-        reader.IsDBNull(2) ? null : reader.GetInt32(2),
-        reader.GetString(3), reader.GetString(4), reader.GetDateTime(5),
-        reader.IsDBNull(6) ? null : reader.GetString(6), HarnessReasoningReference.Read(reader, 7));
+    // omittedColumn names the loader's CompactedHistoryPayload flag column.
+    internal static HarnessDurableMessage Read(DbDataReader reader, int? omittedColumn = null) =>
+        omittedColumn is int column && reader.GetBoolean(column)
+            ? new(reader.GetGuid(0),
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                reader.GetString(3), "", reader.GetDateTime(5)) { PayloadOmitted = true }
+            : new(reader.GetGuid(0),
+                reader.IsDBNull(1) ? null : reader.GetGuid(1),
+                reader.IsDBNull(2) ? null : reader.GetInt32(2),
+                reader.GetString(3), reader.GetString(4), reader.GetDateTime(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6), HarnessReasoningReference.Read(reader, 7));
 }
 
 internal sealed record HarnessDurableToolExecution(
@@ -545,6 +555,9 @@ internal sealed record HarnessDurableToolExecution(
     // note; ReceivedToolName is the provider's spelling of a near-miss name.
     internal string ReplayToolName => ReceivedToolName ?? ToolName;
 
+    // As HarnessDurableMessage.PayloadOmitted.
+    internal bool PayloadOmitted { get; init; }
+
     internal HarnessToolCall ReplayCall(string argumentsJson) =>
         new(CallId, ReplayToolName, argumentsJson)
         {
@@ -557,8 +570,12 @@ internal sealed record HarnessDurableToolExecution(
     // separately associated assistant reasoning.
     // Live tool-pair maintenance has different status/raw-payload semantics and
     // deliberately keeps its own reader.
-    internal static HarnessDurableToolExecution Read(DbDataReader reader, DateTime? compactedAt)
+    internal static HarnessDurableToolExecution Read(DbDataReader reader, DateTime? compactedAt, int? omittedColumn = null)
     {
+        if (omittedColumn is int column && reader.GetBoolean(column))
+            return new(reader.GetGuid(0), reader.GetGuid(1), reader.GetInt32(2), reader.GetString(3), reader.GetString(4),
+                "", "", false, reader.GetGuid(8), reader.IsDBNull(9) ? null : reader.GetGuid(9), reader.GetDateTime(10))
+            { PayloadOmitted = true };
         var pairSummary = reader.IsDBNull(7) ? null : reader.GetString(7);
         var receivedName = reader.IsDBNull(12) ? null : reader.GetString(12);
         var receivedArguments = reader.IsDBNull(13) ? null : reader.GetString(13);

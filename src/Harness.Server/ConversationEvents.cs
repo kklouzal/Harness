@@ -152,8 +152,10 @@ internal static class ConversationEvents
             // A completed progress read can outlive a later reset that replaced
             // its queued delta baselines. It must neither wait for those retired
             // baselines nor restore an older sequence after the newer reset.
+            // The hub's own boundary also counts: a newer reset can already be published
+            // while its delta read task has not completed (continuations run asynchronously).
             bool IsSuperseded(AssistantDeltaBroadcaster.ProviderProgressEvent progress) =>
-                progress.Boundary < lastResetBoundary;
+                progress.Boundary < lastResetBoundary || progress.Boundary < subscription.CurrentBoundary;
 
             while (!cancellationToken.IsCancellationRequested)
             {

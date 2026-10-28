@@ -422,7 +422,7 @@ internal sealed class RunWorker(
         Guid[]? deletingAgents = null,
         Guid[]? deletingConversationRoots = null)
     {
-        const string sql = """
+        var sql = $"""
             WITH candidate AS (
                 SELECT r.id, c.agent_id, scope.kind='isolated' AS isolated
                 FROM runs r
@@ -466,7 +466,8 @@ internal sealed class RunWorker(
                       r.provider_reasoning_effort, r.provider_request_timeout_seconds,
                       r.provider_configuration::text, candidate.agent_id,
                       candidate.isolated, (SELECT parent_conversation_id FROM subagent_tasks WHERE child_conversation_id=r.conversation_id),
-                      r.step_limit;
+                      r.step_limit,
+                      {CompactedHistoryPayload.OmitSql("r.execution_scope_id")};
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -486,7 +487,7 @@ internal sealed class RunWorker(
                 reader.GetString(7), reader.IsDBNull(8) ? null : reader.GetString(8),
                 TimeSpan.FromSeconds(reader.GetInt32(9)), reader.GetString(10), reader.GetGuid(11),
                 reader.GetBoolean(12), reader.IsDBNull(13) ? null : reader.GetGuid(13),
-                reader.IsDBNull(14) ? null : reader.GetInt32(14))
+                reader.IsDBNull(14) ? null : reader.GetInt32(14), !reader.IsDBNull(15) && reader.GetBoolean(15))
             : null;
     }
 
@@ -655,18 +656,20 @@ internal sealed class RunWorker(
                 claim.ConversationId,
                 provider,
                 maintenanceAsOf ?? DateTime.UtcNow,
-                cancellationToken, claim.Id);
+                cancellationToken, claim.Id, claim.OmitCompactedPayloads);
         }
+        var compactedAtStart = false;
         if (conversationCompactionMaintenance is not null)
         {
-            await conversationCompactionMaintenance.TryMaintainConversationAsync(
+            compactedAtStart = await conversationCompactionMaintenance.TryMaintainConversationAsync(
                 claim.OwnerUserId,
                 claim.ConversationId,
                 claim.Id,
                 provider,
-                cancellationToken);
+                cancellationToken, claim.OmitCompactedPayloads);
         }
         var context = await LoadContextAsync(connectionString, claim, cancellationToken,
+            omitCompactedPayloads: claim.OmitCompactedPayloads || compactedAtStart,
             replayPolicy: replayPolicy,
             maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes((providerCapabilities & ProviderCapabilities.NativeContinuation) != 0));
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
@@ -809,10 +812,12 @@ internal sealed class RunWorker(
                 goalLedgerProjection = await ObserveGoalLedgerBoundaryAsync(
                     connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
             var outcome = await conversationCompactionMaintenance.MaintainAtBoundaryAsync(
-                claim.OwnerUserId, claim.ConversationId, claim.Id, provider, measurement, cancellationToken);
+                claim.OwnerUserId, claim.ConversationId, claim.Id, provider, measurement, cancellationToken,
+                context.OmitCompactedPayloads);
             if (outcome.Status != "compacted") return null;
             context = await DeliverProjectInstructionsAsync(connectionString, claim,
-                await LoadContextAsync(connectionString, claim, cancellationToken, replayPolicy: replayPolicy),
+                await LoadContextAsync(connectionString, claim, cancellationToken, replayPolicy: replayPolicy,
+                    omitCompactedPayloads: true),
                 workspace, cancellationToken, codingSession);
             contextTools.Context = context;
             contextTools.PreviousNoOp = null;
@@ -1507,6 +1512,8 @@ internal sealed class RunWorker(
                 message.Kind == HarnessMessageKind.Instruction)?.Content
             ?? throw new InvalidOperationException(
                 "Inline-tool provider transcript did not begin with a system instruction.");
+        // The agent prompt that instruction was built from; only its edit fails the native turn.
+        var agentSystemPrompt = context.AgentSystemPrompt;
         var continuationFingerprint = supportsNativeContinuation
             ? HarnessToolCatalog.ContinuationFingerprint(
                 provider,
@@ -1726,7 +1733,8 @@ internal sealed class RunWorker(
                         continuationId = null;
                         context = await LoadContextAsync(connectionString, claim, cancellationToken,
                             replayPolicy: context.ReplayPolicy,
-                            maximumContentBytes: HarnessProviderLimits.MaxNativeContextContentBytes);
+                            maximumContentBytes: HarnessProviderLimits.MaxNativeContextContentBytes,
+                            omitCompactedPayloads: context.OmitCompactedPayloads);
                         contextTools.Context = context;
                         messages = context.Messages.ToList();
                         if (skillStore is not null)
@@ -2264,7 +2272,7 @@ internal sealed class RunWorker(
                 pendingTerminalContent is null ? result.ReasoningContent : null,
                 terminalAssistantContent,
                 pendingTerminalContent is null ? result.OrderedOutput : null,
-                continuationFingerprint, systemPrompt,
+                continuationFingerprint, agentSystemPrompt,
                 pendingQuestionExecutionId,
                 cancellationToken, voiceOutboxWakeSignal);
             await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
@@ -3126,7 +3134,8 @@ internal sealed class RunWorker(
                     // run. Refresh only when status is requested; never recount tokens.
                     session.Context = await LoadContextAsync(context.ConnectionString, context.Claim, cancellationToken,
                         replayPolicy: session.Context.ReplayPolicy,
-                        completedGroupsOnly: true, maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes(session.NativeContinuation));
+                        completedGroupsOnly: true, maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes(session.NativeContinuation),
+                        omitCompactedPayloads: session.Context.OmitCompactedPayloads);
                     content = ContextTools.SerializeStatus(service.Create(context.Claim.Id,
                         session.Context.Compaction, session.Context.DurableMessages,
                         session.Context.DurableTools, session.Measurement, session.NativeContinuation,
@@ -4217,7 +4226,7 @@ internal sealed class RunWorker(
         string assistantContent,
         IReadOnlyList<HarnessOutputItem>? orderedOutput,
         string? continuationFingerprint,
-        string expectedSystemPrompt,
+        string expectedAgentSystemPrompt,
         Guid? pendingQuestionExecutionId,
         CancellationToken cancellationToken,
         ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
@@ -4227,11 +4236,6 @@ internal sealed class RunWorker(
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (continuationId is not null)
         {
-            var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, claim.ConversationId, cancellationToken);
-            var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, claim.OwnerUserId,
-                claim.ConversationId, claim.Id, cancellationToken);
-            var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, claim.OwnerUserId,
-                claim.ConversationId, claim.Id, cancellationToken);
             await using var command = new NpgsqlCommand("""
             SELECT scope.provider_continuation_id, a.system_prompt
             FROM runs r
@@ -4254,12 +4258,11 @@ internal sealed class RunWorker(
                 && !string.Equals(existingThreadId, continuationId, StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     "Provider continuation ID did not match the conversation's durable state.");
-            if (!string.Equals(
-                    HarnessTranscript.WithCompactionAwareness(
-                        CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions,
-                            multiUserChannel)),
-                    expectedSystemPrompt,
-                    StringComparison.Ordinal))
+            // The turn ran on the agent prompt it was given. Project-level overlay changes
+            // (upstream, language packs, project name) and the run-snapshotted MCP and
+            // multi-user blocks do not fail it; the next run's continuation fingerprint
+            // sees the new overlay and starts a fresh native thread.
+            if (!string.Equals(reader.GetString(1), expectedAgentSystemPrompt, StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     "Agent system prompt changed while the native provider turn was running.");
         }
@@ -4976,21 +4979,31 @@ internal sealed class RunWorker(
 
     // maximumContentBytes is the selected provider transport's conversation text
     // bound; native continuation keeps its 1 MiB history-injection bound.
-    private static async Task<RunContext> LoadContextAsync(
+    // The claimed run's execution scope, for the compacted-history payload floor.
+    private const string ActiveRunScopeSql = "(SELECT execution_scope_id FROM runs WHERE id=@run_id)";
+
+    // omitCompactedPayloads: CompactedHistoryPayload.OmitSql chose the omitting form (read by the
+    // claim or an earlier load's header) or a compaction was just adopted; then compacted-prefix
+    // payloads are omitted.
+    // Otherwise the statement is the original full load (also the tests' equivalence oracle).
+    internal static async Task<RunContext> LoadContextAsync(
         string connectionString,
         RunClaim claim,
         CancellationToken cancellationToken,
         bool completedGroupsOnly = false,
         int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes,
-        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
+        bool omitCompactedPayloads = false)
     {
+        var payloadOmit = omitCompactedPayloads;
+        var payloadScope = payloadOmit ? ActiveRunScopeSql : null;
         var sql = $"""
             SELECT a.id, a.system_prompt, scope.provider_continuation_id,
                    scope.provider_continuation_fingerprint,
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit, cc.completed_at, scope.id
+                   cc.context_usage_unit, cc.completed_at, scope.id, {CompactedHistoryPayload.OmitSql("scope.id")}
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -5008,10 +5021,12 @@ internal sealed class RunWorker(
               AND r.status = 'running';
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
-                   {AttachmentSql.MessageContent},
-                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
+                   {CompactedHistoryPayload.Column(payloadOmit, AttachmentSql.MessageContent)},
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent},
+                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM messages m
             INNER JOIN runs r ON r.conversation_id = m.conversation_id
+            {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true, keep: "m.run_id = @run_id")}
             WHERE r.id = @run_id
               AND r.owner_user_id = @owner_user_id
               AND r.status = 'running'
@@ -5023,14 +5038,19 @@ internal sealed class RunWorker(
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
-                   te.provider_tool_name, te.provider_arguments_json,
-                   te.provider_result_content, te.provider_pair_summary,
+                   te.provider_tool_name, {CompactedHistoryPayload.Column(payloadOmit, "te.provider_arguments_json")},
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_result_content")},
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_pair_summary")},
                    te.provider_turn_id,
                    te.assistant_message_id, te.requested_at, te.completed_at,
-                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note,
-                   {HarnessReasoningReplaySql.ToolContent("te")}, {HarnessReasoningReplaySql.ToolReference("te")}
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_received_tool_name")},
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_received_arguments_json")},
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_correction_note")},
+                   {HarnessReasoningReplaySql.ToolContent("te")},
+                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.ToolReference("te"))}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM tool_executions te
             INNER JOIN runs active_run ON active_run.conversation_id = te.conversation_id
+            {CompactedHistoryPayload.Join("te", payloadScope, isMessage: false, keep: "te.run_id = @run_id")}
             WHERE active_run.id = @run_id
               AND active_run.owner_user_id = @owner_user_id
               AND active_run.status = 'running'
@@ -5064,7 +5084,10 @@ internal sealed class RunWorker(
             claim.Id, cancellationToken);
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, null, claim.OwnerUserId, claim.ConversationId,
             claim.Id, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        // Omitting: one snapshot, so the payload floor comes from the compaction the header returns.
+        await using var snapshot = payloadOmit
+            ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken) : null;
+        await using var command = new NpgsqlCommand(sql, connection, snapshot);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
@@ -5077,7 +5100,8 @@ internal sealed class RunWorker(
         }
 
         var agentId = reader.GetGuid(0);
-        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(reader.GetString(1), claim.IsSubagent, codingOverlay, mcpInstructions,
+        var agentSystemPrompt = reader.GetString(1);
+        var systemPrompt = CodingOverlay.EffectiveSystemPrompt(agentSystemPrompt, claim.IsSubagent, codingOverlay, mcpInstructions,
             multiUserChannel);
         var providerContinuationId = reader.IsDBNull(2)
             ? null
@@ -5088,18 +5112,19 @@ internal sealed class RunWorker(
         var compaction = ActiveConversationCompaction.Read(reader, 4);
         var compactedAt = reader.IsDBNull(14) ? (DateTime?)null : reader.GetDateTime(14);
         var scopeId = reader.GetGuid(15);
+        var omitNext = reader.GetBoolean(16);
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            durableMessages.Add(HarnessDurableMessage.Read(reader));
+            durableMessages.Add(HarnessDurableMessage.Read(reader, payloadOmit ? 8 : null));
         }
 
         var durableTools = new List<HarnessDurableToolExecution>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            durableTools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
+            durableTools.Add(HarnessDurableToolExecution.Read(reader, compactedAt, payloadOmit ? 17 : null));
         }
 
         // Other windows are retired when this run records; the scope holds few rows.
@@ -5111,10 +5136,15 @@ internal sealed class RunWorker(
         {
             if (reader.GetString(0) == statusWindow) statusFrames.Add(RuntimeStatusFrames.Read(reader, 1));
         }
+        await reader.DisposeAsync();
+        if (snapshot is not null) await snapshot.CommitAsync(cancellationToken);
 
         var statusAnchor = durableMessages.SingleOrDefault(message =>
                 message.RunId == claim.Id && message.RunSequence == 0 && message.Role == "user")?.Id
             ?? throw new InvalidOperationException("Claimed run did not contain its durable user input.");
+        // The run's own rows are always loaded whole (CurrentRunMessages below).
+        if (durableMessages.Any(message => message.RunId == claim.Id && message.PayloadOmitted))
+            throw new InvalidOperationException("The claimed run's own input was loaded without its payload.");
         var replayHistory = HarnessReasoningReplay.Project(durableMessages, durableTools, replayPolicy);
         durableMessages = replayHistory.Messages.ToList();
         durableTools = replayHistory.Tools.ToList();
@@ -5134,7 +5164,8 @@ internal sealed class RunWorker(
             providerContinuationFingerprint,
             compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
             statusWindow, statusAnchor, statusFrames.Any(frame =>
-                frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames);
+                frame.AnchorMessageId == statusAnchor && frame.Kind == RuntimeFrameKind.Status), statusFrames,
+            agentSystemPrompt, omitNext);
     }
 
     // Root project instructions are decided once per run and context window, before
@@ -6268,7 +6299,10 @@ internal sealed class RunWorker(
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,
         string ProviderModel, string? ProviderReasoningEffort, TimeSpan ProviderRequestTimeout,
         string ProviderConfigurationJson = "{}", Guid AgentId = default,
-        bool Isolated = false, Guid? ParentConversationId = null, int? StepLimit = null)
+        bool Isolated = false, Guid? ParentConversationId = null, int? StepLimit = null,
+        // CompactedHistoryPayload.OmitSql for the run's scope at claim: the run's first context load
+        // omits compacted-prefix payloads. A form choice only; never a correctness input.
+        bool OmitCompactedPayloads = false)
     {
         // A subagent child's run: its parent conversation lists it (SubagentStore.ReadListAsync).
         internal bool IsSubagent => ParentConversationId is not null;
@@ -6340,7 +6374,7 @@ internal sealed class RunWorker(
         return selected.ToList();
     }
 
-    private sealed record RunContext(
+    internal sealed record RunContext(
         Guid AgentId,
         List<HarnessMessage> Messages,
         List<HarnessMessage> CurrentRunMessages,
@@ -6351,7 +6385,11 @@ internal sealed class RunWorker(
         IReadOnlyList<HarnessDurableToolExecution> DurableTools,
         ProviderReasoningReplayPolicy ReplayPolicy, Guid ScopeId,
         string StatusWindow, Guid StatusAnchor, bool StatusRecorded,
-        IReadOnlyList<RuntimeStatusFrame> Frames)
+        IReadOnlyList<RuntimeStatusFrame> Frames,
+        // The agent's own prompt (agents.system_prompt) the system instruction was built from.
+        string AgentSystemPrompt,
+        // CompactedHistoryPayload.OmitSql for this scope as of this load: the next load's form.
+        bool OmitCompactedPayloads = false)
     {
         internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
             new(StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
@@ -6495,7 +6533,7 @@ internal sealed class RunWorker(
         var outcome = maintenance is null
             ? new ConversationCompactionOutcome("failed", "Conversation compaction is unavailable.")
             : await maintenance.CompactAsync(claim.OwnerUserId, claim.ConversationId, claim.Id,
-                provider, call.ContextCompact!.Hint, cancellationToken);
+                provider, call.ContextCompact!.Hint, cancellationToken, session.Context.OmitCompactedPayloads);
         await PersistStructuredToolCompletedAsync(connectionString, claim, call.ExecutionId,
             ToolResultNote.Append(JsonSerializer.Serialize(outcome, ContextTools.JsonOptions), call.ContextCompact!.Note),
             outcome.Status == "failed" ? "execution_failed" : "succeeded",
@@ -6506,7 +6544,8 @@ internal sealed class RunWorker(
             session.PreviousNoOp = outcome with { Reason = outcome.Reason + " Already evaluated at this checkpoint; continue work before retrying." };
         session.Context = await LoadContextAsync(connectionString, claim, cancellationToken,
             replayPolicy: session.Context.ReplayPolicy,
-            maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes(session.NativeContinuation));
+            maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes(session.NativeContinuation),
+            omitCompactedPayloads: outcome.Status == "compacted" || session.Context.OmitCompactedPayloads);
         // Only an adopted compaction starts a new window; otherwise this run's
         // earlier requests already carried its input unchanged.
         if (outcome.Status == "compacted")

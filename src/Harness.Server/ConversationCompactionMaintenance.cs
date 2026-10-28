@@ -33,14 +33,17 @@ internal sealed class ConversationCompactionMaintenance(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
-    internal async Task TryMaintainConversationAsync(
+    // compacted: the caller's CompactedHistoryPayload.OmitSql choice for the scope.
+    // True when this maintenance adopted a new compaction.
+    internal async Task<bool> TryMaintainConversationAsync(
         Guid ownerUserId,
         Guid conversationId,
         Guid triggerRunId,
         ProviderConfig contextProvider,
-        CancellationToken cancellationToken)
-        => await MaintainAsync(ownerUserId, conversationId, triggerRunId,
-            contextProvider, null, false, cancellationToken);
+        CancellationToken cancellationToken,
+        bool compacted = false)
+        => (await MaintainAsync(ownerUserId, conversationId, triggerRunId,
+            contextProvider, null, false, cancellationToken, compacted: compacted)).Status == "compacted";
 
     internal bool IsUnderPressure(long usage, long maximum, int reserved = 0) =>
         usage >= (maximum / 100 * settings.TriggerPercentage
@@ -77,9 +80,9 @@ internal sealed class ConversationCompactionMaintenance(
     internal Task<ConversationCompactionOutcome> MaintainAtBoundaryAsync(
         Guid ownerUserId, Guid conversationId, Guid triggerRunId,
         ProviderConfig contextProvider, ContextRequestMeasurement measurement,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken, bool compacted = false) =>
         MaintainAsync(ownerUserId, conversationId, triggerRunId, contextProvider,
-            null, false, cancellationToken, measurement);
+            null, false, cancellationToken, measurement, compacted: compacted);
 
     internal Task<ConversationCompactionOutcome> CompactAsync(
         Guid ownerUserId,
@@ -87,9 +90,10 @@ internal sealed class ConversationCompactionMaintenance(
         Guid triggerRunId,
         ProviderConfig contextProvider,
         string? hint,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool compacted = false)
         => MaintainAsync(ownerUserId, conversationId, triggerRunId,
-            contextProvider, hint, true, cancellationToken);
+            contextProvider, hint, true, cancellationToken, compacted: compacted);
 
     // A user can compact an idle ordinary conversation after selecting a provider
     // with a smaller context window. There is deliberately no synthetic run: the
@@ -111,7 +115,8 @@ internal sealed class ConversationCompactionMaintenance(
         bool manual,
         CancellationToken cancellationToken,
         ContextRequestMeasurement? boundaryMeasurement = null,
-        bool requireFailureSettlement = false)
+        bool requireFailureSettlement = false,
+        bool compacted = false)
     {
         ArgumentNullException.ThrowIfNull(contextProvider);
         ProviderCompactionService.ValidateCompactionHint(hint);
@@ -139,7 +144,8 @@ internal sealed class ConversationCompactionMaintenance(
         }
         try
         {
-            var loaded = await LoadAsync(ownerUserId, conversationId, triggerRunId, cancellationToken, contextProvider: contextProvider);
+            var loaded = await LoadAsync(ownerUserId, conversationId, triggerRunId, cancellationToken, contextProvider: contextProvider,
+                omitCompactedPayloads: compacted);
             if (loaded is null) return new("deferred", triggerRunId.HasValue
                 ? "The conversation no longer has this active run."
                 : "The conversation no longer exists or has no ordinary execution scope.");
@@ -559,13 +565,16 @@ internal sealed class ConversationCompactionMaintenance(
         }
     }
 
-    private async Task<LoadedConversation?> LoadAsync(
+    // omitCompactedPayloads: the caller's CompactedHistoryPayload.OmitSql choice (or a compaction just
+    // adopted); then compacted-prefix payloads are omitted. Otherwise the original full load (the tests' equivalence oracle).
+    internal async Task<LoadedConversation?> LoadAsync(
         Guid ownerUserId,
         Guid conversationId,
         Guid? triggerRunId,
         CancellationToken cancellationToken,
         NpgsqlConnection? existingConnection = null,
-        NpgsqlTransaction? transaction = null, ProviderConfig? contextProvider = null)
+        NpgsqlTransaction? transaction = null, ProviderConfig? contextProvider = null,
+        bool omitCompactedPayloads = false)
     {
         var scopeSelection = triggerRunId.HasValue
             ? ExecutionScopes.ContextSelectionSql
@@ -620,20 +629,28 @@ internal sealed class ConversationCompactionMaintenance(
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
-                   {AttachmentSql.MessageContent},
-                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, AttachmentSql.MessageContent)},
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM messages m
+            {CompactedHistoryPayload.Join("m", omitCompactedPayloads ? scopeSelection : null, isMessage: true)}
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
               AND m.execution_scope_id={scopeSelection}
               AND {TranscriptVisibility.MessageSql("m")}
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
-                   provider_arguments_json, provider_result_content, provider_pair_summary,
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_arguments_json")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_result_content")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_pair_summary")},
                    provider_turn_id, assistant_message_id, requested_at, completed_at,
-                   provider_received_tool_name, provider_received_arguments_json, provider_correction_note,
-                   {HarnessReasoningReplaySql.ToolContent("tool_executions")}, {HarnessReasoningReplaySql.ToolReference("tool_executions")}
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_received_tool_name")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_received_arguments_json")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_correction_note")},
+                   {HarnessReasoningReplaySql.ToolContent("tool_executions")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.ToolReference("tool_executions"))}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM tool_executions
+            {CompactedHistoryPayload.Join("tool_executions", omitCompactedPayloads ? scopeSelection : null, isMessage: false)}
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={scopeSelection})
               AND {TranscriptVisibility.ToolSql("tool_executions")}
@@ -684,13 +701,13 @@ internal sealed class ConversationCompactionMaintenance(
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            messages.Add(HarnessDurableMessage.Read(reader));
+            messages.Add(HarnessDurableMessage.Read(reader, omitCompactedPayloads ? 8 : null));
 
         var tools = new List<HarnessDurableToolExecution>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
+            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt, omitCompactedPayloads ? 17 : null));
         }
         var replayHistory = HarnessReasoningReplay.Project(messages, tools, replayPolicy);
         messages = replayHistory.Messages.ToList();
@@ -962,7 +979,7 @@ internal sealed class ConversationCompactionMaintenance(
             if (await scopeFence.ExecuteScalarAsync(cancellationToken) is null) throw new CompactionContextChangedException();
         }
         var current = await LoadAsync(ownerUserId, conversationId, triggerRunId,
-            cancellationToken, connection, transaction, contextProvider);
+            cancellationToken, connection, transaction, contextProvider, omitCompactedPayloads: expectedParentId is not null);
         if (current is null || current.ActiveCompaction?.Id != expectedParentId)
             throw new InvalidOperationException("The active run or compaction changed before completion.");
         var projected = ConversationCompactionProjection.Apply(current.Messages, current.Tools, current.ActiveCompaction);
@@ -1125,7 +1142,7 @@ internal sealed class ConversationCompactionMaintenance(
         return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
     }
 
-    private sealed record LoadedConversation(
+    internal sealed record LoadedConversation(
         string SystemPrompt,
         ActiveConversationCompaction? ActiveCompaction,
         IReadOnlyList<HarnessDurableMessage> Messages,

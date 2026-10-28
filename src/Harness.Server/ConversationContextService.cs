@@ -130,13 +130,21 @@ internal sealed class ConversationContextService(
         bool UseSystem,
         IReadOnlyList<GoalGuidanceFrame> RetainedGoals);
 
-    private async Task<LoadedConversation?> LoadAsync(
+    // Compacted-prefix payloads are omitted when CompactedHistoryPayload.OmitSql says so for the
+    // scope (read with the scope, no extra round trip); otherwise the statement is the original full load.
+    // omitCompactedPayloads=false forces the full load (the tests' equivalence oracle), true the
+    // omitting form (which omits nothing without an active compaction).
+    internal async Task<LoadedConversation?> LoadAsync(
         Guid conversationId,
         Guid ownerUserId,
         CancellationToken cancellationToken,
-        Guid? resumeRunId)
+        Guid? resumeRunId,
+        bool? omitCompactedPayloads = null)
     {
-        var sql = $"""
+        string Sql(bool payloadOmit)
+        {
+        var payloadScope = payloadOmit ? "@scope_id" : null;
+        return $"""
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
                    p.configuration::text,
@@ -174,10 +182,12 @@ internal sealed class ConversationContextService(
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
-                   {AttachmentSql.MessageContent},
-                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
+                   {CompactedHistoryPayload.Column(payloadOmit, AttachmentSql.MessageContent)},
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent},
+                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
+            {CompactedHistoryPayload.Join("m", payloadScope, isMessage: true)}
             WHERE m.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
               AND m.execution_scope_id=@scope_id
@@ -185,12 +195,17 @@ internal sealed class ConversationContextService(
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
-                   te.provider_tool_name, te.provider_arguments_json,
-                   te.provider_result_content, te.provider_pair_summary,
+                   te.provider_tool_name, {CompactedHistoryPayload.Column(payloadOmit, "te.provider_arguments_json")},
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_result_content")},
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_pair_summary")},
                    te.provider_turn_id, te.assistant_message_id, te.requested_at, te.completed_at,
-                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note, {HarnessReasoningReplaySql.ToolContent("te")}, {HarnessReasoningReplaySql.ToolReference("te")}
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_received_tool_name")},
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_received_arguments_json")},
+                   {CompactedHistoryPayload.Column(payloadOmit, "te.provider_correction_note")}, {HarnessReasoningReplaySql.ToolContent("te")},
+                   {CompactedHistoryPayload.Column(payloadOmit, HarnessReasoningReplaySql.ToolReference("te"))}{CompactedHistoryPayload.FlagColumn(payloadOmit)}
             FROM tool_executions te
             INNER JOIN conversations c ON c.id = te.conversation_id
+            {CompactedHistoryPayload.Join("te", payloadScope, isMessage: false)}
             WHERE te.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
               AND EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=te.run_id
@@ -203,24 +218,35 @@ internal sealed class ConversationContextService(
               AND te.provider_turn_id IS NOT NULL
             ORDER BY te.requested_at, te.id;
             """;
+        }
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
         // Resolve once: separate result sets must not switch occurrences if a
         // run starts or finishes while the context estimate is being loaded.
-        await using var selectScope = new NpgsqlCommand($"SELECT {ExecutionScopes.ContextSelectionSql}", connection, transaction);
-        selectScope.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)resumeRunId ?? DBNull.Value);
-        selectScope.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        selectScope.Parameters.AddWithValue("conversation_id", conversationId);
-        if (await selectScope.ExecuteScalarAsync(cancellationToken) is not Guid scopeId)
-            return null;
+        Guid scopeId;
+        bool omitForScope;
+        await using (var selectScope = new NpgsqlCommand($"""
+            SELECT selected.id, {CompactedHistoryPayload.OmitSql("selected.id")}
+            FROM (SELECT {ExecutionScopes.ContextSelectionSql} AS id OFFSET 0) selected
+            """, connection, transaction))
+        {
+            selectScope.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)resumeRunId ?? DBNull.Value);
+            selectScope.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            selectScope.Parameters.AddWithValue("conversation_id", conversationId);
+            await using var scopeReader = await selectScope.ExecuteReaderAsync(cancellationToken);
+            if (!await scopeReader.ReadAsync(cancellationToken) || scopeReader.IsDBNull(0)) return null;
+            scopeId = scopeReader.GetGuid(0);
+            omitForScope = scopeReader.GetBoolean(1);
+        }
+        var payloadOmit = omitCompactedPayloads ?? omitForScope;
         var codingOverlay = await CodingOverlay.LoadAsync(connection, transaction, conversationId, cancellationToken);
         var mcpInstructions = await McpRunCatalog.LoadInstructionsAsync(connection, transaction, ownerUserId, conversationId,
             resumeRunId, cancellationToken);
         var multiUserChannel = await MultiUserChannel.LoadAsync(connection, transaction, ownerUserId, conversationId,
             resumeRunId, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        await using var command = new NpgsqlCommand(Sql(payloadOmit), connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -252,14 +278,14 @@ internal sealed class ConversationContextService(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            messages.Add(HarnessDurableMessage.Read(reader));
+            messages.Add(HarnessDurableMessage.Read(reader, payloadOmit ? 8 : null));
         }
 
         var tools = new List<HarnessDurableToolExecution>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
+            tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt, payloadOmit ? 17 : null));
         }
 
         await reader.DisposeAsync();
@@ -284,7 +310,7 @@ internal sealed class ConversationContextService(
             goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills, replayPolicy, statusFrames);
     }
 
-    private sealed record LoadedConversation(
+    internal sealed record LoadedConversation(
         string SystemPrompt,
         ProviderConfig Provider,
         ActiveConversationCompaction? Compaction,
