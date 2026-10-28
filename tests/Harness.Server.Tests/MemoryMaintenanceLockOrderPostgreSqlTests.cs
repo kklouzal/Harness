@@ -145,6 +145,88 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         }
     }
 
+    // Agent deletion locks the agent (FOR UPDATE), then its cascades delete the agent's Wiki pages and
+    // maintenance runs. Consolidation holds its run row and then locks the pages it reviews. The cascade
+    // order follows FK OIDs, so the pages-first order is exercised explicitly after the agent lock.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ConsolidationAndConcurrentAgentDeletionDoNotDeadlock(bool pagesFirst)
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"maintenance-consolidate-delete-{Guid.NewGuid():N}", "Consolidate Delete"));
+        var agent = Guid.NewGuid();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        try
+        {
+            await using var monitor = new NpgsqlConnection(connectionString);
+            await monitor.OpenAsync(deadline.Token);
+            await using (var seed = new NpgsqlCommand(
+                "INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'consolidated', '')", monitor))
+            {
+                seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
+                await seed.ExecuteNonQueryAsync(deadline.Token);
+            }
+            var page = await new MemoryWikiStore(connectionString).UpsertAsync(owner.Id, agent, "facts/editor", "Editor", "Prefers tabs.");
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO memory_maintenance_runs (id, owner_user_id, agent_id, kind, cutoff_at, target_revision,
+                    target_page_count, provider_call_limit, available_at, created_at, updated_at)
+                VALUES (gen_random_uuid(), @owner, @agent, 'consolidate', clock_timestamp(), @revision, 1, 6,
+                    '-infinity', clock_timestamp() - interval '30 days', clock_timestamp() - interval '30 days');
+                """, monitor))
+            {
+                seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("revision", page.Revision);
+                await seed.ExecuteNonQueryAsync(deadline.Token);
+            }
+            var application = $"maintenance-consolidate-{Guid.NewGuid():N}";
+            var store = new MemoryMaintenanceStore(new NpgsqlConnectionStringBuilder(connectionString)
+                { ApplicationName = application }.ConnectionString);
+            MemoryMaintenanceStore.MaintenanceRun run;
+            while ((run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync())).AgentId != agent)
+                Assert.True(await store.CompleteAsync(run));
+
+            // Barrier: the agent's Wiki editorial lock stops the review after its lease lock and before
+            // it locks the reviewed page.
+            await using var barrier = new NpgsqlConnection(connectionString);
+            await barrier.OpenAsync(deadline.Token);
+            await using var barrierTransaction = await barrier.BeginTransactionAsync(deadline.Token);
+            await MemoryWikiEditorial.AcquireAsync(barrier, barrierTransaction, owner.Id, agent, deadline.Token);
+            var review = store.ApplyConsolidationReviewAsync(run, [page], [], [page.Id], 0, providerCallRegistered: true,
+                deadline.Token);
+            await WaitForLockWaitAsync(monitor, application, barrier.ProcessID, deadline.Token);
+
+            var deleteApplication = $"maintenance-agent-delete-{Guid.NewGuid():N}";
+            await using var deleter = new NpgsqlConnection(new NpgsqlConnectionStringBuilder(connectionString)
+                { ApplicationName = deleteApplication }.ConnectionString);
+            await deleter.OpenAsync(deadline.Token);
+            await using var deleteTransaction = await deleter.BeginTransactionAsync(deadline.Token);
+            var deletion = Task.Run(async () =>
+            {
+                // As the agent deletion endpoint does: lock the agent, then delete it.
+                await using var delete = new NpgsqlCommand(
+                    "SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner FOR UPDATE;"
+                    + (pagesFirst ? "DELETE FROM agent_memory_wiki_pages WHERE agent_id=@agent AND owner_user_id=@owner;" : "")
+                    + "DELETE FROM agents WHERE id=@agent AND owner_user_id=@owner;", deleter, deleteTransaction);
+                delete.Parameters.AddWithValue("agent", agent); delete.Parameters.AddWithValue("owner", owner.Id);
+                await delete.ExecuteNonQueryAsync(deadline.Token);
+            }, deadline.Token);
+            await WaitForLockWaitAsync(monitor, deleteApplication, null, deadline.Token);
+            await barrierTransaction.RollbackAsync(deadline.Token);
+
+            // Neither side may become a deadlock victim (40P01).
+            await review;
+            await deletion;
+            await deleteTransaction.CommitAsync(deadline.Token);
+            Assert.Equal(0L, await CountAsync(monitor, "SELECT count(*) FROM agents WHERE id=@id", agent));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     private static async Task<(MemoryMaintenanceStore.MaintenanceRun Run, string Application,
         MemoryMaintenanceStore Store)> ClaimConversationDreamAsync(
         string connectionString, Guid conversationId)
