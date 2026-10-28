@@ -291,7 +291,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
     }
 
     private sealed record Run(int ExitCode, byte[] Output, bool OutputComplete, byte[]? Errors, bool ErrorsComplete, string StderrTail, bool TimedOut,
-        string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes);
+        string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes, string? CleanupFailure);
 
     private async Task<Run> ExecuteAsync(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check,
         IReadOnlyList<string> argv, string scratch, TimeSpan timeout, CancellationToken cancellationToken)
@@ -326,6 +326,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         long? peak = null;
         long? cpu = null;
         string? killed = null;
+        string? cleanup = null;
         var timedOut = false;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
@@ -342,7 +343,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                     if (resident > Options.MaximumProjectCheckResidentBytes)
                     {
                         killed = $"{check.Name} used {resident >> 20} MiB, above the {Options.MaximumProjectCheckResidentBytes >> 20} MiB project-check memory bound, and was stopped.";
-                        await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+                        cleanup = await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
                         break;
                     }
                 }
@@ -353,11 +354,12 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             timedOut = true;
-            await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+            cleanup = await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
         }
-        catch
+        catch (Exception failure)
         {
-            await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+            if (await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher) is { } unconfirmed)
+                throw LanguageProcess.WithCleanupFailure(failure, unconfirmed);
             throw;
         }
         try { await drains.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None); }
@@ -365,7 +367,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         stopwatch.Stop();
         return new Run(timedOut || killed is not null ? -1 : process.ExitCode, stdout.ToArray(), !stdout.Overflowed,
             parseErrors ? stderr.ToArray() : null, !stderr.Overflowed, stderr.Tail,
-            timedOut, killed, stopwatch.ElapsedMilliseconds, cpu, peak);
+            timedOut, killed, stopwatch.ElapsedMilliseconds, cpu, peak, cleanup);
     }
 
     private ProjectCheckResult Interpret(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check, Run run,
@@ -389,13 +391,19 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             {
                 Status = Timeout,
                 Message = $"{check.Name} exceeded its time limit and was stopped"
-                          + (partial.Items.Count > 0 ? $"; {partial.Items.Count} findings printed before the stop are listed." : "."),
+                          + (partial.Items.Count > 0 ? $"; {partial.Items.Count} findings printed before the stop are listed." : ".")
+                          + (run.CleanupFailure is null ? "" : $" The stop is unconfirmed: {run.CleanupFailure}."),
                 Totals = ProjectCheckTotals.Of(partial.Items),
                 Items = Ordered(partial.Items).Take(Options.MaximumProjectCheckItems).ToArray(),
                 Truncated = true
             };
         }
-        if (run.Killed is not null) return baseline with { Status = Failed, Message = run.Killed };
+        if (run.Killed is not null)
+            return baseline with
+            {
+                Status = Failed,
+                Message = run.CleanupFailure is null ? run.Killed : $"{run.Killed} The stop is unconfirmed: {run.CleanupFailure}."
+            };
         var parsed = LanguagePackCheckOutputs.Parse(check.Output, run.Output, run.OutputComplete, root.Worktree, check.Id,
             run.Errors, run.ErrorsComplete);
         var complete = run.OutputComplete && run.ErrorsComplete;
