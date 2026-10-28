@@ -112,24 +112,29 @@ internal sealed class WebSearchService
                     if (rates.Count >= 64) rates.Remove(rates.MinBy(item => item.Value.LastUsed).Key);
                     rates[credential] = rate = new();
                 }
-                rate.LastUsed = clock.GetUtcNow();
+                rate.LastUsed = clock.GetTimestamp();
             }
-            var now = clock.GetUtcNow();
-            var notBefore = rate.BlockedUntil is { } blocked && blocked > rate.Next ? blocked : rate.Next;
-            var wait = notBefore - now;
+            // Spacing and reset windows are monotonic deadlines (a wall-clock step must neither
+            // extend nor shorten them); wall time only renders the displayed retry_at.
+            var now = clock.GetTimestamp();
+            var notBefore = Math.Max(rate.BlockedUntil ?? long.MinValue, rate.Next);
+            var wait = notBefore <= now ? TimeSpan.Zero
+                : notBefore == long.MaxValue ? TimeSpan.MaxValue : clock.GetElapsedTime(now, notBefore);
             if (wait > TimeSpan.FromSeconds(2))
-                throw new WebSearchException("rate_limited", "The Brave credential is in a reported rate/quota reset window. Respect retry_at rather than repeating the search.", notBefore);
+                throw new WebSearchException("rate_limited", "The Brave credential is in a reported rate/quota reset window. Respect retry_at rather than repeating the search.",
+                    BraveSearchClient.RetryAt(clock.GetUtcNow(), wait));
             if (wait > TimeSpan.Zero) await Task.Delay(wait, clock, ct);
             await RequireCurrent(owner, config.Revision, ct);
             ct.ThrowIfCancellationRequested();
             admitted = true;
-            rate.Next = clock.GetUtcNow().AddSeconds(rate.IntervalSeconds);
+            rate.Next = Deadline(clock.GetTimestamp(), TimeSpan.FromSeconds(rate.IntervalSeconds));
             var result = await client.SearchAsync(config, args, clock, observation =>
             {
-                rate.BlockedUntil = observation.BlockedUntil;
+                var received = clock.GetTimestamp();
+                rate.BlockedUntil = observation.BlockedFor is { } blocked ? Deadline(received, blocked) : null;
                 rate.IntervalSeconds = observation.MinimumIntervalSeconds;
                 // Gate remains held; other agents cannot burst through this window.
-                rate.Next = clock.GetUtcNow().AddSeconds(observation.MinimumIntervalSeconds);
+                rate.Next = Deadline(received, TimeSpan.FromSeconds(observation.MinimumIntervalSeconds));
             }, ct);
             ct.ThrowIfCancellationRequested();
             var text = BraveSearchResults.Serialize(result);
@@ -230,12 +235,15 @@ internal sealed class WebSearchService
             language = args.Language ?? config.Preferences.Language,
             config.Preferences.SafeSearch
         })));
+    // A monotonic deadline from timestamp; a delay beyond a year (TimeSpan.MaxValue) never ends.
+    private long Deadline(long timestamp, TimeSpan delay) => delay > TimeSpan.FromDays(366)
+        ? long.MaxValue : timestamp + (long)(delay.TotalSeconds * clock.TimestampFrequency);
     private WebSearchResult? CachedResult(string key)
     {
         lock (sync)
         {
             if (!cache.TryGetValue(key, out var item)) return null;
-            if (clock.GetUtcNow() - item.StoredAt >= CacheLifetime) { RemoveCache(key); return null; }
+            if (clock.GetElapsedTime(item.StoredAt) >= CacheLifetime) { RemoveCache(key); return null; }
             return item.Result;
         }
     }
@@ -245,21 +253,23 @@ internal sealed class WebSearchService
         if (bytes > WebSearchTool.MaximumResultBytes) return;
         lock (sync)
         {
-            foreach (var expired in cache.Where(item => clock.GetUtcNow() - item.Value.StoredAt >= CacheLifetime).Select(item => item.Key).ToArray()) RemoveCache(expired);
+            foreach (var expired in cache.Where(item => clock.GetElapsedTime(item.Value.StoredAt) >= CacheLifetime).Select(item => item.Key).ToArray()) RemoveCache(expired);
             RemoveCache(key);
             while (cache.Count >= MaximumCacheEntries || cacheBytes + bytes > MaximumCacheBytes)
                 RemoveCache(cache.MinBy(item => item.Value.StoredAt).Key);
-            cache[key] = new(owner, clock.GetUtcNow(), result, bytes); cacheBytes += bytes;
+            cache[key] = new(owner, clock.GetTimestamp(), result, bytes); cacheBytes += bytes;
         }
     }
     private void RemoveCache(string key) { if (cache.Remove(key, out var old)) cacheBytes -= old.Bytes; }
-    private sealed record Cached(Guid Owner, DateTimeOffset StoredAt, WebSearchResult Result, int Bytes);
+    // StoredAt is a monotonic timestamp (clock.GetTimestamp), so expiry ignores wall-clock steps.
+    private sealed record Cached(Guid Owner, long StoredAt, WebSearchResult Result, int Bytes);
     private sealed record Observed(Guid Revision, WebSearchAvailability Status);
+    // Monotonic timestamps (clock.GetTimestamp); long.MaxValue is an indefinite block.
     private sealed class Rate
     {
-        internal DateTimeOffset Next;
-        internal DateTimeOffset? BlockedUntil;
-        internal DateTimeOffset LastUsed;
+        internal long Next = long.MinValue;
+        internal long? BlockedUntil;
+        internal long LastUsed;
         internal double IntervalSeconds = 1;
     }
 }
