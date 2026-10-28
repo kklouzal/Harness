@@ -1358,6 +1358,27 @@ try {
       await inspector.getByText(/No terminal is open/).waitFor()
       assert.deepEqual(state.bodies.filter(item => item.method === 'DELETE').map(item => item.path), [`/api/conversations/${c1}/terminals/${planTerminal.id}`])
     })
+    await check('terminal tabs: one Tab stop on the shown terminal; arrows, Home and End move between terminals and show each one', async () => {
+      for (const n of [1, 2]) {
+        await inspector.getByRole('button', { name: 'New terminal' }).click()
+        await inspector.getByRole('tab', { name: new RegExp(`Terminal ${n}`) }).waitFor()
+      }
+      await emitState(c1, agentA)
+      const tabs = inspector.getByRole('tablist', { name: 'Terminals' }).getByRole('tab')
+      const states = () => tabs.evaluateAll(items => items.map(item => [item.textContent.slice(0, 10), item.tabIndex, item.getAttribute('aria-selected')]))
+      assert.deepEqual(await states(), [['Terminal 1', -1, 'false'], ['Terminal 2', 0, 'true']])
+      const shownPanel = async () => (await inspector.locator('.coding-terminal-pane').getByRole('tabpanel').evaluateAll(items => items.map(item => item.getAttribute('aria-labelledby'))
+        .map(id => document.getElementById(id)?.textContent?.slice(0, 10))))
+      assert.deepEqual(await shownPanel(), ['Terminal 2'], 'only the shown terminal’s panel is exposed, named by its tab')
+      await inspector.getByRole('tab', { name: /Terminal 2/ }).focus()
+      for (const [key, expected] of [['ArrowLeft', 'Terminal 1'], ['ArrowLeft', 'Terminal 2'], ['Home', 'Terminal 1'], ['End', 'Terminal 2'], ['ArrowRight', 'Terminal 1']]) {
+        await page.keyboard.press(key)
+        assert.equal(await page.evaluate(() => document.activeElement?.textContent?.slice(0, 10)), expected, `${key} focuses ${expected}`)
+        assert.deepEqual((await states()).map(([name, , selected]) => [name, selected]),
+          [['Terminal 1', String(expected === 'Terminal 1')], ['Terminal 2', String(expected === 'Terminal 2')]])
+        assert.deepEqual(await shownPanel(), [expected])
+      }
+    })
     await check('terminals: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
