@@ -2504,10 +2504,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             await worker.ProcessAsync(excessiveReceipt, CancellationToken.None);
             // Files over the per-file limit no longer fail the message (docs/channels.md): each is
             // skipped by name, nothing is staged, no refusal reply is sent, and the message goes on
-            // to admission (here it may wait behind this conversation's earlier queued turn).
-            Assert.Contains(await ScalarAsync<string>(connectionString,
-                "SELECT status FROM channel_inbound_events WHERE id=@id", excessiveReceipt.Id),
-                new[] { "admitted", "received" });
+            // to admission: here it waits, still received, behind this conversation's earlier queued turn.
+            Assert.Equal("received", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", excessiveReceipt.Id));
             Assert.Equal(0, await ScalarAsync<int>(connectionString,
                 "SELECT count(*)::integer FROM message_attachments WHERE source_channel_event_id=@id",
                 excessiveReceipt.Id));

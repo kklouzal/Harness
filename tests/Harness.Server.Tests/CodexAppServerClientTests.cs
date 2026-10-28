@@ -254,6 +254,10 @@ public sealed partial class CodexAppServerClientTests
         Assert.True(factory.Process.KillCalled);
         Assert.True(connection.IsTerminal);
         Assert.Equal(0, connection.DroppedObserverMessageCount);
+        // The connection's failure names the cause, as the former queue-overflow failure did.
+        var failure = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            connection.RequestAsync<JsonElement>("after-overflow", timeout: TimeSpan.FromSeconds(5)));
+        Assert.Contains("unowned requests faster than they could be refused", failure.Message, StringComparison.Ordinal);
     }
 
     [Fact]
