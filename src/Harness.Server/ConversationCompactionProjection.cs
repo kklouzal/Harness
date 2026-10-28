@@ -276,17 +276,17 @@ internal static class CompactedHistoryPayload
     // holding the floor and the scope's runs whose user message precedes it (a JSON object keyed
     // by run ID; one user message per run), then the per-row `payload.omitted` flag. keep is a
     // predicate that never omits (e.g. the active run's own rows); messages need isMessage for
-    // their run-less bound. A null scope omits nothing: the loader's full load, kept as the
-    // tests' equivalence oracle.
+    // their run-less bound. A null scope adds nothing: the loader's original statement, used
+    // whenever no active compaction is known and kept as the tests' equivalence oracle.
     // Both are uncorrelated scalar subqueries (InitPlans), so they are computed once per statement
     // whatever the join order: planned on stale statistics (a restored or bulk-loaded table), a
     // floor relation, a join or a per-row subplan was re-executed per row (seconds on a long
     // history), and a per-row subplan's cost crossed the JIT threshold (~0.5 s of compilation). A
     // run row is a key lookup (binary search) in the object. OFFSET 0 keeps the floor row and the
     // flag from being copied into every payload column.
-    internal static string Join(string rowAlias, string? scope, bool isMessage, string? keep = null) => $"""
-        CROSS JOIN (SELECT {(scope is null ? "NULL::timestamptz" : $"(SELECT {Floor(scope)})")} AS at,
-            {PrefixRuns(scope)} AS runs OFFSET 0) payload_floor
+    internal static string Join(string rowAlias, string? scope, bool isMessage, string? keep = null) => scope is null ? "" : $"""
+        CROSS JOIN (WITH payload_bound AS MATERIALIZED (SELECT {Floor(scope!)} AS at)
+            SELECT (SELECT at FROM payload_bound) AS at, {PrefixRuns(scope!)} AS runs OFFSET 0) payload_floor
         CROSS JOIN LATERAL (SELECT CASE
             WHEN payload_floor.at IS NULL{(keep is null ? "" : $" OR ({keep})")} THEN FALSE
             {(isMessage ? $"WHEN {rowAlias}.run_id IS NULL THEN {rowAlias}.created_at < payload_floor.at" : "")}
@@ -297,19 +297,22 @@ internal static class CompactedHistoryPayload
     private static string Floor(string scope) => $"harness_compacted_payload_floor({scope})";
 
     // The scope's runs whose user message precedes the floor, as {"run id": true}; none without a
-    // scope or a floor. OFFSET 0: pulled up, the floor function ran once per scanned message.
-    private static string PrefixRuns(string? scope) => scope is null
-        ? "NULL::jsonb"
-        : $"""
-          (SELECT CASE WHEN payload_bound.at IS NULL THEN NULL ELSE (
-               SELECT jsonb_object_agg(payload_anchor.run_id::text, TRUE) FROM messages payload_anchor
-               WHERE payload_anchor.execution_scope_id={scope} AND payload_anchor.role='user'
-                 AND payload_anchor.run_id IS NOT NULL AND payload_anchor.created_at < payload_bound.at) END
-           FROM (SELECT {Floor(scope)} AS at OFFSET 0) payload_bound)
-          """;
+    // floor. The floor is one materialized CTE (the function runs once per statement), read by two
+    // uncorrelated scalar subqueries (InitPlans), so a rescanned floor relation only re-reads their
+    // results; as a plain expression the floor function ran once per scanned message.
+    private static string PrefixRuns(string scope) => $"""
+        (SELECT CASE WHEN payload_bound.at IS NULL THEN NULL ELSE (
+             SELECT jsonb_object_agg(payload_anchor.run_id::text, TRUE) FROM messages payload_anchor
+             WHERE payload_anchor.execution_scope_id={scope} AND payload_anchor.role='user'
+               AND payload_anchor.run_id IS NOT NULL AND payload_anchor.created_at < payload_bound.at) END
+         FROM payload_bound)
+        """;
 
-    // A payload column, NULL for an omitted row (CASE evaluates the column only when kept).
-    internal static string Column(string expression) => $"CASE WHEN payload.omitted THEN NULL ELSE {expression} END";
+    // A payload column, NULL for an omitted row (CASE evaluates the column only when kept). Without
+    // omission every helper returns the loader's original statement text unchanged.
+    internal static string Column(bool omit, string expression) =>
+        omit ? $"CASE WHEN payload.omitted THEN NULL ELSE {expression} END" : expression;
 
-    internal const string Flag = "payload.omitted";
+    // The trailing flag column (with its comma); read at the reader's omittedColumn.
+    internal static string FlagColumn(bool omit) => omit ? ", payload.omitted" : "";
 }

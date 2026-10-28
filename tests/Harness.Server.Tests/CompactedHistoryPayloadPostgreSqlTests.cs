@@ -167,6 +167,18 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         });
     }
 
+    // Without a known active compaction the loaders send their original statement: the omission
+    // helpers add no text at all.
+    [Fact]
+    public void CompactedPayloadHelpersAddNothingWithoutOmission()
+    {
+        Assert.Equal("m.content", CompactedHistoryPayload.Column(false, "m.content"));
+        Assert.Equal("", CompactedHistoryPayload.FlagColumn(false));
+        Assert.Equal("", CompactedHistoryPayload.Join("m", null, isMessage: true, keep: "m.run_id = @run_id"));
+        Assert.StartsWith("CASE WHEN payload.omitted", CompactedHistoryPayload.Column(true, "m.content"), StringComparison.Ordinal);
+        Assert.Equal(", payload.omitted", CompactedHistoryPayload.FlagColumn(true));
+    }
+
     // Apply never returns a row loaded without its payload.
     [Fact]
     public void CompactionProjectionRejectsARetainedOmittedRow()
@@ -389,7 +401,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.DoesNotContain(loaded.Messages, message => message.PayloadOmitted && retained.Contains(message.Id));
 
             var fullPairs = (await toolPairs.LoadAsync(owner, conversation, provider, Token, activeRun, omitCompactedPayloads: false))!;
-            var pairs = (await toolPairs.LoadAsync(owner, conversation, provider, Token, activeRun))!;
+            var pairs = (await toolPairs.LoadAsync(owner, conversation, provider, Token, activeRun, omitCompactedPayloads: true))!;
             Assert.Equal(fullPairs.SystemPrompt, pairs.SystemPrompt);
             Assert.Equal(fullPairs.Messages, pairs.Messages);
             Assert.Equal(fullPairs.Tools, pairs.Tools);
@@ -397,7 +409,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var fullRun = await RunWorker.LoadContextAsync(connectionString, Claim(), Token,
                 replayPolicy: ProviderReasoningReplayPolicy.Preserve, omitCompactedPayloads: false);
             var run = await RunWorker.LoadContextAsync(connectionString, Claim(), Token,
-                replayPolicy: ProviderReasoningReplayPolicy.Preserve);
+                replayPolicy: ProviderReasoningReplayPolicy.Preserve, omitCompactedPayloads: true);
             Assert.Equal(fullRun.DurableMessages, run.DurableMessages);
             Assert.Equal(fullRun.DurableTools, run.DurableTools);
             Assert.Equal(fullRun.Messages.Select(Describe), run.Messages.Select(Describe));
@@ -421,9 +433,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 return ConversationCompactionProjection.Apply(loaded.Messages, loaded.Tools, loaded.ActiveCompaction);
             });
             await Same(() => toolPairs.LoadAsync(owner, conversation, provider, Token, activeRun, omitCompactedPayloads: false),
-                () => toolPairs.LoadAsync(owner, conversation, provider, Token, activeRun));
+                () => toolPairs.LoadAsync(owner, conversation, provider, Token, activeRun, omitCompactedPayloads: true));
             await Same(() => RunWorker.LoadContextAsync(connectionString, Claim(), Token, omitCompactedPayloads: false),
-                () => RunWorker.LoadContextAsync(connectionString, Claim(), Token));
+                () => RunWorker.LoadContextAsync(connectionString, Claim(), Token, omitCompactedPayloads: true));
 
             static async Task Same<T>(Func<Task<T>> full, Func<Task<T>> optimized)
             {

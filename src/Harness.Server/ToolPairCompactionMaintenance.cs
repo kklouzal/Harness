@@ -30,7 +30,8 @@ internal sealed class ToolPairCompactionMaintenance(
         ProviderConfig contextProvider,
         DateTime asOf,
         CancellationToken cancellationToken,
-        Guid? triggerRunId = null)
+        Guid? triggerRunId = null,
+        bool compacted = false)
     {
         if (asOf.Kind != DateTimeKind.Utc)
             throw new ArgumentException("The maintenance timestamp must be UTC.", nameof(asOf));
@@ -50,7 +51,7 @@ internal sealed class ToolPairCompactionMaintenance(
             await RetireExpiredRawPayloadsAsync(
                 _connectionString, ownerUserId, conversationId, asOf, cancellationToken);
             var loaded = await LoadAsync(
-                ownerUserId, conversationId, contextProvider, cancellationToken, triggerRunId);
+                ownerUserId, conversationId, contextProvider, cancellationToken, triggerRunId, compacted);
             if (loaded is null) return;
             scopeId = loaded.ScopeId;
             previousFailure = await ConversationMaintenanceFailures.ReadVersionAsync(
@@ -320,12 +321,13 @@ internal sealed class ToolPairCompactionMaintenance(
         ProviderConfig contextProvider,
         DateTime asOf,
         CancellationToken cancellationToken,
-        Guid? triggerRunId = null)
+        Guid? triggerRunId = null,
+        bool compacted = false)
     {
         try
         {
             await MaintainConversationAsync(
-                ownerUserId, conversationId, contextProvider, asOf, cancellationToken, triggerRunId);
+                ownerUserId, conversationId, contextProvider, asOf, cancellationToken, triggerRunId, compacted);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -341,14 +343,15 @@ internal sealed class ToolPairCompactionMaintenance(
         }
     }
 
-    // omitCompactedPayloads=false is the full load, the tests' equivalence oracle.
+    // omitCompactedPayloads: the caller knows the scope has an active compaction; then compacted-
+    // prefix payloads are omitted. Otherwise the original full load (the tests' equivalence oracle).
     internal async Task<LoadedConversation?> LoadAsync(
         Guid ownerUserId,
         Guid conversationId,
         ProviderConfig contextProvider,
         CancellationToken cancellationToken,
         Guid? triggerRunId,
-        bool omitCompactedPayloads = true)
+        bool omitCompactedPayloads = false)
     {
         var replayPolicy = ProviderReasoningReplayPolicy.Unknown;
         if (!providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation)
@@ -397,9 +400,9 @@ internal sealed class ToolPairCompactionMaintenance(
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
-                   {CompactedHistoryPayload.Column(AttachmentSql.MessageContent)},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, AttachmentSql.MessageContent)},
                    m.created_at, {HarnessReasoningReplaySql.MessageContent},
-                   {CompactedHistoryPayload.Column(HarnessReasoningReplaySql.MessageReference)}, {CompactedHistoryPayload.Flag}
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.MessageReference)}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM messages m
             {CompactedHistoryPayload.Join("m", omitCompactedPayloads ? ExecutionScopes.ContextSelectionSql : null, isMessage: true)}
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
@@ -408,15 +411,15 @@ internal sealed class ToolPairCompactionMaintenance(
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
-                   {CompactedHistoryPayload.Column("provider_arguments_json")},
-                   {CompactedHistoryPayload.Column("provider_result_content")},
-                   {CompactedHistoryPayload.Column("provider_pair_summary")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_arguments_json")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_result_content")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_pair_summary")},
                    provider_turn_id, assistant_message_id, requested_at, status,
-                   raw_payload_retired_at, {CompactedHistoryPayload.Column("provider_received_tool_name")},
-                   {CompactedHistoryPayload.Column("provider_received_arguments_json")},
-                   {CompactedHistoryPayload.Column("provider_correction_note")},
+                   raw_payload_retired_at, {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_received_tool_name")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_received_arguments_json")},
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, "provider_correction_note")},
                    {HarnessReasoningReplaySql.ToolContent("tool_executions")},
-                   {CompactedHistoryPayload.Column(HarnessReasoningReplaySql.ToolReference("tool_executions"))}, {CompactedHistoryPayload.Flag}
+                   {CompactedHistoryPayload.Column(omitCompactedPayloads, HarnessReasoningReplaySql.ToolReference("tool_executions"))}{CompactedHistoryPayload.FlagColumn(omitCompactedPayloads)}
             FROM tool_executions
             {CompactedHistoryPayload.Join("tool_executions", omitCompactedPayloads ? ExecutionScopes.ContextSelectionSql : null, isMessage: false,
                 keep: "tool_executions.status IN ('pending', 'running')")}
@@ -468,7 +471,7 @@ internal sealed class ToolPairCompactionMaintenance(
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            var omitted = reader.GetBoolean(8);
+            var omitted = omitCompactedPayloads && reader.GetBoolean(8);
             messages.Add(new LoadedMessage(
                 reader.GetGuid(0),
                 reader.IsDBNull(1) ? null : reader.GetGuid(1),
@@ -495,7 +498,7 @@ internal sealed class ToolPairCompactionMaintenance(
                 reader.IsDBNull(14) ? null : reader.GetString(14),
                 reader.IsDBNull(15) ? null : reader.GetString(15),
                 reader.IsDBNull(16) ? null : reader.GetString(16), HarnessReasoningReference.Read(reader, 17))
-            { PayloadOmitted = reader.GetBoolean(18) });
+            { PayloadOmitted = omitCompactedPayloads && reader.GetBoolean(18) });
         }
         if (replayPolicy != ProviderReasoningReplayPolicy.Preserve
             && (messages.Any(message => message.ReasoningContent is not null || message.ReasoningSource is not null)
