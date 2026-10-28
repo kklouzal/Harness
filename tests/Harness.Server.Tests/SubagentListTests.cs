@@ -37,7 +37,7 @@ public sealed partial class SubagentStoreTests
                     command,status,exit_code,requested_at,completed_at)
                 VALUES(gen_random_uuid(),@owner,@agent,@child_conversation,@child,1,1,'ask',gen_random_uuid(),'ask_user',
                     '{"prompt":"Which environment?","choices":[{"label":"Staging"},{"label":"Production"}]}',
-                    '{"status":"awaiting_user"}','ask_user','succeeded',0,clock_timestamp(),clock_timestamp());
+                    '{"status":"awaiting_user"}','ask_user','succeeded',0,now(),now());
                 """, ("child", waiting.Id), ("child_conversation", waiting.Conversation));
             await f.Finish(cancelled, "cancelled", "Stopped.");
 
