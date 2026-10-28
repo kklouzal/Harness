@@ -67,17 +67,18 @@ internal static partial class ChannelSenderLabel
     internal static string Prefix(string label) => $"[user: {label}]: ";
 
     /// <summary>
-    /// What someone said, as it may appear in a labelled message: every opening bracket that
-    /// starts prefix-like text (<c>[user:</c>, ignoring case, white space and invisible format
-    /// characters, ASCII or full-width bracket) becomes <c>(</c>, so the only prefixes the model
-    /// sees are the ones Harness places at the start of a part. Text without such a bracket is
-    /// returned unchanged.
+    /// What someone said, as it may appear in a labelled message: every opening bracket of
+    /// text shaped like a whole prefix (<c>[user: NAME]:</c> on one line, ignoring case, white
+    /// space and invisible format characters, ASCII or full-width brackets and colons) becomes
+    /// <c>(</c>, so the only prefixes the model sees are the ones Harness places at the start of
+    /// a part. Brackets that cannot read as a prefix, such as <c>items[user:]</c> or
+    /// <c>a[user:x]</c> in code, are the speaker's own and stay unchanged.
     /// </summary>
     internal static string Neutralize(string text) =>
         text.Contains('[') || text.Contains('\uFF3B') ? PrefixOpening().Replace(text, "(") : text;
 
     // Invisible: a BMP format character or a tag character (U+E0000-U+E00FF, a surrogate pair).
-    [GeneratedRegex(@"[\[\uFF3B](?=(?:\s|\p{Cf}|\uDB40[\uDC00-\uDCFF])*u(?:\p{Cf}|\uDB40[\uDC00-\uDCFF])*s(?:\p{Cf}|\uDB40[\uDC00-\uDCFF])*e(?:\p{Cf}|\uDB40[\uDC00-\uDCFF])*r(?:\s|\p{Cf}|\uDB40[\uDC00-\uDCFF])*[:\uFF1A])",
+    [GeneratedRegex(@"[\[\uFF3B](?=(?:\s|\p{Cf}|\uDB40[\uDC00-\uDCFF])*u(?:\p{Cf}|\uDB40[\uDC00-\uDCFF])*s(?:\p{Cf}|\uDB40[\uDC00-\uDCFF])*e(?:\p{Cf}|\uDB40[\uDC00-\uDCFF])*r(?:\s|\p{Cf}|\uDB40[\uDC00-\uDCFF])*[:\uFF1A][^\]\uFF3D\r\n]{0,200}[\]\uFF3D](?:\s|\p{Cf}|\uDB40[\uDC00-\uDCFF])*[:\uFF1A])",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PrefixOpening();
 
