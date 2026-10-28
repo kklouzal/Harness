@@ -9,6 +9,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { attentionPage } from './attention-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -183,7 +184,7 @@ try {
     if (pathname === '/api/health/ready') return route.fulfill({ json: { status: 'ready', database: 'ready' } })
     if (pathname === '/api/me') return route.fulfill({ json: { id: owner, displayName: 'Fixture user' } })
     if (pathname === '/api/push/configuration') return route.fulfill({ json: { available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true } })
-    if (pathname === '/api/notifications/state') return route.fulfill({ json: { pendingQuestions: [] } })
+    if (pathname === '/api/notifications/state/v2') return route.fulfill({ json: attentionPage(url) })
     if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'disabled' } })
     if (pathname === '/api/storage') {
       if (holdStorage) { holdStorage = false; heldStorage = route; return }

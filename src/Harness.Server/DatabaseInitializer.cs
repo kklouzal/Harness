@@ -5672,6 +5672,9 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS pending_user_questions_reminder_idx
             ON pending_user_questions (reminder_due_at, conversation_id)
             WHERE reminded_at IS NULL;
+        -- Owned attention pages (AttentionPages): keyset order per owner.
+        CREATE INDEX IF NOT EXISTS pending_user_questions_owner_order_idx
+            ON pending_user_questions (owner_user_id, created_at, tool_execution_id);
 
         CREATE TABLE IF NOT EXISTS harness_schema_migrations (
             name text PRIMARY KEY CHECK (

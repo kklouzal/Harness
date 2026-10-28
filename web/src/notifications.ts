@@ -24,7 +24,35 @@ export type HarnessNotification = {
   createdAt: string
 }
 
-export type NotificationState = { pendingQuestions: PendingUserQuestion[] }
+/**
+ * One bounded attention read (`GET /api/notifications/state/v2`, docs/api.md): at most
+ * `attentionPageSize` questions, the exact owner total, keyset cursors, the selected agent's
+ * pending conversations and the selected conversation's question. `null` agent/selected mean
+ * they were not requested; a non-null selected with a null question is authoritative absence.
+ */
+export type AttentionPage = {
+  totalCount: number
+  pendingQuestions: PendingUserQuestion[]
+  previousCursor: string | null
+  nextCursor: string | null
+  agent: { agentId: string, pendingConversationIds: string[] } | null
+  selected: { conversationId: string, pendingQuestion: PendingUserQuestion | null } | null
+}
+
+export type AttentionRequest = { cursor: string | null, agentId: string | null, conversationId: string | null }
+
+export const attentionPageSize = 50
+export const attentionProtocol = 'attention-pages-v1'
+const attentionCursorShape = /^[ab](0|-?[1-9][0-9]{0,18})\.[0-9a-f]{32}$/
+
+export function attentionPagePath(request: AttentionRequest): string {
+  const query = new URLSearchParams()
+  if (request.cursor !== null) query.set('cursor', request.cursor)
+  if (request.agentId !== null) query.set('agentId', request.agentId)
+  if (request.conversationId !== null) query.set('conversationId', request.conversationId)
+  const text = query.toString()
+  return `/api/notifications/state/v2${text ? `?${text}` : ''}`
+}
 
 export type PushConfiguration = {
   available: boolean
@@ -59,13 +87,51 @@ const isId = (value: unknown): value is string => typeof value === 'string' && v
 const isTimestamp = (value: unknown): value is string =>
   typeof value === 'string' && Number.isFinite(Date.parse(value))
 
-export function isNotificationState(value: unknown): value is NotificationState {
-  return isRecord(value) && Array.isArray(value.pendingQuestions) &&
-    value.pendingQuestions.every((question) => isRecord(question) &&
-      isId(question.conversationId) && isId(question.agentId) && isId(question.runId) &&
-      isId(question.executionId) && isId(question.conversationTitle) &&
-      isId(question.agentName) && isTimestamp(question.createdAt) &&
-      isTimestamp(question.reminderDueAt))
+function isPendingQuestion(question: unknown): question is PendingUserQuestion {
+  return isRecord(question) &&
+    isId(question.conversationId) && isId(question.agentId) && isId(question.runId) &&
+    isId(question.executionId) && isId(question.conversationTitle) &&
+    isId(question.agentName) && isTimestamp(question.createdAt) &&
+    isTimestamp(question.reminderDueAt)
+}
+
+const isCursor = (value: unknown): value is string | null =>
+  value === null || (typeof value === 'string' && attentionCursorShape.test(value))
+
+/**
+ * Strictly decodes the bounded page answering `request`; anything else (an older server's
+ * shape, a mismatched selection, more rows than one page) is null, never partial state.
+ */
+export function decodeAttentionPage(value: unknown, request: AttentionRequest): AttentionPage | null {
+  if (!isRecord(value) || value.protocol !== attentionProtocol) return null
+  const { totalCount, pendingQuestions, previousCursor, nextCursor, agent, selected } = value
+  if (typeof totalCount !== 'number' || !Number.isSafeInteger(totalCount) || totalCount < 0) return null
+  if (!Array.isArray(pendingQuestions) || pendingQuestions.length > attentionPageSize ||
+      pendingQuestions.length > totalCount || !pendingQuestions.every(isPendingQuestion)) return null
+  if (new Set(pendingQuestions.map((question) => question.executionId)).size !== pendingQuestions.length ||
+      new Set(pendingQuestions.map((question) => question.conversationId)).size !== pendingQuestions.length) return null
+  if (!isCursor(previousCursor) || !isCursor(nextCursor)) return null
+  let decodedAgent: AttentionPage['agent'] = null
+  if (request.agentId === null ? agent !== null : !isRecord(agent) || agent.agentId !== request.agentId ||
+      !Array.isArray(agent.pendingConversationIds) || !agent.pendingConversationIds.every(isId)) return null
+  if (isRecord(agent)) decodedAgent = { agentId: request.agentId!, pendingConversationIds: agent.pendingConversationIds as string[] }
+  let decodedSelected: AttentionPage['selected'] = null
+  if (request.conversationId === null ? selected !== null : !isRecord(selected) ||
+      selected.conversationId !== request.conversationId ||
+      (selected.pendingQuestion !== null && (!isPendingQuestion(selected.pendingQuestion) ||
+        selected.pendingQuestion.conversationId !== request.conversationId))) return null
+  if (isRecord(selected))
+    decodedSelected = { conversationId: request.conversationId!, pendingQuestion: selected.pendingQuestion as PendingUserQuestion | null }
+  return { totalCount, pendingQuestions, previousCursor, nextCursor, agent: decodedAgent, selected: decodedSelected }
+}
+
+/** The constant `attention-invalidated` event of `/api/notifications/events/v2`. */
+export function isAttentionInvalidation(data: unknown): boolean {
+  if (typeof data !== 'string' || data.length > 64) return false
+  try {
+    const value: unknown = JSON.parse(data)
+    return isRecord(value) && Object.keys(value).length === 1 && value.protocol === attentionProtocol
+  } catch { return false }
 }
 
 export function isHarnessNotification(value: unknown): value is HarnessNotification {

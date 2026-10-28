@@ -3,6 +3,7 @@
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { fileURLToPath } from 'node:url'
+import { attentionPage } from './attention-test-fixture.mjs'
 import { isConversationState } from '../web/src/appState.ts'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
@@ -210,7 +211,7 @@ async function scenario(name, view, body, configure = () => {}) {
       state.agentDeleted = true
       return route.fulfill({ status: 204 })
     }
-    if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
+    if (p === '/api/notifications/state/v2') return json(attentionPage(url))
     if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
     if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
     if (p === '/api/storage') return json({ error: 'Storage outside this fixture.' }, 503)

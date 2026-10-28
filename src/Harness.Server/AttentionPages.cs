@@ -1,0 +1,191 @@
+using System.Data;
+using System.Globalization;
+using System.Text.RegularExpressions;
+using Npgsql;
+
+// Bounded attention delivery (docs/api.md, "Attention and push"). The legacy routes return every
+// retained question; this owned protocol returns one keyset page plus the exact total, the
+// pending conversations of one agent (a subset of that agent's directory) and the selected
+// conversation's question, so a browser never materializes the whole retained set.
+internal sealed record AttentionSelected(Guid ConversationId, PendingUserQuestion? PendingQuestion);
+
+internal sealed record AttentionAgent(Guid AgentId, IReadOnlyList<Guid> PendingConversationIds);
+
+internal sealed record AttentionPage(
+    string Protocol,
+    long TotalCount,
+    IReadOnlyList<PendingUserQuestion> PendingQuestions,
+    string? PreviousCursor,
+    string? NextCursor,
+    AttentionAgent? Agent,
+    AttentionSelected? Selected);
+
+// A position in the canonical (created_at, tool_execution_id) order, not a capability: every
+// read stays owner-scoped. A deleted row's position remains a valid position.
+internal readonly partial record struct AttentionCursor(bool Before, DateTime CreatedAt, Guid ExecutionId)
+{
+    internal const int MaxLength = 64;
+
+    [GeneratedRegex("^([ab])(0|-?[1-9][0-9]{0,18})\\.([0-9a-f]{32})$", RegexOptions.CultureInvariant)]
+    private static partial Regex Shape();
+
+    internal string Format() => string.Create(CultureInfo.InvariantCulture,
+        $"{(Before ? 'b' : 'a')}{(CreatedAt.Ticks - DateTime.UnixEpoch.Ticks) / 10}.{ExecutionId:N}");
+
+    internal static bool TryParse(string? value, out AttentionCursor cursor)
+    {
+        cursor = default;
+        if (value is null || value.Length > MaxLength) return false;
+        var match = Shape().Match(value);
+        if (!match.Success || !long.TryParse(match.Groups[2].ValueSpan, NumberStyles.AllowLeadingSign,
+                CultureInfo.InvariantCulture, out var microseconds)) return false;
+        // PostgreSQL timestamps have microsecond resolution; reject positions DateTime cannot hold.
+        if (microseconds > (DateTime.MaxValue.Ticks - DateTime.UnixEpoch.Ticks) / 10
+            || microseconds < (DateTime.MinValue.Ticks - DateTime.UnixEpoch.Ticks) / 10) return false;
+        cursor = new(match.Groups[1].ValueSpan[0] == 'b',
+            new DateTime(DateTime.UnixEpoch.Ticks + microseconds * 10, DateTimeKind.Utc),
+            Guid.ParseExact(match.Groups[3].Value, "N"));
+        return true;
+    }
+}
+
+internal static class AttentionPages
+{
+    internal const string Protocol = "attention-pages-v1";
+    internal const int PageSize = 50;
+
+    private const string QuestionColumns = """
+        q.conversation_id, c.agent_id, q.run_id, q.tool_execution_id,
+        c.title, a.name, q.created_at, q.reminder_due_at
+        """;
+    private const string QuestionSource = """
+        pending_user_questions q
+        JOIN conversations c ON c.id=q.conversation_id AND c.owner_user_id=q.owner_user_id
+        JOIN agents a ON a.id=c.agent_id AND a.owner_user_id=c.owner_user_id
+        """;
+
+    internal static async Task<AttentionPage> ReadAsync(
+        string? connectionString, Guid owner, AttentionCursor? cursor, Guid? agentId, Guid? conversationId,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        // One short read-only snapshot: the count, page, agent set and selected point agree.
+        await using var transaction = await connection.BeginTransactionAsync(
+            IsolationLevel.RepeatableRead, cancellationToken);
+        await using (var readOnly = new NpgsqlCommand("SET TRANSACTION READ ONLY", connection, transaction))
+            await readOnly.ExecuteNonQueryAsync(cancellationToken);
+
+        var before = cursor is { Before: true };
+        // The FK chain keeps every question joined to its conversation and agent, so the
+        // count of the owned table equals the number of rows the pages can reach.
+        await using var batch = new NpgsqlBatch(connection, transaction);
+        batch.BatchCommands.Add(Command(
+            "SELECT count(*) FROM pending_user_questions WHERE owner_user_id=@owner", owner));
+        var page = Command($"""
+            SELECT {QuestionColumns} FROM {QuestionSource}
+            WHERE q.owner_user_id=@owner
+              AND (NOT @positioned OR {(before
+                  ? "(q.created_at, q.tool_execution_id) < (@at, @execution)"
+                  : "(q.created_at, q.tool_execution_id) > (@at, @execution)")})
+            ORDER BY q.created_at {(before ? "DESC" : "ASC")}, q.tool_execution_id {(before ? "DESC" : "ASC")}
+            LIMIT {PageSize + 1}
+            """, owner);
+        page.Parameters.AddWithValue("positioned", cursor is not null);
+        page.Parameters.AddWithValue("at", cursor?.CreatedAt ?? DateTime.UnixEpoch);
+        page.Parameters.AddWithValue("execution", cursor?.ExecutionId ?? Guid.Empty);
+        batch.BatchCommands.Add(page);
+        if (agentId is { } agent)
+        {
+            var pending = Command("""
+                SELECT q.conversation_id FROM pending_user_questions q
+                JOIN conversations c ON c.id=q.conversation_id AND c.owner_user_id=q.owner_user_id
+                WHERE q.owner_user_id=@owner AND c.agent_id=@agent
+                ORDER BY q.conversation_id
+                """, owner);
+            pending.Parameters.AddWithValue("agent", agent);
+            batch.BatchCommands.Add(pending);
+        }
+        if (conversationId is { } conversation)
+        {
+            // A missing or foreign conversation has no question for this owner; both read as
+            // absence, which discloses nothing about other owners' identifiers.
+            var selected = Command($"""
+                SELECT {QuestionColumns} FROM {QuestionSource}
+                WHERE q.owner_user_id=@owner AND q.conversation_id=@conversation
+                """, owner);
+            selected.Parameters.AddWithValue("conversation", conversation);
+            batch.BatchCommands.Add(selected);
+        }
+
+        long total;
+        var rows = new List<PendingUserQuestion>(PageSize + 1);
+        var agentConversations = new List<Guid>();
+        PendingUserQuestion? selectedQuestion = null;
+        await using (var reader = await batch.ExecuteReaderAsync(cancellationToken))
+        {
+            if (!await reader.ReadAsync(cancellationToken))
+                throw new InvalidOperationException("The attention count returned no row.");
+            total = reader.GetInt64(0);
+            await reader.NextResultAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken)) rows.Add(ReadQuestion(reader));
+            if (agentId is not null)
+            {
+                await reader.NextResultAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken)) agentConversations.Add(reader.GetGuid(0));
+            }
+            if (conversationId is not null)
+            {
+                await reader.NextResultAsync(cancellationToken);
+                if (await reader.ReadAsync(cancellationToken)) selectedQuestion = ReadQuestion(reader);
+            }
+        }
+
+        var more = rows.Count > PageSize;
+        if (more) rows.RemoveAt(PageSize);
+        if (before) rows.Reverse();
+        string? previous = null, next = null;
+        if (rows.Count > 0)
+        {
+            var first = new AttentionCursor(true, rows[0].CreatedAt, rows[0].ExecutionId);
+            var last = new AttentionCursor(false, rows[^1].CreatedAt, rows[^1].ExecutionId);
+            // The overfetch proves more rows in the read direction; the opposite direction
+            // needs one existence probe unless this is the unpositioned first page.
+            var olderExists = before ? more : cursor is not null && await ExistsAsync(
+                connection, transaction, owner, first, cancellationToken);
+            var newerExists = before ? await ExistsAsync(connection, transaction, owner, last, cancellationToken) : more;
+            if (olderExists) previous = first.Format();
+            if (newerExists) next = last.Format();
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return new(Protocol, total, rows, previous, next,
+            agentId is { } requestedAgent ? new(requestedAgent, agentConversations) : null,
+            conversationId is { } requested ? new(requested, selectedQuestion) : null);
+
+        NpgsqlBatchCommand Command(string sql, Guid ownerUserId)
+        {
+            var command = new NpgsqlBatchCommand(sql);
+            command.Parameters.AddWithValue("owner", ownerUserId);
+            return command;
+        }
+    }
+
+    private static async Task<bool> ExistsAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, AttentionCursor beyond, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT EXISTS (SELECT 1 FROM pending_user_questions q
+                WHERE q.owner_user_id=@owner AND {(beyond.Before
+                    ? "(q.created_at, q.tool_execution_id) < (@at, @execution)"
+                    : "(q.created_at, q.tool_execution_id) > (@at, @execution)")})
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("at", beyond.CreatedAt);
+        command.Parameters.AddWithValue("execution", beyond.ExecutionId);
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
+    private static PendingUserQuestion ReadQuestion(NpgsqlDataReader reader) => new(
+        reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3),
+        reader.GetString(4), reader.GetString(5), reader.GetDateTime(6), reader.GetDateTime(7));
+}

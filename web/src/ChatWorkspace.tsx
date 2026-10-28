@@ -87,7 +87,7 @@ import { createdConversationNavigation } from './conversationCreation.ts'
 import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { createLinkedReadCancellation } from './readCancellation.ts'
-import type { PendingUserQuestion } from './notifications.ts'
+import type { AttentionView } from './ConversationRail.tsx'
 import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
   RuntimeInspector,
@@ -274,7 +274,7 @@ type ChatWorkspaceProps = {
   composerSession: ComposerSessionState
   /** Recovered queues, read once to restore an in-progress queued-turn edit. */
   initialQueues: Record<string, QueuedTurn[]>
-  pendingQuestions: PendingUserQuestion[]
+  attention: AttentionView
   agentMutations: RequestGuard
   /** Which rail the Chat page shows (persisted per tab by the shell). */
   chatMode: ChatMode
@@ -296,13 +296,13 @@ type CodingDialog =
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
   loadingAgents, loadingConversations, providers, providerPlugins, runtimeSettings, contextControlRevision, composerDrafts,
-  queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, chatMode, switchChatMode, ref,
+  queuedTurnsByConversation, composerSession, initialQueues, attention, agentMutations, chatMode, switchChatMode, ref,
 }: ChatWorkspaceProps) {
   const {
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
     pendingUnsentNavigationRef, unsentNavigationGenerationRef, setConversations, setSelectedConversationId,
     setConversationListRevision, setSelectedAgentId, setComposerDrafts, setQueuedTurnsByConversation,
-    setComposerConversations, setPendingQuestions, setPendingAttachmentWork, setChannelError, tryAcquireAgentMutation,
+    setComposerConversations, invalidateAttention, setPendingAttachmentWork, setChannelError, tryAcquireAgentMutation,
     releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation, openProjectRules,
   } = controls
   const [switchingProvider, setSwitchingProvider] = useState(false)
@@ -643,8 +643,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     () => projectedQuestionExecutionIds(toolExecutions, runs),
     [runs, toolExecutions],
   )
-  const pendingQuestionExecutionId = pendingQuestions.find((question) =>
-    question.conversationId === selectedConversationId)?.executionId ?? null
+  // The selected conversation's question comes from its own point read, even when it is
+  // outside the visible attention page; a page answering another selection proves nothing.
+  const selectedAttention = attention.page?.selected
+  const pendingQuestionExecutionId = selectedAttention?.conversationId === selectedConversationId
+    ? selectedAttention?.pendingQuestion?.executionId ?? null : null
   const latestQuestionExecutionId = useMemo(
     () => activeQuestionExecutionId(toolExecutions, pendingQuestionExecutionId),
     [pendingQuestionExecutionId, toolExecutions],
@@ -2603,8 +2606,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       await api(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, {
         method: 'DELETE',
       })
-      setPendingQuestions((current) => current.filter((question) =>
-        question.executionId !== executionId))
+      invalidateAttention()
     } catch (error) {
       setChannelError('mutation', error instanceof Error ? error.message : 'Could not dismiss the question.',
         { conversationId })
@@ -3060,7 +3062,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       /></LazyView> : <ConversationRail
         agents={agents}
         conversations={ordinaryConversations}
-        pendingQuestions={pendingQuestions}
+        attention={attention}
         selectedAgent={selectedAgent}
         selectedConversation={selectedConversation}
         selectedConversationId={selectedConversationId}
