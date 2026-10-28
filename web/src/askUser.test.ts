@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   activeQuestionExecutionId,
+  earlierPendingQuestion,
   projectedQuestionExecutionIds,
   questionTerminalMessageIds,
   userQuestionAnswer,
@@ -66,6 +67,20 @@ test('durable pending state keeps a question active across later runs', () => {
     tool({ id: 'tool-b', runId: 'run-b', question: null }),
   ], 'tool-a'), 'tool-a')
   assert.equal(activeQuestionExecutionId([tool()], 'missing'), null)
+})
+
+test('a pending question outside the loaded history comes from its exact receipt', () => {
+  const earlier = tool({ id: 'tool-old', runId: 'run-old' })
+  const loaded = [tool({ id: 'tool-b', runId: 'run-b', question: null })]
+  assert.equal(earlierPendingQuestion(loaded, 'tool-old', earlier), earlier)
+  // The loaded transcript shows it itself; another or no receipt shows nothing.
+  assert.equal(earlierPendingQuestion([...loaded, earlier], 'tool-old', earlier), null)
+  assert.equal(earlierPendingQuestion(loaded, 'tool-other', earlier), null)
+  assert.equal(earlierPendingQuestion(loaded, 'tool-old', null), null)
+  assert.equal(earlierPendingQuestion(loaded, null, earlier), null)
+  assert.equal(earlierPendingQuestion(loaded, 'tool-old', tool({ id: 'tool-old', question: null })), null)
+  // Answering works through the same active-question rule once the receipt is included.
+  assert.equal(activeQuestionExecutionId([...loaded, earlier], 'tool-old'), 'tool-old')
 })
 
 test('question answers are readable ordinary user messages', () => {
