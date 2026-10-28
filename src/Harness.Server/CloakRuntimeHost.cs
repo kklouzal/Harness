@@ -314,7 +314,7 @@ internal static class CloakInboundMapper
             content, occurredAt, RepliedTo: ReadReply(value),
             Mentions: ReadMentions(value),
             Attachments: ReadAttachments(value, address), QuestionId: questionId,
-            CommandName: commandName);
+            CommandName: commandName, NativeUserName: Optional(value, "userName", 500));
     }
 
     private static ChannelNativeReply? ReadReply(JsonElement value)
