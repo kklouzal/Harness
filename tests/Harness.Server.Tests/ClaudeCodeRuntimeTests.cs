@@ -67,6 +67,29 @@ public sealed class ClaudeCodeRuntimeTests
     }
 
     [Fact]
+    public async Task ActualNativeRuntimeAdvertisesADescriptionAtHarnessBoundWhole()
+    {
+        // The native CLI cuts SDK-server tool descriptions at 4096 characters by default; an MCP
+        // definition fitted to Harness's bound must reach the model whole.
+        await using var fixture = await NativeFixture.CreateAsync();
+        fixture.ToolsToCall = 0;
+        var body = new StringBuilder("[MCP server 'fixture'; third-party description] ");
+        for (var line = 0; body.Length < ClaudeCodeProtocol.MaxToolDescriptionLength; line++)
+            body.Append("Paragraph ").Append(line).Append(" of a long synthetic description.\n");
+        const string end = "Final sentence.";
+        var description = body.ToString(0, ClaudeCodeProtocol.MaxToolDescriptionLength - end.Length) + end;
+        Assert.Equal(ClaudeCodeProtocol.MaxToolDescriptionLength, description.Length);
+        using var schema = JsonDocument.Parse("{\"type\":\"object\",\"properties\":{}}");
+        var tool = new HarnessToolDefinition("mcp_fixture_long", description, schema.RootElement.Clone());
+        await fixture.Runtime.ExecuteAsync(fixture.Provider, new([HarnessMessage.User("Synthetic long description.")],
+            fixture.Provider.Model, Tools: [tool], ToolCallback: (_, _) => Task.FromResult(new HarnessToolResult("unused", false))),
+            CancellationToken.None);
+        var advertised = Assert.Single(Assert.Single(fixture.Requests).GetProperty("tools").EnumerateArray(),
+            native => native.GetProperty("name").GetString() == ClaudeCodeProtocol.ToolPrefix + tool.Name);
+        Assert.Equal(description, advertised.GetProperty("description").GetString());
+    }
+
+    [Fact]
     public async Task ActualNativeRequestInactivityPausesWhileCoreOwnsAToolCallback()
     {
         await using var fixture = await NativeFixture.CreateAsync();
@@ -364,6 +387,8 @@ public sealed class ClaudeCodeRuntimeTests
             var two = settings.StartInfo(["-p"], readEnvironment: _ => null);
             Assert.Equal(one.Environment["HOME"], two.Environment["HOME"]);
             Assert.Equal(Path.Combine(home, "config"), one.Environment["CLAUDE_CONFIG_DIR"]);
+            Assert.Equal(ClaudeCodeProtocol.MaxToolDescriptionLength.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                one.Environment["CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH"]);
             Assert.False(one.Environment.ContainsKey("ANTHROPIC_API_KEY"));
             Assert.False(one.Environment.ContainsKey("CLAUDE_CODE_OAUTH_TOKEN"));
             Assert.False(one.Environment.ContainsKey("ConnectionStrings__Harness"));

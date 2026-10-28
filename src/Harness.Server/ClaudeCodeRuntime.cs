@@ -170,7 +170,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
         foreach (var tool in request.Tools ?? [])
             if (!ProviderResultContract.ValidText(tool.Name, HarnessProviderLimits.MaxToolNameLength)
                 || !tool.Name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-')
-                || !names.Add(tool.Name) || !ProviderResultContract.ValidText(tool.Description, 10_000)
+                || !names.Add(tool.Name) || !ProviderResultContract.ValidText(tool.Description, ClaudeCodeProtocol.MaxToolDescriptionLength)
                 || tool.InputSchema.ValueKind != JsonValueKind.Object)
                 throw new ArgumentException("Claude tool catalog contains an invalid definition.");
     }
