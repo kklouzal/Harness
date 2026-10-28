@@ -32,7 +32,14 @@ import { RulesSettings } from '/src/RulesSettings.tsx'
 import { CommandTemplateSettings } from '/src/CommandTemplateSettings.tsx'
 import { ConversationCompactionBubble, ToolGroupBubble, UserQuestionCard } from '/src/AppPrimitives.tsx'
 import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
+import { McpResourcePicker } from '/src/McpResourcePicker.tsx'
 const fixture = window.viewFixture
+function ResourcePicker() {
+  // The conversation's server list can change while the picker is open (a /mcp reply re-reads it).
+  const [servers, setServers] = useState(fixture.servers)
+  window.dropFirstServer = () => setServers((current) => current.slice(1))
+  return h(McpResourcePicker, { conversationId: fixture.conversationId, servers, onAttached() {}, onClose() {} })
+}
 function Wiki() {
   const [selected, setSelected] = useState(fixture.selected)
   return h('div', null,
@@ -63,6 +70,7 @@ const views = {
   'language-packs': () => h(LanguagePackSettings),
   rules: () => h(RulesSettings, { agents: fixture.agents }),
   'command-templates': () => h(CommandTemplateSettings),
+  'mcp-resource-picker': () => h(ResourcePicker),
   question: () => h('div', { className: 'messages' }, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
     h(MaintenanceFailureNotices, { failures: fixture.failures }),
     fixture.compactions.map((compaction) => h(ConversationCompactionBubble, { key: compaction.id, compaction })),
@@ -1110,6 +1118,37 @@ try {
       await result.getByText('git push -f', { exact: true }).first().waitFor()
       assert.match(await result.textContent(), /Commands that would run/)
       assert.match(await result.textContent(), /release\.sh/)
+    })
+  })
+
+  // The composer's MCP resource picker: the shown listing, the server selector and Attach stay on one server.
+  const conversationId = '50000000-0000-4000-8000-000000000001'
+  const mcpServer = (serverId, name) => ({ serverId, name, status: 'connected', lastError: null, enabled: true,
+    capabilities: { prompts: false, resources: true, completions: false }, offerPrompts: false, tools: [] })
+  const serverA = '50000000-0000-4000-8000-00000000000a', serverB = '50000000-0000-4000-8000-00000000000b'
+  const attachBodies = []
+  await scenario('MCP resource picker', 'mcp-resource-picker', { conversationId, servers: [mcpServer(serverA, 'alpha'), mcpServer(serverB, 'beta')] }, (request, raw) => {
+    if (request.path === `/api/conversations/${conversationId}/mcp/resources`) {
+      const serverId = new URLSearchParams(request.search).get('serverId')
+      const name = serverId === serverA ? 'alpha' : 'beta'
+      return { json: { serverId, resources: [{ uri: `${name}://doc`, name: `${name} doc`, title: null, description: null, mimeType: null, size: null }],
+        templates: [], nextCursor: null } }
+    }
+    if (request.path === `/api/conversations/${conversationId}/mcp/resources/attach`) {
+      attachBodies.push(raw.postDataJSON())
+      return { status: 422, json: { error: 'The resource is empty; nothing was attached.' } }
+    }
+    return null
+  }, async ({ page, check }) => {
+    await check('a chosen server that leaves the list never pairs its resources with another server', async () => {
+      const dialog = page.getByRole('dialog', { name: 'Attach MCP resource' })
+      await dialog.getByText('alpha://doc', { exact: true }).waitFor()
+      await page.evaluate(() => window.dropFirstServer())
+      await dialog.getByText('beta://doc', { exact: true }).waitFor()
+      assert.equal(await dialog.getByText('alpha://doc', { exact: true }).count(), 0)
+      await dialog.getByRole('button', { name: 'Attach beta doc', exact: true }).click()
+      await dialog.getByRole('alert').filter({ hasText: 'nothing was attached' }).waitFor()
+      assert.deepEqual(attachBodies, [{ serverId: serverB, uri: 'beta://doc' }])
     })
   })
 
