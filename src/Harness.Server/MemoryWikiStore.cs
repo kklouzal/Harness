@@ -83,16 +83,6 @@ internal sealed partial class MemoryWikiStore
         return results;
     }
 
-    internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchAsync(
-        Guid ownerUserId,
-        Guid agentId,
-        string query,
-        int limit,
-        CancellationToken cancellationToken = default) =>
-        (await SearchPagesAsync(ownerUserId, agentId, query, limit, cancellationToken))
-        .Select(page => new StoredMemorySearchResult(page.Id, page.Markdown))
-        .ToArray();
-
     internal async Task<IReadOnlyList<WikiPage>> SearchPagesAsync(
         Guid ownerUserId,
         Guid agentId,
@@ -728,17 +718,8 @@ internal sealed partial class MemoryEditQueue
 
         foreach (var operation in operations.OrderBy(operation => operation.Path, StringComparer.Ordinal))
         {
-            // Row locks cannot protect a missing path. A transaction-scoped advisory lock makes
-            // the existence check and insert/update atomic with other curator transactions.
-            await using (var pathLock = new NpgsqlCommand(
-                "SELECT pg_advisory_xact_lock(hashtextextended(@scope_path, 0));",
-                connection, transaction))
-            {
-                pathLock.Parameters.AddWithValue("scope_path",
-                    $"{first.OwnerUserId:D}/{first.AgentId:D}/{operation.Path}");
-                await pathLock.ExecuteNonQueryAsync(cancellationToken);
-            }
-
+            // Row locks cannot protect a missing path: the editorial lock taken above (held by every
+            // Wiki page writer of this agent) makes the existence check and insert/update atomic.
             Guid? currentId = null;
             DateTime? currentUpdatedAt = null;
             await using (var current = new NpgsqlCommand("""
