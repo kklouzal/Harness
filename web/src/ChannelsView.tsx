@@ -901,7 +901,11 @@ export function ChannelSettings({
         showTokenUsage: bindingDraft.showTokenUsage,
         requireAgentName: bindingDraft.channelMode === 'voice' && bindingDraft.requireAgentName,
         multiUser: bindingDraft.conversationKind === 'group' && bindingDraft.multiUser,
-        voiceCoalescing: bindingDraft.channelMode === 'voice' && bindingDraft.voiceCoalescing,
+        // When the adapter discovers the format, a draft not known to be voice (its channel ID was typed, not
+        // chosen from the directory) omits the option: the server then applies its default, on for a binding
+        // that is or becomes voice, instead of an explicit false the user never saw.
+        ...(bindingDraft.channelMode === 'voice' || !bindingPresentation?.discoverTopology
+          ? { voiceCoalescing: bindingDraft.channelMode === 'voice' && bindingDraft.voiceCoalescing } : {}),
         // Coding bindings are text channels or forums; a voice binding never targets a project.
         projectId: bindingDraft.channelMode === 'text' && bindingDraft.projectId || null,
         attachDiff: bindingDraft.channelMode === 'text' && Boolean(bindingDraft.projectId) && bindingDraft.attachDiff,
