@@ -471,7 +471,7 @@ function DesktopNotificationsCard({ settings }: { settings: SettingsController }
 }
 
 function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
-  const { acknowledgeContextControlChange, goalLedgerDeployment, goalLedgerDeploymentError, providerStatus, runtimeSettings,
+  const { goalLedgerDeployment, goalLedgerDeploymentError, providerStatus, runtimeSettings,
     saveRuntimeSettings, setSettingsArchiveSummaryCharacters, setSettingsBackgroundExecSeconds,
     setSettingsCompactionEnableThinking, setSettingsCompactionPromptCaching, setSettingsError,
     setSettingsForegroundExecSeconds, setSettingsGoalLedgerEnableThinking, setSettingsGoalLedgerMaxTokens,
@@ -575,7 +575,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <small>Enabled by default for repeated skill-learning work.</small>
       </fieldset>
       </div>
-      <SkillModeSettings onContextChange={acknowledgeContextControlChange} />
+      <SkillModeSettings setting={settings.skillMode} />
       {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
       <button disabled={settingsSaving} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
     </>}

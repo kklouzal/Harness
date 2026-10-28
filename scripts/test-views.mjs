@@ -705,6 +705,80 @@ try {
     })
   })
 
+  // Switching away from an edited binding draft asks first (Discard unsaved changes?); a clean one switches at once.
+  const draftBindings = [{ ...voiceBinding, displayName: 'Existing room' }]
+  await scenario('Binding draft discard confirmation', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
+    if (request.path === '/api/channel-plugins') return { json: [multiUserPlugin] }
+    if (request.path === '/api/projects' && request.method === 'GET') return { json: [] }
+    if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3), account(accountB, 'Secondary', 'authenticated', true, 1)] }
+    if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: draftBindings }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    const runtime = /^\/api\/channel-accounts\/([^/]+)\/runtime$/.exec(request.path)
+    if (runtime) return { json: { accountId: runtime[1], status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
+      connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
+      indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    const authentication = /^\/api\/channel-accounts\/([^/]+)\/authentication$/.exec(request.path)
+    if (authentication) return { json: { accountId: authentication[1], authenticated: true, state: 'authenticated', displayName: null, enabled: true,
+      revision: authentication[1] === accountA ? 3 : 1 } }
+    if (request.path === `/api/channel-bindings/${bindingId}/voice`) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
+    return null
+  }, async ({ page, check }) => {
+    const prompt = page.getByRole('dialog', { name: 'Discard unsaved changes?' })
+    const surface = (name) => page.getByRole('navigation', { name: 'Fixture channel surface' }).getByRole('button', { name, exact: true }).click()
+    const accountCard = (name) => page.getByRole('complementary', { name: 'Channel accounts' }).getByRole('button', { name: new RegExp(`^${name}`) })
+    const displayName = page.getByLabel('Display name', { exact: true })
+    await check('a clean binding editor switches account without asking', async () => {
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      await displayName.waitFor()
+      await surface('Channel account settings')
+      await accountCard('Secondary').click()
+      assert.equal(await prompt.count(), 0)
+      assert.equal(await accountCard('Secondary').getAttribute('aria-current'), 'true')
+    })
+    await check('an edited binding draft asks; Keep editing keeps the account and the draft', async () => {
+      await surface('Channel bindings')
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      // Returning to the bindings surface follows the selected binding's account (Primary).
+      assert.equal(await page.getByLabel('Channel account', { exact: true }).inputValue(), accountA)
+      await displayName.fill('Draft room')
+      await surface('Channel account settings')
+      await accountCard('Secondary').click()
+      await prompt.waitFor()
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Keep editing')
+      await prompt.getByRole('button', { name: 'Keep editing', exact: true }).click()
+      await prompt.waitFor({ state: 'detached' })
+      assert.equal(await accountCard('Primary').getAttribute('aria-current'), 'true')
+      await surface('Channel bindings')
+      assert.equal(await displayName.inputValue(), 'Draft room')
+      assert.equal(await page.getByLabel('Channel account', { exact: true }).inputValue(), accountA)
+      // Selecting a binding row and choosing another account in the form ask the same way.
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Existing room/ }).click()
+      await prompt.waitFor()
+      await prompt.getByRole('button', { name: 'Keep editing', exact: true }).click()
+      await prompt.waitFor({ state: 'detached' })
+      await page.getByLabel('Channel account', { exact: true }).selectOption(accountB)
+      await prompt.waitFor()
+      await page.keyboard.press('Escape')
+      await prompt.waitFor({ state: 'detached' })
+      assert.equal(await page.getByLabel('Channel account', { exact: true }).inputValue(), accountA)
+      assert.equal(await displayName.inputValue(), 'Draft room')
+      assert.equal(await page.locator('#channel-binding-panel').isVisible(), true)
+    })
+    await check('Discard switches the account and drops the draft', async () => {
+      await surface('Channel account settings')
+      await accountCard('Secondary').click()
+      await prompt.getByRole('button', { name: 'Discard', exact: true }).click()
+      await prompt.waitFor({ state: 'detached' })
+      assert.equal(await accountCard('Secondary').getAttribute('aria-current'), 'true')
+      await surface('Channel bindings')
+      assert.equal(await page.locator('#channel-binding-panel').isVisible(), false)
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      assert.equal(await prompt.count(), 0)
+      assert.equal(await displayName.inputValue(), '')
+    })
+  })
+
   const modelCatalog = (request) => {
     return { ...catalog, models: ['fixture-model', 'secondary/model'].map(id => ({ ...catalog.models[0], id,
       displayName: id, isDefault: id === 'fixture-model',
