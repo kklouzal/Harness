@@ -13,6 +13,7 @@ Harness is a self-hosted agent runtime built with ASP.NET Core, PostgreSQL, and 
 | Workspace tools | Shell commands, interactive terminals, confined file operations, Playwright browser sessions, and persistent per-agent files. |
 | Intent and learning | Persistent hierarchical goals, explicit/factual memory, curated Wiki knowledge, and a shared **Skill Library** available to all your agents. |
 | Interfaces and media | Web Chat, Cloak channel integration, attachments, speech, image generation, visual media input, and browser notifications. |
+| Coding and integrations | Coding projects with per-conversation branches, worktrees, checkpoints and rewinds; local or NFS/SMB project storage; GitHub upstream and pull requests; language packs with diagnostics and navigation; remote MCP servers; slash commands and templates. |
 
 Feature availability depends on configured providers and their verified capabilities. Goal observation, skill learning, and media are separately controlled; a missing capability is not silently replaced with another model or tool.
 
@@ -65,6 +66,7 @@ Start at the [documentation index](docs/README.md). The main references are:
 | Understand token accounting and summarization | [Context and compaction](docs/context.md) |
 | Configure goals, procedural learning, or memory | [Goals and skills](docs/goals-and-skills.md), [memory](docs/memory.md) |
 | Integrate channels, browsers, or media | [Channels](docs/channels.md), [browser automation](docs/browser.md), [media](docs/media.md) |
+| Work on code projects or connect tools | [Coding projects](docs/coding.md), [remote storage](docs/remote-storage.md), [GitHub upstream](docs/upstream.md), [language packs](docs/language-packs.md), [MCP servers](docs/mcp.md), [commands](docs/commands.md) |
 | Develop, test, or integrate the API | [Development](docs/development.md), [HTTP and event API](docs/api.md) |
 
 ## Build and verify

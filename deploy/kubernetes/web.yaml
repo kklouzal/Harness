@@ -45,9 +45,11 @@ spec:
             periodSeconds: 10
             timeoutSeconds: 3
             failureThreshold: 6
+          # Readiness follows the proxied server; liveness checks only NGINX itself, so an
+          # unavailable server never restarts this container.
           livenessProbe:
             httpGet:
-              path: /api/health/live
+              path: /index.html
               port: http
             initialDelaySeconds: 15
             periodSeconds: 20

@@ -2,11 +2,11 @@
 
 > **Site-specific runbook.** Addresses, namespace, PVC/node choices, secret names and image tags below describe this checked-in deployment configuration. Confirm them against the intended environment before applying changes; this document is not a live rollout record. For portable setup and current feature contracts, start with the [documentation index](../../docs/README.md). Historical records are in the [documentation archive](../../review/documentation-history/README.md).
 
-The manifests define one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. Their recorded image tags are `ffb3d4e5475b` for web and `637ff27da665` for server and exec-runtime (a web-only release; the server and exec-runtime build inputs are unchanged at `ffb3d4e`); verify the intended source/image identity before deployment. The default kustomization intentionally does not deploy PostgreSQL, DNS, cert-manager, ingress-nginx, or secret values. Harness creates its fixed-name private-CA, leaf Certificate, and Ingress resources only after a hostname is saved in Settings.
+The manifests define one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. Their recorded image tag is `4c621b8264e6` for web, server, exec-runtime and the storage-mount helper (each manifest's `harness.openclaw.dev/source-commit` annotation names the source); verify the intended source/image identity before deployment. The default kustomization intentionally does not deploy PostgreSQL, DNS, cert-manager, ingress-nginx, or secret values. Harness creates its fixed-name private-CA, leaf Certificate, and Ingress resources only after a hostname is saved in Settings.
 
 ## Assumptions
 
-- Images `harness-server:637ff27da665`, `harness-exec-runtime:637ff27da665`, and `harness-web:ffb3d4e5475b` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- Images `harness-server:4c621b8264e6`, `harness-exec-runtime:4c621b8264e6`, `harness-web:4c621b8264e6`, and `harness-storage-helper:4c621b8264e6` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
 - PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value. The target database must already have the `vector` extension installed by a privileged database migration; the non-superuser Harness role only verifies that prerequisite at startup.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
@@ -24,16 +24,14 @@ The manifests define one Harness server Pod with its execution sidecar and one w
 
 ## Native Claude Code state
 
-The verified `94b3236d0e86` release retains .NET 10 LTS (runtime/ASP.NET
-10.0.12, SDK 10.0.401). Its host and packaged suites both passed 5,406 tests,
-with zero failures and 14 unchanged optional/live skips. Release evidence is
-recorded in `review/subscription-provider-auth-20261011/release-receipt.json`.
+The images use .NET 10 LTS (runtime/ASP.NET 10.0.14, SDK 10.0.403); the
+[server Dockerfile](../../src/Harness.Server/Dockerfile) is authoritative.
 
-The current Codex account requires a fresh sign-in: the native runtime reported
-its generic permanent refresh-failure message. Open Harness provider
-authentication and use Codex **Connect/Reconnect**. Removing a saved provider
-does not reset the shared native account. The exact expired/reused/revoked
-subtype and OAuth status were not emitted; do not infer them. The explicit
+When the native runtime reports its generic permanent refresh failure, the Codex
+account needs a fresh sign-in: open Harness provider authentication and use Codex
+**Connect/Reconnect**. Removing a saved provider does not reset the shared native
+account. The runtime does not report whether the refresh token expired, was
+reused or was revoked; do not infer it. The explicit
 read-only `/api/provider-plugins/codex/authentication/diagnostics` operation uses
 the real idle/exclusive native fence and completes only after qualified
 retirement, or reports unavailable/quarantine. Never run a competing app-server
