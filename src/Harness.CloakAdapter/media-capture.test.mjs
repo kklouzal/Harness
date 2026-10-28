@@ -777,3 +777,26 @@ test('pinned native video and audio readers receive local frames and confirm EOS
   })
   assert.deepEqual(JSON.parse(stdout.trim().split('\n').at(-1)), { width: 16, height: 16, bytes: 1024, timestamp: 'bigint', audioBytes: 3840, left: 7000, right: -3000 })
 })
+
+test('cancelling every capture keeps the bridge\'s reason, whether an Error or a string', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'harness-media-cancel-'))
+  try {
+    const publication = { sid: 'screen', kind: 2, muted: false, subscribed: true, source: 3,
+      track: { ffi_handle: { handle: 1n } } }
+    const participant = { identity: 'alice', trackPublications: new Map([['screen', publication]]) }
+    const session = { scope: 'room', canListen: true, scopeId: 'server', conversationId: 'channel', generation: 1,
+      room: { remoteParticipants: new Map([['alice', participant]]), on() {}, off() {} } }
+    const reader = { take: () => null, close: async () => {},
+      next: signal => new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason))) }
+    for (const [cause, expected] of [['Cloak media is reconnecting.', 'Cloak media is reconnecting.'],
+      [new Error('The binding changed.'), 'The binding changed.'], ['', 'Cloak media capture was canceled.']]) {
+      const runtime = createMediaCaptureRuntime({ mediaRoot: join(root, 'media'), getSession: () => session,
+        readers: { openVideo: () => reader, openAudio: () => reader } })
+      const task = runtime.capture(command('video', { durationSeconds: 1 }))
+      await new Promise(resolve => setTimeout(resolve, 50))
+      runtime.cancelAll(cause)
+      await assert.rejects(task, error => error.message === expected)
+      await runtime.settled()
+    }
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

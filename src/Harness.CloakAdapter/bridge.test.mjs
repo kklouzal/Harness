@@ -113,6 +113,7 @@ import {
   VoicePlaybackInterlock,
   voiceUtteranceEnvelope,
   configureOutboundAttachmentLimits,
+  leaveVoiceSession,
   withSkippedAttachmentNote,
 } from './bridge.mjs'
 
@@ -1929,6 +1930,26 @@ test('public voice status retains its fresh roster wait', async () => {
   }
 })
 
+test('a full voice command backlog never refuses the bridge its own media release', async () => {
+  const queue = createBoundedSerialQueue(2, 1)
+  let release
+  const gate = new Promise((resolve) => { release = resolve })
+  const order = []
+  const commands = [queue.run(async () => { order.push('play'); await gate }),
+    queue.run(() => { order.push('join') })]
+  await assert.rejects(queue.run(() => {}), (error) => error.retryable === true && /command queue is full/.test(error.message))
+  const detach = queue.runInternal(() => { order.push('detach') })
+  await assert.rejects(queue.runInternal(() => {}), (error) => error.retryable === true && /internal work queue is full/.test(error.message))
+  release()
+  await Promise.all([...commands, detach])
+  assert.deepEqual(order, ['play', 'join', 'detach'])
+  // Each bound frees as its work settles; a queue without internal admission refuses it.
+  await queue.runInternal(() => { order.push('again') })
+  await assert.rejects(createBoundedSerialQueue(1).runInternal(() => {}), /internal work queue is full/)
+  queue.close()
+  await assert.rejects(queue.runInternal(() => {}), /closed/)
+})
+
 test('playback status serializes missing-media recovery and still refreshes its roster', async () => {
   const queue = createBoundedSerialQueue(16)
   let releaseAttach
@@ -2633,6 +2654,66 @@ test('voice follower unwinds a join when the target leaves while it is in flight
   assert.equal(leaves, 1)
   assert.equal(interrupts, 1)
   runtime.stop()
+})
+
+test('a presence change during an in-flight repair reconciles right after it, not a poll later', async () => {
+  const tick = () => new Promise((resolve) => setImmediate(resolve))
+  let connection = null
+  let present = true
+  let releaseRepair = null
+  const calls = []
+  const timers = []
+  const runtime = createVoiceRuntime({
+    user: { id: 'bot' }, voiceConnection: () => connection,
+    voiceRoster: () => present ? [{ userId: 'u1' }] : [], refreshVoiceRoster: async () => {}, can: () => true,
+  }, {
+    join: async (target) => { calls.push('join'); connection = { serverId: target.scopeId, channelId: target.conversationId } },
+    leave: async () => { calls.push('leave'); connection = null },
+    repair: async () => { calls.push('repair'); await new Promise((resolve) => { releaseRepair = resolve }) },
+    interrupt: () => calls.push('interrupt'),
+    onError: (reason) => calls.push(`error:${reason.message}`),
+    setTimer: (operation, delay) => { const timer = { operation, delay }; timers.push(timer); return timer },
+    clearTimer: () => {},
+  })
+  runtime.configure({ type: 'voice_configuration', followUserId: 'u1',
+    targets: [{ scopeId: 's', conversationId: 'a' }] })
+  runtime.initialReady()
+  for (let index = 0; index < 5; index++) await tick()
+  assert.deepEqual(calls, ['join'])
+  timers.pop().operation()
+  for (let index = 0; index < 5; index++) await tick()
+  assert.deepEqual(calls, ['join', 'repair'])
+  // The followed user leaves while that pass is inside repair, past its presence read.
+  present = false
+  runtime.voiceLeave({ userId: 'u1', channelId: 'a' })
+  releaseRepair()
+  for (let index = 0; index < 10; index++) await tick()
+  assert.equal(timers.at(-1).delay, 0)
+  timers.pop().operation()
+  for (let index = 0; index < 10; index++) await tick()
+  assert.equal(connection, null)
+  assert.equal(calls.filter((call) => call === 'leave').length, 1)
+  runtime.stop()
+})
+
+test('a failed media detach still leaves the voice room and keeps the detach failure', async () => {
+  const detachFailure = new Error('detach failed')
+  let connection = { serverId: 's', channelId: 'a' }
+  let leaves = 0
+  const client = { voiceConnection: () => connection,
+    async leaveVoice() { leaves++; connection = null } }
+  await assert.rejects(leaveVoiceSession(client, async () => { throw detachFailure }),
+    (error) => error === detachFailure)
+  assert.equal(leaves, 1)
+  assert.equal(connection, null)
+  await leaveVoiceSession(client, async () => {})
+  assert.equal(leaves, 1, 'no leave without a room')
+  connection = { serverId: 's', channelId: 'a' }
+  const leaveFailure = new Error('leave failed')
+  await assert.rejects(leaveVoiceSession({ voiceConnection: () => connection,
+    async leaveVoice() { throw leaveFailure } }, async () => { throw detachFailure }),
+  (error) => error instanceof AggregateError && error.errors[0] === detachFailure
+    && error.errors[1] === leaveFailure)
 })
 
 test('voice follower bounds cross-server roster refreshes to one per second', async () => {

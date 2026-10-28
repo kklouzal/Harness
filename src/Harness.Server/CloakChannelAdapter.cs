@@ -196,12 +196,11 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         try
         {
             var path = Path.Combine(AccountDirectory(account), TokenFileName);
-            if (!File.Exists(path)) return null;
-            if (new FileInfo(path).Length is <= 0 or > 8_192)
+            await using var stream = OpenIfPresent(path);
+            if (stream is null) return null;
+            if (stream.Length is <= 0 or > 8_192)
                 throw new ChannelAuthenticationUnavailableException(
                     "Stored Cloak credential has an invalid size.");
-            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
             await using var bounded = new BoundedReadStream(stream, 8192,
                 () => new ChannelAuthenticationUnavailableException("Stored Cloak credential exceeds its byte limit."), leaveOpen: true);
             using var reader = new StreamReader(bounded, new UTF8Encoding(false, true),
@@ -227,20 +226,33 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         }
     }
 
+    // Absent is "not stored". Opening first and sizing the opened handle leaves no window in
+    // which a concurrent ClearToken (runtime credential rejection) turns absence into an error.
+    private static FileStream? OpenIfPresent(string path)
+    {
+        try
+        {
+            return new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4_096,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+        }
+        catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return null;
+        }
+    }
+
     internal async Task<CloakStoredIdentity?> ReadIdentityAsync(
         ChannelAccountContext account,
         CancellationToken cancellationToken)
     {
         var path = Path.Combine(AccountDirectory(account), IdentityFileName);
-        if (!File.Exists(path)) return null;
         try
         {
-            if (new FileInfo(path).Length is <= 0 or > 16_384)
+            await using var stream = OpenIfPresent(path);
+            if (stream is null) return null;
+            if (stream.Length is <= 0 or > 16_384)
                 throw new ChannelAuthenticationUnavailableException(
                     "Stored Cloak identity metadata has an invalid size.");
-            await using var stream = new FileStream(
-                path, FileMode.Open, FileAccess.Read, FileShare.Read, 4_096,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
             await using var bounded = new BoundedReadStream(stream, 16384,
                 () => new ChannelAuthenticationUnavailableException("Stored Cloak identity metadata exceeds its byte limit."), leaveOpen: true);
             using var document = await JsonDocument.ParseAsync(bounded,

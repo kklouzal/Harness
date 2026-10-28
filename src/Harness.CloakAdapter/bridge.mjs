@@ -101,7 +101,9 @@ let terminalFailure = false
 let inputStarted = false
 const sendQueue = createBoundedSerialQueue(64)
 const directoryQueue = createBoundedSerialQueue(4)
-const voiceQueue = createBoundedSerialQueue(16)
+// Core admits at most 16 voice operations (MaxPendingSends); the bridge's own room-lifecycle
+// work has separate admission so a full command backlog can never drop a media release.
+const voiceQueue = createBoundedSerialQueue(16, 16)
 const voiceStatusQueue = createBoundedSerialQueue(16)
 const playbackStatusQueue = createBoundedSerialQueue(16)
 let quiescing = null
@@ -1032,7 +1034,7 @@ async function inspectBindingThreads(activeClient, scopeId, targets, pageBudget)
     }
     const cursorThread = [...page.threads].reverse()
       .find((thread) => thread?.pinned !== true) ?? page.threads.at(-1)
-    const cursor = threadActivityAt(cursorThread)
+    const cursor = forumPostActivityAt(cursorThread)
     if (cursor === null || cursor >= state.previousCursor)
       throw new Error('Cloak thread discovery did not advance its cursor.')
     state.previousCursor = cursor
@@ -2033,7 +2035,7 @@ async function attachVoiceMedia(connection) {
       // The room's disconnected event already made capture, context and playback
       // unavailable. Release the ended session so repair/status see no media.
       if (stopping || voiceMedia !== session) return
-      void voiceQueue.run(() => voiceMedia === session ? detachVoiceMedia() : undefined)
+      void voiceQueue.runInternal(() => voiceMedia === session ? detachVoiceMedia() : undefined)
         .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
     })
   } catch (reason) {
@@ -2073,7 +2075,11 @@ async function attachVoiceMedia(connection) {
       await refreshAllowedVoiceSubscriptions(session, speakerAllowed,
         [...voiceCaptureRoom.remoteParticipants.values()].map(participant => participant.identity))
     }
-    catch (reason) { await detachVoiceMedia(); throw reason }
+    catch (reason) {
+      try { await detachVoiceMedia() }
+      catch (cleanup) { throw new AggregateError([reason, cleanup], 'Cloak voice subscription and media cleanup failed.') }
+      throw reason
+    }
     voiceReceiveTask = consumeVoiceFrames(observeVoiceInputFailure(receiver, inputOwner.failure), speakerAllowed,
       (identity, pcm, timing) => spoolVoiceUtterance(session, connection, identity, pcm, bufferBudget, timing),
       { bufferBudget, inputOwner, speakerVersion: () => voiceRuntime?.speakerVersion,
@@ -2217,9 +2223,9 @@ export class PcmBufferBudget {
   }
 }
 
+// An active utterance only grows: chunks are appended and read whole by toBuffer.
 class PcmByteAccumulator {
   #chunks = []
-  #headOffset = 0
   #tailLength = 0
   #length = 0
   #maximum
@@ -2265,26 +2271,6 @@ class PcmByteAccumulator {
     }
   }
 
-  dropStart(length) {
-    if (!Number.isSafeInteger(length) || length < 0 || length > this.#length)
-      throw new Error('Invalid Cloak PCM prefix removal.')
-    this.#length -= length
-    while (length > 0) {
-      const firstLength = this.#chunks.length === 1
-        ? this.#tailLength : this.#chunks[0].length
-      const available = firstLength - this.#headOffset
-      if (length < available) {
-        this.#headOffset += length
-        return
-      }
-      length -= available
-      const removed = this.#chunks.shift()
-      this.#budget?.release(removed.length)
-      this.#headOffset = 0
-      if (this.#chunks.length === 0) this.#tailLength = 0
-    }
-  }
-
   toBuffer() {
     this.#budget?.reserve(this.#length)
     let result
@@ -2293,17 +2279,16 @@ class PcmByteAccumulator {
     let offset = 0
     for (let index = 0; index < this.#chunks.length; index++) {
       const chunk = this.#chunks[index]
-      const start = index === 0 ? this.#headOffset : 0
       const end = index === this.#chunks.length - 1 ? this.#tailLength : chunk.length
-      chunk.copy(result, offset, start, end)
-      offset += end - start
+      chunk.copy(result, offset, 0, end)
+      offset += end
     }
     return result
   }
   dispose() {
     for (const chunk of this.#chunks) this.#budget?.release(chunk.length)
     this.#chunks = []
-    this.#headOffset = this.#tailLength = this.#length = 0
+    this.#tailLength = this.#length = 0
   }
 }
 
@@ -2356,11 +2341,10 @@ class PcmPreRollBuffer {
     this.#length -= length
   }
 
-  retainForAppend(incomingLength, retainedMaximum = this.#maximum) {
-    if (!Number.isSafeInteger(incomingLength) || incomingLength < 0
-        || !Number.isSafeInteger(retainedMaximum) || retainedMaximum < 0)
+  retainForAppend(incomingLength) {
+    if (!Number.isSafeInteger(incomingLength) || incomingLength < 0)
       throw new Error('Invalid Cloak PCM suffix retention.')
-    const excess = this.#length + incomingLength - retainedMaximum
+    const excess = this.#length + incomingLength - this.#maximum
     if (excess > 0) this.dropStart(Math.min(excess, this.#length))
   }
 
@@ -2491,10 +2475,8 @@ export class PcmUtteranceSegmenter {
       if (this.active === null && !speech) {
         this.continuingSpeech = false
         if (this.maximumPreRollBytes > 0) {
-          const remainingBytes = bytes.subarray(sampleOffset * this.bytesPerSample)
-          this.preRoll.retainForAppend(remainingBytes.length, this.maximumPreRollBytes)
-          const skip = Math.max(0, remainingBytes.length - this.maximumPreRollBytes)
-          this.preRoll.append(remainingBytes.subarray(skip))
+          // append keeps only the newest maximumPreRollBytes (the buffer's own maximum).
+          this.preRoll.append(bytes.subarray(sampleOffset * this.bytesPerSample))
         }
         return
       }
@@ -2559,8 +2541,7 @@ export class PcmUtteranceSegmenter {
     try {
       if (!completed || !completed.admitted
           && completed.speechSamples < this.minimumSpeechSamples) return null
-      if (completed.pcm.byteLength > MAX_VOICE_PCM_BYTES)
-        throw new Error('Cloak PCM utterance exceeds the media limit.')
+      // The accumulator's append already bounds it by MAX_VOICE_PCM_BYTES.
       return completed.pcm.toBuffer()
     } finally { this.discard() }
   }
@@ -3102,17 +3083,11 @@ export function forumRecoveryBatch(messages, previous) {
   return { messages: selected, newest }
 }
 
+// A thread's or forum post's activity sort key (both carry lastActiveAt and createdAt).
 export function forumPostActivityAt(post) {
   const active = post?.lastActiveAt instanceof Date ? post.lastActiveAt.getTime() : NaN
   if (Number.isFinite(active)) return active
   const created = post?.createdAt instanceof Date ? post.createdAt.getTime() : NaN
-  return Number.isFinite(created) ? created : null
-}
-
-function threadActivityAt(thread) {
-  const active = thread?.lastActiveAt instanceof Date ? thread.lastActiveAt.getTime() : NaN
-  if (Number.isFinite(active)) return active
-  const created = thread?.createdAt instanceof Date ? thread.createdAt.getTime() : NaN
   return Number.isFinite(created) ? created : null
 }
 
@@ -3144,7 +3119,7 @@ export async function findThread(
     if (!page.hasMore) return null
     const cursorThread = [...page.threads].reverse()
       .find((thread) => thread?.pinned !== true) ?? page.threads.at(-1)
-    const cursor = threadActivityAt(cursorThread)
+    const cursor = forumPostActivityAt(cursorThread)
     if (cursor === null || cursor >= previousCursor)
       throw new Error('Cloak thread discovery did not advance its cursor.')
     previousCursor = cursor
@@ -3865,25 +3840,49 @@ export async function recoverQuestionCardWithCache(interaction, activeClient, st
   return recovery
 }
 
-export function createBoundedSerialQueue(maximum) {
-  if (!Number.isSafeInteger(maximum) || maximum < 1)
+// One serial chain. Commands and the bridge's internal work (internalMaximum > 0) are admitted
+// against separate bounds, so neither can starve the other of admission.
+export function createBoundedSerialQueue(maximum, internalMaximum = 0) {
+  if (!Number.isSafeInteger(maximum) || maximum < 1
+      || !Number.isSafeInteger(internalMaximum) || internalMaximum < 0)
     throw new Error('Invalid Cloak command queue limit.')
   let chain = Promise.resolve()
   let pending = 0
+  let internalPending = 0
   let closed = false
   const latest = new Map()
-  return {
+  const admit = (internal) => {
+    if (closed) {
+      const reason = new Error('Cloak command queue is closed; this operation was not dispatched.')
+      reason.retryable = true
+      throw reason
+    }
+    if (internal ? internalPending >= internalMaximum : pending >= maximum) {
+      const reason = new Error(internal
+        ? 'Cloak internal work queue is full; this operation was not dispatched.'
+        : 'Cloak command queue is full; this operation was not dispatched.')
+      reason.retryable = true
+      throw reason
+    }
+  }
+  const queue = {
+    // The bridge's own lifecycle work (room loss, reconnect, rejoin, follow reconcile).
+    runInternal(work) {
+      try { admit(true) } catch (reason) { return Promise.reject(reason) }
+      internalPending++
+      const result = chain.then(() => {
+        if (closed) {
+          const reason = new Error('Cloak command queue closed before this operation was dispatched.')
+          reason.retryable = true
+          throw reason
+        }
+        return work()
+      }).finally(() => { internalPending-- })
+      chain = result.catch(() => {})
+      return result
+    },
     run(work, coalesce = null) {
-      if (closed) {
-        const reason = new Error('Cloak command queue is closed; this operation was not dispatched.')
-        reason.retryable = true
-        return Promise.reject(reason)
-      }
-      if (pending >= maximum) {
-        const reason = new Error('Cloak command queue is full; this operation was not dispatched.')
-        reason.retryable = true
-        return Promise.reject(reason)
-      }
+      try { admit(false) } catch (reason) { return Promise.reject(reason) }
       pending++
       const ticket = coalesce ? {} : null
       if (coalesce) latest.set(coalesce.key, ticket)
@@ -3906,6 +3905,7 @@ export function createBoundedSerialQueue(maximum) {
     close() { closed = true },
     async settled() { await chain },
   }
+  return queue
 }
 
 function enqueueTyping(command) {
@@ -4429,8 +4429,7 @@ async function ensureVoiceSession(activeClient, target) {
   let current = activeClient.voiceConnection()
   if (current && (current.serverId !== target.scopeId
       || current.channelId !== target.conversationId)) {
-    await detachVoiceMedia()
-    await activeClient.leaveVoice()
+    await leaveVoiceSession(activeClient)
     current = null
   }
   let joined = false
@@ -4451,9 +4450,17 @@ async function ensureVoiceSession(activeClient, target) {
   return current
 }
 
-async function leaveVoiceSession(activeClient) {
-  await detachVoiceMedia()
-  if (activeClient.voiceConnection()) await activeClient.leaveVoice()
+// A failed media detach must not keep the bot in the room (quiesce leaves the same way); the
+// detach failure stays the reported one, joined by a leave failure when both fail.
+export async function leaveVoiceSession(activeClient, detach = detachVoiceMedia) {
+  let detachFailure = null
+  try { await detach() } catch (reason) { detachFailure = reason }
+  try { if (activeClient.voiceConnection()) await activeClient.leaveVoice() }
+  catch (reason) {
+    throw detachFailure === null ? reason
+      : new AggregateError([detachFailure, reason], 'Cloak voice leave failed after its media detach failed.')
+  }
+  if (detachFailure !== null) throw detachFailure
 }
 
 async function repairVoiceMedia(activeClient, target) {
@@ -4660,7 +4667,13 @@ export function createVoiceRuntime(activeClient, {
   }
 
   const queueWork = (operation) => {
-    if (stopped || !connected || workQueued) return queuedWork
+    if (stopped || !connected) return queuedWork
+    if (workQueued) {
+      // The in-flight pass may already be past its last presence read (inside repair or
+      // join); a poll right after it reconciles what this request saw.
+      pollRequested = true
+      return queuedWork
+    }
     workQueued = true
     const generation = transportGeneration
     const isCurrent = () => !stopped && connected
@@ -4677,14 +4690,7 @@ export function createVoiceRuntime(activeClient, {
       })
     return queuedWork
   }
-  const queuePoll = () => {
-    if (stopped || !connected) return queuedWork
-    if (workQueued) {
-      pollRequested = true
-      return queuedWork
-    }
-    return queueWork(poll)
-  }
+  const queuePoll = () => queueWork(poll)
   const queueReconcile = () => queueWork((isCurrent) => enqueue(() => reconcile(isCurrent)))
 
   return {
@@ -5321,7 +5327,7 @@ async function start(raw) {
     },
   })
   voiceRuntime = createVoiceRuntime(activeClient, {
-    enqueue: (operation) => voiceQueue.run(operation),
+    enqueue: (operation) => voiceQueue.runInternal(operation),
     onContextChanged: () => {
       voiceSpeakerInvalidation?.()
       voiceReceiveFrames?.refreshMuteState(identity => voiceRuntime?.speakerMuted(identity) === true)
@@ -5383,7 +5389,7 @@ async function start(raw) {
     const hadMediaSession = voiceMedia !== null
     invalidateMediaCaptures('Cloak connection was replaced.')
     interruptVoicePlayback()
-    void voiceQueue.run(async () => {
+    void voiceQueue.runInternal(async () => {
       // The SDK's reconnect rejoin announces voiceRejoined, which re-attaches.
       // Release only media whose membership did not survive the reconnect.
       if (hadMediaSession) await releaseVoiceMediaAfterDisconnect(activeClient, detachVoiceMedia)
@@ -5485,7 +5491,7 @@ async function start(raw) {
   const releaseDisconnectedVoiceMedia = () => {
     invalidateVoiceContext()
     interruptVoicePlayback()
-    void voiceQueue.run(() =>
+    void voiceQueue.runInternal(() =>
       releaseVoiceMediaAfterDisconnect(activeClient, detachVoiceMedia))
       .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
   }
@@ -5502,7 +5508,7 @@ async function start(raw) {
     invalidateVoiceContext()
     invalidateMediaCaptures('Cloak voice membership was replaced.')
     interruptVoicePlayback()
-    void voiceQueue.run(async () => {
+    void voiceQueue.runInternal(async () => {
       if (!await restoreVoiceMediaAfterRejoin(activeClient, connection,
         () => voiceMediaConnection, detachVoiceMedia, attachVoiceMedia)) return
       await activeClient.refreshVoiceRoster(connection.serverId)
@@ -5539,7 +5545,7 @@ async function start(raw) {
     if (!voiceMedia || !observed || observed.serverId !== serverId) return
     invalidateMediaCaptures('Cloak voice keys changed.')
     interruptVoicePlayback()
-    void voiceQueue.run(async () => {
+    void voiceQueue.runInternal(async () => {
       const connection = activeClient.voiceConnection()
       if (!voiceMedia || !connection || connection.serverId !== serverId) return
       try {
@@ -5549,8 +5555,7 @@ async function start(raw) {
       catch (reason) {
         emit({ type: 'error', error: safeError(reason) })
         const channelId = connection.channelId
-        await detachVoiceMedia()
-        await activeClient.leaveVoice()
+        await leaveVoiceSession(activeClient)
         const replacement = await activeClient.joinVoice(serverId, channelId, {
           muted: false, deafened: false,
         })

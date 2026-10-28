@@ -110,6 +110,32 @@ public sealed class CloakCredentialTextBoundaryTests
     }
 
     [Fact]
+    public async Task AbsentOrJustClearedCredentialsReadAsNotStored()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-absent-").FullName;
+        var account = Account();
+        var store = Store(root);
+        try
+        {
+            // No account directory at all, then a directory whose files were cleared.
+            Assert.Null(await store.ReadTokenAsync(account, default));
+            Assert.Null(await store.ReadIdentityAsync(account, default));
+            await store.WriteAsync(account, "bot.part.fixture", new("bot", "Bot"), default);
+            // What ClearToken (managed PID 1 only) and a deleted identity leave behind.
+            var directory = Path.GetDirectoryName(store.KeystorePath(account))!;
+            File.Delete(Path.Combine(directory, "token"));
+            Assert.Null(await store.ReadTokenAsync(account, default));
+            Assert.Equal(new CloakStoredIdentity("bot", "Bot"), await store.ReadIdentityAsync(account, default));
+            File.Delete(Path.Combine(directory, "identity.json"));
+            Assert.Null(await store.ReadIdentityAsync(account, default));
+            // A path that is not a readable file is unavailable, never "not stored".
+            Directory.CreateDirectory(Path.Combine(directory, "token"));
+            await Assert.ThrowsAsync<ChannelAuthenticationUnavailableException>(() => store.ReadTokenAsync(account, default));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
     [SupportedOSPlatform("linux")]
     public async Task FailedPostRenameSyncReportsPartialPublicationWithoutRollbackOrReplay()
     {
