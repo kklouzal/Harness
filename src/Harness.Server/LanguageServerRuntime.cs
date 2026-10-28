@@ -11,7 +11,8 @@ using System.Text.Json.Nodes;
 /// grace (<c>idle_timeout_minutes</c>, else <see cref="IdleTimeout"/>) so a conversation does not pay
 /// cold starts and re-indexing between turns; memory needs win over warmth: admission evicts the
 /// least recently used idle session, and housekeeping stops idle sessions while the sidecar's
-/// cgroup is above <see cref="MemoryPressureRatio"/> of its limit. Each server's own soft limit
+/// cgroup working set is above <see cref="MemoryPressureRatio"/> of its limit. Housekeeping runs
+/// only while sessions exist. Each server's own soft limit
 /// comes from its manifest (<c>memory_limit_mib</c>). Project checks run one at a time within
 /// the <c>ProjectCheck</c> bounds (docs/language-packs.md#project-checks).
 /// </summary>
@@ -90,7 +91,9 @@ internal sealed class LanguageServerManager : IAsyncDisposable
     private readonly SemaphoreSlim _formatters;
     private readonly CancellationTokenSource _stopping = new();
     private readonly List<Task> _stops = [];
-    private readonly Task _housekeeping;
+    // The housekeeping loop, guarded by _admission: started by the first admission and ended by
+    // the pass that finds no session left, so an unused runtime has no timer and does no work.
+    private Task? _housekeeping;
     private readonly LanguagePackFiles _files;
 
     internal LanguageServerManager(LanguageRuntimeOptions? options = null, TimeProvider? timeProvider = null, ILogger? logger = null)
@@ -100,8 +103,10 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         _logger = logger;
         _files = new LanguagePackFiles(_options.ToolsRoot);
         _formatters = new SemaphoreSlim(_options.MaximumConcurrentFormatters, _options.MaximumConcurrentFormatters);
-        _housekeeping = Task.Run(HousekeepingLoopAsync);
     }
+
+    /// <summary>Whether the housekeeping loop is running (it runs only while sessions exist).</summary>
+    internal bool HousekeepingActive => Volatile.Read(ref _housekeeping) is not null;
 
     internal LanguageRuntimeOptions Options => _options;
 
@@ -307,6 +312,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             _sessions[key] = session;
             session.Acquire();
             session.EnsureRunning();
+            _housekeeping ??= Task.Run(HousekeepingLoopAsync);
         }
         finally
         {
@@ -387,6 +393,21 @@ internal sealed class LanguageServerManager : IAsyncDisposable
                     // One failed pass must not end idle, unpublish and memory enforcement.
                     _logger?.LogWarning(exception, "Language-server housekeeping pass failed");
                 }
+                // Sessions enter and leave the table under the admission lock, so the next
+                // admission sees the cleared loop and starts a new one.
+                await _admission.WaitAsync(_stopping.Token);
+                try
+                {
+                    if (_sessions.IsEmpty)
+                    {
+                        _housekeeping = null;
+                        return;
+                    }
+                }
+                finally
+                {
+                    _admission.Release();
+                }
             }
         }
         catch (OperationCanceledException) when (_stopping.IsCancellationRequested) { }
@@ -404,7 +425,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             string? reason = null;
             if (index is not null && !index.Any(entry => entry.Id == session.Pack.Id && entry.ManifestSha256 == session.Pack.Manifest.Sha256))
                 reason = "its language pack is no longer published";
-            else if (!session.InUse && now - session.LastUsed >= IdleGrace(session.Pack))
+            else if (session.IsIdleFor(IdleGrace(session.Pack), now))
                 reason = "it was idle";
             else if (session.MeasureMemory() is { } exceeded)
             {
@@ -415,7 +436,8 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             await _admission.WaitAsync();
             try
             {
-                if (session.InUse && reason == "it was idle") continue;
+                // A use (admission, release or a listing's touch) since the check above keeps the session.
+                if (reason == "it was idle" && !session.IsIdleFor(IdleGrace(session.Pack), _time.GetUtcNow())) continue;
                 _sessions.TryRemove(new KeyValuePair<string, LanguageSession>(session.Key, session));
             }
             finally
@@ -432,8 +454,10 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         pack.Manifest.LanguageServer.IdleTimeoutMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : _options.IdleTimeout;
 
     /// <summary>
-    /// The sidecar cgroup's memory use as a fraction of its limit (cgroup v2 <c>memory.current</c> /
-    /// <c>memory.max</c>); null without a readable, finite limit.
+    /// The sidecar cgroup's working set as a fraction of its limit: cgroup v2 <c>memory.current</c>
+    /// less the <c>inactive_file</c> page cache of <c>memory.stat</c> (what the kubelet counts as the
+    /// working set; the kernel reclaims inactive cache before it OOM-kills), over <c>memory.max</c>.
+    /// Without a readable <c>memory.stat</c> the whole usage counts. Null without a readable, finite limit.
     /// </summary>
     internal double? MemoryPressure()
     {
@@ -443,9 +467,22 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             if (limit == "max" || !long.TryParse(limit, out var maximum) || maximum <= 0) return null;
             if (!long.TryParse(File.ReadAllText(Path.Combine(_options.CgroupDirectory, "memory.current")).Trim(), out var current))
                 return null;
-            return (double)current / maximum;
+            return (double)Math.Max(0, current - InactiveFileBytes()) / maximum;
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    private long InactiveFileBytes()
+    {
+        try
+        {
+            foreach (var line in File.ReadLines(Path.Combine(_options.CgroupDirectory, "memory.stat")))
+                if (line.StartsWith("inactive_file ", StringComparison.Ordinal))
+                    return long.TryParse(line.AsSpan("inactive_file ".Length), System.Globalization.NumberStyles.None,
+                        System.Globalization.CultureInfo.InvariantCulture, out var bytes) ? bytes : 0;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        return 0;
     }
 
     // Warm idle sessions yield to commands: under cgroup memory pressure the least recently used
@@ -475,9 +512,15 @@ internal sealed class LanguageServerManager : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _stopping.Cancel();
-        try { await _housekeeping; }
-        catch (OperationCanceledException) { }
-        // Admission refuses new sessions once _stopping is set (checked under the admission lock).
+        // Admission refuses new sessions (and loops) once _stopping is set (checked under the admission lock).
+        await _admission.WaitAsync();
+        var housekeeping = _housekeeping;
+        _admission.Release();
+        if (housekeeping is not null)
+        {
+            try { await housekeeping; }
+            catch (OperationCanceledException) { }
+        }
         await _admission.WaitAsync();
         var sessions = _sessions.Values.ToArray();
         _sessions.Clear();
@@ -510,11 +553,28 @@ internal sealed record LanguageSessionStatus(
 /// <summary>Starting confined pack processes (language servers, linters, formatters) and observing their resources.</summary>
 internal static class LanguageProcess
 {
+    /// <summary>
+    /// Bound of a pack process's command line in UTF-8 bytes. The trusted launcher and the managed
+    /// sandbox both receive it as one argv string, which Linux limits to MAX_ARG_STRLEN (128 KiB
+    /// with its terminator; execve fails with E2BIG above it); the margin covers the managed
+    /// fallback's <c>umask</c> prefix.
+    /// </summary>
+    internal const int MaximumCommandBytes = 96 << 10;
+
+    /// <summary>The bytes <paramref name="argument"/> adds to the command line (quoted, with its separator).</summary>
+    internal static int ArgumentBytes(string argument) => Encoding.UTF8.GetByteCount(Quote(argument)) + 1;
+
+    /// <summary>The command-line bytes of <paramref name="argv"/>: <c>exec</c> and each quoted argument.</summary>
+    internal static long CommandBytes(IEnumerable<string> argv) => 4 + argv.Sum(argument => (long)ArgumentBytes(argument));
+
     /// <param name="overrides">Already expanded variables applied last (project checks: their scratch HOME and offline settings).</param>
     internal static Process Start(LanguageRoot root, InstalledLanguagePack pack, IReadOnlyList<string> argv,
         IReadOnlyDictionary<string, string> environment, bool useTrustedLauncher, IReadOnlyDictionary<string, string>? overrides = null)
     {
         var command = "exec " + string.Join(' ', argv.Select(Quote));
+        if (Encoding.UTF8.GetByteCount(command) > MaximumCommandBytes)
+            throw new LanguageOperationException(LanguageStatus.Failed,
+                $"The command line is {Encoding.UTF8.GetByteCount(command)} bytes, above the {MaximumCommandBytes} byte bound.");
         var startInfo = ExecSandbox.BuildStartInfo(root.Directory, command, useTrustedLauncher, policy: root.Policy);
         ExecTool.ApplyEnvironment(startInfo, root.Directory, root.Policy);
         // The pack's own toolchain applies even before it is visible through the published index.

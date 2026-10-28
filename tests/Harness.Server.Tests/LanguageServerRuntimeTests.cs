@@ -274,8 +274,18 @@ public sealed class LanguageServerRuntimeTests
             await fixture.Manager.HousekeepAsync();
             Assert.Equal(2, fixture.Manager.Status().Count);
 
+            // Usage above the threshold that is mostly reclaimable page cache (npm install, cargo build and git
+            // leave plenty) is no pressure: the working set is usage less inactive_file, as the kubelet counts it.
+            File.WriteAllText(Path.Combine(cgroup, "memory.current"), "950\n");
+            File.WriteAllText(Path.Combine(cgroup, "memory.stat"), "anon 300\nfile 650\nactive_file 100\ninactive_file 550\n");
+            Assert.Equal(0.4, fixture.Manager.MemoryPressure());
+            await fixture.Manager.HousekeepAsync();
+            Assert.Equal(2, fixture.Manager.Status().Count);
+
             // 82 % of the limit: one 0.05 step above the 80 % threshold stops the least recently used idle session.
-            File.WriteAllText(Path.Combine(cgroup, "memory.current"), "820\n");
+            File.WriteAllText(Path.Combine(cgroup, "memory.stat"), "anon 800\nfile 140\nactive_file 10\ninactive_file 130\n");
+            File.WriteAllText(Path.Combine(cgroup, "memory.current"), "950\n");
+            Assert.Equal(0.82, fixture.Manager.MemoryPressure()!.Value, 6);
             await fixture.Manager.HousekeepAsync();
             Assert.Equal("agent:other", Assert.Single(fixture.Manager.Status()).RootKey);
             File.WriteAllText(Path.Combine(cgroup, "memory.max"), "max\n");
@@ -285,6 +295,33 @@ public sealed class LanguageServerRuntimeTests
         {
             Directory.Delete(cgroup, recursive: true);
         }
+    }
+
+    [Fact]
+    public async Task HousekeepingRunsOnlyWhileSessionsExist()
+    {
+        var clock = new ManualLanguageClock(DateTimeOffset.UtcNow);
+        await using var fixture = new LanguageRuntimeFixture(new LanguageRuntimeOptions
+        {
+            IdleTimeout = TimeSpan.FromMinutes(1),
+            HousekeepingInterval = TimeSpan.FromMilliseconds(50)
+        }, clock);
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest());
+        var token = TestContext.Current.CancellationToken;
+        Assert.False(fixture.Manager.HousekeepingActive); // An unused runtime has no timer.
+        await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, token);
+        Assert.True(fixture.Manager.HousekeepingActive);
+        await Task.Delay(200, token);
+        Assert.Single(fixture.Manager.Status()); // Warm within its grace.
+        clock.Advance(TimeSpan.FromMinutes(2));
+        // The pass that stops the last (idle) session also ends the loop.
+        for (var attempt = 0; attempt < 200 && (fixture.Manager.HousekeepingActive || fixture.Manager.Status().Count > 0); attempt++)
+            await Task.Delay(50, token);
+        Assert.Empty(fixture.Manager.Status());
+        Assert.False(fixture.Manager.HousekeepingActive);
+        // The next admission starts it again.
+        await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, token);
+        Assert.True(fixture.Manager.HousekeepingActive);
     }
 
     [Fact]

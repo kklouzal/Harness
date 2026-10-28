@@ -236,6 +236,76 @@ public sealed class LanguagePackPostgreSqlTests
         }
     }
 
+    /// <summary>Fails the install (corrupt bytes) after damaging the index, as a failing tools volume would, while <c>Damage</c> is set.</summary>
+    private sealed class DamagingHandler(byte[] archive, string indexPath) : HttpMessageHandler
+    {
+        internal volatile bool Damage = true;
+
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var damage = Damage;
+            if (damage) File.WriteAllText(indexPath, "{");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new ByteArrayContent(damage ? archive.Select(value => (byte)~value).ToArray() : archive)
+            });
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task AnIndexUnreadableAfterAFailedOperationIsReadAgainByTheNextInstall()
+    {
+        var user = await InitializeAsync();
+        var tools = Directory.CreateTempSubdirectory("harness-tools-index-");
+        var store = new LanguagePackStore(ConnectionString);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await ClearAsync();
+            var files = new LanguagePackFiles(tools.FullName);
+            var (manifest, bytes, archive) = FakePack();
+            var handler = new DamagingHandler(archive, files.IndexPath);
+            var readiness = new DatabaseInitializationReadiness();
+            readiness.MarkReady();
+            var manager = new LanguagePackManager(new LanguagePackCatalog([(manifest, bytes)]),
+                new LanguagePackInstaller(files, new LanguagePackDownloader(new HttpMessageInvoker(handler))), store, readiness,
+                NullLogger<LanguagePackManager>.Instance, TimeProvider.System);
+            await manager.StartAsync(CancellationToken.None);
+            try
+            {
+                await manager.WaitRecoveredAsync(token);
+                Assert.Null(manager.VolumeError);
+                async Task SettleAsync()
+                {
+                    for (var attempt = 0; attempt < 200 && manager.Progress("fake") is not null; attempt++) await Task.Delay(50, token);
+                    Assert.Null(manager.Progress("fake"));
+                }
+                Assert.Equal("accepted", await manager.RequestInstallAsync("fake", user.Id, token));
+                await SettleAsync();
+                Assert.Contains("could not be read after a failed operation", manager.VolumeError);
+                // Still unreadable: refused with the reason.
+                Assert.Equal("tools_volume_unavailable", await manager.RequestInstallAsync("fake", user.Id, token));
+                // Repaired (without a restart): the next request reads it again and proceeds.
+                files.ReplaceIndex([]);
+                handler.Damage = false;
+                Assert.Equal("accepted", await manager.RequestInstallAsync("fake", user.Id, token));
+                Assert.Null(manager.VolumeError);
+                await SettleAsync();
+                Assert.Equal("fake", Assert.Single(manager.Installed).Id);
+            }
+            finally
+            {
+                await manager.StopAsync(CancellationToken.None);
+            }
+        }
+        finally
+        {
+            await ClearAsync();
+            await PostgresTestSupport.DeleteUsers(ConnectionString, user.Id);
+            LanguagePackFiles.DeleteTree(tools.FullName);
+        }
+    }
+
     // Project language settings end to end: creation with a pack selection, format switch and the
     // packs' default ignores in the initial commit; updates; and the coding overlay's toolchain notes.
     [PostgreSqlFact]

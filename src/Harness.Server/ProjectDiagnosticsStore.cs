@@ -241,7 +241,37 @@ internal sealed class ProjectDiagnosticsStore(string connectionString)
             """, connection, transaction);
         command.Parameters.AddWithValue("c", conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return null;
+        return await reader.ReadAsync(cancellationToken) ? ReadSummary(reader) : null;
+    }
+
+    /// <summary>
+    /// A turn frame's single read: the stored summary (as <see cref="LoadSummaryAsync(Guid, CancellationToken)"/>)
+    /// and the project's language-pack selection (null: every installed pack), so a worktree without a
+    /// summary is queued for its first analysis only when a pack applies. <c>Exists</c> is false
+    /// without a branch record.
+    /// </summary>
+    internal async Task<(bool Exists, ProjectSummaryState? Summary, IReadOnlyList<string>? SelectedPacks)> LoadFrameStateAsync(
+        Guid conversationId, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT a.summary::text, a.summary_key, a.revision, a.checkpoint_sequence, coalesce(k.sequence, 0), k.tree_sha,
+                   a.conversation_id IS NOT NULL, p.language_packs
+            FROM project_branches b JOIN projects p ON p.id = b.project_id
+            LEFT JOIN project_diagnostic_analyses a ON a.conversation_id = b.conversation_id
+            LEFT JOIN LATERAL (SELECT tree_sha, sequence FROM coding_checkpoints WHERE conversation_id = b.conversation_id
+                               ORDER BY sequence DESC LIMIT 1) k ON a.conversation_id IS NOT NULL
+            WHERE b.conversation_id = @c;
+            """, connection);
+        command.Parameters.AddWithValue("c", conversationId);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return (false, null, null);
+        return (true, reader.GetBoolean(6) ? ReadSummary(reader) : null, reader.IsDBNull(7) ? null : reader.GetFieldValue<string[]>(7));
+    }
+
+    // Columns 0-5: summary, summary_key, revision, checkpoint_sequence, latest checkpoint sequence and tree.
+    private static ProjectSummaryState ReadSummary(NpgsqlDataReader reader)
+    {
         var summary = JsonSerializer.Deserialize<ProjectDiagnosticsSummary>(reader.GetString(0), SummaryJson)
                       ?? throw new InvalidOperationException("A stored project-diagnostics summary is empty.");
         return new(summary, reader.GetString(1), reader.GetInt64(2), reader.GetInt32(3), reader.GetInt32(4),

@@ -1,3 +1,5 @@
+// The project-check sandbox is Linux-only; Unix modes are part of what these tests check.
+#pragma warning disable CA1416
 using System.Text.Json.Nodes;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
@@ -315,6 +317,94 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         result = Assert.Single((await new LanguageProjectCheckRunner(bounded.Manager).RunAsync(Root(), ["fake"], null,
             TimeSpan.FromSeconds(60), Token)).Packs);
         Assert.Contains("run 1 ", result.Items.Single(item => item.Code == "scratch-runs").Message);
+    }
+
+    private string Scratch(string name) =>
+        Path.Combine(_layout.Project, "caches", "project-checks", _layout.ConversationId.ToString("D"), name);
+
+    [Fact]
+    public async Task ACheckThatCannotStartFailsAloneAndTheOtherPacksResultsSurvive()
+    {
+        Publish("fake", Check("probe", "project", ["probe"]));
+        var other = LanguagePackTestKit.Manifest("other", patterns: ["*.other"]);
+        other["project_checks"] = new JsonArray(Check("lint", "files", ["files", "${files}"], files: ["*.other"]));
+        _runtime.Publish(other);
+        Write("a.other");
+        // The check's scratch cannot be prepared (its HOME is a file), as a full or damaged volume would refuse it.
+        Directory.CreateDirectory(Scratch("fake.probe"));
+        File.WriteAllText(Path.Combine(Scratch("fake.probe"), "home"), "");
+        var reply = await new LanguageProjectCheckRunner(_runtime.Manager).RunAsync(Root(), ["fake", "other"], null, TimeSpan.FromSeconds(60), Token);
+        var failed = reply.Packs.Single(result => result.Pack == "fake");
+        Assert.Equal(("probe", "failed"), (failed.Check, failed.Status));
+        Assert.Contains("fake probe could not run", failed.Message);
+        var lint = reply.Packs.Single(result => result.Pack == "other");
+        Assert.Equal(("lint", "ok"), (lint.Check, lint.Status));
+        Assert.Equal("a.other", Assert.Single(lint.Items).Path);
+    }
+
+    [Fact]
+    public async Task LongFileListsStayWithinTheCommandLineBound()
+    {
+        Publish("fake", Check("lint", "files", ["files", "${files}"]));
+        // 2,000 files of 80-character paths: about 170 KiB of arguments, above the kernel's 128 KiB per argv string.
+        var paths = Enumerable.Range(0, 2_000).Select(index => $"src/a-directory-with-a-descriptive-name/a-file-with-a-long-descriptive-name-{index:D4}.fake").ToArray();
+        foreach (var path in paths) Write(path);
+        var result = await RunOneAsync("fake");
+        Assert.Equal(("ok", true), (result.Status, result.Truncated));
+        Assert.InRange(result.AnalyzedFiles!.Value, 1_000, 1_999);
+        Assert.Equal(result.AnalyzedFiles, result.Totals.Warning);
+        Assert.Equal(paths.Take(result.AnalyzedFiles!.Value), result.Items.Select(item => item.Path).Order(StringComparer.Ordinal));
+        Assert.Contains($"Only the first {result.AnalyzedFiles} files (in path order) were checked", result.Message);
+
+        // Changed files that do not fit one command line become a whole-root run (it replaces every result).
+        var scoped = await RunOneAsync("fake", changed: paths);
+        Assert.Null(scoped.ScopedPaths);
+        Assert.Equal(("ok", true, result.AnalyzedFiles), (scoped.Status, scoped.Truncated, scoped.AnalyzedFiles));
+        // A few changed files still run scoped.
+        Assert.Equal(paths[..3], (await RunOneAsync("fake", changed: paths[..3])).ScopedPaths);
+    }
+
+    [Fact]
+    public async Task PreparingTheScratchRemovesWhatTheLastRunLeftWithoutFollowingLinks()
+    {
+        Publish("fake", Check("probe", "project", ["probe"]));
+        Assert.Equal("ok", (await RunOneAsync("fake")).Status);
+        var outside = Directory.CreateTempSubdirectory("harness-outside-").FullName;
+        try
+        {
+            var inner = Path.Combine(outside, "inner");
+            Directory.CreateDirectory(inner);
+            File.SetUnixFileMode(inner, UnixFileMode.UserRead | UnixFileMode.UserExecute | UnixFileMode.GroupRead);
+            File.WriteAllText(Path.Combine(outside, "kept.txt"), "x");
+            // The previous run (project code) replaced its TMPDIR with a link to a directory outside the sandbox.
+            var temporary = Path.Combine(Scratch("fake.probe"), "tmp");
+            Directory.Delete(temporary, recursive: true);
+            Directory.CreateSymbolicLink(temporary, outside);
+            Assert.Equal("ok", (await RunOneAsync("fake")).Status);
+            Assert.Null(new DirectoryInfo(temporary).LinkTarget); // The link went; a fresh TMPDIR took its place.
+            Assert.False(Path.Exists(Path.Combine(temporary, "kept.txt")));
+            Assert.True(File.Exists(Path.Combine(outside, "kept.txt")));
+            Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserExecute | UnixFileMode.GroupRead, File.GetUnixFileMode(inner));
+
+            // A real TMPDIR with read-only directories and nested links is emptied; link targets stay.
+            var readOnly = Path.Combine(temporary, "module", "pkg");
+            Directory.CreateDirectory(readOnly);
+            File.WriteAllText(Path.Combine(readOnly, "file.go"), "x");
+            File.CreateSymbolicLink(Path.Combine(readOnly, "link"), Path.Combine(outside, "kept.txt"));
+            Directory.CreateSymbolicLink(Path.Combine(temporary, "dirlink"), outside);
+            File.SetUnixFileMode(readOnly, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(Path.GetDirectoryName(readOnly)!, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            Assert.Equal("ok", (await RunOneAsync("fake")).Status);
+            Assert.False(Path.Exists(Path.Combine(temporary, "module")));
+            Assert.False(Path.Exists(Path.Combine(temporary, "dirlink")));
+            Assert.True(File.Exists(Path.Combine(outside, "kept.txt")));
+            Assert.True(Directory.Exists(inner));
+        }
+        finally
+        {
+            File.SetUnixFileMode(Path.Combine(outside, "inner"), UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            Directory.Delete(outside, recursive: true);
+        }
     }
 
     [Fact]

@@ -70,6 +70,9 @@ internal sealed class LanguageSession
     /// <summary>Records a use that needs no server (listing analysed files): it restarts the idle grace.</summary>
     internal LanguageSession Touch() { lock (_gate) LastUsed = _time.GetUtcNow(); return this; }
 
+    /// <summary>No request holds the session and its last use is at least <paramref name="grace"/> before <paramref name="now"/>.</summary>
+    internal bool IsIdleFor(TimeSpan grace, DateTimeOffset now) { lock (_gate) return _users == 0 && now - LastUsed >= grace; }
+
     /// <summary>Starts the servers when none run, or restarts crashed ones once their backoff elapsed.</summary>
     internal void EnsureRunning()
     {
