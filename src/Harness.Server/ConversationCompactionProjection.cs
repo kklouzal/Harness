@@ -228,8 +228,9 @@ internal static class ConversationCompactionProjection
 //   sequence-zero anchor (one user message per run); for an ordinary cutoff it is the latest
 //   in-scope visible run-less user message strictly before the cutoff message (or the cutoff
 //   message itself), a subset of the users that can start that group. Ties never omit.
-// - A row's group CreatedAt is at most its bound: a run row's run user message, a run-less
-//   message's own created_at (an ordinary group starts at its earliest message).
+// - A row's group CreatedAt is at most its bound: a run row's run user message (looked up in
+//   the scope; a run whose user message is elsewhere is never omitted), a run-less message's
+//   own created_at (an ordinary group starts at its earliest message).
 // So bound < T implies the row's group precedes the cutoff group. Apply rejects any omitted
 // row it would return. Payload decoding of omitted rows is not performed: those rows are never
 // rendered, measured or sent.
@@ -271,21 +272,41 @@ internal static class CompactedHistoryPayload
         $function$;
         """;
 
-    // OFFSET 0 keeps both subqueries from being pulled up: inlined, the floor and the per-row
-    // anchor lookup were copied into every payload column (planned and evaluated once each).
-    // FROM-clause addition for the messages (or tool_executions) row aliased rowAlias: one floor
-    // relation and the per-row `payload.omitted` flag. keep is a predicate that never omits
-    // (e.g. the active run's own rows); messages need isMessage for their run-less bound. A null
-    // scope omits nothing: the loader's full load, kept as the equivalence oracle of the tests.
+    // FROM-clause addition for the messages (or tool_executions) row aliased rowAlias: one row
+    // holding the floor and the scope's runs whose user message precedes it (a JSON object keyed
+    // by run ID; one user message per run), then the per-row `payload.omitted` flag. keep is a
+    // predicate that never omits (e.g. the active run's own rows); messages need isMessage for
+    // their run-less bound. A null scope omits nothing: the loader's full load, kept as the
+    // tests' equivalence oracle.
+    // Both are uncorrelated scalar subqueries (InitPlans), so they are computed once per statement
+    // whatever the join order: planned on stale statistics (a restored or bulk-loaded table), a
+    // floor relation, a join or a per-row subplan was re-executed per row (seconds on a long
+    // history), and a per-row subplan's cost crossed the JIT threshold (~0.5 s of compilation). A
+    // run row is a key lookup (binary search) in the object. OFFSET 0 keeps the floor row and the
+    // flag from being copied into every payload column.
     internal static string Join(string rowAlias, string? scope, bool isMessage, string? keep = null) => $"""
-        CROSS JOIN (SELECT {(scope is null ? "NULL::timestamptz" : $"harness_compacted_payload_floor({scope})")} AS at OFFSET 0) payload_floor
+        CROSS JOIN (SELECT {(scope is null ? "NULL::timestamptz" : $"(SELECT {Floor(scope)})")} AS at,
+            {PrefixRuns(scope)} AS runs OFFSET 0) payload_floor
         CROSS JOIN LATERAL (SELECT CASE
             WHEN payload_floor.at IS NULL{(keep is null ? "" : $" OR ({keep})")} THEN FALSE
             {(isMessage ? $"WHEN {rowAlias}.run_id IS NULL THEN {rowAlias}.created_at < payload_floor.at" : "")}
-            ELSE COALESCE((SELECT payload_anchor.created_at FROM messages payload_anchor
-                WHERE payload_anchor.run_id={rowAlias}.run_id AND payload_anchor.role='user') < payload_floor.at, FALSE)
+            ELSE COALESCE(payload_floor.runs ? {rowAlias}.run_id::text, FALSE)
             END AS omitted OFFSET 0) payload
         """;
+
+    private static string Floor(string scope) => $"harness_compacted_payload_floor({scope})";
+
+    // The scope's runs whose user message precedes the floor, as {"run id": true}; none without a
+    // scope or a floor. OFFSET 0: pulled up, the floor function ran once per scanned message.
+    private static string PrefixRuns(string? scope) => scope is null
+        ? "NULL::jsonb"
+        : $"""
+          (SELECT CASE WHEN payload_bound.at IS NULL THEN NULL ELSE (
+               SELECT jsonb_object_agg(payload_anchor.run_id::text, TRUE) FROM messages payload_anchor
+               WHERE payload_anchor.execution_scope_id={scope} AND payload_anchor.role='user'
+                 AND payload_anchor.run_id IS NOT NULL AND payload_anchor.created_at < payload_bound.at) END
+           FROM (SELECT {Floor(scope)} AS at OFFSET 0) payload_bound)
+          """;
 
     // A payload column, NULL for an omitted row (CASE evaluates the column only when kept).
     internal static string Column(string expression) => $"CASE WHEN payload.omitted THEN NULL ELSE {expression} END";
