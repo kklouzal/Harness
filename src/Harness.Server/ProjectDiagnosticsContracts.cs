@@ -17,40 +17,29 @@ internal interface IProjectCheckRunner
         CancellationToken cancellationToken);
 }
 
-/// <summary>Shared vocabulary and bounds of the project-diagnostics cache.</summary>
+/// <summary>
+/// Shared vocabulary and bounds of the project-diagnostics cache. The item bounds are the project-check
+/// contract's (<see cref="ProjectCheckItem"/>, <see cref="LanguagePackProjectChecks"/>), so a reply the
+/// packs produce always fits the cache.
+/// </summary>
 internal static partial class ProjectDiagnostics
 {
-    internal const int MaximumItemsPerCheck = 2_000;
-    internal const int MaximumMessageLength = 500;
-    internal const int MaximumLabelLength = 100;
-    internal const int MaximumPathLength = 1_024;
+    internal const int MaximumItemsPerCheck = LanguagePackProjectChecks.MaximumItemsPerCheck;
+    internal const int MaximumMessageLength = ProjectCheckItem.MaximumMessageCharacters;
+    internal const int MaximumLabelLength = ProjectCheckItem.MaximumLabelCharacters;
+    internal const int MaximumPathLength = ProjectCheckItem.MaximumPathCharacters;
     internal const int MaximumChecksPerAnalysis = 64;
     internal const int MaximumScopedPaths = 500;
-    internal const string LanguageServerCheck = "language-server";
+    internal const string LanguageServerCheck = LanguagePackManifest.ReservedCheckId;
 
     internal static readonly string[] Statuses = ["ok", "timeout", "failed", "unavailable", "skipped"];
 
-    /// <summary>Severity ranks as stored: 0 error, 1 warning, 2 information, 3 hint.</summary>
+    /// <summary>Severity ranks as stored (<see cref="ProjectCheckItem.SeverityRank"/>), named as the tool and API report them.</summary>
     internal static readonly string[] SeverityNames = ["error", "warning", "information", "hint"];
-
-    internal static int? SeverityRank(string severity) => severity switch
-    {
-        "error" => 0,
-        "warning" => 1,
-        "info" or "information" => 2,
-        "hint" => 3,
-        _ => null
-    };
-
-    internal static bool IsPackId(string value) => PackIdPattern().IsMatch(value);
 
     internal static bool IsCheckId(string value) => CheckIdPattern().IsMatch(value);
 
-    internal static bool IsRootRelativePath(string value) =>
-        value.Length <= MaximumPathLength && TextBounds.IsPersistable(value) && LanguagePackManifest.IsSafeRelativePath(value);
-
-    [GeneratedRegex("^[a-z][a-z0-9-]{0,31}$", RegexOptions.CultureInvariant)]
-    private static partial Regex PackIdPattern();
+    internal static bool IsRootRelativePath(string value) => LanguagePackManifest.IsSafeRelativePath(value, MaximumPathLength);
 
     [GeneratedRegex("^[a-z][a-z0-9_.-]{0,63}$", RegexOptions.CultureInvariant)]
     private static partial Regex CheckIdPattern();
@@ -110,7 +99,7 @@ internal static class ProjectCheckReplies
         foreach (var item in result.Items)
         {
             if (!ProjectDiagnostics.IsRootRelativePath(item.Path)) return Failed("an item path is not a safe root-relative path");
-            if (ProjectDiagnostics.SeverityRank(item.Severity) is not { } rank) return Failed($"unknown severity '{TextBounds.BoundDiagnostic(item.Severity, 40)}'");
+            if (ProjectCheckItem.SeverityRank(item.Severity) is not { } rank) return Failed($"unknown severity '{TextBounds.BoundDiagnostic(item.Severity, 40)}'");
             if (item.Line < 0 || item.Column < 0) return Failed("negative position");
             if (item.Message.Length is 0 or > ProjectDiagnostics.MaximumMessageLength || !TextBounds.IsPersistable(item.Message))
                 return Failed($"a message is empty, longer than {ProjectDiagnostics.MaximumMessageLength} characters or not valid text");

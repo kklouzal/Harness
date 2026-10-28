@@ -22,7 +22,7 @@ internal sealed record LanguageRuntimeOptions
     internal TimeSpan IdleTimeout { get; init; } = TimeSpan.FromMinutes(60);
     internal string CgroupDirectory { get; init; } = "/sys/fs/cgroup";
     internal double MemoryPressureRatio { get; init; } = 0.8;
-    internal int MaximumProjectCheckItems { get; init; } = 2_000;
+    internal int MaximumProjectCheckItems { get; init; } = LanguagePackProjectChecks.MaximumItemsPerCheck;
     internal int MaximumProjectCheckOutputBytes { get; init; } = 4 << 20;
     internal int MaximumProjectCheckFiles { get; init; } = 5_000;
     internal long MaximumProjectCheckResidentBytes { get; init; } = 1536L << 20;

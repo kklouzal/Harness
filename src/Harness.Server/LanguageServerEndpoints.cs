@@ -168,7 +168,7 @@ internal static class LanguageServerEndpoints
                         || !LanguagePackManifest.IsSafeRelativePath(id) || id.Contains('/'))))
                     throw new ArgumentException("Project-check pack ids are invalid.");
                 if (request.ChangedPaths is { } changed && (changed.Count > LanguagePackProjectChecks.MaximumChangedPaths
-                        || changed.Any(path => path is null || path.Length > 1024 || !LanguagePackManifest.IsSafeRelativePath(path))))
+                        || changed.Any(path => path is null || !LanguagePackManifest.IsSafeRelativePath(path, ProjectCheckItem.MaximumPathCharacters))))
                     throw new ArgumentException("Changed paths must be at most 2,000 safe root-relative paths.");
                 var root = ResolveProjectCheckRoot(workspaces, request.Root);
                 var reply = await projectChecks.RunAsync(root, request.Packs, request.ChangedPaths,

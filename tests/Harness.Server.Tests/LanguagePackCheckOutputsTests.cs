@@ -140,7 +140,28 @@ public sealed class LanguagePackCheckOutputsTests
         Assert.Equal(("in.c", 3, 4, "error", "e", "gcc"), Shape(Assert.Single(parsed.Items)));
         var clipped = LanguagePackCheckOutputs.Parse(LanguagePackCheckOutputs.Gcc,
             Encoding.UTF8.GetBytes($"a.c:1:1: warning: {new string('m', 900)}\n"), true, "/r", "gcc");
-        Assert.Equal(LanguagePackCheckOutputs.MaximumMessageCharacters, Assert.Single(clipped.Items).Message.Length);
+        Assert.Equal(ProjectCheckItem.MaximumMessageCharacters, Assert.Single(clipped.Items).Message.Length);
+    }
+
+    // The parsers' bounds are the cache's: a parsed finding never makes the view refuse a whole result
+    // (a long path or code, a surrogate pair at the message cut, NUL in tool text).
+    [Fact]
+    public void ParsedFindingsFitTheProjectDiagnosticsContract()
+    {
+        var path = string.Join('/', Enumerable.Repeat(new string('d', 99), 6)) + "/a.c";
+        var message = new string('m', ProjectCheckItem.MaximumMessageCharacters - 2) + "\U0001F600\U0001F600 tail";
+        var code = new string('c', 120);
+        var parsed = LanguagePackCheckOutputs.Parse(LanguagePackCheckOutputs.Gcc,
+            Encoding.UTF8.GetBytes($"{path}:1:1: warning: {message} [{code}]\nb.c:2:1: error: nul\0inside\n"), true, "/r", "clang-tidy");
+        Assert.False(parsed.Malformed);
+        Assert.Equal(2, parsed.Items.Count);
+        var cut = parsed.Items[0];
+        Assert.Equal((path, ProjectCheckItem.MaximumLabelCharacters), (cut.Path, cut.Code!.Length));
+        Assert.EndsWith("m…", cut.Message);
+        Assert.Equal("nul\uFFFDinside", parsed.Items[1].Message);
+        var result = new ProjectCheckResult("c-cpp", "clang-tidy", "ok", 1, null, false, ProjectCheckTotals.Of(parsed.Items), parsed.Items);
+        var outcome = ProjectCheckReplies.Validate(result, scopedRun: false);
+        Assert.Equal(("ok", 2), (outcome.Status, outcome.Results!.Items.Count));
     }
 
     [Theory]

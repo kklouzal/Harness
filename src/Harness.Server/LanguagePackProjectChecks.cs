@@ -7,18 +7,9 @@ internal sealed record ProjectCheckTotals(int Error, int Warning, int Info, int 
 
     internal static ProjectCheckTotals Of(IEnumerable<ProjectCheckItem> items)
     {
-        int error = 0, warning = 0, info = 0, hint = 0;
-        foreach (var item in items)
-        {
-            switch (item.Severity)
-            {
-                case "error": error++; break;
-                case "warning": warning++; break;
-                case "info": info++; break;
-                default: hint++; break;
-            }
-        }
-        return new(error, warning, info, hint);
+        var counts = new int[4];
+        foreach (var item in items) counts[ProjectCheckItem.SeverityRank(item.Severity) ?? 3]++;
+        return new(counts[0], counts[1], counts[2], counts[3]);
     }
 }
 
@@ -68,6 +59,7 @@ internal sealed class LanguagePackProjectChecks(ILanguagePackSource packs, IExec
 {
     internal const int MaximumTimeoutSeconds = 1_800;
     internal const int MaximumChangedPaths = 2_000;
+    internal const int MaximumItemsPerCheck = 2_000;
     internal static readonly TimeSpan DefaultTimeout = TimeSpan.FromMinutes(15);
     internal static readonly TimeSpan TransportGrace = TimeSpan.FromSeconds(20);
 
@@ -75,10 +67,6 @@ internal sealed class LanguagePackProjectChecks(ILanguagePackSource packs, IExec
     internal const int MaximumReplyBytes = 960_000;
 
     private static readonly System.Text.Json.JsonSerializerOptions ReplyJson = new(System.Text.Json.JsonSerializerDefaults.Web);
-
-    /// <summary>Runs every applicable check of <paramref name="packIds"/> (all installed packs when null) over the whole root.</summary>
-    internal Task<ProjectCheckReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds, CancellationToken token) =>
-        RunAsync(root, packIds, null, DefaultTimeout, token);
 
     /// <summary>Runs the checks scoped to <paramref name="changedPaths"/> (null: a full run) within the default budget.</summary>
     public Task<ProjectCheckReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds,

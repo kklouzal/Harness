@@ -131,7 +131,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             if (!File.Exists(requirement.Path))
                 return Outcome(Unavailable, $"Language pack {pack.Id} requires {requirement.Name} at {requirement.Path}, which this execution image does not provide.");
         var rootNames = RootEntryNames(root.Worktree);
-        if (check.WhenFiles.Count > 0 && !rootNames.Any(name => check.WhenFiles.Any(marker => MarkerMatches(marker, name))))
+        if (check.WhenFiles.Count > 0 && !HasMarker(rootNames, check.WhenFiles))
             return Outcome(Skipped, $"No {string.Join(" or ", check.WhenFiles)} at the root of the worktree.");
 
         IReadOnlyList<string>? scopedPaths = null;
@@ -185,7 +185,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             var arguments = scopedPaths is not null ? check.FileArgs ?? check.Args : check.Args;
             var argv = new List<string> { NiceExecutable, "-n", NiceLevel.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 pack.Manifest.Expand(check.Command, pack.Directory, root.Worktree, scratch: scratch) };
-            if (!rootNames.Any(name => check.ConfigFiles.Any(marker => MarkerMatches(marker, name))))
+            if (!HasMarker(rootNames, check.ConfigFiles))
                 argv.AddRange(check.DefaultArgs.Select(argument => pack.Manifest.Expand(argument, pack.Directory, root.Worktree, scratch: scratch)));
             foreach (var argument in arguments)
             {
@@ -224,11 +224,15 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         Regex.IsMatch(name, "^" + string.Join(".*", marker.Split('*').Select(Regex.Escape)) + "$", RegexOptions.CultureInvariant,
             TimeSpan.FromMilliseconds(100));
 
-    private static string[] RootEntryNames(string root)
+    /// <summary>The names at the root (at most 10,000) that marker files are looked up in; empty when the root cannot be read.</summary>
+    internal static string[] RootEntryNames(string root)
     {
         try { return Directory.EnumerateFileSystemEntries(root).Select(Path.GetFileName).OfType<string>().Take(10_000).ToArray(); }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return []; }
     }
+
+    internal static bool HasMarker(IEnumerable<string> names, IReadOnlyList<string> markers) =>
+        names.Any(name => markers.Any(marker => MarkerMatches(marker, name)));
 
     /// <summary>
     /// Every file of the worktree a "files" check analyses in a full run, in path order: matching
@@ -269,7 +273,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 {
                     if (depth < 32 && !name.StartsWith('.') && !ignored.Contains(name)) subdirectories.Add((entry, path, depth + 1));
                 }
-                else if (check.MatchesFile(name) && LanguagePackManifest.IsSafeRelativePath(path, 1024))
+                else if (check.MatchesFile(name) && LanguagePackManifest.IsSafeRelativePath(path, ProjectCheckItem.MaximumPathCharacters))
                 {
                     if (found.Count >= maximum) return (found, true);
                     found.Add(path);
@@ -417,16 +421,8 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
     }
 
     private static ProjectCheckItem[] Ordered(IEnumerable<ProjectCheckItem> items) => items
-        .OrderBy(item => SeverityRank(item.Severity)).ThenBy(item => item.Path, StringComparer.Ordinal)
+        .OrderBy(item => ProjectCheckItem.SeverityRank(item.Severity) ?? 3).ThenBy(item => item.Path, StringComparer.Ordinal)
         .ThenBy(item => item.Line).ThenBy(item => item.Column).ToArray();
-
-    internal static int SeverityRank(string severity) => severity switch
-    {
-        "error" => 0,
-        "warning" => 1,
-        "info" => 2,
-        _ => 3
-    };
 
     // ---- Scratch directories: <project>/caches/project-checks/<conversation>/<pack>.<check>/ ----
 

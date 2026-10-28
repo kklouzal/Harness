@@ -161,17 +161,8 @@ internal sealed class LanguageSession
     // one. The manager compares this set on every request, so a marker created or removed later
     // restarts the session with the right linters.
     internal static IReadOnlyList<LanguagePackServer> ApplicableLinters(LanguageRoot root, InstalledLanguagePack pack) =>
-        pack.Manifest.Linters.Where(linter => linter.WhenFiles.Count == 0 || RootHasMarker(root.Directory, linter.WhenFiles)).ToArray();
-
-    private static bool RootHasMarker(string root, IReadOnlyList<string> markers)
-    {
-        try
-        {
-            return Directory.EnumerateFileSystemEntries(root).Select(Path.GetFileName).OfType<string>().Take(10_000)
-                .Any(name => markers.Any(marker => LanguageProjectCheckRunner.MarkerMatches(marker, name)));
-        }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
-    }
+        pack.Manifest.Linters.Where(linter => linter.WhenFiles.Count == 0
+            || LanguageProjectCheckRunner.HasMarker(LanguageProjectCheckRunner.RootEntryNames(root.Directory), linter.WhenFiles)).ToArray();
 
     /// <summary>A server process ended or broke the protocol while the session was live.</summary>
     internal void OnInstanceExited(LanguageServerInstance instance)

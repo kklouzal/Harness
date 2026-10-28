@@ -3,8 +3,29 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-/// <summary>One normalized project-check finding (root-relative path, 1-based line and column).</summary>
-internal sealed record ProjectCheckItem(string Path, int Line, int Column, string Severity, string Message, string Source, string? Code);
+/// <summary>
+/// One normalized project-check finding (root-relative path, 1-based line and column). The bounds and
+/// severities are the project-check contract (ledger §A2) that the project-diagnostics view validates
+/// and stores.
+/// </summary>
+internal sealed record ProjectCheckItem(string Path, int Line, int Column, string Severity, string Message, string Source, string? Code)
+{
+    internal const int MaximumPathCharacters = 1_024;
+    internal const int MaximumMessageCharacters = 500;
+
+    /// <summary>The bound of <c>Source</c> and <c>Code</c>.</summary>
+    internal const int MaximumLabelCharacters = 100;
+
+    /// <summary>The contract's severities ranked 0 (error) to 3 (hint); null for any other text.</summary>
+    internal static int? SeverityRank(string severity) => severity switch
+    {
+        "error" => 0,
+        "warning" => 1,
+        "info" => 2,
+        "hint" => 3,
+        _ => null
+    };
+}
 
 /// <summary>
 /// The closed set of project-check output parsers (<c>project_checks[].output</c>;
@@ -26,8 +47,6 @@ internal static partial class LanguagePackCheckOutputs
     internal const string Tsc = "tsc";
 
     internal static readonly string[] Names = [Gcc, CargoJson, GoVetJson, StaticcheckJson, RuffJson, EslintJson, ShellcheckJson1, Tsc];
-
-    internal const int MaximumMessageCharacters = 500;
 
     /// <summary>
     /// A parse: the findings (paths already root-relative; findings outside the root are counted in
@@ -106,7 +125,8 @@ internal static partial class LanguagePackCheckOutputs
                 return;
             }
             var item = new ProjectCheckItem(relative, (int)Math.Clamp(line, 1, int.MaxValue), (int)Math.Clamp(column, 1, int.MaxValue),
-                severity, Clip(message), string.IsNullOrEmpty(source) ? Source : source, string.IsNullOrEmpty(code) ? null : Clip(code, 128));
+                severity, Clip(message), string.IsNullOrEmpty(source) ? Source : source,
+                string.IsNullOrEmpty(code) ? null : Clip(code, ProjectCheckItem.MaximumLabelCharacters));
             if (_seen.Add(item)) Items.Add(item);
         }
     }
@@ -135,14 +155,13 @@ internal static partial class LanguagePackCheckOutputs
             segments.Add(segment);
         }
         var normalized = string.Join('/', segments);
-        return LanguagePackManifest.IsSafeRelativePath(normalized, 1024) ? normalized : null;
+        return LanguagePackManifest.IsSafeRelativePath(normalized, ProjectCheckItem.MaximumPathCharacters) ? normalized : null;
     }
 
-    internal static string Clip(string message, int maximum = MaximumMessageCharacters)
-    {
-        var text = message.Trim();
-        return text.Length <= maximum ? text : text[..(maximum - 1)].TrimEnd() + "…";
-    }
+    // Tool text may hold NUL or unpaired surrogates, and a cut may split a pair: both are repaired so
+    // the bounded text stays persistable (the view refuses a result with unpersistable text).
+    internal static string Clip(string message, int maximum = ProjectCheckItem.MaximumMessageCharacters) =>
+        TextBounds.Repair(TextBounds.Ellipsize(message.Trim(), maximum));
 
     // Complete lines only: a line cut by the capture bound is not read.
     private static IEnumerable<string> Lines(byte[] data, bool complete)
@@ -451,7 +470,7 @@ internal static partial class LanguagePackCheckOutputs
                     match.Groups["severity"].Value switch { "error" => "error", "warning" => "warning", _ => "info" },
                     new StringBuilder(match.Groups["message"].Value), match.Groups["code"].Value);
             }
-            else if (pending is { } current && line.StartsWith(' ') && current.Message.Length < MaximumMessageCharacters)
+            else if (pending is { } current && line.StartsWith(' ') && current.Message.Length < ProjectCheckItem.MaximumMessageCharacters)
                 current.Message.Append(' ').Append(line.Trim());
             else Flush();
         }

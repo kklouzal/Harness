@@ -300,7 +300,7 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         await app.StartAsync(Token);
         var other = _runtime.Publish(LanguagePackTestKit.Manifest("plain", patterns: ["*.plain"]));
         var client = new LanguagePackProjectChecks(new TestPackSource(pack, other), new TestSidecarRuntime(app.GetTestClient()));
-        var reply = await client.RunAsync(_layout.Descriptor(CodingMode.Plan), null, Token);
+        var reply = await client.RunAsync(_layout.Descriptor(CodingMode.Plan), null, null, Token);
         var result = Assert.Single(reply.Packs); // The pack without checks is not sent.
         Assert.Equal(("fake", "lint", "ok", "1"), (result.Pack, result.Check, result.Status, result.PackVersion));
         Assert.Equal("a.fake", Assert.Single(result.Items).Path);
@@ -310,7 +310,7 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         reply = await client.RunAsync(_layout.Descriptor(CodingMode.Plan), ["fake"], ["notes.txt"], Token);
         Assert.Equal("skipped", Assert.Single(reply.Packs).Status);
 
-        await Assert.ThrowsAsync<ArgumentException>(() => client.RunAsync(ExecRootDescriptor.Agent(_layout.AgentId), null, Token));
+        await Assert.ThrowsAsync<ArgumentException>(() => client.RunAsync(ExecRootDescriptor.Agent(_layout.AgentId), null, null, Token));
         using var http = app.GetTestClient();
         using var refused = await http.PostAsync("/v1/language/project-check", new StringContent(
             $$"""{"root":{"kind":"agent","agentId":"{{_layout.AgentId}}"},"packs":null,"timeoutSeconds":10}""",
@@ -322,7 +322,7 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
         Assert.Equal(System.Net.HttpStatusCode.BadRequest, traversal.StatusCode);
 
         var unavailable = new LanguagePackProjectChecks(new TestPackSource(pack), new FailingRuntime());
-        result = Assert.Single((await unavailable.RunAsync(_layout.Descriptor(CodingMode.Build), null, Token)).Packs);
+        result = Assert.Single((await unavailable.RunAsync(_layout.Descriptor(CodingMode.Build), null, null, Token)).Packs);
         Assert.Equal(("fake", "unavailable"), (result.Pack, result.Status));
         Assert.Contains("project checks are unavailable", result.Message);
     }
