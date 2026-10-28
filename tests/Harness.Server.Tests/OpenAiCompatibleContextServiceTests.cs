@@ -819,6 +819,60 @@ public sealed class OpenAiCompatibleContextServiceTests
                 Provider(), isVllm: false, "llama.cpp", CancellationToken.None));
     }
 
+    // A connection drop after the headers surfaces from the body stream as an
+    // IOException (HttpIOException), not an HttpRequestException. It is
+    // provider unavailability like any other transport failure.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RuntimeSystemProbeClassifiesABodyDisconnectAsUnavailable(bool vllm)
+    {
+        var service = CreateService(new RecordingHandler((_, _) => Task.FromResult(DisconnectingJson())));
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            service.ProbeRuntimeSystemMessageAsync(
+                vllm ? Provider() with { Type = ProviderTypes.Vllm } : Provider(),
+                vllm, vllm ? "vLLM" : "llama.cpp", CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task PropsBodyDisconnectIsUnavailableSlotDiscovery()
+    {
+        var service = CreateService(new RecordingHandler((_, _) => Task.FromResult(DisconnectingJson())));
+        var failure = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            service.GetLlamaTotalSlotsAsync(Provider(), CancellationToken.None));
+        Assert.Contains("HTTP transport", failure.Message);
+    }
+
+    private static HttpResponseMessage DisconnectingJson() => new(HttpStatusCode.OK)
+    {
+        Content = new StreamContent(new DisconnectingStream(Encoding.UTF8.GetBytes("{\"prompt\":\"partial")))
+        {
+            Headers = { ContentType = MediaTypeHeaderValue.Parse("application/json") }
+        }
+    };
+
+    private sealed class DisconnectingStream(byte[] prefix) : Stream
+    {
+        private int position;
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count)
+        {
+            if (position == prefix.Length) throw new IOException("The response ended prematurely.");
+            var read = Math.Min(count, prefix.Length - position);
+            Array.Copy(prefix, position, buffer, offset, read);
+            position += read;
+            return read;
+        }
+        public override void Flush() { }
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+
     [Theory]
     [InlineData(false, false)]
     [InlineData(true, false)]

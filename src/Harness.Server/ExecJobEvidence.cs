@@ -53,8 +53,7 @@ internal static class ExecJobEvidence
             var readableOutput = drained || status is "succeeded" or "failed" or "timed_out" or "execution_failed";
             // Evidence reads must not initialize or repair an execution root. The confined
             // reader rejects missing, replaced, or symbolic-link workspace directories.
-            var workspace = readableOutput
-                ? (await roots.ResolveAsync(reader.GetGuid(0), conversation, token)).ServerPath : null;
+            var workspace = readableOutput ? await ResolveEvidenceRootAsync(roots, reader.GetGuid(0), conversation, jobId, token) : null;
             var stdout = readableOutput ? Read(workspace!, conversation, jobId,
                 reader.IsDBNull(6) ? null : reader.GetString(6), "stdout.log") : null;
             var stderr = readableOutput ? Read(workspace!, conversation, jobId,
@@ -104,6 +103,20 @@ internal static class ExecJobEvidence
         await using (var reader = await command.ExecuteReaderAsync(token))
             while (await reader.ReadAsync(token)) ids.Add(reader.GetGuid(0));
         foreach (var id in ids) await CaptureAsync(connectionString, roots, id, false, token, recoveredBefore);
+    }
+
+    // An unavailable root (an offline project share, an invalid binding) leaves the evidence
+    // pending for a later pass. It is an IOException so every capture caller reports it as such,
+    // instead of an unhandled failure that would stop the background job worker.
+    private static async Task<string> ResolveEvidenceRootAsync(ExecutionRootResolver roots, Guid agent, Guid conversation,
+        Guid job, CancellationToken token)
+    {
+        try { return (await roots.ResolveAsync(agent, conversation, token)).ServerPath; }
+        catch (InvalidOperationException unavailable)
+        {
+            throw new IOException($"The execution root of background job {job:D} is unavailable; its evidence remains pending: "
+                + TextBounds.BoundDiagnostic(unavailable.Message, 300), unavailable);
+        }
     }
 
     private static object Read(string workspace, Guid conversation, Guid job, string? path, string name)

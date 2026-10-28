@@ -441,6 +441,124 @@ public sealed class McpOAuthPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ASignInTheServerNoLongerAcceptsIsNotAStepUpAndClosesTheConnection()
+    {
+        var (owner, connectionString) = await OwnerAsync("revoked");
+        await using var fixture = await Protected.StartAsync();
+        try
+        {
+            await using var factory = Factory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var token = TestContext.Current.CancellationToken;
+            // Short-lived access tokens; the grant is revoked after the sign-in.
+            fixture.Authorization.AccessTokenLifetimeSeconds = 4;
+            var (id, _) = await CreateAsync(client, fixture.Server.Url);
+            using (var page = await CallbackAsync(client, await McpOAuthAuthorizationServer.BrowseAsync(await StartAsync(client, id), token)))
+                Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+            Assert.Equal("connected", (await GetAsync(client, id)).GetProperty("status").GetString());
+            fixture.Authorization.RevokeRefreshTokens();
+            var store = factory.Services.GetRequiredService<McpStore>();
+            var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+            var config = (await store.GetConfigAsync(owner.Id, id, token))!;
+            await TestWait.UntilAsync(async () => McpOAuthTokenCache.Expired((await store.ReadOAuthAsync(owner.Id, id, token))!.Credential.Tokens!,
+                DateTimeOffset.UtcNow));
+
+            // The established connection's refresh is refused: the call is refused as a sign-in, not a step-up.
+            var arguments = JsonSerializer.SerializeToElement(new { text = "x" });
+            var refused = await Assert.ThrowsAsync<McpCallRefusedException>(() => connections.CallAsync(config, "read", arguments, null, null, token));
+            Assert.Equal("needs_auth", refused.Code);
+            Assert.Contains("did not accept the saved sign-in", refused.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain("additional permission", refused.Message, StringComparison.Ordinal);
+            var needs = await GetAsync(client, id);
+            Assert.Equal("sign_in_required", needs.GetProperty("status").GetString());
+            Assert.Contains("did not accept the saved sign-in", needs.GetProperty("lastError").GetString(), StringComparison.Ordinal);
+            Assert.False(needs.GetProperty("oauth").GetProperty("signedIn").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, needs.GetProperty("oauth").GetProperty("stepUpScope").ValueKind);
+
+            // The connection closed: further calls do not reach the server until a sign-in succeeds.
+            var methods = fixture.Server.Methods.Count;
+            Assert.Equal("needs_auth", (await Assert.ThrowsAsync<McpException>(() =>
+                connections.CallAsync(config, "read", arguments, null, null, token))).Code);
+            Assert.Equal(methods, fixture.Server.Methods.Count);
+
+            fixture.Authorization.AccessTokenLifetimeSeconds = 3600;
+            using (var page = await CallbackAsync(client, await McpOAuthAuthorizationServer.BrowseAsync(await StartAsync(client, id), token)))
+                Assert.Equal(HttpStatusCode.OK, page.StatusCode);
+            Assert.False((await connections.CallAsync(config, "read", arguments, null, null, token)).IsError);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task WithoutAUsableCredentialKeyCredentialsAndSignInAreRefusedAndUnauthenticatedServersWork()
+    {
+        var (owner, connectionString) = await OwnerAsync("nokey");
+        var keys = Directory.CreateTempSubdirectory("harness-mcp-nokey-").FullName;
+        await using var fixture = await Protected.StartAsync();
+        await using var open = await McpReferenceServer.StartAsync(McpEra.July2026);
+        open.Tools = [McpReferenceServer.Tool("echo")];
+        try
+        {
+            // As in Kubernetes without the optional Secret: the key path is configured, the file is absent.
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner, configureServices: services =>
+            {
+                services.RemoveAll<CredentialProtector>();
+                services.AddSingleton(new CredentialProtector(Configuration((CredentialProtector.KeyPathSetting, Path.Combine(keys, "missing.key")))));
+                services.RemoveAll<McpOAuthSettings>();
+                services.AddSingleton(new McpOAuthSettings(Configuration((McpOAuthSettings.RedirectUriSetting, Redirect))));
+            });
+            using var client = factory.CreateClient();
+            var token = TestContext.Current.CancellationToken;
+
+            var refused = await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", new
+            {
+                name = "keyed",
+                url = "https://mcp.example/mcp",
+                authKind = "headers",
+                credential = new { action = "replace", headers = new Dictionary<string, string> { ["X-Api-Key"] = "header-secret-3" } }
+            }), HttpStatusCode.ServiceUnavailable);
+            Assert.Contains(CredentialProtector.KeyPathSetting, refused.GetProperty("error").GetString(), StringComparison.Ordinal);
+            Assert.DoesNotContain("header-secret-3", refused.GetRawText(), StringComparison.Ordinal);
+
+            // A server without authentication needs no key: it connects and its tools are called.
+            var plain = await JsonAsync(await client.PostAsJsonAsync("/api/mcp/servers", new
+            {
+                name = "plain",
+                url = open.Url.AbsoluteUri,
+                allowPrivateNetwork = true
+            }), HttpStatusCode.Created);
+            var plainId = plain.GetProperty("id").GetGuid();
+            var tested = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{plainId}/test", new { expectedRevision = 1 }),
+                HttpStatusCode.OK);
+            McpWireContract.ConnectionResult(tested, plainId);
+            Assert.Equal("connected", tested.GetProperty("server").GetProperty("status").GetString());
+            var store = factory.Services.GetRequiredService<McpStore>();
+            var connections = factory.Services.GetRequiredService<McpConnectionManager>();
+            var called = await connections.CallAsync((await store.GetConfigAsync(owner.Id, plainId, token))!, "echo",
+                JsonSerializer.SerializeToElement(new { text = "hi" }), null, null, token);
+            Assert.False(called.IsError);
+            Assert.Contains("hi", called.Content.Single().Text, StringComparison.Ordinal);
+
+            // An oauth server can be saved, but sign-in is unavailable and refused before anything is contacted.
+            var (id, created) = await CreateAsync(client, fixture.Server.Url);
+            var oauth = created.GetProperty("oauth");
+            Assert.Equal(JsonValueKind.Null, oauth.GetProperty("redirectUri").ValueKind);
+            Assert.Contains(CredentialProtector.KeyPathSetting, oauth.GetProperty("unavailableReason").GetString(), StringComparison.Ordinal);
+            var start = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/oauth/start", new { expectedRevision = 1 }),
+                HttpStatusCode.ServiceUnavailable);
+            Assert.Contains(CredentialProtector.KeyPathSetting, start.GetProperty("error").GetString(), StringComparison.Ordinal);
+            Assert.Empty(fixture.Server.Methods);
+            Assert.Equal(0, fixture.Authorization.MetadataRequests);
+            Assert.Empty(fixture.Authorization.Registrations);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+            Directory.Delete(keys, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task StoredTokensAreReplacedOnlyFromTheVersionTheyCameFrom()
     {
         var (owner, connectionString) = await OwnerAsync("versions");

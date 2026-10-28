@@ -42,6 +42,8 @@ printf '\n'
 : "${HARNESS_TRUSTED_LAN_IDENTITY_KEY:?Enter a nonempty stable identity key.}"
 export HARNESS_TRUSTED_LAN_IDENTITY_KEY
 export HARNESS_TRUSTED_LAN_DISPLAY_NAME='Local User'
+# The web proxy key (docs/architecture.md#trust-boundaries); keep it with the identity key.
+export HARNESS_PROXY_KEY="${HARNESS_PROXY_KEY:-$(openssl rand -hex 32)}"
 
 docker compose config --quiet
 docker compose up --build -d
@@ -50,7 +52,7 @@ curl --fail http://localhost:8080/api/health/ready
 curl --fail http://localhost:8080/api/provider/status
 ```
 
-Open **http://localhost:8080**, check the selected provider in Settings, and create an agent and conversation. `HARNESS_PORT` changes the published port. A ready database does not prove that a model can accept tools, count its prompt, or complete work.
+Open **http://localhost:8080**, check the selected provider in Settings, and create an agent and conversation. `HARNESS_PORT` changes the published port; it is published on `127.0.0.1` unless `HARNESS_BIND_ADDRESS` says otherwise ([Compose network isolation](docs/setup.md#compose-network-isolation)). A ready database does not prove that a model can accept tools, count its prompt, or complete work.
 
 The [setup guide](docs/setup.md) covers provider reachability, the initial `vector` extension, persistent volumes, upgrades, and shutdown. [Configuration](docs/configuration.md) distinguishes deployment values from one-time provider imports and settings already saved in PostgreSQL. The checked-in [Kubernetes runbook](deploy/kubernetes/README.md) is site-specific, not an assertion about the currently deployed release.
 

@@ -4,7 +4,9 @@ using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 
-internal sealed record BraveRateObservation(DateTimeOffset? BlockedUntil, double MinimumIntervalSeconds);
+// BlockedFor is relative to the response's receipt (TimeSpan.MaxValue: beyond a year, treated as
+// indefinite), so callers measure it on monotonic time; wall time is only for a displayed retry_at.
+internal sealed record BraveRateObservation(TimeSpan? BlockedFor, double MinimumIntervalSeconds);
 
 // Concrete fixed-host transport. It deliberately avoids IHttpClientFactory's
 // URI logging: a request URI contains the user's search query.
@@ -48,7 +50,7 @@ internal sealed class BraveSearchClient : IDisposable
             throw (int)response.StatusCode switch
             {
                 401 or 403 => new WebSearchException("credentials_rejected", "Brave rejected Web Search access. Check the saved API key and subscription in Settings → Web Search."),
-                429 => new WebSearchException("rate_limited", "Brave rate or quota allowance is exhausted. Respect retry_at; do not immediately repeat the search.", rates.BlockedUntil),
+                429 => new WebSearchException("rate_limited", "Brave rate or quota allowance is exhausted. Respect retry_at; do not immediately repeat the search.", rates.BlockedFor is { } blocked ? RetryAt(now, blocked) : null),
                 400 or 422 => new WebSearchException("request_rejected", "Brave rejected the validated search options. Review query, locale and freshness; Harness did not broaden or retry the search."),
                 >= 300 and < 400 => new WebSearchException("redirect_rejected", "Brave returned a redirect. Harness did not forward the credential to another destination."),
                 _ => new WebSearchException("provider_unavailable", "Brave Search is temporarily unavailable. No usable search result was obtained.")
@@ -85,17 +87,18 @@ internal sealed class BraveSearchClient : IDisposable
         var limits = Numbers(response, "X-RateLimit-Limit");
         var left = Numbers(response, "X-RateLimit-Remaining");
         var reset = Numbers(response, "X-RateLimit-Reset");
-        DateTimeOffset? blocked = null;
+        // Durations from now; an HTTP-date Retry-After is the only wall-clock input.
+        TimeSpan? blocked = null;
         for (var i = 0; i < Math.Min(left.Length, reset.Length); i++)
         {
             if (left[i] != 0 || i < limits.Length && limits[i] == 0) continue; // limit zero means unlimited
-            if (reset[i] > 0) blocked = Later(blocked, reset[i] > 366 * 86400d ? DateTimeOffset.MaxValue : now.AddSeconds(reset[i]));
+            if (reset[i] > 0) blocked = Longer(blocked, reset[i] > 366 * 86400d ? TimeSpan.MaxValue : TimeSpan.FromSeconds(reset[i]));
         }
         if (response.Headers.RetryAfter?.Delta is { } delta && delta > TimeSpan.Zero)
-            blocked = Later(blocked, delta.TotalSeconds > 366 * 86400d ? DateTimeOffset.MaxValue : now.Add(delta));
+            blocked = Longer(blocked, delta.TotalSeconds > 366 * 86400d ? TimeSpan.MaxValue : delta);
         else if (response.Headers.RetryAfter?.Date is { } date && date > now)
-            blocked = Later(blocked, date);
-        if ((int)response.StatusCode == 429 && (blocked is null || blocked <= now)) blocked = now.AddSeconds(60);
+            blocked = Longer(blocked, (date - now).TotalSeconds > 366 * 86400d ? TimeSpan.MaxValue : date - now);
+        if ((int)response.StatusCode == 429 && blocked is null) blocked = TimeSpan.FromSeconds(60);
         var interval = 1d; // safe default until a valid burst-window policy is reported
         if (response.Headers.TryGetValues("X-RateLimit-Policy", out var policy))
         {
@@ -105,7 +108,10 @@ internal sealed class BraveSearchClient : IDisposable
         }
         return new(blocked, interval);
     }
-    private static DateTimeOffset Later(DateTimeOffset? old, DateTimeOffset value) => old is null || value > old ? value : old.Value;
+    // The displayed retry_at for a block measured from now.
+    internal static DateTimeOffset RetryAt(DateTimeOffset now, TimeSpan blocked) =>
+        blocked >= DateTimeOffset.MaxValue - now ? DateTimeOffset.MaxValue : now + blocked;
+    private static TimeSpan Longer(TimeSpan? old, TimeSpan value) => old is null || value > old ? value : old.Value;
     private static double[] Numbers(HttpResponseMessage response, string header)
     {
         if (!response.Headers.TryGetValues(header, out var fields)) return [];

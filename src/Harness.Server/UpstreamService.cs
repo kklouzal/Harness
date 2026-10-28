@@ -145,6 +145,8 @@ internal sealed class UpstreamService(
             || update.CredentialAction != "replace" && update.Token is not null)
             throw new UpstreamException("invalid_settings",
                 "Choose a token action (keep, replace or remove). A replacement token must be printable ASCII without whitespace, up to 255 characters.");
+        // A new token that could not be stored is refused before it is sent to GitHub.
+        if (update.CredentialAction == "replace") protector.RequireAvailable();
         var current = await store.GetAsync(ownerUserId, projectId, cancellationToken);
         if (current?.Revision != update.ExpectedRevision)
             throw new UpstreamException("settings_conflict", "The upstream settings changed. Reload before saving; nothing was changed.");
@@ -280,6 +282,7 @@ internal sealed class UpstreamService(
             throw new UpstreamException("invalid_settings", urlError!);
         if (token is not null && !UpstreamCredentialProtector.ValidToken(token))
             throw new UpstreamException("invalid_settings", "The token must be printable ASCII without whitespace, up to 255 characters.");
+        if (token is not null) protector.RequireAvailable();
         if (await store.GetAsync(ownerUserId, projectId, cancellationToken) is not null)
             throw new UpstreamException("settings_conflict", "This project already has an upstream.");
         var info = await github.GetRepositoryAsync(repository!, token, cancellationToken);
@@ -559,14 +562,17 @@ internal sealed class UpstreamService(
             await SettleMergeAsync(project, upstream, record, cancellationToken);
             return;
         }
+        var pushDue = record is { State: "open", PendingCommit: not null } && record.NextPushAt <= now.UtcDateTime;
         string token;
         try { token = RequireToken(upstream); }
         catch (UpstreamException failure)
         {
+            // A due push fails too, or its past-due time would claim this row first on every pass.
+            if (pushDue) await RecordPushFailureAsync(record, failure, now, cancellationToken);
             await RecordWorkFailureAsync(record, failure, now, cancellationToken);
             return;
         }
-        if (record is { State: "open", PendingCommit: { } pending } && record.NextPushAt <= now.UtcDateTime)
+        if (pushDue && record.PendingCommit is { } pending)
         {
             GitHubPullRequest? pull = null;
             var pushed = false;
@@ -585,13 +591,22 @@ internal sealed class UpstreamService(
                         return;
                     }
                 }
-                await PushAsync(project, upstream, token, record, pending, record.PendingRewritten, cancellationToken);
-                pushed = true;
+                // An interactive push may already have landed a descendant of the queued commit (or
+                // the commit itself): pushing it now would move the remote branch back (a rejected
+                // fast-forward is retried with a lease on what Harness last pushed).
+                if (record.PushedCommit is { } landed && landed != pending
+                    && await git.IsAncestorAsync(await git.OpenRepositoryAsync(project.ProjectId, cancellationToken), pending, landed,
+                        cancellationToken))
+                    await store.ClearPendingPushAsync(record.ConversationId, pending, cancellationToken);
+                else
+                {
+                    await PushAsync(project, upstream, token, record, pending, record.PendingRewritten, cancellationToken);
+                    pushed = true;
+                }
             }
             catch (UpstreamException failure)
             {
-                await store.RecordPushFailureAsync(record.ConversationId, failure.Code, failure.Message,
-                    PermanentPushFailures.Contains(failure.Code) ? null : failure.RetryAt ?? now.Add(FailureBackoff), cancellationToken);
+                await RecordPushFailureAsync(record, failure, now, cancellationToken);
             }
             // The push landed: a failed summary refresh is a poll error, not a push error.
             if (pushed && pull is not null)
@@ -725,6 +740,11 @@ internal sealed class UpstreamService(
     private static UpstreamException Merged(int? number) => new("pull_request_merged",
         $"Pull request #{number} was already merged on GitHub, so this branch is being archived. Continue in a new coding conversation.");
 
+    private Task RecordPushFailureAsync(UpstreamPullRequestRecord record, UpstreamException failure, DateTimeOffset now,
+        CancellationToken cancellationToken) =>
+        store.RecordPushFailureAsync(record.ConversationId, failure.Code, failure.Message,
+            PermanentPushFailures.Contains(failure.Code) ? null : failure.RetryAt ?? now.Add(FailureBackoff), cancellationToken);
+
     private Task RecordWorkFailureAsync(UpstreamPullRequestRecord record, UpstreamException failure, DateTimeOffset now,
         CancellationToken cancellationToken) =>
         store.RecordPollAsync(record.ConversationId, failure.Code, failure.Message, failure.RetryAt ?? now.Add(FailureBackoff),
@@ -839,12 +859,12 @@ internal sealed class UpstreamService(
         var defaultPrefix = UpstreamRefNames.DefaultPrefix(project.ProjectId, project.Name);
         if (settings is null)
             return new(project.ProjectId, false, null, null, null, null, null, defaultPrefix, true,
-                UpstreamSettingsUpdate.DefaultFetchIntervalSeconds, false, false, null, null, protector.Configured, null, null);
+                UpstreamSettingsUpdate.DefaultFetchIntervalSeconds, false, false, null, null, protector.Available, null, null);
         return new(project.ProjectId, true, settings.Repository.WebUrl, settings.Repository.Owner, settings.Repository.Name,
             settings.DefaultBranch, settings.BranchPrefix, defaultPrefix, settings.AutoUpdatePullRequests, settings.FetchIntervalSeconds,
             settings.CredentialCiphertext is not null,
             settings.CredentialCiphertext is { } ciphertext && protector.IsCurrentKey(ciphertext),
-            settings.CredentialUpdatedAt, settings.CredentialExpiresAt, protector.Configured, settings.Revision,
+            settings.CredentialUpdatedAt, settings.CredentialExpiresAt, protector.Available, settings.Revision,
             settings.LastFetchAt is null ? null : new
             {
                 at = settings.LastFetchAt,

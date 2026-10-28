@@ -689,6 +689,83 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         }
     }
 
+    // A legacy stage-one receipt (no page) schedules Dream only while its message is visible:
+    // the loader never returns a rewound message, so scheduling it would create an empty,
+    // non-substantive run on every scan.
+    [PostgreSqlFact]
+    public async Task ALegacyStageOneReceiptOfARewoundMessageSchedulesNoDream()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"maintenance-legacy-rewind-{Guid.NewGuid():N}",
+            "Maintenance Legacy Rewind"));
+        try
+        {
+            using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            using var posted = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/messages", new { content = "Legacy stage one." });
+            var message = (await posted.Content.ReadFromJsonAsync<MessageResponse>())!;
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using (var seed = new NpgsqlCommand("""
+                WITH previous AS (
+                    INSERT INTO memory_maintenance_runs (
+                        id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at,
+                        completed_at, created_at, updated_at)
+                    SELECT gen_random_uuid(), @owner, c.agent_id, c.id, 'dream', 'succeeded',
+                           clock_timestamp() - interval '30 days', clock_timestamp() - interval '30 days',
+                           clock_timestamp() - interval '30 days', clock_timestamp() - interval '30 days'
+                    FROM conversations c WHERE c.id=@conversation
+                    RETURNING id, agent_id)
+                INSERT INTO memory_dream_receipts (
+                    source_message_id, owner_user_id, agent_id, maintenance_run_id, outcome,
+                    content_hash, created_at, stage, page_id)
+                SELECT m.id, @owner, previous.agent_id, previous.id, 'processed',
+                       sha256(convert_to(m.content, 'UTF8')), clock_timestamp() - interval '2 days', 1, NULL
+                FROM messages m, previous WHERE m.id=@message;
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation.Id);
+                seed.Parameters.AddWithValue("message", message.Id);
+                Assert.Equal(1, await seed.ExecuteNonQueryAsync());
+            }
+
+            var store = new MemoryMaintenanceStore(connectionString);
+            await store.EnsureDueRunsAsync();
+            Assert.Equal(1L, await PendingDreamsAsync());
+            await using (var reset = new NpgsqlCommand("""
+                DELETE FROM memory_maintenance_runs
+                WHERE conversation_id=@conversation AND kind='dream' AND status='pending';
+                UPDATE messages SET transcript_hidden_by=gen_random_uuid() WHERE id=@message;
+                """, connection))
+            {
+                reset.Parameters.AddWithValue("conversation", conversation.Id);
+                reset.Parameters.AddWithValue("message", message.Id);
+                await reset.ExecuteNonQueryAsync();
+            }
+            await store.EnsureDueRunsAsync();
+            Assert.Equal(0L, await PendingDreamsAsync());
+
+            async Task<long> PendingDreamsAsync()
+            {
+                await using var count = new NpgsqlCommand("""
+                    SELECT count(*) FROM memory_maintenance_runs
+                    WHERE conversation_id=@conversation AND kind='dream' AND status='pending';
+                    """, connection);
+                count.Parameters.AddWithValue("conversation", conversation.Id);
+                return (long)(await count.ExecuteScalarAsync())!;
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task PersistedEmptyPageIsAnExplicitFailureRatherThanAnInvalidationRetry()
     {

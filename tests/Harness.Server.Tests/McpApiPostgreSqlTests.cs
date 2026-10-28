@@ -99,8 +99,12 @@ public sealed class McpApiPostgreSqlTests
             // Test connects now: status, era, server info, instructions and the pinned tools.
             McpWireContract.Conflict(await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/test",
                 new { expectedRevision = 9 }), HttpStatusCode.Conflict));
+            int Listings() => reference.Methods.Count(method => method == "tools/list");
+            var listings = Listings();
             var tested = await JsonAsync(await client.PostAsJsonAsync($"/api/mcp/servers/{id}/test", new { expectedRevision = 1 }), HttpStatusCode.OK);
             McpWireContract.ConnectionResult(tested, id);
+            // The new connection lists its five tools once (three pages of two), as it is installed.
+            Assert.Equal(3, Listings() - listings);
             var server = tested.GetProperty("server");
             Assert.Equal(("connected", "2025-11-25", "reference-November2025", "Search first."),
                 (server.GetProperty("status").GetString(), server.GetProperty("protocolEra").GetString(),
@@ -453,6 +457,45 @@ public sealed class McpApiPostgreSqlTests
                 Assert.Equal("connect_failed", (await RefreshAsync()).Code);
             }
             Assert.Equal(McpStatus.Error, connections.Status((await store.GetServerAsync(owner.Id, server.Id, token))!).Status);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ConfigurationRefusalsNeitherCountAsFailuresNorBackOff()
+    {
+        var (owner, connectionString) = await OwnerAsync("refusal");
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var store = new McpStore(PostgresTestSupport.Configuration(connectionString, "unused", "unused"),
+                new CredentialProtector(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)));
+            var clock = new ManualLanguageClock(DateTimeOffset.UtcNow);
+            var connections = new McpConnectionManager(store, new McpSdkClientFactory(McpHttp.AddressPolicy.Production), clock,
+                Microsoft.Extensions.Logging.Abstractions.NullLogger<McpConnectionManager>.Instance,
+                new McpOAuthSettings(Configuration()), new McpOAuthRefreshGates());
+            var row = await store.CreateServerAsync(owner.Id, new("keyed", "http://127.0.0.1:9/mcp", null, McpAuthKinds.Headers, true, false,
+                false, null, null, null, new("replace", new Dictionary<string, string> { ["X-Api-Key"] = "header-secret-2" }, null)), token);
+            // The saved credential disappears (as after a failed write): the server cannot be used as configured.
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync(token);
+                await using var delete = new NpgsqlCommand("DELETE FROM mcp_credentials WHERE server_id=@id", connection);
+                delete.Parameters.AddWithValue("id", row.Config.Id);
+                Assert.Equal(1, await delete.ExecuteNonQueryAsync(token));
+            }
+            // More refusals than the failure limit, with no time passing: each one names the configuration
+            // problem; none is a backoff or the paused state.
+            for (var attempt = 0; attempt <= McpConnectionManager.FailureLimit; attempt++)
+            {
+                var refused = await Assert.ThrowsAsync<McpException>(() => connections.RefreshAsync(row.Config, token));
+                Assert.Equal("invalid_credential", refused.Code);
+                Assert.Contains("no saved credential", refused.Message, StringComparison.Ordinal);
+            }
+            var (status, error) = connections.Status((await store.GetServerAsync(owner.Id, row.Config.Id, token))!);
+            Assert.Equal(McpStatus.Error, status);
+            Assert.Contains("no saved credential", error, StringComparison.Ordinal);
+            Assert.Equal("failed", McpStatus.Wire(status));
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }

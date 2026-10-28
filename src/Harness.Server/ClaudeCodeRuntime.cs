@@ -170,7 +170,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
         foreach (var tool in request.Tools ?? [])
             if (!ProviderResultContract.ValidText(tool.Name, HarnessProviderLimits.MaxToolNameLength)
                 || !tool.Name.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-')
-                || !names.Add(tool.Name) || !ProviderResultContract.ValidText(tool.Description, 10_000)
+                || !names.Add(tool.Name) || !ProviderResultContract.ValidText(tool.Description, ClaudeCodeProtocol.MaxToolDescriptionLength)
                 || tool.InputSchema.ValueKind != JsonValueKind.Object)
                 throw new ArgumentException("Claude tool catalog contains an invalid definition.");
     }
@@ -303,6 +303,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             _startAttempted = true;
             try
             {
+                NativeProcessSignals.Stamp(_process.StartInfo);
                 if (!_process.Start()) throw new ProviderUnavailableException("Claude native process could not start.");
                 _started = true;
             }
@@ -831,7 +832,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
 
         private void Kill()
         {
-            try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); }
+            try { if (!_process.HasExited) _ = NativeProcessSignals.KillTree(_process); }
             catch (InvalidOperationException) when (_process.HasExited) { }
         }
 

@@ -61,6 +61,9 @@ internal sealed class McpOAuthAuthorizationServer : IAsyncDisposable
 
     internal void AddClient(string id, string? secret, params string[] redirectUris) => clients[id] = new(id, secret, redirectUris, null);
 
+    /// <summary>Forgets every refresh token issued so far: refreshing them is refused with invalid_grant (a revoked grant).</summary>
+    internal void RevokeRefreshTokens() => refreshTokens.Clear();
+
     /// <param name="host">A host name for the issuer (resolved by the test's address policy); the server then
     /// listens on every address. Null: the issuer is the loopback address.</param>
     internal static async Task<McpOAuthAuthorizationServer> StartAsync(string? host = null)

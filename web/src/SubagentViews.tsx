@@ -137,6 +137,7 @@ const NO_IDS: ReadonlySet<string> = new Set()
 const answerNothing = () => false
 const ignore = () => {}
 const NO_ELICITATIONS: McpElicitation[] = []
+const HISTORY_PROBLEM = 'The subagent’s full history could not be loaded'
 
 /**
  * A child conversation's transcript and live tail, as the main view renders them, without its controls. Its live
@@ -225,10 +226,11 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
           runs: reconcileReadMembership(reconcileRuns(current.runs, runs), current.runs, runs, versions.runs),
           toolExecutions: reconcileReadMembership(reconcileToolExecutions(current.toolExecutions, tools), current.toolExecutions, tools, versions.tools),
         }))
-        setView(current => current.problem ? current : { loading: false, problem: null })
+        // A complete read replaces an earlier failed one's notice; other problems stay.
+        setView(current => current.problem && !current.problem.startsWith(HISTORY_PROBLEM) ? current : { loading: false, problem: null })
       } catch (reason) {
         if (stopped || controller.signal.aborted) return
-        setView({ loading: false, problem: `The subagent’s full history could not be loaded (${reason instanceof Error ? reason.message : 'request failed'}); showing its recent live window.` })
+        setView({ loading: false, problem: `${HISTORY_PROBLEM} (${reason instanceof Error ? reason.message : 'request failed'}); showing its recent live window.` })
       } finally {
         historyInFlight = false
         if (historyRequested && !stopped) { historyRequested = false; queueMicrotask(() => { void readHistory() }) }

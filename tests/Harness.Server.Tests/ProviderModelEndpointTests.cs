@@ -390,7 +390,7 @@ public sealed class ProviderModelEndpointTests
     private sealed class CatalogFactory(
         ProviderConfig provider,
         HttpMessageHandler handler,
-        ICodexAccountService accountService) : WebApplicationFactory<Program>
+        ICodexAccountService accountService) : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {

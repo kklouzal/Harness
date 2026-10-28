@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using Microsoft.Win32.SafeHandles;
 
 /// <summary>
 /// A coding worktree as project checks see it: the worktree (read-only and executable for the
@@ -23,8 +24,10 @@ internal sealed record ProjectCheckRoot(string Worktree, string Repository, stri
 /// directory (HOME, TMPDIR, XDG caches and the pack's build caches such as CARGO_TARGET_DIR or
 /// GOCACHE through <c>${scratch}</c>) persists between runs so repeated checks are incremental; it
 /// lives under the project's caches, outside the worktree, and is bounded by size and age and
-/// removed once its worktree is gone. Commands get no network: proxy variables point at a closed
-/// port and the package managers are switched offline. Output is captured up to a byte bound and
+/// removed once its worktree is gone. Commands get no network: the sandbox denies TCP bind and
+/// connect (Landlock ABI 4, Linux 6.7+; older kernels have only the following configuration),
+/// proxy variables point at a closed port and the package managers are switched offline. UDP is
+/// not covered by Landlock. Output is captured up to a byte bound and
 /// parsed by the check's declared parser; findings are bounded per check.
 /// </summary>
 internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager manager)
@@ -172,6 +175,36 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 };
         }
 
+        // The command line is bounded (LanguageProcess.MaximumCommandBytes). Changed files that do not
+        // fit become a whole-root run, whose result replaces every stored item; a whole-root run checks
+        // the files that fit, in path order, and is marked truncated like the file-count bound.
+        var scratch = ScratchDirectory(root, pack, check);
+        var template = CommandTemplate(root, pack, check, scratch, rootNames, scoped: scopedPaths is not null);
+        if (files is not null)
+        {
+            var fitting = FittingFiles(template, files);
+            if (fitting < files.Count && scopedPaths is not null)
+            {
+                scopedPaths = null;
+                (files, truncatedFiles) = EnumerateFiles(root.Worktree, pack, check, Options.MaximumProjectCheckFiles);
+                if (files.Count == 0)
+                    return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, "No file of this check exists in the worktree.") with
+                    {
+                        Scope = scope,
+                        AnalyzedFiles = 0
+                    };
+                template = CommandTemplate(root, pack, check, scratch, rootNames, scoped: false);
+                fitting = FittingFiles(template, files);
+            }
+            if (fitting == 0)
+                return Outcome(Failed, $"{check.Name}'s command line does not fit {LanguageProcess.MaximumCommandBytes >> 10} KiB even with one file.");
+            if (fitting < files.Count)
+            {
+                files = files.Take(fitting).ToArray();
+                truncatedFiles = true;
+            }
+        }
+
         var remaining = deadline - DateTimeOffset.UtcNow;
         if (remaining <= TimeSpan.Zero) return Outcome(Timeout, "The request's time budget ended before this check could start.", scopedPaths);
         if (!_gate.Wait(0) && !await _gate.WaitAsync(remaining, cancellationToken))
@@ -182,26 +215,66 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             if (remaining <= TimeSpan.Zero) return Outcome(Timeout, "The request's time budget ended before this check could start.", scopedPaths);
             var timeout = TimeSpan.FromSeconds(check.TimeoutSeconds);
             if (remaining < timeout) timeout = remaining;
-            var scratch = PrepareScratch(root, pack, check);
-            var arguments = scopedPaths is not null ? check.FileArgs ?? check.Args : check.Args;
-            var argv = new List<string> { NiceExecutable, "-n", NiceLevel.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                pack.Manifest.Expand(check.Command, pack.Directory, root.Worktree, scratch: scratch) };
-            if (!HasMarker(rootNames, check.ConfigFiles))
-                argv.AddRange(check.DefaultArgs.Select(argument => pack.Manifest.Expand(argument, pack.Directory, root.Worktree, scratch: scratch)));
-            foreach (var argument in arguments)
+            var argv = template.SelectMany(argument => argument is null ? files!.Select(file => "./" + file) : [argument]).ToArray();
+            Run run;
+            try
             {
-                if (argument == LanguagePackManifest.FilesPlaceholder) argv.AddRange(files!.Select(file => "./" + file));
-                else argv.Add(pack.Manifest.Expand(argument, pack.Directory, root.Worktree, scratch: scratch));
+                PrepareScratch(root, pack, check);
+                run = await ExecuteAsync(root, pack, check, argv, scratch, timeout, cancellationToken);
             }
-            var run = await ExecuteAsync(root, pack, check, argv, scratch, timeout, cancellationToken);
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or InvalidOperationException
+                                              or System.ComponentModel.Win32Exception or LanguageOperationException)
+            {
+                // This check could not start (its scratch, the launcher or the process start failed): it alone
+                // reports failed; the request's other checks still run.
+                manager.Logger?.LogWarning(exception, "Project check {Pack}/{Check} could not run", pack.Id, check.Id);
+                return Outcome(Failed, TextBounds.BoundDiagnostic($"{check.Name} could not run: {exception.Message}", 1_000), scopedPaths);
+            }
             var result = Interpret(root, pack, check, run, scopedPaths, files?.Count, truncatedFiles) with { Scope = scope };
-            var note = EnforceScratchBound(root, pack, check);
+            string? note;
+            try { note = EnforceScratchBound(root, pack, check); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            {
+                manager.Logger?.LogWarning(exception, "Project-check cache bound could not be enforced for {Pack}/{Check}", pack.Id, check.Id);
+                note = TextBounds.BoundDiagnostic($"Its cache could not be measured or cleared: {exception.Message}", 300);
+            }
             return note is null ? result : result with { Message = result.Message is null ? note : result.Message + " " + note };
         }
         finally
         {
             _gate.Release();
         }
+    }
+
+    // The check's command line with null where ${files} expands (nice, the command, default arguments
+    // without a configuration file, then the scoped or whole-root arguments).
+    private static List<string?> CommandTemplate(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check,
+        string scratch, string[] rootNames, bool scoped)
+    {
+        var argv = new List<string?> { NiceExecutable, "-n", NiceLevel.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            pack.Manifest.Expand(check.Command, pack.Directory, root.Worktree, scratch: scratch) };
+        if (!HasMarker(rootNames, check.ConfigFiles))
+            argv.AddRange(check.DefaultArgs.Select(argument => pack.Manifest.Expand(argument, pack.Directory, root.Worktree, scratch: scratch)));
+        foreach (var argument in scoped ? check.FileArgs ?? check.Args : check.Args)
+            argv.Add(argument == LanguagePackManifest.FilesPlaceholder ? null
+                : pack.Manifest.Expand(argument, pack.Directory, root.Worktree, scratch: scratch));
+        return argv;
+    }
+
+    /// <summary>How many of <paramref name="files"/> (in order) fit the command-line bound with the template's other arguments.</summary>
+    internal static int FittingFiles(IReadOnlyList<string?> template, IReadOnlyList<string> files)
+    {
+        var slots = template.Count(argument => argument is null);
+        if (slots == 0) return files.Count;
+        var room = LanguageProcess.MaximumCommandBytes - LanguageProcess.CommandBytes(template.OfType<string>());
+        var count = 0;
+        foreach (var file in files)
+        {
+            room -= (long)slots * LanguageProcess.ArgumentBytes("./" + file);
+            if (room < 0) break;
+            count++;
+        }
+        return count;
     }
 
     // A changed path concerns a check when it is one of the check's files or its pack's, or one of
@@ -289,7 +362,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
     }
 
     private sealed record Run(int ExitCode, byte[] Output, bool OutputComplete, byte[]? Errors, bool ErrorsComplete, string StderrTail, bool TimedOut,
-        string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes);
+        string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes, string? CleanupFailure);
 
     private async Task<Run> ExecuteAsync(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check,
         IReadOnlyList<string> argv, string scratch, TimeSpan timeout, CancellationToken cancellationToken)
@@ -299,7 +372,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 new ExecSandboxRule(root.Worktree, ExecSandboxAccess.ReadExecute),
                 new ExecSandboxRule(root.Repository, ExecSandboxAccess.ReadOnly),
                 new ExecSandboxRule(scratch, ExecSandboxAccess.ReadWrite)
-            ], []);
+            ], [], DenyNetwork: true);
         var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["HOME"] = Path.Combine(scratch, "home"),
@@ -324,6 +397,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         long? peak = null;
         long? cpu = null;
         string? killed = null;
+        string? cleanup = null;
         var timedOut = false;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(timeout);
@@ -340,7 +414,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                     if (resident > Options.MaximumProjectCheckResidentBytes)
                     {
                         killed = $"{check.Name} used {resident >> 20} MiB, above the {Options.MaximumProjectCheckResidentBytes >> 20} MiB project-check memory bound, and was stopped.";
-                        await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+                        cleanup = await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
                         break;
                     }
                 }
@@ -351,11 +425,12 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             timedOut = true;
-            await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+            cleanup = await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
         }
-        catch
+        catch (Exception failure)
         {
-            await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+            if (await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher) is { } unconfirmed)
+                throw LanguageProcess.WithCleanupFailure(failure, unconfirmed);
             throw;
         }
         try { await drains.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None); }
@@ -363,7 +438,7 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         stopwatch.Stop();
         return new Run(timedOut || killed is not null ? -1 : process.ExitCode, stdout.ToArray(), !stdout.Overflowed,
             parseErrors ? stderr.ToArray() : null, !stderr.Overflowed, stderr.Tail,
-            timedOut, killed, stopwatch.ElapsedMilliseconds, cpu, peak);
+            timedOut, killed, stopwatch.ElapsedMilliseconds, cpu, peak, cleanup);
     }
 
     private ProjectCheckResult Interpret(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check, Run run,
@@ -387,13 +462,19 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             {
                 Status = Timeout,
                 Message = $"{check.Name} exceeded its time limit and was stopped"
-                          + (partial.Items.Count > 0 ? $"; {partial.Items.Count} findings printed before the stop are listed." : "."),
+                          + (partial.Items.Count > 0 ? $"; {partial.Items.Count} findings printed before the stop are listed." : ".")
+                          + (run.CleanupFailure is null ? "" : $" The stop is unconfirmed: {run.CleanupFailure}."),
                 Totals = ProjectCheckTotals.Of(partial.Items),
                 Items = Ordered(partial.Items).Take(Options.MaximumProjectCheckItems).ToArray(),
                 Truncated = true
             };
         }
-        if (run.Killed is not null) return baseline with { Status = Failed, Message = run.Killed };
+        if (run.Killed is not null)
+            return baseline with
+            {
+                Status = Failed,
+                Message = run.CleanupFailure is null ? run.Killed : $"{run.Killed} The stop is unconfirmed: {run.CleanupFailure}."
+            };
         var parsed = LanguagePackCheckOutputs.Parse(check.Output, run.Output, run.OutputComplete, root.Worktree, check.Id,
             run.Errors, run.ErrorsComplete);
         var complete = run.OutputComplete && run.ErrorsComplete;
@@ -411,7 +492,9 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         var ordered = Ordered(parsed.Items);
         var notes = new List<string>();
         if (!complete) notes.Add($"Output beyond {Options.MaximumProjectCheckOutputBytes >> 20} MiB was not read.");
-        if (truncatedFiles) notes.Add($"Only the first {Options.MaximumProjectCheckFiles} files were checked.");
+        if (truncatedFiles)
+            notes.Add($"Only the first {fileCount} files (in path order) were checked: a run takes at most {Options.MaximumProjectCheckFiles} files "
+                      + $"and {LanguageProcess.MaximumCommandBytes >> 10} KiB of command line.");
         if (parsed.OutsideRoot > 0) notes.Add($"{parsed.OutsideRoot} findings outside the worktree were omitted.");
         return baseline with
         {
@@ -431,7 +514,10 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
 
     private static string ScratchName(InstalledLanguagePack pack, LanguagePackProjectCheck check) => $"{pack.Id}.{check.Id}";
 
-    private string PrepareScratch(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check)
+    private static string ScratchDirectory(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check) =>
+        Path.Combine(root.ScratchParent, root.ConversationId.ToString("D"), ScratchName(pack, check));
+
+    private static void PrepareScratch(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check)
     {
         var conversation = root.ConversationId.ToString("D");
         var name = ScratchName(pack, check);
@@ -441,13 +527,12 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         using (var checks = caches.EnsureDirectory(CacheDirectory, "project-check caches"))
         using (var owner = checks.EnsureDirectory(conversation, "project-check caches"))
         using (owner.EnsureDirectory(name, "project-check cache")) { }
-        var directory = Path.Combine(root.ScratchParent, conversation, name);
-        var temporary = Path.Combine(directory, "tmp");
-        if (Directory.Exists(temporary)) DeleteTree(temporary);
+        var directory = ScratchDirectory(root, pack, check);
+        // The previous run wrote "tmp" (it may be a link it planted): removed without following links.
+        DeleteTree(Path.Combine(directory, "tmp"));
         foreach (var child in new[] { "home", "tmp", "cache", "config", "data", "state" })
             Directory.CreateDirectory(Path.Combine(directory, child));
         File.WriteAllText(Path.Combine(root.ScratchParent, conversation, name + ".used"), "");
-        return directory;
     }
 
     // A check directory over its bound is deleted after the run: the next run is cold but the
@@ -521,18 +606,76 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         return total;
     }
 
-    // Check output may hold read-only directories (module caches) and links; links are removed,
-    // never followed.
-    internal static void DeleteTree(string directory)
+    /// <summary>
+    /// Removes <paramref name="path"/> and everything beneath it. Its parent path is the sidecar's own
+    /// (checks cannot write it); beneath it check processes wrote freely, so every entry is opened
+    /// relative to its parent's descriptor without following links: a link (also at
+    /// <paramref name="path"/> itself) is unlinked, never its target, and each directory is made
+    /// owner-writable through its own descriptor (check output may hold read-only directories)
+    /// before its entries are removed. A missing path is nothing to do.
+    /// </summary>
+    internal static void DeleteTree(string path)
     {
-        if (!Directory.Exists(directory)) return;
-        foreach (var child in Directory.EnumerateDirectories(directory, "*", TreeOptions))
-        {
-            try { File.SetUnixFileMode(child, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-        }
-        Directory.Delete(directory, recursive: true);
+        var full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
+        using var parent = OpenDirectoryHandle(AtCurrentDirectory, Path.GetDirectoryName(full)
+            ?? throw new IOException("A project-check cache has no parent directory."), follow: true);
+        if (parent is null) return;
+        DeleteEntry(parent, Path.GetFileName(full), 0);
     }
+
+    private const int AtCurrentDirectory = -100;
+    private const int OpenPathDirectoryNoFollow = 0x200000 | 0x10000 | 0x20000 | 0x80000; // O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+    private const int AtRemoveDirectory = 0x200;
+    private const int ErrorNotFound = 2;
+    private const int ErrorNotDirectory = 20;
+    private const int ErrorSymlinkLoop = 40;
+    private const int MaximumDeleteDepth = 256;
+
+    private static void DeleteEntry(SafeHandle parent, string name, int depth)
+    {
+        using (var directory = OpenDirectoryHandle(Descriptor(parent), name, follow: false))
+        {
+            if (directory is null)
+            {
+                // Not a directory (a file, a link or a special file): the entry itself goes.
+                Unlink(parent, name, 0);
+                return;
+            }
+            if (depth >= MaximumDeleteDepth) throw new IOException($"A project-check cache is nested deeper than {MaximumDeleteDepth} directories.");
+            var pinned = $"/proc/self/fd/{Descriptor(directory)}";
+            // chmod through the descriptor's own /proc link reaches exactly the opened directory.
+            File.SetUnixFileMode(pinned, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            foreach (var entry in Directory.EnumerateFileSystemEntries(pinned).Select(Path.GetFileName).ToArray())
+                DeleteEntry(directory, entry!, depth + 1);
+        }
+        Unlink(parent, name, AtRemoveDirectory);
+    }
+
+    // A directory descriptor, or null when the entry is missing or (without following) not a directory.
+    private static SafeFileHandle? OpenDirectoryHandle(int parent, string name, bool follow)
+    {
+        var descriptor = OpenAt(parent, name, follow ? OpenPathDirectoryNoFollow & ~0x20000 : OpenPathDirectoryNoFollow);
+        if (descriptor >= 0) return new SafeFileHandle(descriptor, ownsHandle: true);
+        var error = Marshal.GetLastPInvokeError();
+        if (error == ErrorNotFound || (error is ErrorNotDirectory or ErrorSymlinkLoop && !follow)) return null;
+        throw new IOException($"Could not open project-check cache entry {name}: {new System.ComponentModel.Win32Exception(error).Message}.");
+    }
+
+    private static void Unlink(SafeHandle parent, string name, int flags)
+    {
+        if (UnlinkAt(Descriptor(parent), name, flags) == 0) return;
+        var error = Marshal.GetLastPInvokeError();
+        if (error != ErrorNotFound)
+            throw new IOException($"Could not remove project-check cache entry {name}: {new System.ComponentModel.Win32Exception(error).Message}.");
+    }
+
+    private static int Descriptor(SafeHandle handle) => handle.DangerousGetHandle().ToInt32();
+
+    [LibraryImport("libc", EntryPoint = "openat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int OpenAt(int directory, string path, int flags);
+
+    [LibraryImport("libc", EntryPoint = "unlinkat", SetLastError = true, StringMarshalling = StringMarshalling.Utf8)]
+    private static partial int UnlinkAt(int directory, string path, int flags);
 
     // ---- Resource sampling ----
 

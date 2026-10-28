@@ -3819,6 +3819,22 @@ test('Cloak question interactions carry their durable question identity and expl
       /question identity/)
 })
 
+test('Cloak ask_user answers carry the 32-digit question identity Core gives their cards', () => {
+  // AskUserTool.ToQuestion names the question by its tool execution, Guid.ToString("N").
+  const questionId = 'a4827c9a57b040ed8fb0070655932481'
+  const interaction = { id: 'click', messageId: 'card', userId: 'user', serverId: 'server',
+    channelId: 'channel', threadId: null, postId: null, createdAt: null }
+  for (const kind of ['one', 'many', 'modal']) {
+    const event = interactionInboundEnvelope(
+      { ...interaction, customId: `harness:q:${kind}:${questionId}` }, '1', {})
+    assert.equal(event.questionId, questionId)
+  }
+  for (const malformed of [`${questionId}0`, questionId.slice(1), `${questionId.slice(0, 31)}g`,
+    'a4827c9a57b040ed8fb0-070655932481', 'a4827c9a57b090ed8fb0070655932481'])
+    assert.throws(() => interactionInboundEnvelope(
+      { ...interaction, customId: `harness:q:one:${malformed}` }, '1', {}), /question identity/)
+})
+
 test('point message reads recover exact question cards without scanning a bounded recent page', async () => {
   const interaction = { id: 'click', messageId: 'old-card', userId: 'peer', serverId: null,
     channelId: 'dm', threadId: null, postId: null }

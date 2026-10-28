@@ -10,7 +10,7 @@ import { createMediaCaptureRuntime, loadNativeMediaReaders } from './media-captu
 import { createVoiceContextPublisher, voiceTrackIdentity } from './voice-context.mjs'
 import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
 import { createThreadRecoveryRuntime } from './thread-recovery.mjs'
-import { VisibleNameCache, createNamedLane, createVisibleNameResolver, visibleName } from './visible-names.mjs'
+import { VisibleNameCache, cleanName, createNamedLane, createVisibleNameResolver, visibleName } from './visible-names.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
@@ -2079,6 +2079,7 @@ export function voiceUtteranceEnvelope(input) {
       || input.startedAt != null && input.endedAt != null
         && Date.parse(input.startedAt) > Date.parse(input.endedAt)
       || input.userDisplayName != null && !validString(input.userDisplayName)
+      || input.userName != null && !validString(input.userName)
       || !validString(input.audioPath, 4_096)
       || !validString(input.mediaType, 100) || !input.mediaType.startsWith('audio/')
       || input.occurredAt != null && (!validString(input.occurredAt, 100)
@@ -2765,6 +2766,7 @@ export function voiceUtteranceEvent(id, connection, identity, sessionId, path, t
     conversationId: connection.channelId,
     userId: identity,
     userDisplayName: resolver?.known(connection.serverId, identity) ?? null,
+    userName: resolver?.knownUsername(connection.serverId, identity) ?? null,
     sessionId,
     audioPath: path,
     mediaType: 'audio/wav',
@@ -3529,8 +3531,12 @@ export function interactionInboundEnvelope(interaction, content, activeClient) {
   if (!validString(conversationId))
     throw inboundError('Cloak did not provide a complete interaction address.',
       'invalid_native_address')
+  // Core names a question by its GUID: an ask_user question in the 32-digit form (its tool
+  // execution), an MCP elicitation in the hyphenated form. Core parses and checks either.
+  const clicker = interaction.user != null && validString(interaction.user.id)
+    && normalizedCloakId(interaction.user.id) === normalizedCloakId(interaction.userId)
   const questionId = typeof interaction.customId === 'string'
-    ? /^harness:q:(?:one|many|modal):([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
+    ? /^harness:q:(?:one|many|modal):([0-9a-f]{12}[1-5][0-9a-f]{3}[89ab][0-9a-f]{15}|[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
       .exec(interaction.customId)?.[1] : null
   if (interaction.customId != null && !questionId)
     throw inboundError('Cloak did not provide a valid Harness question identity.')
@@ -3544,9 +3550,8 @@ export function interactionInboundEnvelope(interaction, content, activeClient) {
     conversationKind: direct ? 'direct' : 'group',
     userId: interaction.userId,
     // The clicker's names as the server read them at push time (nickname is null in a DM).
-    userDisplayName: interaction.user != null && validString(interaction.user.id)
-      && normalizedCloakId(interaction.user.id) === normalizedCloakId(interaction.userId)
-      ? visibleName(interaction.user, direct) : null,
+    userDisplayName: clicker ? visibleName(interaction.user, direct) : null,
+    userName: clicker ? cleanName(interaction.user.username) : null,
     content,
     occurredAt: interaction.createdAt instanceof Date
       ? interaction.createdAt.toISOString() : null,
@@ -3878,9 +3883,11 @@ export async function executeSend(command, activeClient, readAttachment = readOu
   let dispatched = false
   let remoteAttempted = false
   let externalMessageId = null
-  const deadline = Date.now() + 100_000
+  // An elapsed budget on the monotonic clock (a wall-clock step cannot end it early), in whole
+  // milliseconds as timers and the SDK's ackTimeoutMs require.
+  const deadline = performance.now() + 100_000
   const acknowledgement = () => {
-    const remaining = deadline - Date.now()
+    const remaining = Math.floor(deadline - performance.now())
     if (remaining <= 0) throw new CloakSendTimeoutError(
       'Cloak delivery exceeded its acknowledgement budget.', {
         serverId: command.scopeId ?? null, channelId: command.conversationId,
@@ -3914,7 +3921,7 @@ export async function executeSend(command, activeClient, readAttachment = readOu
       for (const attachment of attachments) files.push(await readAttachment(attachment))
       // SDK 0.7.1's signal still bounds uploads, not the subsequent queued send. Keep
       // time for its receipt; never race an un-cancellable send then retry it.
-      const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now() - 15_000))
+      const signal = AbortSignal.timeout(Math.max(1, Math.floor(deadline - performance.now()) - 15_000))
       remoteAttempted = true
       if (command.conversationKind === 'direct') {
         accept(await activeClient.sendFilesDM(command.targetUserId, files, {

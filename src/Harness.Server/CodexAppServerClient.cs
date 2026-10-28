@@ -210,6 +210,13 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     internal event Action<CodexAppServerRequest>? RequestReceived;
     internal CodexAppServerProtocol.InitializeResponse? InitializeResponse { get; set; }
     internal bool HasExited => _process.HasExited;
+    // The transport failed (malformed frame, overflow, interrupted write). A
+    // credential-protected native process survives that failure, but this
+    // connection can no longer carry requests and must be retired, not reused.
+    internal bool IsTerminal
+    {
+        get { lock (_stateLock) return _terminalFailure is not null; }
+    }
     internal int DroppedObserverMessageCount => Volatile.Read(ref _droppedObserverMessageCount);
 
     internal void ProtectCredentialWriter()

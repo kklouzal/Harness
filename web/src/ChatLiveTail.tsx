@@ -6,7 +6,7 @@ import { GoalHistory } from './GoalHistoryPanel.ts'
 import { goalLedgerFailureConsequence, goalLedgerStatusLabel } from './goalLedgerStatus.ts'
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
-import { MessageBody } from './messageBody.ts'
+import { MessageBody, StreamingAssistantBody } from './messageBody.ts'
 import { ConversationCompactionBubble, ToolCallStartedGroupBubble, assistantInitial } from './AppPrimitives.tsx'
 import { McpUnhostedElicitations } from './McpElicitations.tsx'
 
@@ -34,7 +34,8 @@ type ChatLiveTailProps = {
 }
 
 /** Live activity rendered after the durable transcript. Each streaming delta
- * re-renders only this subtree, and only the bubble whose text changed. */
+ * re-renders only this subtree, and only the bubble whose text changed; the response's
+ * complete markdown blocks are not parsed again (StreamingAssistantBody). */
 export const ChatLiveTail = memo(function ChatLiveTail({
   partialReasoning, partialAssistant, expandReasoningBlocks, toolCallStarts, pendingCompaction,
   completedCompactionForActiveRun, latestFailedCompaction, maintenanceFailures, providerActivity, assistantName,
@@ -81,7 +82,7 @@ const PartialAssistant = memo(function PartialAssistant({ content, assistantName
   return (
     <article className="partial-assistant" aria-label="Assistant response in progress">
       <div className="message-header"><strong data-initial={assistantInitial(assistantName)}>{assistantName ?? 'assistant'}</strong><span>responding…</span></div>
-      <MessageBody content={content} kind="assistant" />
+      <StreamingAssistantBody content={content} />
     </article>
   )
 })

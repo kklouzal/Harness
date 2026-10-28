@@ -286,9 +286,11 @@ internal sealed class WebFetchService : IDisposable
             return label is "utf-8" or "utf8" ? Encoding.UTF8
                 : CodePagesEncodingProvider.Instance.GetEncoding(label) ?? Encoding.GetEncoding(label);
         }
-        catch (ArgumentException)
+        // An unknown label throws ArgumentException; one .NET refuses to decode (utf-7) throws
+        // NotSupportedException. Both fall back to UTF-8 as browsers do.
+        catch (Exception exception) when (exception is ArgumentException or NotSupportedException)
         {
-            return null; // unknown label: fall back to UTF-8 as browsers do
+            return null;
         }
     }
 

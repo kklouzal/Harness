@@ -87,7 +87,7 @@ import { createdConversationNavigation } from './conversationCreation.ts'
 import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import { createLinkedReadCancellation } from './readCancellation.ts'
-import type { PendingUserQuestion } from './notifications.ts'
+import type { AttentionView } from './ConversationRail.tsx'
 import { isProviderProgress, providerActivityText, type ProviderProgress } from './providerTelemetry.ts'
 import {
   RuntimeInspector,
@@ -274,7 +274,7 @@ type ChatWorkspaceProps = {
   composerSession: ComposerSessionState
   /** Recovered queues, read once to restore an in-progress queued-turn edit. */
   initialQueues: Record<string, QueuedTurn[]>
-  pendingQuestions: PendingUserQuestion[]
+  attention: AttentionView
   agentMutations: RequestGuard
   /** Which rail the Chat page shows (persisted per tab by the shell). */
   chatMode: ChatMode
@@ -296,13 +296,13 @@ type CodingDialog =
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
   loadingAgents, loadingConversations, providers, providerPlugins, runtimeSettings, contextControlRevision, composerDrafts,
-  queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, chatMode, switchChatMode, ref,
+  queuedTurnsByConversation, composerSession, initialQueues, attention, agentMutations, chatMode, switchChatMode, ref,
 }: ChatWorkspaceProps) {
   const {
     selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
     pendingUnsentNavigationRef, unsentNavigationGenerationRef, setConversations, setSelectedConversationId,
     setConversationListRevision, setSelectedAgentId, setComposerDrafts, setQueuedTurnsByConversation,
-    setComposerConversations, setPendingQuestions, setPendingAttachmentWork, setChannelError, tryAcquireAgentMutation,
+    setComposerConversations, invalidateAttention, setPendingAttachmentWork, setChannelError, tryAcquireAgentMutation,
     releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation, openProjectRules,
   } = controls
   const [switchingProvider, setSwitchingProvider] = useState(false)
@@ -643,8 +643,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     () => projectedQuestionExecutionIds(toolExecutions, runs),
     [runs, toolExecutions],
   )
-  const pendingQuestionExecutionId = pendingQuestions.find((question) =>
-    question.conversationId === selectedConversationId)?.executionId ?? null
+  // The selected conversation's question comes from its own point read, even when it is
+  // outside the visible attention page; a page answering another selection proves nothing.
+  const selectedAttention = attention.page?.selected
+  const pendingQuestionExecutionId = selectedAttention?.conversationId === selectedConversationId
+    ? selectedAttention?.pendingQuestion?.executionId ?? null : null
   const latestQuestionExecutionId = useMemo(
     () => activeQuestionExecutionId(toolExecutions, pendingQuestionExecutionId),
     [pendingQuestionExecutionId, toolExecutions],
@@ -2289,13 +2292,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     if (!conversationId || conversationContextEmpty || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
     setManualCompacting(true)
     setChannelError('mutation', null)
-    void api<{ status: string; reason: string }>(
+    // The only success is 202 "pending": the durable-state event shows the compaction, and
+    // every refusal (409/503) arrives as an error.
+    void api<unknown>(
       `/api/conversations/${encodeURIComponent(conversationId)}/compactions`,
       { method: 'POST' },
-    ).then((outcome) => {
-      if (selectedConversationIdRef.current !== conversationId) return
-      if (outcome.status === 'failed') setChannelError('mutation', outcome.reason)
-    }).catch((reason: unknown) => {
+    ).catch((reason: unknown) => {
       if (selectedConversationIdRef.current === conversationId)
         setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not compact conversation context.')
     }).finally(() => {
@@ -2348,9 +2350,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setChannelError('mutation', null)
   }
 
+  // dispatchQueuedHead takes its guard synchronously, before the head's 'dispatching' phase
+  // renders: a click handled with the previous commit's queue must not discard or edit it.
+  const queuedHeadDispatching = (conversationId: string, turnId: string) =>
+    dispatchingConversationIdsRef.current.has(conversationId)
+    && queuedTurnsByConversation[conversationId]?.[0]?.id === turnId
+
   function discardQueuedTurn(turnId: string) {
     if (!selectedConversationId) return
     const conversationId = selectedConversationId
+    if (queuedHeadDispatching(conversationId, turnId)) return
     const discarded = (queuedTurnsByConversation[conversationId] ?? [])
       .find((turn) => turn.id === turnId)
     if (editingQueuedTurn?.conversationId === conversationId
@@ -2446,7 +2455,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   function beginQueuedTurnEdit(turn: QueuedTurn) {
     const conversationId = selectedConversationId
-    if (!conversationId || turn.phase === 'dispatching') return
+    if (!conversationId || turn.phase === 'dispatching' || queuedHeadDispatching(conversationId, turn.id)) return
     if (turn.steerRunId) {
       setChannelError(
         'mutation',
@@ -2603,8 +2612,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       await api(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, {
         method: 'DELETE',
       })
-      setPendingQuestions((current) => current.filter((question) =>
-        question.executionId !== executionId))
+      invalidateAttention()
     } catch (error) {
       setChannelError('mutation', error instanceof Error ? error.message : 'Could not dismiss the question.',
         { conversationId })
@@ -3060,7 +3068,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       /></LazyView> : <ConversationRail
         agents={agents}
         conversations={ordinaryConversations}
-        pendingQuestions={pendingQuestions}
+        attention={attention}
         selectedAgent={selectedAgent}
         selectedConversation={selectedConversation}
         selectedConversationId={selectedConversationId}
@@ -3175,7 +3183,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         />
         {selectedCoding && codingSession.mode && <LazyView label="Coding controls" wrap={content => <div className="coding-bar">{content}</div>}><CodingBar
           dismissModeSwitch={codingSession.dismissModeSwitch}
-          dismissPullRequestError={codingSession.dismissAction}
+          dismissPullRequestError={codingSession.dismissPullRequestError}
           mode={codingSession.mode}
           modeSwitch={codingSession.modeSwitch}
           openPullRequest={codingSession.openPullRequest}
@@ -3388,6 +3396,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
         <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector
         activeRunId={activeRun?.id ?? null}
+        archived={selectedCoding.worktreeState === 'removed'}
         base={selectedCoding.base}
         branch={selectedCoding.branch}
         checkpointCount={selectedCoding.checkpointCount}

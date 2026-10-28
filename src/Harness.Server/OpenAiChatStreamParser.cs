@@ -1,3 +1,4 @@
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 
@@ -64,7 +65,7 @@ internal static class OpenAiChatStreamParser
                 {
                     if (!state.SawDone && lineBytes.Count != 0)
                     {
-                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
+                        await ProcessLine(DecodeLine(CollectionsMarshal.AsSpan(lineBytes), providerLabel), frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
                     }
                     break;
                 }
@@ -75,27 +76,36 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, $"response exceeded the {maxStreamBytes}-byte stream limit.");
                 totalBytes += read;
 
-                for (var index = 0; index < read; index++)
+                // Scan whole line segments: a line inside this read is decoded
+                // straight from the buffer; only a line split across reads is
+                // carried in lineBytes. Lines are processed in arrival order.
+                for (var offset = 0; offset < read;)
                 {
-                    var value = buffer[index];
                     if (state.SawDone)
                     {
-                        if (value is not ((byte)'\r') and not ((byte)'\n'))
+                        if (buffer.AsSpan(offset, read - offset).IndexOfAnyExcept((byte)'\r', (byte)'\n') >= 0)
                             throw Protocol(providerLabel, "returned bytes after [DONE].");
-                        continue;
+                        break;
                     }
-                    if (value == (byte)'\n')
+                    var newline = buffer.AsSpan(offset, read - offset).IndexOf((byte)'\n');
+                    var length = newline < 0 ? read - offset : newline;
+                    if (length > MaxLineBytes - lineBytes.Count)
+                        throw Protocol(providerLabel, $"SSE line exceeded the {MaxLineBytes}-byte limit.");
+                    if (newline < 0)
                     {
-                        var line = DecodeLine(lineBytes, providerLabel);
-                        lineBytes.Clear();
-                        await ProcessLine(line, frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
+                        lineBytes.AddRange(buffer.AsSpan(offset, length));
+                        break;
                     }
+                    string line;
+                    if (lineBytes.Count == 0) line = DecodeLine(buffer.AsSpan(offset, length), providerLabel);
                     else
                     {
-                        lineBytes.Add(value);
-                        if (lineBytes.Count > MaxLineBytes)
-                            throw Protocol(providerLabel, $"SSE line exceeded the {MaxLineBytes}-byte limit.");
+                        lineBytes.AddRange(buffer.AsSpan(offset, length));
+                        line = DecodeLine(CollectionsMarshal.AsSpan(lineBytes), providerLabel);
+                        lineBytes.Clear();
                     }
+                    offset += length + 1;
+                    await ProcessLine(line, frame, state, text, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
                 }
             }
 
@@ -213,10 +223,10 @@ internal static class OpenAiChatStreamParser
         emissions.Clear();
     }
 
-    private static string DecodeLine(List<byte> bytes, string providerLabel)
+    private static string DecodeLine(ReadOnlySpan<byte> bytes, string providerLabel)
     {
-        if (bytes.Count > 0 && bytes[^1] == (byte)'\r') bytes.RemoveAt(bytes.Count - 1);
-        try { return StrictUtf8.GetString(bytes.ToArray()); }
+        if (bytes.Length > 0 && bytes[^1] == (byte)'\r') bytes = bytes[..^1];
+        try { return StrictUtf8.GetString(bytes); }
         catch (DecoderFallbackException) { throw Protocol(providerLabel, "returned invalid UTF-8 in its SSE stream."); }
     }
 

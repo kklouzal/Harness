@@ -295,7 +295,7 @@ public sealed class ProviderStatusEndpointTests
     private sealed class ProviderFactory(
         StubHandler handler,
         ProviderConfig? provider = null,
-        ICodexAccountService? codexAccountService = null) : WebApplicationFactory<Program>
+        ICodexAccountService? codexAccountService = null) : HarnessWebApplicationFactory
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {

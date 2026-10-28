@@ -48,7 +48,7 @@ The guard is address-based: a public server that itself forwards requests elsewh
 | Admission | At most 16 calls in flight per server process, 4 of them fetching or converting at once; beyond that the call fails as `busy`. |
 | Download | 4 MiB of decoded body. Reading stops at the cap (Content-Length is not trusted) and the beginning is converted, with `download_truncated`. Compressed bodies are bounded after decompression. Response headers at most 64 KiB. |
 | Converted text | 1,048,576 characters, with `content_truncated`. |
-| HTML conversion | Open-element depth 256 and 250,000 nodes; cancellation is checked throughout. On 4 MiB adversarial inputs (deep nesting, comment floods, attribute floods) conversion measured at most about 1.1 s (Release build) and 85 MiB of transient allocation. |
+| HTML conversion | Open-element depth 256 and 250,000 nodes; cancellation is checked throughout. End tags and scope checks find the open element they close through per-tag indexes, never by walking the stack, so tags that are not charged to the node budget (stray end tags, `<head>`/`<body>`/`<title>` repeats, refused list or table items under a full stack) cost O(1) each. On 4 MiB adversarial inputs (deep nesting, comment floods, attribute floods) conversion measured at most about 1.1 s (Release build) and 85 MiB of transient allocation; 4 MiB tag floods against a full open stack measured at most about 3 s in a Debug build on a loaded host (previously up to 33 s). |
 | Model-facing page | 32 KiB of UTF-8 content per call. |
 
 ## Content handling

@@ -46,6 +46,7 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
     internal static readonly TimeSpan FetchTimeout = TimeSpan.FromMinutes(5);
     internal static readonly TimeSpan CloneTimeout = TimeSpan.FromMinutes(15);
     internal static readonly TimeSpan PushTimeout = TimeSpan.FromMinutes(5);
+    internal static readonly TimeSpan AncestryTimeout = TimeSpan.FromMinutes(1);
     internal const string UpstreamRefPrefix = "refs/remotes/upstream/";
     private const int MaximumErrorExcerpt = 400;
 
@@ -182,6 +183,22 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
         return parsed;
     }
 
+    /// <summary>
+    /// Whether git confirms that <paramref name="ancestor"/> is <paramref name="descendant"/> or one
+    /// of its ancestors in the project repository (local, no credential). False when it is not, and
+    /// also when the repository no longer has either commit: callers then keep their previous
+    /// behaviour.
+    /// </summary>
+    internal async Task<bool> IsAncestorAsync(UpstreamRepository repository, string ancestor, string descendant,
+        CancellationToken cancellationToken)
+    {
+        if (!UpstreamRefNames.IsCommit(ancestor) || !UpstreamRefNames.IsCommit(descendant))
+            throw new ArgumentException("Ancestry arguments must be full commit IDs.");
+        var result = await RunAsync(repository, null, AncestryTimeout, ["merge-base", "--is-ancestor", ancestor, descendant],
+            cancellationToken);
+        return result.Status == "succeeded";
+    }
+
     private async Task<GitRunResult> RunAsync(UpstreamRepository repository, string? token, TimeSpan timeout,
         IReadOnlyList<string> arguments, CancellationToken cancellationToken)
     {
@@ -274,14 +291,18 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
                 "The token is not allowed to do this. Use a fine-grained token for this repository with Contents: Read and write and Pull requests: Read and write.");
         if (Has("Repository not found") || Has("error: 404") || Has("fatal: repository '") && Has("' not found"))
             return new("repository_not_found", "GitHub did not find the repository, or the token cannot see it. Check the upstream URL and the token's repository access.");
-        if (Has("redirect"))
+        // With http.followRedirects=false a redirect is curl's "returned error: 30x"; never a
+        // substring match on all of stderr, which quotes the URL (a repository named "redirector").
+        if (RedirectStatus().IsMatch(stderr))
             return new("repository_moved", "GitHub redirected the repository (it was probably renamed or moved). Update the upstream URL.");
         if (Has("couldn't find remote ref"))
             return new("remote_ref_missing", "The branch does not exist on GitHub (an empty repository has no default branch yet).");
         if (Has("refusing to fetch into branch"))
             return new("default_branch_checked_out",
                 "A worktree has the default branch checked out, so it cannot be fast-forwarded. Harness never checks out the default branch; switch that worktree back to its own branch.");
-        if (Has("Could not resolve host") || Has("Failed to connect") || Has("Connection timed out") || Has("SSL")
+        // curl's TLS and connection failures arrive as "unable to access '<url>': ..." before the
+        // transfer and as "RPC failed; curl ..." during it.
+        if (Has("Could not resolve host") || Has("Failed to connect") || Has("Connection timed out") || Has("RPC failed")
             || Has("unable to access"))
             return new("network_unavailable", $"GitHub could not be reached: {Excerpt(result.Stderr)}");
         return new("git_failed", $"git {operation} failed (exit {result.ExitCode?.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "unknown"}): {Excerpt(result.Stderr)}");
@@ -292,6 +313,9 @@ internal sealed partial class UpstreamGitRunner(WorkspaceSettings workspaces, Up
         .Where(line => !line.StartsWith("hint:", StringComparison.Ordinal))));
 
     private static string Bounded(string text) => UpstreamException.Excerpt(text, MaximumErrorExcerpt);
+
+    [GeneratedRegex("The requested URL returned error: 30[12378]\\b")]
+    private static partial Regex RedirectStatus();
 
     [GeneratedRegex("^([ +\\-t*!=]) ([0-9a-f]{40}) ([0-9a-f]{40}) (refs/[^ ]+)$")]
     private static partial Regex FetchLine();

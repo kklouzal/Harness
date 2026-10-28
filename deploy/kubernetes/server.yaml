@@ -130,6 +130,13 @@ spec:
               value: nginx
             - name: HttpsAutomation__ExternalAddress
               value: 172.16.8.17
+            # Web proxy key (docs/architecture.md#trust-boundaries): every API request except
+            # the probes must carry it. Only this container and the web container receive it.
+            - name: ApiAccess__ProxyKey
+              valueFrom:
+                secretKeyRef:
+                  name: harness-proxy-key
+                  key: proxy-key
             - name: TrustedLan__IdentityKey
               valueFrom:
                 secretKeyRef:

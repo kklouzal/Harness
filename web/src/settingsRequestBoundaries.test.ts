@@ -43,6 +43,8 @@ function fixture(editing: string | null = idA) {
     providerMutationPendingRef: writeRef, providerDeletionPendingRef: writeRef,
     providerLoadGenerationRef: { current: 0 }, providerEditorGenerationRef: { current: 1 },
     settingsRequestGenerationRef: { current: 0 }, settingsWritePendingRef: { current: false }, settingsDraftGenerationRef: { current: 0 },
+    settingsDraftPopulatedGenerationRef: { current: 0 },
+    providerFormRef: { current: null as any }, providerDiscoveryRequestRef: { current: null }, providerDiscoveryAbortRef: { current: null },
     selectedSettingsProviderIdRef: { current: editing }, selectedAgentIdRef: { current: null },
     providerFormReturnFocusRef: { current: null },
   }
@@ -547,3 +549,71 @@ test('a malformed goal-ledger status read is visible and never shown as a deploy
   assert.match(f.state.goalLedgerDeploymentError, /Goal-ledger status returned an invalid response/)
   assert.equal(f.state.settingsError, null)
 })
+
+test('reopening Settings keeps unsaved runtime edits while their saved revision is current', async () => {
+  const f = fixture()
+  f.refs.settingsDraftGenerationRef.current += 1
+  f.state.settingsTokens = '7000'
+  const load = f.render().loadRuntimeSettings()
+  f.pending[0].resolve({ ...savedRuntime('shadow'), revision: 1 })
+  f.pending[1].resolve(deployment())
+  await load
+  assert.equal(f.state.settingsTokens, '7000')
+  assert.equal(f.state.runtimeSettings.revision, 1)
+  assert.equal(f.state.settingsLoading, false)
+  assert.deepEqual(f.state.goalLedgerDeployment, deployment())
+
+  const save = f.render().saveRuntimeSettings(event)
+  const body = JSON.parse(f.pending[2].init!.body as string)
+  assert.equal(body.reservedCompletionTokens, 7000)
+  assert.equal(body.expectedRevision, 1)
+  f.pending[2].resolve({ ...savedRuntime('shadow'), revision: 2, reservedCompletionTokens: 7000 })
+  await flush()
+  f.pending[3].resolve({ available: true })
+  f.pending[4].resolve(deployment())
+  await save
+  // The save consumed the draft, so the next reopen shows the server's values.
+  const reload = f.render().loadRuntimeSettings()
+  f.pending[5].resolve({ ...savedRuntime('shadow'), revision: 3, reservedCompletionTokens: 5000 })
+  f.pending[6].resolve(deployment())
+  await reload
+  assert.equal(f.state.settingsTokens, '5000')
+  assert.doesNotMatch(f.state.settingsStatus ?? '', /changed elsewhere/)
+})
+
+test('reopening Settings replaces unsaved runtime edits made against an outdated revision and says so', async () => {
+  const f = fixture()
+  f.refs.settingsDraftGenerationRef.current += 1
+  f.state.settingsTokens = '7000'
+  const load = f.render().loadRuntimeSettings()
+  f.pending[0].resolve({ ...savedRuntime('shadow'), revision: 4 })
+  f.pending[1].resolve(deployment())
+  await load
+  assert.equal(f.state.settingsTokens, '4096')
+  assert.equal(f.state.runtimeSettings.revision, 4)
+  assert.match(f.state.settingsStatus, /changed elsewhere since your unsaved edits/)
+  // Those values are now the clean baseline for the next reopen.
+  const again = f.render().loadRuntimeSettings()
+  f.pending[2].resolve({ ...savedRuntime('shadow'), revision: 5, reservedCompletionTokens: 6000 })
+  f.pending[3].resolve(deployment())
+  await again
+  assert.equal(f.state.settingsTokens, '6000')
+})
+
+for (const listed of [true, false]) {
+  test(`model discovery ${listed ? 'keeps a listed' : 'replaces an unlisted'} draft model`, async () => {
+    const f = fixture()
+    f.state.providerForm = { ...f.state.providerForm, model: listed ? 'test-model' : 'manual-model' }
+    f.refs.providerFormRef.current = f.state.providerForm
+    f.render().discoverProviderModels()
+    assert.equal(f.pending[0].path, '/api/providers/model-catalog')
+    const model = (id: string, isDefault: boolean) => ({ id, name: null, displayName: null, description: null, contextMaximum: 8192,
+      supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault })
+    f.pending[0].resolve({ providerId: 'draft', providerType: 'codex', availability: 'available', error: null,
+      connectionStatus: 'reachable', models: [model('catalog-default', true), model('test-model', false)] })
+    await flush()
+    assert.equal(f.state.providerModelCatalog.models.length, 2)
+    assert.equal(f.state.providerForm.model, listed ? 'test-model' : 'catalog-default')
+    assert.equal(f.state.providerModelCatalogLoading, false)
+  })
+}

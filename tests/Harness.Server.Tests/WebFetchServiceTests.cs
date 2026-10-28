@@ -219,6 +219,19 @@ public sealed class WebFetchServiceTests : IAsyncLifetime
     }
 
     [Fact]
+    public async Task UnsupportedCharsetLabelsFallBackToUtf8()
+    {
+        // .NET refuses UTF-7 with NotSupportedException rather than ArgumentException.
+        _server.Route("/utf7-header", HttpFixture.Ok("text/plain; charset=utf-7", "café +-"));
+        _server.Route("/utf7-meta", HttpFixture.Ok("text/html",
+            "<html><head><meta charset=\"utf-7\"></head><body><p>café +-</p></body></html>"));
+        using var service = Seam();
+
+        Assert.Equal("café +-", (await FetchAsync(service, Url("docs.test", "/utf7-header"))).GetProperty("content").GetString());
+        Assert.Equal("café +-", (await FetchAsync(service, Url("docs.test", "/utf7-meta"))).GetProperty("content").GetString());
+    }
+
+    [Fact]
     public async Task OwnerScopedCacheServesLaterPagesUntilRefreshed()
     {
         var text = new StringBuilder();

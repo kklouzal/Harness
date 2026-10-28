@@ -385,7 +385,9 @@ internal sealed class ChannelMcpElicitationCardWorker(
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(15);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-    private readonly Dictionary<Guid, DateTimeOffset> _retryAt = [];
+    // Each card's next attempt: a TimeProvider.GetTimestamp() reading and the backoff after it, an
+    // elapsed interval that a wall-clock step cannot stall.
+    private readonly Dictionary<Guid, (long FailedAt, TimeSpan Delay)> _retryAt = [];
 
     private sealed record Card(Guid Id, ChannelAccountContext Account, ChannelQuestionRetirement? Retirement);
 
@@ -411,10 +413,11 @@ internal sealed class ChannelMcpElicitationCardWorker(
     internal async Task ReconcileOnceAsync(CancellationToken token)
     {
         // Cards waiting for their retry are left out of the batch, so they never crowd out newer cards.
-        var now = timeProvider.GetUtcNow();
-        var cards = await ReadAsync(_retryAt.Where(entry => entry.Value > now).Select(entry => entry.Key).ToArray(), token);
+        bool Waiting((long FailedAt, TimeSpan Delay) retry) => timeProvider.GetElapsedTime(retry.FailedAt) < retry.Delay;
+        var waiting = _retryAt.Where(entry => Waiting(entry.Value)).Select(entry => entry.Key).ToHashSet();
+        var cards = await ReadAsync(waiting.ToArray(), token);
         var current = cards.Select(card => card.Id).ToHashSet();
-        foreach (var stale in _retryAt.Where(entry => entry.Value <= now && !current.Contains(entry.Key)).Select(entry => entry.Key).ToArray())
+        foreach (var stale in _retryAt.Keys.Where(id => !waiting.Contains(id) && !current.Contains(id)).ToArray())
             _retryAt.Remove(stale);
         foreach (var card in cards)
         {
@@ -443,12 +446,12 @@ internal sealed class ChannelMcpElicitationCardWorker(
             catch (ChannelAuthenticationUnavailableException)
             {
                 // The account is not connected: not an attempt; retried once it is.
-                _retryAt[card.Id] = timeProvider.GetUtcNow() + TimeSpan.FromSeconds(60);
+                _retryAt[card.Id] = (timeProvider.GetTimestamp(), TimeSpan.FromSeconds(60));
             }
             catch (Exception exception) when (!token.IsCancellationRequested && exception is not (NpgsqlException or TimeoutException))
             {
                 var attempts = await FailAsync(card.Id, exception.Message, token);
-                _retryAt[card.Id] = timeProvider.GetUtcNow() + TimeSpan.FromSeconds(Math.Min(300, 5 << Math.Min(attempts - 1, 6)));
+                _retryAt[card.Id] = (timeProvider.GetTimestamp(), TimeSpan.FromSeconds(Math.Min(300, 5 << Math.Min(attempts - 1, 6))));
                 if (logger.IsEnabled(LogLevel.Warning))
                     logger.LogWarning("Retiring the MCP question card of outbox message {OutboxId} failed (attempt {Attempt} of {MaxAttempts}, {ErrorType})",
                         card.Id, attempts, MaxAttempts, exception.GetType().Name);

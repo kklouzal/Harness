@@ -3,8 +3,10 @@ using System.Text;
 /// <summary>
 /// <c>/mcp</c> on every surface (web composer and Cloak, one native command): lists this
 /// conversation's MCP servers and switches servers and tools on or off with the same rules as the
-/// API (refused while work is queued or running; a subagent child follows its parent), and
-/// reconnects a server. Dependencies are resolved on first use: the registry is built at startup.
+/// API (refused while work is queued or running), and reconnects a server. Not offered in a subagent
+/// child transcript (docs/commands.md: only /stop, /status and /help there): its selection is the
+/// parent's, and a reconnect replaces the owner's shared connection under the parent run's calls.
+/// Dependencies are resolved on first use: the registry is built at startup.
 /// </summary>
 internal sealed class McpCommands(IServiceProvider services) : ICommandModule
 {
@@ -21,6 +23,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         new("mcp", "List or switch this conversation's MCP servers and tools", CommandKind.Control, RunAsync,
             new("action", "on, off, tools, tool, status or reconnect, then the server (and tool, on or off)",
                 "[on|off|tools|tool|status|reconnect] [server] [tool] [on|off]"),
+            Availability: (route, _, _) => ValueTask.FromResult(!route.IsSubagentChild),
             HelpSummary: "list or switch MCP servers and tools", LongRunning: true),
     ];
 
@@ -58,7 +61,7 @@ internal sealed class McpCommands(IServiceProvider services) : ICommandModule
         var view = await ViewAsync(route, token);
         if (view.Servers.Count == 0)
             return CommandResult.Completed("mcp_servers", "No MCP servers are configured. Add one in Settings → MCP servers.");
-        var text = new StringBuilder(view.ReadOnly ? "MCP servers (this subagent follows its parent's selection):\n" : "MCP servers in this conversation:\n");
+        var text = new StringBuilder("MCP servers in this conversation:\n");
         foreach (var server in view.Servers)
             text.Append(server.Enabled ? "● " : "○ ").Append(server.Name).Append(" — ").Append(server.Enabled ? "on" : "off")
                 .Append(", ").Append(Label(server.Status)).Append($", {server.Tools.Count(tool => tool.Enabled)}/{server.Tools.Count} tools on")

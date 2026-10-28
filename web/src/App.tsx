@@ -21,12 +21,15 @@ import {
 } from './unsentWork.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import {
+  attentionPagePath,
+  decodeAttentionPage,
+  isAttentionInvalidation,
   isHarnessNotification,
-  isNotificationState,
   notificationText,
+  type AttentionRequest,
   type HarnessNotification,
-  type PendingUserQuestion,
 } from './notifications.ts'
+import type { AttentionView } from './ConversationRail.tsx'
 import { decodeProviderPlugins, decodeProviderStatus, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, type WorkspaceViewId } from './viewArchitecture.ts'
@@ -40,6 +43,8 @@ import {
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
 import { api } from './appApi.ts'
+import { healthPollDelay, liveHealth, readyHealth } from './shellStatus.ts'
+import { pollWhileVisible } from './visiblePolling.ts'
 import {
   acceptsNavigationTarget,
   conversationMode,
@@ -64,7 +69,6 @@ import type {
 import {
   acquireRequest,
   emptyErrors,
-  latestRequestGuard,
   releaseRequest,
   relevantError,
   setErrorChannel,
@@ -145,7 +149,12 @@ export function App() {
   const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(() =>
     initialWorkspaceNavigationRef.current?.wikiPageId ?? null)
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
-  const [pendingQuestions, setPendingQuestions] = useState<PendingUserQuestion[]>([])
+  // One accepted bounded attention page (never the whole retained set), its cursor and a
+  // revision bumped by each live invalidation; a failed reread keeps the last page as stale.
+  const [attentionPage, setAttentionPage] = useState<AttentionView['page']>(null)
+  const [attentionStale, setAttentionStale] = useState(false)
+  const [attentionCursor, setAttentionCursor] = useState<string | null>(null)
+  const [attentionRevision, setAttentionRevision] = useState(0)
   const [pendingAttachmentWork, setPendingAttachmentWork] = useState<PendingAttachmentWork | null>(null)
   const [toasts, setToasts] = useState<HarnessNotification[]>([])
   const [providers, setProviders] = useState<ProviderRecord[]>([])
@@ -358,17 +367,18 @@ export function App() {
   useEffect(() => {
     const controller = new AbortController()
 
-    api<{ status: string }>('/api/health/live', { signal: controller.signal })
-      .then((result) => setApiStatus(result.status === 'live' ? 'ready' : 'unavailable'))
-      .catch(() => !controller.signal.aborted && setApiStatus('unavailable'))
-
-    api<{ status: string; database: string }>('/api/health/ready', { signal: controller.signal })
-      .then((result) =>
-        setDatabaseStatus(
-          result.status === 'ready' && result.database === 'ready' ? 'ready' : 'unavailable',
-        ),
-      )
-      .catch(() => !controller.signal.aborted && setDatabaseStatus('unavailable'))
+    // Health is polled while visible, so an unavailable reading recovers without a reload.
+    let health: { api: Health; database: Health } = { api: 'checking', database: 'checking' }
+    pollWhileVisible(async () => {
+      const [apiHealth, databaseHealth] = await Promise.all([
+        api<unknown>('/api/health/live', { signal: controller.signal }).then(liveHealth, () => 'unavailable' as const),
+        api<unknown>('/api/health/ready', { signal: controller.signal }).then(readyHealth, () => 'unavailable' as const),
+      ])
+      if (controller.signal.aborted) return
+      health = { api: apiHealth, database: databaseHealth }
+      setApiStatus(apiHealth)
+      setDatabaseStatus(databaseHealth)
+    }, () => healthPollDelay(health.api, health.database), controller.signal)
 
     refreshProviderStatus()
 
@@ -425,26 +435,29 @@ export function App() {
     return () => controller.abort()
   }, [])
 
+  // Each change of cursor, selection or invalidation revision aborts the previous read, so
+  // an older response can never replace a newer accepted page.
   useEffect(() => {
     const controller = new AbortController()
-    const attentionGeneration = { current: 0 }
-    const initialStateIsCurrent = latestRequestGuard(attentionGeneration, controller.signal)
-    api<unknown>('/api/notifications/state', { signal: controller.signal })
-      .then((state) => {
-        if (initialStateIsCurrent() && isNotificationState(state))
-          setPendingQuestions(state.pendingQuestions)
+    const request: AttentionRequest = {
+      cursor: attentionCursor, agentId: selectedAgentId, conversationId: selectedConversationId,
+    }
+    api<unknown>(attentionPagePath(request), { signal: controller.signal })
+      .then((value) => {
+        if (controller.signal.aborted) return
+        const page = decodeAttentionPage(value, request)
+        if (page) setAttentionPage(page)
+        setAttentionStale(page === null)
       })
-      .catch(() => undefined)
+      .catch(() => { if (!controller.signal.aborted) setAttentionStale(true) })
+    return () => controller.abort()
+  }, [attentionCursor, attentionRevision, selectedAgentId, selectedConversationId])
+
+  useEffect(() => {
+    const controller = new AbortController()
     const consumeAttention = (event: Event) => {
-      try {
-        const parsed: unknown = JSON.parse((event as MessageEvent).data)
-        if (!controller.signal.aborted && isNotificationState(parsed)) {
-          // A later live snapshot supersedes the initial REST request, even if
-          // that slower request has not returned yet.
-          attentionGeneration.current += 1
-          setPendingQuestions(parsed.pendingQuestions)
-        }
-      } catch { /* A reconnect will replace malformed state. */ }
+      if (!controller.signal.aborted && isAttentionInvalidation((event as MessageEvent).data))
+        setAttentionRevision((current) => current + 1)
     }
     const consumeNotification = (event: Event) => {
       try {
@@ -459,9 +472,9 @@ export function App() {
       } catch { /* Ignore an invalid transient event. */ }
     }
     const stop = openReconnectingEventSource(
-      () => new EventSource('/api/notifications/events'),
+      () => new EventSource('/api/notifications/events/v2'),
       (events) => {
-        events.addEventListener('attention-state', consumeAttention)
+        events.addEventListener('attention-invalidated', consumeAttention)
         events.addEventListener('notification', consumeNotification)
       },
       () => undefined,
@@ -473,12 +486,18 @@ export function App() {
     }
   }, [])
 
+  const pendingQuestionCount = attentionPage?.totalCount ?? 0
   useEffect(() => {
-    document.title = pendingQuestions.length > 0
-      ? `(${pendingQuestions.length}) Harness`
+    document.title = pendingQuestionCount > 0
+      ? `(${pendingQuestionCount}) Harness`
       : 'Harness'
     return () => { document.title = 'Harness' }
-  }, [pendingQuestions.length])
+  }, [pendingQuestionCount])
+  const invalidateAttention = useCallback(() => setAttentionRevision((current) => current + 1), [])
+  const attention = useMemo<AttentionView>(() => ({
+    page: attentionPage, stale: attentionStale, cursor: attentionCursor,
+    showPage: setAttentionCursor, retry: invalidateAttention,
+  }), [attentionCursor, attentionPage, attentionStale, invalidateAttention])
 
   // Each view change made in the app adds one history entry (the first only
   // labels the initial entry); Back/Forward re-enter the routed view.
@@ -750,7 +769,7 @@ export function App() {
     selectedAgentIdRef, selectedConversationIdRef, agentsRef, conversationsRef, composerSessionRef,
     explicitNavigationGenerationRef, pendingUnsentNavigationRef, unsentNavigationGenerationRef,
     setAgents, setSelectedAgentId, setConversations, setSelectedConversationId, setConversationListRevision,
-    setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, setPendingQuestions, setPendingAttachmentWork,
+    setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, invalidateAttention, setPendingAttachmentWork,
     setProviderStatus, setRuntimeSettings, setChannelError, acknowledgeContextControlChange,
     tryAcquireAgentMutation, releaseAgentMutation,
     agentMutationsRef, selectView: stableSelectView, selectAgent: stableSelectAgent,
@@ -758,8 +777,8 @@ export function App() {
     resetConversationState: () => chatRef.current?.resetConversationState(),
     setContextEstimate: (value: null) => chatRef.current?.setContextEstimate(value),
     openProjectRules: stableOpenProjectRules,
-  }), [acknowledgeContextControlChange, releaseAgentMutation, setChannelError, stableOpenChannelConversation, stableOpenProjectRules,
-    stableSelectAgent, stableSelectConversation, stableSelectView, tryAcquireAgentMutation])
+  }), [acknowledgeContextControlChange, invalidateAttention, releaseAgentMutation, setChannelError, stableOpenChannelConversation,
+    stableOpenProjectRules, stableSelectAgent, stableSelectConversation, stableSelectView, tryAcquireAgentMutation])
 
   return (
     <div className="app-shell">
@@ -772,7 +791,7 @@ export function App() {
         apiStatus={apiStatus}
         currentUser={currentUser}
         databaseStatus={databaseStatus}
-        pendingQuestionCount={pendingQuestions.length}
+        pendingQuestionCount={pendingQuestionCount}
         providerStatus={providerStatus}
         refreshProviderStatus={refreshProviderStatus}
         selectView={stableSelectView}
@@ -833,7 +852,7 @@ export function App() {
         initialQueues={composerRecovery.session.queues}
         loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}
-        pendingQuestions={pendingQuestions}
+        attention={attention}
         providerPlugins={providerPlugins}
         providers={providers}
         queuedTurnsByConversation={queuedTurnsByConversation}

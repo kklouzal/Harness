@@ -228,6 +228,27 @@ public sealed class UpstreamGitRunnerTests : IAsyncLifetime
         Assert.True(result.ProcessSettlementConfirmed);
     }
 
+    // With redirects disabled git reports a redirect only as curl's "returned error: 30x"; stderr
+    // also quotes the URL, so a repository whose name contains "redirect" or "ssl" is not misread.
+    [Theory]
+    [InlineData("widgets", 301, "repository_moved")]
+    [InlineData("widgets", 308, "repository_moved")]
+    [InlineData("redirector-ssl", 503, "network_unavailable")]
+    public async Task FailuresAreClassifiedByGitsMessagesNotByTheQuotedUrl(string name, int status, string code)
+    {
+        Assert.SkipWhen(!Supported, "Network git needs Linux Landlock and /usr/bin/git.");
+        _server.Intercept = context =>
+        {
+            context.Response.StatusCode = status;
+            if (status / 100 == 3) context.Response.Headers.Location = "/octo/elsewhere.git/info/refs?service=git-upload-pack";
+            return Task.FromResult(true);
+        };
+        var repository = _runner.OpenRepository(_layout.ProjectId);
+        var failure = await Assert.ThrowsAsync<UpstreamException>(() => _runner.FetchDefaultBranchAsync(repository,
+            new GitHubRepository("octo", name), Token, "main", "main", UpstreamGitRunner.FetchTimeout, TestContext.Current.CancellationToken));
+        Assert.Equal(code, failure.Code);
+    }
+
     [Fact]
     public async Task CancellationStopsAStalledTransfer()
     {

@@ -79,20 +79,23 @@ internal sealed class McpOAuthSettings
 /// Process-wide refresh coordination for stored OAuth tokens: one refresh per server at a time, so
 /// connections that see an expired token at once never spend the same rotating refresh token twice.
 /// A lease is held from handing out the expired tokens until the refreshed ones are stored, the
-/// refresh is given up, or <see cref="LeaseLifetime"/> passes.
+/// refresh is given up, or <see cref="LeaseLifetime"/> passes (then it is released and no longer held).
 /// </summary>
 internal sealed class McpOAuthRefreshGates
 {
-    internal static readonly TimeSpan LeaseLifetime = TimeSpan.FromMinutes(2);
+    internal static readonly TimeSpan DefaultLeaseLifetime = TimeSpan.FromMinutes(2);
     internal static readonly TimeSpan LeaseWait = TimeSpan.FromSeconds(60);
     private readonly ConcurrentDictionary<(Guid Owner, Guid Server), SemaphoreSlim> gates = new();
+
+    /// <summary>How long a lease is held at most (tests shorten it).</summary>
+    internal TimeSpan LeaseLifetime { get; init; } = DefaultLeaseLifetime;
 
     internal async Task<Lease> AcquireAsync(Guid owner, Guid server, CancellationToken token)
     {
         var gate = gates.GetOrAdd((owner, server), _ => new SemaphoreSlim(1, 1));
         if (!await gate.WaitAsync(LeaseWait, token))
             throw new McpException("connect_failed", "Another connection is still refreshing this server's OAuth tokens; try again shortly.");
-        return new Lease(gate);
+        return new Lease(gate, LeaseLifetime);
     }
 
     internal sealed class Lease : IDisposable
@@ -101,11 +104,14 @@ internal sealed class McpOAuthRefreshGates
         private readonly Timer expiry;
         private int released;
 
-        internal Lease(SemaphoreSlim gate)
+        internal Lease(SemaphoreSlim gate, TimeSpan lifetime)
         {
             this.gate = gate;
-            expiry = new Timer(_ => Dispose(), null, LeaseLifetime, Timeout.InfiniteTimeSpan);
+            expiry = new Timer(_ => Dispose(), null, lifetime, Timeout.InfiniteTimeSpan);
         }
+
+        /// <summary>Released by its holder or by its lifetime passing; another connection may hold the gate now.</summary>
+        internal bool Released => Volatile.Read(ref released) != 0;
 
         public void Dispose()
         {
@@ -173,7 +179,7 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
         {
             current = await store.ReadOAuthAsync(owner, server, token);
             if (current?.Credential.Tokens is not { } tokens) return null;
-            if (!Expired(Served(tokens), DateTimeOffset.UtcNow) || lease is not null) return Served(tokens);
+            if (!Expired(Served(tokens), DateTimeOffset.UtcNow) || HoldsLease()) return Served(tokens);
             var acquired = await gates.AcquireAsync(owner, server, token);
             // Another connection may have refreshed while this one waited.
             current = await store.ReadOAuthAsync(owner, server, token);
@@ -193,16 +199,21 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
         finally { sync.Release(); }
     }
 
+    // The SDK's cancellation does not stop storing: the authorization server may already have rotated
+    // the refresh token, so the new tokens are persisted within a bound of their own.
+    private static readonly TimeSpan StoreTimeout = TimeSpan.FromSeconds(10);
+
     public async ValueTask StoreAsync(McpOAuthTokens tokens, CancellationToken token)
     {
-        await sync.WaitAsync(token);
+        using var bounded = new CancellationTokenSource(StoreTimeout);
+        await sync.WaitAsync(bounded.Token);
         try
         {
             // A browser sign-in replaces whatever is stored; a refresh only the version it refreshed.
             var expected = forced ? null : leaseVersion ?? current?.Version;
             forced = false;
-            await store.ReplaceOAuthTokensAsync(owner, server, expected, tokens, token);
-            current = await store.ReadOAuthAsync(owner, server, token);
+            await store.ReplaceOAuthTokensAsync(owner, server, expected, tokens, bounded.Token);
+            current = await store.ReadOAuthAsync(owner, server, bounded.Token);
             ReleaseLease();
         }
         finally { sync.Release(); }
@@ -217,11 +228,19 @@ internal sealed class McpOAuthTokenCache(IMcpOAuthCredentialStore store, McpOAut
         await sync.WaitAsync(token);
         try
         {
-            if (lease is not null && leaseVersion is not null)
+            if (HoldsLease() && leaseVersion is not null)
                 await store.ReplaceOAuthTokensAsync(owner, server, leaseVersion, null, token);
             ReleaseLease();
         }
         finally { sync.Release(); }
+    }
+
+    // Whether this cache still holds the refresh lease; one released by its lifetime is forgotten, so
+    // expired tokens are again handed out only under a newly acquired lease. Called under sync.
+    private bool HoldsLease()
+    {
+        if (lease is { Released: true }) (lease, leaseVersion) = (null, null);
+        return lease is not null;
     }
 
     private void ReleaseLease()
@@ -259,6 +278,8 @@ internal sealed class McpOAuthService(McpStore store, McpConnectionManager conne
     {
         if (server.AuthKind != McpAuthKinds.OAuth)
             throw new McpException("not_oauth", $"MCP server '{server.Name}' does not use OAuth sign-in.");
+        // Refused before discovery, registration and the browser step: the tokens could not be stored.
+        if (store.CredentialStorageUnavailable() is { } storage) throw new McpException("credential_storage_unavailable", storage);
         var (redirect, unavailable) = await settings.RedirectAsync(token);
         if (redirect is null) throw new McpException("oauth_unavailable", unavailable!);
         foreach (var previous in flows.Values.Where(flow => flow.Owner == server.OwnerUserId && flow.ServerId == server.Id))

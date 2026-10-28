@@ -40,19 +40,24 @@ internal sealed record ExecSandboxRule(string Path, ExecSandboxAccess Access)
 /// </summary>
 internal sealed record ExecSandboxPolicy(
     IReadOnlyList<ExecSandboxRule> Rules,
-    IReadOnlyList<KeyValuePair<string, string>> Environment)
+    IReadOnlyList<KeyValuePair<string, string>> Environment,
+    bool DenyNetwork = false)
 {
     internal const string Argument = "--policy";
+    internal const string NoNetworkArgument = "--no-network";
     internal const int MaximumRules = 32;
 
     /// <summary>
-    /// Counted argv block: <c>--policy COUNT CLASS PATH ...</c>. Each entry is its own argument,
-    /// so a path can never be confused with the command text that follows the workspace.
+    /// Optional <c>--no-network</c> (<see cref="DenyNetwork"/>: TCP bind/connect denied by Landlock
+    /// on ABI 4+ kernels), then the counted argv block <c>--policy COUNT CLASS PATH ...</c>. Each
+    /// entry is its own argument, so a path can never be confused with the command text that
+    /// follows the workspace.
     /// </summary>
     internal void AppendArguments(Collection<string> arguments)
     {
         if (Rules.Count is < 1 or > MaximumRules)
             throw new InvalidOperationException("Sandbox policy rule count is outside its supported range.");
+        if (DenyNetwork) arguments.Add(NoNetworkArgument);
         arguments.Add(Argument);
         arguments.Add(Rules.Count.ToString(System.Globalization.CultureInfo.InvariantCulture));
         foreach (var rule in Rules)

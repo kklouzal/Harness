@@ -432,14 +432,20 @@ internal sealed class McpStore(IConfiguration configuration, CredentialProtector
         "The saved OAuth credential was encrypted with a different credential key. Sign in again (and re-enter a pre-registered client) in Settings → MCP servers.",
         "The saved OAuth credential could not be decrypted. Sign in again in Settings → MCP servers.", McpOAuthCredential.Deserialize);
 
+    /// <summary>
+    /// Why MCP credentials cannot be saved or used now, or null when the credential key loads. A
+    /// configured key path is not enough: in Kubernetes the path is always set while its Secret is
+    /// optional. The reason names the setting, never key material.
+    /// </summary>
+    internal string? CredentialStorageUnavailable() => protector.Available(out var reason) ? null
+        : McpText.Line($"MCP credentials cannot be saved or used. {reason?.TrimEnd('.')}. See docs/configuration.md.", 500);
+
     // The plaintext is zeroed once encrypted; a credential over the stored bound is refused with tooLarge.
     private byte[] Encrypt(Guid serverId, string kind, byte[] plaintext, Func<McpException> tooLarge)
     {
         try
         {
-            if (!protector.Configured)
-                throw new McpException("credential_storage_unavailable",
-                    $"MCP credentials cannot be saved: the operator has not provided the credential key file ({CredentialProtector.KeyPathSetting}); see docs/configuration.md.");
+            if (CredentialStorageUnavailable() is { } unavailable) throw new McpException("credential_storage_unavailable", unavailable);
             if (plaintext.Length > McpStaticCredential.MaxPlaintextBytes) throw tooLarge();
             return protector.Protect(plaintext, CredentialData(serverId, kind));
         }

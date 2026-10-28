@@ -52,7 +52,10 @@ export const ProjectRail = memo(function ProjectRail({
       if (!conversations[projectId]) reloadConversations(projectId)
       if (!upstreams[projectId]) reloadUpstream(projectId)
       // A remote project's share state is read once when it is shown; refusals and polling keep it current.
-      if (!storage[projectId] && items.find(project => project.id === projectId)?.storageKind !== 'local') void checkStorage(projectId)
+      // Only a listed project's kind is known: a local project never gets a storage entry, so an
+      // unlisted one (list loading or failed) would be read again on every re-run of this effect.
+      const listed = items.find(project => project.id === projectId)
+      if (!storage[projectId] && listed && listed.storageKind !== 'local') void checkStorage(projectId)
     }
   }, [checkStorage, conversations, expanded, items, reloadConversations, reloadUpstream, storage, upstreams])
   // The project's rows follow the selected conversation's snapshot: its mode, checkpoints and

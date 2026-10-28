@@ -86,11 +86,13 @@ internal sealed class CodexAppServerConnectionHost(
             }
             if (_connection is not null
                 && (_connection.HasExited
+                    || _connection.IsTerminal
                     || Volatile.Read(ref _authentication)?.IsRevoked == true
                     || !LaunchOptionsEqual(_launchOptions!, launchOptions)
                     || _clientInfo != clientInfo))
             {
-                if (_activeLeases > 0 && !_connection.HasExited && Volatile.Read(ref _authentication)?.IsRevoked != true)
+                if (_activeLeases > 0 && !_connection.HasExited && !_connection.IsTerminal
+                    && Volatile.Read(ref _authentication)?.IsRevoked != true)
                     throw new InvalidOperationException(
                         "The shared Codex app-server connection cannot be reconfigured while turns are active.");
                 await CloseConnectionAsync();
@@ -204,7 +206,7 @@ internal sealed class CodexAppServerConnectionHost(
             throw new InvalidOperationException("Codex app-server lease accounting underflowed.");
         if (_diagnosticLeaseActive) retain = false;
         _activeLeases--;
-        if (!retain || connection.HasExited) _retireRequested = true;
+        if (!retain || connection.HasExited || connection.IsTerminal) _retireRequested = true;
         if (_activeLeases == 0 && (_retireRequested || _disposed || connection.HasExited))
             await CloseConnectionAsync(connection);
     }

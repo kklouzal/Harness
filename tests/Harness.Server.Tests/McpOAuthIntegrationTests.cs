@@ -240,6 +240,51 @@ public sealed class McpOAuthIntegrationTests
     }
 
     [Fact]
+    public async Task ALeaseReleasedByItsLifetimeIsNoLongerHeld()
+    {
+        var store = new MemoryCredentialStore();
+        var (owner, server) = (Guid.NewGuid(), Guid.NewGuid());
+        var token = TestContext.Current.CancellationToken;
+        McpOAuthTokens Expired(string access) => new(access, "Bearer", "refresh-" + access, 60, "mcp:read",
+            DateTimeOffset.UtcNow.AddHours(-1), "client", null, "none", "https://as.test");
+        await store.ReplaceOAuthTokensAsync(owner, server, null, Expired("first"), token);
+        var gates = new McpOAuthRefreshGates { LeaseLifetime = TimeSpan.FromSeconds(2) };
+
+        // A connection takes the lease with the expired tokens and never finishes its refresh.
+        using var stalled = new McpOAuthTokenCache(store, gates, owner, server, forceAuthorization: false);
+        Assert.Equal("first", (await stalled.GetAsync(token))!.AccessToken);
+        // Once the lease's lifetime passes, another connection takes it.
+        using var other = new McpOAuthTokenCache(store, gates, owner, server, forceAuthorization: false);
+        Assert.Equal("first", (await other.GetAsync(token).AsTask().WaitAsync(TimeSpan.FromSeconds(10), token))!.AccessToken);
+        // The first connection no longer holds it: it waits for the other's refresh instead of
+        // handing out the expired tokens again (which would spend the refresh token twice).
+        var waiting = stalled.GetAsync(token).AsTask();
+        await Task.Delay(TimeSpan.FromMilliseconds(300), token);
+        Assert.False(waiting.IsCompleted, "the expired tokens were handed out without the refresh lease");
+        await other.StoreAsync(Expired("refreshed") with { ObtainedAt = DateTimeOffset.UtcNow }, token);
+        Assert.Equal("refreshed", (await waiting.WaitAsync(TimeSpan.FromSeconds(10), token))!.AccessToken);
+        // Giving up now deletes nothing: the lease it lost was not held when the tokens changed.
+        await stalled.AuthorizationNeededAsync(token);
+        Assert.Equal("refreshed", store.Tokens!.AccessToken);
+    }
+
+    [Fact]
+    public async Task RefreshedTokensAreStoredEvenWhenTheRequestIsCancelled()
+    {
+        var store = new MemoryCredentialStore();
+        var (owner, server) = (Guid.NewGuid(), Guid.NewGuid());
+        var token = TestContext.Current.CancellationToken;
+        await store.ReplaceOAuthTokensAsync(owner, server, null, new("first", "Bearer", "refresh-first", 60, "mcp:read",
+            DateTimeOffset.UtcNow.AddHours(-1), "client", null, "none", "https://as.test"), token);
+        using var cache = new McpOAuthTokenCache(store, new McpOAuthRefreshGates(), owner, server, forceAuthorization: false);
+        Assert.Equal("first", (await cache.GetAsync(token))!.AccessToken);
+        // The authorization server already rotated the refresh token: losing the answer would lose the grant.
+        await cache.StoreAsync(new("second", "Bearer", "refresh-second", 3600, "mcp:read", DateTimeOffset.UtcNow, "client", null, "none",
+            "https://as.test"), new CancellationToken(canceled: true));
+        Assert.Equal(("second", "refresh-second"), (store.Tokens!.AccessToken, store.Tokens.RefreshToken));
+    }
+
+    [Fact]
     public async Task AStepUpChallengeAsksForTheUnionOfScopesAndASignInGrantsIt()
     {
         var (server, authorization) = await ProtectedAsync(McpEra.July2026, new Dictionary<string, string> { ["write"] = "mcp:write" });

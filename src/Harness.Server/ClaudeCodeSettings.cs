@@ -51,6 +51,8 @@ internal sealed record ClaudeCodeSettings(string ExecutablePath, string HomePath
         start.Environment["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1";
         start.Environment["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1";
         start.Environment["ENABLE_TOOL_SEARCH"] = "false";
+        start.Environment["CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH"] =
+            ClaudeCodeProtocol.MaxToolDescriptionLength.ToString(System.Globalization.CultureInfo.InvariantCulture);
         start.Environment["TERM"] = "dumb";
         foreach (var argument in arguments) start.ArgumentList.Add(argument);
         return start;

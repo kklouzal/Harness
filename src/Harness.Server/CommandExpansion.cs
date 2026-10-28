@@ -381,9 +381,10 @@ internal sealed class CommandTemplateExpander(
         if (commands.Length > 0)
         {
             // Interpolation has effects and costs time; do not run it for a turn that
-            // admission would only refuse or defer. Admission still decides.
-            if (separateAgent is null
-                && await turnAdmission.PreflightContentionAsync(route.OwnerUserId, route.ConversationId, cancellationToken)
+            // admission would only refuse or defer. Admission still decides. A separate-
+            // conversation template is checked too: its commands run in this conversation's
+            // execution root, which must not be shared with an active run.
+            if (await turnAdmission.PreflightContentionAsync(route.OwnerUserId, route.ConversationId, cancellationToken)
                     is { } contention)
                 return new(CommandStatus.Failed, "command_conversation_busy",
                     "The conversation is busy; the command will run when it is free.", Contention: contention);

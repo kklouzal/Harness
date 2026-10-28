@@ -332,7 +332,14 @@ internal static class FeatureEndpoints
             ProviderPurpose.ImageGeneration => "default_image_generation_provider_id",
             _ => throw new ArgumentOutOfRangeException(nameof(purpose))
         };
-        var sql = $"UPDATE provider_defaults SET {column}=@id WHERE owner_user_id=@owner";
+        // The defaults row exists once a chat default does (default_chat_provider_id is
+        // NOT NULL). Choosing a chat default creates it; every other purpose needs it.
+        var sql = purpose == ProviderPurpose.Chat
+            ? """
+              INSERT INTO provider_defaults (owner_user_id, default_chat_provider_id) VALUES (@owner, @id)
+              ON CONFLICT (owner_user_id) DO UPDATE SET default_chat_provider_id=EXCLUDED.default_chat_provider_id
+              """
+            : $"UPDATE provider_defaults SET {column}=@id WHERE owner_user_id=@owner";
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockProviderRegistryAsync(connection, transaction, currentIdentity.User.Id, cancellationToken);
@@ -368,7 +375,8 @@ internal static class FeatureEndpoints
                 return Results.Conflict(new { error = "Provider type cannot execute the selected default purpose." });
         }
         await using var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", providerId); command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) == 0)
+            return Results.Conflict(new { error = "Choose a default chat provider before selecting other default providers." });
         await transaction.CommitAsync(cancellationToken);
         afterCommit?.Invoke();
         return Results.NoContent();

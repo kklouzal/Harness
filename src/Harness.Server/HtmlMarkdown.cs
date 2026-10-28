@@ -68,8 +68,10 @@ internal static class HtmlMarkdown
         "fieldset", "figcaption", "figure", "footer", "form", "h1", "h2", "h3", "h4", "h5", "h6", "header", "hgroup",
         "hr", "li", "listing", "main", "menu", "nav", "ol", "p", "pre", "section", "summary", "table", "ul"
     };
-    private static readonly HashSet<string> ScopeBoundaries = new(StringComparer.Ordinal)
-    { "#document", "html", "table", "td", "th", "caption", "template", "button", "object", "marquee", "applet" };
+    private static readonly string[] ScopeBoundaryList =
+        ["#document", "html", "table", "td", "th", "caption", "template", "button", "object", "marquee", "applet"];
+    private static readonly string[] ListScopeBoundaries = ["ul", "ol", "menu", "dir", .. ScopeBoundaryList];
+    private static readonly string[] DefinitionScopeBoundaries = ["dl", .. ScopeBoundaryList];
     // Phrasing-element end tags do not close these; a stray </span> must not end a div.
     private static readonly HashSet<string> Special = new(StringComparer.Ordinal)
     {
@@ -87,7 +89,15 @@ internal static class HtmlMarkdown
     private sealed class TreeBuilder(string html, CancellationToken token)
     {
         private readonly Node _root = new("#document");
+        // The open-element stack with indexes that answer "where is the topmost <tag>" and
+        // "where is the topmost Special entry" in O(1). End tags, and start tags refused or not
+        // pushed at the depth cap, are not all charged to the node budget, so no per-tag step
+        // may walk the (up to MaxDepth + 1 entry) stack: 4 MiB of such tags against a full
+        // stack would be ~1e8-1e9 steps. Every _open mutation goes through Push/PopFrom.
         private readonly List<Node> _open = [];
+        private readonly List<int> _sameBelow = [];  // next lower index with the same tag, or -1
+        private readonly List<int> _specialAt = [];  // topmost Special index in _open[0..i]
+        private readonly Dictionary<string, int> _top = new(StringComparer.Ordinal); // open tags only
         private int _nodes;
         private bool _truncated;
         private bool _hasScripts;
@@ -97,9 +107,38 @@ internal static class HtmlMarkdown
 
         private Node Current => _open[^1];
 
+        private void Push(Node element)
+        {
+            var index = _open.Count;
+            var tag = element.Tag!;
+            _open.Add(element);
+            _sameBelow.Add(_top.TryGetValue(tag, out var below) ? below : -1);
+            _top[tag] = index;
+            _specialAt.Add(Special.Contains(tag) ? index : _specialAt[^1]); // #document is Special
+        }
+
+        // Removes _open[index..]; the removed entries were pushed, so this is amortized O(1).
+        private void PopFrom(int index)
+        {
+            for (var position = _open.Count - 1; position >= index; position--)
+            {
+                var tag = _open[position].Tag!;
+                if (_sameBelow[position] < 0) _top.Remove(tag);
+                else _top[tag] = _sameBelow[position];
+            }
+            var count = _open.Count - index;
+            _open.RemoveRange(index, count);
+            _sameBelow.RemoveRange(index, count);
+            _specialAt.RemoveRange(index, count);
+        }
+
+        private int Top(string tag) => _top.TryGetValue(tag, out var index) ? index : -1;
+
+        private bool IsOpen(string tag) => _top.ContainsKey(tag);
+
         internal Parsed Build()
         {
-            _open.Add(_root);
+            Push(_root);
             var index = 0;
             var steps = 0;
             while (index < html.Length && !_truncated)
@@ -220,7 +259,7 @@ internal static class HtmlMarkdown
             if (SkippedRawText.Contains(name) && !selfClosing)
             {
                 var close = FindRawTextEnd(name, position);
-                if (name == "title" && _title is null && !_open.Any(open => open.Tag == "svg"))
+                if (name == "title" && _title is null && !IsOpen("svg"))
                 {
                     var title = Collapse(WebUtility.HtmlDecode(html[position..close.ContentEnd]));
                     if (title.Length > 0) _title = TextBounds.Repair(TextBounds.Truncate(title, MaxTitleLength));
@@ -255,7 +294,7 @@ internal static class HtmlMarkdown
                 case "html":
                     return;
                 case "head":
-                    if (_bodySeen || _open.Any(open => open.Tag == "head")) return;
+                    if (_bodySeen || IsOpen("head")) return;
                     break;
                 case "body":
                     CloseHead();
@@ -273,14 +312,14 @@ internal static class HtmlMarkdown
                     break;
             }
 
-            if (ClosesParagraph.Contains(name)) CloseNearest(["p"], ScopeBoundaries);
+            if (ClosesParagraph.Contains(name)) CloseNearest(["p"], ScopeBoundaryList);
             switch (name)
             {
                 case "li":
-                    CloseNearest(["li"], ["ul", "ol", "menu", "dir", .. ScopeBoundaries]);
+                    CloseNearest(["li"], ListScopeBoundaries);
                     break;
                 case "dt" or "dd":
-                    CloseNearest(["dt", "dd"], ["dl", .. ScopeBoundaries]);
+                    CloseNearest(["dt", "dd"], DefinitionScopeBoundaries);
                     break;
                 case "tr":
                     CloseNearest(["tr"], ["table", "thead", "tbody", "tfoot"]);
@@ -298,10 +337,10 @@ internal static class HtmlMarkdown
                     CloseNearest(["option", "optgroup"], ["select"]);
                     break;
                 case "a":
-                    CloseNearest(["a"], ScopeBoundaries);
+                    CloseNearest(["a"], ScopeBoundaryList);
                     break;
                 default:
-                    if (Headings.Contains(name) && Headings.Contains(Current.Tag!)) _open.RemoveAt(_open.Count - 1);
+                    if (Headings.Contains(name) && Headings.Contains(Current.Tag!)) PopFrom(_open.Count - 1);
                     break;
             }
 
@@ -309,13 +348,13 @@ internal static class HtmlMarkdown
             var element = new Node(name) { Attributes = attributes };
             Current.Add(element);
             if (!selfClosing && !VoidElements.Contains(name) && _open.Count <= MaxDepth)
-                _open.Add(element);
+                Push(element);
         }
 
         private void CloseHead()
         {
-            var head = _open.FindLastIndex(open => open.Tag == "head");
-            if (head > 0) _open.RemoveRange(head, _open.Count - head);
+            var head = Top("head");
+            if (head > 0) PopFrom(head);
         }
 
         private void EndTag(string name)
@@ -326,32 +365,26 @@ internal static class HtmlMarkdown
                 return;
             }
             if (name is "html" or "body") return; // content after </body> is still page content
-            var special = Special.Contains(name);
-            for (var index = _open.Count - 1; index > 0; index--)
-            {
-                var tag = _open[index].Tag!;
-                if (tag == name)
-                {
-                    _open.RemoveRange(index, _open.Count - index);
-                    return;
-                }
-                if (!special && Special.Contains(tag)) return;
-            }
+            // Closes the topmost open <name> unless (for a phrasing name) a Special element is
+            // open above it: the result of walking down from the top until the first entry
+            // named name, or a Special entry.
+            var index = Top(name);
+            if (index <= 0) return;
+            if (!Special.Contains(name) && _specialAt[^1] > index) return;
+            PopFrom(index);
         }
 
-        // The open stack holds at most MaxDepth + 1 entries, so each search is bounded.
-        private void CloseNearest(string[] targets, IEnumerable<string> boundaries)
+        // Closes the topmost open target unless a boundary is open above it: the result of
+        // walking down from the top until the first target or boundary (the sets are disjoint;
+        // #document, a boundary at index 0, is never above a target).
+        private void CloseNearest(string[] targets, string[] boundaries)
         {
-            for (var index = _open.Count - 1; index > 0; index--)
-            {
-                var tag = _open[index].Tag!;
-                if (targets.Contains(tag))
-                {
-                    _open.RemoveRange(index, _open.Count - index);
-                    return;
-                }
-                if (boundaries.Contains(tag)) return;
-            }
+            var target = -1;
+            foreach (var tag in targets) target = Math.Max(target, Top(tag));
+            if (target <= 0) return;
+            foreach (var tag in boundaries)
+                if (Top(tag) > target) return;
+            PopFrom(target);
         }
 
         private void AddText(string raw)

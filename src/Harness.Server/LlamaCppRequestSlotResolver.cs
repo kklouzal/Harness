@@ -38,8 +38,12 @@ internal sealed class LlamaCppRequestSlotResolver(
         lock (gate)
         {
             var now = clock.GetUtcNow();
+            // A discovery that failed after its only waiter cancelled was never
+            // evicted by that waiter; it is not a cached answer for the next one.
             if (entries.TryGetValue(identity, out var existing)
-                && now < existing.ExpiresAt)
+                && now < existing.ExpiresAt
+                && !(existing.Value.IsValueCreated
+                     && existing.Value.Value is { IsCompleted: true, IsCompletedSuccessfully: false }))
             {
                 order.Remove(existing.OrderNode);
                 order.AddLast(existing.OrderNode);
