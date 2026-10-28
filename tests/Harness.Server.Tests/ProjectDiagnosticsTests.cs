@@ -123,7 +123,8 @@ public sealed class ProjectDiagnosticsTests
     private static ProjectCheckResult Result(string status = "ok", IReadOnlyList<ProjectCheckItem>? items = null, ProjectCheckTotals? totals = null,
         IReadOnlyList<string>? checkedPaths = null, bool truncated = false) =>
         new("rust", "clippy", status, 1_234, 3, truncated, totals ?? new(1, 1, 0, 0),
-            items ?? [new("src/a.rs", 1, 2, "error", "bad", "clippy", "E1"), new("src/b.rs", 3, 0, "warning", "meh", null, "")], checkedPaths, "note");
+            items ?? [new("src/a.rs", 1, 2, "error", "bad", "clippy", "E1"), new("src/b.rs", 3, 0, "warning", "meh", "", "")], "note",
+            ScopedPaths: checkedPaths);
 
     [Fact]
     public void ProjectCheckRepliesAreValidatedAtTheBoundary()
@@ -138,7 +139,7 @@ public sealed class ProjectDiagnosticsTests
         Assert.Equal(new LanguageDiagnosticTotals(1, 1, 0, 0), ok.Results.Totals);
 
         Assert.True(ProjectCheckReplies.Validate(Result(totals: new(5, 1, 0, 0)), false).Results!.Truncated); // more counted than listed
-        var info = ProjectCheckReplies.Validate(Result(items: [new("a.py", 1, 1, "info", "i", null, null)], totals: new(0, 0, 1, 0)), false);
+        var info = ProjectCheckReplies.Validate(Result(items: [new("a.py", 1, 1, "info", "i", "", null)], totals: new(0, 0, 1, 0)), false);
         Assert.Equal(2, info.Results!.Items[0].Severity);
 
         var scoped = ProjectCheckReplies.Validate(Result(checkedPaths: ["src/a.rs", "src/gone.rs"]), scopedRun: true);
@@ -154,17 +155,17 @@ public sealed class ProjectDiagnosticsTests
         foreach (var (broken, problem) in new (ProjectCheckResult, string)[]
                  {
                      (Result("done"), "unknown status"),
-                     (Result(items: [new("../x.rs", 1, 1, "error", "m", null, null)]), "safe root-relative"),
-                     (Result(items: [new("/abs.rs", 1, 1, "error", "m", null, null)]), "safe root-relative"),
-                     (Result(items: [new("a.rs", 1, 1, "fatal", "m", null, null)]), "unknown severity"),
-                     (Result(items: [new("a.rs", -1, 1, "error", "m", null, null)]), "negative position"),
-                     (Result(items: [new("a.rs", 1, 1, "error", new string('m', 501), null, null)]), "longer than 500"),
-                     (Result(items: [new("a.rs", 1, 1, "error", "", null, null)]), "empty"),
+                     (Result(items: [new("../x.rs", 1, 1, "error", "m", "", null)]), "safe root-relative"),
+                     (Result(items: [new("/abs.rs", 1, 1, "error", "m", "", null)]), "safe root-relative"),
+                     (Result(items: [new("a.rs", 1, 1, "fatal", "m", "", null)]), "unknown severity"),
+                     (Result(items: [new("a.rs", -1, 1, "error", "m", "", null)]), "negative position"),
+                     (Result(items: [new("a.rs", 1, 1, "error", new string('m', 501), "", null)]), "longer than 500"),
+                     (Result(items: [new("a.rs", 1, 1, "error", "", "", null)]), "empty"),
                      (Result(items: [new("a.rs", 1, 1, "error", "m", new string('s', 101), null)]), "source or code"),
                      (Result(totals: new(0, 0, 0, 0)), "totals count fewer"),
                      (Result(totals: new(-1, 1, 0, 0)), "negative totals"),
                      (Result(checkedPaths: ["a/../../b"]), "checked path"),
-                     (Result(items: Enumerable.Range(0, 2_001).Select(index => new ProjectCheckItem("a.rs", index, 1, "error", "m", null, null)).ToArray(),
+                     (Result(items: Enumerable.Range(0, 2_001).Select(index => new ProjectCheckItem("a.rs", index, 1, "error", "m", "", null)).ToArray(),
                          totals: new(2_001, 0, 0, 0)), "more than 2000 items"),
                  })
         {

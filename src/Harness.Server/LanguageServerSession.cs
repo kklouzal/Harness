@@ -50,7 +50,11 @@ internal sealed class LanguageSession
         _time = time;
         _logger = logger;
         StartedAt = LastUsed = time.GetUtcNow();
+        Linters = ApplicableLinters(root, pack);
     }
+
+    /// <summary>The linters this session runs: those without markers, and those whose marker the root holds.</summary>
+    internal IReadOnlyList<LanguagePackServer> Linters { get; }
 
     internal string Key { get; }
     internal LanguageRoot Root { get; }
@@ -62,6 +66,9 @@ internal sealed class LanguageSession
     internal void Acquire() { lock (_gate) { _users++; LastUsed = _time.GetUtcNow(); } }
 
     internal void Release() { lock (_gate) { _users--; LastUsed = _time.GetUtcNow(); } }
+
+    /// <summary>Records a use that needs no server (listing analysed files): it restarts the idle grace.</summary>
+    internal LanguageSession Touch() { lock (_gate) LastUsed = _time.GetUtcNow(); return this; }
 
     /// <summary>Starts the servers when none run, or restarts crashed ones once their backoff elapsed.</summary>
     internal void EnsureRunning()
@@ -111,7 +118,7 @@ internal sealed class LanguageSession
         try
         {
             started.Add(await LanguageServerInstance.StartAsync(this, Pack.Manifest.LanguageServer, primary: true, _options));
-            foreach (var linter in Pack.Manifest.Linters)
+            foreach (var linter in Linters)
             {
                 try { started.Add(await LanguageServerInstance.StartAsync(this, linter, primary: false, _options)); }
                 catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -148,6 +155,22 @@ internal sealed class LanguageSession
         // A server that ended before it was published raised no crash yet.
         foreach (var instance in started.Where(instance => instance.Ended)) OnInstanceExited(instance);
         return Ready;
+    }
+
+    // A linter with marker files (for example an ESLint configuration) runs only in roots that have
+    // one. The manager compares this set on every request, so a marker created or removed later
+    // restarts the session with the right linters.
+    internal static IReadOnlyList<LanguagePackServer> ApplicableLinters(LanguageRoot root, InstalledLanguagePack pack) =>
+        pack.Manifest.Linters.Where(linter => linter.WhenFiles.Count == 0 || RootHasMarker(root.Directory, linter.WhenFiles)).ToArray();
+
+    private static bool RootHasMarker(string root, IReadOnlyList<string> markers)
+    {
+        try
+        {
+            return Directory.EnumerateFileSystemEntries(root).Select(Path.GetFileName).OfType<string>().Take(10_000)
+                .Any(name => markers.Any(marker => LanguageProjectCheckRunner.MarkerMatches(marker, name)));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>A server process ended or broke the protocol while the session was live.</summary>
@@ -512,7 +535,11 @@ internal sealed class LanguageServerInstance
         var rootUri = LanguageUri.FromPath(_session.Root.Directory);
         var parameters = new JsonObject
         {
-            ["processId"] = Environment.ProcessId,
+            // Null, not the sidecar's pid: vscode-languageserver servers (Pyright, bash, YAML, JSON,
+            // ESLint) poll kill(processId, 0) every 3 s and exit when it fails, and Landlock's signal
+            // scoping makes that probe fail from inside the sandbox (EPERM). The sidecar owns server
+            // lifetime itself; the servers end with the sidecar's container.
+            ["processId"] = null,
             ["clientInfo"] = new JsonObject { ["name"] = "Harness" },
             ["locale"] = "en",
             ["rootPath"] = _session.Root.Directory,

@@ -17,9 +17,9 @@ public sealed partial class RunWorkerPostgreSqlTests
     private sealed class FakeProjectChecks : IProjectCheckRunner
     {
         internal readonly ConcurrentQueue<(ExecRootDescriptor Root, IReadOnlyList<string>? Packs, IReadOnlyList<string>? Changed)> Calls = new();
-        internal Func<IReadOnlyList<string>?, ProjectCheckRunReply> Reply { get; set; } = _ => new([]);
+        internal Func<IReadOnlyList<string>?, ProjectCheckReply> Reply { get; set; } = _ => new([]);
 
-        public Task<ProjectCheckRunReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds, IReadOnlyList<string>? changedPaths,
+        public Task<ProjectCheckReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds, IReadOnlyList<string>? changedPaths,
             CancellationToken cancellationToken)
         {
             Calls.Enqueue((root, packIds, changedPaths));
@@ -71,7 +71,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         new("rust", "clippy", "ok", 40, 2, false,
             new(items.Count(item => item.Severity == "error"), items.Count(item => item.Severity == "warning"),
                 items.Count(item => item.Severity == "info"), items.Count(item => item.Severity == "hint")),
-            items, checkedPaths);
+            items, ScopedPaths: checkedPaths);
 
     private static async Task<long> CountAsync(string connectionString, string sql, Guid conversation)
     {
@@ -180,8 +180,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 FunctionCall(0, "a", FileTools.CreateName, new { path = "a.rs", content = "a\n" }),
                 FunctionCall(1, "b", FileTools.CreateName, new { path = "b.rs", content = "b\n" }));
             var conversation = fixture.ConversationId;
-            diagnostics.Checks.Reply = _ => new([Clippy(null, new ProjectCheckItem("a.rs", 1, 1, "error", "a1", null, null), new("b.rs", 1, 1, "warning", "b1", null, null),
-                new("b.rs", 2, 1, "warning", "b2", null, null))]);
+            diagnostics.Checks.Reply = _ => new([Clippy(null, new ProjectCheckItem("a.rs", 1, 1, "error", "a1", "", null), new("b.rs", 1, 1, "warning", "b1", "", null),
+                new("b.rs", 2, 1, "warning", "b2", "", null))]);
             diagnostics.Listing.Reply = () => new(LanguageStatus.Ok, null, [new("a.rs", [new("hint", 1, 1, "lsp hint", "rust-analyzer", null)], true)], 1, false);
             await diagnostics.Executor.AnalyzeAsync(conversation, false, token);
             var first = (await diagnostics.Store.LoadSummaryAsync(conversation, token))!;
@@ -193,7 +193,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             // b.rs changes: the run is scoped to it, its items are replaced, a.rs's are kept, totals merge.
             await File.WriteAllTextAsync(Path.Combine(rig.Worktree, "b.rs"), "b changed\n", token);
-            diagnostics.Checks.Reply = changed => new([Clippy(changed, new ProjectCheckItem("b.rs", 5, 1, "error", "b3", null, null))]);
+            diagnostics.Checks.Reply = changed => new([Clippy(changed, new ProjectCheckItem("b.rs", 5, 1, "error", "b3", "", null))]);
             diagnostics.Listing.Reply = () => new(LanguageStatus.Ok, null, [], 0, false); // the server idled out
             Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(conversation, true, token));
             Assert.Equal(["b.rs"], diagnostics.Checks.Calls.Last().Changed);
@@ -220,7 +220,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var state = await diagnostics.Store.LoadStateAsync(conversation, token);
             Assert.False(state.Complete);
             // Incomplete: an explicit request at the same source runs again (scoped runs need complete results: whole root).
-            diagnostics.Checks.Reply = changed => new([new("rust", "fmt", "ok", 1, null, false, new(0, 0, 0, 0), [], changed)]);
+            diagnostics.Checks.Reply = changed => new([new("rust", "fmt", "ok", 1, null, false, new(0, 0, 0, 0), [], ScopedPaths: changed)]);
             Assert.Equal(ProjectAnalysisOutcome.Analyzed, await diagnostics.Executor.AnalyzeAsync(conversation, true, token));
             Assert.Null(diagnostics.Checks.Calls.Last().Changed);
             // A whole-root answer that no longer reports clippy removes it; the language server's row is kept.
@@ -236,6 +236,16 @@ public sealed partial class RunWorkerPostgreSqlTests
             var fmt = Assert.Single(refused.Checks, check => check.Check == "fmt");
             Assert.Equal("unavailable", fmt.Status);
             Assert.Contains("which was not requested", fmt.Message);
+
+            // A whole pack that could not run (empty check id) keeps every stored check's results, labelled with its reason.
+            diagnostics.Checks.Reply = _ => new([new("rust", "", "unavailable", 0, null, false, ProjectCheckTotals.Zero, [],
+                "The language pack is not installed.")]);
+            await diagnostics.Executor.AnalyzeAsync(conversation, true, token);
+            var packDown = (await diagnostics.Store.PageAsync(conversation, new(null, 3, 50, null), token))!;
+            fmt = Assert.Single(packDown.Checks, check => check.Check == "fmt");
+            Assert.Equal(("unavailable", "The language pack is not installed."), (fmt.Status, fmt.Message));
+            Assert.DoesNotContain(packDown.Checks, check => check.Check.Length == 0);
+            Assert.False((await diagnostics.Store.LoadStateAsync(conversation, token)).Complete);
 
             // The project selects no pack: the cache goes, and nothing is analysed.
             await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
@@ -284,7 +294,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             diagnostics.Checks.Reply = _ => new([Clippy(null,
                 new ProjectCheckItem("src/a.rs", 2, 1, "warning", "w-a2", "clippy", null), new("src/a.rs", 1, 1, "error", "e-a1", "rustc", "E1"),
-                new("src/b/c.rs", 4, 2, "hint", "h-c4", null, null), new("tests/t.rs", 9, 9, "error", "e-t9", null, null))]);
+                new("src/b/c.rs", 4, 2, "hint", "h-c4", "", null), new("tests/t.rs", 9, 9, "error", "e-t9", "", null))]);
             await diagnostics.Executor.AnalyzeAsync(conversation, true, token);
             diagnostics.Scheduler.Forget(conversation);
 
@@ -358,7 +368,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             var diagnostics = DiagnosticsRigFor(rig, fixture.ConnectionString);
             await RunCodingTurnAsync(fixture, diagnostics.Coding, null,
                 FunctionCall(0, "a", FileTools.CreateName, new { path = "a.rs", content = "a\n" }));
-            diagnostics.Checks.Reply = _ => new([Clippy(null, new ProjectCheckItem("a.rs", 1, 1, "error", "a1", null, null))]);
+            diagnostics.Checks.Reply = _ => new([Clippy(null, new ProjectCheckItem("a.rs", 1, 1, "error", "a1", "", null))]);
             await diagnostics.Executor.AnalyzeAsync(fixture.ConversationId, false, token);
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);

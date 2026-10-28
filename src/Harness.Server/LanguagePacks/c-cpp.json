@@ -1,9 +1,9 @@
 {
   "schema": "harness.language-pack/1",
   "id": "c-cpp",
-  "version": "2026.10.26",
+  "version": "2026.10.28",
   "language": "C and C++",
-  "summary": "clangd 23 diagnostics and navigation, clang-format 23 formatting.",
+  "summary": "clangd 23 diagnostics (with clang-tidy) and navigation, clang-format 23 formatting, clang-tidy 23 project check.",
   "files": [
     { "pattern": "*.c", "language_id": "c" },
     { "pattern": "*.h", "language_id": "c" },
@@ -49,12 +49,28 @@
         "max_entries": 64
       },
       "executables": ["clang_format/data/bin/clang-format"]
+    },
+    {
+      "id": "clang-tidy",
+      "name": "clang-tidy (PyPI wheel)",
+      "version": "23.1.4",
+      "licence": "Apache-2.0 WITH LLVM-exception",
+      "licence_url": "https://github.com/ssciwr/clang-tidy-wheel/blob/main/LICENSE.md",
+      "artifact": {
+        "url": "https://files.pythonhosted.org/packages/80/85/9b483f300124a9245ec6da8975612f1841e26da13b27ad8d17f2006e13bd/clang_tidy-23.1.4-py2.py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl",
+        "bytes": 45608750,
+        "sha256": "6bb31e4f319ecbe14acb75f23c3050d0f1d4b1d92ea1c66091bc76e4eac2c1ac",
+        "archive": "zip",
+        "max_unpacked_bytes": 200000000,
+        "max_entries": 600
+      },
+      "executables": ["clang_tidy/data/bin/clang-tidy"]
     }
   ],
   "language_server": {
     "id": "clangd",
     "command": "${component:clangd}/bin/clangd",
-    "args": ["--log=error", "--background-index=false", "-j=2", "--pch-storage=memory"],
+    "args": ["--log=error", "--background-index=false", "-j=2", "--pch-storage=memory", "--clang-tidy"],
     "memory_limit_mib": 768,
     "startup_timeout_seconds": 30
   },
@@ -66,5 +82,22 @@
     "timeout_seconds": 10
   },
   "default_ignores": ["build/", ".cache/"],
-  "notes": "clangd reads compile_commands.json (or compile_flags.txt) from the project root or a parent directory; generate it with cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON or bear. Without one, files are parsed with default flags and project include paths are not found. Background indexing is off to fit the execution sidecar, so references cover the open files and their headers. Compilers (gcc, g++, make, cmake) come from the execution image; clang-format follows .clang-format files."
+  "notes": "clangd reads compile_commands.json (or compile_flags.txt) from the project root or a parent directory; generate it with cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON or bear. Without one, files are parsed with default flags and project include paths are not found. Background indexing is off to fit the execution sidecar, so references cover the open files and their headers. clangd runs the project's .clang-tidy checks, or without one clangd's own low-noise defaults. The clang-tidy project check (needs compile_commands.json at the root) analyses source files with the project's .clang-tidy, or without one the Clang static analyzer core/unix/deadcode checks plus the clangd defaults. Compilers (gcc, g++, make, cmake) come from the execution image; clang-format follows .clang-format files.",
+  "project_checks": [
+    {
+      "id": "clang-tidy",
+      "name": "clang-tidy",
+      "command": "${component:clang-tidy}/clang_tidy/data/bin/clang-tidy",
+      "args": ["-p", ".", "--quiet", "${files}"],
+      "config_files": [".clang-tidy"],
+      "default_args": [
+        "--checks=-*,clang-analyzer-core.*,clang-analyzer-unix.*,clang-analyzer-deadcode.*,bugprone-integer-division,bugprone-sizeof-expression,bugprone-suspicious-missing-comma,bugprone-unused-raii,bugprone-unused-return-value,misc-unused-using-decls,misc-unused-alias-decls,misc-definitions-in-headers,readability-misleading-indentation"
+      ],
+      "output": "gcc",
+      "timeout_seconds": 600,
+      "scope": "files",
+      "files": ["*.c", "*.cc", "*.cpp", "*.cxx"],
+      "when_files": ["compile_commands.json"]
+    }
+  ]
 }

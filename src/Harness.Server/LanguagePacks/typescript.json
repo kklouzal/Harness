@@ -1,9 +1,9 @@
 {
   "schema": "harness.language-pack/1",
   "id": "typescript",
-  "version": "2026.10.26",
+  "version": "2026.10.28",
   "language": "TypeScript and JavaScript",
-  "summary": "TypeScript 7 native language server (tsgo) diagnostics and navigation, Prettier formatting.",
+  "summary": "TypeScript 7 native language server (tsgo) diagnostics and navigation, ESLint (the project's own) diagnostics, Prettier formatting, tsc and ESLint project checks.",
   "files": [
     { "pattern": "*.ts", "language_id": "typescript" },
     { "pattern": "*.mts", "language_id": "typescript" },
@@ -48,6 +48,21 @@
         "max_unpacked_bytes": 32000000,
         "max_entries": 200
       }
+    },
+    {
+      "id": "vscode-eslint",
+      "name": "ESLint language server (vscode-eslint VSIX)",
+      "version": "3.0.34",
+      "licence": "MIT",
+      "licence_url": "https://github.com/microsoft/vscode-eslint/blob/main/License.txt",
+      "artifact": {
+        "url": "https://open-vsx.org/api/dbaeumer/vscode-eslint/3.0.34/file/dbaeumer.vscode-eslint-3.0.34.vsix",
+        "bytes": 264365,
+        "sha256": "ca5334d46f6a39079e751ef4601bfc9f86bc3a46483e87291ec609239d161308",
+        "archive": "zip",
+        "max_unpacked_bytes": 4000000,
+        "max_entries": 64
+      }
     }
   ],
   "language_server": {
@@ -57,6 +72,46 @@
     "memory_limit_mib": 768,
     "startup_timeout_seconds": 30
   },
+  "linters": [
+    {
+      "id": "eslint",
+      "command": "${tool:node}",
+      "args": ["${component:vscode-eslint}/extension/server/out/eslintServer.js", "--stdio"],
+      "settings": {
+        "validate": "on",
+        "packageManager": "npm",
+        "useESLintClass": false,
+        "useFlatConfig": true,
+        "experimental": {},
+        "codeActionOnSave": { "mode": "all" },
+        "format": false,
+        "quiet": false,
+        "onIgnoredFiles": "off",
+        "options": {},
+        "rulesCustomizations": [],
+        "run": "onType",
+        "problems": { "shortenToSingleLine": false },
+        "nodePath": null,
+        "workingDirectory": { "mode": "auto" },
+        "workspaceFolder": { "name": "workspace", "uri": "file://${root}" },
+        "codeAction": {
+          "disableRuleComment": { "enable": false, "location": "separateLine", "commentStyle": "line" },
+          "showDocumentation": { "enable": false }
+        }
+      },
+      "memory_limit_mib": 384,
+      "startup_timeout_seconds": 15,
+      "when_files": [
+        "eslint.config.js",
+        "eslint.config.mjs",
+        "eslint.config.cjs",
+        "eslint.config.ts",
+        "eslint.config.mts",
+        "eslint.config.cts",
+        ".eslintrc*"
+      ]
+    }
+  ],
   "formatter": {
     "id": "prettier",
     "command": "${tool:node}",
@@ -65,5 +120,56 @@
     "timeout_seconds": 15
   },
   "default_ignores": ["node_modules/", "dist/", "*.tsbuildinfo"],
-  "notes": "The language server is the TypeScript 7 native compiler; it reads tsconfig.json/jsconfig.json and the project's node_modules (run npm install or pnpm install first; it never installs packages itself). A project pinned to TypeScript 6 or earlier may see slightly different diagnostics; run the project's own tsc with exec for its authoritative build. Prettier follows .prettierrc and .editorconfig."
+  "notes": "The language server is the TypeScript 7 native compiler; it reads tsconfig.json/jsconfig.json and the project's node_modules (run npm install or pnpm install first; it never installs packages itself). A project pinned to TypeScript 6 or earlier may see slightly different diagnostics; run the project's own tsc with exec for its authoritative build. When the project has an ESLint configuration and its own eslint installed, ESLint diagnostics come from that installation (plugins and configs resolve from the project). The tsc project check type-checks the project from tsconfig.json; the ESLint project check lints with the project's ESLint. Prettier follows .prettierrc and .editorconfig.",
+  "project_checks": [
+    {
+      "id": "tsc",
+      "name": "tsc --noEmit",
+      "command": "${component:typescript}/lib/tsc",
+      "args": ["-p", ".", "--noEmit", "--pretty", "false", "--incremental", "--tsBuildInfoFile", "${scratch}/tsc.tsbuildinfo"],
+      "output": "tsc",
+      "timeout_seconds": 300,
+      "scope": "project",
+      "when_files": ["tsconfig.json"]
+    },
+    {
+      "id": "eslint",
+      "name": "eslint",
+      "command": "${tool:node}",
+      "args": [
+        "${root}/node_modules/eslint/bin/eslint.js",
+        "-f",
+        "json",
+        "--no-error-on-unmatched-pattern",
+        "--cache",
+        "--cache-location",
+        "${scratch}/eslintcache",
+        "."
+      ],
+      "file_args": [
+        "${root}/node_modules/eslint/bin/eslint.js",
+        "-f",
+        "json",
+        "--no-error-on-unmatched-pattern",
+        "--cache",
+        "--cache-location",
+        "${scratch}/eslintcache",
+        "${files}"
+      ],
+      "environment": { "NODE_OPTIONS": "--max-old-space-size=1024" },
+      "output": "eslint-json",
+      "timeout_seconds": 300,
+      "scope": "files",
+      "when_files": [
+        "eslint.config.js",
+        "eslint.config.mjs",
+        "eslint.config.cjs",
+        "eslint.config.ts",
+        "eslint.config.mts",
+        "eslint.config.cts",
+        ".eslintrc*"
+      ],
+      "requires_paths": ["node_modules/eslint/bin/eslint.js"]
+    }
+  ]
 }

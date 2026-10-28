@@ -158,6 +158,24 @@ internal static class LanguageServerEndpoints
                     result.Content is null ? null : Convert.ToBase64String(Encoding.UTF8.GetBytes(result.Content)),
                     result.DurationMilliseconds));
             }, message => new LanguageFormatReply(message.Status, message.Message, null, 0)));
+        var projectChecks = new LanguageProjectCheckRunner(manager);
+        app.MapPost("/v1/language/project-check", async (LanguageProjectCheckRequest request, HttpContext context) =>
+            await HandleAsync(async () =>
+            {
+                if (request.TimeoutSeconds is < 1 or > LanguagePackProjectChecks.MaximumTimeoutSeconds)
+                    throw new ArgumentException("Project-check timeout is outside its supported range.");
+                if (request.Packs is { } ids && (ids.Count > 32 || ids.Any(id => id is null || id.Length is 0 or > 32
+                        || !LanguagePackManifest.IsSafeRelativePath(id) || id.Contains('/'))))
+                    throw new ArgumentException("Project-check pack ids are invalid.");
+                if (request.ChangedPaths is { } changed && (changed.Count > LanguagePackProjectChecks.MaximumChangedPaths
+                        || changed.Any(path => path is null || path.Length > 1024 || !LanguagePackManifest.IsSafeRelativePath(path))))
+                    throw new ArgumentException("Changed paths must be at most 2,000 safe root-relative paths.");
+                var root = ResolveProjectCheckRoot(workspaces, request.Root);
+                var reply = await projectChecks.RunAsync(root, request.Packs, request.ChangedPaths,
+                    TimeSpan.FromSeconds(request.TimeoutSeconds), context.RequestAborted);
+                return Results.Ok(reply);
+            }, message => new ProjectCheckReply((request.Packs ?? [""]).Select(id =>
+                ProjectCheckResult.Without(id, "", null, message.Status, message.Message)).ToArray())));
         app.MapPost("/v1/language/status", (LanguageStatusRequest _) => Results.Ok(new LanguageStatusReply(manager.Status(),
             new LanguageRuntimeLimits(manager.Options.MaximumSessions, manager.Options.MemoryBudgetBytes,
                 (int)manager.Options.IdleTimeout.TotalSeconds))));
@@ -182,6 +200,23 @@ internal static class LanguageServerEndpoints
             ? $"agent:{root.AgentId:D}"
             : $"worktree:{root.AgentId:D}:{root.ProjectId:D}:{root.ConversationId:D}:{root.Mode}";
         return new LanguageRoot(key, prepared.WorkingDirectory, prepared.Policy);
+    }
+
+    /// <summary>
+    /// Project checks run in coding worktrees only (either mode: the check's own policy makes the
+    /// worktree read-only), so their caches live under the project, outside the worktree.
+    /// </summary>
+    internal static ProjectCheckRoot ResolveProjectCheckRoot(WorkspaceSettings workspaces, ExecRootDescriptor root)
+    {
+        ExecRootDescriptor.Validate(root, allowAgent: false, allowWorktree: true, allowProject: false);
+        PreparedSandboxRoot prepared;
+        try { prepared = ExecSandboxRoots.Prepare(workspaces, root); }
+        catch (InvalidOperationException exception)
+        {
+            throw new LanguageOperationException(LanguageStatus.Unavailable, exception.Message);
+        }
+        var repository = prepared.GitCommonDirectory!;
+        return new ProjectCheckRoot(prepared.WorkingDirectory, repository, Path.GetDirectoryName(repository)!, root.ConversationId!.Value);
     }
 
     private static void Validate(LanguagePackReference? pack, string? path)

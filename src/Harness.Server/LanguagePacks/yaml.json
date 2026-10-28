@@ -1,0 +1,76 @@
+{
+  "schema": "harness.language-pack/1",
+  "id": "yaml",
+  "version": "2026.10.28",
+  "language": "YAML",
+  "summary": "yaml-language-server (vscode-yaml 2.0.0) syntax and local-schema diagnostics, offline; Prettier formatting.",
+  "files": [
+    { "pattern": "*.yaml", "language_id": "yaml" },
+    { "pattern": "*.yml", "language_id": "yaml" }
+  ],
+  "requires": [{ "name": "node", "path": "/usr/local/bin/node" }],
+  "components": [
+    {
+      "id": "vscode-yaml",
+      "name": "yaml-language-server (vscode-yaml VSIX)",
+      "version": "2.0.0",
+      "licence": "MIT",
+      "licence_url": "https://github.com/redhat-developer/vscode-yaml/blob/main/LICENSE",
+      "artifact": {
+        "url": "https://github.com/redhat-developer/vscode-yaml/releases/download/2.0.0/vscode-yaml-2.0.0-400.vsix",
+        "bytes": 1104200,
+        "sha256": "4bba62ccda962b720dcb0829e85cf4109c94e86653dcd39fd7500c3687ad8c60",
+        "archive": "zip",
+        "max_unpacked_bytes": 16000000,
+        "max_entries": 128
+      }
+    },
+    {
+      "id": "prettier",
+      "name": "Prettier",
+      "version": "3.9.10",
+      "licence": "MIT",
+      "licence_url": "https://github.com/prettier/prettier/blob/main/LICENSE",
+      "artifact": {
+        "url": "https://registry.npmjs.org/prettier/-/prettier-3.9.10.tgz",
+        "bytes": 2801570,
+        "sha256": "9dc72045591793dff972432fb78722f7ab91aaa90a7fa8c1261ede55969246b7",
+        "archive": "tar.gz",
+        "strip_prefix": "package/",
+        "max_unpacked_bytes": 32000000,
+        "max_entries": 200
+      }
+    }
+  ],
+  "language_server": {
+    "id": "yaml-language-server",
+    "command": "${tool:node}",
+    "args": ["${component:vscode-yaml}/extension/dist/languageserver.js", "--stdio"],
+    "initialization_options": { "l10nPath": "${component:vscode-yaml}/extension/dist/l10n" },
+    "settings": {
+      "yaml": {
+        "validate": true,
+        "hover": true,
+        "completion": true,
+        "format": { "enable": false },
+        "schemaStore": { "enable": false },
+        "schemas": {},
+        "customTags": [],
+        "keyOrdering": false
+      },
+      "http": { "proxy": "http://127.0.0.1:9", "proxyStrictSSL": true },
+      "redhat": { "telemetry": { "enabled": false } }
+    },
+    "environment": { "NODE_OPTIONS": "--max-old-space-size=256" },
+    "memory_limit_mib": 256,
+    "startup_timeout_seconds": 20
+  },
+  "formatter": {
+    "id": "prettier",
+    "command": "${tool:node}",
+    "args": ["${component:prettier}/bin/prettier.cjs", "--stdin-filepath", "${file}"],
+    "mode": "stdin",
+    "timeout_seconds": 15
+  },
+  "notes": "yaml-language-server reports YAML syntax errors and validates against JSON schemas the project names locally (a yaml-language-server $schema modeline or a schema file in the worktree). It never downloads schemas: the schema store is off and remote schema URLs fail offline. Prettier formats and follows .prettierrc."
+}

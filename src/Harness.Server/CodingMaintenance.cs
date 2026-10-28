@@ -210,6 +210,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             await Store.SetWorktreeStateAsync(branch.ConversationId, "removed", null, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
             diagnostics?.Forget(branch.ConversationId);
+            RemoveProjectCheckCaches(projectId, branch.ConversationId);
             removed++;
         }
         // Directories under worktrees/ that no branch record owns (an interrupted creation or import).
@@ -225,9 +226,22 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
                 using var parent = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath,
                     [.. ExecutionRootLayout.ProjectSegments(projectId), ExecutionRootLayout.WorktreesDirectory]);
                 parent.DeleteTree(entry!);
+                RemoveProjectCheckCaches(projectId, id);
             }
         }
         return removed;
+    }
+
+    // The worktree's persistent project-check scratch (docs/language-packs.md#project-checks) goes with
+    // it; the sidecar also prunes scratch whose worktree is gone at the project's next check request.
+    private void RemoveProjectCheckCaches(Guid projectId, Guid conversationId)
+    {
+        using var project = WorkspaceFileSystem.OpenExistingDirectoryChain(workspaces.RootPath, ExecutionRootLayout.ProjectSegments(projectId));
+        if (project.Inspect(ExecutionRootLayout.CachesDirectory).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
+        using var caches = project.OpenExistingDirectory(ExecutionRootLayout.CachesDirectory);
+        if (caches.Inspect(LanguageProjectCheckRunner.CacheDirectory).Kind != WorkspaceFileSystem.EntryKind.Directory) return;
+        using var checks = caches.OpenExistingDirectory(LanguageProjectCheckRunner.CacheDirectory);
+        checks.DeleteTree(conversationId.ToString("D"));
     }
 
     internal async Task<int> RetainAsync(Guid projectId, ExecRootDescriptor project, DateTime now, CancellationToken cancellationToken)

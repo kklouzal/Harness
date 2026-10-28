@@ -336,17 +336,23 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
             var problem = ValidateReply(reply, packIds);
             if (problem is null)
             {
-                outcomes.AddRange(reply.Packs.Select(result => ProjectCheckReplies.Validate(result, changed is not null)));
+                foreach (var result in reply.Packs)
+                    outcomes.AddRange(result.Check.Length == 0
+                        // A whole pack that could not run: each of its checks keeps its stored results, labelled.
+                        ? Unavailable(state, packs.Where(pack => pack.Id == result.Pack),
+                            result.Status is "failed" or "timeout" ? result.Status : "unavailable",
+                            result.Message ?? "The pack's project checks could not run.")
+                        : [ProjectCheckReplies.Validate(result, changed is not null)]);
                 reportedAll = changed is null;
                 answered = true;
             }
-            else outcomes.AddRange(Unavailable(state, packIds, "The project-check reply broke its contract: " + problem));
+            else outcomes.AddRange(Unavailable(state, packs, "unavailable", "The project-check reply broke its contract: " + problem));
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Project checks of worktree {Worktree} failed", conversationId);
-            outcomes.AddRange(Unavailable(state, packIds, "Project checks are unavailable: " + TextBounds.BoundDiagnostic(exception.Message, 300)));
+            outcomes.AddRange(Unavailable(state, packs, "unavailable", "Project checks are unavailable: " + TextBounds.BoundDiagnostic(exception.Message, 300)));
         }
         var complete = answered && outcomes.All(outcome => outcome.Status is "ok" or "skipped");
         var persisted = await store.PersistAsync(conversationId, identity, packsKey, packIds, reportedAll, complete, state.Attempted?.Tree,
@@ -375,24 +381,29 @@ internal sealed class ProjectAnalysisExecutor(CodingService coding, LanguageTool
         catch (GitOperationException) { return null; }
     }
 
-    private static string? ValidateReply(ProjectCheckRunReply reply, string[] packIds)
+    private static string? ValidateReply(ProjectCheckReply reply, string[] packIds)
     {
         if (reply.Packs.Count > ProjectDiagnostics.MaximumChecksPerAnalysis) return $"more than {ProjectDiagnostics.MaximumChecksPerAnalysis} checks";
         var seen = new HashSet<(string, string)>();
         foreach (var result in reply.Packs)
         {
             if (!packIds.Contains(result.Pack, StringComparer.Ordinal)) return $"a result names pack '{TextBounds.BoundDiagnostic(result.Pack, 40)}', which was not requested";
-            if (!ProjectDiagnostics.IsCheckId(result.Check) || result.Check == ProjectDiagnostics.LanguageServerCheck)
+            // An empty check id reports a whole pack that could not run.
+            var wholePack = result.Check.Length == 0 && result.Status is not ("ok" or "skipped");
+            if (!wholePack && (!ProjectDiagnostics.IsCheckId(result.Check) || result.Check == ProjectDiagnostics.LanguageServerCheck))
                 return $"check id '{TextBounds.BoundDiagnostic(result.Check, 70)}' is not valid";
             if (!seen.Add((result.Pack, result.Check))) return $"{result.Pack}/{result.Check} is reported twice";
         }
         return null;
     }
 
-    // The runner did not answer: every stored project check keeps its results, labelled unavailable.
-    private static IEnumerable<CheckOutcome> Unavailable(ProjectAnalysisState state, string[] packIds, string message) => state.Checks
-        .Where(check => check.Check != ProjectDiagnostics.LanguageServerCheck && packIds.Contains(check.Pack, StringComparer.Ordinal))
-        .Select(check => new CheckOutcome(check.Pack, check.Check, "unavailable", TextBounds.BoundDiagnostic(message, 1000), 0, null));
+    // Checks that did not run: each project check of the packs (declared or stored) keeps its stored
+    // results, labelled with the status and reason.
+    private static IEnumerable<CheckOutcome> Unavailable(ProjectAnalysisState state, IEnumerable<InstalledLanguagePack> packs, string status,
+        string message) => packs.SelectMany(pack => pack.Manifest.ProjectChecks.Select(check => check.Id)
+            .Union(state.Checks.Where(check => check.Pack == pack.Id && check.Check != ProjectDiagnostics.LanguageServerCheck)
+                .Select(check => check.Check), StringComparer.Ordinal)
+            .Select(check => new CheckOutcome(pack.Id, check, status, TextBounds.BoundDiagnostic(message, 1000), 0, null)));
 
     /// <summary>The applicable pack set (id, version, manifest digest): a change re-analyses an unchanged tree.</summary>
     internal static string PacksKey(IEnumerable<InstalledLanguagePack> packs)

@@ -190,6 +190,16 @@ public sealed class LanguageServerRuntimeTests
     }
 
     [Fact]
+    public async Task InitializeNamesNoParentProcessForServersToWatch()
+    {
+        await using var fixture = new LanguageRuntimeFixture();
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest(serverArgs: ["--watch-parent"]));
+        var result = await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "ERROR: x\n", null, Wait, TestContext.Current.CancellationToken);
+        Assert.Equal(LanguageStatus.Ok, result.Status);
+        Assert.Equal("ready", Assert.Single(fixture.Manager.Status()).State);
+    }
+
+    [Fact]
     public async Task ListingAnalysedFilesNeverStartsAServer()
     {
         await using var fixture = new LanguageRuntimeFixture();
@@ -219,6 +229,96 @@ public sealed class LanguageServerRuntimeTests
         Assert.Empty(fixture.Manager.Status());
         var failure = Assert.Throws<LanguageOperationException>(() => fixture.Manager.ResolvePack(pack.Id, pack.Version));
         Assert.Equal(LanguageStatus.Unavailable, failure.Status);
+    }
+
+    [Fact]
+    public async Task APacksIdleGraceOverridesTheDefaultAndListingKeepsTheSessionWarm()
+    {
+        var clock = new ManualLanguageClock(DateTimeOffset.UtcNow);
+        await using var fixture = new LanguageRuntimeFixture(new LanguageRuntimeOptions { IdleTimeout = TimeSpan.FromMinutes(1) }, clock);
+        var manifest = LanguagePackTestKit.Manifest();
+        manifest["language_server"]!["idle_timeout_minutes"] = 90;
+        var pack = fixture.Publish(manifest);
+        Assert.Equal(TimeSpan.FromMinutes(90), fixture.Manager.IdleGrace(pack));
+        Assert.Equal(TimeSpan.FromMinutes(60), new LanguageRuntimeOptions().IdleTimeout);
+        var token = TestContext.Current.CancellationToken;
+        await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, token);
+        clock.Advance(TimeSpan.FromMinutes(80));
+        await fixture.Manager.HousekeepAsync();
+        Assert.Single(fixture.Manager.Status());
+        // Listing what the server analysed is a use: it restarts the grace without starting anything.
+        await fixture.Manager.DiagnosticsAsync(fixture.Root, pack, null, true, Wait, token);
+        clock.Advance(TimeSpan.FromMinutes(80));
+        await fixture.Manager.HousekeepAsync();
+        Assert.Single(fixture.Manager.Status());
+        clock.Advance(TimeSpan.FromMinutes(11));
+        await fixture.Manager.HousekeepAsync();
+        Assert.Empty(fixture.Manager.Status());
+    }
+
+    [Fact]
+    public async Task CgroupMemoryPressureStopsIdleWarmSessionsFirst()
+    {
+        var cgroup = Directory.CreateTempSubdirectory("harness-cgroup-").FullName;
+        try
+        {
+            File.WriteAllText(Path.Combine(cgroup, "memory.max"), "1000\n");
+            File.WriteAllText(Path.Combine(cgroup, "memory.current"), "500\n");
+            await using var fixture = new LanguageRuntimeFixture(new LanguageRuntimeOptions { CgroupDirectory = cgroup });
+            var pack = fixture.Publish(LanguagePackTestKit.Manifest());
+            var token = TestContext.Current.CancellationToken;
+            await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, token);
+            var other = new LanguageRoot("agent:other", fixture.Workspaces.EnsureAgentWorkspace(Guid.NewGuid()));
+            await fixture.Manager.SyncAsync(other, pack, "b.fake", "x\n", null, Wait, token);
+            Assert.Equal(0.5, fixture.Manager.MemoryPressure());
+            await fixture.Manager.HousekeepAsync();
+            Assert.Equal(2, fixture.Manager.Status().Count);
+
+            // 82 % of the limit: one 0.05 step above the 80 % threshold stops the least recently used idle session.
+            File.WriteAllText(Path.Combine(cgroup, "memory.current"), "820\n");
+            await fixture.Manager.HousekeepAsync();
+            Assert.Equal("agent:other", Assert.Single(fixture.Manager.Status()).RootKey);
+            File.WriteAllText(Path.Combine(cgroup, "memory.max"), "max\n");
+            Assert.Null(fixture.Manager.MemoryPressure());
+        }
+        finally
+        {
+            Directory.Delete(cgroup, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task LintersWithMarkerFilesStartOnlyInRootsThatHaveThem()
+    {
+        await using var fixture = new LanguageRuntimeFixture();
+        var marker = Path.Combine(fixture.Directory.FullName, "linter-starts");
+        var linters = new JsonArray(new JsonObject
+        {
+            ["id"] = "fake-lint",
+            ["command"] = "${tool:node}",
+            ["args"] = new JsonArray("${component:server}/fake-lsp-server.mjs", "--marker=" + marker),
+            ["memory_limit_mib"] = 128,
+            ["startup_timeout_seconds"] = 20,
+            ["when_files"] = new JsonArray("lint.config.*"),
+            ["settings"] = new JsonObject { ["fake"] = new JsonObject() } // Parsed anew per request; identity is the linter id.
+        });
+        var pack = fixture.Publish(LanguagePackTestKit.Manifest(linters: linters));
+        var token = TestContext.Current.CancellationToken;
+        await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, token);
+        Assert.False(File.Exists(marker));
+        Assert.Null(Assert.Single(fixture.Manager.Status()).Error);
+
+        var configured = new LanguageRoot("agent:configured", fixture.Workspaces.EnsureAgentWorkspace(Guid.NewGuid()));
+        File.WriteAllText(Path.Combine(configured.Directory, "lint.config.json"), "{}");
+        await fixture.Manager.SyncAsync(configured, pack, "a.fake", "x\n", null, Wait, token);
+        Assert.Single(File.ReadAllLines(marker));
+
+        // A configuration created in a root whose session already runs restarts it with the linter.
+        File.WriteAllText(Path.Combine(fixture.Root.Directory, "lint.config.yaml"), "");
+        await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "x\n", null, Wait, token);
+        Assert.Equal(2, File.ReadAllLines(marker).Length);
+        await fixture.Manager.SyncAsync(fixture.Root, pack, "a.fake", "y\n", null, Wait, token);
+        Assert.Equal(2, File.ReadAllLines(marker).Length); // Unchanged markers keep the session.
     }
 
     [Fact]

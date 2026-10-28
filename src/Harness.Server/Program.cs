@@ -275,9 +275,8 @@ builder.Services.AddSingleton(sp => new LanguageToolService(sp.GetRequiredServic
     sp.GetRequiredService<IExecRuntime>(), sp.GetRequiredService<CodingStore>().GetLanguageSettingsAsync));
 // Project-wide diagnostics (docs/language-packs.md#project-wide-diagnostics): on-demand analyses of coding
 // worktrees, one at a time, cached for the turn frame, the diagnostics tool's project scope and the Problems view.
-// INTEGRATION POINT (review/project-diagnostics-20261028/ledger.md §B "Wiring"): replace NoProjectCheckRunner
-// with the adapter over LanguagePackProjectChecks.RunAsync once the packs workstream is merged.
-builder.Services.AddSingleton<IProjectCheckRunner, NoProjectCheckRunner>();
+builder.Services.AddSingleton<IProjectCheckRunner>(sp => new LanguagePackProjectChecks(sp.GetRequiredService<LanguagePackManager>(),
+    sp.GetRequiredService<IExecRuntime>()));
 builder.Services.AddSingleton(sp => new ProjectDiagnosticsStore(sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres")
     ?? throw new InvalidOperationException("Project diagnostics require the PostgreSQL connection string.")));
 builder.Services.AddSingleton<IProjectAnalysisExecutor, ProjectAnalysisExecutor>();

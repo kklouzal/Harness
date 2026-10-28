@@ -27,6 +27,9 @@ internal sealed partial record LanguagePackManifest(
     string Notes,
     string Sha256)
 {
+    /// <summary>On-demand project-wide checks (<c>project_checks</c>, 0–2); docs/language-packs.md#project-checks.</summary>
+    internal IReadOnlyList<LanguagePackProjectCheck> ProjectChecks { get; init; } = [];
+
     internal const string Schema = "harness.language-pack/1";
     internal const int MaximumManifestBytes = 65_536;
     internal const long MaximumArtifactBytes = 1L << 32;
@@ -79,7 +82,7 @@ internal sealed partial record LanguagePackManifest(
     /// and, where the context provides them, <c>${root}</c> (the execution root) and <c>${file}</c>
     /// (the target file). Validation has already proved every reference resolvable.
     /// </summary>
-    internal string Expand(string value, string packDirectory, string? root = null, string? file = null) =>
+    internal string Expand(string value, string packDirectory, string? root = null, string? file = null, string? scratch = null) =>
         PlaceholderPattern().Replace(value, match =>
         {
             var kind = match.Groups["kind"].Value;
@@ -91,6 +94,7 @@ internal sealed partial record LanguagePackManifest(
                 "pack" => packDirectory,
                 "root" => root ?? throw new InvalidOperationException("Placeholder ${root} has no execution root here."),
                 "file" => file ?? throw new InvalidOperationException("Placeholder ${file} has no target file here."),
+                "scratch" => scratch ?? throw new InvalidOperationException("Placeholder ${scratch} has no check directory here."),
                 _ => throw new InvalidOperationException("Unknown language-pack placeholder.")
             };
         });
@@ -106,8 +110,17 @@ internal sealed partial record LanguagePackManifest(
         _ => value.DeepClone()
     };
 
-    [GeneratedRegex(@"\$\{(?<kind>component|tool|pack|root|file)(?::(?<name>[a-z][a-z0-9-]{0,31}))?\}", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\$\{(?<kind>component|tool|pack|root|file|scratch)(?::(?<name>[a-z][a-z0-9-]{0,31}))?\}", RegexOptions.CultureInvariant)]
     private static partial Regex PlaceholderPattern();
+
+    /// <summary>The check id the project-diagnostics view uses for language-server findings; no pack check may use it.</summary>
+    internal const string ReservedCheckId = "language-server";
+
+    /// <summary>A project check's file list: one whole argument that becomes one argument per file.</summary>
+    internal const string FilesPlaceholder = "${files}";
+
+    [GeneratedRegex(@"^(?=.{1,64}$)[A-Za-z0-9.+_*-]*[A-Za-z0-9+_*-][A-Za-z0-9.+_*-]*$", RegexOptions.CultureInvariant)]
+    private static partial Regex MarkerPattern();
 
     [GeneratedRegex(@"^[a-z][a-z0-9-]{0,31}$", RegexOptions.CultureInvariant)]
     private static partial Regex IdentifierPattern();
@@ -135,7 +148,7 @@ internal sealed partial record LanguagePackManifest(
         internal LanguagePackManifest Read(JsonElement root)
         {
             var manifest = Object(root, "$", ["schema", "id", "version", "language", "summary", "files", "requires",
-                "components", "language_server", "linters", "formatter", "toolchain", "default_ignores", "notes"],
+                "components", "language_server", "linters", "formatter", "toolchain", "default_ignores", "notes", "project_checks"],
                 ["schema", "id", "version", "language", "summary", "files", "components", "language_server"]);
             if (String(manifest, "$", "schema", 64) != Schema)
                 throw new LanguagePackManifestException("$.schema", $"must be \"{Schema}\"");
@@ -173,10 +186,10 @@ internal sealed partial record LanguagePackManifest(
             var components = Array(manifest, "$", "components", 1, 8).Select((item, index) =>
                 Component(item, $"$.components[{index}]")).ToArray();
 
-            var server = Server(Property(manifest, "language_server"), "$.language_server", allowFile: false);
+            var server = Server(Property(manifest, "language_server"), "$.language_server", linter: false);
             var linters = Optional(manifest, "linters") is { } lintersElement
                 ? Array(lintersElement, "$.linters", 0, 2).Select((item, index) =>
-                    Server(item, $"$.linters[{index}]", allowFile: false)).ToArray()
+                    Server(item, $"$.linters[{index}]", linter: true)).ToArray()
                 : [];
             var serverIds = new HashSet<string>(StringComparer.Ordinal) { server.Id };
             foreach (var (linter, index) in linters.Select((linter, index) => (linter, index)))
@@ -201,8 +214,122 @@ internal sealed partial record LanguagePackManifest(
             var notes = Optional(manifest, "notes") is { } notesElement ? Scalar(notesElement, "$.notes", 2000) : "";
             if (!TextBounds.IsPersistable(notes))
                 throw new LanguagePackManifestException("$.notes", "contains invalid text");
+            var checks = Optional(manifest, "project_checks") is { } checksElement
+                ? Array(checksElement, "$.project_checks", 0, 2).Select((item, index) =>
+                    ProjectCheck(item, $"$.project_checks[{index}]", files)).ToArray()
+                : [];
+            if (checks.Select(check => check.Id).Distinct(StringComparer.Ordinal).Count() != checks.Length)
+                throw new LanguagePackManifestException("$.project_checks", "check ids must be unique");
             return new LanguagePackManifest(id, version, language, summary, files, requires, components, server,
-                linters, formatter, toolchain, ignores, notes, sha256);
+                linters, formatter, toolchain, ignores, notes, sha256)
+            {
+                ProjectChecks = checks
+            };
+        }
+
+        private LanguagePackProjectCheck ProjectCheck(JsonElement element, string path, IReadOnlyList<LanguagePackFilePattern> packFiles)
+        {
+            var check = Object(element, path, ["id", "name", "command", "args", "file_args", "environment", "output",
+                "timeout_seconds", "when_files", "scope", "files", "requires_paths", "config_files", "default_args"],
+                ["id", "name", "command", "output", "timeout_seconds", "scope"]);
+            var id = Identifier(check, path, "id");
+            // The project-diagnostics view files the language servers' own findings under this id.
+            if (id == ReservedCheckId)
+                throw new LanguagePackManifestException(path + ".id", $"\"{ReservedCheckId}\" is reserved");
+            var name = Text(check, path, "name", 64);
+            var command = Command(check, path);
+            var scope = String(check, path, "scope", 16) switch
+            {
+                "project" => LanguagePackCheckScope.Project,
+                "files" => LanguagePackCheckScope.Files,
+                _ => throw new LanguagePackManifestException(path + ".scope", "must be \"project\" or \"files\"")
+            };
+            var args = CheckArguments(check, path, "args", scope);
+            string[]? fileArgs = null;
+            if (Optional(check, "file_args") is not null)
+            {
+                if (scope != LanguagePackCheckScope.Files)
+                    throw new LanguagePackManifestException(path + ".file_args", "is valid only for a \"files\" scope check");
+                fileArgs = CheckArguments(check, path, "file_args", scope);
+            }
+            if (scope == LanguagePackCheckScope.Files && !(fileArgs ?? args).Contains(FilesPlaceholder, StringComparer.Ordinal))
+                throw new LanguagePackManifestException(path + (fileArgs is null ? ".args" : ".file_args"),
+                    "a \"files\" scope check must pass ${files} as one whole argument");
+            var environment = Environment(check, path, "environment", allowRoot: true, allowScratch: true);
+            var output = String(check, path, "output", 32);
+            if (!LanguagePackCheckOutputs.Names.Contains(output, StringComparer.Ordinal))
+                throw new LanguagePackManifestException(path + ".output",
+                    "must be one of " + string.Join(", ", LanguagePackCheckOutputs.Names));
+            var timeout = (int)Integer(check, path, "timeout_seconds", 1, 600);
+            var markers = Optional(check, "when_files") is { } markersElement
+                ? WhenFiles(markersElement, path + ".when_files")
+                : [];
+            var patterns = packFiles;
+            if (Optional(check, "files") is { } filesElement)
+            {
+                patterns = Array(filesElement, path + ".files", 1, 32).Select((item, index) =>
+                {
+                    var itemPath = $"{path}.files[{index}]";
+                    var pattern = Scalar(item, itemPath, 64);
+                    if (!FilePatternPattern().IsMatch(pattern))
+                        throw new LanguagePackManifestException(itemPath, "must be '*.ext' or an exact file name");
+                    return new LanguagePackFilePattern(pattern, "");
+                }).ToArray();
+                if (patterns.Select(pattern => pattern.Pattern).Distinct(StringComparer.Ordinal).Count() != patterns.Count)
+                    throw new LanguagePackManifestException(path + ".files", "patterns must be unique");
+            }
+            var required = Optional(check, "requires_paths") is { } requiredElement
+                ? Array(requiredElement, path + ".requires_paths", 0, 8).Select((item, index) =>
+                {
+                    var value = Scalar(item, $"{path}.requires_paths[{index}]", 256);
+                    if (!IsSafeRelativePath(value, 256))
+                        throw new LanguagePackManifestException($"{path}.requires_paths[{index}]", "must be a safe root-relative path");
+                    return value;
+                }).ToArray()
+                : [];
+            var configFiles = Optional(check, "config_files") is { } configElement
+                ? WhenFiles(configElement, path + ".config_files")
+                : [];
+            var defaults = CheckArguments(check, path, "default_args", LanguagePackCheckScope.Project);
+            if (defaults.Length > 0 != configFiles.Length > 0)
+                throw new LanguagePackManifestException(path + (configFiles.Length > 0 ? ".default_args" : ".config_files"),
+                    "config_files and default_args are declared together");
+            return new LanguagePackProjectCheck(id, name, command, args, fileArgs, environment, output, timeout, markers, scope,
+                patterns.Select(pattern => pattern.Pattern).ToArray(), required)
+            {
+                ConfigFiles = configFiles,
+                DefaultArgs = defaults
+            };
+        }
+
+        private string[] CheckArguments(Dictionary<string, JsonElement> owner, string path, string name, LanguagePackCheckScope scope) =>
+            Optional(owner, name) is { } element
+                ? Array(element, path + "." + name, 0, 64).Select((item, index) =>
+                {
+                    var itemPath = $"{path}.{name}[{index}]";
+                    var value = Scalar(item, itemPath, 1024);
+                    if (value.Contains(FilesPlaceholder, StringComparison.Ordinal)
+                        && (value != FilesPlaceholder || scope != LanguagePackCheckScope.Files))
+                        throw new LanguagePackManifestException(itemPath, "${files} must be a whole argument of a \"files\" scope check");
+                    ValidatePlaceholders(value.Replace(FilesPlaceholder, "", StringComparison.Ordinal), itemPath,
+                        allowFile: false, allowRoot: true, allowScratch: true);
+                    return value;
+                }).ToArray()
+                : [];
+
+        private static string[] WhenFiles(JsonElement element, string path)
+        {
+            var markers = Array(element, path, 1, 16).Select((item, index) =>
+            {
+                var value = Scalar(item, $"{path}[{index}]", 64);
+                if (!MarkerPattern().IsMatch(value))
+                    throw new LanguagePackManifestException($"{path}[{index}]",
+                        "must be a file name at the root, optionally with '*' wildcards");
+                return value;
+            }).ToArray();
+            if (markers.Distinct(StringComparer.Ordinal).Count() != markers.Length)
+                throw new LanguagePackManifestException(path, "markers must be unique");
+            return markers;
         }
 
         private LanguagePackComponent Component(JsonElement element, string path)
@@ -250,19 +377,28 @@ internal sealed partial record LanguagePackManifest(
                 new LanguagePackArtifact(url, bytes, digest, archive, strip, unpacked, entries), executables);
         }
 
-        private LanguagePackServer Server(JsonElement element, string path, bool allowFile)
+        private LanguagePackServer Server(JsonElement element, string path, bool linter)
         {
-            var server = Object(element, path, ["id", "command", "args", "environment", "initialization_options", "settings",
-                "memory_limit_mib", "startup_timeout_seconds"], ["id", "command", "memory_limit_mib", "startup_timeout_seconds"]);
+            string[] allowed = ["id", "command", "args", "environment", "initialization_options", "settings",
+                "memory_limit_mib", "startup_timeout_seconds", linter ? "when_files" : "idle_timeout_minutes"];
+            var server = Object(element, path, allowed, ["id", "command", "memory_limit_mib", "startup_timeout_seconds"]);
             var id = Identifier(server, path, "id");
             var command = Command(server, path);
-            var args = Arguments(server, path, allowFile, allowRoot: true);
+            var args = Arguments(server, path, allowFile: false, allowRoot: true);
             var environment = Environment(server, path, "environment");
             var initialization = JsonObjectValue(server, path, "initialization_options");
             var settings = JsonObjectValue(server, path, "settings");
             var memory = (int)Integer(server, path, "memory_limit_mib", 64, 4096);
             var startup = (int)Integer(server, path, "startup_timeout_seconds", 1, 120);
-            return new LanguagePackServer(id, command, args, environment, initialization, settings, memory, startup);
+            var markers = Optional(server, "when_files") is { } markersElement ? WhenFiles(markersElement, path + ".when_files") : [];
+            int? idle = Optional(server, "idle_timeout_minutes") is not null
+                ? (int)Integer(server, path, "idle_timeout_minutes", 1, 240)
+                : null;
+            return new LanguagePackServer(id, command, args, environment, initialization, settings, memory, startup)
+            {
+                WhenFiles = markers,
+                IdleTimeoutMinutes = idle
+            };
         }
 
         private LanguagePackFormatter Formatter(JsonElement element, string path)
@@ -333,7 +469,7 @@ internal sealed partial record LanguagePackManifest(
                 : [];
 
         private Dictionary<string, string> Environment(Dictionary<string, JsonElement> owner, string path, string name,
-            bool allowRoot = true)
+            bool allowRoot = true, bool allowScratch = false)
         {
             var result = new Dictionary<string, string>(StringComparer.Ordinal);
             if (Optional(owner, name) is not { } element) return result;
@@ -349,7 +485,7 @@ internal sealed partial record LanguagePackManifest(
                 if (result.ContainsKey(variable))
                     throw new LanguagePackManifestException(itemPath + "." + variable, "is declared twice");
                 var value = Scalar(property.Value, itemPath + "." + variable, 1024);
-                ValidatePlaceholders(value, itemPath + "." + variable, allowFile: false, allowRoot);
+                ValidatePlaceholders(value, itemPath + "." + variable, allowFile: false, allowRoot, allowScratch);
                 result[variable] = value;
             }
             if (result.Count > 32) throw new LanguagePackManifestException(itemPath, "declares more than 32 variables");
@@ -386,7 +522,7 @@ internal sealed partial record LanguagePackManifest(
             }
         }
 
-        private void ValidatePlaceholders(string value, string path, bool allowFile, bool allowRoot)
+        private void ValidatePlaceholders(string value, string path, bool allowFile, bool allowRoot, bool allowScratch = false)
         {
             var matches = PlaceholderPattern().Matches(value);
             var remainder = PlaceholderPattern().Replace(value, "");
@@ -403,6 +539,7 @@ internal sealed partial record LanguagePackManifest(
                     "pack" => name is null,
                     "root" => name is null && allowRoot,
                     "file" => name is null && allowFile,
+                    "scratch" => name is null && allowScratch,
                     _ => false
                 };
                 if (!valid)
@@ -554,10 +691,43 @@ internal sealed record LanguagePackComponent(
     string Id, string Name, string Version, string Licence, string LicenceUrl,
     LanguagePackArtifact Artifact, IReadOnlyList<string> Executables);
 
-/// <summary>A language server or a diagnostics-only linter speaking LSP over stdio.</summary>
+/// <summary>
+/// A language server or a diagnostics-only linter speaking LSP over stdio. A linter with
+/// <see cref="WhenFiles"/> starts only in roots holding one of those marker files; the language
+/// server's <see cref="IdleTimeoutMinutes"/> (null: the runtime default) is the session's idle grace.
+/// </summary>
 internal sealed record LanguagePackServer(
     string Id, string Command, IReadOnlyList<string> Args, IReadOnlyDictionary<string, string> Environment,
-    JsonObject? InitializationOptions, JsonObject? Settings, int MemoryLimitMiB, int StartupTimeoutSeconds);
+    JsonObject? InitializationOptions, JsonObject? Settings, int MemoryLimitMiB, int StartupTimeoutSeconds)
+{
+    internal IReadOnlyList<string> WhenFiles { get; init; } = [];
+    internal int? IdleTimeoutMinutes { get; init; }
+}
+
+internal enum LanguagePackCheckScope { Project, Files }
+
+/// <summary>
+/// An on-demand, project-wide check (docs/language-packs.md#project-checks). <c>project</c> checks
+/// always analyse the whole root; <c>files</c> checks accept a file list (<c>${files}</c>): every
+/// matching file of the root for a full run (<see cref="Args"/>), or the changed files for a scoped
+/// run (<see cref="FileArgs"/>, default <see cref="Args"/>). <see cref="Output"/> names the parser
+/// (<see cref="LanguagePackCheckOutputs"/>). <see cref="WhenFiles"/> are root marker names, any of
+/// which must exist; <see cref="RequiresPaths"/> must all exist (for example the project's own
+/// installed linter). <see cref="DefaultArgs"/> follow the command only when none of
+/// <see cref="ConfigFiles"/> exists at the root: the pack's defaults for projects without their
+/// own configuration, never added to a project's configuration.
+/// </summary>
+internal sealed record LanguagePackProjectCheck(
+    string Id, string Name, string Command, IReadOnlyList<string> Args, IReadOnlyList<string>? FileArgs,
+    IReadOnlyDictionary<string, string> Environment, string Output, int TimeoutSeconds, IReadOnlyList<string> WhenFiles,
+    LanguagePackCheckScope Scope, IReadOnlyList<string> FilePatterns, IReadOnlyList<string> RequiresPaths)
+{
+    internal IReadOnlyList<string> ConfigFiles { get; init; } = [];
+    internal IReadOnlyList<string> DefaultArgs { get; init; } = [];
+
+    internal bool MatchesFile(string fileName) =>
+        FilePatterns.Any(pattern => new LanguagePackFilePattern(pattern, "").Matches(fileName));
+}
 
 internal enum LanguagePackFormatterMode { Stdin, InPlace }
 

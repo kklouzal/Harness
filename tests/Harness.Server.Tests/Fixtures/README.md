@@ -23,3 +23,22 @@ The pinned Hugging Face tree identifies its Git blob as
 `4741bf6e4132ba23a5537f9d6e74e9a6d613d7cd`; the fixture matches that blob.
 This is immutable test input for the exact model-profile identity, not a runtime
 template override. Preserve its bytes, including whitespace, when copying it.
+
+## Project-check outputs
+
+`project-checks/` holds unmodified output of the real tools, captured on 2026-10-28 from
+synthetic fixtures seeded with known problems (no project or private data), for the parser
+tests (`LanguagePackCheckOutputsTests`). Paths are the fixture roots used at capture time:
+
+| File | Tool and command (working directory) |
+|---|---|
+| `clang-tidy.txt` | clang-tidy 23.1.4 (PyPI wheel) `-p . --quiet --checks=<the c-cpp pack defaults> ./main.c` (`/tmp/pcfx/c`) |
+| `cargo.jsonl`, `cargo-error.jsonl` | cargo/clippy 1.97.1 `clippy --message-format=json --all-targets --offline` (`/tmp/pcfx/rs`; the error run with a type error added) |
+| `go-vet.stdout`, `go-vet.stderr` | go 1.27.3 (exec image) `go vet -json ./...`, standard output and standard error (`/src`) |
+| `staticcheck.jsonl` | staticcheck 2026.2.2 `-f json ./...` (`/src`) |
+| `ruff.json` | ruff 0.17.3 `check --output-format json --no-cache .` (`/tmp/pcfx/py`) |
+| `eslint.json`, `eslint-fatal.json` | eslint 10.13.0 `-f json .` and `-f json src/broken.js src/main.js` with a syntax error (`/tmp/pcfx/eslint`) |
+| `shellcheck.json` | ShellCheck 0.11.0 `-f json1 ./run.sh` (`/tmp/pcfx/sh`) |
+| `tsc.txt` | TypeScript 7.0.2 native `tsc -p . --noEmit --pretty false` (`/tmp/pcfx/ts`) |
+
+`fake-check.mjs` is the deterministic project-check fixture of the runtime tests.

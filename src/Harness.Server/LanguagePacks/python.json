@@ -1,9 +1,9 @@
 {
   "schema": "harness.language-pack/1",
   "id": "python",
-  "version": "2026.10.27",
+  "version": "2026.10.28",
   "language": "Python",
-  "summary": "Pyright type checking and navigation, Ruff lint and format.",
+  "summary": "Pyright type checking and navigation, Ruff lint, format and project check.",
   "files": [
     { "pattern": "*.py", "language_id": "python" },
     { "pattern": "*.pyi", "language_id": "python" }
@@ -74,5 +74,17 @@
     "environment": { "UV_LINK_MODE": "hardlink", "PIP_DISABLE_PIP_VERSION_CHECK": "1" }
   },
   "default_ignores": [".venv/", "__pycache__/", "*.pyc", ".ruff_cache/", ".pytest_cache/"],
-  "notes": "Pyright uses the python3 found on PATH; create a project virtual environment (python3 -m venv .venv) and point pyrightconfig.json or [tool.pyright] venvPath/venv at it so installed packages resolve. Ruff (on PATH) lints with its default rules and formats; it follows pyproject.toml/ruff.toml. Installers use hard links where the cache allows."
+  "notes": "Pyright uses the python3 found on PATH; create a project virtual environment (python3 -m venv .venv) and point pyrightconfig.json or [tool.pyright] venvPath/venv at it so installed packages resolve. Ruff (on PATH) lints with its default rules and formats; it follows pyproject.toml/ruff.toml. Installers use hard links where the cache allows.",
+  "project_checks": [
+    {
+      "id": "ruff",
+      "name": "ruff check",
+      "command": "${component:ruff}/ruff",
+      "args": ["check", "--output-format", "json", "--cache-dir", "${scratch}/ruff-cache", "."],
+      "file_args": ["check", "--output-format", "json", "--cache-dir", "${scratch}/ruff-cache", "--force-exclude", "${files}"],
+      "output": "ruff-json",
+      "timeout_seconds": 120,
+      "scope": "files"
+    }
+  ]
 }

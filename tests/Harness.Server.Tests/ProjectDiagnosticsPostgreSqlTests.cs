@@ -21,11 +21,11 @@ public sealed class ProjectDiagnosticsPostgreSqlTests
     {
         internal int Calls;
 
-        public Task<ProjectCheckRunReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds, IReadOnlyList<string>? changedPaths,
+        public Task<ProjectCheckReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds, IReadOnlyList<string>? changedPaths,
             CancellationToken cancellationToken)
         {
             Interlocked.Increment(ref Calls);
-            return Task.FromResult(new ProjectCheckRunReply([new("rust", "clippy", "ok", 12, 2, false, new(1, 1, 0, 0),
+            return Task.FromResult(new ProjectCheckReply([new("rust", "clippy", "ok", 12, 2, false, new(1, 1, 0, 0),
                 [new("src/lib.rs", 4, 2, "warning", "needless borrow", "clippy", "needless_borrow"),
                  new("src/main.rs", 1, 1, "error", "expected `;`", "rustc", null)])]));
         }

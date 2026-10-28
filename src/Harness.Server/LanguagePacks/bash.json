@@ -1,0 +1,77 @@
+{
+  "schema": "harness.language-pack/1",
+  "id": "bash",
+  "version": "2026.10.28",
+  "language": "Bash",
+  "summary": "bash-language-server 5.8.1 navigation with ShellCheck 0.11.0 diagnostics; ShellCheck project check.",
+  "files": [
+    { "pattern": "*.sh", "language_id": "shellscript" },
+    { "pattern": "*.bash", "language_id": "shellscript" }
+  ],
+  "requires": [{ "name": "node", "path": "/usr/local/bin/node" }],
+  "components": [
+    {
+      "id": "bash-ide",
+      "name": "bash-language-server (bash-ide-vscode VSIX)",
+      "version": "1.43.2",
+      "licence": "MIT",
+      "licence_url": "https://github.com/bash-lsp/bash-language-server/blob/main/LICENSE",
+      "artifact": {
+        "url": "https://open-vsx.org/api/mads-hartmann/bash-ide-vscode/1.43.2/file/mads-hartmann.bash-ide-vscode-1.43.2.vsix",
+        "bytes": 5334250,
+        "sha256": "2eb16563ed946b801a45d3d298f0ca35a268d39656ea18f33062ff9d65fc04c2",
+        "archive": "zip",
+        "max_unpacked_bytes": 40000000,
+        "max_entries": 3000
+      }
+    },
+    {
+      "id": "shellcheck",
+      "name": "ShellCheck",
+      "version": "0.11.0",
+      "licence": "GPL-3.0-or-later",
+      "licence_url": "https://github.com/koalaman/shellcheck/blob/master/LICENSE",
+      "artifact": {
+        "url": "https://github.com/koalaman/shellcheck/releases/download/v0.11.0/shellcheck-v0.11.0.linux.x86_64.tar.gz",
+        "bytes": 3773312,
+        "sha256": "b7af85e41cc99489dcc21d66c6d5f3685138f06d34651e6d34b42ec6d54fe6f6",
+        "archive": "tar.gz",
+        "strip_prefix": "shellcheck-v0.11.0/",
+        "max_unpacked_bytes": 24000000,
+        "max_entries": 8
+      },
+      "executables": ["shellcheck"]
+    }
+  ],
+  "language_server": {
+    "id": "bash-language-server",
+    "command": "${tool:node}",
+    "args": ["${component:bash-ide}/extension/node_modules/bash-language-server/out/cli.js", "start"],
+    "settings": {
+      "bashIde": {
+        "shellcheckPath": "${component:shellcheck}/shellcheck",
+        "shellcheckArguments": "",
+        "backgroundAnalysisMaxFiles": 200,
+        "enableSourceErrorDiagnostics": false,
+        "explainshellEndpoint": "",
+        "shfmt": { "path": "" }
+      }
+    },
+    "environment": { "NODE_OPTIONS": "--max-old-space-size=256" },
+    "memory_limit_mib": 256,
+    "startup_timeout_seconds": 20
+  },
+  "toolchain": { "path": ["${component:shellcheck}"] },
+  "notes": "bash-language-server reports ShellCheck findings for open scripts and navigates functions and variables, including sourced files. ShellCheck is on PATH and follows .shellcheckrc. The ShellCheck project check analyses every *.sh and *.bash file (or the changed ones). No formatter is shipped.",
+  "project_checks": [
+    {
+      "id": "shellcheck",
+      "name": "shellcheck",
+      "command": "${component:shellcheck}/shellcheck",
+      "args": ["-f", "json1", "-x", "${files}"],
+      "output": "shellcheck-json1",
+      "timeout_seconds": 120,
+      "scope": "files"
+    }
+  ]
+}

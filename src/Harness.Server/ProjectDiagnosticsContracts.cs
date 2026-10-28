@@ -5,46 +5,16 @@ using System.Text.RegularExpressions;
 // §A2/§A3), validated at this boundary before anything is cached.
 
 /// <summary>
-/// The pack project checks of one execution root (ledger §A3, <c>LanguagePackProjectChecks.RunAsync</c>).
-/// <paramref name="changedPaths"/> is the optional, additive scoping hint: root-relative paths changed
-/// since the last analysis; null asks for a whole-root run. A runner that cannot scope a check runs it
-/// on the whole root and says so through <see cref="ProjectCheckResult.CheckedPaths"/> (null).
+/// The pack project checks of one execution root (ledger §A3; <see cref="LanguagePackProjectChecks"/>).
+/// <paramref name="changedPaths"/> is the optional scoping hint: root-relative paths changed since the
+/// last analysis; null asks for a whole-root run. A check that cannot scope runs on the whole root and
+/// says so through <see cref="ProjectCheckResult.ScopedPaths"/> (null). A result with an empty
+/// <c>Check</c> reports a whole pack that could not run (unavailable runtime or pack).
 /// </summary>
 internal interface IProjectCheckRunner
 {
-    Task<ProjectCheckRunReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds, IReadOnlyList<string>? changedPaths,
+    Task<ProjectCheckReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds, IReadOnlyList<string>? changedPaths,
         CancellationToken cancellationToken);
-}
-
-/// <summary>Ledger §A2 reply: one entry per (pack, check) the runner considered.</summary>
-internal sealed record ProjectCheckRunReply(IReadOnlyList<ProjectCheckResult> Packs);
-
-/// <summary>
-/// One check's outcome (§A2). <c>Status</c> is ok, timeout, failed, unavailable or skipped; only ok
-/// carries results that replace the cache. <c>CheckedPaths</c> (additive) lists the files a scoped run
-/// re-checked; null means the whole root. <c>Message</c> (additive) explains a non-ok status.
-/// </summary>
-internal sealed record ProjectCheckResult(string Pack, string Check, string Status, long DurationMs, int? AnalyzedFiles,
-    bool Truncated, ProjectCheckTotals Totals, IReadOnlyList<ProjectCheckItem> Items, IReadOnlyList<string>? CheckedPaths = null,
-    string? Message = null);
-
-/// <summary>Problem counts of the whole check output, including items beyond the item bound.</summary>
-internal sealed record ProjectCheckTotals(int Error, int Warning, int Info, int Hint);
-
-/// <summary>One problem; <c>Path</c> is root-relative, <c>Line</c>/<c>Column</c> 1-based (0: no position).</summary>
-internal sealed record ProjectCheckItem(string Path, int Line, int Column, string Severity, string Message, string? Source, string? Code);
-
-/// <summary>
-/// INTEGRATION POINT (ledger §B "Wiring"): the runner registered until the packs workstream's
-/// <c>LanguagePackProjectChecks</c> exists on this branch. It reports no project checks, so analyses
-/// hold only the diagnostics the running language servers already know. The integrator replaces the
-/// one registration in Program.cs with an adapter over <c>LanguagePackProjectChecks.RunAsync</c>.
-/// </summary>
-internal sealed class NoProjectCheckRunner : IProjectCheckRunner
-{
-    public Task<ProjectCheckRunReply> RunAsync(ExecRootDescriptor root, IReadOnlyList<string>? packIds,
-        IReadOnlyList<string>? changedPaths, CancellationToken cancellationToken) =>
-        Task.FromResult(new ProjectCheckRunReply([]));
 }
 
 /// <summary>Shared vocabulary and bounds of the project-diagnostics cache.</summary>
@@ -152,7 +122,7 @@ internal static class ProjectCheckReplies
             return Failed("totals count fewer problems than the items");
         var truncated = result.Truncated || counted.Sum() < totals.Error + totals.Warning + totals.Info + totals.Hint;
         IReadOnlyList<string>? replace = null;
-        if (result.CheckedPaths is { } checkedPaths)
+        if (result.ScopedPaths is { } checkedPaths)
         {
             if (checkedPaths.Any(path => !ProjectDiagnostics.IsRootRelativePath(path))) return Failed("a checked path is not a safe root-relative path");
             // A scoped run re-analysed the files it was given and every file it reports on.

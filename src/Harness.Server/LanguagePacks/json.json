@@ -1,0 +1,69 @@
+{
+  "schema": "harness.language-pack/1",
+  "id": "json",
+  "version": "2026.10.28",
+  "language": "JSON",
+  "summary": "VS Code JSON language server 1.95.3 syntax and local-schema diagnostics, offline; Prettier formatting.",
+  "files": [
+    { "pattern": "tsconfig.json", "language_id": "jsonc" },
+    { "pattern": "jsconfig.json", "language_id": "jsonc" },
+    { "pattern": "devcontainer.json", "language_id": "jsonc" },
+    { "pattern": "*.jsonc", "language_id": "jsonc" },
+    { "pattern": "*.json", "language_id": "json" }
+  ],
+  "requires": [{ "name": "node", "path": "/usr/local/bin/node" }],
+  "components": [
+    {
+      "id": "json-language-features",
+      "name": "VS Code JSON language features (VSIX)",
+      "version": "1.95.3",
+      "licence": "MIT",
+      "licence_url": "https://github.com/microsoft/vscode/blob/main/LICENSE.txt",
+      "artifact": {
+        "url": "https://open-vsx.org/api/vscode/json-language-features/1.95.3/file/vscode.json-language-features-1.95.3.vsix",
+        "bytes": 1870826,
+        "sha256": "8436d6ffe294bfb93d517ca37c4913a40bb0e035883c7b6aed9daaf1a32f6b80",
+        "archive": "zip",
+        "max_unpacked_bytes": 16000000,
+        "max_entries": 64
+      }
+    },
+    {
+      "id": "prettier",
+      "name": "Prettier",
+      "version": "3.9.10",
+      "licence": "MIT",
+      "licence_url": "https://github.com/prettier/prettier/blob/main/LICENSE",
+      "artifact": {
+        "url": "https://registry.npmjs.org/prettier/-/prettier-3.9.10.tgz",
+        "bytes": 2801570,
+        "sha256": "9dc72045591793dff972432fb78722f7ab91aaa90a7fa8c1261ede55969246b7",
+        "archive": "tar.gz",
+        "strip_prefix": "package/",
+        "max_unpacked_bytes": 32000000,
+        "max_entries": 200
+      }
+    }
+  ],
+  "language_server": {
+    "id": "vscode-json-language-server",
+    "command": "${tool:node}",
+    "args": ["${component:json-language-features}/extension/server/dist/node/jsonServerMain.js", "--stdio"],
+    "initialization_options": { "provideFormatter": false, "handledSchemaProtocols": ["file"] },
+    "settings": {
+      "json": { "validate": { "enable": true }, "schemas": [], "format": { "enable": false } },
+      "http": { "proxy": "http://127.0.0.1:9", "proxyStrictSSL": true }
+    },
+    "environment": { "NODE_OPTIONS": "--max-old-space-size=256" },
+    "memory_limit_mib": 256,
+    "startup_timeout_seconds": 20
+  },
+  "formatter": {
+    "id": "prettier",
+    "command": "${tool:node}",
+    "args": ["${component:prettier}/bin/prettier.cjs", "--stdin-filepath", "${file}"],
+    "mode": "stdin",
+    "timeout_seconds": 15
+  },
+  "notes": "The JSON language server reports syntax errors (comments are allowed in *.jsonc, tsconfig.json, jsconfig.json and devcontainer.json) and validates against a schema named by a local $schema path; remote schemas are never downloaded. Prettier formats and follows .prettierrc."
+}

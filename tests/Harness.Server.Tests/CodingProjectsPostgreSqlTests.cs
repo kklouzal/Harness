@@ -282,9 +282,17 @@ public sealed class CodingProjectsPostgreSqlTests
         var maintenance = harness.Factory.Services.GetRequiredService<CodingMaintenance>();
         var projectRoot = ExecRootDescriptor.Project(agent, project);
         var now = harness.Clock.GetUtcNow().UtcDateTime;
+        // The worktree's project-check scratch goes with it; another worktree's stays.
+        var checkCaches = Path.Combine(harness.Service.ProjectPath(project), ExecutionRootLayout.CachesDirectory, LanguageProjectCheckRunner.CacheDirectory);
+        var otherCache = Path.Combine(checkCaches, Guid.NewGuid().ToString("D"), "rust.clippy");
+        Directory.CreateDirectory(Path.Combine(checkCaches, conversation.ToString("D"), "rust.clippy", "target"));
+        await File.WriteAllTextAsync(Path.Combine(checkCaches, conversation.ToString("D"), "rust.clippy.used"), "", Token);
+        Directory.CreateDirectory(otherCache);
         Assert.Equal(1, await maintenance.ReconcileAsync(project, projectRoot, now, Token));
         Assert.Null(await harness.Store.FindCodingConversationAsync(conversation, Token));
         Assert.False(Directory.Exists(worktree.ServerPath));
+        Assert.False(Directory.Exists(Path.Combine(checkCaches, conversation.ToString("D"))));
+        Assert.True(Directory.Exists(otherCache));
         var archived = await harness.Service.Engine.ResolveAsync(projectRoot, GitEngine.ArchiveRef(conversation), Token);
         Assert.Equal(branch.BaseCommit, archived);
         Assert.Null(await harness.Service.Engine.ResolveAsync(projectRoot, $"refs/heads/{branch.BranchName}", Token));

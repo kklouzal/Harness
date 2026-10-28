@@ -1,0 +1,2 @@
+# example.com/fixture/util
+vet: util/util.go:4:9: undefined: undefinedValue

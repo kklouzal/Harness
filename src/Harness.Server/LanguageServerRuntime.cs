@@ -7,14 +7,28 @@ using System.Text.Json.Nodes;
 /// <summary>
 /// Execution-sidecar language-server limits. The sidecar has 2 CPU / 3 GiB shared with commands,
 /// PTYs and browsers, so the defaults are conservative: three concurrent (root, pack) sessions,
-/// 1.5 GiB of language-server resident memory in total, ten minutes idle before a session stops.
-/// Each server's own soft limit comes from its manifest (<c>memory_limit_mib</c>).
+/// 1.5 GiB of language-server resident memory in total. A session stays warm for its pack's idle
+/// grace (<c>idle_timeout_minutes</c>, else <see cref="IdleTimeout"/>) so a conversation does not pay
+/// cold starts and re-indexing between turns; memory needs win over warmth: admission evicts the
+/// least recently used idle session, and housekeeping stops idle sessions while the sidecar's
+/// cgroup is above <see cref="MemoryPressureRatio"/> of its limit. Each server's own soft limit
+/// comes from its manifest (<c>memory_limit_mib</c>). Project checks run one at a time within
+/// the <c>ProjectCheck</c> bounds (docs/language-packs.md#project-checks).
 /// </summary>
 internal sealed record LanguageRuntimeOptions
 {
     internal int MaximumSessions { get; init; } = 3;
     internal long MemoryBudgetBytes { get; init; } = 1536L << 20;
-    internal TimeSpan IdleTimeout { get; init; } = TimeSpan.FromMinutes(10);
+    internal TimeSpan IdleTimeout { get; init; } = TimeSpan.FromMinutes(60);
+    internal string CgroupDirectory { get; init; } = "/sys/fs/cgroup";
+    internal double MemoryPressureRatio { get; init; } = 0.8;
+    internal int MaximumProjectCheckItems { get; init; } = 2_000;
+    internal int MaximumProjectCheckOutputBytes { get; init; } = 4 << 20;
+    internal int MaximumProjectCheckFiles { get; init; } = 5_000;
+    internal long MaximumProjectCheckResidentBytes { get; init; } = 1536L << 20;
+    internal long MaximumProjectCheckCacheBytes { get; init; } = 2L << 30;
+    internal long MaximumProjectCacheBytes { get; init; } = 6L << 30;
+    internal TimeSpan ProjectCheckCacheAge { get; init; } = TimeSpan.FromDays(14);
     internal TimeSpan HousekeepingInterval { get; init; } = TimeSpan.FromSeconds(15);
     internal int MaximumOpenDocuments { get; init; } = 64;
     internal int MaximumDocumentBytes { get; init; } = 1 << 20;
@@ -91,6 +105,8 @@ internal sealed class LanguageServerManager : IAsyncDisposable
 
     internal LanguageRuntimeOptions Options => _options;
 
+    internal ILogger? Logger => _logger;
+
     /// <summary>Resolves a published pack by id and exact version; a changed index is reported, not followed.</summary>
     internal InstalledLanguagePack ResolvePack(string id, string version)
     {
@@ -154,9 +170,10 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         if (directory)
         {
             // Listing analysed files never starts (or evicts for) a server: a new one has analysed nothing.
+            // A listing is a use: it keeps the session's analysis warm, but never starts a server.
             var known = _sessions.TryGetValue(SessionKey(root, pack), out var running)
                         && running.Pack.Manifest.Sha256 == pack.Manifest.Sha256
-                ? running.KnownDiagnostics(path)
+                ? running.Touch().KnownDiagnostics(path)
                 : [];
             return new LanguageDiagnosticsResult(LanguageStatus.Ok, null, known, known.Count);
         }
@@ -270,14 +287,21 @@ internal sealed class LanguageServerManager : IAsyncDisposable
         {
             if (_stopping.IsCancellationRequested)
                 throw new LanguageOperationException(LanguageStatus.Unavailable, "The execution runtime is stopping.");
+            var linters = pack.Manifest.Linters.Any(linter => linter.WhenFiles.Count > 0)
+                ? LanguageSession.ApplicableLinters(root, pack)
+                : pack.Manifest.Linters;
             if (_sessions.TryGetValue(key, out var existing)
-                && existing.Pack.Manifest.Sha256 == pack.Manifest.Sha256 && existing.Root.Directory == root.Directory)
+                && existing.Pack.Manifest.Sha256 == pack.Manifest.Sha256 && existing.Root.Directory == root.Directory
+                && existing.Linters.Select(linter => linter.Id).SequenceEqual(linters.Select(linter => linter.Id)))
             {
                 existing.Acquire();
                 existing.EnsureRunning();
                 return existing;
             }
-            if (existing is not null && _sessions.TryRemove(key, out _)) retired.Add((existing, "its language pack changed"));
+            if (existing is not null && _sessions.TryRemove(key, out _))
+                retired.Add((existing, existing.Pack.Manifest.Sha256 == pack.Manifest.Sha256 && existing.Root.Directory == root.Directory
+                    ? "a linter's configuration file appeared or was removed"
+                    : "its language pack changed"));
             MakeRoom(pack, retired);
             session = new LanguageSession(key, root, pack, _options, _time, _logger);
             _sessions[key] = session;
@@ -380,7 +404,7 @@ internal sealed class LanguageServerManager : IAsyncDisposable
             string? reason = null;
             if (index is not null && !index.Any(entry => entry.Id == session.Pack.Id && entry.ManifestSha256 == session.Pack.Manifest.Sha256))
                 reason = "its language pack is no longer published";
-            else if (!session.InUse && now - session.LastUsed >= _options.IdleTimeout)
+            else if (!session.InUse && now - session.LastUsed >= IdleGrace(session.Pack))
                 reason = "it was idle";
             else if (session.MeasureMemory() is { } exceeded)
             {
@@ -399,6 +423,52 @@ internal sealed class LanguageServerManager : IAsyncDisposable
                 _admission.Release();
             }
             await session.StopAsync(reason);
+        }
+        await RelieveMemoryPressureAsync();
+    }
+
+    /// <summary>A session's idle grace: its language server's <c>idle_timeout_minutes</c>, else the runtime default.</summary>
+    internal TimeSpan IdleGrace(InstalledLanguagePack pack) =>
+        pack.Manifest.LanguageServer.IdleTimeoutMinutes is { } minutes ? TimeSpan.FromMinutes(minutes) : _options.IdleTimeout;
+
+    /// <summary>
+    /// The sidecar cgroup's memory use as a fraction of its limit (cgroup v2 <c>memory.current</c> /
+    /// <c>memory.max</c>); null without a readable, finite limit.
+    /// </summary>
+    internal double? MemoryPressure()
+    {
+        try
+        {
+            var limit = File.ReadAllText(Path.Combine(_options.CgroupDirectory, "memory.max")).Trim();
+            if (limit == "max" || !long.TryParse(limit, out var maximum) || maximum <= 0) return null;
+            if (!long.TryParse(File.ReadAllText(Path.Combine(_options.CgroupDirectory, "memory.current")).Trim(), out var current))
+                return null;
+            return (double)current / maximum;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
+    }
+
+    // Warm idle sessions yield to commands: under cgroup memory pressure the least recently used
+    // idle sessions stop, one per pass at most per 0.05 of excess, until the pressure is gone.
+    private async Task RelieveMemoryPressureAsync()
+    {
+        if (MemoryPressure() is not { } pressure || pressure < _options.MemoryPressureRatio) return;
+        var victims = (int)Math.Ceiling((pressure - _options.MemoryPressureRatio) / 0.05);
+        foreach (var session in _sessions.Values.Where(session => !session.InUse).OrderBy(session => session.LastUsed).Take(Math.Max(1, victims)).ToArray())
+        {
+            await _admission.WaitAsync();
+            try
+            {
+                if (session.InUse) continue;
+                _sessions.TryRemove(new KeyValuePair<string, LanguageSession>(session.Key, session));
+            }
+            finally
+            {
+                _admission.Release();
+            }
+            _logger?.LogInformation("Stopping idle language server session {Session} under sidecar memory pressure ({Pressure:P0})",
+                session.Key, pressure);
+            await session.StopAsync("the execution sidecar needed its memory");
         }
     }
 
@@ -440,8 +510,9 @@ internal sealed record LanguageSessionStatus(
 /// <summary>Starting confined pack processes (language servers, linters, formatters) and observing their resources.</summary>
 internal static class LanguageProcess
 {
+    /// <param name="overrides">Already expanded variables applied last (project checks: their scratch HOME and offline settings).</param>
     internal static Process Start(LanguageRoot root, InstalledLanguagePack pack, IReadOnlyList<string> argv,
-        IReadOnlyDictionary<string, string> environment, bool useTrustedLauncher)
+        IReadOnlyDictionary<string, string> environment, bool useTrustedLauncher, IReadOnlyDictionary<string, string>? overrides = null)
     {
         var command = "exec " + string.Join(' ', argv.Select(Quote));
         var startInfo = ExecSandbox.BuildStartInfo(root.Directory, command, useTrustedLauncher, policy: root.Policy);
@@ -461,6 +532,8 @@ internal static class LanguageProcess
             startInfo.Environment[name] = pack.Manifest.Expand(value, pack.Directory);
         foreach (var (name, value) in environment)
             startInfo.Environment[name] = pack.Manifest.Expand(value, pack.Directory, root.Directory);
+        foreach (var (name, value) in overrides ?? new Dictionary<string, string>())
+            startInfo.Environment[name] = value;
         var process = new Process { StartInfo = startInfo, EnableRaisingEvents = true };
         if (!process.Start()) throw new LanguageOperationException(LanguageStatus.Failed, "The language-pack process could not be started.");
         return process;

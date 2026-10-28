@@ -91,7 +91,7 @@ internal static class LanguagePackTestKit
         var server = Path.Combine(directory, "components", "server");
         Directory.CreateDirectory(server);
         File.WriteAllBytes(Path.Combine(directory, "manifest.json"), bytes);
-        foreach (var script in new[] { "fake-lsp-server.mjs", "fake-formatter.mjs" })
+        foreach (var script in new[] { "fake-lsp-server.mjs", "fake-formatter.mjs", "fake-check.mjs" })
             File.Copy(Path.Combine(AppContext.BaseDirectory, "Fixtures", script), Path.Combine(server, script), overwrite: true);
         files.ReplaceIndex(files.ReadIndex().Where(existing => existing.Id != parsed.Id).Append(entry));
         return files.ReadInstalled(entry);
@@ -111,10 +111,15 @@ internal sealed class LanguageRuntimeFixture : IAsyncDisposable
         AgentId = Guid.NewGuid();
         Workspace = Workspaces.EnsureAgentWorkspace(AgentId);
         ToolsRoot = toolsInsideWorkspace ? Path.Combine(Workspace, ".pack-tools") : Path.Combine(Directory.FullName, "tools");
-        Manager = new LanguageServerManager((options ?? new LanguageRuntimeOptions()) with
+        // Tests see no cgroup memory pressure unless they provide a cgroup directory.
+        var configured = options ?? new LanguageRuntimeOptions();
+        Manager = new LanguageServerManager(configured with
         {
             UseTrustedLauncher = false,
-            ToolsRoot = ToolsRoot
+            ToolsRoot = ToolsRoot,
+            CgroupDirectory = configured.CgroupDirectory == new LanguageRuntimeOptions().CgroupDirectory
+                ? Path.Combine(Directory.FullName, "no-cgroup")
+                : configured.CgroupDirectory
         }, time);
         Root = new LanguageRoot($"agent:{AgentId:D}", Workspace);
     }
