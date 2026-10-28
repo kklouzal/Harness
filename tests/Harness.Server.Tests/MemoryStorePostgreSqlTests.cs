@@ -532,6 +532,28 @@ public sealed partial class MemoryStorePostgreSqlTests
         Assert.Equal(MemoryStore.IndexRetryResult.Conflict, await store.RetryQuarantinedAsync(fixture.OwnerA, fixture.AgentA, [source]));
     }
 
+    // A rewound message is never recalled, so the index worker settles its job without embedding it
+    // and the pending count reported to a run does not count it.
+    [PostgreSqlFact]
+    public async Task HiddenMessagesAreNeitherEmbeddedNorCountedPending()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+        var store = fixture.Store(handler);
+        var visible = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "visible pending");
+        var hidden = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "rewound pending");
+        await fixture.HideMessageAsync(hidden);
+        Assert.True(await fixture.JobExistsAsync(hidden));
+        Assert.Equal(1, await store.CountPendingIndexMessagesAsync(fixture.OwnerA, fixture.AgentA, Guid.Empty, CancellationToken.None));
+
+        await fixture.PrioritizeJobsAsync(hidden);
+        Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+        Assert.Equal(0, handler.CallCount);
+        Assert.False(await fixture.JobExistsAsync(hidden));
+        Assert.False(await fixture.MemoryExistsAsync(hidden));
+        Assert.True(await fixture.JobExistsAsync(visible));
+    }
+
     [PostgreSqlFact]
     public async Task TransientFailuresStopAtEightAndSourceChangesResetQuarantine()
     {
@@ -923,6 +945,10 @@ public sealed partial class MemoryStorePostgreSqlTests
                 command.Parameters.AddWithValue("content", content);
                 command.Parameters.AddWithValue("path", $"inbox/{id:D}/{name}");
             });
+
+        internal Task HideMessageAsync(Guid sourceId) => ExecuteAsync(
+            "UPDATE messages SET transcript_hidden_by=gen_random_uuid() WHERE id=@id",
+            command => command.Parameters.AddWithValue("id", sourceId));
 
         internal async Task<bool> JobExistsAsync(Guid sourceId) => (long)await ScalarAsync(
             "SELECT count(*) FROM memory_index_jobs WHERE source_message_id = @id",

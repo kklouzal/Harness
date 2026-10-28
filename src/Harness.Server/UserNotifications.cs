@@ -315,6 +315,8 @@ internal static class UserNotificationEndpoints
         // older server instead of silently returning the complete legacy array.
         app.MapGet("/api/notifications/state/v2", GetStatePageAsync);
         app.MapGet("/api/notifications/events/v2", StreamInvalidationsAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/pending-question",
+            AttentionPages.GetPendingQuestionReceiptAsync);
         app.MapDelete("/api/conversations/{conversationId:guid}/pending-question/{executionId:guid}",
             DismissQuestionAsync);
         app.MapGet("/api/push/configuration", (WebPushSettings settings) => Results.Ok(new

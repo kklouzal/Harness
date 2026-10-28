@@ -44,53 +44,82 @@ internal sealed class AttachmentStaging(IConfiguration configuration, IServicePr
             WHERE id=@conversation AND owner_user_id=@owner
             FOR UPDATE;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        Guid agentId;
-        // Match agent deletion's agent→conversation order. This parent key lock
-        // also admits the later attachment FK check without waiting behind a
-        // deletion that is itself waiting for our conversation lock.
-        await using (var command = new NpgsqlCommand(agentSql, connection, transaction))
-        {
-            command.Parameters.AddWithValue("conversation", conversationId);
-            command.Parameters.AddWithValue("owner", owner);
-            if (await command.ExecuteScalarAsync(cancellationToken) is not Guid agent) return new(StageStatus.NotFound);
-            agentId = agent;
-        }
-        await using (var command = new NpgsqlCommand(conversationSql, connection, transaction))
-        {
-            command.Parameters.AddWithValue("conversation", conversationId);
-            command.Parameters.AddWithValue("owner", owner);
-            var value = await command.ExecuteScalarAsync(cancellationToken);
-            if (value is not Guid currentAgent) return new(StageStatus.NotFound);
-            if (currentAgent != agentId) return new(StageStatus.AgentChanged);
-        }
-        await using (var command = new NpgsqlCommand("""
+        const string stagedSql = """
             SELECT count(*), COALESCE(sum(byte_length), 0)
             FROM message_attachments
             WHERE owner_user_id=@owner AND conversation_id=@conversation
               AND message_id IS NULL AND source_tool_execution_id IS NULL;
-            """, connection, transaction))
+            """;
+        async Task<bool> WithinTurnLimitAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction)
         {
+            await using var command = new NpgsqlCommand(stagedSql, connection, transaction);
             command.Parameters.AddWithValue("conversation", conversationId);
             command.Parameters.AddWithValue("owner", owner);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
-            if (reader.GetInt64(0) >= AttachmentLimits.MaxFilesPerTurn
-                || reader.GetInt64(1) + bytes.LongLength > AttachmentLimits.MaxTurnBytes)
-                return new(StageStatus.TurnLimit);
+            return reader.GetInt64(0) < AttachmentLimits.MaxFilesPerTurn
+                && reader.GetInt64(1) + bytes.LongLength <= AttachmentLimits.MaxTurnBytes;
         }
 
+        // Reserve: read the conversation's agent and refuse an evidently full turn without locks.
+        // The root (a remote project share probe of up to 20 s, a pending worktree's creation) and
+        // the copy (up to 25 MiB) are prepared before the conversation row is locked; the lock then
+        // rechecks the agent and the limits and is held only through the insert and COMMIT, which the
+        // publication protocol requires (ManagedAttachmentPublication). A refused or failed staging
+        // removes its copy (CreatedFile disposal or Rollback).
+        Guid agentId;
+        await using (var connection = new NpgsqlConnection(_connectionString))
+        {
+            await connection.OpenAsync(cancellationToken);
+            await using (var command = new NpgsqlCommand(
+                "SELECT agent_id FROM conversations WHERE id=@conversation AND owner_user_id=@owner",
+                connection))
+            {
+                command.Parameters.AddWithValue("conversation", conversationId);
+                command.Parameters.AddWithValue("owner", owner);
+                if (await command.ExecuteScalarAsync(cancellationToken) is not Guid agent) return new(StageStatus.NotFound);
+                agentId = agent;
+            }
+            if (!await WithinTurnLimitAsync(connection, null)) return new(StageStatus.TurnLimit);
+        }
+
+        // Write: a coding conversation whose worktree is still pending gets it first, exactly as
+        // before a run or a channel attachment, so the upload has its inbox.
         var id = Guid.NewGuid();
         var hash = SHA256.HashData(bytes);
         var executionRoots = ExecutionRoots;
-        var root = executionRoots.Prepare(await executionRoots.ResolveAsync(agentId, conversationId, cancellationToken));
+        var resolved = await executionRoots.ResolveAsync(agentId, conversationId, cancellationToken);
+        if (resolved.Kind == ExecutionRootKind.Worktree)
+            await services.GetRequiredService<CodingRunHooks>().EnsureWorktreeAsync(resolved, cancellationToken);
+        var root = executionRoots.Prepare(resolved);
         var relative = Path.Combine(root.ManagedAreaDirectory("inbox"), id.ToString("D"), fileName)
             .Replace(Path.DirectorySeparatorChar, '/');
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(relative, root.ServerPath, bytes, cancellationToken);
         try
         {
+            // Commit: under the agent key share and the conversation row lock (agent deletion's
+            // agent-then-conversation order; the key share also admits the attachment FK check).
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await using (var command = new NpgsqlCommand(agentSql, connection, transaction))
+            {
+                command.Parameters.AddWithValue("conversation", conversationId);
+                command.Parameters.AddWithValue("owner", owner);
+                var agent = await command.ExecuteScalarAsync(cancellationToken);
+                if (agent is not Guid) return new(StageStatus.NotFound);
+                if ((Guid)agent != agentId) return new(StageStatus.AgentChanged);
+            }
+            await using (var command = new NpgsqlCommand(conversationSql, connection, transaction))
+            {
+                command.Parameters.AddWithValue("conversation", conversationId);
+                command.Parameters.AddWithValue("owner", owner);
+                var value = await command.ExecuteScalarAsync(cancellationToken);
+                if (value is not Guid currentAgent) return new(StageStatus.NotFound);
+                if (currentAgent != agentId) return new(StageStatus.AgentChanged);
+            }
+            if (!await WithinTurnLimitAsync(connection, transaction)) return new(StageStatus.TurnLimit);
+
             const string insertSql = """
                 INSERT INTO message_attachments
                     (id, owner_user_id, agent_id, conversation_id, original_file_name,

@@ -387,6 +387,28 @@ internal sealed class SkillStore
         return (await ReadManyAsync(command, cancellationToken)).SingleOrDefault();
     }
 
+    // Share-locks every existing evidence row without waiting; false when a writer holds one.
+    // Missing rows are left to PublishAsync's proof check. Callers that hold the conversation
+    // fence use it so that PublishAsync's own FOR SHARE reads never wait (SkillLearningStore).
+    internal static async Task<bool> TryShareLockSourcesAsync(NpgsqlConnection connection,
+        NpgsqlTransaction transaction, IReadOnlyList<SkillSourceProof> sources, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            WITH m AS (SELECT id FROM messages WHERE id=ANY(@messages) FOR SHARE SKIP LOCKED),
+                 t AS (SELECT id FROM tool_executions WHERE id=ANY(@tools) FOR SHARE SKIP LOCKED),
+                 j AS (SELECT id FROM exec_jobs WHERE id=ANY(@jobs) FOR SHARE SKIP LOCKED)
+            SELECT (SELECT count(*) FROM m) + (SELECT count(*) FROM t) + (SELECT count(*) FROM j)
+                = (SELECT count(*) FROM messages WHERE id=ANY(@messages))
+                  + (SELECT count(*) FROM tool_executions WHERE id=ANY(@tools))
+                  + (SELECT count(*) FROM exec_jobs WHERE id=ANY(@jobs));
+            """, connection, transaction);
+        Guid[] Ids(string kind) => sources.Where(source => source.Kind == kind).Select(source => source.Id).ToArray();
+        command.Parameters.AddWithValue("messages", Ids("message"));
+        command.Parameters.AddWithValue("tools", Ids("tool"));
+        command.Parameters.AddWithValue("jobs", Ids("job"));
+        return await command.ExecuteScalarAsync(cancellationToken) is true;
+    }
+
     internal async Task<StoredSkill?> PublishAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid owner, Guid agent, SkillDocument document, IReadOnlyList<SkillSourceProof> sources, bool shadow,
         CancellationToken cancellationToken = default, Guid? existingSkillId = null, int? expectedRevision = null)

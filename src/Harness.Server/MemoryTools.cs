@@ -699,7 +699,7 @@ internal sealed partial class MemoryStore
         Guid excludeRunId,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             SELECT count(*)::integer FROM (
                 SELECT 1
                 FROM memory_index_jobs job
@@ -709,6 +709,7 @@ internal sealed partial class MemoryStore
                 WHERE job.quarantined_at IS NULL
                   AND m.role IN ('user', 'assistant')
                   AND m.run_id IS DISTINCT FROM @exclude_run_id
+                  AND {TranscriptVisibility.MessageSql("m")}
                 LIMIT @cap
             ) pending;
             """;
@@ -889,49 +890,132 @@ internal sealed partial class MemoryStore
         return results;
     }
 
-    internal async Task EnqueueBackfillAsync(CancellationToken cancellationToken)
+    internal const int BackfillBatchSize = 1000;
+    internal const int MaxBackfillBatchesPerPass = 16;
+
+    // Reconciliation sweep state, owned by the single MemoryIndexWorker loop (tests drive their own
+    // instances). New and edited messages are enqueued by the messages trigger; the sweep exists for
+    // what the trigger cannot see: a changed default embedding profile (provider, model, width, served
+    // space) or index version, and rows indexed before such a change. Its generation is the digest of
+    // every owner's current profile and the index version. A changed generation restarts the sweep,
+    // which visits every message once in id order, at most MaxBackfillBatchesPerPass batches per
+    // pass; a completed sweep of an unchanged generation reads only the profiles. A restart sweeps
+    // once more (deployments may change the index version).
+    private byte[]? _backfillGeneration;
+    private byte[]? _backfillAttempts;
+    private Guid? _backfillCursor;
+    private bool _backfillComplete;
+
+    // Returns the number of messages the pass visited (0 when the sweep is complete).
+    internal async Task<int> EnqueueBackfillAsync(CancellationToken cancellationToken)
     {
-        const string sql = """
-            WITH embedding_profiles AS MATERIALIZED (
+        const string profiles = """
+            embedding_profiles AS MATERIALIZED (
                 SELECT p.*,d.owner_user_id AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint,
                     harness_embedding_attempt_fingerprint(p) AS attempt_fingerprint
                 FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
                     AND p.owner_user_id=d.owner_user_id AND p.enabled AND p.embedding_dimensions IS NOT NULL
             )
-            INSERT INTO memory_index_jobs (source_message_id,provider_fingerprint)
-            SELECT m.id,p.attempt_fingerprint
-            FROM messages m
-            JOIN conversations c
-              ON c.id = m.conversation_id
-             AND c.owner_user_id = m.owner_user_id
-            JOIN embedding_profiles p ON p.profile_owner=m.owner_user_id
-            LEFT JOIN agent_memories am ON am.source_message_id = m.id
-            LEFT JOIN memory_index_retirements retirement ON retirement.source_message_id = m.id
-            WHERE m.role IN ('user', 'assistant')
-              AND retirement.source_message_id IS NULL
-              AND (am.source_message_id IS NULL
-                   OR am.owner_user_id <> m.owner_user_id
-                   OR am.agent_id <> c.agent_id
-                   OR am.conversation_id <> m.conversation_id
-                   OR am.role <> m.role
-                   OR am.content_hash IS NULL
-                   OR am.embedding_provider <> p.id::text
-                   OR am.embedding_model <> p.model
-                   OR am.embedding_dimensions <> p.embedding_dimensions
-                   OR am.embedding_provider_fingerprint IS DISTINCT FROM p.profile_fingerprint
-                   OR am.index_version <> @index_version)
-            ON CONFLICT (source_message_id) DO UPDATE SET
-                provider_fingerprint=EXCLUDED.provider_fingerprint,available_at=clock_timestamp(),
-                locked_at=NULL,lease_id=NULL,failure_attempts=0,failure_kind=NULL,failure_code=NULL,quarantined_at=NULL,
-                last_error=CASE WHEN memory_index_jobs.provider_fingerprint IS NULL AND memory_index_jobs.quarantined_at IS NULL
-                    THEN memory_index_jobs.last_error ELSE NULL END,updated_at=clock_timestamp()
-            WHERE memory_index_jobs.provider_fingerprint IS DISTINCT FROM EXCLUDED.provider_fingerprint;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("index_version", IndexVersion);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        byte[] attempts;
+        await using (var generation = new NpgsqlCommand($"""
+            WITH {profiles}
+            SELECT sha256(convert_to(@index_version::text || COALESCE(string_agg(
+                       profile_owner::text || ':' || encode(profile_fingerprint,'hex'), ',' ORDER BY profile_owner), ''), 'UTF8')),
+                   sha256(convert_to(COALESCE(string_agg(
+                       profile_owner::text || ':' || encode(attempt_fingerprint,'hex'), ',' ORDER BY profile_owner), ''), 'UTF8'))
+            FROM embedding_profiles;
+            """, connection))
+        {
+            generation.Parameters.AddWithValue("index_version", IndexVersion);
+            await using var reader = await generation.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            var current = reader.GetFieldValue<byte[]>(0);
+            attempts = reader.GetFieldValue<byte[]>(1);
+            if (_backfillGeneration is null || !current.AsSpan().SequenceEqual(_backfillGeneration))
+                (_backfillGeneration, _backfillCursor, _backfillComplete) = (current, null, false);
+        }
+        // A changed attempt identity alone (for example the request timeout, which is not part of
+        // the vector identity) rebuilds nothing, so it starts no sweep; it only re-arms the jobs that
+        // exist (queued or quarantined) under the new identity, once, as the sweep's conflict rule does.
+        if (_backfillAttempts is null || !attempts.AsSpan().SequenceEqual(_backfillAttempts))
+        {
+            if (_backfillAttempts is not null)
+            {
+                await using var rearm = new NpgsqlCommand($"""
+                    WITH {profiles}
+                    UPDATE memory_index_jobs job SET
+                        provider_fingerprint=p.attempt_fingerprint,available_at=clock_timestamp(),
+                        locked_at=NULL,lease_id=NULL,failure_attempts=0,failure_kind=NULL,failure_code=NULL,quarantined_at=NULL,
+                        last_error=CASE WHEN job.provider_fingerprint IS NULL AND job.quarantined_at IS NULL
+                            THEN job.last_error ELSE NULL END,updated_at=clock_timestamp()
+                    FROM messages m JOIN embedding_profiles p ON p.profile_owner=m.owner_user_id
+                    WHERE m.id=job.source_message_id
+                      AND job.provider_fingerprint IS DISTINCT FROM p.attempt_fingerprint;
+                    """, connection);
+                await rearm.ExecuteNonQueryAsync(cancellationToken);
+            }
+            _backfillAttempts = attempts;
+        }
+        if (_backfillComplete) return 0;
+        var sql = $"""
+            WITH {profiles},
+            batch AS MATERIALIZED (
+                SELECT m.id FROM messages m
+                WHERE @after::uuid IS NULL OR m.id > @after
+                ORDER BY m.id LIMIT @batch
+            ), enqueued AS (
+                INSERT INTO memory_index_jobs (source_message_id,provider_fingerprint)
+                SELECT m.id,p.attempt_fingerprint
+                FROM batch
+                JOIN messages m ON m.id = batch.id
+                JOIN conversations c
+                  ON c.id = m.conversation_id
+                 AND c.owner_user_id = m.owner_user_id
+                JOIN embedding_profiles p ON p.profile_owner=m.owner_user_id
+                LEFT JOIN agent_memories am ON am.source_message_id = m.id
+                LEFT JOIN memory_index_retirements retirement ON retirement.source_message_id = m.id
+                WHERE m.role IN ('user', 'assistant')
+                  -- Rewound messages are never recalled, so they are never embedded.
+                  AND {TranscriptVisibility.MessageSql("m")}
+                  AND retirement.source_message_id IS NULL
+                  AND (am.source_message_id IS NULL
+                       OR am.owner_user_id <> m.owner_user_id
+                       OR am.agent_id <> c.agent_id
+                       OR am.conversation_id <> m.conversation_id
+                       OR am.role <> m.role
+                       OR am.content_hash IS NULL
+                       OR am.embedding_provider <> p.id::text
+                       OR am.embedding_model <> p.model
+                       OR am.embedding_dimensions <> p.embedding_dimensions
+                       OR am.embedding_provider_fingerprint IS DISTINCT FROM p.profile_fingerprint
+                       OR am.index_version <> @index_version)
+                ON CONFLICT (source_message_id) DO UPDATE SET
+                    provider_fingerprint=EXCLUDED.provider_fingerprint,available_at=clock_timestamp(),
+                    locked_at=NULL,lease_id=NULL,failure_attempts=0,failure_kind=NULL,failure_code=NULL,quarantined_at=NULL,
+                    last_error=CASE WHEN memory_index_jobs.provider_fingerprint IS NULL AND memory_index_jobs.quarantined_at IS NULL
+                        THEN memory_index_jobs.last_error ELSE NULL END,updated_at=clock_timestamp()
+                WHERE memory_index_jobs.provider_fingerprint IS DISTINCT FROM EXCLUDED.provider_fingerprint
+            )
+            SELECT count(*)::integer, (SELECT id FROM batch ORDER BY id DESC LIMIT 1) FROM batch;
+            """;
+        var visited = 0;
+        for (var pass = 0; pass < MaxBackfillBatchesPerPass && !_backfillComplete; pass++)
+        {
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("index_version", IndexVersion);
+            command.Parameters.AddWithValue("batch", BackfillBatchSize);
+            command.Parameters.AddWithValue("after", NpgsqlDbType.Uuid, (object?)_backfillCursor ?? DBNull.Value);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            var count = reader.GetInt32(0);
+            visited += count;
+            if (count > 0) _backfillCursor = reader.GetGuid(1);
+            _backfillComplete = count < BackfillBatchSize;
+        }
+        return visited;
     }
 
     internal async Task<bool> ProcessNextIndexJobAsync(CancellationToken cancellationToken)
@@ -946,7 +1030,9 @@ internal sealed partial class MemoryStore
         try
         {
             var source = await LoadSourceAsync(job.SourceMessageId, workToken);
-            if (source is null)
+            // A rewound (hidden) message is never recalled, so it is not embedded either; an index
+            // row it already has stays, unrecalled (docs/context.md "Rewind").
+            if (source is null || !source.Visible)
             {
                 await CompleteIndexJobAsync(job, workToken);
                 return true;
@@ -1044,10 +1130,11 @@ internal sealed partial class MemoryStore
     {
         if (sourceMessageIds.Count is < 1 or > 100)
             throw new ArgumentException("Memory source projection selection exceeds its bound.", nameof(sourceMessageIds));
-        const string sql = $"""
+        var sql = $"""
             SELECT m.id, m.owner_user_id, c.agent_id, m.conversation_id, m.role, m.content, m.created_at,
                    am.content_hash, am.embedding_provider, am.embedding_model,
-                   am.embedding_dimensions, am.index_version, am.content,am.embedding_provider_fingerprint
+                   am.embedding_dimensions, am.index_version, am.content,am.embedding_provider_fingerprint,
+                   {TranscriptVisibility.MessageSql("m")}
             FROM messages m
             JOIN conversations c
               ON c.id = m.conversation_id
@@ -1091,7 +1178,7 @@ internal sealed partial class MemoryStore
                     reader.GetInt32(11), reader.GetString(12), reader.IsDBNull(13) ? null : reader.GetFieldValue<byte[]>(13));
             }
             sources.Add(id, new IndexSource(id, ownerUserId, agentId, conversationId, role,
-                messageContent, createdAt, memory));
+                messageContent, createdAt, memory, reader.GetBoolean(14)));
         }
         await reader.NextResultAsync(cancellationToken);
         var attachments = new Dictionary<Guid, List<AttachmentIndexSource>>();
@@ -1347,7 +1434,8 @@ internal sealed partial class MemoryStore
         string Role,
         string Content,
         DateTime CreatedAt,
-        ExistingMemory? Memory);
+        ExistingMemory? Memory,
+        bool Visible);
 }
 
 internal sealed class MemoryIndexWorker(

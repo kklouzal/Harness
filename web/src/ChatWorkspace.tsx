@@ -39,6 +39,7 @@ import {
 import { composerDraft, setComposerDraft } from './composerDrafts.ts'
 import {
   activeQuestionExecutionId,
+  earlierPendingQuestion,
   projectedQuestionExecutionIds,
   questionCards,
   questionTerminalMessageIds,
@@ -118,7 +119,7 @@ import {
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
 import { AcknowledgedResponseError, ApiError, api, createRequestId, jsonRequest, mergeOrdered, type ApiResponseAcknowledgement } from './appApi.ts'
-import { SegmentedControl, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { SegmentedControl, UserQuestionCard, WorkspaceContent, WorkspaceEmptyState, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { compactByteCount } from './byteCount.ts'
 import { McpConversationControl } from './McpConversationPanel.tsx'
 import type { McpResourceLinkActions } from './McpResourceLinks.tsx'
@@ -150,6 +151,7 @@ import {
   decodeConversationReasoning,
   decodeConversationRuns,
   decodeConversationToolExecutions,
+  decodePendingQuestionReceipt,
   decodeRunsProviderMetrics,
   decodeStagedAttachments,
   decodeSteerRunResponse,
@@ -648,9 +650,41 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const selectedAttention = attention.page?.selected
   const pendingQuestionExecutionId = selectedAttention?.conversationId === selectedConversationId
     ? selectedAttention?.pendingQuestion?.executionId ?? null : null
+  // A pending question whose run is outside the loaded history window has no transcript anchor:
+  // its exact receipt is read and its card shown above the composer instead.
+  const pendingQuestionInHistory = pendingQuestionExecutionId !== null
+    && toolExecutions.some((tool) => tool.id === pendingQuestionExecutionId)
+  const [questionReceipt, setQuestionReceipt] = useState<{
+    conversationId: string, executionId: string, tool: ToolExecution | null, error: string | null
+  } | null>(null)
+  const [questionReceiptReload, setQuestionReceiptReload] = useState(0)
+  useEffect(() => {
+    if (!selectedConversationId || pendingQuestionExecutionId === null || pendingQuestionInHistory) return
+    const conversationId = selectedConversationId
+    const executionId = pendingQuestionExecutionId
+    const controller = new AbortController()
+    api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question`, { signal: controller.signal })
+      .then((value) => setQuestionReceipt({
+        conversationId, executionId, tool: decodePendingQuestionReceipt(value, conversationId, executionId), error: null,
+      }))
+      .catch((error: unknown) => {
+        if (!controller.signal.aborted) setQuestionReceipt({
+          conversationId, executionId, tool: null,
+          error: error instanceof Error ? error.message : 'The question could not be loaded.',
+        })
+      })
+    return () => controller.abort()
+  }, [selectedConversationId, pendingQuestionExecutionId, pendingQuestionInHistory, questionReceiptReload])
+  const currentQuestionReceipt = questionReceipt?.conversationId === selectedConversationId
+    && questionReceipt.executionId === pendingQuestionExecutionId ? questionReceipt : null
+  const earlierQuestion = useMemo(
+    () => earlierPendingQuestion(toolExecutions, pendingQuestionExecutionId, currentQuestionReceipt?.tool ?? null),
+    [currentQuestionReceipt, pendingQuestionExecutionId, toolExecutions],
+  )
   const latestQuestionExecutionId = useMemo(
-    () => activeQuestionExecutionId(toolExecutions, pendingQuestionExecutionId),
-    [pendingQuestionExecutionId, toolExecutions],
+    () => activeQuestionExecutionId(earlierQuestion ? [...toolExecutions, earlierQuestion] : toolExecutions,
+      pendingQuestionExecutionId),
+    [earlierQuestion, pendingQuestionExecutionId, toolExecutions],
   )
   const queuedQuestionIds = useMemo(() => new Set(queuedTurns.flatMap((turn) =>
     turn.answerToQuestionId ? [turn.answerToQuestionId] : [])), [queuedTurns])
@@ -3290,6 +3324,22 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             Steering “{pendingSteering.preview}” reaches this run after its current tool step; if the run finishes first, it becomes the next turn.
           </p>
         )}
+        {selectedConversation && earlierQuestion && <div className="earlier-question">
+          <UserQuestionCard
+            action={buildQuestionAction}
+            contextLabel="From an earlier turn"
+            interaction={earlierQuestion.id === activeQuestionId
+              ? 'active' : queuedQuestionIds.has(earlierQuestion.id) ? 'queued' : 'closed'}
+            onAnswer={stableAnswerQuestion}
+            onDismiss={stableDismissQuestion}
+            timestamp={earlierQuestion.completedAt ?? earlierQuestion.requestedAt}
+            tool={earlierQuestion}
+          />
+        </div>}
+        {selectedConversation && !pendingQuestionInHistory && currentQuestionReceipt?.error && <p role="status">
+          The pending question from an earlier turn could not be loaded. {currentQuestionReceipt.error}{' '}
+          <button type="button" onClick={() => setQuestionReceiptReload((revision) => revision + 1)}>Retry</button>
+        </p>}
         {selectedCoding && codingSession.pendingRewind && <div className="coding-notice info rewind-notice" role="status">
           <Icon name="rewind" />
           <p>{rewindSummary(codingSession.pendingRewind)}</p>

@@ -492,6 +492,69 @@ internal sealed class StorageGovernanceStore
         return await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    internal const int MaintenanceRunRetentionDays = 30;
+    internal const int MaxMaintenanceRunBatchesPerPass = 20;
+
+    // Terminal memory-maintenance runs older than the retention window, in bounded batches. Kept:
+    // every pending or processing run; runs Dream receipts (FK, ON DELETE CASCADE: the receipts are
+    // the Dream evidence) or write candidates (their cleanup provenance) reference; and per
+    // (owner, agent, kind, conversation) the newest terminal and the newest succeeded run, which
+    // continuation, scheduling and status read; per agent the newest consolidation that can
+    // certify semantic retirement (RetireSemanticIndexesAsync). Older terminal runs only feed
+    // gates of at most one day, which treat them like no run at all.
+    internal async Task<int> RemoveTerminalMaintenanceRunsAsync(CancellationToken cancellationToken = default)
+    {
+        const string sql = """
+            DELETE FROM memory_maintenance_runs run
+            WHERE run.id IN (
+                SELECT candidate.id
+                FROM memory_maintenance_runs candidate
+                WHERE candidate.status IN ('succeeded','failed') AND candidate.completed_at < @cutoff
+                  AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
+                      WHERE receipt.maintenance_run_id=candidate.id)
+                  AND NOT EXISTS (SELECT 1 FROM memory_write_candidates edit
+                      WHERE edit.dream_maintenance_run_id=candidate.id)
+                  AND EXISTS (SELECT 1 FROM memory_maintenance_runs newer
+                      WHERE newer.owner_user_id=candidate.owner_user_id AND newer.agent_id=candidate.agent_id
+                        AND newer.kind=candidate.kind
+                        AND newer.conversation_id IS NOT DISTINCT FROM candidate.conversation_id
+                        AND newer.status IN ('succeeded','failed')
+                        AND (newer.created_at, newer.id) > (candidate.created_at, candidate.id))
+                  AND (candidate.status<>'succeeded' OR EXISTS (SELECT 1 FROM memory_maintenance_runs newer
+                      WHERE newer.owner_user_id=candidate.owner_user_id AND newer.agent_id=candidate.agent_id
+                        AND newer.kind=candidate.kind
+                        AND newer.conversation_id IS NOT DISTINCT FROM candidate.conversation_id
+                        AND newer.status='succeeded'
+                        AND (newer.created_at, newer.id) > (candidate.created_at, candidate.id)))
+                  AND NOT (candidate.kind='consolidate' AND candidate.status='succeeded'
+                      AND candidate.consolidation_complete AND candidate.target_revision IS NOT NULL
+                      AND candidate.skipped_count=0 AND candidate.cursor_path IS NULL
+                      AND NOT EXISTS (SELECT 1 FROM memory_maintenance_runs newer
+                          WHERE newer.owner_user_id=candidate.owner_user_id AND newer.agent_id=candidate.agent_id
+                            AND newer.kind='consolidate' AND newer.status='succeeded'
+                            AND newer.consolidation_complete AND newer.target_revision IS NOT NULL
+                            AND newer.skipped_count=0 AND newer.cursor_path IS NULL
+                            AND (newer.created_at, newer.id) > (candidate.created_at, candidate.id)))
+                ORDER BY candidate.completed_at, candidate.id
+                FOR UPDATE SKIP LOCKED
+                LIMIT @limit);
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        var removed = 0;
+        for (var batch = 0; batch < MaxMaintenanceRunBatchesPerPass; batch++)
+        {
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("cutoff",
+                _timeProvider.GetUtcNow().UtcDateTime.AddDays(-MaintenanceRunRetentionDays));
+            command.Parameters.AddWithValue("limit", CleanupBatchSize);
+            var count = await command.ExecuteNonQueryAsync(cancellationToken);
+            removed += count;
+            if (count < CleanupBatchSize) break;
+        }
+        return removed;
+    }
+
     private DateTime Cutoff() =>
         _timeProvider.GetUtcNow().UtcDateTime.AddDays(-MinimumAgeDays);
 
@@ -548,11 +611,13 @@ internal sealed class StorageGovernanceWorker(
                 var mutations = await RunClassAsync(
                     "channel-message-mutations",
                     store.RemoveTerminalChannelMessageMutationsAsync);
+                var maintenanceRuns = await RunClassAsync(
+                    "memory-maintenance-runs", store.RemoveTerminalMaintenanceRunsAsync);
                 if (retired > 0 || staged > 0 || channel > 0 || topology > 0
-                    || mutations > 0)
+                    || mutations > 0 || maintenanceRuns > 0)
                     if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
-                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, and removed {RemovedMessageMutations} terminal channel message mutations",
-                        retired, staged, channel, topology, mutations);
+                        "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, removed {RemovedMessageMutations} terminal channel message mutations, and removed {RemovedMaintenanceRuns} terminal memory maintenance runs",
+                        retired, staged, channel, topology, mutations, maintenanceRuns);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {

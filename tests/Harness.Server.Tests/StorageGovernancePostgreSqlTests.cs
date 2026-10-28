@@ -760,6 +760,90 @@ public sealed class StorageGovernancePostgreSqlTests
         }
     }
 
+    // Terminal maintenance runs older than 30 days are pruned, except what other rows or readers need:
+    // runs referenced by Dream receipts or write candidates, the newest terminal and newest succeeded
+    // run of each (agent, kind, conversation), the newest certifying consolidation, active runs and
+    // anything recent.
+    [PostgreSqlFact]
+    public async Task TerminalMaintenanceRunsArePrunedExceptReferencedNewestAndActiveRuns()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"governance-runs-{Guid.NewGuid():N}", "Governance runs"));
+        var agent = Guid.NewGuid(); var dreamed = Guid.NewGuid(); var recent = Guid.NewGuid(); var message = Guid.NewGuid();
+        var runs = new Dictionary<char, Guid>();
+        foreach (var name in "abcdefhijkl") runs[name] = Guid.NewGuid();
+        try
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            // Every foreign key that references a run is one of the two the retention predicate checks.
+            await using (var references = new NpgsqlCommand("""
+                SELECT string_agg(DISTINCT conrelid::regclass::text, ',' ORDER BY conrelid::regclass::text)
+                FROM pg_constraint WHERE contype='f' AND confrelid='memory_maintenance_runs'::regclass;
+                """, connection))
+                Assert.Equal("memory_dream_receipts,memory_write_candidates", await references.ExecuteScalarAsync());
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO agents (id, owner_user_id, name, system_prompt) VALUES (@agent, @owner, 'runs', '');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@dreamed, @owner, @agent, 'dreamed'), (@recent, @owner, @agent, 'recent');
+                INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
+                VALUES (@message, @owner, @dreamed, 'user', 'dreamed evidence');
+                INSERT INTO memory_maintenance_runs (id, owner_user_id, agent_id, conversation_id, kind, status,
+                    cutoff_at, created_at, updated_at, completed_at, target_revision, consolidation_complete)
+                SELECT run.id, @owner, @agent, run.conversation, run.kind, run.status, at_time.at, at_time.at, at_time.at,
+                       CASE WHEN run.status IN ('succeeded','failed') THEN at_time.at END, run.target, run.complete
+                FROM (VALUES
+                    (@a, @dreamed, 'dream', 'failed', 70, NULL::bigint, FALSE),
+                    (@b, @dreamed, 'dream', 'succeeded', 65, NULL, FALSE),
+                    (@c, @dreamed, 'dream', 'succeeded', 60, NULL, FALSE),
+                    (@d, @dreamed, 'dream', 'succeeded', 55, NULL, FALSE),
+                    (@e, @dreamed, 'dream', 'succeeded', 50, NULL, FALSE),
+                    (@f, @dreamed, 'dream', 'failed', 40, NULL, FALSE),
+                    (@h, @dreamed, 'dream', 'pending', 80, NULL, FALSE),
+                    (@i, NULL, 'consolidate', 'succeeded', 60, 1, TRUE),
+                    (@j, NULL, 'consolidate', 'succeeded', 40, 2, FALSE),
+                    (@k, NULL, 'consolidate', 'failed', 70, 1, FALSE),
+                    (@l, @recent, 'dream', 'failed', 1, NULL, FALSE)
+                ) run(id, conversation, kind, status, days, target, complete)
+                CROSS JOIN LATERAL (SELECT clock_timestamp() - run.days * interval '1 day' AS at) at_time;
+                INSERT INTO memory_dream_receipts (source_message_id, owner_user_id, agent_id, maintenance_run_id,
+                    outcome, content_hash, stage)
+                VALUES (@message, @owner, @agent, @c, 'processed', sha256(convert_to('dreamed evidence', 'UTF8')), 1);
+                INSERT INTO memory_write_candidates (id, owner_user_id, agent_id, action, content, content_hash, origin,
+                    evidence_message_ids, dream_maintenance_run_id, status)
+                VALUES (gen_random_uuid(), @owner, @agent, 'remember', 'A curated fact.',
+                    sha256(convert_to('A curated fact.', 'UTF8')), 'dream', ARRAY[@message], @d, 'curated');
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("agent", agent);
+                seed.Parameters.AddWithValue("dreamed", dreamed);
+                seed.Parameters.AddWithValue("recent", recent);
+                seed.Parameters.AddWithValue("message", message);
+                foreach (var (name, id) in runs) seed.Parameters.AddWithValue(name.ToString(), id);
+                await seed.ExecuteNonQueryAsync();
+            }
+            var store = new StorageGovernanceStore(connectionString,
+                new WorkspaceSettings(Path.GetTempPath()).AgentRoots(), TimeProvider.System);
+            Assert.True(await store.RemoveTerminalMaintenanceRunsAsync() >= 3);
+            await using var remaining = new NpgsqlCommand(
+                "SELECT array_agg(id) FROM memory_maintenance_runs WHERE owner_user_id=@owner", connection);
+            remaining.Parameters.AddWithValue("owner", owner.Id);
+            var kept = ((Guid[])(await remaining.ExecuteScalarAsync())!).ToHashSet();
+            Assert.Equal("cdefhijl".Select(name => runs[name]).ToHashSet(), kept);
+            // Nothing else is eligible: a second pass removes none of this owner's runs.
+            await store.RemoveTerminalMaintenanceRunsAsync();
+            Assert.Equal(kept, ((Guid[])(await remaining.ExecuteScalarAsync())!).ToHashSet());
+            Assert.Equal(1L, await ScalarAsync(connection,
+                "SELECT count(*) FROM memory_dream_receipts WHERE maintenance_run_id=@id", runs['c']));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     private static async Task<long> ScalarAsync(NpgsqlConnection connection, string sql, Guid id)
     {
         await using var command = new NpgsqlCommand(sql, connection);

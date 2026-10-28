@@ -80,6 +80,46 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         finally { await f.DisposeAsync(); }
     }
 
+    // docs/context.md "Rewind": an unfinished Dream page with a hidden member is invalidated whole,
+    // discarding its uncurated candidates; applying the rewind does this at once, so the curator
+    // cannot apply a candidate whose evidence was just rewound. Finished pages and pages whose
+    // members all stay visible are kept.
+    [PostgreSqlFact]
+    public async Task ApplyingARewindRetractsUnfinishedDreamPagesWithAHiddenMember()
+    {
+        var f = await RewindHistory.CreateAsync("rewind-dream");
+        try
+        {
+            var retracted = Guid.NewGuid(); var finished = Guid.NewGuid(); var visible = Guid.NewGuid();
+            var run = Guid.NewGuid();
+            await f.ExecuteAsync($"""
+                INSERT INTO memory_maintenance_runs (id, owner_user_id, agent_id, conversation_id, kind, status,
+                    cutoff_at, completed_at)
+                VALUES ('{run:D}', @owner, @agent, @conversation, 'dream', 'succeeded', clock_timestamp(), clock_timestamp());
+                INSERT INTO memory_dream_pages (id, owner_user_id, agent_id, conversation_id, current_stage,
+                    stage_one_completed_at, stage_two_completed_at, stage_three_completed_at)
+                VALUES ('{retracted:D}', @owner, @agent, @conversation, 1, NULL, NULL, NULL),
+                       ('{finished:D}', @owner, @agent, @conversation, 3, clock_timestamp(), clock_timestamp(), clock_timestamp()),
+                       ('{visible:D}', @owner, @agent, @conversation, 1, NULL, NULL, NULL);
+                INSERT INTO memory_dream_page_messages (page_id, ordinal, source_message_id)
+                SELECT '{retracted:D}', 0, @runless_visible UNION ALL SELECT '{retracted:D}', 1, @r2_user
+                UNION ALL SELECT '{finished:D}', 0, id FROM messages WHERE run_id=@r2 AND role='assistant'
+                UNION ALL SELECT '{visible:D}', 0, id FROM messages WHERE run_id=@r1 AND run_sequence=0;
+                INSERT INTO memory_write_candidates (id, owner_user_id, agent_id, action, content, content_hash, origin,
+                    evidence_message_ids, dream_maintenance_run_id, dream_page_id, dream_stage)
+                SELECT gen_random_uuid(), @owner, @agent, 'remember', fact, sha256(convert_to(fact, 'UTF8')), 'dream',
+                    ARRAY[@runless_visible], '{run:D}', page, 1
+                FROM (VALUES ('Retracted fact.', '{retracted:D}'::uuid), ('Visible fact.', '{visible:D}'::uuid)) v(fact, page);
+                """);
+            await f.ApplyAsync(new(Guid.NewGuid(), f.R1, 2));
+            Assert.Equal(new HashSet<Guid> { finished, visible }, ((Guid[])(await f.ScalarAsync(
+                "SELECT array_agg(id) FROM memory_dream_pages WHERE conversation_id=@conversation"))!).ToHashSet());
+            Assert.Equal("Visible fact.", await f.ScalarAsync(
+                "SELECT string_agg(content, ',') FROM memory_write_candidates WHERE owner_user_id=@owner AND origin='dream'"));
+        }
+        finally { await f.DisposeAsync(); }
+    }
+
     [PostgreSqlFact]
     public async Task RewindModelFacingReadersExcludeHiddenRows()
     {

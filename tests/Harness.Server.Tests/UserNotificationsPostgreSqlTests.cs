@@ -779,6 +779,59 @@ public sealed class UserNotificationsPostgreSqlTests
         }
     }
 
+    // The selected question's exact receipt (C-ATT-1): the chat reads it when the question's run is
+    // outside its loaded history, so it can still show and answer the card.
+    [PostgreSqlFact]
+    public async Task PendingQuestionReceiptIsTheExactOwnedQuestionRow()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"receipt-owner-{Guid.NewGuid():N}", "Receipt Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"receipt-other-{Guid.NewGuid():N}", "Receipt Other"));
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var ownerClient = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var asked = await PostgresTestSupport.CreateConversation(ownerClient);
+            var quiet = await PostgresTestSupport.CreateConversation(ownerClient);
+            var execution = await InsertPendingQuestionAsync(connectionString, owner.Id, asked);
+
+            using var receipt = await GetJsonAsync(ownerClient, $"/api/conversations/{asked.Id}/pending-question", token);
+            var question = receipt.RootElement.GetProperty("question");
+            Assert.Equal(execution, question.GetProperty("id").GetGuid());
+            Assert.Equal(asked.Id, question.GetProperty("conversationId").GetGuid());
+            Assert.Equal("succeeded", question.GetProperty("status").GetString());
+            Assert.Equal("Continue?", question.GetProperty("question").GetProperty("prompt").GetString());
+            using (var none = await GetJsonAsync(ownerClient, $"/api/conversations/{quiet.Id}/pending-question", token))
+                Assert.Equal(JsonValueKind.Null, none.RootElement.GetProperty("question").ValueKind);
+            using (var foreign = await otherClient.GetAsync($"/api/conversations/{asked.Id}/pending-question", token))
+                Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+            using (var response = await ownerClient.GetAsync($"/api/conversations/{asked.Id}/pending-question", token))
+                Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+
+            // A question in a rewound run is no longer answerable: no receipt.
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(token);
+            await using (var hide = new NpgsqlCommand(
+                "UPDATE runs SET transcript_hidden_by=gen_random_uuid() WHERE id=(SELECT run_id FROM tool_executions WHERE id=@id)",
+                connection))
+            {
+                hide.Parameters.AddWithValue("id", execution);
+                Assert.Equal(1, await hide.ExecuteNonQueryAsync(token));
+            }
+            using (var hidden = await GetJsonAsync(ownerClient, $"/api/conversations/{asked.Id}/pending-question", token))
+                Assert.Equal(JsonValueKind.Null, hidden.RootElement.GetProperty("question").ValueKind);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id);
+        }
+    }
+
     private static async Task<JsonDocument> GetJsonAsync(HttpClient client, string path, CancellationToken token)
     {
         using var response = await client.GetAsync(path, token);

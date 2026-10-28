@@ -1667,7 +1667,7 @@ internal sealed partial class MemoryMaintenanceStore
         Guid agentId,
         CancellationToken cancellationToken = default)
     {
-        const string sql = """
+        var sql = $"""
             SELECT EXISTS (SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id);
             SELECT
               (SELECT count(*) FROM agent_memory_wiki_pages page
@@ -1680,6 +1680,7 @@ internal sealed partial class MemoryMaintenanceStore
                WHERE message.owner_user_id = @owner_user_id
                  AND conversation.agent_id = @agent_id
                  AND message.role IN ('user','assistant')
+                 AND {TranscriptVisibility.MessageSql("message")}
                  AND (message.run_id IS NULL
                       OR (run.completed_at IS NOT NULL AND (
                           (message.role='user' AND run.status IN (
@@ -1730,6 +1731,7 @@ internal sealed partial class MemoryMaintenanceStore
                WHERE message.owner_user_id=@owner_user_id
                  AND message.conversation_id=conversation.id
                  AND message.role IN ('user','assistant')
+                 AND {TranscriptVisibility.MessageSql("message")}
                  AND (message.run_id IS NULL
                    OR (source_run.completed_at IS NOT NULL AND (
                        (message.role='user' AND source_run.status IN (
@@ -1775,6 +1777,7 @@ internal sealed partial class MemoryMaintenanceStore
                     WHERE message.owner_user_id=@owner_user_id
                       AND message.conversation_id=conversation.id
                       AND message.role IN ('user','assistant')
+                      AND {TranscriptVisibility.MessageSql("message")}
                       AND (message.run_id IS NULL
                         OR (source_run.completed_at IS NOT NULL AND (
                             (message.role='user' AND source_run.status IN (
@@ -2122,14 +2125,35 @@ internal sealed partial class MemoryMaintenanceStore
         MaintenanceRun run,
         CancellationToken cancellationToken)
     {
+        // Deleters lock the owner, agent or conversation first (FOR UPDATE), then cascade into
+        // this run row, Dream pages and messages; a message's BEFORE DELETE trigger deletes its
+        // page. Maintenance writes need key shares on those parents (the FKs of pages, receipts,
+        // candidates and Wiki rows), so they are taken here, in the deleters' order (owner,
+        // agent, conversation) and before the run row, while this transaction holds nothing a
+        // deleter needs: a deleter that got there first is waited for without a cycle (the run
+        // row is then gone), and a later deleter waits for this short transaction. Owner
+        // registry writers (users FOR UPDATE, then message edits or provider changes) are
+        // ordered the same way.
         await using var command = new NpgsqlCommand("""
+            SELECT 1 FROM users WHERE id = @owner_user_id FOR KEY SHARE;
+            SELECT 1 FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id
+            FOR KEY SHARE;
+            SELECT 1 FROM conversations
+            WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            FOR KEY SHARE;
             SELECT id FROM memory_maintenance_runs
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
               AND status = 'processing' AND lease_id = @lease_id
             FOR UPDATE;
             """, connection, transaction);
         AddScopeParameters(command, run);
-        return await command.ExecuteScalarAsync(cancellationToken) is Guid;
+        command.Parameters.AddWithValue("conversation_id", NpgsqlDbType.Uuid,
+            (object?)run.ConversationId ?? DBNull.Value);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        for (var result = 0; result < 3; result++)
+            if (!await reader.NextResultAsync(cancellationToken))
+                throw new InvalidOperationException("The maintenance lease lock returned too few results.");
+        return await reader.ReadAsync(cancellationToken);
     }
 
     private static ConsolidationPage ReadConsolidationPage(NpgsqlDataReader reader) => new(

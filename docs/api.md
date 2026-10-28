@@ -404,6 +404,7 @@ Semantics, credentials and the network-git boundary are in [GitHub upstream and 
 
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
+| `GET /api/conversations/{conversationId}/pending-question` | — | `{ question }`: the exact tool receipt (history row shape, output sizes when omitted) of the conversation's current pending question, or `null`; Chat reads it when that question's run is outside its loaded history and shows its card above the composer. `no-store`; generic `404` for a conversation the owner does not have | [handler](../src/Harness.Server/AttentionPages.cs) |
 | `DELETE /api/conversations/{conversationId}/pending-question/{executionId}` | — | explicitly dismisses the exact owned pending question and any unsent notification retries; `204` or generic `404` | [handler](../src/Harness.Server/UserNotifications.cs) |
 | `GET /api/notifications/events` | — | owned global SSE for attention-state refreshes (each carries the complete question array) and bounded in-app notification toasts; no provider work. Kept for existing integrations; the web app uses `/events/v2` | [handler](../src/Harness.Server/UserNotifications.cs) |
 | `GET /api/notifications/events/v2` | — | the same stream, but attention changes (and the connection's start and dropped-event recovery) send only the constant `attention-invalidated` event `{"protocol":"attention-pages-v1"}`, never question rows; the client rereads its page | [handler](../src/Harness.Server/UserNotifications.cs) |

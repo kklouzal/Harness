@@ -673,6 +673,161 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // Steering and steer wakes lock the run's user message, then take the conversation's key
+    // share in its BEFORE UPDATE trigger, while publication holds the conversation fence
+    // (FOR UPDATE). Publication must never then wait on that message: the writer here holds the
+    // source row before publication starts and updates it afterwards (40P01 if publication waits).
+    [PostgreSqlFact]
+    public async Task PublicationAndAConcurrentSourceWriterDoNotDeadlock()
+    {
+        await RunPublishStageAsync(async (context, ct) =>
+        {
+            await using var writer = new NpgsqlConnection(context.ConnectionString);
+            await writer.OpenAsync(ct);
+            await using var writerTransaction = await writer.BeginTransactionAsync(ct);
+            await using (var hold = new NpgsqlCommand(
+                "SELECT 1 FROM messages WHERE id=@message FOR NO KEY UPDATE", writer, writerTransaction))
+            {
+                hold.Parameters.AddWithValue("message", context.Message);
+                Assert.Equal(1, await hold.ExecuteScalarAsync(ct));
+            }
+            var publication = context.Worker.ProcessOneAsync(ct);
+            await using var monitor = new NpgsqlConnection(context.ConnectionString);
+            await monitor.OpenAsync(ct);
+            await using (var waiting = new NpgsqlCommand("""
+                SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE application_name=@application
+                    AND wait_event_type='Lock' AND @writer=ANY(pg_blocking_pids(pid)));
+                """, monitor))
+            {
+                waiting.Parameters.AddWithValue("application", context.Application);
+                waiting.Parameters.AddWithValue("writer", writer.ProcessID);
+                // Either publication returned without waiting, or it waits on the writer's row.
+                while (!publication.IsCompleted && await waiting.ExecuteScalarAsync(ct) is not true)
+                    await Task.Delay(10, ct);
+            }
+            await using (var steer = new NpgsqlCommand(
+                "UPDATE messages SET content=content || ' Steered.' WHERE id=@message", writer, writerTransaction))
+            {
+                steer.Parameters.AddWithValue("message", context.Message);
+                Assert.Equal(1, await steer.ExecuteNonQueryAsync(ct));
+            }
+            await writerTransaction.CommitAsync(ct);
+            Assert.True(await publication);
+            // Nothing was published from evidence a writer held; the edit then made the job stale.
+            var (stage, _, failure, _) = await context.JobAsync(ct);
+            Assert.Equal(("stale", "source_changed"), (stage, failure));
+            Assert.Equal(0, await context.ScalarAsync<int>(
+                "SELECT published_count FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct));
+            Assert.Empty(await context.Catalog.SearchForLearningAsync(context.Owner, context.Agent, "zebra archive", ct));
+        });
+    }
+
+    // A job that went stale after it was selected for publication publishes nothing: the stage is
+    // checked under the job lock, and the job keeps its stale state.
+    [PostgreSqlFact]
+    public async Task PublicationChecksTheJobStageUnderItsLock()
+    {
+        await RunPublishStageAsync(async (context, ct) =>
+        {
+            var job = Assert.IsType<SkillLearningJob>(await context.Store.NextAsync(ct));
+            Assert.Equal("publish", job.Stage);
+            await context.ExecuteAsync("""
+                UPDATE skill_learning_jobs SET stage='stale',failure_category='source_changed'
+                WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)
+                """, ct);
+            await context.Store.PublishAsync(job, ct);
+            Assert.Equal("stale", (await context.JobAsync(ct)).Stage);
+            Assert.Empty(await context.Catalog.SearchForLearningAsync(context.Owner, context.Agent, "zebra archive", ct));
+        });
+    }
+
+    private sealed class PublishContext(string connectionString, string application, NpgsqlConnection connection,
+        SkillStore catalog, SkillLearningStore store, SkillLearningWorker worker, Guid owner, Guid agent, Guid conversation, Guid message)
+    {
+        internal string ConnectionString => connectionString;
+        internal string Application => application;
+        internal SkillStore Catalog => catalog;
+        internal SkillLearningStore Store => store;
+        internal SkillLearningWorker Worker => worker;
+        internal Guid Owner => owner;
+        internal Guid Agent => agent;
+        internal Guid Message => message;
+
+        internal async Task ExecuteAsync(string sql, CancellationToken ct)
+        {
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+
+        internal async Task<T> ScalarAsync<T>(string sql, CancellationToken ct)
+        {
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            return Assert.IsType<T>(await command.ExecuteScalarAsync(ct));
+        }
+
+        internal async Task<(string Stage, int Attempts, string? Failure, bool Deferred)> JobAsync(CancellationToken ct)
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT stage,attempts,failure_category,available_at>clock_timestamp() FROM skill_learning_jobs
+                WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)
+                """, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            Assert.True(await reader.ReadAsync(ct));
+            var result = (reader.GetString(0), reader.GetInt32(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetBoolean(3));
+            Assert.False(await reader.ReadAsync(ct));
+            return result;
+        }
+    }
+
+    // Runs discovery, distillation and review with the mocked learner, leaving one shadow candidate
+    // at the publish stage; the store's connections carry a distinct application name.
+    private static async Task RunPublishStageAsync(Func<PublishContext, CancellationToken, Task> scenario)
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var identity = $"skill-publish-{Guid.NewGuid():N}";
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(cs, identity, "Skill publish test"));
+        var application = $"skill-publish-{Guid.NewGuid():N}";
+        var config = PostgresTestSupport.Configuration(new NpgsqlConnectionStringBuilder(cs) { ApplicationName = application }.ConnectionString,
+            identity, "Skill publish test");
+        var ct = TestContext.Current.CancellationToken;
+        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
+        try
+        {
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(ct);
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill publish','');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill publish');
+                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);
+                await seed.ExecuteNonQueryAsync(ct);
+            }
+            var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            await store.RequestHistoryAsync(owner.Id, agent, ct);
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct)) with
+            { RequestTimeout = TimeSpan.FromSeconds(5) };
+            var plugin = new LearningPlugin(provider.Type, true, message, false, false, false, null, false, null, false, false, false);
+            var activity = new SkillProviderActivity();
+            using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
+                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
+            using (activity.BeginForeground(provider)) Assert.True(await worker.ProcessOneAsync(ct));
+            var context = new PublishContext(cs, application, connection, catalog, store, worker, owner.Id, agent, conversation, message);
+            await context.ExecuteAsync("UPDATE skill_learning_jobs SET available_at=clock_timestamp() WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
+            for (var stage = 0; stage < 3; stage++) Assert.True(await worker.ProcessOneAsync(ct));
+            Assert.Equal(3, plugin.Calls);
+            Assert.Equal("publish", (await context.JobAsync(ct)).Stage);
+            await scenario(context, ct);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     private sealed class Registry(ProviderConfig provider) : IProviderRegistryReader
     {
         public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
