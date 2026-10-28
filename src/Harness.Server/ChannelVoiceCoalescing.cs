@@ -68,7 +68,13 @@ internal static class ChannelVoiceCoalescing
                     CHECK (NOT voice_coalescing OR channel_mode='voice');
             END IF;
             -- Set by compare-and-set immediately before a reply's first audio reaches the bridge.
-            ALTER TABLE channel_voice_outbox ADD COLUMN IF NOT EXISTS first_audio_at timestamp with time zone;
+            IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='channel_voice_outbox'::regclass
+                AND attname='first_audio_at' AND NOT attisdropped) THEN
+                ALTER TABLE channel_voice_outbox ADD COLUMN first_audio_at timestamp with time zone;
+                -- A delivery already playing before the marker existed may have been heard: marked
+                -- (at its claim), it is recovered as indeterminate and never superseded.
+                UPDATE channel_voice_outbox SET first_audio_at=updated_at WHERE status='playing';
+            END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='channel_voice_outbox'::regclass
                 AND conname='channel_voice_outbox_first_audio_check') THEN
                 ALTER TABLE channel_voice_outbox ADD CONSTRAINT channel_voice_outbox_first_audio_check
@@ -147,9 +153,9 @@ internal static class ChannelVoiceCoalescing
     /// The events waiting behind the head at its address, in FIFO order and locked: each triggering
     /// utterance of an enabled allowed speaker joins (within the remaining count and byte budget), and
     /// each one the head's admission would have ignored on its own (unknown speaker, agent name not
-    /// spoken) is ignored with the same disposition. The scan stops at the first event that cannot be
-    /// taken now (another kind or mode, a claimed or annotated event, or the budget), so the inbox stays
-    /// strictly FIFO.
+    /// spoken) is ignored with the same disposition. The scan stops at the first message that cannot be
+    /// taken now (another mode, a claimed or annotated message, or the budget), so the inbox's message
+    /// order stays strictly FIFO (commands are outside that order, as in the inbox claim).
     /// </summary>
     internal static async Task<Waiting> ReadWaitingAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Route route, Guid headId, DateTime headCreatedAt, int remainingUtterances, long remainingBytes,
@@ -235,9 +241,10 @@ internal static class ChannelVoiceCoalescing
     /// (<see cref="ProviderCapabilities.DeferredToolExecution"/>), where every tool start is recorded
     /// before it executes; a provider that runs tools inside its own process could have started one
     /// unseen. Locks the conversation row (waiting, as every admission does), then the run and its tool
-    /// rows, so no tool can start and no output can be saved between this decision and the caller's
-    /// commit. The run worker locks a run before its conversation, so the run and tool locks never
-    /// wait: rows locked by other work make the result <see cref="Latest.Contended"/>.
+    /// rows, so no tool can start and no provider turn can be recorded between this decision and the
+    /// caller's commit (output saved without the run lock, such as reasoning, can still land; it belongs
+    /// to the run the caller hides). The run worker locks a run before its conversation, so the run and
+    /// tool locks never wait: rows locked by other work make the result <see cref="Latest.Contended"/>.
     /// <see cref="Latest.Active"/> tells whether the latest run is queued or running, whether or not it
     /// can be superseded. Whether a terminal turn's reply is still unheard is the caller's
     /// compare-and-set (<see cref="SkipUnheardReplyAsync"/>).

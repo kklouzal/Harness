@@ -424,6 +424,62 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task RowsOtherWorkHoldsDeferTheDecisionAndTheReplacedTurnCannotStartItsTool()
+    {
+        await WithVoiceFixtureAsync("contended", async voice =>
+        {
+            var first = await voice.SayAsync("a1", "allowed", "james", "Nova, back up the files");
+            var r1 = await voice.RunOfAsync(first);
+            await voice.StartAsync(r1);
+            // Requested but not started: nothing has run, so the turn can still be replaced.
+            await voice.ToolAsync(r1, ExecTool.Name, 1, finished: false);
+            var tool = await ScalarAsync<Guid>(voice.Cs, "SELECT id FROM tool_executions WHERE run_id=@id", r1);
+            await ExecuteAsync(voice.Cs, "UPDATE tool_executions SET status='pending', started_at=NULL WHERE id=@id", tool);
+            await voice.ReceiveAsync("b1", "ann", null, "and the photos");
+
+            // While other work holds the run or one of its tools (the run worker saving or starting
+            // a tool), nothing is decided: the utterance waits and the turn is untouched.
+            foreach (var (table, id) in new[] { ("runs", r1), ("tool_executions", tool) })
+            {
+                await using var connection = new NpgsqlConnection(voice.Cs);
+                await connection.OpenAsync();
+                await using var hold = await connection.BeginTransactionAsync();
+                await using (var command = new NpgsqlCommand($"SELECT 1 FROM {table} WHERE id=@id FOR UPDATE", connection, hold))
+                {
+                    command.Parameters.AddWithValue("id", id);
+                    Assert.NotNull(await command.ExecuteScalarAsync());
+                }
+                var waiting = await voice.ProcessHeadAsync();
+                Assert.Equal("received:waiting_for_active_run", await voice.EventAsync(waiting.Id));
+                Assert.Equal("running", await voice.RunStateAsync(r1));
+                Assert.Equal(0L, await voice.SupersedesAsync());
+                await hold.RollbackAsync();
+            }
+
+            var second = (await voice.ProcessHeadAsync()).Id;
+            Assert.Equal("cancelled:hidden", await voice.RunStateAsync(r1));
+            Assert.Equal("[user: james]: Nova, back up the files\n\n[user: Ann]: and the photos",
+                await voice.InputAsync(await voice.RunOfAsync(second)));
+            // The replaced turn's worker can no longer start the tool it had requested.
+            var claim = new RunWorker.RunClaim(r1, voice.Owner, voice.Conversation.Id, Guid.NewGuid(), "Local",
+                voice.ProviderType, null, "m", null, TimeSpan.FromMinutes(1));
+            await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                RunWorker.PersistToolStartedAsync(voice.Cs, claim, tool, CancellationToken.None));
+            Assert.Equal("execution_failed:true", await ScalarAsync<string>(voice.Cs,
+                "SELECT status || ':' || (started_at IS NULL)::text FROM tool_executions WHERE id=@id", tool));
+            // Output its worker was saving without the run lock when the supersede committed still
+            // belongs to the hidden run: the model never sees it.
+            var late = Guid.NewGuid();
+            await ExecuteAsync(voice.Cs, """
+                INSERT INTO reasoning_messages (id, owner_user_id, conversation_id, run_id, run_sequence, content)
+                SELECT @id, owner_user_id, conversation_id, id, 20, 'late thought' FROM runs WHERE id=@owner
+                """, late, r1);
+            Assert.False(await ScalarAsync<bool>(voice.Cs,
+                $"SELECT {TranscriptVisibility.ToolSql("r")} FROM reasoning_messages r WHERE r.id=@id", late));
+        });
+    }
+
+    [PostgreSqlFact]
     public async Task ProvidersRunningTheirOwnToolsAndUnclaimedTurnsAreJudgedByWhatTheyMayHaveRun()
     {
         await WithVoiceFixtureAsync("providers", async voice =>

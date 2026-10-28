@@ -101,6 +101,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.NotNull(provider);
             var voiceId = Guid.NewGuid();
             var textId = Guid.NewGuid();
+            var accountId = Guid.NewGuid();
             await using var connection = new NpgsqlConnection(scoped.ConnectionString);
             await connection.OpenAsync();
             async Task<string> ExecuteAsync(string sql, Guid? id = null)
@@ -131,7 +132,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             {
                 seed.Parameters.AddWithValue("owner", owner.Id);
                 seed.Parameters.AddWithValue("agent", Guid.NewGuid());
-                seed.Parameters.AddWithValue("account", Guid.NewGuid());
+                seed.Parameters.AddWithValue("account", accountId);
                 seed.Parameters.AddWithValue("voice_conversation", Guid.NewGuid());
                 seed.Parameters.AddWithValue("text_conversation", Guid.NewGuid());
                 seed.Parameters.AddWithValue("voice", voiceId);
@@ -159,6 +160,39 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await DatabaseInitializer.InitializeAsync(configuration);
             Assert.Equal("", await ExecuteAsync(
                 "SELECT conname FROM pg_constraint WHERE conrelid='channel_inbound_events'::regclass AND conname='channel_inbound_events_run_id_key'"));
+
+            // A delivery already playing when the first-audio marker is added may have been heard:
+            // it is marked (at its claim), so recovery records it indeterminate and no supersede skips
+            // it. A queued one is not.
+            await using (var deliveries = new NpgsqlCommand("""
+                INSERT INTO channel_inbound_events(id,owner_user_id,account_id,event_key,kind,conversation_kind,
+                    native_scope_id,native_conversation_id,native_user_id,native_message_id,content,channel_mode,status)
+                SELECT event.id,@owner,@account,'message:' || event.id,'message','group','schema-scope','voice',
+                       'speaker','native-' || event.id,'hello','voice','admitted'
+                FROM (VALUES (@playing), (@queued)) event(id);
+                INSERT INTO channel_voice_outbox(id,owner_user_id,account_id,binding_id,source_event_id,
+                    native_scope_id,native_conversation_id,content,status,attempt_count,lease_until)
+                VALUES (@playing,@owner,@account,@binding,@playing,'schema-scope','voice','reply','playing',1,
+                        clock_timestamp() + interval '30 minutes'),
+                       (@queued,@owner,@account,@binding,@queued,'schema-scope','voice','reply','queued',0,NULL);
+                ALTER TABLE channel_voice_outbox DROP COLUMN first_audio_at CASCADE;
+                """, connection))
+            {
+                deliveries.Parameters.AddWithValue("owner", owner.Id);
+                deliveries.Parameters.AddWithValue("account", accountId);
+                deliveries.Parameters.AddWithValue("binding", voiceId);
+                deliveries.Parameters.AddWithValue("playing", Guid.NewGuid());
+                deliveries.Parameters.AddWithValue("queued", Guid.NewGuid());
+                await deliveries.ExecuteNonQueryAsync();
+            }
+            await DatabaseInitializer.InitializeAsync(configuration);
+            Assert.Equal("playing=true queued=false", await ExecuteAsync("""
+                SELECT string_agg(status || '=' || (first_audio_at IS NOT DISTINCT FROM updated_at)::text, ' '
+                    ORDER BY status)
+                FROM channel_voice_outbox WHERE binding_id=@id
+                """, voiceId));
+            Assert.Equal("channel_voice_outbox_first_audio_check", await ExecuteAsync(
+                "SELECT conname FROM pg_constraint WHERE conrelid='channel_voice_outbox'::regclass AND conname='channel_voice_outbox_first_audio_check'"));
         }
         catch (Exception exception)
         {
