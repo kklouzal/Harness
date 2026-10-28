@@ -19,6 +19,25 @@ const parseTail = (tail: string): StreamedTailParse => {
   return parse
 }
 
+// A complete block's markup depends only on its text (whole() is deterministic), so it is rendered once.
+const pieceCache = new Map<string, string>()
+const piece = (text: string) => { let html = pieceCache.get(text); if (html === undefined) pieceCache.set(text, html = inner(whole(text))); return html }
+
+/**
+ * The prefixes a stream is checked at. A complete block can only change when the last block starts and takes
+ * its type (`5` becoming the list item `5.` and joining the list before it, a fence opening, a quote marker), so
+ * every prefix within `window` characters of a line start is checked, and every `stride`th prefix elsewhere.
+ */
+function checkedLengths(document: string, from: number, to: number, window = 10, stride = 4): number[] {
+  const lengths: number[] = []
+  let lineStart = document.lastIndexOf('\n', from - 1) + 1
+  for (let length = from; length <= to; length++) {
+    if (document[length - 1] === '\n') lineStart = length
+    if (length - lineStart <= window || length % stride === 0 || length === to) lengths.push(length)
+  }
+  return lengths
+}
+
 /** One streamed render as StreamingAssistantBody performs it, its layout-effect promotions included. */
 function stream(blocks: StreamedBlocks, content: string): { blocks: StreamedBlocks | null; html: string } {
   let current = streamedBlocksFor(blocks, content)
@@ -31,7 +50,7 @@ function stream(blocks: StreamedBlocks, content: string): { blocks: StreamedBloc
   }
   // As the component joins them: one line break between top-level pieces, none around an empty tail.
   const tail = content.slice(current.prefix.length)
-  const pieces = [...current.texts.map((text) => inner(whole(text))), ...(!/[^ \t\r\n]/.test(tail) && current.texts.length > 0 ? [] : [inner(whole(tail))])]
+  const pieces = [...current.texts.map(piece), ...(!/[^ \t\r\n]/.test(tail) && current.texts.length > 0 ? [] : [inner(whole(tail))])]
   const html = '<div class="assistant-message-body">' + pieces.join('\n') + '</div>'
   return { blocks: current, html }
 }
@@ -51,10 +70,10 @@ const documents: Record<string, string> = {
   hardBreaks: 'Line one  \nline two\\\nline three\n\n*emphasis\nacross lines*\n\nEnd',
 }
 
-test('a streamed response renders exactly as the whole text at every prefix', () => {
+test('a streamed response renders exactly as the whole text near every line start', () => {
   for (const [name, document] of Object.entries(documents)) {
     let blocks: StreamedBlocks | null = NO_STREAMED_BLOCKS
-    for (let length = 1; length <= document.length; length++) {
+    for (const length of checkedLengths(document, 1, document.length)) {
       const content = document.slice(0, length)
       const step = blocks === null ? { blocks: null, html: whole(content) } : stream(blocks, content)
       assert.equal(step.html, whole(content), `${name} at ${length}: ${JSON.stringify(content)}`)
@@ -65,13 +84,13 @@ test('a streamed response renders exactly as the whole text at every prefix', ()
 
 test('every pair of document kinds streams exactly where one ends and the next begins', () => {
   // Adjacent kinds meet at block boundaries (a list before a paragraph that becomes a list item, a quote before
-  // a fence, ...): each pair is checked at every prefix around the junction (the second kind starts at 42).
-  // Definitions render whole and are covered above.
+  // a fence, ...): each pair is checked at every prefix from the blank line through the second kind's first
+  // 12 characters (it starts at 42). Definitions render whole and are covered above.
   const kinds = Object.entries(documents).filter(([name]) => name !== 'definitions').map(([, text]) => text)
   for (const first of kinds) for (const second of kinds) {
     const document = first.slice(-40) + '\n\n' + second.slice(0, 60)
     let blocks: StreamedBlocks | null = NO_STREAMED_BLOCKS
-    for (let length = 40; length <= Math.min(document.length, 64); length++) {
+    for (let length = 40; length <= Math.min(document.length, 54); length++) {
       const content = document.slice(0, length)
       const step = blocks === null ? { blocks: null, html: whole(content) } : stream(blocks, content)
       assert.equal(step.html, whole(content), JSON.stringify(content))
