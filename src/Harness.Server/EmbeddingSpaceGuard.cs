@@ -31,6 +31,10 @@ internal sealed class EmbeddingSpaceGuard
     private readonly TimeProvider _clock;
     private DateTimeOffset _lastRun = DateTimeOffset.MinValue;
     private DateTimeOffset _nextDue = DateTimeOffset.MinValue;
+    // Owner keyset cursor of the global pass: each pass verifies at most OwnersPerPass owners after
+    // the previous pass's last one and wraps at the end, so every owner is verified once per cycle.
+    private Guid? _ownerCursor;
+    internal int OwnersPerPass { get; init; } = MaxOwnersPerPass;
 
     [ActivatorUtilitiesConstructor]
     public EmbeddingSpaceGuard(
@@ -87,7 +91,9 @@ internal sealed class EmbeddingSpaceGuard
         _lastRun = _clock.GetUtcNow();
         _nextDue = _lastRun + VerificationInterval;
         var adopted = 0;
-        foreach (var (provider, fingerprint) in await ReadDefaultProvidersAsync(ownerUserId, cancellationToken))
+        foreach (var (provider, fingerprint) in ownerUserId is null
+                     ? await NextOwnerPageAsync(cancellationToken)
+                     : await ReadDefaultProvidersAsync(ownerUserId, null, cancellationToken))
         {
             try
             {
@@ -154,8 +160,20 @@ internal sealed class EmbeddingSpaceGuard
         return true;
     }
 
+    // The next page of the global pass. A short page ends the cycle; an empty page after a cursor
+    // restarts it at once instead of spending a whole interval on nothing.
+    internal async Task<IReadOnlyList<(ProviderConfig Provider, byte[] Fingerprint)>> NextOwnerPageAsync(
+        CancellationToken cancellationToken)
+    {
+        var page = await ReadDefaultProvidersAsync(null, _ownerCursor, cancellationToken);
+        if (page.Count == 0 && _ownerCursor is not null)
+            page = await ReadDefaultProvidersAsync(null, null, cancellationToken);
+        _ownerCursor = page.Count < OwnersPerPass ? null : page[^1].Provider.OwnerUserId;
+        return page;
+    }
+
     private async Task<IReadOnlyList<(ProviderConfig Provider, byte[] Fingerprint)>> ReadDefaultProvidersAsync(
-        Guid? ownerUserId, CancellationToken cancellationToken)
+        Guid? ownerUserId, Guid? afterOwnerUserId, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model, p.request_timeout_seconds,
@@ -165,6 +183,7 @@ internal sealed class EmbeddingSpaceGuard
             JOIN providers p ON p.id=d.default_embedding_provider_id AND p.owner_user_id=d.owner_user_id
             WHERE p.enabled AND p.embedding_dimensions IS NOT NULL
               AND (@owner::uuid IS NULL OR d.owner_user_id=@owner)
+              AND (@after::uuid IS NULL OR d.owner_user_id>@after)
               -- An owner with nothing indexed or queued has no vectors to protect;
               -- its first failing index attempt requests verification instead.
               AND (EXISTS (SELECT 1 FROM agent_memories am WHERE am.owner_user_id=d.owner_user_id)
@@ -177,8 +196,9 @@ internal sealed class EmbeddingSpaceGuard
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("limit", MaxOwnersPerPass);
+        command.Parameters.AddWithValue("limit", OwnersPerPass);
         command.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, (object?)ownerUserId ?? DBNull.Value);
+        command.Parameters.AddWithValue("after", NpgsqlDbType.Uuid, (object?)afterOwnerUserId ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var providers = new List<(ProviderConfig, byte[])>();
         while (await reader.ReadAsync(cancellationToken))

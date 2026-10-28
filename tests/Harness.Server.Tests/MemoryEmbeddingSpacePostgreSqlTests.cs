@@ -170,13 +170,37 @@ public sealed partial class MemoryStorePostgreSqlTests
             fixture.OwnerA))!);
     }
 
+    // The global pass is bounded per pass but pages with an owner cursor, so owners beyond the first
+    // page are verified on later passes instead of never (each pass previously re-read the same page).
+    [PostgreSqlFact]
+    public async Task GlobalVerificationPagesEveryEligibleOwnerAcrossBoundedPasses()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+        var store = fixture.Store(handler);
+        await IndexAsync(fixture, store, await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "owner a"));
+        // A queued job makes the second owner eligible without indexing it.
+        await fixture.InsertMessageAsync(fixture.AgentOtherOwner, fixture.ConversationOtherOwner, "user", "owner b");
+        var guard = SpaceGuard(handler, ownersPerPass: 1);
+        var visited = new HashSet<Guid>();
+        // The shared database holds other owners too; one full cycle ends when an owner repeats.
+        for (var pass = 0; pass < 100_000; pass++)
+        {
+            var page = await guard.NextOwnerPageAsync(CancellationToken.None);
+            Assert.InRange(page.Count, 1, 1);
+            if (!visited.Add(page[0].Provider.OwnerUserId)) break;
+        }
+        Assert.Contains(fixture.OwnerA, visited);
+        Assert.Contains(fixture.OwnerB, visited);
+    }
+
     private static async Task IndexAsync(Fixture fixture, MemoryStore store, Guid sourceId)
     {
         await fixture.PrioritizeJobsAsync(sourceId);
         Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
     }
 
-    private static EmbeddingSpaceGuard SpaceGuard(HttpMessageHandler handler)
+    private static EmbeddingSpaceGuard SpaceGuard(HttpMessageHandler handler, int ownersPerPass = 100)
     {
         var factory = new Factory(handler);
         var context = new OpenAiCompatibleContextService(factory);
@@ -187,7 +211,7 @@ public sealed partial class MemoryStorePostgreSqlTests
             new LlamaCppProviderAdapter(context, status, transport, embeddings),
             new VllmProviderAdapter(context, status, transport, embeddings)]);
         return new EmbeddingSpaceGuard(PostgreSqlFactAttribute.ConnectionString!, catalog,
-            NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System);
+            NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System) { OwnersPerPass = ownersPerPass };
     }
 
     private static async Task<(int Generation, int Dimensions, string? ConfiguredDimensions)> ReadEmbeddingSpaceAsync(Guid owner)
