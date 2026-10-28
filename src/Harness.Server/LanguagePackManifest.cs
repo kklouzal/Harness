@@ -221,7 +221,10 @@ internal sealed partial record LanguagePackManifest(
             if (checks.Select(check => check.Id).Distinct(StringComparer.Ordinal).Count() != checks.Length)
                 throw new LanguagePackManifestException("$.project_checks", "check ids must be unique");
             return new LanguagePackManifest(id, version, language, summary, files, requires, components, server,
-                linters, formatter, toolchain, ignores, notes, sha256) { ProjectChecks = checks };
+                linters, formatter, toolchain, ignores, notes, sha256)
+            {
+                ProjectChecks = checks
+            };
         }
 
         private LanguagePackProjectCheck ProjectCheck(JsonElement element, string path, IReadOnlyList<LanguagePackFilePattern> packFiles)

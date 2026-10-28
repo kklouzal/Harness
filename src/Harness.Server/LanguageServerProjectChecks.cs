@@ -149,7 +149,9 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
                 else if (files.Count == 0)
                     return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, null) with
                     {
-                        Scope = scope, ScopedPaths = scopedPaths, AnalyzedFiles = 0
+                        Scope = scope,
+                        ScopedPaths = scopedPaths,
+                        AnalyzedFiles = 0
                     };
             }
         }
@@ -164,7 +166,8 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
             if (files.Count == 0)
                 return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, "No file of this check exists in the worktree.") with
                 {
-                    Scope = scope, AnalyzedFiles = 0
+                    Scope = scope,
+                    AnalyzedFiles = 0
                 };
         }
 
@@ -242,7 +245,9 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
         var found = new List<string>();
         var options = new EnumerationOptions
         {
-            RecurseSubdirectories = false, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true,
+            RecurseSubdirectories = false,
+            AttributesToSkip = FileAttributes.ReparsePoint,
+            IgnoreInaccessible = true,
             ReturnSpecialDirectories = false
         };
         var pending = new Stack<(string Directory, string Relative, int Depth)>();
@@ -359,8 +364,11 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
     {
         var baseline = ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, null) with
         {
-            DurationMs = run.DurationMilliseconds, CpuMs = run.CpuMilliseconds, PeakRssBytes = run.PeakResidentBytes,
-            ScopedPaths = scopedPaths, AnalyzedFiles = fileCount
+            DurationMs = run.DurationMilliseconds,
+            CpuMs = run.CpuMilliseconds,
+            PeakRssBytes = run.PeakResidentBytes,
+            ScopedPaths = scopedPaths,
+            AnalyzedFiles = fileCount
         };
         if (run.TimedOut)
         {
@@ -497,7 +505,9 @@ internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager m
 
     private static readonly EnumerationOptions TreeOptions = new()
     {
-        RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true
+        RecurseSubdirectories = true,
+        AttributesToSkip = FileAttributes.ReparsePoint,
+        IgnoreInaccessible = true
     };
 
     internal static long TreeBytes(string directory)

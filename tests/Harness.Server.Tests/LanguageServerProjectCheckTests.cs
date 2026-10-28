@@ -213,7 +213,8 @@ public sealed class LanguageServerProjectCheckTests : IAsyncDisposable
     {
         await using var runtime = new LanguageRuntimeFixture(new LanguageRuntimeOptions
         {
-            MaximumProjectCheckItems = 100, MaximumProjectCheckOutputBytes = 256 << 10
+            MaximumProjectCheckItems = 100,
+            MaximumProjectCheckOutputBytes = 256 << 10
         });
         var manifest = LanguagePackTestKit.Manifest();
         manifest["project_checks"] = new JsonArray(Check("many", "project", ["many", "250"]), Check("flood", "project", ["flood", "2"]));
