@@ -1,6 +1,7 @@
 import { createElement, Fragment, type ReactNode } from 'react'
 import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
 import type { ExecJob, ExecJobStatus, InteractiveSession } from './appTypes.ts'
+import { compactByteCount, compactElapsed } from './byteCount.ts'
 import { decodeExecJobScheduling, execJobReadiness } from './execJobScheduling.ts'
 import { isRecord } from './jsonValues.ts'
 
@@ -87,12 +88,6 @@ export function requestExecJobCancellation<T>(
   return request(execJobCancelPath(conversationId, jobId), { method: 'POST' })
 }
 
-function formatExecJobBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes.toLocaleString()} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
-}
-
 export function safeExecJobRelativePath(path: string | null): string | null {
   if (!path || path.startsWith('/') || path.includes('\\') || path.includes('\0')) return null
   const segments = path.split('/')
@@ -101,12 +96,8 @@ export function safeExecJobRelativePath(path: string | null): string | null {
   return path
 }
 
-function formatDuration(job: ExecJob): string | null {
-  if (!job.startedAt || !job.completedAt) return null
-  const elapsed = Date.parse(job.completedAt) - Date.parse(job.startedAt)
-  if (!Number.isFinite(elapsed) || elapsed < 0) return null
-  return elapsed < 1000 ? `${elapsed} ms` : `${(elapsed / 1000).toFixed(elapsed < 10_000 ? 1 : 0)} s`
-}
+const formatDuration = (job: ExecJob): string | null =>
+  job.startedAt && job.completedAt ? compactElapsed(job.startedAt, job.completedAt) : null
 
 function value(label: string, content: ReactNode) {
   return createElement('div', { key: label }, createElement('dt', null, label), createElement('dd', null, content))
@@ -117,7 +108,7 @@ function output(label: string, text: string, bytes: number, truncated: boolean,
   return createElement('section', { className: 'job-output', key: label },
     createElement('div', { className: 'job-output-heading' },
       createElement('strong', null, label),
-      createElement('span', null, `${formatExecJobBytes(bytes)} recorded · ${truncated ? 'showing bounded tail' : 'no truncation reported'}`),
+      createElement('span', null, `${compactByteCount(bytes)} recorded · ${truncated ? 'showing bounded tail' : 'no truncation reported'}`),
     ),
     available === false
       ? createElement('p', { role: 'alert', className: 'job-error' },
@@ -215,7 +206,7 @@ export function RuntimeInspectorBody({
           value('Session ID', createElement('code', null, session.sessionId)),
           value('Run ID', createElement('code', null, session.runId)),
           value('Started', createElement('time', { dateTime: session.startedAt }, new Date(session.startedAt).toLocaleString())),
-          value('Terminal output', `${formatExecJobBytes(session.outputBytes)} / 1.0 MiB retained`),
+          value('Terminal output', `${compactByteCount(session.outputBytes)} / 1.0 MiB retained`),
           session.completedAt
             ? value('Completed', createElement('time', { dateTime: session.completedAt }, new Date(session.completedAt).toLocaleString()))
             : null,
@@ -244,7 +235,7 @@ export function RuntimeInspectorBody({
           createElement('span', { className: `job-status ${job.status}` }, job.status),
           createElement('code', null, job.command),
           createElement('small', null,
-            `Created ${new Date(job.createdAt).toLocaleString()} · ${formatExecJobBytes(job.stdoutBytes)} out · ${formatExecJobBytes(job.stderrBytes)} err`,
+            `Created ${new Date(job.createdAt).toLocaleString()} · ${compactByteCount(job.stdoutBytes)} out · ${compactByteCount(job.stderrBytes)} err`,
           ),
           job.completedAt && createElement('small', { className: 'job-list-terminal' },
             `Completed ${new Date(job.completedAt).toLocaleString()}${job.exitCode === null ? '' : ` · exit ${job.exitCode}`}`,
@@ -292,7 +283,7 @@ export function RuntimeInspectorBody({
           : 'Not completed'),
         duration ? value('Duration', duration) : null,
         selectedJob.exitCode !== null ? value('Exit code', selectedJob.exitCode) : null,
-        value('Output', `${formatExecJobBytes(selectedJob.stdoutBytes)} stdout · ${formatExecJobBytes(selectedJob.stderrBytes)} stderr`),
+        value('Output', `${compactByteCount(selectedJob.stdoutBytes)} stdout · ${compactByteCount(selectedJob.stderrBytes)} stderr`),
         stdoutPath ? value('stdout relative path', createElement('code', null, stdoutPath)) : null,
         stderrPath ? value('stderr relative path', createElement('code', null, stderrPath)) : null,
       ),

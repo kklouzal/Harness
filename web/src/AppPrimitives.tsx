@@ -17,7 +17,7 @@ import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
 import { McpReceiptResourceLinks, type McpResourceLinkActions } from './McpResourceLinks.tsx'
 import { fileToolDiff } from './fileToolDiff.ts'
 import { Icon } from './icons.tsx'
-import { compactByteCount } from './byteCount.ts'
+import { compactByteCount, compactElapsed } from './byteCount.ts'
 import { SubagentLink, type SubagentLinks } from './SubagentLink.tsx'
 import { isSubagentTool } from './subagents.ts'
 import { mcpProgressText, type McpToolProgress } from './mcp.ts'
@@ -82,14 +82,8 @@ function compactionUsage(
     : `${compactByteCount(usage)} of the ${compactByteCount(maximum)} transcript limit${percentage}`
 }
 
-function compactionDuration(compaction: ConversationCompaction): string | null {
-  if (!compaction.completedAt) return null
-  const milliseconds = Date.parse(compaction.completedAt) - Date.parse(compaction.createdAt)
-  if (!Number.isFinite(milliseconds) || milliseconds < 0) return null
-  return milliseconds < 1_000
-    ? `${milliseconds} ms`
-    : `${(milliseconds / 1_000).toFixed(milliseconds < 10_000 ? 1 : 0)} s`
-}
+const compactionDuration = (compaction: ConversationCompaction): string | null =>
+  compaction.completedAt ? compactElapsed(compaction.createdAt, compaction.completedAt) : null
 
 export function ConversationCompactionBubble({
   compaction,

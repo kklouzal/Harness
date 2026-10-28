@@ -5,7 +5,7 @@ import {
   type FileContent, type InvariantViolation, type PullRequest, type UpstreamView,
 } from './codingApi.ts'
 import {
-  aheadBehindLabel, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
+  ARCHIVED_WORKTREE_TITLE, aheadBehindLabel, archivedWorktreeDetail, checksPresentation, modeSwitchBusyText, pullRequestPresentation, type ModeSwitch, type ProjectStorageView,
 } from './codingModel.ts'
 import { STORAGE_RECOVERY_POLL_MS, type Loadable } from './codingHooks.ts'
 import { Dialog, SegmentedControl } from './AppPrimitives.tsx'
@@ -67,6 +67,7 @@ export const CodingBar = memo(function CodingBar({
         <span className="branch-chip" title={`Branch ${snapshot.branch}, based on ${snapshot.base}`}>
           <Icon name="branch" />
           <code>{snapshot.branch}</code>
+          {snapshot.worktreeState === 'removed' && <span className="tone-badge tone-neutral" title={ARCHIVED_WORKTREE_TITLE}>Archived</span>}
           {git && <AheadBehind ahead={git.ahead} base={snapshot.base} behind={git.behind} />}
         </span>
         <SegmentedControl
@@ -120,7 +121,8 @@ export const CodingBar = memo(function CodingBar({
         <div className="coding-notice-actions"><button className="secondary-button" onClick={dismissModeSwitch} type="button">Dismiss</button></div>
       </div>}
       {pending && <p className="visually-hidden" role="status">Switching to {modeSwitch.target === 'plan' ? 'Plan' : 'Build'} mode…</p>}
-      {planOpen && project && <PlanDialog branch={snapshot.branch} close={() => setPlanOpen(false)} planPath={state?.planPath ?? null}
+      {planOpen && project && <PlanDialog archived={snapshot.worktreeState === 'removed'} branch={snapshot.branch} close={() => setPlanOpen(false)}
+        planPath={state?.planPath ?? null}
         project={project} readError={readError} retryRead={retryState} />}
     </section>
   )
@@ -332,8 +334,10 @@ function PullRequestDialog({ repository, base, branch, prefix, kind, action, ope
 }
 
 /** The conversation's plan file (.harness/plans/<conversation>.md) at the branch tip. */
-function PlanDialog({ project, branch, planPath, readError, retryRead, close }: {
+function PlanDialog({ project, archived, branch, planPath, readError, retryRead, close }: {
   project: CodingProject
+  /** The worktree was archived and the branch with it: there is no plan to read (the read would be refused, not "no plan"). */
+  archived: boolean
   branch: string
   /** From the git view; null until it is read. */
   planPath: string | null
@@ -344,7 +348,7 @@ function PlanDialog({ project, branch, planPath, readError, retryRead, close }: 
   const [plan, setPlan] = useState<Loadable<FileContent | null>>({ status: 'loading' })
   const [attempt, setAttempt] = useState(0)
   useEffect(() => {
-    if (!planPath) return
+    if (!planPath || archived) return
     const controller = new AbortController()
     setPlan({ status: 'loading' })
     api<unknown>(codingPaths.file(project.id, planPath, { ref: branch }), { signal: controller.signal })
@@ -355,9 +359,13 @@ function PlanDialog({ project, branch, planPath, readError, retryRead, close }: 
           : { status: 'failed', error: failureText(failure, 'The plan could not be read.') })
       })
     return () => controller.abort()
-  }, [attempt, branch, planPath, project.id])
+  }, [archived, attempt, branch, planPath, project.id])
   let body: ReactNode
-  if (!planPath && readError) body = <div className="error" role="alert">{readError}
+  if (archived) body = <div className="workspace-empty plan-empty" role="status">
+    <h3>{ARCHIVED_WORKTREE_TITLE}</h3>
+    <p className="muted">{archivedWorktreeDetail('plan')}</p>
+  </div>
+  else if (!planPath && readError) body = <div className="error" role="alert">{readError}
     <button onClick={retryRead} type="button">Retry</button></div>
   else if (!planPath || plan.status === 'loading') body = <p className="muted" role="status">Loading the plan…</p>
   else if (plan.status === 'failed') body = <div className="error" role="alert">{plan.error}

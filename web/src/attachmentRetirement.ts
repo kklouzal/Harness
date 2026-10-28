@@ -4,7 +4,7 @@ import { isRecord } from './jsonValues.ts'
 const cleanupCodes = new Set(['copy_changed', 'copy_not_regular', 'workspace_unavailable',
   'cleanup_unavailable', 'active_attachment', 'capture_unconfirmed', 'copies_present'])
 
-/** A503 can certify canonical retirement without certifying physical deletion.
+/** A 503 can certify canonical retirement without certifying physical deletion.
  * Unknown/malformed/different-ID receipts never remove a still-staged UI item.
  */
 export function stagedAttachmentRetirementConfirmed(error: unknown, attachmentId: string): boolean {

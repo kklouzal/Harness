@@ -347,7 +347,9 @@ try {
         error: null, models: (channels ? ['fixture-model', 'secondary-model'] : ['fixture-model']).map(id => ({ id, name: null, displayName: null, description: null, contextMaximum: 262144,
           supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: id === 'fixture-model' })) })
       if (p === '/api/health/live') return json({ status: 'live' })
-      if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
+      if (p === '/api/health/ready') return state.databaseDown
+        ? json({ error: 'The database is unavailable.', status: 'not_ready', database: 'unavailable' }, 503)
+        : json({ status: 'ready', database: 'ready' })
       if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
       if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
         contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
@@ -2626,6 +2628,27 @@ try {
       assert.deepEqual(state.requests.filter((request) => request.method === 'DELETE').map((request) => request.path), [],
         'the dispatched turn\'s file was deleted')
       assert.equal(await page.locator('.queued-turn-list li').count(), 1)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
+    // Health read unavailable at startup (a database restart) is read again while the page is visible.
+    const { context, page, state, requested } = await open({ clock: true })
+    state.databaseDown = true
+    await page.goto(origin)
+    await check('an unavailable startup health reading recovers without a reload', async () => {
+      const summary = page.locator('.system-status > summary')
+      await summary.filter({ hasText: 'System issue' }).waitFor()
+      const reads = requested(/\/api\/health\/ready$/).length
+      state.databaseDown = false
+      await page.clock.runFor(10_500)
+      await summary.filter({ hasText: 'System ready' }).waitFor()
+      assert.equal(requested(/\/api\/health\/ready$/).length, reads + 1)
+      // Once ready, the next read waits the longer interval.
+      await page.clock.runFor(30_000)
+      assert.equal(requested(/\/api\/health\/ready$/).length, reads + 1)
       assert.deepEqual(state.errors, [])
     })
     await context.close()

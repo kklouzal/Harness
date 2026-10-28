@@ -273,6 +273,13 @@ export function observeStorage(current: ProjectStorageView | undefined, event: S
  * (`settled`), so the first tree read never races the storage read; an offline share is never read.
  * `remote` is null while the projects list is loading; a failed list leaves it to the server's gate.
  */
+/** A merged or abandoned conversation's worktree after maintenance removed it (`worktreeState` `removed`): its
+ * branch moved to the project's archive ref, so the live tree, the branch and its plan file cannot be read. */
+export const ARCHIVED_WORKTREE_TITLE = 'This conversation’s worktree was archived'
+export const archivedWorktreeDetail = (view: 'changes' | 'files' | 'plan') =>
+  `${view === 'changes' ? 'Its changes' : view === 'files' ? 'Its working tree and branch' : 'Its plan file'} can no longer be read `
+  + 'here. The checkpoint history stays listed under Checkpoints.'
+
 export function treeWait(remote: boolean | null, storage: ProjectStorageView | null): 'project' | 'share' | 'offline' | null {
   if (remote === null) return 'project'
   if (!remote) return null
