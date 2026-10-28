@@ -415,6 +415,54 @@ public sealed class ProviderAdapterCatalogTests
     }
 
     [Fact]
+    public async Task LlamaCppSlotDiscoveryAbandonedByItsWaiterIsNotReplayedAsAFailure()
+    {
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var propsRequests = 0;
+        var factory = new AnyNamedRecordingHttpClientFactory(async request =>
+        {
+            if (Interlocked.Increment(ref propsRequests) == 1)
+            {
+                await release.Task;
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+            }
+            return Json("{\"total_slots\":2}");
+        });
+        var resolver = new LlamaCppRequestSlotResolver(new OpenAiCompatibleContextService(factory));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "llama.cpp", ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"), "selected-model",
+            TimeSpan.FromSeconds(30), true, 0);
+        using (var abandoned = new CancellationTokenSource())
+        {
+            var first = resolver.ResolveSlotAsync(provider, HarnessProviderRequestLane.ForegroundConversation, abandoned.Token);
+            abandoned.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => first);
+        }
+        // The shared discovery now fails with nobody waiting on it.
+        release.SetResult();
+        var entries = (System.Collections.IDictionary)typeof(LlamaCppRequestSlotResolver)
+            .GetField("entries", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .GetValue(resolver)!;
+        var deadline = DateTime.UtcNow + TimeSpan.FromSeconds(10);
+        while (true)
+        {
+            object entry;
+            lock (typeof(LlamaCppRequestSlotResolver).GetField("gate", System.Reflection.BindingFlags.Instance
+                     | System.Reflection.BindingFlags.NonPublic)!.GetValue(resolver)!)
+                entry = entries.Values.Cast<object>().Single();
+            var lazy = (Lazy<Task<int>>)entry.GetType().GetProperty("Value")!.GetValue(entry)!;
+            if (lazy.Value.IsFaulted) break;
+            Assert.True(DateTime.UtcNow < deadline, "The abandoned discovery did not complete.");
+            await Task.Delay(10);
+        }
+
+        Assert.Equal(0, await resolver.ResolveSlotAsync(
+            provider, HarnessProviderRequestLane.ForegroundConversation, CancellationToken.None));
+        Assert.Equal(2, propsRequests);
+    }
+
+    [Fact]
     public async Task LlamaCppAdapter_DoesNotEmitOutOfRangeSlotForSingleSlotServer()
     {
         string? observedBody = null;

@@ -32,7 +32,8 @@ internal sealed record ChannelInboundReceipt(
     Guid? QuestionId = null,
     long SourceMutationRevision = 0,
     bool AttachmentCleanupPending = false,
-    string? CommandName = null);
+    string? CommandName = null,
+    string? NativeUserName = null);
 
 // The canonical user text of an inbound channel message: the sender prefix of a
 // multi-user channel (ChannelSenderLabel) first, then a native reply's quoted target
@@ -87,14 +88,14 @@ internal sealed class ChannelInboxStore(
                 native_group_id, content, occurred_at, channel_mode,
                 native_reply_message_id, native_reply_user_id,
                 native_reply_occurred_at, native_reply_content, native_reply_user_display_name,
-                native_mentions, native_attachments, question_id, command_name)
+                native_mentions, native_attachments, question_id, command_name, native_user_name)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
                 @user_id, @user_display_name, @message_id, @group_id, @content,
                 @occurred_at, @channel_mode, @reply_message_id, @reply_user_id,
                 @reply_occurred_at, @reply_content, @reply_user_display_name, @mentions, @attachments,
-                @question_id, @command_name)
+                @question_id, @command_name, @user_name)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -113,6 +114,7 @@ internal sealed class ChannelInboxStore(
         AddNullableText(command, "thread_id", input.Address.ThreadId);
         command.Parameters.AddWithValue("user_id", input.NativeUserId);
         AddNullableText(command, "user_display_name", input.NativeUserDisplayName);
+        AddNullableText(command, "user_name", input.NativeUserName);
         command.Parameters.AddWithValue("message_id", input.NativeMessageId);
         AddNullableText(command, "group_id", input.NativeGroupId);
         AddNullableText(command, "content", input.Content);
@@ -182,7 +184,7 @@ internal sealed class ChannelInboxStore(
                       e.native_reply_occurred_at, e.native_reply_content,
                       e.native_mentions::text, e.native_attachments::text,
                       e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending,
-                      e.command_name, e.native_reply_user_display_name;
+                      e.command_name, e.native_reply_user_display_name, e.native_user_name;
             """;
 
     internal async Task<ChannelInboundReceipt?> ClaimAsync(CancellationToken cancellationToken)
@@ -209,7 +211,8 @@ internal sealed class ChannelInboxStore(
             DeserializeList<ChannelMentionTarget>(reader.GetString(20)),
             DeserializeList<ChannelAttachmentReference>(reader.GetString(21)),
             reader.GetInt32(22), reader.GetInt32(23), reader.IsDBNull(24) ? null : reader.GetGuid(24),
-            reader.GetInt64(25), reader.GetBoolean(26), reader.IsDBNull(27) ? null : reader.GetString(27));
+            reader.GetInt64(25), reader.GetBoolean(26), reader.IsDBNull(27) ? null : reader.GetString(27),
+            reader.IsDBNull(29) ? null : reader.GetString(29));
     }
 
     internal async Task<bool> FinishAsync(
@@ -901,7 +904,7 @@ internal sealed class ChannelInboxWorker(
             voiceCoalescing = reader.GetBoolean(7);
             // Decided on first projection and stored with the admitted turn below, so a
             // replay, a later steering or edit, and a binding toggle all keep these labels.
-            senderLabel ??= ChannelSenderLabel.Decide(multiUser, receipt.NativeUserDisplayName,
+            senderLabel ??= ChannelSenderLabel.Decide(multiUser, receipt.NativeUserDisplayName, receipt.NativeUserName,
                 reader.IsDBNull(5) ? null : reader.GetString(5));
             if (receipt.RepliedTo is { } reply)
                 replyLabel ??= ChannelReplyLabel.Decide(reply.NativeUserDisplayName,

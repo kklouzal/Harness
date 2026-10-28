@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import { api, failureText, jsonRequest } from './appApi.ts'
 import {
   codingPaths, decodeCodingTerminal, decodeCodingTerminals, MAX_CODING_TERMINALS, terminalInputBody,
@@ -52,6 +52,18 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   const endedCurrent = current ? ended.find(item => item.terminal.id === current.id) ?? null : null
   const openCount = (views ?? []).length
   const atLimit = openCount >= MAX_CODING_TERMINALS
+  const baseId = useId()
+  const tabRefs = useRef(new Map<string, HTMLButtonElement>())
+  // The tabs follow the tab pattern: one Tab stop on the shown terminal, arrows, Home and End move and show.
+  const onTabKey = (event: KeyboardEvent<HTMLButtonElement>) => {
+    const index = shown.findIndex(view => view.id === current?.id)
+    const next = event.key === 'ArrowRight' ? (index + 1) % shown.length : event.key === 'ArrowLeft' ? (index + shown.length - 1) % shown.length
+      : event.key === 'Home' ? 0 : event.key === 'End' ? shown.length - 1 : null
+    if (next === null || shown.length === 0) return
+    event.preventDefault()
+    setSelected(shown[next]!.id)
+    tabRefs.current.get(shown[next]!.id)?.focus()
+  }
 
   const open = async () => {
     setBusy('opening')
@@ -93,8 +105,10 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   return <div className="coding-pane-content coding-terminal-pane">
     <div className="coding-pane-toolbar coding-terminal-toolbar">
       {shown.length > 0 && <div aria-label="Terminals" className="coding-terminal-tabs" role="tablist">
-        {shown.map((terminal, index) => <button aria-selected={terminal.id === current?.id} key={terminal.id}
-          onClick={() => setSelected(terminal.id)} role="tab" type="button">
+        {shown.map((terminal, index) => <button aria-controls={`${baseId}-panel-${terminal.id}`} aria-selected={terminal.id === current?.id}
+          id={`${baseId}-tab-${terminal.id}`} key={terminal.id} onClick={() => setSelected(terminal.id)} onKeyDown={onTabKey}
+          ref={element => { if (element) tabRefs.current.set(terminal.id, element); else tabRefs.current.delete(terminal.id) }}
+          role="tab" tabIndex={terminal.id === current?.id ? 0 : -1} type="button">
           <Icon name="terminal" /><span>Terminal {index + 1}</span>
           {terminal.readOnly && <span className="coding-terminal-badge">Read-only</span>}
           {ended.some(item => item.terminal.id === terminal.id) && <span className="coding-terminal-badge">Ended</span>}
@@ -117,7 +131,8 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
     </div>}
     {/* Every shown terminal stays mounted, so switching keeps each one's screen and stream. */}
     {shown.map(terminal => <TerminalView conversationId={conversationId} hidden={terminal.id !== current?.id} key={terminal.id}
-      onEnded={onEnded} terminal={terminal} />)}
+      onEnded={onEnded} panel={{ id: `${baseId}-panel-${terminal.id}`, 'aria-labelledby': `${baseId}-tab-${terminal.id}`, role: 'tabpanel' }}
+      terminal={terminal} />)}
     <p className="muted coding-terminal-hint">
       Your input is not checked by deny rules; the sandbox still applies. A terminal closes after 15 minutes without input
       while no page shows it, after one hour, and on a server restart. Esc then Tab moves focus out of the terminal.
@@ -125,10 +140,12 @@ export function TerminalPane({ conversationId, mode, terminals, offline, reportS
   </div>
 }
 
-function TerminalView({ conversationId, terminal, hidden, onEnded }: {
+function TerminalView({ conversationId, terminal, hidden, onEnded, panel }: {
   conversationId: string
   terminal: CodingTerminal
   hidden: boolean
+  /** The tab panel's identity: the view is the panel of its terminal's tab. */
+  panel: { id: string; 'aria-labelledby': string; role: 'tabpanel' }
   onEnded: (terminal: CodingTerminal, final: InteractiveTerminalEvent | null) => void
 }) {
   const [status, setStatus] = useState<TerminalStatus>('connecting')
@@ -143,10 +160,10 @@ function TerminalView({ conversationId, terminal, hidden, onEnded }: {
   }, [onEnded, terminal])
 
   if (terminal.state !== 'open' || !terminal.session)
-    return <div className="pane-error" hidden={hidden} role="alert"><p>{terminal.cleanupError
+    return <div {...panel} className="pane-error" hidden={hidden}><p role="alert">{terminal.cleanupError
       ?? (terminal.state === 'starting' ? 'The terminal is starting…' : 'The terminal is not running.')}</p></div>
   const session = terminal.session
-  return <div className="coding-terminal-view interactive-terminal-view" hidden={hidden}>
+  return <div {...panel} className="coding-terminal-view interactive-terminal-view" hidden={hidden}>
     <p aria-live="polite" className={`interactive-terminal-state ${status}`}>
       {terminalStatusText(status, terminal.readOnly, final ? { status: final.status, exitCode: final.exitCode } : null)}
     </p>

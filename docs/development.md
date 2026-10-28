@@ -181,19 +181,28 @@ and acknowledged cleanup/recovery followed by a failing canonical read. These ar
 actual rendered-App contracts, with assertions and nonzero failures; they are not
 proof that a model completed a browser task or that production jobs were recovered.
 
-With existing Chromium/FFmpeg and installed browser-runtime dependencies:
+With existing Chromium/FFmpeg and installed browser-runtime dependencies, the complete web gate is `npm test`, `npm run build` and every smoke below (run them one at a time from `web/`; each exits nonzero on any failed check). All use localhost-only fixtures and never contact production, a provider or a database.
 
-```bash
-npm --prefix web run test:media
-npm --prefix web run test:skills
-npm --prefix web run test:wiki-search
-npm --prefix web run test:provider-telemetry
-npm --prefix web run test:live-snapshots
-npm --prefix web run test:agent-editor
-npm --prefix web run test:editor-writes
-npm --prefix web run test:coding
-npm --prefix web run test:mcp
-```
+| Command | Script | Covers |
+|---|---|---|
+| `npm run test:shell` | [`test-app-shell.mjs`](../scripts/test-app-shell.mjs) | Production App shell: code-split loading with the real `vite.config.ts`, render isolation (typing and streaming re-render only their owners), view-owner lifetimes, navigation, Channels, phone layouts |
+| `npm run test:views` | [`test-views.mjs`](../scripts/test-views.mjs) | Standalone views in StrictMode: wiki tree, channel bindings and their voice/multi-user options, Cron, memory index, skills, web search, language packs, rules, Help |
+| `npm run test:styles` | [`test-styles.mjs`](../scripts/test-styles.mjs) | Production CSS: token contrast, forced colors, reduced motion, narrow layouts |
+| `npm run test:history` | [`test-chat-history.mjs`](../scripts/test-chat-history.mjs) | Transcript windowing, older-history loading and scroll retention |
+| `npm run test:live-snapshots` | [`test-live-snapshots.mjs`](../scripts/test-live-snapshots.mjs) | Conversation SSE snapshots, reconnects and history reconciliation (below) |
+| `npm run test:editor-writes` | [`test-editor-writes.mjs`](../scripts/test-editor-writes.mjs) | Held write receipts: newer drafts survive, accepted identities and revisions, uploads |
+| `npm run test:agent-editor` | [`test-agent-editor.mjs`](../scripts/test-agent-editor.mjs) | Agents editor drafts, limits and stale receipts |
+| `npm run test:authority` | [`test-app-authority.mjs`](../scripts/test-app-authority.mjs) | App DOM authority: provider/model selection, context estimates, steering, HTTPS and storage settings, attachment staging and retirement |
+| `npm run test:coding` | [`test-coding-ui.mjs`](../scripts/test-coding-ui.mjs) | Coding mode: projects, inspector panes, terminals, rewind, pull requests, remote storage, subagents, phone layouts |
+| `npm run test:mcp` | [`test-mcp-ui.mjs`](../scripts/test-mcp-ui.mjs) | MCP servers settings and the conversation MCP panel (below) |
+| `npm run test:provider-telemetry` | [`test-provider-telemetry.mjs`](../scripts/test-provider-telemetry.mjs) | Provider call telemetry (above) |
+| `npm run test:runtime` | [`test-runtime-settings.mjs`](../scripts/test-runtime-settings.mjs) | Runtime settings form and its saved revision |
+| `npm run test:skill-settings` | [`test-skill-mode-settings.mjs`](../scripts/test-skill-mode-settings.mjs) | Skill mode control |
+| `npm run test:skills` | [`test-skills-panel.mjs`](../scripts/test-skills-panel.mjs) | Skill Library (below) |
+| `npm run test:wiki-search` | [`test-wiki-web-search.mjs`](../scripts/test-wiki-web-search.mjs) | Memory Wiki and Web Search settings in the App |
+| `npm run test:media` | [`test-media-previews.mjs`](../scripts/test-media-previews.mjs) | Tool media previews: image, video and audio, expand/collapse, broken and slow media (needs FFmpeg) |
+
+The NGINX proxy checks run from the repository root: `node scripts/test-upload-proxy.mjs` and `node scripts/test-web-compression.mjs` (see Verification).
 
 `test:mcp` ([`scripts/test-mcp-ui.mjs`](../scripts/test-mcp-ui.mjs); `HARNESS_MCP_SCREENSHOTS=<dir>` saves screenshots) drives Settings → MCP servers and the conversation header's MCP panel against an isolated fixture of the MCP API; it contacts no MCP server.
 

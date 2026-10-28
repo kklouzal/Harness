@@ -217,8 +217,10 @@ internal static class PersistentGoalStore
     // A legacy snapshot preserves goals, but proves coverage only while its
     // source hash and evidence epoch still match. Suffix-only snapshots have no
     // cursor and must replay; importing never fabricates accepted evidence.
-    // A rewind deletes the ledger: snapshots observed in turns it hid (wholly or
-    // after a visible-through point) carry hidden evidence and are never imported.
+    // A rewind deletes the ledger: a snapshot completed after the earliest hidden run or
+    // run-less message of its scope could have observed hidden evidence (a scope observation
+    // has no run, and a run's observation window can reach the next turn), so it is never
+    // imported. Hidden rows are a suffix of the scope; older snapshots stay importable.
     internal static async Task<(long Revision, GoalLedger? Ledger, GoalLedgerCursor? Cursor)> ReadLegacyAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation,
         Guid scope, long epoch, CancellationToken token)
@@ -234,8 +236,12 @@ internal static class PersistentGoalStore
               AND gl.status='succeeded' AND gl.execution_scope_id=@scope
               AND s.context_reset_at IS NULL
               AND {TranscriptVisibility.MessageSql("m")}
-              AND NOT EXISTS(SELECT 1 FROM runs rewound WHERE rewound.id=gl.run_id
-                  AND (rewound.transcript_hidden_by IS NOT NULL OR rewound.visible_through_sequence IS NOT NULL))
+              AND COALESCE(gl.completed_at,'infinity') < COALESCE((SELECT min(hidden.created_at) FROM (
+                  SELECT rewound.created_at FROM runs rewound WHERE rewound.execution_scope_id=@scope
+                    AND (rewound.transcript_hidden_by IS NOT NULL OR rewound.visible_through_sequence IS NOT NULL)
+                  UNION ALL
+                  SELECT rewound.created_at FROM messages rewound WHERE rewound.execution_scope_id=@scope
+                    AND rewound.transcript_hidden_by IS NOT NULL) hidden), 'infinity')
             ORDER BY gl.revision DESC LIMIT 1;
             """, connection, transaction);
         query.Parameters.AddWithValue("owner", owner);

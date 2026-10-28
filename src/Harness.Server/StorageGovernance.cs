@@ -203,6 +203,9 @@ internal sealed class StorageGovernanceStore
             FROM agent_memories memory
             JOIN messages message ON message.id=memory.source_message_id
             JOIN conversations conversation ON conversation.id=message.conversation_id
+            JOIN agents agent ON agent.id=conversation.agent_id
+                AND agent.owner_user_id=conversation.owner_user_id
+            JOIN users owner ON owner.id=message.owner_user_id
             JOIN memory_dream_receipts receipt ON receipt.source_message_id=message.id
                 AND receipt.stage=3
             JOIN memory_dream_pages dream_page ON dream_page.id=receipt.page_id
@@ -256,8 +259,15 @@ internal sealed class StorageGovernanceStore
                         AND page.agent_id=conversation.agent_id), receipt.created_at)))
             ORDER BY message.created_at, message.id
             FOR UPDATE OF dream_page SKIP LOCKED
+            FOR KEY SHARE OF message, conversation, agent, owner SKIP LOCKED
             LIMIT @limit;
             """;
+        // Deleters lock user/agent/conversation, then each message, whose BEFORE DELETE
+        // trigger deletes its dream page. This selection takes every row lock the writes
+        // below would otherwise wait on (the retirement FKs' key shares) together with the
+        // page, without waiting: a source already being deleted is skipped, and a deleter
+        // arriving later waits for this short transaction instead of forming a cycle with it.
+        // The index job and vector rows keep the publication order (job, then cache).
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -422,7 +432,7 @@ internal sealed class StorageGovernanceStore
                 LIMIT @limit
             )
             UPDATE channel_inbound_events event
-            SET content=NULL, native_user_display_name=NULL, sender_label=NULL, error=NULL,
+            SET content=NULL, native_user_display_name=NULL, native_user_name=NULL, sender_label=NULL, error=NULL,
                 native_reply_message_id=NULL, native_reply_user_id=NULL,
                 native_reply_occurred_at=NULL, native_reply_content=NULL,
                 native_reply_user_display_name=NULL, reply_label=NULL,

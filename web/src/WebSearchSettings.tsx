@@ -27,14 +27,22 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
   async function perform(action: 'load' | 'save' | 'remove' | 'test') {
     if (synchronousBusy.current) return
     if (action !== 'load' && data === null) return
+    let body: object | undefined
+    try {
+      body = action === 'save' || action === 'remove'
+        ? webSearchSaveBody(data!, { enabled, safeSearch, country, language, apiKey }, action === 'remove')
+        : action === 'test' ? { expectedRevision: data!.settings.revision } : undefined
+    } catch (failure) {
+      // Refused before sending: nothing changed on the server, and the key field keeps its text.
+      setMessage(null)
+      setError(failure instanceof Error ? failure.message : 'Check the Web Search settings.')
+      return
+    }
     const controller = new AbortController()
     active.current = controller
     synchronousBusy.current = true
     setBusy(true); setError(null); setMessage(null)
     try {
-      const body = action === 'save' || action === 'remove'
-        ? webSearchSaveBody(data!, { enabled, safeSearch, country, language, apiKey }, action === 'remove')
-        : action === 'test' ? { expectedRevision: data!.settings.revision } : undefined
       // Never repopulate the key field from a response or browser storage.
       // Clear submitted text even when acknowledgement is subsequently lost.
       if (action === 'save' || action === 'remove') setApiKey('')

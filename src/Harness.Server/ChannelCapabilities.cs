@@ -520,7 +520,8 @@ internal sealed record ChannelInboundEnvelope(
     IReadOnlyList<ChannelMentionTarget>? Mentions = null,
     IReadOnlyList<ChannelAttachmentReference>? Attachments = null,
     Guid? QuestionId = null,
-    string? CommandName = null);
+    string? CommandName = null,
+    string? NativeUserName = null);
 
 internal static class ChannelCommandArgument
 {
@@ -563,6 +564,9 @@ internal static class ChannelInboundContract
             input.NativeMessageId, "Native message ID");
         var displayName = ChannelManagementValidation.ValidateOptionalText(
             input.NativeUserDisplayName, "Native user display name", 500);
+        // The sender's stable handle (for Cloak the username), when the adapter knows it.
+        var userName = ChannelManagementValidation.ValidateOptionalText(
+            input.NativeUserName, "Native user name", 500);
         var groupId = ChannelManagementValidation.ValidateOptionalText(
             input.NativeGroupId, "Native group ID", 500);
         if (input.Content is not null && !TextBounds.IsPersistable(input.Content)
@@ -604,6 +608,7 @@ internal static class ChannelInboundContract
             Address = address,
             NativeUserId = nativeUserId,
             NativeUserDisplayName = displayName,
+            NativeUserName = userName,
             NativeMessageId = nativeMessageId,
             NativeGroupId = groupId,
             OccurredAt = input.OccurredAt?.ToUniversalTime(),

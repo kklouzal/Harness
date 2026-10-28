@@ -233,6 +233,7 @@ function useSettingsController({
   const settingsRequestGenerationRef = useRef(0)
   const settingsWritePendingRef = useRef(false)
   const settingsDraftGenerationRef = useRef(0)
+  const settingsDraftPopulatedGenerationRef = useRef(0)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
   const [httpsAutomation, setHttpsAutomation] = useState<HttpsAutomationStatus | null>(null)
@@ -988,7 +989,8 @@ function useSettingsController({
     settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsGoalLedgerMaxTokens,
     settingsGoalLedgerMode, settingsGoalLedgerEnableThinking, settingsCompactionEnableThinking,
     settingsGoalLedgerPromptCaching, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
-    settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef, setRuntimeSettings,
+    settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef,
+    settingsDraftPopulatedGenerationRef, setRuntimeSettings,
     setGoalLedgerDeployment, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,

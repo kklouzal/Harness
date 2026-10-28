@@ -100,6 +100,62 @@ public sealed class OpenAiSseBoundaryTests
         Assert.DoesNotContain("private", failure.Message, StringComparison.Ordinal);
     }
 
+    // Lines are scanned in whole segments and only a line split across reads is
+    // carried over. Every read size must give the same turn and the same deltas.
+    [Fact]
+    public async Task EveryReadSplitYieldsTheSameTurnAndDeltas()
+    {
+        var wire = Encoding.UTF8.GetBytes(
+            ":comment🌄\r\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\r\n\r\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"plan🌄\"},\"finish_reason\":null}]}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\n"
+            + "data: \"delta\":{\"content\":\"Ха🌄 <b>\"},\"finish_reason\":null}]}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\r\n\r\n"
+            + "data: [DONE]\r\n\r\n");
+        var expected = await ParseAll(new MemoryStream(wire));
+        Assert.Equal("Ха🌄 <b>done", expected.Turn.Content);
+        Assert.Equal("plan🌄", expected.Turn.ReasoningContent);
+        for (var chunk = 1; chunk <= wire.Length; chunk++)
+        {
+            var actual = await ParseAll(new ShortReadStream(wire, chunk));
+            Assert.Equal(expected.Turn.Content, actual.Turn.Content);
+            Assert.Equal(expected.Turn.ReasoningContent, actual.Turn.ReasoningContent);
+            Assert.Equal(expected.Turn.FinishReason, actual.Turn.FinishReason);
+            Assert.Empty(actual.Turn.ToolCalls);
+            Assert.Equal(expected.Deltas, actual.Deltas);
+        }
+
+        static async Task<(OpenAiChatStreamParser.ProviderTurn Turn, List<string> Deltas)> ParseAll(Stream stream)
+        {
+            var deltas = new List<string>();
+            var turn = await OpenAiChatStreamParser.ParseAsync(stream,
+                (delta, _) => { deltas.Add("c:" + delta); return ValueTask.CompletedTask; },
+                (delta, _) => { deltas.Add("r:" + delta); return ValueTask.CompletedTask; });
+            return (turn, deltas);
+        }
+    }
+
+    // The line limit counts every byte before the newline, a trailing CR included,
+    // wherever the reads split the line.
+    [Theory]
+    [InlineData(7)]
+    [InlineData(8192)]
+    [InlineData(int.MaxValue)]
+    public async Task LineLimitIsExactAcrossReadSplits(int chunk)
+    {
+        var atLimit = ":" + new string('x', OpenAiChatStreamParser.MaxLineBytes - 1);
+        var turn = await OpenAiChatStreamParser.ParseAsync(new ShortReadStream(Encoding.UTF8.GetBytes(atLimit + "\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n" + Done), chunk));
+        Assert.Equal("ok", turn.Content);
+        foreach (var over in new[] { atLimit + "x\n", atLimit + "\r\n" })
+        {
+            var failure = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+                OpenAiChatStreamParser.ParseAsync(new ShortReadStream(Encoding.UTF8.GetBytes(over + Done), chunk)));
+            Assert.Contains("line exceeded", failure.Message, StringComparison.Ordinal);
+        }
+    }
+
     private static (string First, string Second) SizedFrame(int bytes, string finish = "\"stop\"")
     {
         var firstPrefix = "{\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok🌄\"},\"finish_reason\":" + finish + "}],\"padding0\":\"";

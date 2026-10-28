@@ -137,7 +137,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
         var cases = new Dictionary<string, string>
         {
             [Decision("remember", modelText, Guid.NewGuid().ToString("D"))] =
-                "edits[1].evidenceMessageIds[0] is not an exact supplied message id.",
+                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id.",
             [Decision("remember", modelText, user.Id.ToString("D"), user.Id.ToString("D"))] =
                 "edits[1].evidenceMessageIds[1] repeats an earlier id.",
             [Decision("remember", modelText + new string('x', 1_000), user.Id.ToString("D"))] =
@@ -151,7 +151,11 @@ public sealed class MemoryMaintenanceCoordinatorTests
             [Decision("archive", modelText, user.Id.ToString("D"))] =
                 "edits[1].action must be remember, revise or forget.",
             [Decision("remember", modelText)] =
-                "edits[1].evidenceMessageIds must contain 1 to 16 ids; found 0."
+                "edits[1].evidenceMessageIds must contain 1 to 16 ids; found 0.",
+            [Decision("remember", modelText, user.ConversationId.ToString("D"))] =
+                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: it is a conversationId; cite the message's own messages[].id.",
+            [Decision("remember", modelText, user.Id.ToString("D").ToUpperInvariant())] =
+                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: it is not a canonical lowercase UUID copied from messages[].id."
         };
         foreach (var (json, expected) in cases)
         {
@@ -243,6 +247,26 @@ public sealed class MemoryMaintenanceCoordinatorTests
         Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseConsolidationDecision(
                 "{\"groups\":[],\"operations\":[]}", pages));
+
+        // Each rejection names the rule it broke, for the one correction.
+        string Rejection(object groups) => Assert.Throws<ProviderProtocolException>(() =>
+            MemoryMaintenanceCoordinator.ParseConsolidationDecision(
+                JsonSerializer.Serialize(new { groups }), pages)).Message;
+        var one = pages[0].Id.ToString("D");
+        var two = pages[1].Id.ToString("D");
+        Assert.Equal("Memory consolidation returned an invalid page id: groups[0].deletePageIds[0] already appears earlier in this decision; each page may be kept or deleted once.",
+            Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { one } } }));
+        Assert.Equal("Memory consolidation returned an invalid group: groups[1].keepPageId already appears earlier in this decision; each page may be kept or deleted once.",
+            Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { two } },
+                new { keepPageId = two, deletePageIds = new[] { pages[2].Id.ToString("D") } } }));
+        Assert.Equal("Memory consolidation returned an invalid group: groups[0].keepPageId is not the id of a supplied page.",
+            Rejection(new[] { new { keepPageId = Guid.NewGuid().ToString("D"), deletePageIds = new[] { two } } }));
+        Assert.Equal("Memory consolidation returned an invalid group: groups[0].keepPageId is not a canonical lowercase UUID copied from pages[].id.",
+            Rejection(new[] { new { keepPageId = one.ToUpperInvariant(), deletePageIds = new[] { two } } }));
+        Assert.Equal("Memory consolidation returned an invalid group: groups[0].deletePageIds must be a nonempty array.",
+            Rejection(new[] { new { keepPageId = one, deletePageIds = Array.Empty<string>() } }));
+        Assert.Equal("Memory consolidation returned an invalid group: groups[0] must contain exactly keepPageId and deletePageIds.",
+            Rejection(new[] { new { keepPageId = one } }));
     }
 
     [Fact]

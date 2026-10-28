@@ -26,7 +26,9 @@ const pageSize = 200
 export function ChannelDirectoryPicker({ accountId, accountRevision, scopeId, selectedChannelId, disabled, request, onSelect,
   active = true }: ChannelDirectoryPickerProps) {
   const id = useId()
-  const identity = JSON.stringify([accountId, accountRevision, scopeId, active, disabled])
+  // Disabled is admission state (a parent write in progress), not a new directory owner: a failed save
+  // or a voice action must not discard the loaded channels and filters.
+  const identity = JSON.stringify([accountId, accountRevision, scopeId, active])
   const current = useRef(identity)
   const generation = useRef(0)
   const pending = useRef<AbortController | null>(null)

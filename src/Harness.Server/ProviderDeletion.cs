@@ -48,6 +48,9 @@ internal static class ProviderDeletion
                 SELECT id FROM conversations
                 WHERE owner_user_id=@owner AND provider_id=@id
                 ORDER BY id FOR UPDATE NOWAIT;
+                SELECT id FROM projects
+                WHERE owner_user_id=@owner AND default_provider_id=@id
+                ORDER BY id FOR UPDATE NOWAIT;
                 """;
             var conversations = new List<Guid>();
             await using (var locked = Command(lockSql, connection, transaction, identity.User.Id, providerId))
@@ -58,6 +61,8 @@ internal static class ProviderDeletion
                 while (await reader.ReadAsync(cancellationToken)) { }
                 await reader.NextResultAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken)) conversations.Add(reader.GetGuid(0));
+                await reader.NextResultAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken)) { }
             }
 
             var preview = await ReadPreviewAsync(connection, transaction, identity.User.Id,
@@ -91,6 +96,15 @@ internal static class ProviderDeletion
                 migrate.Parameters.AddWithValue("model", preview.ReplacementModel!);
                 await migrate.ExecuteNonQueryAsync(cancellationToken);
             }
+
+            // A project's default model belongs to its default provider (projects CHECK),
+            // so the provider's ON DELETE SET NULL alone would violate it: clear both.
+            await using (var unpin = Command("""
+                UPDATE projects SET default_provider_id=NULL, default_model=NULL,
+                    revision=revision+1, updated_at=clock_timestamp()
+                WHERE owner_user_id=@owner AND default_provider_id=@id;
+                """, connection, transaction, identity.User.Id, providerId))
+                await unpin.ExecuteNonQueryAsync(cancellationToken);
 
             // Historical snapshot identifiers are provenance, not live selections.
             // Delete only registry configuration; never alter historical snapshots.

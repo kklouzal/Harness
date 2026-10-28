@@ -136,7 +136,13 @@ function fieldProblem(field: McpElicitationField, value: McpElicitationValue | u
   if (field.type === 'enum') return field.options!.some(option => option.value === entered) ? null : 'Choose one of the options.'
   if (field.type === 'integer' || field.type === 'number') {
     const parsed = parsedNumber(field, entered)
-    if (parsed === null) return field.type === 'integer' ? 'Enter a whole number.' : 'Enter a number.'
+    if (parsed === null) {
+      if (field.type !== 'integer') return 'Enter a number.'
+      // A whole number that has no exact JSON (double) value would be sent rounded.
+      const typed = Number(entered.trim())
+      return numberInput.test(entered.trim()) && Number.isInteger(typed) && !Number.isSafeInteger(typed)
+        ? 'This whole number is too large to send exactly; enter a smaller one.' : 'Enter a whole number.'
+    }
     if (field.minimum !== null && parsed < field.minimum) return `Enter ${field.minimum} or more.`
     if (field.maximum !== null && parsed > field.maximum) return `Enter ${field.maximum} or less.`
     return null

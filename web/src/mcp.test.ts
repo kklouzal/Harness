@@ -224,6 +224,24 @@ test('credentials are required, well-formed and free of control characters', () 
   assert.deepEqual(validateMcpServerDraft(mcpServerDraft(saved), saved), {})
 })
 
+test('credential and URL checks are the server\'s, so a refusal never costs the typed secrets', () => {
+  const headers = (rows: Array<[string, string]>) => draft({ authKind: 'headers', headers: rows.map(([name, value]) => ({ name, value })) })
+  assert.match(validateMcpServerDraft(draft({ authKind: 'bearer', token: 'a b' }), null).credential!, /without spaces/)
+  assert.ok(validateMcpServerDraft(draft({ authKind: 'bearer', token: 'tökén' }), null).credential)
+  assert.match(validateMcpServerDraft(draft({ authKind: 'oauth', clientId: 'my client' }), null).credential!, /without spaces/)
+  assert.ok(validateMcpServerDraft(draft({ authKind: 'oauth', clientId: 'client', clientSecret: 'a secret' }), null).credential)
+  assert.deepEqual(validateMcpServerDraft(draft({ authKind: 'oauth', clientId: 'client', clientSecret: 's3cr~t' }), null), {})
+  assert.ok(validateMcpServerDraft(headers([['X'.repeat(129), 'k']]), null).credential)
+  assert.deepEqual(validateMcpServerDraft(headers([['X'.repeat(128), 'k']]), null), {})
+  assert.match(validateMcpServerDraft(headers([['X-Api-Key', ' padded']]), null).credential!, /surrounding spaces/)
+  assert.deepEqual(validateMcpServerDraft(headers([['Authorization', 'Basic a b']]), null), {})
+  assert.ok(validateMcpServerDraft(headers([['X-Api-Key', 'v'.repeat(8193)]]), null).credential)
+  assert.match(validateMcpServerDraft(headers([['Host', 'evil']]), null).credential!, /sets the Host header itself/)
+  assert.ok(validateMcpServerDraft(headers([['Mcp-Param-Region', 'eu']]), null).credential)
+  assert.match(validateMcpServerDraft(headers(Array.from({ length: 33 }, (_, index) => [`X-H${index}`, 'v'] as [string, string])), null).credential!, /At most 32/)
+  assert.match(validateMcpServerDraft(draft({ url: 'https://mcp.example.com/mcp#tools' }), null).url!, /fragment/)
+})
+
 test('a new server sends its credential only when it has one', () => {
   assert.deepEqual(mcpServerRequestBody(draft(), null), { name: 'github', url: 'https://mcp.example.com/mcp', transport: 'auto', authKind: 'none',
     allowPrivateNetwork: false, trustAnnotations: false, defaultEnabled: false, offerPrompts: true, connectTimeoutSeconds: 30, callTimeoutSeconds: 120,
@@ -819,6 +837,11 @@ test('whole numbers beyond 2^53 are taken only when typed exactly, never rounded
   assert.deepEqual(validateMcpElicitation(count, { count: BigInt(1e300).toString() }), {}, 'the double nearest 10^300, in digits')
   assert.match(validateMcpElicitation(count, { count: '9007199254740993.5' }).count!, /whole number/)
   assert.match(validateMcpElicitation(count, { count: '1e400' }).count!, /whole number/)
+  // The refusal of an inexact large whole number says why, instead of asking for a whole number.
+  assert.match(validateMcpElicitation(count, { count: '9007199254740993' }).count!, /too large to send exactly/)
+  assert.match(validateMcpElicitation(count, { count: '1e300' }).count!, /too large to send exactly/)
+  assert.equal(validateMcpElicitation(count, { count: '2.5' }).count, 'Enter a whole number.')
+  assert.equal(validateMcpElicitation(count, { count: '1e400' }).count, 'Enter a whole number.')
   assert.equal(mcpElicitationContent(count, { count: '9007199254740992' }).count, 2 ** 53)
   // A whole default the server accepted starts in exact digits and is valid as it stands.
   const huge = [field({ name: 'count', type: 'integer', default: 1e300 })]

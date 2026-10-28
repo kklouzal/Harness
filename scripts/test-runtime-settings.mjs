@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { attentionPage } from './attention-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -48,8 +49,8 @@ try {
     if (pathname === '/api/me') return route.fulfill({ json: { id: 'fixture-user', displayName: 'Fixture user' } })
     if (['/api/agents', '/api/providers', '/api/provider-plugins', '/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(pathname)) return route.fulfill({ json: [] })
     if (pathname === '/api/push/configuration') return route.fulfill({ json: { available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true } })
-    if (pathname === '/api/notifications/state') return route.fulfill({ json: { pendingQuestions: [] } })
-    if (pathname === '/api/notifications/events') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
+    if (pathname === '/api/notifications/state/v2') return route.fulfill({ json: attentionPage(url) })
+    if (pathname === '/api/notifications/events/v2') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
     if (pathname === '/api/https') return route.fulfill({ json: { supported: false, configured: false, state: 'unavailable', hostname: null } })
     if (pathname === '/api/storage') return route.fulfill({ status: 503, json: { error: 'Storage is outside this isolated fixture.' } })
     if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'shadow' } })
@@ -101,6 +102,19 @@ try {
   await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
   assert.equal(settings.goalLedgerMode, 'activeCanary'); assert.equal(settings.goalLedgerEnableThinking, true); assert.equal(settings.compactionEnableThinking, false)
   checks.push('Configured canary mode is retained when changing an independent thinking flag')
+  const tokens = page.locator('#settings-reserve-tokens')
+  const savesBefore = puts.length
+  await tokens.fill('5000')
+  await page.getByRole('banner').getByRole('button', { name: 'Chat', exact: true }).click()
+  await page.getByRole('banner').getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
+  await mode.waitFor()
+  assert.equal(await tokens.inputValue(), '5000')
+  assert.equal(puts.length, savesBefore)
+  await save.click()
+  await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
+  assert.equal(puts.at(-1).reservedCompletionTokens, 5000)
+  checks.push('Unsaved runtime edits survive leaving and reopening Settings while their revision is current, and then save')
   assert.deepEqual(errors, [])
   const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/SettingsWorkspace.tsx', 'web/src/SettingsPanel.tsx', 'web/src/settingsActions.ts', 'web/src/appTypes.ts', 'web/src/SkillModeSettings.tsx', 'scripts/test-runtime-settings.mjs'].map(async source => [source, createHash('sha256').update(await fs.readFile(root + '/' + source)).digest('hex')])))
   const report = { environment: { node: process.version, chromium: browser.version(), productionBuild: true, mockedHttp: true }, checks, sources }

@@ -1,13 +1,23 @@
-import { memo, type FormEvent, type ReactNode } from 'react'
+import { memo, useMemo, type FormEvent, type ReactNode } from 'react'
 import type { Agent, Conversation } from './appTypes.ts'
-import type { PendingUserQuestion } from './notifications.ts'
+import type { AttentionPage } from './notifications.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+
+/** The accepted bounded attention page and its navigation (owned by App). */
+export type AttentionView = {
+  page: AttentionPage | null
+  /** The last reread failed; `page` is the previously accepted one. */
+  stale: boolean
+  cursor: string | null
+  showPage: (cursor: string | null) => void
+  retry: () => void
+}
 
 type ConversationRailProps = {
   agents: Agent[]
   conversations: Conversation[]
-  pendingQuestions: PendingUserQuestion[]
+  attention: AttentionView
   selectedAgent: Agent | null
   selectedConversation: Conversation | null
   selectedConversationId: string | null
@@ -43,7 +53,7 @@ type ConversationRailProps = {
 /** Conversation directory and per-conversation controls. Memoized so transcript
  * streaming and composer typing in the chat owner do not re-render the rail. */
 export const ConversationRail = memo(function ConversationRail({
-  agents, conversations, pendingQuestions, selectedAgent, selectedConversation, selectedConversationId,
+  agents, conversations, attention, selectedAgent, selectedConversation, selectedConversationId,
   loadingAgents, loadingConversations, editConversationTitle, conversationEditStatus, savingConversationId,
   deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
   conversationDeletionArmed, conversationDeletionAriaLabel, conversationTitle, newConversationAgentId,
@@ -51,6 +61,11 @@ export const ConversationRail = memo(function ConversationRail({
   setNewConversationAgentId, updateConversation, createConversation, confirmConversationDeletion,
   selectConversation, selectAgent, selectView, openChannelConversation, modeSwitch,
 }: ConversationRailProps) {
+  const page = attention.page
+  // Badges come from the selected agent's pending set, never from page membership.
+  const pendingConversations = useMemo(() => new Set(
+    page?.agent?.agentId === selectedAgent?.id ? page?.agent?.pendingConversationIds : []), [page, selectedAgent?.id])
+  const totalCount = page?.totalCount ?? 0
   return (
     <WorkspaceRail labelledBy="conversations-title">
       <WorkspaceHeader
@@ -73,10 +88,14 @@ export const ConversationRail = memo(function ConversationRail({
           {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
         </select>
       </div>
-      {pendingQuestions.length > 0 && <>
-        <p className="context-label">Needs input</p>
+      {(totalCount > 0 || attention.cursor !== null) && page && <>
+        <p className="context-label">Needs input ({totalCount})</p>
+        {attention.stale && <p className="muted" role="status">
+          Could not refresh; showing the last loaded list.{' '}
+          <button className="link-button" onClick={attention.retry} type="button">Retry</button>
+        </p>}
         <div aria-label="Conversations needing input" className={workspaceClasses.list}>
-          {pendingQuestions.map((question) => (
+          {page.pendingQuestions.map((question) => (
             <button
               aria-current={question.conversationId === selectedConversationId
                 ? 'true' : undefined}
@@ -94,6 +113,14 @@ export const ConversationRail = memo(function ConversationRail({
             </button>
           ))}
         </div>
+        {(attention.cursor !== null || page.previousCursor !== null || page.nextCursor !== null) &&
+          <div aria-label="Needs input pages" className="needs-input-pages" role="group">
+            {attention.cursor !== null && <button onClick={() => attention.showPage(null)} type="button">First</button>}
+            {page.previousCursor !== null &&
+              <button onClick={() => attention.showPage(page.previousCursor)} type="button">Previous</button>}
+            {page.nextCursor !== null &&
+              <button onClick={() => attention.showPage(page.nextCursor)} type="button">Next</button>}
+          </div>}
       </>}
       {!selectedAgent && (
         <WorkspaceEmptyState description="Create an agent before starting a conversation." headingLevel="h3" title="No agent available">
@@ -108,14 +135,13 @@ export const ConversationRail = memo(function ConversationRail({
             {conversations.map((conversation) => (
               <button
                 aria-current={conversation.id === selectedConversationId ? 'true' : undefined}
-                className={`${workspaceClasses.row}${pendingQuestions.some((question) =>
-                  question.conversationId === conversation.id) ? ' conversation-needs-input' : ''}`}
+                className={`${workspaceClasses.row}${pendingConversations.has(conversation.id) ? ' conversation-needs-input' : ''}`}
                 key={conversation.id}
                 onClick={() => selectConversation(conversation.id)}
                 type="button"
               >
                 <strong>{conversation.title}</strong>
-                {pendingQuestions.some((question) => question.conversationId === conversation.id) &&
+                {pendingConversations.has(conversation.id) &&
                   <span className="needs-input-label">Needs input</span>}
               </button>
             ))}

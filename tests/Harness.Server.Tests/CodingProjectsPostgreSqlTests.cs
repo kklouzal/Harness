@@ -496,9 +496,12 @@ public sealed class CodingProjectsPostgreSqlTests
         var cron = harness.Factory.Services.GetRequiredService<CronJobStore>();
         await cron.ProcessOneAsync(DateTime.UtcNow, Token);
         Assert.Equal(0L, await OccurrencesAsync());
+        // The held occurrence is not reported as due: the scheduler waits instead of looping.
+        Assert.True(await cron.NextWakeDelayAsync(DateTime.UtcNow, TimeSpan.FromSeconds(30), Token) > TimeSpan.Zero);
 
         using (var redo = await harness.Client.PostAsync($"/api/conversations/{conversation}/rewind/redo", null, Token))
             Assert.Equal(HttpStatusCode.OK, redo.StatusCode);
+        Assert.Equal(TimeSpan.Zero, await cron.NextWakeDelayAsync(DateTime.UtcNow, TimeSpan.FromSeconds(30), Token));
         await cron.ProcessOneAsync(DateTime.UtcNow, Token);
         Assert.Equal(1L, await OccurrencesAsync());
 

@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react'
 import { ApiError, api, failureText, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import { ConfirmButton, SegmentedControl, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
@@ -28,6 +28,7 @@ import {
   MCP_MAX_CLIENT_ID,
   MCP_MAX_CLIENT_SECRET,
   MCP_MAX_HEADER_NAME,
+  MCP_MAX_HEADER_VALUE,
   MCP_MAX_SECRET,
   MCP_STATUS_POLL_MILLISECONDS,
   readMcpConnectionResult,
@@ -570,6 +571,9 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
   const disabled = busy !== null
   const resourceTool = isMcpResourceTool(tool)
   const hintedReadOnly = tool.annotations?.readOnlyHint === true
+  // The line diff is up to MAX_DIFF_CELLS of work; the registry re-renders on every status poll and
+  // busy change, while a tool object changes only when that tool is re-read or updated.
+  const pendingDiff = useMemo(() => tool.pendingDefinition && mcpDefinitionDiff(tool, tool.pendingDefinition), [tool])
   return <li className="mcp-tool" aria-labelledby={`${id}-name`}>
     <div className="mcp-tool-heading">
       <span className="mcp-tool-name" id={`${id}-name`}><code>{tool.name}</code>{tool.title && <span>{tool.title}</span>}</span>
@@ -605,10 +609,10 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
       {tool.annotations && <><p className="mcp-details-label">Annotations (hints from the server)</p>
         <KeyboardScrollable as="pre" className="mcp-code" label={`${tool.name} annotations`}>{JSON.stringify(tool.annotations, null, 2)}</KeyboardScrollable></>}
     </details>
-    {tool.pendingDefinition && <details className="mcp-details mcp-pending" open>
+    {pendingDiff && <details className="mcp-details mcp-pending" open>
       <summary>Review the changed definition</summary>
       <p className="muted">Lines marked − are the approved definition the model sees now; lines marked + are what the server advertises instead.</p>
-      <div className="mcp-definition-diff"><FileDiffView diff={mcpDefinitionDiff(tool, tool.pendingDefinition)} label={`${tool.name} definition changes`} /></div>
+      <div className="mcp-definition-diff"><FileDiffView diff={pendingDiff} label={`${tool.name} definition changes`} /></div>
       <div className="settings-actions">
         <ConfirmButton confirmLabel="Confirm approval" disabled={disabled} label={`Approve the changed definition of ${tool.name}`}
           message={`Approve the new definition of ${tool.name}? Conversations that use it are offered the new definition from their next turn.`}
@@ -785,7 +789,7 @@ function McpServerForm({ saved, busy, onSave, onCancel, onReload }: {
                   onChange={event => set({ headers: draft.headers.map((item, position) => position === index ? { ...item, name: event.target.value } : item) })} /></div>
               <div className="mcp-field"><label htmlFor={`${id}-header-${index}-value`}>Value</label>
                 <input aria-invalid={errors.credential ? true : undefined} autoCapitalize="none" autoComplete="new-password" id={`${id}-header-${index}-value`}
-                  maxLength={MCP_MAX_SECRET} spellCheck={false} type="password" value={header.value}
+                  maxLength={MCP_MAX_HEADER_VALUE} spellCheck={false} type="password" value={header.value}
                   onChange={event => set({ headers: draft.headers.map((item, position) => position === index ? { ...item, value: event.target.value } : item) })} /></div>
               <button aria-label={`Remove header ${index + 1}`} className="secondary-button" disabled={draft.headers.length === 1} type="button"
                 onClick={() => set({ headers: draft.headers.filter((_, position) => position !== index) })}>Remove</button>
