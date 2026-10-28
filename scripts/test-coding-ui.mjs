@@ -270,7 +270,7 @@ const codingSection = (state, conversationId) => {
   const items = state.checkpoints[conversationId] ?? []
   const mode = state.modes[conversationId] ?? { mode: entry.mode, revision: entry.modeRevision }
   return { projectId: entry.projectId, projectName: state.projects.find(item => item.id === entry.projectId).name, branch: entry.branchName,
-    base: 'main', mainCommit: sha('a'), mode: mode.mode, modeRevision: mode.revision, worktreeState: 'present', syncOperation: null,
+    base: 'main', mainCommit: sha('a'), mode: mode.mode, modeRevision: mode.revision, worktreeState: state.worktreeStates?.[conversationId] ?? 'present', syncOperation: null,
     checkpointCount: items.length, latestCheckpoint: items[0] ?? null, pendingRewind: state.rewinds[conversationId] ?? null,
     buildRequested: mode.mode === 'plan' && state.buildRequests[conversationId] ? { questionId: state.buildRequests[conversationId] } : null,
     terminals: (state.terminals[conversationId] ?? []).map(item => ({ id: item.id, mode: item.mode, createdAt: item.createdAt, cleanupError: null })),
@@ -1304,6 +1304,67 @@ try {
       assert.deepEqual(await roles(), state.projects.map(() => 'listitem'))
     })
     await check('no unexpected requests or page errors (project read failure)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 3d. While the project list cannot be read, the selected conversation's project is shown expanded but
+  // its kind is unknown: the rail must not read its storage on every update (a local project never gets
+  // a storage entry, so each re-run of the rail's effect would read it again).
+  {
+    const { context, page, state, emitState } = await open({ navigation: coding, setup: value => { value.projectsUnavailable = true } })
+    const rail = page.locator('[data-view="chat"] .workspace-rail')
+    await check('an unlisted project is not read for storage on every rail update', async () => {
+      await rail.getByRole('alert').getByText('Projects are unavailable while the database restarts.').waitFor()
+      await emitState(c1, agentA)
+      const conversationReads = () => state.requests.filter(r => r.path === `/api/projects/${p1}/conversations`).length
+      await page.waitForFunction(() => document.querySelector('.coding-bar') !== null)
+      // Each new mode revision is a change of the selected row, which re-reads the project's conversations.
+      for (let revision = 2; revision <= 4; revision++) {
+        const before = conversationReads()
+        state.modes[c1] = { mode: 'build', revision }
+        await emitState(c1, agentA)
+        const deadline = Date.now() + 5_000
+        while (conversationReads() <= before && Date.now() < deadline) await page.waitForTimeout(50)
+        assert.ok(conversationReads() > before, 'the rail did not re-read the conversations')
+      }
+      await page.waitForTimeout(200)
+      assert.equal(state.requests.filter(r => r.path === `/api/projects/${p1}/storage`).length, 0)
+    })
+    await check('no unexpected requests or page errors (unlisted project)', () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  // 3e. An archived conversation (maintenance removed its worktree and moved its branch to the archive ref):
+  // the coding views say so instead of reading the live tree or the branch, and the checkpoint history stays.
+  {
+    const { context, page, state, emitState } = await open({ navigation: coding, setup: value => { value.worktreeStates = { [c1]: 'removed' } } })
+    const bar = page.locator('.coding-bar')
+    const inspector = page.locator('.coding-inspector')
+    await check('an archived worktree shows its state in the branch, Changes, Files and Plan views', async () => {
+      await page.locator('#messages-title', { hasText: 'Add the coding UI' }).waitFor()
+      await emitState(c1, agentA)
+      await bar.locator('.branch-chip').getByText('Archived').waitFor()
+      await inspector.getByRole('tab', { name: /^Changes/ }).click()
+      await inspector.getByRole('heading', { name: 'This conversation’s worktree was archived' }).waitFor()
+      await inspector.getByRole('tab', { name: /^Files/ }).click()
+      assert.equal(await inspector.getByRole('button', { name: 'Working tree' }).isDisabled(), true)
+      assert.equal(await inspector.getByRole('button', { name: 'This branch' }).isDisabled(), true)
+      assert.equal(await inspector.getByRole('button', { name: 'main' }).getAttribute('aria-pressed'), 'true')
+      await inspector.getByText(/Its working tree and branch can no longer be read here/).waitFor()
+      await inspector.locator('.file-tree').first().waitFor()
+      await inspector.getByRole('tab', { name: /^Checkpoints/ }).click()
+      await inspector.getByRole('button', { name: /Turn commit #6/ }).waitFor()
+      await bar.getByRole('button', { name: 'Plan file' }).click()
+      const plan = page.getByRole('dialog', { name: 'Plan' })
+      await plan.getByRole('heading', { name: 'This conversation’s worktree was archived' }).waitFor()
+      assert.equal(await plan.getByText('No plan yet').count(), 0)
+      await page.keyboard.press('Escape')
+      await plan.waitFor({ state: 'detached' })
+      assert.equal(state.requests.some(r => r.path === `/api/conversations/${c1}/diff`), false, 'the archived worktree was diffed')
+      assert.equal(state.requests.some(r => r.search.includes('worktree') || r.search.includes('ref=harness')), false,
+        'the archived worktree or branch was read')
+    })
+    await check('no unexpected requests or page errors (archived worktree)', () => assert.deepEqual(state.errors, []))
     await context.close()
   }
 

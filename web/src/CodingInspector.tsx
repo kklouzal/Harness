@@ -8,7 +8,7 @@ import {
   type ProblemsActivity, type ProblemsFilter, type ProjectProblems, type RewindScope,
 } from './codingApi.ts'
 import {
-  changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, diffBlocks, groupCheckpoints, joinPath, orderEntries,
+  ARCHIVED_WORKTREE_TITLE, archivedWorktreeDetail, changeSummary, checkpointDiffCaption, checkpointGroupTitle, checkpointLabel, diffBlocks, groupCheckpoints, joinPath, orderEntries,
   rewindSummary, type CheckpointGroup, type ProjectStorageView,
 } from './codingModel.ts'
 import {
@@ -73,6 +73,8 @@ type CodingInspectorProps = {
   checkStorage: () => void
   /** Marks the project offline when a read was refused for its storage (`503 project_storage_offline`). */
   reportStorageFailure: (failure: unknown) => boolean
+  /** The worktree was archived (snapshot `worktreeState` `removed`): Changes and the branch views are not read. */
+  archived: boolean
 }
 
 /** Every pane's read reports a storage refusal here, so the inspector shows the offline state instead of the error. */
@@ -175,9 +177,10 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
               {tab === 'changes' ? 'Changes are read from the worktree on the share.' : tab === 'files' ? 'Files are read from the share.'
                 : 'Problems are read with the project’s language settings on the share.'} This pane loads again when the share answers.</p>}
           </div>}
-          {treePane && !offline && props.treeWait !== null && <p className="muted pane-status" role="status">
+          {treePane && !offline && props.treeWait !== null && !(tab === 'changes' && props.archived) && <p className="muted pane-status" role="status">
             {props.treeWait === 'project' ? 'Loading the project…' : 'Checking the project’s share…'}</p>}
-          {tab === 'changes' && props.treeWait === null && <ChangesPane {...props} />}
+          {tab === 'changes' && props.archived && <ArchivedWorktree view="changes" />}
+          {tab === 'changes' && !props.archived && props.treeWait === null && <ChangesPane {...props} />}
           {tab === 'checkpoints' && <CheckpointsPane {...props} />}
           {tab === 'files' && props.treeWait === null && <FilesPane {...props} />}
           {tab === 'problems' && props.treeWait === null && <ProblemsPane {...props} />}
@@ -189,6 +192,14 @@ export const CodingInspector = memo(function CodingInspector(props: CodingInspec
     </aside>
   )
 })
+
+/** In place of a pane (or a source) that reads the archived worktree or branch. */
+export function ArchivedWorktree({ view }: { view: 'changes' | 'files' | 'plan' }) {
+  return <div className="coding-pane-content workspace-empty" role="status">
+    <h3>{ARCHIVED_WORKTREE_TITLE}</h3>
+    <p className="muted">{archivedWorktreeDetail(view)}</p>
+  </div>
+}
 
 // Changes ------------------------------------------------------------------------------------
 
@@ -550,8 +561,9 @@ type FilesAt = 'worktree' | 'branch' | 'base'
 
 const sourceKey = (source: FileSource) => 'worktree' in source ? `worktree:${source.worktree}` : `ref:${source.ref}`
 
-function FilesPane({ projectId, conversationId, branch, base }: CodingInspectorProps) {
-  const [at, setAt] = useState<FilesAt>('worktree')
+function FilesPane({ projectId, conversationId, branch, base, archived }: CodingInspectorProps) {
+  // An archived conversation has neither a working tree nor its branch; the base stays browsable.
+  const [at, setAt] = useState<FilesAt>(archived ? 'base' : 'worktree')
   const source: FileSource = at === 'worktree' ? { worktree: conversationId } : { ref: at === 'branch' ? branch : base }
   const key = sourceKey(source)
   const [generation, setGeneration] = useState(0)
@@ -561,13 +573,16 @@ function FilesPane({ projectId, conversationId, branch, base }: CodingInspectorP
   return <div className="coding-pane-content files-pane">
     <div className="coding-pane-toolbar">
       <SegmentedControl label="Files at" onChange={value => { setAt(value); setSelected(null); setReturnTo(null) }} options={[
-        { value: 'worktree', label: 'Working tree', title: 'The files on disk now, including changes not yet committed' },
-        { value: 'branch', label: 'This branch', title: `${branch} at its latest turn commit` },
+        { value: 'worktree', label: 'Working tree', disabled: archived,
+          title: archived ? ARCHIVED_WORKTREE_TITLE : 'The files on disk now, including changes not yet committed' },
+        { value: 'branch', label: 'This branch', disabled: archived,
+          title: archived ? ARCHIVED_WORKTREE_TITLE : `${branch} at its latest turn commit` },
         { value: 'base', label: base, title: `The project's ${base} branch` },
       ]} value={at} />
       <button aria-label="Refresh files" className="icon-button" onClick={() => setGeneration(value => value + 1)} title="Refresh" type="button">
         <Icon name="refresh" /></button>
     </div>
+    {archived && <p className="muted pane-status">{ARCHIVED_WORKTREE_TITLE}. {archivedWorktreeDetail('files')}</p>}
     {selected === null
       ? <FileTree branch={branch} focusPath={returnTo} key={`${key}:${generation}`} open={setSelected} projectId={projectId} source={source} />
       : <FileViewer back={() => { setReturnTo(selected); setSelected(null) }} key={`${key}:${generation}:${selected}`} path={selected}

@@ -82,6 +82,11 @@ test('project create bodies validate the source and branch', () => {
   assert.equal(projectCreateBody({ ...draft, defaultAgentId: '' }).defaultAgentId, null)
   assert.throws(() => projectCreateBody({ ...draft, name: ' ' }), /project name/)
   assert.throws(() => projectCreateBody({ ...draft, defaultBranch: 'feature/x' }), /simple branch/)
+  // CodingSchema.IsValidDefaultBranch, as for a rename: no *.lock, no "..", not HEAD, at most 63 characters.
+  for (const defaultBranch of ['main.lock', 'a..b', 'HEAD', 'a'.repeat(64), '.main', 'main/'])
+    assert.throws(() => projectCreateBody({ ...draft, defaultBranch }), /simple branch/, defaultBranch)
+  for (const defaultBranch of ['trunk', 'release-1.2_x', 'HEADS', 'a.lockfile', 'a'.repeat(63)])
+    assert.equal(projectCreateBody({ ...draft, defaultBranch }).defaultBranch, defaultBranch)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importPath: 'a/../b' }), /relative path/)
   assert.throws(() => projectCreateBody({ ...draft, source: 'import', importAgentId: '' }), /agent/)
   assert.equal(projectCreateBody({ ...draft, addDefaultIgnores: true }).addDefaultIgnores, true)

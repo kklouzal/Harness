@@ -15,7 +15,11 @@ const shaPattern = /^[0-9a-f]{40}$/
 /** Coding conversation branches (CodingStore: `harness/<slug>`). */
 const branchPattern = /^harness\/[a-z0-9][a-z0-9-]{0,62}$/
 /** A project's default branch (CodingSchema.IsValidDefaultBranch). */
-export const DEFAULT_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
+const DEFAULT_BRANCH_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/
+/** CodingSchema.IsValidDefaultBranch: the pattern, and not `*.lock`, `..` or `HEAD`. */
+export const isDefaultBranchName = (name: string) =>
+  DEFAULT_BRANCH_PATTERN.test(name) && !name.endsWith('.lock') && !name.includes('..') && name !== 'HEAD'
+const defaultBranchError = 'The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”, at most 63 characters.'
 const codePattern = /^[a-z][a-z_]{0,63}$/
 /** The only upstream address form the server accepts (GitHubRepository.TryParse). */
 const githubUrl = /^https:\/\/github\.com\/[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}\/[A-Za-z0-9._-]{1,100}?(?:\.git)?$/i
@@ -127,7 +131,7 @@ export function decodeProject(value: unknown): CodingProject {
   const label = 'The project'
   const language = isRecord(value) ? decodeProjectLanguage(value.language) : null
   if (!isRecord(value) || language === null || !isId(value.id) || !isText(value.name, MAX_PROJECT_NAME_LENGTH)
-    || typeof value.defaultBranch !== 'string' || !DEFAULT_BRANCH_PATTERN.test(value.defaultBranch)
+    || typeof value.defaultBranch !== 'string' || !isDefaultBranchName(value.defaultBranch)
     || !optionalId(value.defaultAgentId) || !optionalId(value.defaultProviderId) || !optionalText(value.defaultModel, 500)
     || (value.defaultModel !== null && value.defaultProviderId === null)
     || !isOneOf(storageKinds, value.storageKind) || !isOneOf(['creating', 'ready'] as const, value.state)
@@ -201,8 +205,7 @@ export function projectCreateBody(draft: ProjectDraft) {
   if (name.length === 0 || name.length > MAX_PROJECT_NAME_LENGTH)
     throw new Error(`Enter a project name of 1 to ${MAX_PROJECT_NAME_LENGTH} characters.`)
   const defaultBranch = draft.defaultBranch.trim() || 'main'
-  if (draft.source !== 'clone' && !DEFAULT_BRANCH_PATTERN.test(defaultBranch))
-    throw new Error('The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”.')
+  if (draft.source !== 'clone' && !isDefaultBranchName(defaultBranch)) throw new Error(defaultBranchError)
   if (draft.defaultAgentId !== '' && !isId(draft.defaultAgentId)) throw new Error('Choose a listed default agent.')
   const body: { name: string; defaultBranch?: string; defaultAgentId: string | null; import?: { agentId: string; path: string };
     clone?: { url: string; token?: string }; addDefaultIgnores?: true; storage?: ReturnType<typeof storageRequestBody> }
@@ -280,8 +283,7 @@ export function projectUpdateBody(draft: ProjectSettingsDraft, saved: Pick<Codin
 /** PUT /api/projects/{id}/default-branch: renames a local-only project's default branch at `revision`. */
 export function defaultBranchBody(name: string, revision: number) {
   const trimmed = name.trim()
-  if (!DEFAULT_BRANCH_PATTERN.test(trimmed) || trimmed.endsWith('.lock') || trimmed.includes('..') || trimmed === 'HEAD')
-    throw new Error('The default branch must be a simple branch name: letters, digits, “.”, “_” and “-”.')
+  if (!isDefaultBranchName(trimmed)) throw new Error(defaultBranchError)
   return { revision, name: trimmed }
 }
 

@@ -3394,6 +3394,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       {selectedCoding && selectedConversationId ? <LazyView label="Coding inspector" wrap={content =>
         <aside aria-label="Coding inspector" className="jobs-inspector coding-inspector collapsed">{content}</aside>}><CodingInspector
         activeRunId={activeRun?.id ?? null}
+        archived={selectedCoding.worktreeState === 'removed'}
         base={selectedCoding.base}
         branch={selectedCoding.branch}
         checkpointCount={selectedCoding.checkpointCount}
