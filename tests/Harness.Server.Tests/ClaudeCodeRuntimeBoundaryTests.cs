@@ -123,11 +123,42 @@ public sealed class ClaudeCodeRuntimeBoundaryTests
         Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
     }
 
+    // Native cancels the call a checkpoint interrupt aborted; answering that cancellation
+    // must not send the interrupt again (one request, one response).
+    [Fact]
+    public async Task CheckpointInterruptIsSentOnceDespiteLaterMcpMessages()
+    {
+        await using var fixture = new Fixture("checkpoint_cancel");
+        var result = await fixture.ExecuteAsync((_, _) =>
+            Task.FromResult(new HarnessToolResult("Checkpoint now.", true, ContextCheckpointRequested: true)));
+        Assert.True(result.ContextCheckpoint);
+        var interrupts = File.ReadAllLines(Path.Combine(fixture.Home, "control-trace"))
+            .Select(line => JsonDocument.Parse(line).RootElement)
+            .Count(entry => entry.GetProperty("direction").GetString() == "harness"
+                && entry.GetProperty("type").GetString() == "control_request"
+                && entry.GetProperty("outer_id").GetString() == "checkpoint-interrupt");
+        Assert.Equal(1, interrupts);
+    }
+
+    // --verbose echoes tool results (images are tens of MiB). Echoes Harness never
+    // consumes do not count against the stream bound, so a turn with large tool results
+    // completes instead of failing after its tools already ran.
+    [Fact]
+    public async Task LargeToolResultEchoesDoNotExhaustTheStreamBound()
+    {
+        await using var fixture = new Fixture("large_echo");
+        var result = await fixture.ExecuteAsync((_, _) => Task.FromResult(new HarnessToolResult("Large result.", true)));
+        Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
+    }
+
     [Fact]
     public async Task FalseSuccessResultDoesNotCompleteTheHarnessTurn()
     {
         await using var fixture = new Fixture("false_success");
-        await Assert.ThrowsAsync<ClaudeCodeStreamException>(() => fixture.ExecuteAsync());
+        // The failed turn still reports the usage its result frame carries, for billing.
+        var usage = new List<HarnessTurnUsage>();
+        await Assert.ThrowsAsync<ClaudeCodeStreamException>(() => fixture.ExecuteAsync(usage: usage.Add));
+        Assert.Equal(new HarnessTurnUsage(1, 1, 0, 0), Assert.Single(usage));
     }
 
     [Fact]
@@ -334,9 +365,10 @@ public sealed class ClaudeCodeRuntimeBoundaryTests
         }
 
         internal Task<HarnessTurnResult> ExecuteAsync(Func<HarnessToolCall, CancellationToken, Task<HarnessToolResult>>? callback = null,
-            CancellationToken cancellationToken = default) =>
+            CancellationToken cancellationToken = default, Action<HarnessTurnUsage>? usage = null) =>
             Runtime.ExecuteAsync(Provider, new([HarnessMessage.User("Synthetic protocol boundary.")], Provider.Model,
-                Tools: callback is null ? null : [HarnessToolCatalog.All[0]], ToolCallback: callback), cancellationToken);
+                Tools: callback is null ? null : [HarnessToolCatalog.All[0]], ToolCallback: callback,
+                UsageUpdatedCallback: usage), cancellationToken);
 
         internal async Task WaitForParentExitAsync()
         {
@@ -410,6 +442,9 @@ def mcp(outer,method,params=None,rpcid=None):
 for line in sys.stdin:
  x=json.loads(line)
  trace(x,'harness')
+ if mode=='checkpoint_cancel' and x.get('type')=='control_request' and x['request']['subtype']=='interrupt':
+  out({'type':'control_response','response':{'subtype':'success','request_id':x['request_id'],'response':{}}})
+  continue
  if x.get('type')=='control_request' and x['request']['subtype']=='initialize':
   if mode=='cancel_start':
    (home/'initialization-received').write_text(str(os.getpid()))
@@ -460,7 +495,14 @@ for line in sys.stdin:
    if mode=='inner_cancel':out(mcp('cancel','notifications/cancelled',{'requestId':1}))
  elif x.get('type')=='control_response':
   if x['response']['request_id']=='ping':(home/'ping-received').write_text('received')
-  elif x['response']['request_id']=='tool':result()
+  elif x['response']['request_id']=='tool':
+   if mode=='checkpoint_cancel':out(mcp('cancel2','notifications/cancelled',{'requestId':1}))
+   elif mode=='large_echo':
+    echo='x'*(1<<20)
+    for i in range(72):print(json.dumps({'type':'user','message':{'role':'user','content':[{'type':'tool_result','tool_use_id':'toolu_fixture','content':echo}]}}),flush=True)
+    result()
+   else:result()
+  elif x['response']['request_id']=='cancel2':result()
 """;
     }
 }

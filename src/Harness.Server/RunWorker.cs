@@ -1966,6 +1966,9 @@ internal sealed class RunWorker(
 
             var streamedAssistantBytes = 0;
             var streamedReasoningBytes = 0;
+            // Billed usage the native provider reported for this call so far; recorded
+            // when the call then fails, so a failed turn's consumed tokens are not lost.
+            HarnessTurnUsage? reportedUsage = null;
             HarnessTurnResult result;
             activityTracker?.BeginProviderTurn(claim.Id);
             try
@@ -2042,6 +2045,7 @@ internal sealed class RunWorker(
                             ContinuationScope: continuationScope,
                             UsageUpdatedCallback: usage =>
                             {
+                                reportedUsage = usage;
                                 if (usage.ContextTokens is long occupied && usage.ContextMaximumTokens is long capacity)
                                 {
                                     // Native occupancy belongs to the provider, not a
@@ -2097,17 +2101,35 @@ internal sealed class RunWorker(
                     }
                 }
             }
-            catch (Exception exception) when (
-                exception is IHarnessProviderStreamFailure failure
-                && (exception is not OperationCanceledException
-                    || !cancellationToken.IsCancellationRequested))
+            catch (Exception exception)
             {
-                if (!outputPersistenceFailed)
-                    await PersistPartialProviderTurnAsync(
-                        connectionString, claim, runSequence,
-                        failure.PartialTurn, cancellationToken);
-                deltaBroadcaster?.NotifyDurableStateChanged(
-                    claim.OwnerUserId, claim.ConversationId);
+                // The success path below never runs here, so this is the one record. A
+                // cancelled run still records what it consumed, within a short bound.
+                if (reportedUsage is { PromptTokens: long, CompletionTokens: long } billed)
+                {
+                    using var bound = cancellationToken.IsCancellationRequested
+                        ? new CancellationTokenSource(TimeSpan.FromSeconds(5)) : null;
+                    try
+                    {
+                        await AccumulateAndPersistUsageAsync(connectionString, claim, usageAccumulator, billed,
+                            null, providerDisplayName, bound?.Token ?? cancellationToken);
+                    }
+                    catch (Exception usageFailure)
+                    {
+                        // The provider failure stays primary; the lost record is diagnosed.
+                        LogSecondaryCallbackFailure(logger, claim, exception, usageFailure);
+                    }
+                }
+                if (exception is IHarnessProviderStreamFailure failure
+                    && (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested))
+                {
+                    if (!outputPersistenceFailed)
+                        await PersistPartialProviderTurnAsync(
+                            connectionString, claim, runSequence,
+                            failure.PartialTurn, cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(
+                        claim.OwnerUserId, claim.ConversationId);
+                }
                 throw;
             }
             finally
