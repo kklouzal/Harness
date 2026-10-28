@@ -690,6 +690,19 @@ try {
       assert.equal(rapidSaves.at(-1).voiceCoalescing, false)
       assert.equal(Object.hasOwn(rapidSaves.at(-1), 'channelMode'), false)
     })
+    await check('discovered topology: retyping a voice binding\'s channel ID leaves its voice-only options to the server', async () => {
+      // The typed channel may be a text channel, which refuses voice options; the server keeps or defaults them.
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^New rapid room/ }).click()
+      await page.getByRole('button', { name: 'Edit New rapid room', exact: true }).click()
+      await page.getByLabel('Channel ID', { exact: true }).fill('typed-text')
+      await save()
+      const retyped = rapidSaves.at(-1)
+      assert.equal(retyped.nativeConversationId, 'typed-text')
+      assert.equal(Object.hasOwn(retyped, 'voiceCoalescing'), false)
+      assert.equal(Object.hasOwn(retyped, 'requireAgentName'), false)
+      assert.equal(Object.hasOwn(retyped, 'channelMode'), false)
+      assert.equal(retyped.projectId, null)
+    })
   })
 
   const modelCatalog = (request) => {
