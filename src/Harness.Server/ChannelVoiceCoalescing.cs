@@ -317,8 +317,8 @@ internal static class ChannelVoiceCoalescing
         var refused = new Latest(isActive, false, null);
         if (!shaped || !inWindow || generation >= MaximumSupersedes || status is not ("queued" or "running" or "succeeded" or "failed"))
             return refused;
-        // A claimed run records the provider that executes it; an unclaimed one has executed nothing.
-        if (providerType is not null && !(providerPlugins is not null && providerPlugins.TryGet(providerType, out var descriptor)
+        // An unclaimed (queued) run has executed nothing; a claimed one is judged by its provider snapshot.
+        if (status != "queued" && !(providerType is not null && providerPlugins is not null && providerPlugins.TryGet(providerType, out var descriptor)
                 && descriptor.Supports(ProviderCapabilities.DeferredToolExecution)
                 && !descriptor.Supports(ProviderCapabilities.InlineToolExecution)))
             return refused;

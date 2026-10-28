@@ -98,7 +98,9 @@ internal sealed class ChannelMessageMutationService(
         IReadOnlyList<ChannelAttachmentReference>? retainedAttachments = null;
         var discardAllAttachments = false;
         var stateChanged = false;
-        var disposition = "too_late";
+        // An utterance carried by a combined voice turn is final: rewriting or cancelling that turn
+        // for one of its utterances would lose the others.
+        var disposition = source.SharedRun ? "combined_voice_turn" : "too_late";
         var mutationStatus = "ignored";
 
         if (input.Kind == "edit")
@@ -112,7 +114,7 @@ internal sealed class ChannelMessageMutationService(
             var sourceIsMutable = source.Status is "received" or "processing"
                                   && source.RunId is null
                                   || source.Status == "admitted"
-                                  && source.RunId is not null
+                                  && source.RunId is not null && !source.SharedRun
                                   && source.RunStatus is "queued" or "running";
             if (sourceIsMutable && !contentChanged && !attachmentsChanged)
             {
@@ -134,7 +136,7 @@ internal sealed class ChannelMessageMutationService(
                 disposition = "queued_message_edited";
                 mutationStatus = "applied";
             }
-            else if (source.Status == "admitted" && source.RunId is { } editRunId
+            else if (source.Status == "admitted" && source.RunId is { } editRunId && !source.SharedRun
                      && source.RunStatus is "queued" or "running")
             {
                 var prefix = ProjectContent(input.Content!, source);
@@ -236,7 +238,7 @@ internal sealed class ChannelMessageMutationService(
                 discardAllAttachments = true;
             }
         }
-        else if (source.Status == "admitted" && source.RunId is { } deleteRunId
+        else if (source.Status == "admitted" && source.RunId is { } deleteRunId && !source.SharedRun
                  && source.RunStatus is "queued" or "running")
         {
             var cancelled = await RunCancellationPersistence.CancelInTransactionAsync(
@@ -361,9 +363,7 @@ internal sealed class ChannelMessageMutationService(
                    e.sender_label, e.reply_label
             FROM channel_inbound_events e
             WHERE e.owner_user_id=@owner AND e.account_id=@account
-              -- Only typed messages have native edits and deletes; a voice utterance may share its
-              -- run with others (ChannelVoiceCoalescing), which a per-message rewrite cannot express.
-              AND e.kind='message' AND e.channel_mode='text' AND e.native_message_id=@message_id
+              AND e.kind='message' AND e.native_message_id=@message_id
               AND e.native_scope_id IS NOT DISTINCT FROM @scope_id
               AND (e.native_conversation_id=@conversation_id
                    OR e.native_thread_id=@conversation_id)
@@ -407,7 +407,9 @@ internal sealed class ChannelMessageMutationService(
     {
         if (source.RunId is not { } runId) return source;
         const string sql = """
-            SELECT r.status, r.provider_type
+            SELECT r.status, r.provider_type,
+                   EXISTS (SELECT 1 FROM channel_inbound_events other
+                       WHERE other.run_id=r.id AND other.owner_user_id=r.owner_user_id AND other.id<>@source)
             FROM runs r
             WHERE r.id=@run_id AND r.owner_user_id=@owner
             FOR UPDATE OF r;
@@ -415,12 +417,14 @@ internal sealed class ChannelMessageMutationService(
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("run_id", runId);
         command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("source", source.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? source with
             {
                 RunStatus = reader.GetString(0),
-                ProviderType = reader.GetString(1)
+                ProviderType = reader.IsDBNull(1) ? null : reader.GetString(1),
+                SharedRun = reader.GetBoolean(2)
             }
             : source;
     }
@@ -726,7 +730,10 @@ internal sealed class ChannelMessageMutationService(
         string? ProviderType,
         long MutationRevision,
         string? SenderLabel,
-        string? ReplyLabel);
+        string? ReplyLabel,
+        // The admitted run also carries other inbound events: a combined voice turn
+        // (ChannelVoiceCoalescing), whose user message no per-message rewrite can express.
+        bool SharedRun = false);
 
     private async Task<bool> IsCurrentGenerationAsync(ChannelSourceGeneration generation, CancellationToken token)
     {

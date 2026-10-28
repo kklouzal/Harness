@@ -14,7 +14,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
     private sealed record VoiceFixture(
         string Cs, Guid Owner, ConversationResponse Conversation, Guid BindingId, ChannelInboxStore Inbox,
         ChannelInboxWorker Worker, ChannelAccountContext Account, ChannelVoiceOutboxStore Outbox,
-        RunCancellationCoordinator Cancellation, string ProviderType)
+        RunCancellationCoordinator Cancellation, string ProviderType, IServiceProvider Services)
     {
         internal Task ReceiveAsync(string key, string user, string? name, string content) =>
             Inbox.ReceiveAsync(Account, Envelope(key, user, content) with
@@ -115,7 +115,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 && !descriptor.Supports(ProviderCapabilities.InlineToolExecution));
             await body(new(cs, owner.Id, conversation, bindingId, inbox, worker,
                 new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type, JsonSerializer.SerializeToElement(new { })),
-                factory.Services.GetRequiredService<ChannelVoiceOutboxStore>(), cancellation, providerType));
+                factory.Services.GetRequiredService<ChannelVoiceOutboxStore>(), cancellation, providerType, factory.Services));
         }
         finally
         {
@@ -441,8 +441,9 @@ public sealed partial class ChannelTransportPostgreSqlTests
             var r2 = await voice.RunOfAsync(second);
             Assert.Equal("[user: Ann]: second", await voice.InputAsync(r2));
 
-            // Queued and never claimed: nothing ran, so it is replaced.
+            // Queued and never claimed: nothing ran, so it is replaced, whatever its provider.
             Assert.Equal("queued", await voice.RunStateAsync(r2));
+            await ExecuteAsync(voice.Cs, $"UPDATE runs SET provider_type='{ProviderTypes.ClaudeCode}' WHERE id=@id", r2);
             var third = await voice.SayAsync("c1", "allowed", "james", "third");
             Assert.Equal("cancelled:hidden", await voice.RunStateAsync(r2));
             Assert.Equal("[user: Ann]: second\n\n[user: james]: third", await voice.InputAsync(await voice.RunOfAsync(third)));
@@ -560,6 +561,35 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal(("admitted:turn_admitted", "admitted:turn_admitted"),
                 (await voice.EventAsync(second), await voice.EventAsync(third)));
             Assert.Equal(2L, await voice.RunCountAsync());
+        });
+    }
+
+    [PostgreSqlFact]
+    public async Task AnUtteranceCarriedByACombinedTurnIsNeitherEditedNorDeletedAlone()
+    {
+        await WithVoiceFixtureAsync("mutation", async voice =>
+        {
+            var first = await voice.SayAsync("a1", "allowed", "james", "Nova, book a table");
+            var second = await voice.SayAsync("b1", "ann", null, "for four");
+            var combined = await voice.RunOfAsync(second);
+            Assert.Equal(combined, await voice.RunOfAsync(first));
+            var input = await voice.InputAsync(combined);
+            var mutations = voice.Services.GetRequiredService<ChannelMessageMutationService>();
+            await mutations.ReceiveAsync(voice.Account, new("a1:edit", "edit", "a1", "server", "channel", "Nova, cancel"),
+                CancellationToken.None);
+            await mutations.ReceiveAsync(voice.Account, new("b1:delete", "delete", "b1", "server", "channel"),
+                CancellationToken.None);
+            Assert.Equal("ignored:combined_voice_turn ignored:combined_voice_turn", await ScalarAsync<string>(voice.Cs, """
+                SELECT string_agg(status || ':' || disposition, ' ' ORDER BY event_key)
+                FROM channel_message_mutations WHERE owner_user_id=@id
+                """, voice.Owner));
+            // The combined turn, and every utterance it carries, is unchanged.
+            Assert.Equal(input, await voice.InputAsync(combined));
+            Assert.Equal("queued", await voice.RunStateAsync(combined));
+            Assert.Equal(("admitted:turn_admitted", "admitted:turn_admitted"),
+                (await voice.EventAsync(first), await voice.EventAsync(second)));
+            Assert.Equal("Nova, book a table", await ScalarAsync<string>(voice.Cs,
+                "SELECT content FROM channel_inbound_events WHERE id=@id", first));
         });
     }
 
