@@ -345,6 +345,21 @@ test('upstream request bodies send the token only on replace', () => {
   assert.equal(decodeUpstreamSync({ status: 'diverged', upstreamCommit: sha('a'), localCommit: sha('b'), message: 'Local main has commits.' }).status, 'diverged')
 })
 
+test('with no saved token the token is optional: a blank one keeps none', () => {
+  // The form offers only "Token" then; the server fetches a public repository anonymously (action keep, no token).
+  const draft = { ...upstreamDraft(decodeUpstream(upstream({ credentialConfigured: false, credentialUsable: false, credentialUpdatedAt: null }), id(1))),
+    url: 'https://github.com/kklouzal/Harness' }
+  assert.equal(draft.credentialAction, 'replace')
+  const anonymous = upstreamRequestBody(draft, 2, false)
+  assert.equal(anonymous.credentialAction, 'keep')
+  assert.equal('token' in anonymous, false)
+  const pasted = upstreamRequestBody({ ...draft, token: ' github_pat_y ' }, 2, false)
+  assert.equal(pasted.credentialAction, 'replace')
+  assert.equal(pasted.token, 'github_pat_y')
+  // A saved token is replaced only by a pasted one.
+  assert.throws(() => upstreamRequestBody(draft, 2, true), /token/)
+})
+
 const pullRequest = (overrides: Record<string, unknown> = {}) => ({
   conversationId: id(10), projectId: id(1), remoteBranch: 'harness/harness/add-tests-0000', number: 12,
   url: 'https://github.com/kklouzal/Harness/pull/12', state: 'open', headCommit: sha('e'), mergeCommit: null, mergedAt: null, closedAt: null,

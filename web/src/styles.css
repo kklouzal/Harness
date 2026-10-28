@@ -415,6 +415,7 @@ h3 { margin: 0; color: var(--color-heading); font-size: var(--text-sm); font-wei
 .help-flag-list dd { color: var(--color-muted-strong); }
 .workspace-row.conversation-needs-input { grid-template-columns: minmax(0, 1fr) auto; box-shadow: inset 2px 0 var(--color-attention); }
 .needs-input-label { padding: 0.125rem 0.45rem; border-radius: var(--radius-pill); color: var(--color-warning); background: var(--color-attention-bg); font-size: var(--text-2xs); font-weight: 600; white-space: nowrap; }
+.needs-input-pages { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 
 /* Rail actions and inline rail forms. */
 .rail-action { display: grid; align-items: center; justify-content: stretch; width: calc(100% - var(--space-4)); min-height: 3rem; grid-template-columns: 1.75rem minmax(0, 1fr) auto; gap: var(--space-3); margin: var(--space-2); padding: 0.5rem 0.625rem; border: 1px solid var(--color-border-strong); border-radius: var(--radius-surface); color: var(--color-text); text-align: left; background: linear-gradient(180deg, rgba(93, 215, 193, 0.07), rgba(93, 215, 193, 0.02)), var(--color-surface-raised); }

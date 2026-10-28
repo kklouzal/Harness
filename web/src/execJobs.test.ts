@@ -160,6 +160,20 @@ test('runtime output warns on unreadable tails and distinguishes legacy unknown 
   assert.match(render({ ...base, stdoutTail: '', stdoutTailAvailable: true }), /No stdout output/)
 })
 
+test('Cancel is disabled while another job is being cancelled or settled', () => {
+  // createExecJobActions runs one cancel or settle at a time and ignores any other.
+  const selected = job('job-b', 'running', '2026-01-01T00:00:00Z')
+  const render = (cancellingJobId: string | null) => renderToStaticMarkup(createElement(RuntimeInspector, {
+    open: true, conversationId: 'conversation-a', jobs: [job('job-a', 'running', '2026-01-01T00:00:00Z'), selected],
+    interactiveSessions: [], selectedJobId: selected.id, detail: null, detailLoading: false, error: null, cancellingJobId,
+    onToggle() {}, onSelect() {}, onCancel() {},
+  }))
+  const cancel = (markup: string) => /<button[^>]*class="danger-button"[^>]*>[^<]*<\/button>/.exec(markup)?.[0] ?? ''
+  assert.doesNotMatch(cancel(render(null)), /disabled/)
+  assert.match(cancel(render('job-a')), /disabled=""[^>]*>Cancel</)
+  assert.match(cancel(render('job-b')), /disabled=""[^>]*>Cancelling…</)
+})
+
 test('the collapsed Runtime toggle name begins with its visible text', async () => {
   const { createElement } = await import('react')
   const { renderToStaticMarkup } = await import('react-dom/server')

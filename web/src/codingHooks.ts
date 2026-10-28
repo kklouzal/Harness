@@ -380,7 +380,8 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
   }, [agentId, conversationId])
 
   const dismissModeSwitch = useCallback(() => dispatchModeSwitch({ type: 'dismiss' }), [])
-  const dismissAction = useCallback(() => setAction(null), [])
+  // The pull-request dialog's close: a rewind or redo still settling (or its error) is not its to clear.
+  const dismissPullRequestError = useCallback(() => setAction(current => current?.kind === 'pull-request' ? null : current), [])
   const retryState = useCallback(() => setStateAttempt(value => value + 1), [])
   const current = <T extends { conversationId: string }>(value: T | null) => value?.conversationId === conversationId ? value : null
   return {
@@ -393,7 +394,7 @@ export function useCodingConversation({ conversationId, agentId, snapshot, upstr
     setMode,
     pendingRewind,
     action,
-    dismissAction,
+    dismissPullRequestError,
     rewind,
     redo,
     openPullRequest,

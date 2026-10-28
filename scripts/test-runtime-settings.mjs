@@ -6,6 +6,7 @@ import path from 'node:path'
 import { createRequire } from 'node:module'
 import { createHash } from 'node:crypto'
 import { fileURLToPath } from 'node:url'
+import { attentionPage } from './attention-test-fixture.mjs'
 
 const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
 const require = createRequire(root + '/web/package.json')
@@ -48,8 +49,8 @@ try {
     if (pathname === '/api/me') return route.fulfill({ json: { id: 'fixture-user', displayName: 'Fixture user' } })
     if (['/api/agents', '/api/providers', '/api/provider-plugins', '/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(pathname)) return route.fulfill({ json: [] })
     if (pathname === '/api/push/configuration') return route.fulfill({ json: { available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true } })
-    if (pathname === '/api/notifications/state') return route.fulfill({ json: { pendingQuestions: [] } })
-    if (pathname === '/api/notifications/events') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
+    if (pathname === '/api/notifications/state/v2') return route.fulfill({ json: attentionPage(url) })
+    if (pathname === '/api/notifications/events/v2') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
     if (pathname === '/api/https') return route.fulfill({ json: { supported: false, configured: false, state: 'unavailable', hostname: null } })
     if (pathname === '/api/storage') return route.fulfill({ status: 503, json: { error: 'Storage is outside this isolated fixture.' } })
     if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'shadow' } })

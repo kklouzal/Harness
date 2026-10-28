@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { EventEmitter, once } from 'node:events'
 import { fileURLToPath } from 'node:url'
+import { attentionPage } from './attention-test-fixture.mjs'
 import { COMPOSER_SESSION_KEY, encodeComposerSession } from '../web/src/composerSession.ts'
 import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
 
@@ -432,7 +433,7 @@ try {
       }
       if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings', '/api/projects'].includes(p)) return json([])
       if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
-      if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
+      if (p === '/api/notifications/state/v2') return json(attentionPage(url))
       if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
       if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
       if (p === '/api/skills/settings') return json({ mode: 'shadow' })
@@ -2579,6 +2580,41 @@ try {
       assert.deepEqual(state.errors, [])
     })
     runs[alpha].pop()
+    await context.close()
+  }
+
+  {
+    // The queue head's dispatch starts in an effect, before its 'dispatching' phase renders.
+    // A Delete handled in that window (here clicked synchronously from the dispatch's fetch)
+    // still sees the pending row; it must neither drop the head nor delete its sent files.
+    const file = uuid(501)
+    const queued = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'queued-turn-2', content: 'With a file',
+      attachmentIds: [file], phase: 'pending' }] }, conversations: { [alpha]: { agentId: agentA, title: 'Alpha conversation' } } })
+    const navigation = JSON.stringify({ view: 'chat', agentId: agentA, conversationId: alpha, settingsSection: 'connections',
+      settingsRegistry: 'providers', wikiPageId: null })
+    const { context, page, state, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, queued], [WORKSPACE_NAVIGATION_KEY, navigation]] })
+    await page.addInitScript(() => {
+      const nativeFetch = window.fetch
+      window.__clickedDuringDispatch = false
+      window.fetch = function (input, init) {
+        if (String(input).endsWith('/turns') && init?.method === 'POST') {
+          const button = document.querySelector('button[aria-label="Delete queued turn 1"]')
+          window.__clickedDuringDispatch = Boolean(button)
+          button?.click()
+        }
+        return nativeFetch.call(this, input, init)
+      }
+    })
+    await page.goto(origin)
+    await check('a queued head whose dispatch has started is not discarded by a stale Delete', async () => {
+      await page.waitForFunction(() => document.querySelector('.queued-turn-list li')?.textContent.includes('Failed'))
+      assert.equal(await page.evaluate(() => window.__clickedDuringDispatch), true, 'Delete was not clicked during dispatch')
+      assert.equal(requested(/\/turns$/).length, 1)
+      assert.deepEqual(state.requests.filter((request) => request.method === 'DELETE').map((request) => request.path), [],
+        'the dispatched turn\'s file was deleted')
+      assert.equal(await page.locator('.queued-turn-list li').count(), 1)
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   }
 

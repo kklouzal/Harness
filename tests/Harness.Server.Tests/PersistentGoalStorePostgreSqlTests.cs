@@ -232,6 +232,27 @@ public sealed class PersistentGoalStorePostgreSqlTests
                 Assert.Null(hidden.Ledger);
             }
 
+            // A scope observation (pending catch-up) records no run, yet its window covered the
+            // same hidden tail: its snapshot is never imported either.
+            await using (var scopeObservation = new NpgsqlCommand("""
+                UPDATE conversation_goal_ledger_updates SET run_id=NULL WHERE run_id=@run;
+                """, connection))
+            {
+                scopeObservation.Parameters.AddWithValue("run", run);
+                Assert.Equal(1, await scopeObservation.ExecuteNonQueryAsync(token));
+            }
+            var unattributed = await ReadAsync();
+            Assert.Equal(0, unattributed.Revision);
+            Assert.Null(unattributed.Ledger);
+            // Once nothing in the scope is hidden, the same snapshot is importable again.
+            await using (var restore = new NpgsqlCommand(
+                "UPDATE runs SET visible_through_sequence=NULL WHERE id=@run", connection))
+            {
+                restore.Parameters.AddWithValue("run", run);
+                await restore.ExecuteNonQueryAsync(token);
+            }
+            Assert.NotNull((await ReadAsync()).Ledger);
+
             async Task<(long Revision, GoalLedger? Ledger, GoalLedgerCursor? Cursor)> ReadAsync()
             {
                 await using var transaction = await connection.BeginTransactionAsync(token);

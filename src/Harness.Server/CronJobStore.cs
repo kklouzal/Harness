@@ -884,7 +884,10 @@ internal sealed class CronJobStore(IConfiguration configuration, ConversationDel
                              AND wake.owner_user_id=j.owner_user_id
                              AND wake.delivered_at IS NULL
                              AND wake.wake_at <= @now
-                             AND {{ConversationWakeStore.AutonomousWakeSql}}))
+                             AND {{ConversationWakeStore.AutonomousWakeSql}})
+                       -- Held exactly as ProcessOneAsync holds it; reporting the held
+                       -- occurrence as due would make the scheduler loop without waiting.
+                       AND NOT {{CodingStore.PendingRewindSql("j.conversation_id")}})
                    OR (NOT j.one_shot AND EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
