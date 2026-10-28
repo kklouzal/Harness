@@ -13,13 +13,18 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
 {
     private static readonly DateTime HistoryBase = new(2025, 6, 1, 0, 0, 0, DateTimeKind.Utc);
 
+    // persisted: the floor the compaction's activation stored; otherwise the computed recovery path.
     [PostgreSqlTheory]
-    [InlineData("run")]
-    [InlineData("provider_turn")]
-    [InlineData("ordinary_turn")]
-    [InlineData("context_reset")]
-    [InlineData("uncompacted")]
-    public async Task CompactedPayloadOmissionReturnsTheFullLoadsProjectionForEveryCutoffKind(string cutoff)
+    [InlineData("run", true)]
+    [InlineData("run", false)]
+    [InlineData("provider_turn", true)]
+    [InlineData("provider_turn", false)]
+    [InlineData("ordinary_turn", true)]
+    [InlineData("ordinary_turn", false)]
+    [InlineData("context_reset", true)]
+    [InlineData("context_reset", false)]
+    [InlineData("uncompacted", true)]
+    public async Task CompactedPayloadOmissionReturnsTheFullLoadsProjectionForEveryCutoffKind(string cutoff, bool persisted)
     {
         await WithHistoryAsync(async history =>
         {
@@ -46,6 +51,12 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 case "ordinary_turn": await history.CompactAsync(ConversationCompactionProjection.OrdinaryTurnKind, ordinaryAnswers[9]); break;
                 case "context_reset": await history.CompactAsync(ConversationCompactionProjection.RunKind, runs[11], reset: true); break;
                 default: expectedOmitted = false; break;
+            }
+            if (expectedOmitted)
+            {
+                var (stored, computed) = await history.FloorsAsync();
+                Assert.Equal(computed, stored);
+                if (!persisted) await history.ClearPersistedFloorAsync();
             }
             var omitted = await history.AssertEquivalentAsync();
             if (expectedOmitted) Assert.True(omitted > 0, "The compacted prefix was loaded whole.");
@@ -108,6 +119,79 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.Contains(projected.Messages, message => message.RunId == retainedRun);
             Assert.DoesNotContain(loaded.Messages, message => message.RunId == hiddenRun || message.Id == hiddenUser);
             Assert.DoesNotContain(loaded.Messages, message => message.RunId == prefixRun && message.RunSequence > 1);
+        });
+    }
+
+    // A persisted floor stays a lower bound after later rewinds that keep the compaction active:
+    // they hide only rows after the rewind point, which follows the cutoff.
+    [PostgreSqlFact]
+    public async Task PersistedPayloadFloorStaysValidAfterLaterRewinds()
+    {
+        await WithHistoryAsync(async history =>
+        {
+            var runs = new List<Guid>();
+            for (var index = 0; index < 6; index++) runs.Add(await history.CompletedRunAsync(Minutes(index * 10)));
+            await history.RunLessAsync("user", "Group start", Minutes(60));
+            var cut = await history.RunLessAsync("assistant", "Cutoff answer", Minutes(61));
+            var laterRuns = new List<Guid>();
+            for (var index = 0; index < 4; index++) laterRuns.Add(await history.CompletedRunAsync(Minutes(70 + index * 10)));
+            var laterUser = await history.RunLessAsync("user", "Later note", Minutes(105));
+            await history.ActiveRunAsync(Minutes(120));
+            await history.CompactAsync(ConversationCompactionProjection.OrdinaryTurnKind, cut);
+            var (before, _) = await history.FloorsAsync();
+            Assert.NotNull(before);
+            // What a later files-and-conversation rewind leaves: a run hidden whole, one kept up to a
+            // tool-group boundary, a later run-less message hidden.
+            await history.HideRunAsync(laterRuns[3]);
+            await history.SetVisibleThroughAsync(laterRuns[2], 1);
+            await history.HideMessageAsync(laterUser);
+            var (after, computed) = await history.FloorsAsync();
+            Assert.Equal(before, after);
+            Assert.Equal(computed, after);
+            Assert.True(await history.AssertEquivalentAsync() > 0);
+        });
+    }
+
+    // A later compaction replaces the persisted row: the superseded compaction's row is removed and
+    // the new one equals the bound computed for it.
+    [PostgreSqlFact]
+    public async Task ALaterCompactionReplacesThePersistedFloor()
+    {
+        await WithHistoryAsync(async history =>
+        {
+            var runs = new List<Guid>();
+            for (var index = 0; index < 8; index++) runs.Add(await history.CompletedRunAsync(Minutes(index * 10)));
+            await history.ActiveRunAsync(Minutes(100));
+            await history.CompactAsync(ConversationCompactionProjection.RunKind, runs[2]);
+            var (first, _) = await history.FloorsAsync();
+            await history.CompactAsync(ConversationCompactionProjection.RunKind, runs[5]);
+            var (second, computed) = await history.FloorsAsync();
+            Assert.NotEqual(first, second);
+            Assert.Equal(computed, second);
+            Assert.True(await history.AssertEquivalentAsync() > 0);
+        });
+    }
+
+    // Upgrade: an active compaction stored before the table existed has no row; loaders use the
+    // computed path, the schema backfill fills it, and both loads equal the full load.
+    [PostgreSqlFact]
+    public async Task CompactionsFromBeforeThePersistedFloorAreBackfilled()
+    {
+        await WithHistoryAsync(async history =>
+        {
+            var runs = new List<Guid>();
+            for (var index = 0; index < 6; index++) runs.Add(await history.CompletedRunAsync(Minutes(index * 10)));
+            await history.ActiveRunAsync(Minutes(100));
+            await history.CompactAsync(ConversationCompactionProjection.RunKind, runs[3]);
+            await history.ClearPersistedFloorAsync();
+            Assert.Null((await history.FloorsAsync()).Stored);
+            var computedOmitted = await history.AssertEquivalentAsync();
+            await history.ExecuteAsync(CompactedHistoryPayload.SchemaSql, Guid.Empty);
+            var (stored, computed) = await history.FloorsAsync();
+            Assert.NotNull(stored);
+            Assert.Equal(computed, stored);
+            Assert.Equal(computedOmitted, await history.AssertEquivalentAsync());
+            Assert.True(computedOmitted > 0);
         });
     }
 
@@ -366,6 +450,40 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             UPDATE execution_scopes SET active_compaction_id=(SELECT id FROM compaction)
             WHERE conversation_id=@conversation AND owner_user_id=@owner AND kind='ordinary';
             """, source, ("kind", kind), ("reset", reset));
+
+        internal Task ClearPersistedFloorAsync() => ExecuteAsync(
+            """
+            DELETE FROM conversation_compaction_payload_floors
+            WHERE payload_compaction_id IN (SELECT id FROM conversation_compactions WHERE conversation_id=@conversation)
+            """, Guid.Empty);
+
+        // The active compaction's stored bound and the bound computed now, as text "floor runs"
+        // ('-infinity': no bound), plus the number of stored rows for the conversation's compactions.
+        internal async Task<(string? Stored, string? Computed)> FloorsAsync()
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(Token);
+            await using var command = new NpgsqlCommand("""
+                SELECT stored.payload_floor_at::text || ' ' || COALESCE(stored.payload_prefix_runs::text, 'null'),
+                       computed.at::text || ' ' || COALESCE((SELECT jsonb_object_agg(anchor.run_id::text, TRUE)
+                           FROM messages anchor WHERE anchor.execution_scope_id=scope.id AND anchor.role='user'
+                             AND anchor.run_id IS NOT NULL AND anchor.created_at < computed.at)::text, 'null'),
+                       (SELECT count(*) FROM conversation_compaction_payload_floors every
+                        JOIN conversation_compactions owner_cc ON owner_cc.id=every.payload_compaction_id
+                        WHERE owner_cc.conversation_id=@conversation)
+                FROM execution_scopes scope
+                JOIN conversation_compactions compaction ON compaction.id=scope.active_compaction_id
+                CROSS JOIN LATERAL (SELECT COALESCE(harness_compacted_payload_floor(scope.id), '-infinity'::timestamptz) AS at) computed
+                LEFT JOIN conversation_compaction_payload_floors stored ON stored.payload_compaction_id=compaction.id
+                WHERE scope.conversation_id=@conversation AND scope.kind='ordinary';
+                """, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            await using var reader = await command.ExecuteReaderAsync(Token);
+            Assert.True(await reader.ReadAsync(Token));
+            // Only the active compaction keeps a row.
+            Assert.Equal(reader.IsDBNull(0) ? 0L : 1L, reader.GetInt64(2));
+            return (reader.IsDBNull(0) ? null : reader.GetString(0), reader.GetString(1));
+        }
 
         internal async Task<ConversationCompactionMaintenance.LoadedConversation> LoadMaintenanceAsync(bool omit) =>
             (await maintenance.LoadAsync(owner, conversation, activeRun, Token, contextProvider: provider,

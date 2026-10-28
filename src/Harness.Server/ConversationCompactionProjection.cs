@@ -232,8 +232,17 @@ internal static class ConversationCompactionProjection
 //   the scope; a run whose user message is elsewhere is never omitted), a run-less message's
 //   own created_at (an ordinary group starts at its earliest message).
 // So bound < T implies the row's group precedes the cutoff group. Apply rejects any omitted
-// row it would return. Payload decoding of omitted rows is not performed: those rows are never
-// rendered, measured or sent.
+// row it would return.
+// Persisted T and run set (conversation_compaction_payload_floors) are computed when the compaction
+// becomes active, and T stays a lower bound of S afterwards: S depends only on rows at or before the
+// cutoff; rows are inserted at the current time (never backdated), so later rows follow the cutoff;
+// and a rewind that keeps the compaction active keeps its cutoff visible, so the cutoff lies at or
+// before the rewind point and the run-less users up to it (hidden only after the target's start), the
+// cutoff run's anchor and the split run's anchor all stay visible. A rewind that hides the cutoff rolls
+// the compaction back, and the trigger recomputes the reactivated parent's row then. The stored run set
+// equals the set computed at load for every existing row: a later run's user message follows T, and
+// rewinds hide rows without changing created_at. Payload decoding of omitted rows is not performed:
+// those rows are never rendered, measured or sent.
 internal static class CompactedHistoryPayload
 {
     // A timestamptz lower bound of the active compaction's cutoff-group start for an execution
@@ -270,42 +279,98 @@ internal static class CompactedHistoryPayload
              WHERE floor_scope.id=target_scope);
         END
         $function$;
+
+        -- The persisted floor (docs/context.md, history loaders), one row per ACTIVE compaction: its floor
+        -- ('-infinity' when no bound is known) and the scope's runs whose user message precedes it, as
+        -- {"run id": true}. Written in the transaction that makes a compaction active (publication, context
+        -- reset, a rewind's rollback to a parent) and removed when it stops being active, so storage is
+        -- bounded by the number of execution scopes. A side table, so succeeded compactions stay
+        -- immutable. Without a row the loaders compute the same values (recovery). Older images ignore it; the trigger keeps
+        -- maintaining it under them.
+        CREATE TABLE IF NOT EXISTS conversation_compaction_payload_floors (
+            payload_compaction_id uuid PRIMARY KEY REFERENCES conversation_compactions(id) ON DELETE CASCADE,
+            payload_floor_at timestamptz NOT NULL,
+            payload_prefix_runs jsonb
+        );
+        -- The loaders' bound: the persisted row, or (recovery: a compaction activated before the table
+        -- existed and not yet backfilled) the same values computed. One call per statement.
+        CREATE OR REPLACE FUNCTION harness_compacted_payload_bound(target_scope uuid,
+            OUT floor_at timestamptz, OUT prefix_runs jsonb)
+        LANGUAGE plpgsql STABLE AS $function$
+        BEGIN
+            SELECT stored.payload_floor_at, stored.payload_prefix_runs INTO floor_at, prefix_runs
+            FROM execution_scopes scope
+            JOIN conversation_compaction_payload_floors stored ON stored.payload_compaction_id=scope.active_compaction_id
+            WHERE scope.id=target_scope;
+            IF FOUND THEN
+                IF floor_at = '-infinity'::timestamptz THEN
+                    floor_at := NULL;
+                    prefix_runs := NULL;
+                END IF;
+                RETURN;
+            END IF;
+            floor_at := harness_compacted_payload_floor(target_scope);
+            IF floor_at IS NOT NULL THEN
+                SELECT jsonb_object_agg(anchor.run_id::text, TRUE) INTO prefix_runs FROM messages anchor
+                WHERE anchor.execution_scope_id=target_scope AND anchor.role='user'
+                  AND anchor.run_id IS NOT NULL AND anchor.created_at < floor_at;
+            END IF;
+        END
+        $function$;
+        CREATE OR REPLACE FUNCTION harness_record_compacted_payload_floor(target_scope uuid) RETURNS void
+        LANGUAGE sql AS $function$
+            INSERT INTO conversation_compaction_payload_floors (payload_compaction_id, payload_floor_at, payload_prefix_runs)
+            SELECT compaction.id, COALESCE(bound.floor_at, '-infinity'::timestamptz), bound.prefix_runs
+            FROM execution_scopes scope
+            JOIN conversation_compactions compaction ON compaction.id=scope.active_compaction_id
+             AND compaction.owner_user_id=scope.owner_user_id AND compaction.conversation_id=scope.conversation_id
+             AND compaction.status='succeeded'
+            CROSS JOIN LATERAL harness_compacted_payload_bound(scope.id) bound
+            WHERE scope.id=target_scope
+            ON CONFLICT (payload_compaction_id) DO NOTHING;
+        $function$;
+        CREATE OR REPLACE FUNCTION harness_persist_compacted_payload_floor() RETURNS trigger
+        LANGUAGE plpgsql AS $function$
+        BEGIN
+            IF OLD.active_compaction_id IS NOT NULL THEN
+                DELETE FROM conversation_compaction_payload_floors WHERE payload_compaction_id=OLD.active_compaction_id;
+            END IF;
+            IF NEW.active_compaction_id IS NOT NULL THEN
+                PERFORM harness_record_compacted_payload_floor(NEW.id);
+            END IF;
+            RETURN NULL;
+        END
+        $function$;
+        DROP TRIGGER IF EXISTS execution_scopes_compacted_payload_floor ON execution_scopes;
+        CREATE TRIGGER execution_scopes_compacted_payload_floor
+            AFTER UPDATE OF active_compaction_id ON execution_scopes FOR EACH ROW
+            WHEN (NEW.active_compaction_id IS DISTINCT FROM OLD.active_compaction_id)
+            EXECUTE FUNCTION harness_persist_compacted_payload_floor();
+        -- Backfill: active compactions published before the table existed (bounded by the number of
+        -- execution scopes; a no-op once every active compaction has its row).
+        SELECT harness_record_compacted_payload_floor(scope.id) FROM execution_scopes scope
+        WHERE scope.active_compaction_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM conversation_compaction_payload_floors existing
+            WHERE existing.payload_compaction_id=scope.active_compaction_id);
         """;
 
-    // FROM-clause addition for the messages (or tool_executions) row aliased rowAlias: one row
-    // holding the floor and the scope's runs whose user message precedes it (a JSON object keyed
-    // by run ID; one user message per run), then the per-row `payload.omitted` flag. keep is a
-    // predicate that never omits (e.g. the active run's own rows); messages need isMessage for
-    // their run-less bound. A null scope adds nothing: the loader's original statement, used
-    // whenever no active compaction is known and kept as the tests' equivalence oracle.
-    // Both are uncorrelated scalar subqueries (InitPlans), so they are computed once per statement
-    // whatever the join order: planned on stale statistics (a restored or bulk-loaded table), a
-    // floor relation, a join or a per-row subplan was re-executed per row (seconds on a long
-    // history), and a per-row subplan's cost crossed the JIT threshold (~0.5 s of compilation). A
-    // run row is a key lookup (binary search) in the object. OFFSET 0 keeps the floor row and the
-    // flag from being copied into every payload column.
+    // FROM-clause addition for the messages (or tool_executions) row aliased rowAlias: the scope's
+    // bound row (floor, and the runs whose user message precedes it as a JSON object keyed by run
+    // ID; one user message per run), then the per-row `payload.omitted` flag. keep is a predicate
+    // that never omits (e.g. the active run's own rows); messages need isMessage for their run-less
+    // bound. A null scope adds nothing: the loader's original statement, used whenever no active
+    // compaction is known and kept as the tests' equivalence oracle.
+    // The bound is one function scan (evaluated once and materialized, so a rescan under any join
+    // order or stale statistics re-reads one row) and the flag is a key lookup, so the statement
+    // adds almost nothing to plan: inlined, the floor's subqueries cost ~1.9 ms of planning per
+    // load, and a per-row subplan crossed the JIT threshold (~0.5 s of compilation). OFFSET 0 keeps
+    // the flag from being copied into every payload column.
     internal static string Join(string rowAlias, string? scope, bool isMessage, string? keep = null) => scope is null ? "" : $"""
-        CROSS JOIN (WITH payload_bound AS MATERIALIZED (SELECT {Floor(scope!)} AS at)
-            SELECT (SELECT at FROM payload_bound) AS at, {PrefixRuns(scope!)} AS runs OFFSET 0) payload_floor
+        CROSS JOIN harness_compacted_payload_bound({scope}) payload_floor
         CROSS JOIN LATERAL (SELECT CASE
-            WHEN payload_floor.at IS NULL{(keep is null ? "" : $" OR ({keep})")} THEN FALSE
-            {(isMessage ? $"WHEN {rowAlias}.run_id IS NULL THEN {rowAlias}.created_at < payload_floor.at" : "")}
-            ELSE COALESCE(payload_floor.runs ? {rowAlias}.run_id::text, FALSE)
+            WHEN payload_floor.floor_at IS NULL{(keep is null ? "" : $" OR ({keep})")} THEN FALSE
+            {(isMessage ? $"WHEN {rowAlias}.run_id IS NULL THEN {rowAlias}.created_at < payload_floor.floor_at" : "")}
+            ELSE COALESCE(payload_floor.prefix_runs ? {rowAlias}.run_id::text, FALSE)
             END AS omitted OFFSET 0) payload
-        """;
-
-    private static string Floor(string scope) => $"harness_compacted_payload_floor({scope})";
-
-    // The scope's runs whose user message precedes the floor, as {"run id": true}; none without a
-    // floor. The floor is one materialized CTE (the function runs once per statement), read by two
-    // uncorrelated scalar subqueries (InitPlans), so a rescanned floor relation only re-reads their
-    // results; as a plain expression the floor function ran once per scanned message.
-    private static string PrefixRuns(string scope) => $"""
-        (SELECT CASE WHEN payload_bound.at IS NULL THEN NULL ELSE (
-             SELECT jsonb_object_agg(payload_anchor.run_id::text, TRUE) FROM messages payload_anchor
-             WHERE payload_anchor.execution_scope_id={scope} AND payload_anchor.role='user'
-               AND payload_anchor.run_id IS NOT NULL AND payload_anchor.created_at < payload_bound.at) END
-         FROM payload_bound)
         """;
 
     // A payload column, NULL for an omitted row (CASE evaluates the column only when kept). Without
