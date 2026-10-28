@@ -344,6 +344,32 @@ public sealed class WebFetchToolTests
         Assert.True(TextBounds.IsPersistable(result.Markdown));
     }
 
+    // 4 MiB (the download cap) of tags against an open stack at its MaxDepth cap. End tags and
+    // start tags that are refused or not pushed are not all charged to the node budget, so each
+    // must not walk the stack: before the fix the floods below took 1-28 s each (Debug build).
+    [Theory]
+    [InlineData("", 257, "</x>", true)]
+    [InlineData("", 257, "</div>", true)]
+    [InlineData("", 256, "<li>", true)]
+    [InlineData("", 255, "<head>", true)]
+    [InlineData("", 256, "<body>", false)] // the (empty) body element becomes the page root
+    [InlineData("", 256, "<title></title>", true)]
+    [InlineData("<li><ul>", 254, "<li>", true)]
+    [InlineData("<td><tr>", 254, "<td>", true)]
+    [InlineData("<p><button>", 254, "<div>", false)] // form controls are dropped
+    public void TagFloodsAgainstAFullOpenStackStayLinear(string head, int spans, string item, bool keepsText)
+    {
+        var html = new StringBuilder(head);
+        for (var index = 0; index < spans; index++) html.Append("<span>");
+        html.Append("deep text");
+        while (html.Length + item.Length <= 4 * 1024 * 1024) html.Append(item);
+        var watch = Stopwatch.StartNew();
+        var result = Convert(html.ToString());
+        Assert.InRange(watch.Elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(10));
+        Assert.Equal(keepsText, result.Markdown.Contains("deep text", StringComparison.Ordinal));
+        Assert.True(TextBounds.IsPersistable(result.Markdown));
+    }
+
     [Fact]
     public void NodeAndCharacterCapsTruncateExplicitly()
     {
@@ -374,6 +400,9 @@ public sealed class WebFetchToolTests
     [InlineData("utf-8", "café", "café")]
     [InlineData(null, "café", "café")]
     [InlineData("not-a-charset", "café", "café")]
+    // .NET refuses UTF-7 (NotSupportedException); "+-" would decode to "+" under UTF-7.
+    [InlineData("utf-7", "café +-", "café +-")]
+    [InlineData(null, "<meta charset=\"utf-7\">x +-", "x +-")]
     public void DecodingFollowsBomHeaderThenMetaThenUtf8(string? charset, string text, string expected)
     {
         var bytes = charset is "iso-8859-1" || text.StartsWith("<meta", StringComparison.Ordinal)

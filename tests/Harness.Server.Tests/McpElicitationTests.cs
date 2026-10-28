@@ -332,4 +332,31 @@ public sealed class McpElicitationTests
             Assert.True(first.Requests.Count + second.Requests.Count <= 1);
         }
     }
+
+    [Fact]
+    public async Task ALegacyRequestDuringAnotherRequestOnTheConnectionIsDeclined()
+    {
+        await using var server = await McpReferenceServer.StartAsync(McpEra.November2025, prompts: true);
+        server.Tools = [McpReferenceServer.Tool("ask")];
+        server.Prompts = [McpReferenceServer.Prompt("hold")];
+        // Another conversation's prompt request is in flight on the same connection when the call asks.
+        var promptArrived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var callDone = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        server.GetPrompt = async (_, token) =>
+        {
+            promptArrived.TrySetResult();
+            await callDone.Task.WaitAsync(TimeSpan.FromSeconds(10), token);
+            return new GetPromptResult { Messages = [new PromptMessage { Role = Role.User, Content = new TextContentBlock { Text = "held" } }] };
+        };
+        server.Call = Eliciting(McpEra.November2025, Form, () => promptArrived.Task.WaitAsync(TimeSpan.FromSeconds(10)));
+        await using var session = await ConnectAsync(ReferenceConfig(server.Url));
+        var prompt = session.GetPromptAsync("hold", new Dictionary<string, string>(), TestContext.Current.CancellationToken);
+        var elicitor = new Answering(_ => new("accept", new Dictionary<string, JsonElement> { ["branch"] = JsonSerializer.SerializeToElement("main") }));
+        var result = await CallAsync(session, elicitor);
+        callDone.TrySetResult();
+        Assert.Equal("held", (await prompt).Messages.Single().Content.Text);
+        // The request cannot be told apart from one sent for the prompt request: nobody is asked.
+        Assert.Equal("decline", result.GetProperty("action").GetString());
+        Assert.Empty(elicitor.Requests);
+    }
 }

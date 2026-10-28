@@ -33,7 +33,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var connections = McpTestServices.Connections(store, new McpSdkClientFactory(McpHttp.AddressPolicy.Production));
         var row = await store.CreateServerAsync(fixture.UserId, new(name, reference.Url.AbsoluteUri, null, null, true, false, false,
             null, callTimeoutSeconds, null, null), TestContext.Current.CancellationToken);
-        await connections.TestAsync(row.Config, TestContext.Current.CancellationToken);
+        await connections.ReconnectAsync(row.Config, TestContext.Current.CancellationToken);
         return (store, connections, (await store.GetConfigAsync(fixture.UserId, row.Config.Id, TestContext.Current.CancellationToken))!);
     }
 

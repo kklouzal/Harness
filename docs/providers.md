@@ -590,7 +590,9 @@ account has model entitlement. Native failures remain visible.
 
 Harness advertises only the selected Harness tool schemas through an SDK MCP server,
 including a run's selected [MCP tools](mcp.md#native-providers) (as `mcp__harness__<server>__<tool>`; Claude Code's
-own MCP client stays disabled, so remote servers are reached only through Harness). Native builtin tools, local hooks/plugins/skills, automatic memory and project
+own MCP client stays disabled, so remote servers are reached only through Harness). Descriptions reach the model whole up to
+Harness's 10,000-character bound: the CLI would otherwise cut SDK-server tool descriptions at 4,096 characters, so the
+process starts with `CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH=10000`. Native builtin tools, local hooks/plugins/skills, automatic memory and project
 instruction discovery are disabled. Inputs are marked client-composed so native
 slash-command and file-mention expansion cannot reinterpret Harness messages. Tool
 calls preserve the native tool-use ID and execute through Harness's authorized

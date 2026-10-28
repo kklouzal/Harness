@@ -57,6 +57,27 @@ internal sealed class CredentialProtector
 
     internal bool Configured => keyPath is not null || key is not null;
 
+    /// <summary>
+    /// Whether credentials can be protected now: a key is configured and loads. A Kubernetes
+    /// deployment always configures the path while the Secret is optional, so <see cref="Configured"/>
+    /// alone does not say the file exists. Success is cached; a failure is retried on the next call,
+    /// so creating the Secret later needs no restart. <paramref name="reason"/> carries no key material.
+    /// </summary>
+    internal bool Available(out string? reason)
+    {
+        try
+        {
+            Key();
+            reason = null;
+            return true;
+        }
+        catch (CredentialProtectionException failure)
+        {
+            reason = failure.Message;
+            return false;
+        }
+    }
+
     /// <summary>Encrypts <paramref name="plaintext"/> bound to <paramref name="associatedData"/>; the caller zeroes its plaintext.</summary>
     internal byte[] Protect(ReadOnlySpan<byte> plaintext, string associatedData)
     {

@@ -157,14 +157,16 @@ internal sealed class ProjectDiagnosticsService(ProjectDiagnosticsStore store, P
 
     /// <summary>
     /// The frame due at a coding conversation's turn (one indexed read), or null. A worktree never
-    /// analysed is queued for its first analysis here; nothing is read or queued without packs.
+    /// analysed is queued for its first analysis here when an installed pack applies to its project
+    /// (the same read returns the project's selection); nothing is read or queued without packs.
     /// </summary>
     internal async Task<FrameDue?> FrameAsync(Guid worktree, string? lastNoticedKey, CancellationToken cancellationToken)
     {
         if (languageTools.Installed.Count == 0) return null;
         var started = Stopwatch.GetTimestamp();
-        var state = await store.LoadSummaryAsync(worktree, cancellationToken);
-        if (state is null) scheduler.Request(worktree, ProjectAnalysisTrigger.Initial);
+        var (exists, state, selected) = await store.LoadFrameStateAsync(worktree, cancellationToken);
+        if (exists && state is null && languageTools.Applicable(new ProjectLanguageSettings(selected, null)).Count > 0)
+            scheduler.Request(worktree, ProjectAnalysisTrigger.Initial);
         var content = ProjectDiagnosticsFrames.Content(state, lastNoticedKey);
         if (logger.IsEnabled(LogLevel.Debug))
             logger.LogDebug("Project-diagnostics frame for worktree {Worktree}: {Outcome} in {Elapsed} ms", worktree,

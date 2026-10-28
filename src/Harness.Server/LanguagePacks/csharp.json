@@ -1,7 +1,7 @@
 {
   "schema": "harness.language-pack/1",
   "id": "csharp",
-  "version": "2026.10.26",
+  "version": "2026.10.28",
   "language": "C#",
   "summary": ".NET 10 SDK (dotnet on PATH), csharp-ls diagnostics and navigation, CSharpier formatting.",
   "files": [
@@ -61,7 +61,8 @@
     "args": ["${component:csharp-ls}/tools/net10.0/any/CSharpLanguageServer.dll"],
     "settings": { "csharp": {} },
     "memory_limit_mib": 1024,
-    "startup_timeout_seconds": 60
+    "startup_timeout_seconds": 60,
+    "idle_timeout_minutes": 90
   },
   "formatter": {
     "id": "csharpier",

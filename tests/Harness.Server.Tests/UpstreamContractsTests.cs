@@ -123,18 +123,24 @@ public sealed class UpstreamContractsTests
             var project = Guid.NewGuid();
 
             var unconfigured = Protector(null);
-            Assert.False(unconfigured.Configured);
+            Assert.False(unconfigured.Available);
             Assert.Equal("credential_storage_unavailable", Assert.Throws<UpstreamException>(() => unconfigured.Protect(project, "ghp_x")).Code);
             Assert.Throws<InvalidOperationException>(() => Protector(Path.Combine(root, "workspaces", "agent", "key")));
             Assert.Throws<InvalidOperationException>(() => Protector(Path.Combine(root, "control", "key")));
             Assert.Throws<InvalidOperationException>(() => Protector("relative/key"));
 
             var keyPath = Path.Combine(root, "key");
+            // A configured path whose file is absent (the optional Kubernetes Secret) is not
+            // available, and becomes available once the file exists, without a new instance.
+            var pending = Protector(keyPath);
+            Assert.False(pending.Available);
+            Assert.Equal("credential_storage_unavailable", Assert.Throws<UpstreamException>(pending.RequireAvailable).Code);
             File.WriteAllText(keyPath, Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)) + "\n");
             File.SetUnixFileMode(keyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.GroupRead);
             // Kubernetes Secret files are symlinks into the projected volume.
             var linked = Path.Combine(root, "linked-key");
             File.CreateSymbolicLink(linked, keyPath);
+            Assert.True(pending.Available);
             var ciphertext = Protector(keyPath).Protect(project, "ghp_x");
             Assert.Equal("ghp_x", Protector(linked).Unprotect(project, ciphertext));
 

@@ -63,27 +63,38 @@ internal sealed class ProjectStorageCredentialStore
         finally { _gate.Release(); }
     }
 
-    internal async Task<SmbCredentialView> UpdateAsync(Guid projectId, SmbCredentialUpdate update, CancellationToken cancellationToken)
+    /// <summary>
+    /// Checks an update without side effects: the validated credential of a <c>replace</c>, null
+    /// for <c>keep</c> and <c>remove</c>, or a <see cref="RemoteStorageValidationException"/>.
+    /// </summary>
+    internal static SmbCredential? Validate(SmbCredentialUpdate update)
     {
         ArgumentNullException.ThrowIfNull(update);
         if (update.Action is not ("keep" or "replace" or "remove")
             || update.Action != "replace" && (update.Username ?? update.Password ?? update.Domain) is not null)
             throw new RemoteStorageValidationException("credential.action",
                 "Credential action must be keep, replace (with username and password) or remove, and only replace carries values.");
+        return update.Action == "replace"
+            ? RemoteStorageValidation.ValidateCredential(new(update.Username!, update.Password!, update.Domain))
+            : null;
+    }
+
+    internal async Task<SmbCredentialView> UpdateAsync(Guid projectId, SmbCredentialUpdate update, CancellationToken cancellationToken)
+    {
+        var credential = Validate(update);
         if (update.Action == "keep") return await GetViewAsync(projectId, cancellationToken);
         if (update.Action == "remove")
         {
             await RemoveAsync(projectId, cancellationToken);
             return new(false, null, null);
         }
-        var credential = RemoteStorageValidation.ValidateCredential(new(update.Username!, update.Password!, update.Domain));
         if (!OperatingSystem.IsLinux())
             throw new PlatformNotSupportedException("Project storage credentials require the supported Linux server.");
         await _gate.WaitAsync(cancellationToken);
         try
         {
             EnsureRoot();
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(new StoredCredential(1, credential.Username, credential.Password, credential.Domain), Json);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(new StoredCredential(1, credential!.Username, credential.Password, credential.Domain), Json);
             var temporary = Path.Combine(_root, $".{projectId:N}.{Guid.NewGuid():N}.tmp");
             var published = false;
             Exception? primary = null;
@@ -134,6 +145,16 @@ internal sealed class ProjectStorageCredentialStore
             LinuxDirectoryDurability.Synchronize(_root, "Project storage credential directory");
         }
         finally { _gate.Release(); }
+    }
+
+    /// <summary>The projects that have a stored credential file (temporary files are not listed).</summary>
+    internal IReadOnlyList<Guid> ListProjectIds()
+    {
+        if (!Directory.Exists(_root)) return [];
+        var ids = new List<Guid>();
+        foreach (var path in Directory.EnumerateFiles(_root, "*.json"))
+            if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) && id != Guid.Empty) ids.Add(id);
+        return ids;
     }
 
     private sealed record StoredCredential(int Version, string Username, string Password, string? Domain);

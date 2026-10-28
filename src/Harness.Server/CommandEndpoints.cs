@@ -198,6 +198,7 @@ internal static class CommandEndpoints
                 INNER JOIN agents agent ON agent.id=@agent AND agent.owner_user_id=source.owner_user_id
                 INNER JOIN providers p ON p.id=source.provider_id AND p.owner_user_id=source.owner_user_id AND p.enabled
                 WHERE source.id=@source AND source.owner_user_id=@owner
+                ON CONFLICT (id) DO NOTHING
                 RETURNING id;
                 """, connection, transaction))
             {
@@ -208,7 +209,15 @@ internal static class CommandEndpoints
                 insert.Parameters.AddWithValue("source", conversationId);
                 insert.Parameters.AddWithValue("owner", owner);
                 if (await insert.ExecuteScalarAsync(cancellationToken) is null)
-                    return Results.Conflict(new { error = "The command's conversation could not be created: its agent or this conversation's provider is unavailable." });
+                {
+                    // Either a concurrent request with this request ID committed the conversation
+                    // first (the insert waited for it), or the agent or provider is unavailable.
+                    await transaction.RollbackAsync(cancellationToken);
+                    if (requestId is not null
+                        && await ReplayAsync(configuration, owner, conversationId, name, requestId, cancellationToken) is { } replayed)
+                        return replayed;
+                    return Results.Conflict(new { error = "The command's conversation could not be created: its agent or this conversation's provider is unavailable, or its request ID was already used." });
+                }
             }
             admitted = await turnAdmission.AdmitInTransactionAsync(connection, transaction, owner, created,
                 turn.Content, requestId, [], cancellationToken);
