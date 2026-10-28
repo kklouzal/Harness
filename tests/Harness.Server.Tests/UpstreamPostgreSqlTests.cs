@@ -3,6 +3,7 @@ using System.Net.Http.Json;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
 using Npgsql;
@@ -423,6 +424,112 @@ public sealed class UpstreamPostgreSqlTests
         await ConfigureWithToken(harness, revision, autoUpdate: false);
         Assert.Equal(UpstreamQueueStatus.AutoUpdateDisabled,
             await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, other, next, false, token));
+    }
+
+    // A queued push whose token is gone fails as a push too: without that its past-due push time
+    // would claim the row first on every pass (a busy worker that starves the other rows).
+    [PostgreSqlFact]
+    public async Task AQueuedPushWithoutATokenIsNotClaimedAgainEveryPass()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        await ConfigureWithToken(harness);
+        var (conversation, tip) = await StartBranchAsync(harness, "tokenless");
+        using (var opened = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+            Assert.Equal(HttpStatusCode.OK, opened.StatusCode);
+        var next = FixtureGit.Commit(harness.ProjectRepository, tip, "next", "Agent: next");
+        Assert.Equal(UpstreamQueueStatus.Queued,
+            await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, conversation, next, false, token));
+        var revision = (await harness.Service.GetAsync(harness.Owner.Id, harness.ProjectId, token))!.Revision;
+        await Configure(harness, new
+        {
+            expectedRevision = revision,
+            url = "https://github.com/octo/widgets",
+            autoUpdatePullRequests = true,
+            fetchIntervalSeconds = 900,
+            credentialAction = "remove"
+        });
+
+        Assert.True(await harness.Service.RunDueWorkAsync(16, token) >= 1);
+        var record = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!;
+        Assert.Equal("credential_missing", JsonSerializer.SerializeToElement(record.PushError).GetProperty("code").GetString());
+        Assert.Equal(next, record.PendingCommit);
+        Assert.Equal(0, await harness.Service.RunDueWorkAsync(16, token));
+        Assert.Equal(tip, FixtureGit.Ref(harness.Upstream, "refs/heads/harness/demo-project/tokenless"));
+    }
+
+    // An interactive push landed a descendant of a queued commit: the worker drops the stale queued
+    // commit instead of force-pushing it over the newer one.
+    [PostgreSqlFact]
+    public async Task AQueuedCommitAlreadyContainedInAnInteractivePushIsNotPushedOverIt()
+    {
+        await using var harness = await StartAsync();
+        var token = TestContext.Current.CancellationToken;
+        await ConfigureWithToken(harness);
+        var (conversation, tip) = await StartBranchAsync(harness, "ahead");
+        const string remote = "harness/demo-project/ahead";
+        using (var opened = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+            Assert.Equal(HttpStatusCode.OK, opened.StatusCode);
+        var queued = FixtureGit.Commit(harness.ProjectRepository, tip, "queued", "Agent: queued");
+        Assert.Equal(UpstreamQueueStatus.Queued,
+            await harness.Service.UpdateAfterTurnCommitAsync(harness.Owner.Id, harness.ProjectId, conversation, queued, false, token));
+        var newer = FixtureGit.Commit(harness.ProjectRepository, queued, "newer", "Agent: newer");
+        harness.Directory.Branches[conversation] = harness.Directory.Branches[conversation] with { TipCommit = newer };
+        using (var pushed = await harness.Client.PostAsync($"/api/conversations/{conversation}/pull-request", null, token))
+        {
+            Assert.Equal(HttpStatusCode.OK, pushed.StatusCode);
+            Assert.Equal("fast_forwarded", (await Json(pushed)).GetProperty("push").GetString());
+        }
+
+        await harness.Service.RunDueWorkAsync(16, token);
+        Assert.Equal(newer, FixtureGit.Ref(harness.Upstream, "refs/heads/" + remote));
+        var record = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!;
+        Assert.Equal((newer, (string?)null, (DateTime?)null, (object?)null),
+            (record.PushedCommit, record.PendingCommit, record.ForcedAt, record.PushError));
+    }
+
+    // A configured key path whose file is absent (the optional Kubernetes Secret) is reported as
+    // unavailable storage, and a new token is refused before it is sent to GitHub; a key file
+    // provided later is used without a restart.
+    [PostgreSqlFact]
+    [System.Runtime.Versioning.SupportedOSPlatform("linux")]
+    public async Task AConfiguredButMissingCredentialKeyRefusesTokensBeforeGitHubSeesThem()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "The key file's permission check is Unix-specific.");
+        var keyPath = Path.Combine(Path.GetTempPath(), "harness-upstream-key-" + Guid.NewGuid().ToString("N"));
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?> { [CredentialProtector.KeyPathSetting] = keyPath }).Build();
+        await using var harness = await StartAsync(services =>
+        {
+            services.RemoveAll<UpstreamCredentialProtector>();
+            services.AddSingleton(new UpstreamCredentialProtector(configuration));
+        });
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            using (var view = await harness.Client.GetAsync($"/api/projects/{harness.ProjectId}/upstream", token))
+                Assert.False((await Json(view)).GetProperty("credentialStorageAvailable").GetBoolean());
+            var refused = await Configure(harness, new
+            {
+                url = "https://github.com/octo/widgets",
+                autoUpdatePullRequests = true,
+                fetchIntervalSeconds = 900,
+                credentialAction = "replace",
+                token = Token
+            }, HttpStatusCode.ServiceUnavailable);
+            Assert.Equal("credential_storage_unavailable", refused.GetProperty("code").GetString());
+            Assert.Empty(harness.Api.Requests);
+
+            await File.WriteAllTextAsync(keyPath, Convert.ToBase64String(RandomNumberGenerator.GetBytes(32)), token);
+            File.SetUnixFileMode(keyPath, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            using (var view = await harness.Client.GetAsync($"/api/projects/{harness.ProjectId}/upstream", token))
+                Assert.True((await Json(view)).GetProperty("credentialStorageAvailable").GetBoolean());
+            Assert.True((await ConfigureWithToken(harness)).GetProperty("credentialUsable").GetBoolean());
+        }
+        finally
+        {
+            File.Delete(keyPath);
+        }
     }
 
     [PostgreSqlFact]

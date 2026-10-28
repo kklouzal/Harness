@@ -22,7 +22,18 @@ internal sealed class UpstreamCredentialProtector
     // Tests supply the key directly; production reads the operator's file.
     internal UpstreamCredentialProtector(byte[] testKey) : this(new CredentialProtector(testKey)) { }
 
-    internal bool Configured => protector.Configured;
+    /// <summary>
+    /// Whether tokens can be saved and used now: a key is configured and loads. A deployment that
+    /// configures the key path while its Secret is absent is not available; a key file provided
+    /// later is picked up without a restart.
+    /// </summary>
+    internal bool Available => protector.Available(out _);
+
+    /// <summary>Refuses a token operation before the token is sent anywhere when it could not be stored.</summary>
+    internal void RequireAvailable()
+    {
+        if (!protector.Available(out var reason)) throw StorageUnavailable(reason);
+    }
 
     /// <summary>Printable ASCII without whitespace, 1–255 characters (GitHub tokens are 40–93).</summary>
     internal static bool ValidToken(string? token) =>
@@ -59,10 +70,12 @@ internal sealed class UpstreamCredentialProtector
         CredentialProtectionFailure.KeyChanged => new("credential_key_changed",
             "The saved GitHub token was encrypted with a different credential key. Enter the token again in the project's upstream settings."),
         CredentialProtectionFailure.Unreadable => Unreadable(),
-        _ => new("credential_storage_unavailable", protector.Configured
-            ? $"The upstream credential key could not be used: {failure.Detail}"
-            : $"Upstream credential storage is not configured. The operator must provide a server-only key file ({KeyPathSetting}); see docs/upstream.md.")
+        _ => StorageUnavailable(failure.Detail)
     };
+
+    private UpstreamException StorageUnavailable(string? detail) => new("credential_storage_unavailable", protector.Configured
+        ? $"The upstream credential key could not be used: {detail}"
+        : $"Upstream credential storage is not configured. The operator must provide a server-only key file ({KeyPathSetting}); see docs/upstream.md.");
 
     private static string AssociatedData(Guid projectId) => $"harness:upstream-credential:v1:{projectId:D}";
 

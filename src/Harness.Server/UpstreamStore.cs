@@ -415,6 +415,23 @@ internal sealed class UpstreamStore(IConfiguration configuration)
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    /// <summary>
+    /// The queued update <paramref name="pending"/> is already on GitHub (the remote branch holds a
+    /// descendant of it): it is dropped, unless a newer commit was queued meanwhile.
+    /// </summary>
+    internal async Task ClearPendingPushAsync(Guid conversationId, string pending, CancellationToken cancellationToken)
+    {
+        await using var connection = await OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE project_pull_requests SET pending_commit=NULL, pending_rewritten=false, next_push_at=NULL,
+                push_error_code=NULL, push_error=NULL, updated_at=clock_timestamp()
+            WHERE conversation_id=@conversation AND pending_commit=@pending
+            """, connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("pending", pending);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
     /// <summary>A push failed. A retry time keeps the queued update; null waits for the next turn commit.</summary>
     internal async Task RecordPushFailureAsync(Guid conversationId, string code, string message, DateTimeOffset? retryAt,
         CancellationToken cancellationToken)
