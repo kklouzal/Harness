@@ -130,7 +130,8 @@ internal sealed class CodingService(
     ProjectStorage? projectStorage = null,
     ProjectStorageCredentialStore? storageCredentials = null,
     CodingTerminalService? terminals = null,
-    RunExecutionSettlement? settlement = null)
+    RunExecutionSettlement? settlement = null,
+    ConversationWakeSignal? wakes = null)
 {
     internal const int MaximumCountedProjects = 1024;
 
@@ -950,6 +951,8 @@ internal sealed class CodingService(
             throw new CodingConflictException("The rewind changed state while it was being redone.");
         await transaction.CommitAsync(CancellationToken.None);
         Notify(ownerUserId, conversationId);
+        // Wakes held by the pending rewind are due again; the scheduler does not poll held ones.
+        wakes?.Signal();
         return rewind with { State = "redone" };
     }
 
