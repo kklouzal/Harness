@@ -297,6 +297,9 @@ internal sealed class CommandRegistry
         _byName.TryGetValue(name, out var definition) ? definition : null;
 
     // Built-ins available here, then this conversation's effective templates by name.
+    // A delegated (subagent) child transcript is continued through its parent and runs no
+    // turn commands, so its templates and MCP prompts are not resolved at all: no template
+    // directory, execution root or prompt listing is read, and nothing can interpolate.
     internal async Task<CommandListing> ListAsync(
         CommandRoute route, CommandSurface surface, CancellationToken cancellationToken)
     {
@@ -304,6 +307,7 @@ internal sealed class CommandRegistry
         foreach (var definition in _builtIns)
             if (await IsAvailableAsync(definition, route, surface, cancellationToken))
                 available.Add(definition);
+        if (route.IsSubagentChild) return new(available, []);
         var templates = await _templates.LoadAsync(route, this, cancellationToken);
         foreach (var template in templates.Templates)
         {
@@ -333,6 +337,7 @@ internal sealed class CommandRegistry
         if (definition is null)
         {
             if (route is null) return new(CommandExecutionStatus.Denied);
+            if (route.IsSubagentChild) return new(CommandExecutionStatus.Unknown);
             definition = await _templates.FindAsync(route, this, name, cancellationToken);
             if (definition is null) return new(CommandExecutionStatus.Unknown);
         }
