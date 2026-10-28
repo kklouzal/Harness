@@ -31,7 +31,7 @@ export function decodeUploadInventory(value: unknown): Attachment[] {
 }
 
 /** The server has proved the full publication identity/content, while resource
- * retirement still failed. Keep that503 warning even after exact-row recovery. */
+ * retirement still failed. Keep that 503 warning even after exact-row recovery. */
 export function confirmedAttachmentPublicationId(error: unknown): string | null {
   if (!(error instanceof ApiError) || error.status !== 503 || !isRecord(error.details)) return null
   const details = error.details

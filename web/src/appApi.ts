@@ -19,7 +19,7 @@ export class ApiError extends Error {
 }
 
 /** A successful HTTP response arrived, but its body could not be read. This is
- * separate from ApiError (a non2xx rejection) and from losing the fetch itself.
+ * separate from ApiError (a non-2xx rejection) and from losing the fetch itself.
  * Only the operation owner can interpret the acknowledgement's business effect. */
 export type ApiResponseAcknowledgement = Readonly<{ status: number; location: string | null }>
 

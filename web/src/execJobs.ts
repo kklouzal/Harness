@@ -1,6 +1,7 @@
 import { createElement, Fragment, type ReactNode } from 'react'
 import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
 import type { ExecJob, ExecJobStatus, InteractiveSession } from './appTypes.ts'
+import { compactElapsed } from './byteCount.ts'
 import { decodeExecJobScheduling, execJobReadiness } from './execJobScheduling.ts'
 import { isRecord } from './jsonValues.ts'
 
@@ -101,12 +102,8 @@ export function safeExecJobRelativePath(path: string | null): string | null {
   return path
 }
 
-function formatDuration(job: ExecJob): string | null {
-  if (!job.startedAt || !job.completedAt) return null
-  const elapsed = Date.parse(job.completedAt) - Date.parse(job.startedAt)
-  if (!Number.isFinite(elapsed) || elapsed < 0) return null
-  return elapsed < 1000 ? `${elapsed} ms` : `${(elapsed / 1000).toFixed(elapsed < 10_000 ? 1 : 0)} s`
-}
+const formatDuration = (job: ExecJob): string | null =>
+  job.startedAt && job.completedAt ? compactElapsed(job.startedAt, job.completedAt) : null
 
 function value(label: string, content: ReactNode) {
   return createElement('div', { key: label }, createElement('dt', null, label), createElement('dd', null, content))
