@@ -162,13 +162,25 @@ The helper mounts as root on the node's host network, so a share address could o
 node itself or networks a pod cannot reach. A share server is refused when an address is
 loopback (`127.0.0.0/8`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), unspecified
 (`0.0.0.0/8`, `::`), multicast (`224.0.0.0/4`, `ff00::/8`) or the broadcast address (IPv4-mapped
-IPv6 is judged by its IPv4 address), or inside a configured deny list. The deny list defaults to this
+IPv6 is judged by its IPv4 address), belongs to a cluster **node**, or is inside a configured network
+deny list.
+
+Node addresses are not hardcoded. The helper runs with host networking, so at every mount it reads
+its own interface addresses and refuses them: a share can never name the node it is mounted on. Other
+nodes' addresses, which this node's interfaces do not expose, can be listed with
+`HARNESS_STORAGE_NODE_ADDRESSES` on the helper and `ProjectStorage:NodeAddresses` on the server (the
+server runs in a Pod and cannot see node addresses, so it checks only this list for an early field
+error; the helper is authoritative). Both are comma- or space-separated canonical IP addresses
+(for example `172.16.0.10,172.16.0.11,172.16.0.12`), empty by default. A transient failure to read the
+helper's own interfaces leaves the fixed, network and configured-node refusals in place for that mount.
+
+The network deny list defaults to this
 cluster's pod network `172.16.64.0/18` (kube-controller-manager `--cluster-cidr`; nodes hold
 172.16.64.0/24, 172.16.65.0/24 and 172.16.67.0/24) and service network `10.96.0.0/12` (kube-apiserver
 `--service-cluster-ip-range`), both read from the cluster on 2026-10-26; it is set as
 `ProjectStorage:DeniedNetworks` on the server and `HARNESS_STORAGE_DENIED_NETWORKS` on the helper
 (the same comma-separated CIDRs; `none` for no extra networks). RFC 1918 LAN addresses outside those
-networks (a NAS) are allowed.
+networks and the node addresses (a NAS) are allowed.
 
 - **Literal addresses** are checked by the shared grammar, so the project form reports the `server`
   field before anything is created.

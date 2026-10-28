@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Text.Json;
 using Harness.Storage;
@@ -31,6 +32,14 @@ internal sealed record StorageHelperOptions(
 
     /// <summary>Networks no share may be mounted from (<c>HARNESS_STORAGE_DENIED_NETWORKS</c>), beyond the fixed refusals.</summary>
     internal IReadOnlyList<IPNetwork> DeniedNetworks { get; init; } = RemoteStorageAddressPolicy.DefaultDeniedNetworks;
+    /// <summary>
+    /// Node addresses configured for refusal (<c>HARNESS_STORAGE_NODE_ADDRESSES</c>): other nodes
+    /// this helper's own interfaces do not expose. This node's own addresses are added at each
+    /// mount by <see cref="LocalAddresses"/> (the helper uses host networking).
+    /// </summary>
+    internal IReadOnlySet<IPAddress> ConfiguredNodeAddresses { get; init; } = new HashSet<IPAddress>();
+    /// <summary>This host's interface addresses; the helper runs on the node's network, so they are the node's own. Tests substitute it.</summary>
+    internal Func<IReadOnlySet<IPAddress>> LocalAddresses { get; init; } = RemoteStorageAddressPolicy.LocalAddresses;
     internal TimeSpan ResolveTimeout { get; init; } = TimeSpan.FromSeconds(5);
     /// <summary>Host name resolution (the node's resolver: the helper uses host networking). Tests substitute it.</summary>
     internal Func<string, CancellationToken, Task<IPAddress[]>> Resolve { get; init; } = Dns.GetHostAddressesAsync;
@@ -100,8 +109,9 @@ internal sealed class MountManager(
 
     internal async Task<StorageMountStatus> MountAsync(Guid projectId, StorageMountRequest request, CancellationToken cancellationToken)
     {
-        var storage = RemoteStorageValidation.Validate(request.Settings, request.Credential, options.DeniedNetworks);
-        var source = storage.SourceFor(await ResolveServerAsync(storage, cancellationToken));
+        var nodeAddresses = NodeAddresses();
+        var storage = RemoteStorageValidation.Validate(request.Settings, request.Credential, options.DeniedNetworks, nodeAddresses);
+        var source = storage.SourceFor(await ResolveServerAsync(storage, nodeAddresses, cancellationToken));
         var gate = _operations.GetOrAdd(projectId, _ => new SemaphoreSlim(1, 1));
         await gate.WaitAsync(cancellationToken);
         try
@@ -200,7 +210,25 @@ internal sealed class MountManager(
     // Every resolved address must pass the policy (one refused answer refuses the hostname), so a
     // name cannot mix a LAN address with a node or cluster one. NFS prefers IPv4; SMB needs IPv4
     // (as for literals). Mounting by the literal keeps DNS from changing it after the check.
-    private async Task<IPAddress> ResolveServerAsync(ValidatedRemoteStorage storage, CancellationToken cancellationToken)
+    // This node's own addresses (host networking) plus any configured peer-node addresses, refused
+    // so a share cannot reach a node. Interface enumeration is best-effort: a transient failure
+    // leaves the fixed, network and configured-node refusals in place rather than failing the mount.
+    private IReadOnlySet<IPAddress> NodeAddresses()
+    {
+        IReadOnlySet<IPAddress> local;
+        try { local = options.LocalAddresses(); }
+        catch (Exception exception) when (exception is NetworkInformationException or SystemException)
+        {
+            logger.LogWarning(exception, "Could not read local interface addresses; node self-addresses are not refused this mount");
+            local = new HashSet<IPAddress>();
+        }
+        if (options.ConfiguredNodeAddresses.Count == 0) return local;
+        var combined = new HashSet<IPAddress>(local);
+        combined.UnionWith(options.ConfiguredNodeAddresses);
+        return combined;
+    }
+
+    private async Task<IPAddress> ResolveServerAsync(ValidatedRemoteStorage storage, IReadOnlySet<IPAddress> nodeAddresses, CancellationToken cancellationToken)
     {
         if (storage.ServerAddress is { } literal) return literal;
         IPAddress[] addresses;
@@ -224,7 +252,7 @@ internal sealed class MountManager(
             throw new RemoteStorageValidationException("server",
                 $"The server name {storage.Server} resolves to no address.");
         foreach (var address in addresses)
-            if (RemoteStorageAddressPolicy.Refusal(address, options.DeniedNetworks) is { } refused)
+            if (RemoteStorageAddressPolicy.Refusal(address, options.DeniedNetworks, nodeAddresses) is { } refused)
                 throw new RemoteStorageValidationException("server",
                     $"The server name {storage.Server} resolves to {address}: {refused}");
         var chosen = addresses.FirstOrDefault(address => address.AddressFamily == AddressFamily.InterNetwork)

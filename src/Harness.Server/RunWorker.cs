@@ -3932,6 +3932,7 @@ internal sealed class RunWorker(
         if (call.FileSearch is not null) paths.Add(new(call.FileSearch.Path, PathAccess.Read));
         if (call.Attachment is not null) paths.Add(new(call.Attachment.Path, PathAccess.Read));
         if (call.MediaViewPath is not null) paths.Add(new(call.MediaViewPath, PathAccess.Read));
+        if (call.Playwright is not null) paths.AddRange(PlaywrightPageTool.PolicyPaths(call.Playwright));
         // Interactive input after the start command is keystrokes, not analysable shell text.
         var shell = call.Command ?? (call.Interactive is { Action: "start" } ? call.Interactive.Command : null);
         return new(call.Call.Name, shell, paths,
