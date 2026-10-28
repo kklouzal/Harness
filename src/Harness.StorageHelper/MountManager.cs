@@ -211,16 +211,17 @@ internal sealed class MountManager(
     // name cannot mix a LAN address with a node or cluster one. NFS prefers IPv4; SMB needs IPv4
     // (as for literals). Mounting by the literal keeps DNS from changing it after the check.
     // This node's own addresses (host networking) plus any configured peer-node addresses, refused
-    // so a share cannot reach a node. Interface enumeration is best-effort: a transient failure
-    // leaves the fixed, network and configured-node refusals in place rather than failing the mount.
+    // so a share cannot reach a node. Without this node's addresses the share cannot be checked
+    // against them, so the mount is refused (nothing is mounted; a later attempt reads them again).
     private IReadOnlySet<IPAddress> NodeAddresses()
     {
         IReadOnlySet<IPAddress> local;
         try { local = options.LocalAddresses(); }
-        catch (Exception exception) when (exception is NetworkInformationException or SystemException)
+        catch (NetworkInformationException exception)
         {
-            logger.LogWarning(exception, "Could not read local interface addresses; node self-addresses are not refused this mount");
-            local = new HashSet<IPAddress>();
+            logger.LogWarning(exception, "Could not read local interface addresses; the mount is refused");
+            throw new StorageOperationException(StorageHelperProtocol.MountFailed, 502,
+                "This node's network addresses could not be read, so the share's address cannot be checked against them. Nothing was mounted; try again.");
         }
         if (options.ConfiguredNodeAddresses.Count == 0) return local;
         var combined = new HashSet<IPAddress>(local);

@@ -210,14 +210,21 @@ public sealed class StorageHelperTests : IDisposable
         Assert.Contains("belongs to a cluster node", (await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
             Manager(configured).MountAsync(_project, request, TestContext.Current.CancellationToken))).Message);
 
-        // A transient interface-read failure still leaves the configured node refusal in place.
+        // Without this node's addresses nothing can be checked against them: the mount is refused,
+        // even for a share that names no node, and nothing is mounted.
         var flaky = Options with
         {
             LocalAddresses = () => throw new System.Net.NetworkInformation.NetworkInformationException(),
             ConfiguredNodeAddresses = RemoteStorageAddressPolicy.ParseAddresses("192.168.10.9", "test")
         };
-        Assert.Contains("belongs to a cluster node", (await Assert.ThrowsAsync<RemoteStorageValidationException>(() =>
-            Manager(flaky).MountAsync(_project, request, TestContext.Current.CancellationToken))).Message);
+        foreach (var share in new[] { request, NfsRequest() })
+        {
+            var unreadable = await Assert.ThrowsAsync<StorageOperationException>(() =>
+                Manager(flaky).MountAsync(_project, share, TestContext.Current.CancellationToken));
+            Assert.Equal(StorageHelperProtocol.MountFailed, unreadable.Code);
+            Assert.Contains("network addresses could not be read", unreadable.Message);
+        }
+        Assert.DoesNotContain(_mounts.Calls, call => call[0] == "/fake/mount.nfs");
     }
 
     [Fact]

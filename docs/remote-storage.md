@@ -171,8 +171,8 @@ nodes' addresses, which this node's interfaces do not expose, can be listed with
 `HARNESS_STORAGE_NODE_ADDRESSES` on the helper and `ProjectStorage:NodeAddresses` on the server (the
 server runs in a Pod and cannot see node addresses, so it checks only this list for an early field
 error; the helper is authoritative). Both are comma- or space-separated canonical IP addresses
-(for example `172.16.0.10,172.16.0.11,172.16.0.12`), empty by default. A transient failure to read the
-helper's own interfaces leaves the fixed, network and configured-node refusals in place for that mount.
+(for example `172.16.0.10,172.16.0.11,172.16.0.12`), empty by default. A failure to read the helper's
+own interfaces refuses that mount (nothing is mounted), since the share cannot then be checked against them.
 
 The network deny list defaults to this
 cluster's pod network `172.16.64.0/18` (kube-controller-manager `--cluster-cidr`; nodes hold
