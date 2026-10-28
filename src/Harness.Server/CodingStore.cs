@@ -932,9 +932,11 @@ internal sealed class CodingStore(string connectionString) : ICodingRootSource, 
     internal async Task SetWorktreeStateAsync(Guid conversationId, string state, string? error, CancellationToken cancellationToken)
     {
         await using var connection = await OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        // A removed worktree's project-diagnostics cache goes with it (docs/language-packs.md#project-wide-diagnostics).
+        await using var command = new NpgsqlCommand($"""
             UPDATE project_branches SET worktree_state = @state, worktree_error = @error
             WHERE conversation_id = @id;
+            {ProjectDiagnosticsStore.DeleteSql} AND @state = 'removed';
             """, connection);
         command.Parameters.AddWithValue("id", conversationId);
         command.Parameters.AddWithValue("state", state);

@@ -23,7 +23,7 @@ internal sealed record CodingStorageMeasurement(
 /// injected clock.
 /// </summary>
 internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings workspaces, TimeProvider timeProvider,
-    ILogger<CodingMaintenance> logger)
+    ILogger<CodingMaintenance> logger, ProjectDiagnosticsScheduler? diagnostics = null)
 {
     internal static readonly TimeSpan RetentionAfterAbandon = TimeSpan.FromDays(30);
     internal static readonly TimeSpan IdleBeforeReclaim = TimeSpan.FromDays(14);
@@ -209,6 +209,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             }
             await Store.SetWorktreeStateAsync(branch.ConversationId, "removed", null, cancellationToken);
             await transaction.CommitAsync(cancellationToken);
+            diagnostics?.Forget(branch.ConversationId);
             removed++;
         }
         // Directories under worktrees/ that no branch record owns (an interrupted creation or import).

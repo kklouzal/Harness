@@ -18,6 +18,10 @@ internal static class LanguageTools
     internal const int MaximumLimit = 200;
     internal static readonly string[] Actions = LanguageServerEndpoints.Actions;
     internal static readonly string[] Severities = ["error", "warning", "all"];
+    internal const string FileScope = "file";
+    internal const string ProjectScope = "project";
+    internal static readonly string[] Scopes = [FileScope, ProjectScope];
+    internal const int MaximumCursorLength = 2_048;
 
     internal static readonly HarnessToolDefinition DiagnosticsToolDefinition = new(DiagnosticsName,
         "Current compiler/type-checker problems from the installed language servers: check a source file after " +
@@ -25,15 +29,20 @@ internal static class LanguageTools
         "for a directory. file_edit and file_create already report a diagnostics delta for the file they changed. " +
         "A file path opens and analyses that file (bounded wait); a directory or no path lists files already " +
         "analysed in this workspace, which is not a whole-project build: run the project's build or type checker " +
-        "with exec for that. A starting server reports status starting; retry shortly.",
+        "with exec for that. A starting server reports status starting; retry shortly. In coding conversations, " +
+        "scope project returns Harness's cached whole-project analysis (project checks plus the servers' known " +
+        "problems) with its freshness, paged by cursor; it never waits for an analysis (refresh starts one).",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
             properties = new
             {
+                scope = new { type = "string", @enum = Scopes, description = "file (default): the language servers, as described. project: the cached project analysis (coding conversations)." },
                 path = new { type = "string", minLength = 1, maxLength = 1024, description = "Workspace-relative file or directory. Omit for every analysed file." },
                 severity = new { type = "string", @enum = Severities, description = "Minimum severity: error, warning (errors and warnings) or all (default)." },
-                limit = new { type = "integer", minimum = 1, maximum = MaximumLimit, description = $"Maximum problems returned, default {DefaultLimit}." }
+                limit = new { type = "integer", minimum = 1, maximum = MaximumLimit, description = $"Maximum problems returned, default {DefaultLimit}." },
+                cursor = new { type = "string", minLength = 1, maxLength = MaximumCursorLength, description = "project scope: next_cursor of the previous page." },
+                refresh = new { type = "boolean", description = "project scope: start a new analysis unless the cache is already complete for the current files." }
             },
             additionalProperties = false
         }), RequiresStrictArguments: false);
@@ -65,19 +74,42 @@ internal static class LanguageTools
 
     internal static bool IsKnown(string name) => name is DiagnosticsName or NavigateName;
 
-    internal sealed record DiagnosticsArguments(string? Path, string Severity, int Limit);
+    internal sealed record DiagnosticsArguments(string? Path, string Severity, int Limit, string Scope = FileScope, string? Cursor = null,
+        bool Refresh = false);
 
     internal sealed record NavigateArguments(string Action, string Path, int Line, int Column, string? NewName, string? Query);
 
     internal static bool TryParseDiagnosticsArguments(string json, out DiagnosticsArguments? arguments, out string? error)
     {
         arguments = null;
-        if (!TryOpen(json, DiagnosticsName, ["path", "severity", "limit"], out var root, out error)) return false;
+        if (!TryOpen(json, DiagnosticsName, ["path", "severity", "limit", "scope", "cursor", "refresh"], out var root, out error)) return false;
         using (root)
         {
             var value = root!.RootElement;
             if (!OptionalString(value, "path", 1024, out var path, out error)
-                || !OptionalString(value, "severity", 16, out var severity, out error)) return Fail(DiagnosticsName, ref error);
+                || !OptionalString(value, "severity", 16, out var severity, out error)
+                || !OptionalString(value, "scope", 16, out var scope, out error)
+                || !OptionalString(value, "cursor", MaximumCursorLength, out var cursor, out error)) return Fail(DiagnosticsName, ref error);
+            if (scope is not null && !Scopes.Contains(scope, StringComparer.Ordinal))
+            {
+                error = "scope must be file or project";
+                return Fail(DiagnosticsName, ref error);
+            }
+            var refresh = false;
+            if (value.TryGetProperty("refresh", out var refreshValue))
+            {
+                if (refreshValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                {
+                    error = "refresh must be true or false";
+                    return Fail(DiagnosticsName, ref error);
+                }
+                refresh = refreshValue.GetBoolean();
+            }
+            if (scope != ProjectScope && (cursor is not null || refresh))
+            {
+                error = "cursor and refresh are valid only with scope project";
+                return Fail(DiagnosticsName, ref error);
+            }
             if (severity is not null && !Severities.Contains(severity, StringComparer.Ordinal))
             {
                 error = "severity must be error, warning or all";
@@ -90,7 +122,7 @@ internal static class LanguageTools
                 error = $"limit must be an integer from 1 to {MaximumLimit}";
                 return Fail(DiagnosticsName, ref error);
             }
-            arguments = new DiagnosticsArguments(path, severity ?? "all", limit);
+            arguments = new DiagnosticsArguments(path, severity ?? "all", limit, scope ?? FileScope, cursor, refresh);
             return true;
         }
     }

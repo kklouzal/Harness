@@ -35,6 +35,7 @@ internal static class CodingEndpoints
         app.MapPost("/api/conversations/{conversationId:guid}/rewind", RewindAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/rewind/redo", RedoAsync);
         app.MapCodingTerminals();
+        app.MapProjectDiagnostics();
     }
 
     internal sealed record ImportRequest(Guid? AgentId, string? Path);
@@ -76,7 +77,7 @@ internal static class CodingEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
-    private static async Task<IResult> GuardAsync(Func<Task<IResult>> action)
+    internal static async Task<IResult> GuardAsync(Func<Task<IResult>> action)
     {
         try { return await action(); }
         catch (CodingRunningJobsException exception)
@@ -969,7 +970,8 @@ internal static class CodingStateSnapshot
 {
     internal sealed record State(Guid ProjectId, string ProjectName, string Branch, string Base, string? MainCommit, string Mode,
         long ModeRevision, string WorktreeState, string? SyncOperation, int CheckpointCount, object? LatestCheckpoint,
-        object? PendingRewind, object? BuildRequested, IReadOnlyList<CodingDiagnostic> Diagnostics, IReadOnlyList<Terminal> Terminals);
+        object? PendingRewind, object? BuildRequested, IReadOnlyList<CodingDiagnostic> Diagnostics, IReadOnlyList<Terminal> Terminals,
+        long? ProjectDiagnosticsRevision);
 
     /// <summary>An open (or cleanup-unconfirmed) project terminal; its live state comes from the terminal API.</summary>
     internal sealed record Terminal(Guid Id, string Mode, DateTime CreatedAt, string? CleanupError);
@@ -981,10 +983,12 @@ internal static class CodingStateSnapshot
         string projectName, branch, baseBranch, mode, worktree;
         string? sync, mainCommit;
         long revision;
+        long? problemsRevision;
         int count;
         await using (var command = new NpgsqlCommand("""
             SELECT p.id, p.name, b.branch_name, p.default_branch, cc.mode, cc.mode_revision, b.worktree_state, cc.sync_operation,
-                (SELECT count(*)::int FROM coding_checkpoints k WHERE k.conversation_id = b.conversation_id), p.main_commit
+                (SELECT count(*)::int FROM coding_checkpoints k WHERE k.conversation_id = b.conversation_id), p.main_commit,
+                (SELECT a.revision FROM project_diagnostic_analyses a WHERE a.conversation_id = b.conversation_id)
             FROM coding_conversations cc
             JOIN project_branches b ON b.conversation_id = cc.conversation_id
             JOIN projects p ON p.id = b.project_id
@@ -1005,6 +1009,7 @@ internal static class CodingStateSnapshot
             sync = reader.IsDBNull(7) ? null : reader.GetString(7);
             count = reader.GetInt32(8);
             mainCommit = reader.IsDBNull(9) ? null : reader.GetString(9);
+            problemsRevision = reader.IsDBNull(10) ? null : reader.GetInt64(10);
         }
         object? latest = null;
         await using (var command = new NpgsqlCommand($"""
@@ -1034,6 +1039,7 @@ internal static class CodingStateSnapshot
                 terminals.Add(new(reader.GetGuid(0), reader.GetString(1), reader.GetDateTime(2), reader.IsDBNull(3) ? null : reader.GetString(3)));
         }
         return new(projectId, projectName, branch, baseBranch, mainCommit, mode, revision, worktree, sync, count, latest,
-            CodingEndpoints.PendingRewindResponse(pendingRewind), CodingEndpoints.BuildRequestedResponse(buildRequest), diagnostics, terminals);
+            CodingEndpoints.PendingRewindResponse(pendingRewind), CodingEndpoints.BuildRequestedResponse(buildRequest), diagnostics, terminals,
+            problemsRevision);
     }
 }

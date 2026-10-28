@@ -273,6 +273,17 @@ builder.Services.AddSingleton<LanguagePackManager>();
 builder.Services.AddHostedService(sp => sp.GetRequiredService<LanguagePackManager>());
 builder.Services.AddSingleton(sp => new LanguageToolService(sp.GetRequiredService<LanguagePackManager>(),
     sp.GetRequiredService<IExecRuntime>(), sp.GetRequiredService<CodingStore>().GetLanguageSettingsAsync));
+// Project-wide diagnostics (docs/language-packs.md#project-wide-diagnostics): on-demand analyses of coding
+// worktrees, one at a time, cached for the turn frame, the diagnostics tool's project scope and the Problems view.
+// INTEGRATION POINT (review/project-diagnostics-20261028/ledger.md §B "Wiring"): replace NoProjectCheckRunner
+// with the adapter over LanguagePackProjectChecks.RunAsync once the packs workstream is merged.
+builder.Services.AddSingleton<IProjectCheckRunner, NoProjectCheckRunner>();
+builder.Services.AddSingleton(sp => new ProjectDiagnosticsStore(sp.GetRequiredService<IConfiguration>().GetConnectionString("Postgres")
+    ?? throw new InvalidOperationException("Project diagnostics require the PostgreSQL connection string.")));
+builder.Services.AddSingleton<IProjectAnalysisExecutor, ProjectAnalysisExecutor>();
+builder.Services.AddSingleton<ProjectDiagnosticsScheduler>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ProjectDiagnosticsScheduler>());
+builder.Services.AddSingleton<ProjectDiagnosticsService>();
 builder.Services.AddHostedService<ExecJobWorker>();
 // GitHub upstream and pull requests. The projects module replaces the directory default.
 builder.Services.AddSingleton<IUpstreamProjectDirectory, CodingUpstreamDirectory>();

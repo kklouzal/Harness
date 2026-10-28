@@ -6,9 +6,13 @@ using System.Text.Json.Nodes;
 /// guard and the git tools, and the turn commit at <c>CloseRunResourcesAsync</c>. Coding work
 /// never fails a run on git errors; only a missing worktree stops it (nothing may run elsewhere).
 /// </summary>
-internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHooks> logger, UpstreamService? upstream = null)
+/// <param name="diagnostics">Project-wide diagnostics (docs/language-packs.md#project-wide-diagnostics): turn
+/// activity feeds its scheduler, and the run session renders its frame and the tool's project scope.</param>
+internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHooks> logger, UpstreamService? upstream = null,
+    ProjectDiagnosticsService? diagnostics = null)
 {
     internal CodingService Service { get; } = service;
+    internal ProjectDiagnosticsService? Diagnostics { get; } = diagnostics;
 
     internal async Task EnsureWorktreeAsync(ExecutionRoot root, CancellationToken cancellationToken)
     {
@@ -22,7 +26,9 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
         if (root.Kind != ExecutionRootKind.Worktree) return null;
         var branch = await Service.Store.GetBranchAsync(root.CodingConversationId!.Value, cancellationToken)
                      ?? throw new InvalidOperationException("The coding conversation's branch record is missing; nothing was run.");
-        return new(Service, Service.Worktree(branch), claim, root, logger);
+        // In-memory and O(1): automatic analyses of this worktree wait while the run works.
+        Diagnostics?.Scheduler.TurnStarted(claim.Id, branch.ConversationId);
+        return new(Service, Service.Worktree(branch), claim, root, logger, Diagnostics);
     }
 
     /// <summary>
@@ -32,14 +38,20 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
     /// </summary>
     internal async Task CommitTurnAsync(RunWorker.RunClaim claim, CancellationToken cancellationToken)
     {
-        if (claim.IsSubagent) return; // A child's changes are committed with its parent's turn.
+        if (claim.IsSubagent)
+        {
+            // A child's changes are committed with its parent's turn, which then queues the analysis.
+            Diagnostics?.Scheduler.TurnEnded(claim.Id, changedFiles: false);
+            return;
+        }
         CodingBranch? branch = null;
+        CodingCheckpoint? committed = null;
         try
         {
             branch = await Service.Store.GetBranchAsync(claim.ConversationId, cancellationToken);
             if (branch is { ConversationExists: true, WorktreeState: "present" })
             {
-                await Service.CommitTurnAsync(Service.Worktree(branch), claim.OwnerUserId, claim.Id, cancellationToken);
+                committed = await Service.CommitTurnAsync(Service.Worktree(branch), claim.OwnerUserId, claim.Id, cancellationToken);
                 // A new tip (turn commit, milestone, sync or rewind) updates an open pull request;
                 // the upstream service only queues the push.
                 if (upstream is not null && await Service.UnnotifiedTipAsync(branch, cancellationToken) is { } moved)
@@ -55,6 +67,8 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(failure, "Turn commit for run {RunId} could not be attempted", claim.Id);
         }
+        // A turn commit means the turn changed files: the worktree's analysis is queued (debounced).
+        Diagnostics?.Scheduler.TurnEnded(claim.Id, committed is not null);
         if (branch is null) return;
         try
         {
@@ -71,7 +85,7 @@ internal sealed class CodingRunHooks(CodingService service, ILogger<CodingRunHoo
 
 /// <summary>One run's coding context: its worktree, fixed mode and git-tool execution.</summary>
 internal sealed class CodingRunSession(CodingService service, CodingWorktree worktree, RunWorker.RunClaim claim, ExecutionRoot root,
-    ILogger logger)
+    ILogger logger, ProjectDiagnosticsService? diagnostics = null)
 {
     private string? _agentName;
 
@@ -128,6 +142,27 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
         var content = CodingOverlay.FrameContent(Mode, lastNoticedMode, Worktree.ConversationId, rewinds, fork);
         return content is null ? null : (content, rewinds.Select(rewind => rewind.Id).ToArray(), fork is not null);
     }
+
+    /// <summary>
+    /// The project-diagnostics frame due at this run's input (the coding conversation's own turns
+    /// only; a subagent child works inside its parent's turn), or null.
+    /// </summary>
+    internal Task<ProjectDiagnosticsService.FrameDue?> DiagnosticsFrameAsync(string? lastNoticedKey, CancellationToken cancellationToken) =>
+        diagnostics is null || claim.IsSubagent || claim.ConversationId != Worktree.ConversationId
+            ? Task.FromResult<ProjectDiagnosticsService.FrameDue?>(null)
+            : diagnostics.FrameAsync(Worktree.ConversationId, lastNoticedKey, cancellationToken);
+
+    /// <summary>The <c>diagnostics</c> tool with project scope (subagent children read their parent's worktree cache).</summary>
+    internal Task<(string Content, bool Success)> ProjectDiagnosticsToolAsync(LanguageTools.DiagnosticsArguments arguments,
+        CancellationToken cancellationToken) =>
+        diagnostics is null
+            ? Task.FromResult((ModelInputJson.Serialize(new
+            {
+                status = LanguageStatus.Unavailable,
+                scope = "project",
+                error = "Project diagnostics are unavailable in this runtime."
+            }), false))
+            : diagnostics.ToolAsync(root.Descriptor, arguments, cancellationToken);
 
     private async Task<string> AgentNameAsync(CancellationToken cancellationToken) =>
         _agentName ??= await service.AgentNameAsync(Worktree.Branch.AgentId, cancellationToken);

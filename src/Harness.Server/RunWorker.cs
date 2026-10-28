@@ -3345,6 +3345,15 @@ internal sealed class RunWorker(
             {
                 var (languageContent, languageSuccess) = context.LanguageTools is null
                     ? (ModelInputJson.Serialize(new { status = LanguageStatus.Unavailable, error = "Language tools are unavailable in this runtime." }), false)
+                    : call.Diagnostics is { Scope: LanguageTools.ProjectScope }
+                        ? context.Coding is { } projectCoding
+                            ? await projectCoding.ProjectDiagnosticsToolAsync(call.Diagnostics, cancellationToken)
+                            : (ModelInputJson.Serialize(new
+                            {
+                                status = LanguageStatus.Unsupported,
+                                scope = LanguageTools.ProjectScope,
+                                error = "Project scope is available in coding conversations only; use diagnostics with a path here."
+                            }), false)
                     : call.Diagnostics is not null
                         ? await context.LanguageTools.DiagnosticsToolAsync(context.Root.Descriptor, context.Workspace, call.Diagnostics, cancellationToken)
                         : await context.LanguageTools.NavigateToolAsync(context.Root.Descriptor, context.Workspace, call.Navigate!, cancellationToken);
@@ -5045,7 +5054,31 @@ internal sealed class RunWorker(
         CodingRunSession? coding = null)
     {
         context = await DeliverRootInstructionsAsync(connectionString, claim, context, workspace, cancellationToken);
-        return coding is null ? context : await DeliverCodingNoticeAsync(connectionString, claim, context, coding, cancellationToken);
+        if (coding is null) return context;
+        context = await DeliverCodingNoticeAsync(connectionString, claim, context, coding, cancellationToken);
+        return await DeliverProjectDiagnosticsAsync(connectionString, claim, context, coding, cancellationToken);
+    }
+
+    // The project-diagnostics summary (ProjectDiagnosticsFrames): same anchor and window as the
+    // coding notice, recorded after it, and only when the summary changed since this window's last.
+    private static async Task<RunContext> DeliverProjectDiagnosticsAsync(string connectionString, RunClaim claim,
+        RunContext context, CodingRunSession coding, CancellationToken cancellationToken)
+    {
+        if (context.Frames.Any(frame => frame.Kind == RuntimeFrameKind.ProjectDiagnostics
+                && frame.AnchorMessageId == context.StatusAnchor)) return context;
+        var noticed = context.Frames.LastOrDefault(frame => frame.Kind == RuntimeFrameKind.ProjectDiagnostics)?.SourceSha256;
+        if (await coding.DiagnosticsFrameAsync(noticed, cancellationToken) is not { } due) return context;
+        if (!context.Messages.Any(message => message.Kind == HarnessMessageKind.User
+                && message.SourceMessageId == context.StatusAnchor))
+            throw new InvalidOperationException("The project-diagnostics frame requires the run's durable input in its context.");
+        if (!await ProjectDiagnosticsFrames.RecordAsync(connectionString, claim, context.ScopeId, context.StatusWindow,
+                context.StatusAnchor, due.Key, due.Content, cancellationToken)) return context;
+        RuntimeStatusFrame frame = new(context.StatusAnchor, false, due.Content, RuntimeFrameKind.ProjectDiagnostics, due.Key);
+        return context with
+        {
+            Messages = RuntimeStatusFrames.ProjectInstructionsOnly(context.Messages, [frame]),
+            Frames = [.. context.Frames, frame]
+        };
     }
 
     // The coding-mode notice (CodingOverlay): same anchor and window as the instruction frame,

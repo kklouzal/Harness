@@ -1311,6 +1311,9 @@ internal sealed class CodingService(
     private void Notify(Guid ownerUserId, Guid conversationId) =>
         broadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
 
+    /// <summary>Republishes the conversation's coding state (project diagnostics recorded a new analysis).</summary>
+    internal void NotifyChanged(Guid ownerUserId, Guid conversationId) => Notify(ownerUserId, conversationId);
+
 }
 
 internal sealed class CodingRunningJobsException(IReadOnlyList<Guid> jobs, IReadOnlyList<Guid> terminals) : Exception(

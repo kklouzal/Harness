@@ -10,10 +10,11 @@ using Npgsql;
 // contain them.
 //
 // Project instructions (ProjectInstructions) and coding-mode notices (CodingOverlay)
-// use the same anchor and window in their own tables. They always prefix the user
+// and the project-diagnostics summary (ProjectDiagnosticsFrames) use the same anchor and window in
+// their own tables. They always prefix the user
 // carrier, each later frame outside the earlier ones, and render inside the status,
 // so reloading reproduces the order in which they were first sent.
-internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding }
+internal enum RuntimeFrameKind { Status, ProjectInstructions, Coding, ProjectDiagnostics }
 
 internal sealed record RuntimeStatusFrame(Guid AnchorMessageId, bool SystemRole, string Content,
     RuntimeFrameKind Kind = RuntimeFrameKind.Status, string? SourceSha256 = null);
@@ -45,7 +46,8 @@ internal static class RuntimeStatusFrames
         """;
 
     // Every frame table as one relation: scope_id, window_key, the five Read columns, created_at.
-    // source_sha256 is each frame's state key: the instruction file state, or a coding frame's mode.
+    // source_sha256 is each frame's state key: the instruction file state, a coding frame's mode, or
+    // the project-diagnostics summary key.
     internal const string FrameUnionSql = $"""
         SELECT f.scope_id,f.window_key,f.anchor_message_id,f.system_role,f.content,0 AS kind,
             NULL::text AS source_sha256,f.created_at
@@ -56,6 +58,9 @@ internal static class RuntimeStatusFrames
         UNION ALL
         SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,2,f.mode,f.created_at
         FROM coding_frames f {RenderableJoin}
+        UNION ALL
+        SELECT f.scope_id,f.window_key,f.anchor_message_id,false,f.content,3,f.summary_key,f.created_at
+        FROM project_diagnostic_frames f {RenderableJoin}
         """;
 
     internal static RuntimeStatusFrame Read(NpgsqlDataReader reader, int offset) =>
@@ -65,6 +70,7 @@ internal static class RuntimeStatusFrames
                 0 => RuntimeFrameKind.Status,
                 1 => RuntimeFrameKind.ProjectInstructions,
                 2 => RuntimeFrameKind.Coding,
+                3 => RuntimeFrameKind.ProjectDiagnostics,
                 _ => throw new InvalidOperationException("Runtime frame kind is unknown.")
             },
             reader.IsDBNull(offset + 4) ? null : reader.GetString(offset + 4));
@@ -125,7 +131,8 @@ internal static class RuntimeStatusFrames
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(frames);
-        var byAnchor = frames.Where(frame => frame.Kind is RuntimeFrameKind.ProjectInstructions or RuntimeFrameKind.Coding)
+        var byAnchor = frames.Where(frame => frame.Kind is RuntimeFrameKind.ProjectInstructions or RuntimeFrameKind.Coding
+                or RuntimeFrameKind.ProjectDiagnostics)
             .GroupBy(frame => frame.AnchorMessageId)
             .ToDictionary(group => group.Key, group => group.ToArray());
         if (byAnchor.Count == 0) return messages.ToList();
