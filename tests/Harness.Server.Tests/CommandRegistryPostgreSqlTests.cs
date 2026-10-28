@@ -395,6 +395,61 @@ public sealed partial class ChannelTransportPostgreSqlTests
         }
     }
 
+    // A restart with the final kind and content checks installed keeps them (no drop, re-add and
+    // full-table revalidation under an exclusive lock): their constraint rows, and so their OIDs,
+    // survive initialization. An installed check with an older definition is still replaced.
+    [PostgreSqlFact]
+    public async Task InboundEventKindChecksAreKeptWhenAlreadyFinal()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"command-kind-skip-{Guid.NewGuid():N}", "Command Kind Skip");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            async Task<Dictionary<string, (uint Oid, string Definition)>> ChecksAsync()
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var read = new NpgsqlCommand("""
+                    SELECT conname, oid, pg_get_constraintdef(oid) FROM pg_constraint
+                    WHERE conrelid='channel_inbound_events'::regclass AND contype='c'
+                      AND conname IN ('channel_inbound_events_kind_check', 'channel_inbound_events_content_by_kind_check',
+                                      'channel_inbound_events_check');
+                    """, connection);
+                await using var reader = await read.ExecuteReaderAsync();
+                var checks = new Dictionary<string, (uint, string)>();
+                while (await reader.ReadAsync()) checks.Add(reader.GetString(0), (reader.GetFieldValue<uint>(1), reader.GetString(2)));
+                return checks;
+            }
+            var installed = await ChecksAsync();
+            Assert.Equal(["channel_inbound_events_content_by_kind_check", "channel_inbound_events_kind_check"], installed.Keys.Order());
+            await DatabaseInitializer.InitializeAsync(configuration);
+            Assert.Equal(installed, await ChecksAsync());
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var older = new NpgsqlCommand("""
+                    ALTER TABLE channel_inbound_events DROP CONSTRAINT channel_inbound_events_kind_check;
+                    ALTER TABLE channel_inbound_events ADD CONSTRAINT channel_inbound_events_kind_check
+                        CHECK (kind IN ('message', 'command', 'start_fresh'));
+                    """, connection);
+                await older.ExecuteNonQueryAsync();
+            }
+            await DatabaseInitializer.InitializeAsync(configuration);
+            var replaced = await ChecksAsync();
+            Assert.Equal(installed["channel_inbound_events_kind_check"].Definition, replaced["channel_inbound_events_kind_check"].Definition);
+            Assert.Equal(installed["channel_inbound_events_content_by_kind_check"].Definition,
+                replaced["channel_inbound_events_content_by_kind_check"].Definition);
+            Assert.Equal(2, replaced.Count);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task LegacySemanticCommandKindsMigrateToGenericCommands()
     {
