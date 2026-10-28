@@ -55,7 +55,7 @@ public sealed class HealthEndpointTests : IClassFixture<TestApplicationFactory>
     private sealed record HealthResponse(string Status, string? Database = null, string? Error = null);
 }
 
-public sealed class TestApplicationFactory : WebApplicationFactory<Program>
+public sealed class TestApplicationFactory : HarnessWebApplicationFactory
 {
     internal static readonly CurrentUser User = new(
         Guid.Parse("8e005ba6-530f-4f00-813b-093095a61fa8"),

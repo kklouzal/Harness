@@ -221,7 +221,7 @@ public sealed class ApiErrorEnvelopeTests : IClassFixture<ApiErrorFactory>
         JsonDocument.Parse(text ?? await response.Content.ReadAsStringAsync());
 }
 
-public sealed class ApiErrorFactory : WebApplicationFactory<Program>
+public sealed class ApiErrorFactory : HarnessWebApplicationFactory
 {
     private readonly RecordingLoggerProvider _loggerProvider = new();
 

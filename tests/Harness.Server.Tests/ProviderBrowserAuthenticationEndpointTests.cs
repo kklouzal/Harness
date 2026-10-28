@@ -142,6 +142,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
             context.Request.ContentType = "application/json";
             context.Request.Headers.TransferEncoding = "chunked";
             context.Request.ContentLength = null;
+            context.Request.Headers[ApiProxyKeyGate.HeaderName] = HarnessWebApplicationFactory.ProxyKey;
         });
         using var reader = new StreamReader(response.Response.Body);
         var text = await reader.ReadToEndAsync();
@@ -552,7 +553,7 @@ public sealed class ProviderBrowserAuthenticationEndpointTests
     };
 
     private sealed class AuthenticationFactory(
-        IProviderPlugin plugin, Reconciler? reconciler = null) : WebApplicationFactory<Program>
+        IProviderPlugin plugin, Reconciler? reconciler = null) : HarnessWebApplicationFactory
     {
         internal static CurrentUser User { get; } =
             new(Guid.Parse("4b320246-2184-4c38-87d5-44866a798963"), "Browser auth owner");

@@ -17,6 +17,7 @@ The manifests define one Harness server Pod with its execution sidecar and one w
 - Cloak's official Bot SDK is pinned in the server image and runs under the bundled Node runtime. `/var/lib/harness/channels` is a dedicated persistent mount owned by UID/GID `1654` with mode `0700`; it contains write-only bot tokens and SDK E2EE identity/conversation keys. The execution sidecar does not mount it. Treat `/srv/harness/channels` as credential-bearing backup material, allow server egress to the hosted or configured self-hosted Cloak WebSocket endpoint, and keep the server Deployment at one replica until cross-instance account leases are implemented.
 - `172.16.8.18` is either free in the Cilium LB pool or already assigned only to the canonical `harness/harness-web-lan` Service immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
 - The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
+- The cluster CNI is Cilium (1.19 here: kube-proxy replacement with per-packet load balancing, `enable-non-default-deny-policies: "true"`), which enforces the deny-only `harness-server-egress` CiliumNetworkPolicy (`network-policy.yaml`). It keeps the server Pod, and so the agent commands that share its network namespace, from reaching the web proxy: the `harness-web` Pods, the `ingress-nginx` controller Pods (labels `app.kubernetes.io/name: ingress-nginx`, `app.kubernetes.io/component: controller`), the LoadBalancer addresses `172.16.8.17` and `172.16.8.18`, and the NodePort range on every node. The server needs none of them today (no MCP server, channel or provider endpoint is published through that ingress controller); all its other egress is unaffected. A service published only through this ingress controller is unreachable from Harness, so publish an MCP server or other dependency another way. Update the policy when either address, the ingress controller's labels or the NodePort range changes ([Trust boundaries](../../docs/architecture.md#trust-boundaries)).
 - Web Push is optional and disabled when the `harness-web-push` Secret is absent. Native browser notifications require a secure origin; the retained plain-HTTP LoadBalancer remains useful for health/recovery but does not satisfy that browser requirement.
 - cert-manager and the `nginx` IngressClass must already exist. Only the server container receives a short-lived projected service-account token. Its namespaced Role can create Issuer, Certificate, and Ingress objects because Kubernetes cannot name-scope `create`; all reads, patches, and deletions are restricted to Harness's fixed resource names. The execution sidecar receives neither that token nor any Kubernetes API permission.
 - This site's manifest explicitly selects the current administrative API origin, `https://172.16.0.10:6443/`, for managed HTTPS. The October 6 audit verified that the server Pod could make a CA-verified, service-account-authorized Certificate read there, while `kubernetes.default.svc` / `10.96.0.1:443` timed out even without a proxy. This is an explicit existing configuration setting, not an automatic fallback or disabled TLS check. Other deployments retain the generic in-cluster default unless they configure their own verified HTTPS API origin. Update the site value if the administrative endpoint changes; the underlying service-VIP routing issue still requires cluster-network investigation. Historical October 6 evidence is in the [release report](../../review/end-to-end-release-20261006/REPORT.md). Current rollout receipts are in the [subscription release receipt](../../review/subscription-provider-auth-20261011/release-receipt.json).
@@ -149,6 +150,24 @@ read -rp 'Harness display name: ' HARNESS_DISPLAY_NAME
 unset HARNESS_IDENTITY_KEY HARNESS_DISPLAY_NAME
 ```
 
+Create the web proxy key. The server and the web container both read it from the `harness-proxy-key` Secret (key `proxy-key`); neither starts without it, and only those two containers receive it ([Trust boundaries](../../docs/architecture.md#trust-boundaries)). The key stays on standard input; `kubectl create` refuses to replace an existing Secret, so rerunning this cannot silently rotate the key:
+
+```bash
+(
+  set -o pipefail
+  openssl rand -hex 32 | tr -d '\n' \
+    | jq -Rs '{
+        apiVersion: "v1", kind: "Secret",
+        metadata: { name: "harness-proxy-key", namespace: "harness" },
+        type: "Opaque",
+        stringData: { "proxy-key": . }
+      }' \
+    | kubectl create -f -
+)
+```
+
+To rotate it, replace the Secret's value the same way (`kubectl replace -f -`), then restart both Deployments (`kubectl -n harness rollout restart deployment/harness-server deployment/harness-web`); requests proxied between the two restarts are rejected.
+
 Generate a stable VAPID key pair if closed-page browser notifications are
 required. This pipeline sends the private scalar directly to the Kubernetes API
 without writing it to disk or placing it in a command argument. Back up the
@@ -261,6 +280,8 @@ canonical Harness Service. A different owner is a hard stop:
 
 Create the host directories on `k8s-cp-01` as root (`install -d -m 1770 -g 1654 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, `install -d -m 0700 /srv/harness/claude`, `install -d -m 0700 /srv/harness/channels`, `install -d -m 0700 /srv/harness/web-search`, `install -d -m 0700 /srv/harness/storage-credentials`, and `install -d -m 0755 /srv/harness/tools`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image, except that the workspace root stays `root:1654` mode `1770` (see [Remote storage](../../docs/remote-storage.md), "Workspace layout"). Keep the Codex, Claude, channel-state and web-search directories private and back them up as credential-bearing state. Existing deployments that already have the Claude volume apply only the two updated Deployments and preserve all five PV/PVC specs, identities and bindings. Add the Claude PV/PVC only when that claim is absent. For an existing five-volume deployment, prepare and review the two Deployment objects before applying:
 
+The first release with the web proxy key needs the `harness-proxy-key` Secret ([Prepare operational secrets](#prepare-operational-secrets)) before the Deployments, and the network policy, which takes effect without a restart: `kubectl -n harness get secret harness-proxy-key` must succeed, then `kubectl apply -f deploy/kubernetes/network-policy.yaml`.
+
 ```bash
 # Use the reviewed release file containing exactly the server and web Deployments.
 # Verify its frozen source/image identity; it must contain no storage objects.
@@ -272,6 +293,8 @@ curl --fail http://172.16.8.18/api/health/live
 curl --fail http://172.16.8.18/api/health/ready
 curl --fail http://172.16.8.18/api/provider/status
 ```
+
+After that first release, confirm both boundaries with read-only requests: from a LAN workstation `curl --fail http://172.16.8.18/api/me` succeeds (the proxy adds the key); from the sidecar, `kubectl -n harness exec deploy/harness-server -c exec-runtime -- curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8080/api/me` prints `403`, and `kubectl -n harness exec deploy/harness-server -c exec-runtime -- curl -s -m 5 -o /dev/null -w '%{http_code}\n' http://harness-web/api/health/live` times out (`000`) instead of printing `200`; repeat the second with `http://172.16.8.18/api/health/live` and `https://172.16.8.17/` (`-k`).
 
 For initial installation with absent namespace/storage, after the prerequisites
 are satisfied, `kubectl apply -k deploy/kubernetes` creates the full resource set.
