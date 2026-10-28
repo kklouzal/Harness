@@ -1408,7 +1408,7 @@ public sealed class CodingProjectsPostgreSqlTests
             await due.ExecuteNonQueryAsync(Token);
         }
         var ran = 0;
-        while (ran < 50 && await maintenance.RunOneAsync(Token)) ran++;
+        while (ran < 50 && await maintenance.RunOneAsync(Token, project)) ran++;
         Assert.True(ran >= 5);
         using var storage = await harness.Client.GetAsync($"/api/projects/{project}/storage", Token);
         var body = await Json(storage);

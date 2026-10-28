@@ -48,8 +48,11 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
     private CodingStore Store => service.Store;
     private GitEngine Engine => service.Engine;
 
-    /// <summary>Runs one due task; false when none is due.</summary>
-    internal async Task<bool> RunOneAsync(CancellationToken cancellationToken)
+    /// <summary>
+    /// Runs one due task; false when none is due. <paramref name="project"/> limits the claim to one
+    /// project (tests on a shared database); the worker claims across all projects.
+    /// </summary>
+    internal async Task<bool> RunOneAsync(CancellationToken cancellationToken, Guid? project = null)
     {
         var now = timeProvider.GetUtcNow().UtcDateTime;
         var lease = Guid.NewGuid();
@@ -62,6 +65,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             WHERE (m.project_id, m.task) = (
                 SELECT due.project_id, due.task FROM coding_maintenance due JOIN projects p ON p.id = due.project_id
                 WHERE p.state = 'ready' AND (due.lease_expires_at IS NULL OR due.lease_expires_at < @now)
+                  AND (@project::uuid IS NULL OR due.project_id = @project)
                   AND (due.due_at <= @now OR due.task = 'pack' AND p.snapshots_since_pack >= @pack_after)
                 ORDER BY due.due_at, due.project_id, due.task
                 LIMIT 1 FOR UPDATE OF due SKIP LOCKED)
@@ -72,6 +76,7 @@ internal sealed class CodingMaintenance(CodingService service, WorkspaceSettings
             claim.Parameters.AddWithValue("now", now);
             claim.Parameters.AddWithValue("expires", now + LeaseDuration);
             claim.Parameters.AddWithValue("pack_after", PackAfterSnapshots);
+            claim.Parameters.Add(new NpgsqlParameter("project", NpgsqlTypes.NpgsqlDbType.Uuid) { Value = project ?? (object)DBNull.Value });
             await using var reader = await claim.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return false;
             projectId = reader.GetGuid(0);

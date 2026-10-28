@@ -365,14 +365,17 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         }
         harness.Helper.FailUnmount.Add(stuck);
 
+        // The pass sweeps the whole (shared) test database, so its count may include other
+        // fixtures' leftovers: this project's rows carry the contract.
         var maintenance = harness.Get<CodingMaintenance>();
-        Assert.Equal(1, await maintenance.DiscardStaleCreationsAsync(Token));
+        Assert.True(await maintenance.DiscardStaleCreationsAsync(Token) >= 1);
         Assert.NotNull(await store.GetProjectAsync(harness.Owner.Id, stuck, Token));
         Assert.Null(await store.GetProjectAsync(harness.Owner.Id, stale, Token));
         Assert.NotNull(await credentials.ReadAsync(stuck, Token));
         Assert.Null(await credentials.ReadAsync(stale, Token));
         // The failure repeats on the next pass without throwing.
-        Assert.Equal(0, await maintenance.DiscardStaleCreationsAsync(Token));
+        await maintenance.DiscardStaleCreationsAsync(Token);
+        Assert.NotNull(await store.GetProjectAsync(harness.Owner.Id, stuck, Token));
 
         var orphan = Guid.NewGuid();
         await credentials.UpdateAsync(orphan, new("replace", "harness", "pw"), Token);
@@ -382,7 +385,8 @@ public sealed class RemoteProjectStoragePostgreSqlTests
         Assert.Equal(0, await harness.Get<CodingService>().RemoveOrphanedStorageCredentialsAsync(Token));
 
         harness.Helper.FailUnmount.Clear();
-        Assert.Equal(1, await maintenance.DiscardStaleCreationsAsync(Token));
+        Assert.True(await maintenance.DiscardStaleCreationsAsync(Token) >= 1);
+        Assert.Null(await store.GetProjectAsync(harness.Owner.Id, stuck, Token));
         Assert.Null(await credentials.ReadAsync(stuck, Token));
     }
 
@@ -484,7 +488,7 @@ public sealed class RemoteProjectStoragePostgreSqlTests
             due.Parameters.AddWithValue("now", harness.Clock.Now.UtcDateTime.AddMinutes(-1));
             await due.ExecuteNonQueryAsync(Token);
         }
-        Assert.True(await harness.Get<CodingMaintenance>().RunOneAsync(Token));
+        Assert.True(await harness.Get<CodingMaintenance>().RunOneAsync(Token, id));
         await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
         {
             await connection.OpenAsync(Token);

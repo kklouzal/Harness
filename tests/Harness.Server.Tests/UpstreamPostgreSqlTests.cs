@@ -454,7 +454,17 @@ public sealed class UpstreamPostgreSqlTests
         var record = (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!;
         Assert.Equal("credential_missing", JsonSerializer.SerializeToElement(record.PushError).GetProperty("code").GetString());
         Assert.Equal(next, record.PendingCommit);
-        Assert.Equal(0, await harness.Service.RunDueWorkAsync(16, token));
+        // Not claimable again (a permanent push failure waits for the next turn commit or /pr). The
+        // row's own state is asserted, not the pass's count: the test database is shared.
+        await using (var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString))
+        {
+            await connection.OpenAsync(token);
+            await using var due = new NpgsqlCommand("SELECT next_push_at FROM project_pull_requests WHERE conversation_id = @c;", connection);
+            due.Parameters.AddWithValue("c", conversation);
+            Assert.IsType<DBNull>(await due.ExecuteScalarAsync(token));
+        }
+        await harness.Service.RunDueWorkAsync(16, token);
+        Assert.Equal(next, (await harness.Service.GetPullRequestAsync(harness.Owner.Id, conversation, token))!.PendingCommit);
         Assert.Equal(tip, FixtureGit.Ref(harness.Upstream, "refs/heads/harness/demo-project/tokenless"));
     }
 
