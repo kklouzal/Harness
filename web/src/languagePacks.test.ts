@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  idleDuration,
+  languagePackIdleGrace,
   languagePackInstallLabel,
   languagePackProgress,
   languagePacksNeedPolling,
@@ -31,6 +33,7 @@ const samplePack = {
   }],
   defaultIgnores: ['.venv/**', '__pycache__/**'],
   notes: 'Uses the interpreter found on PATH.',
+  idleSeconds: null as null | number,
   installed: null as null | { version: string; installedAt: string; current: boolean },
   operation: null as null | Record<string, unknown>,
   lastError: null as null | { message: string; at: string },
@@ -47,7 +50,7 @@ test('a complete catalog is decoded field for field', () => {
   installed.installed = { version: '2026.9.0', installedAt: '2026-10-01T08:00:00Z', current: false }
   installed.operation = operation()
   installed.lastError = { message: 'Checksum mismatch for clangd.', at: '2026-10-20T10:00:00Z' }
-  installed.features.formatter = null; installed.requires = []
+  installed.features.formatter = null; installed.requires = []; installed.idleSeconds = 5_400
   const value = { ...catalog([pack(), installed]), toolsVolume: { available: false, error: 'Volume not mounted.' } }
   assert.deepEqual(readLanguagePackCatalog(value), value)
 })
@@ -84,6 +87,9 @@ for (const [label, mutate] of [
   ['progress beyond total', (p: any) => { p.operation = { ...operation(), bytesDone: 2, bytesTotal: 1 } }],
   ['error without message', (p: any) => { p.lastError = { at: '2026-10-20T10:00:00Z' } }],
   ['notes missing', (p: any) => { delete p.notes }],
+  ['idle grace missing', (p: any) => { delete p.idleSeconds }],
+  ['zero idle grace', (p: any) => { p.idleSeconds = 0 }],
+  ['idle grace as text', (p: any) => { p.idleSeconds = '5400' }],
 ] as const) {
   test(`reject a malformed pack: ${label}`, () => {
     const value = pack(); mutate(value)
@@ -135,6 +141,15 @@ for (const [label, mutate] of [
     assert.throws(() => readLanguagePackRuntime(value), /Invalid language pack response: runtime/)
   })
 }
+
+test('each pack shows its own idle grace, or the runtime default for packs without one', () => {
+  const go = pack(); go.idleSeconds = 5_400
+  assert.equal(languagePackIdleGrace(go, 3_600), '90 min')
+  assert.equal(languagePackIdleGrace(go, null), '90 min')
+  assert.equal(languagePackIdleGrace(pack(), 3_600), '60 min (runtime default)')
+  assert.equal(languagePackIdleGrace(pack(), null), 'Runtime default')
+  assert.equal(idleDuration(90), '90 s')
+})
 
 test('polling is needed only while some pack reports an operation', () => {
   const idle = readLanguagePackCatalog(catalog([pack()]))

@@ -6,6 +6,8 @@ import { compactByteCount } from './byteCount.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 import {
   LANGUAGE_PACK_POLL_MILLISECONDS,
+  idleDuration,
+  languagePackIdleGrace,
   languagePackInstallLabel,
   languagePackProgress,
   languagePacksNeedPolling,
@@ -136,7 +138,7 @@ export function LanguagePackSettings({ request = api }: { request?: typeof api }
       {catalog && catalog.packs.length === 0 && <p className="muted">This server build offers no language packs.</p>}
     </section>
     {catalog?.packs.map(pack => <LanguagePackCard key={pack.id} pack={pack} busy={pending !== null}
-      installable={volumeAvailable} onChange={kind => void change(pack, kind)} />)}
+      installable={volumeAvailable} defaultIdleSeconds={runtime?.limits?.idleSeconds ?? null} onChange={kind => void change(pack, kind)} />)}
     <section aria-labelledby="language-pack-runtime-title" className={workspaceClasses.surface} aria-busy={runtimeLoading}>
       <WorkspaceSurfaceHeader description="Language servers started on demand for agent workspaces." meta="Runtime"
         title="Language server sessions" titleId="language-pack-runtime-title"
@@ -148,10 +150,12 @@ export function LanguagePackSettings({ request = api }: { request?: typeof api }
   </div>
 }
 
-function LanguagePackCard({ pack, busy, installable, onChange }: {
+function LanguagePackCard({ pack, busy, installable, defaultIdleSeconds, onChange }: {
   pack: LanguagePack
   busy: boolean
   installable: boolean
+  /** The runtime's default idle grace, for packs without their own; null while unknown. */
+  defaultIdleSeconds: number | null
   onChange: (kind: 'install' | 'uninstall') => void
 }) {
   const installLabel = languagePackInstallLabel(pack)
@@ -184,6 +188,7 @@ function LanguagePackCard({ pack, busy, installable, onChange }: {
       <div><dt>Installed</dt><dd>{pack.installed ? `v${pack.installed.version} · ${when(pack.installed.installedAt)}` : 'No'}</dd></div>
       <div><dt>File types</dt><dd>{pack.fileTypes.length > 0 ? pack.fileTypes.join(', ') : 'None'}</dd></div>
       <div><dt>Language server</dt><dd>{capabilities || 'None'}</dd></div>
+      <div><dt>Idle sessions stop after</dt><dd>{languagePackIdleGrace(pack, defaultIdleSeconds)}</dd></div>
       <div><dt>Formatter</dt><dd>{pack.features.formatter ?? 'None'}</dd></div>
       <div><dt>Linters</dt><dd>{pack.features.linters.length > 0 ? pack.features.linters.join(', ') : 'None'}</dd></div>
       <div><dt>Requires in execution image</dt><dd>{pack.requires.length > 0
@@ -222,7 +227,8 @@ function LanguagePackRuntimeStatus({ runtime }: { runtime: LanguagePackRuntime }
     {runtime.status === 'unavailable' && <p className="muted">Language servers are unavailable{runtime.error ? `: ${runtime.error}` : '.'}</p>}
     {runtime.status === 'available' && runtime.error && <p className="muted">{runtime.error}</p>}
     {runtime.limits && <p className="muted">Up to {runtime.limits.maxSessions.toLocaleString()} sessions within
-      {' '}{compactByteCount(runtime.limits.memoryBudgetBytes)} of memory; idle sessions stop after {runtime.limits.idleSeconds.toLocaleString()} s.</p>}
+      {' '}{compactByteCount(runtime.limits.memoryBudgetBytes)} of memory; an idle session stops after its pack’s idle grace
+      {' '}(default {idleDuration(runtime.limits.idleSeconds)}).</p>}
     {runtime.sessions.length === 0 ? <p className="muted">No language server sessions are running.</p> : <KeyboardScrollable as="div"
       className="language-pack-table" label="Language server sessions" contentKey={runtime.sessions.length}>
       <table>

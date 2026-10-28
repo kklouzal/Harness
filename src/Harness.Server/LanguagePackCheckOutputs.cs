@@ -76,11 +76,13 @@ internal static partial class LanguagePackCheckOutputs
     /// <summary>
     /// Parses a capture of standard output (<paramref name="data"/>) and, for parsers that read it,
     /// of standard error; <c>complete</c> is false when the capture bound cut the stream.
+    /// <paramref name="relativeBase"/> is the root-relative directory the tool's relative paths are
+    /// relative to (a compile-database entry's directory; see <see cref="RootRelative"/>), null for the root.
     /// </summary>
     internal static Parsed Parse(string output, byte[] data, bool complete, string root, string source,
-        byte[]? standardError = null, bool standardErrorComplete = true)
+        byte[]? standardError = null, bool standardErrorComplete = true, string? relativeBase = null)
     {
-        var context = new Context(root, source);
+        var context = new Context(root, source, relativeBase);
         try
         {
             switch (output)
@@ -107,7 +109,7 @@ internal static partial class LanguagePackCheckOutputs
         return new Parsed(context.Items, context.OutsideRoot, context.AnalysedFiles, Malformed: false);
     }
 
-    private sealed class Context(string root, string source)
+    private sealed class Context(string root, string source, string? relativeBase)
     {
         private readonly HashSet<ProjectCheckItem> _seen = [];
         internal List<ProjectCheckItem> Items { get; } = [];
@@ -119,7 +121,7 @@ internal static partial class LanguagePackCheckOutputs
         internal void Add(string? path, long line, long column, string severity, string? message, string? source, string? code)
         {
             if (string.IsNullOrWhiteSpace(message)) return;
-            if (RootRelative(root, path) is not { } relative)
+            if (RootRelative(root, path, relativeBase) is not { } relative)
             {
                 OutsideRoot++;
                 return;
@@ -134,8 +136,19 @@ internal static partial class LanguagePackCheckOutputs
     /// <summary>
     /// A tool path as a root-relative path: absolute paths must lie under the root, relative ones
     /// are taken from the root (where checks run) and may not leave it. Null for anything else.
+    /// With <paramref name="relativeBase"/> (a root-relative directory, "" for the root) relative
+    /// paths are taken from that directory instead and <c>..</c> segments are resolved lexically,
+    /// as clang-tidy prints a compile command's own spelling relative to its entry's directory
+    /// (<c>../src/x.cpp</c> from <c>build/</c>); the result still may not leave the root.
     /// </summary>
-    internal static string? RootRelative(string root, string? path)
+    internal static string? RootRelative(string root, string? path, string? relativeBase = null) =>
+        Lexical(root, path, relativeBase) is { } normalized
+        && LanguagePackManifest.IsSafeRelativePath(normalized, ProjectCheckItem.MaximumPathCharacters)
+            ? normalized
+            : null;
+
+    /// <summary>The lexical root-relative form of <paramref name="path"/> ("" for the root itself), or null outside it.</summary>
+    internal static string? Lexical(string root, string? path, string? relativeBase)
     {
         if (string.IsNullOrEmpty(path) || path.Contains('\0')) return null;
         if (path.StartsWith("file://", StringComparison.Ordinal)) path = Uri.UnescapeDataString(path["file://".Length..]);
@@ -143,19 +156,24 @@ internal static partial class LanguagePackCheckOutputs
         if (path[0] == '/')
         {
             var prefix = root.TrimEnd('/') + "/";
-            if (!path.StartsWith(prefix, StringComparison.Ordinal)) return null;
-            relative = path[prefix.Length..];
+            if (path == prefix[..^1]) relative = "";
+            else if (!path.StartsWith(prefix, StringComparison.Ordinal)) return null;
+            else relative = path[prefix.Length..];
         }
-        else relative = path;
+        else relative = string.IsNullOrEmpty(relativeBase) ? path : relativeBase + "/" + path;
         var segments = new List<string>();
         foreach (var segment in relative.Split('/'))
         {
             if (segment is "" or ".") continue;
-            if (segment == "..") return null;
+            if (segment == "..")
+            {
+                if (relativeBase is null || segments.Count == 0) return null;
+                segments.RemoveAt(segments.Count - 1);
+                continue;
+            }
             segments.Add(segment);
         }
-        var normalized = string.Join('/', segments);
-        return LanguagePackManifest.IsSafeRelativePath(normalized, ProjectCheckItem.MaximumPathCharacters) ? normalized : null;
+        return string.Join('/', segments);
     }
 
     // Tool text may hold NUL or unpaired surrogates, and a cut may split a pair: both are repaired so

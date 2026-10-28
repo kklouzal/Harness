@@ -1,0 +1,18 @@
+../include/util.h:1:36: warning: result of integer division used in a floating point context; possible loss of precision [bugprone-integer-division]
+    1 | inline double half(int x) { return x / 2 * 1.0; }
+      |                                    ^
+../include/util.h:3:19: warning: variable 'v' defined in a header file; variable definitions in header files can lead to ODR violations [misc-definitions-in-headers]
+    3 | namespace a { int v; }
+      |                   ^
+../src/x.cpp:2:20: warning: Value stored to 'y' during its initialization is never read [clang-analyzer-deadcode.DeadStores]
+    2 | int f(int x) { int y = x / 0; return 10 / 4 * x; }
+      |                    ^   ~~~~~
+../src/x.cpp:2:20: note: Value stored to 'y' during its initialization is never read
+    2 | int f(int x) { int y = x / 0; return 10 / 4 * x; }
+      |                    ^   ~~~~~
+../src/x.cpp:2:26: warning: Division by zero [clang-analyzer-core.DivideZero]
+    2 | int f(int x) { int y = x / 0; return 10 / 4 * x; }
+      |                        ~~^~~
+../src/x.cpp:2:26: note: Division by zero
+    2 | int f(int x) { int y = x / 0; return 10 / 4 * x; }
+      |                        ~~^~~

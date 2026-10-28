@@ -33,7 +33,7 @@ const project = (id, name, overrides = {}) => ({ id, name, defaultBranch: 'main'
 const languagePack = (id, language, installed) => ({ id, language, version: '2026.10.26', summary: `${language} diagnostics.`,
   fileTypes: ['*.py'], features: { diagnostics: true, navigation: true, formatter: null, linters: [] }, requires: [], downloadBytes: 1_000,
   components: [{ id: `${id}-server`, name: id, version: '1', licence: 'MIT', licenceUrl: 'https://example.invalid/licence',
-    sourceUrl: `https://example.invalid/${id}.tgz`, bytes: 1_000, sha256: 'a'.repeat(64) }], defaultIgnores: [], notes: '', installed,
+    sourceUrl: `https://example.invalid/${id}.tgz`, bytes: 1_000, sha256: 'a'.repeat(64) }], defaultIgnores: [], notes: '', idleSeconds: null, installed,
   operation: null, lastError: null })
 const branch = (conversationId, projectId, agentId, title, slug, overrides = {}) => ({ conversationId, projectId, agentId, title,
   branchName: `harness/${slug}`, baseCommit: sha('a'), forkedFromCheckpointId: null, status: 'active',

@@ -35,6 +35,8 @@ export type LanguagePack = {
   components: LanguagePackComponent[]
   defaultIgnores: string[]
   notes: string
+  /** The language server's idle grace in seconds (installed version's manifest when installed), or null for the runtime default. */
+  idleSeconds: number | null
   installed: { version: string; installedAt: string; current: boolean } | null
   operation: LanguagePackOperation | null
   lastError: { message: string; at: string } | null
@@ -92,6 +94,9 @@ function flag(value: unknown, path: string): boolean {
 }
 function count(value: unknown, path: string): number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fail(path)
+}
+function positive(value: unknown, path: string): number {
+  return count(value, path) > 0 ? value as number : fail(path)
 }
 function timestamp(value: unknown, path: string): string {
   return typeof value === 'string' && Number.isFinite(Date.parse(value)) ? value : fail(path)
@@ -168,6 +173,7 @@ function readPack(value: unknown, path: string): LanguagePack {
     components: p.components.map((item, index) => readComponent(item, `${path}.components[${index}]`)),
     defaultIgnores: names(p.defaultIgnores, `${path}.defaultIgnores`),
     notes: text(p.notes, `${path}.notes`),
+    idleSeconds: p.idleSeconds === null ? null : positive(p.idleSeconds, `${path}.idleSeconds`),
     installed: installed && {
       version: name(installed.version, `${path}.installed.version`),
       installedAt: timestamp(installed.installedAt, `${path}.installed.installedAt`),
@@ -278,6 +284,18 @@ export function languagePackState(pack: LanguagePack): string {
 export function languagePackInstallLabel(pack: LanguagePack): string | null {
   if (pack.installed === null) return 'Install'
   return pack.installed.current ? null : `Update to v${pack.version}`
+}
+
+/** An idle grace for display: whole minutes as "90 min", anything else in seconds. */
+export function idleDuration(seconds: number): string {
+  return seconds % 60 === 0 ? `${(seconds / 60).toLocaleString()} min` : `${seconds.toLocaleString()} s`
+}
+
+/** How long the pack's idle language-server sessions stay warm: its own grace, else the runtime
+ * default (unknown while the runtime has not reported its limits). */
+export function languagePackIdleGrace(pack: LanguagePack, defaultSeconds: number | null): string {
+  if (pack.idleSeconds !== null) return idleDuration(pack.idleSeconds)
+  return defaultSeconds === null ? 'Runtime default' : `${idleDuration(defaultSeconds)} (runtime default)`
 }
 
 /** Abbreviated digest for display; the full value stays available to the reader. */
