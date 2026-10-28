@@ -191,8 +191,15 @@ created; after the row is inserted, the SMB credential is stored, the share is m
 creation with the probe's reason), and the share directory must be empty (Harness never adopts or
 overwrites existing files). Only then does git run: `init --bare`, then the probed
 `core.symlinks`/`core.filemode`/`core.ignorecase` are set in `repo.git/config`, which every
-worktree shares. Import and clone work on a share as on local storage. A failed creation removes
-only what it created on the share (the share was verified empty), then unmounts.
+worktree shares. Import and clone work on a share as on local storage. The compatibility report
+is recorded only after the emptiness check, and it is what proves the share's project entries are
+Harness's own: a creation that fails after it, or never finishes (a restart during setup; the
+coding maintenance pass discards it after an hour), removes exactly what the project layout
+creates (`repo.git`, `worktrees`, `caches`; `ExecutionRootLayout.ProjectEntries`), mounting the share with the
+stored credential first when needed, then unmounts, so a retry on the same share starts empty. When
+the share cannot be reached for that, the project stays `creating` and the maintenance pass retries.
+A creation refused before the emptiness check passed (a non-empty or incompatible share) leaves the
+share exactly as it was.
 
 **Storage is fixed at creation.** Moving a repository with its worktrees, caches and checkpoint
 refs between storages is not done in place; `PUT` with a different `storage` is refused with
@@ -202,7 +209,9 @@ The SMB credential can be replaced; an offline project is remounted with it at o
 **Deletion** never walks a remote project directory (it is a mount point; `DeleteTree` would walk
 into the share): with no conversations left, the share is unmounted (a failed unmount refuses the
 deletion and deletes nothing), the rows are deleted and the credential removed. The repository and
-everything else on the share stay there for the user.
+everything else on the share stay there for the user. Deleting a project that is still `creating`
+first removes what its creation put on the share, as above; if the share cannot be mounted, the
+deletion still proceeds and that content stays (logged).
 
 **One gate for every server-side access to a tree** (`IProjectTreeGate`, implemented by
 `ProjectStorage`; local projects pass at once, a project's kind is cached because it never

@@ -80,6 +80,11 @@ internal static class CodingEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
+    /// <summary>The 409 for a conversation without a worktree: <c>{ error }</c>, plus <c>code</c> when it was removed.</summary>
+    internal static IResult WorktreeUnavailable(CodingWorktreeUnavailableException exception) => exception.Code is { } code
+        ? Results.Conflict(new { error = exception.Message, code })
+        : Results.Conflict(new { error = exception.Message });
+
     internal static async Task<IResult> GuardAsync(Func<Task<IResult>> action)
     {
         try { return await action(); }
@@ -89,7 +94,7 @@ internal static class CodingEndpoints
         }
         catch (CodingSettlingException exception) { return Results.Conflict(new { error = exception.Message, code = "turn_settling" }); }
         catch (CodingConflictException exception) { return Results.Conflict(new { error = exception.Message }); }
-        catch (CodingWorktreeUnavailableException exception) { return Results.Conflict(new { error = exception.Message }); }
+        catch (CodingWorktreeUnavailableException exception) { return WorktreeUnavailable(exception); }
         catch (KeyNotFoundException exception) { return Results.NotFound(new { error = exception.Message }); }
         catch (ProjectImport.ImportException exception) { return Invalid(exception.Message); }
         catch (RemoteStorageValidationException exception)
@@ -517,10 +522,9 @@ internal static class CodingEndpoints
         CodingService service, CurrentIdentity identity, CancellationToken cancellationToken) => GuardAsync(async () =>
     {
         if (!ValidBound(maxBytes, out var bound)) return Invalid($"maxBytes must be from {GitTools.MinMaxBytes} to {GitTools.MaxMaxBytes}.");
-        var branch = await service.RequireLiveBranchAsync(identity.User.Id, conversationId, cancellationToken);
+        var root = await service.CheckpointReadRootAsync(identity.User.Id, conversationId, cancellationToken);
         var checkpoint = await service.Store.GetCheckpointAsync(conversationId, checkpointId, cancellationToken)
                          ?? throw new KeyNotFoundException("Checkpoint was not found in this conversation.");
-        var worktree = service.Worktree(branch);
         string @base;
         CodingCheckpoint? fromCheckpoint = null;
         string? fromCommit = null;
@@ -532,7 +536,7 @@ internal static class CodingEndpoints
         }
         else if (checkpoint.Kind is CodingCheckpointKind.Turn or CodingCheckpointKind.Milestone)
         {
-            fromCommit = await service.Engine.ResolveAsync(worktree.Root, checkpoint.CommitSha + "^1", cancellationToken)
+            fromCommit = await service.Engine.ResolveAsync(root, checkpoint.CommitSha + "^1", cancellationToken)
                          ?? throw new CodingConflictException("The commit before this checkpoint is no longer available.");
             @base = "parent";
         }
@@ -544,8 +548,8 @@ internal static class CodingEndpoints
         }
         fromCommit ??= fromCheckpoint?.CommitSha;
         var fromTree = fromCheckpoint?.TreeSha
-                       ?? (fromCommit is null ? checkpoint.TreeSha : await service.Engine.TreeOfAsync(worktree.Root, fromCommit, cancellationToken));
-        var (text, truncated) = await service.Engine.DiffAsync(worktree.Root, fromTree, checkpoint.TreeSha, null, statOnly == true, bound,
+                       ?? (fromCommit is null ? checkpoint.TreeSha : await service.Engine.TreeOfAsync(root, fromCommit, cancellationToken));
+        var (text, truncated) = await service.Engine.DiffAsync(root, fromTree, checkpoint.TreeSha, null, statOnly == true, bound,
             cancellationToken);
         return Results.Ok(new
         {
@@ -679,10 +683,13 @@ internal static class CodingEndpoints
         // The storage gate for server-side tree access outside git: an offline share is 503.
         await service.Engine.RequireProjectTreeAsync(projectId, cancellationToken);
         if (branch.WorktreeState == "present") return (service.Worktree(branch).ServerPath, null);
-        var error = branch.WorktreeState == "removed"
-            ? "This conversation's worktree was removed (its branch was merged or abandoned); browse its branch or a commit instead."
-            : "This conversation's worktree is not created yet; it is created before the next turn runs.";
-        return (null, Results.Conflict(new { error }));
+        return (null, branch.WorktreeState == "removed"
+            ? Results.Conflict(new
+            {
+                error = "This conversation's worktree was removed (its branch was merged or abandoned); browse its branch or a commit instead.",
+                code = CodingWorktreeUnavailableException.RemovedCode
+            })
+            : Results.Conflict(new { error = "This conversation's worktree is not created yet; it is created before the next turn runs." }));
     }
 
     // The worktree's .git file is git's link to its administration, not project content.

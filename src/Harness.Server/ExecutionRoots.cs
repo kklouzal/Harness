@@ -132,9 +132,13 @@ internal sealed class ExecutionRootResolver(WorkspaceSettings workspaces, ICodin
         }
         catch (IOException failure)
         {
+            // Callers that know the branch refuse a removed (merged or abandoned) worktree before
+            // this with its own reason (CodingRunHooks.EnsureWorktreeAsync); here the directory
+            // itself is missing or replaced, which may also be that removal.
             throw new InvalidOperationException(
-                $"Coding worktree for conversation {root.CodingConversationId:D} is unavailable; " +
-                "no tool or command was run. Repair the project's worktree before continuing.", failure);
+                $"Coding worktree for conversation {root.CodingConversationId:D} is unavailable; no tool or command was run. " +
+                "A merged or abandoned conversation's worktree is removed (start a new conversation or fork one from a checkpoint); " +
+                "otherwise the project's worktree needs repair.", failure);
         }
         return root;
     }
@@ -154,6 +158,12 @@ internal static class ExecutionRootLayout
     internal const string WorktreesDirectory = "worktrees";
     internal const string RepositoryDirectory = "repo.git";
     internal const string CachesDirectory = "caches";
+
+    /// <summary>
+    /// Every entry Harness creates in a project directory. On a share verified empty at creation
+    /// they are Harness's own, which is what lets an unfinished creation remove exactly them.
+    /// </summary>
+    internal static readonly IReadOnlyList<string> ProjectEntries = [RepositoryDirectory, WorktreesDirectory, CachesDirectory];
 
     /// <summary>Per-project dependency caches (D1.3) and the environment that selects them.</summary>
     internal static readonly IReadOnlyList<(string Directory, string[] Variables)> Caches =
