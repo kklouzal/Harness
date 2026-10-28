@@ -232,7 +232,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         var ingress = new ChannelAttachmentIngressService(fixture.Factory.Services.GetRequiredService<IConfiguration>(),
             fixture.Factory.Services, new ChannelAdapterCatalog([plugin]));
         var staged = await ingress.StageAsync(original, fixture.Conversation, fixture.Agent, CancellationToken.None);
-        var attachment = Assert.Single(staged);
+        var attachment = Assert.Single(staged.Ids);
         await inbox.RequeueAsync(original, TimeSpan.Zero, "test_owned_preparation", CancellationToken.None);
         Assert.Equal("received", await fixture.ScalarAsync<string>("SELECT status FROM channel_inbound_events WHERE id=@source", ("source", original.Id)));
         using var reassign = await client.PutAsJsonAsync($"/api/channel-bindings/{fixture.Binding}", fixture.BindingInput(otherAgent, 0));

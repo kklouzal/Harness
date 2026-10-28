@@ -5,7 +5,8 @@ import { parseStartup } from './bridge.mjs'
 const startup = {
   mode: 'runtime', token: 'fixture.payload.signature',
   keystorePath: '/tmp/owned-native-observation.keys', mediaRoot: '/tmp/owned-native-observation-media',
-  commands: [], outboundAttachmentLimits: { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxTotalBytes: 25 * 1024 * 1024 },
+  commands: [], inboundAttachmentMaxBytes: 25 * 1024 * 1024,
+  outboundAttachmentLimits: { maxFiles: 8, maxFileBytes: 10 * 1024 * 1024, maxTotalBytes: 25 * 1024 * 1024 },
 }
 const generation = (name) => import(`./bridge.mjs?native-observation-test=${name}`)
 const scopeEvent = (bridge, wall) => bridge.topologyEnvelope('scope_available', { id: 'owned-scope' }, wall)
