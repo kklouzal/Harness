@@ -458,6 +458,9 @@ export function Dialog({ title, description, onClose, children, footer, size = '
   busy?: boolean
 }) {
   const dialog = useRef<HTMLDialogElement>(null)
+  // A click targets the common ancestor of its press and release, so a drag from a field out
+  // onto the backdrop clicks the dialog itself: only a press that began on the backdrop closes it.
+  const backdropPress = useRef(false)
   const titleId = useId()
   const descriptionId = useId()
   useLayoutEffect(() => {
@@ -478,7 +481,12 @@ export function Dialog({ title, description, onClose, children, footer, size = '
       aria-labelledby={titleId}
       className={workspaceClassName(`app-dialog app-dialog-${size}`, className)}
       onCancel={(event) => { event.preventDefault(); if (!busy) onClose() }}
-      onClick={(event) => { if (event.target === dialog.current && !busy) onClose() }}
+      onPointerDown={(event) => { backdropPress.current = event.target === dialog.current }}
+      onClick={(event) => {
+        const backdrop = backdropPress.current && event.target === dialog.current
+        backdropPress.current = false
+        if (backdrop && !busy) onClose()
+      }}
       ref={dialog}
     >
       <header className="app-dialog-header">
