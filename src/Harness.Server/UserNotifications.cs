@@ -772,7 +772,9 @@ internal sealed class UserNotificationWorker(
         try
         {
             await readiness.WaitAsync(stoppingToken);
-            var nextCleanupAt = DateTime.MinValue;
+            // Retention cleanup runs every six hours of process uptime (monotonic, so a wall-clock
+            // step neither skips nor repeats it); the retention cutoff itself is database time.
+            long? lastCleanup = null;
             while (!stoppingToken.IsCancellationRequested)
             {
                 try
@@ -780,10 +782,10 @@ internal sealed class UserNotificationWorker(
                     await EnqueueDueRemindersAsync(stoppingToken);
                     await PublishEventsAsync(stoppingToken);
                     if (_push is not null) await DeliverPushAsync(stoppingToken);
-                    if (DateTime.UtcNow >= nextCleanupAt)
+                    if (lastCleanup is not { } last || System.Diagnostics.Stopwatch.GetElapsedTime(last) >= TimeSpan.FromHours(6))
                     {
                         await CleanupAsync(stoppingToken);
-                        nextCleanupAt = DateTime.UtcNow.AddHours(6);
+                        lastCleanup = System.Diagnostics.Stopwatch.GetTimestamp();
                     }
                 }
                 catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }

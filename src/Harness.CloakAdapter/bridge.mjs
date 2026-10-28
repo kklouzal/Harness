@@ -3529,8 +3529,10 @@ export function interactionInboundEnvelope(interaction, content, activeClient) {
   if (!validString(conversationId))
     throw inboundError('Cloak did not provide a complete interaction address.',
       'invalid_native_address')
+  // Core names a question by its GUID: an ask_user question in the 32-digit form (its tool
+  // execution), an MCP elicitation in the hyphenated form. Core parses and checks either.
   const questionId = typeof interaction.customId === 'string'
-    ? /^harness:q:(?:one|many|modal):([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
+    ? /^harness:q:(?:one|many|modal):([0-9a-f]{12}[1-5][0-9a-f]{3}[89ab][0-9a-f]{15}|[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
       .exec(interaction.customId)?.[1] : null
   if (interaction.customId != null && !questionId)
     throw inboundError('Cloak did not provide a valid Harness question identity.')
@@ -3878,9 +3880,11 @@ export async function executeSend(command, activeClient, readAttachment = readOu
   let dispatched = false
   let remoteAttempted = false
   let externalMessageId = null
-  const deadline = Date.now() + 100_000
+  // An elapsed budget on the monotonic clock (a wall-clock step cannot end it early), in whole
+  // milliseconds as timers and the SDK's ackTimeoutMs require.
+  const deadline = performance.now() + 100_000
   const acknowledgement = () => {
-    const remaining = deadline - Date.now()
+    const remaining = Math.floor(deadline - performance.now())
     if (remaining <= 0) throw new CloakSendTimeoutError(
       'Cloak delivery exceeded its acknowledgement budget.', {
         serverId: command.scopeId ?? null, channelId: command.conversationId,
@@ -3914,7 +3918,7 @@ export async function executeSend(command, activeClient, readAttachment = readOu
       for (const attachment of attachments) files.push(await readAttachment(attachment))
       // SDK 0.7.1's signal still bounds uploads, not the subsequent queued send. Keep
       // time for its receipt; never race an un-cancellable send then retry it.
-      const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now() - 15_000))
+      const signal = AbortSignal.timeout(Math.max(1, Math.floor(deadline - performance.now()) - 15_000))
       remoteAttempted = true
       if (command.conversationKind === 'direct') {
         accept(await activeClient.sendFilesDM(command.targetUserId, files, {
