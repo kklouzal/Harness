@@ -12,12 +12,24 @@ internal static class EmbeddingIndexProfile
     // No configuration or credentials are duplicated in durable fingerprint rows.
     // A nonzero served-space generation is appended so generation 0 keeps the
     // fingerprints of vectors indexed before space verification existed.
-    internal static byte[] Fingerprint(ProviderConfig provider)
+    //
+    // Fingerprint is the embedding-space identity of stored vectors: only what can
+    // change a vector. The request timeout cannot, so changing it keeps every vector.
+    // AttemptFingerprint (the space identity's former formula, which includes the
+    // timeout) keys index attempts and their failures instead, so a changed timeout
+    // still retries quarantined work without rebuilding any vector.
+    internal static byte[] Fingerprint(ProviderConfig provider) => Hash(provider, includeTimeout: false);
+
+    internal static byte[] AttemptFingerprint(ProviderConfig provider) => Hash(provider, includeTimeout: true);
+
+    private static byte[] Hash(ProviderConfig provider, bool includeTimeout)
     {
         string[] fields = [provider.Id.ToString("D"), provider.Type,
             provider.BaseUrl?.OriginalString ?? "", provider.Model,
             provider.EmbeddingDimensions?.ToString(CultureInfo.InvariantCulture) ?? "",
-            provider.ConfigurationJson, ((int)provider.RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture), PolicyVersion,
+            provider.ConfigurationJson,
+            .. includeTimeout ? [((int)provider.RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture)] : Array.Empty<string>(),
+            PolicyVersion,
             .. provider.EmbeddingSpaceGeneration > 0
                 ? [provider.EmbeddingSpaceGeneration.ToString(CultureInfo.InvariantCulture)] : Array.Empty<string>()];
         var value = string.Concat(fields.Select(field => Encoding.UTF8.GetByteCount(field)

@@ -137,7 +137,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             SELECT failed_embedding_profile_fingerprint FROM memory_maintenance_runs WHERE id=@run;
             """, connection);
         proof.Parameters.AddWithValue("run", f.Run.Id);
-        Assert.Equal(EmbeddingIndexProfile.Fingerprint(f.Provider), Assert.IsType<byte[]>(await proof.ExecuteScalarAsync(f.Token)));
+        // A failure belongs to its attempt identity (the request timeout included), so a
+        // changed timeout re-evaluates it; the vector identity omits the timeout.
+        Assert.Equal(EmbeddingIndexProfile.AttemptFingerprint(f.Provider), Assert.IsType<byte[]>(await proof.ExecuteScalarAsync(f.Token)));
     }
 
     private static async Task<IReadOnlyList<MemoryMaintenanceStore.ConsolidationEmbeddingPage>> ClearEmbeddingSets(VectorRepairFixture f)
