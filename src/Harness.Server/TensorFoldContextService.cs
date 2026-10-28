@@ -131,7 +131,9 @@ internal sealed class TensorFoldContextService(
         try
         {
             document = await SendAsync(provider, "v1/tokenize", JsonSerializer.SerializeToUtf8Bytes(payload),
-                cancellationToken, promptMeasurement: true);
+                cancellationToken, promptMeasurement: true,
+                timeoutOverride: OpenAiCompatibleContextService.MinimumTimeout(
+                    OpenAiCompatibleContextService.CapabilityTimeout, provider.RequestTimeout));
         }
         catch (ProviderContextDiagnosticException exception) when (exception.StatusCode is { } status
             && OpenAiCompatibleContextService.IsDefinitiveTemplateRejection(status))
@@ -170,12 +172,13 @@ internal sealed class TensorFoldContextService(
     }
 
     private async Task<JsonDocument> SendAsync(ProviderConfig provider, string endpoint,
-        byte[]? payload, CancellationToken cancellationToken, bool promptMeasurement = false, bool visualInput = false)
+        byte[]? payload, CancellationToken cancellationToken, bool promptMeasurement = false, bool visualInput = false,
+        TimeSpan? timeoutOverride = null)
     {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(provider.RequestTimeout);
+            timeout.CancelAfter(timeoutOverride ?? provider.RequestTimeout);
             return await contextService.SendJsonAsync(
                 new(TensorFoldEndpoint.Root(provider), provider.Model, provider.RequestTimeout),
                 payload is null ? HttpMethod.Get : HttpMethod.Post, endpoint, payload,

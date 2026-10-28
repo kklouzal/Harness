@@ -196,10 +196,11 @@ internal sealed class CodexAccountService(
             settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken);
         try
         {
+            var drops = lease.Connection.DroppedObserverMessageCount;
             var status = await CodexAccountAuthentication.ReadAsync(
                 lease.Connection, cancellationToken);
             var authenticated = status.IsAuthenticated();
-            lease.SetAuthenticationState(authenticated);
+            lease.SetAuthenticationState(authenticated, drops);
             if (!authenticated) lease.Invalidate();
             return status with { AuthenticationGeneration = use.KnownGeneration };
         }
@@ -410,10 +411,15 @@ internal sealed class CodexAccountService(
         TimeSpan wait,
         CancellationToken cancellationToken = default)
     {
-        ThrowIfDisposed();
+        lock (_loginAdmissionGate) ObjectDisposedException.ThrowIf(_disposed, this);
         ArgumentException.ThrowIfNullOrWhiteSpace(loginId);
         if (loginId.Length > MaxLoginIdLength) throw new CodexLoginNotFoundException();
         ArgumentOutOfRangeException.ThrowIfLessThan(wait, TimeSpan.Zero);
+        // A login whose own failure made the account service unavailable has already
+        // settled with that outcome; a poll racing the failure still reports it.
+        if (_loginSessions.TryGetValue(loginId, out var settled) && settled.Completion.Task.IsCompletedSuccessfully)
+            return await settled.Completion.Task;
+        ThrowIfDisposed();
         if (!_loginSessions.TryGetValue(loginId, out var session))
         {
             if (_retiredLoginIds.TryGetValue(loginId, out var retired)) return retired;

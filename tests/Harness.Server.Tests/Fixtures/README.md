@@ -11,6 +11,8 @@ ffmpeg -nostdin -v error -f lavfi -i testsrc2=size=64x48:rate=4:duration=1 -an -
 ffmpeg -nostdin -v error -f lavfi -i anullsrc=r=8000:cl=mono -t 0.25 -c:a aac video-view.audio.mp4
 ffmpeg -nostdin -v error -i video-view.mp4 -map 0:v -map 0:v -c copy video-view.multiple.mp4
 ffmpeg -nostdin -v error -f lavfi -i color=size=64x48:rate=1:duration=121 -an -c:v libx264 -threads 1 video-view.long.mp4
+ffmpeg -nostdin -v error -f lavfi -i color=red:size=16x16 -frames:v 1 cover.png
+ffmpeg -nostdin -v error -i video-view.mp4 -i cover.png -map 0 -map 1 -c copy -disposition:v:1 attached_pic -fflags +bitexact -flags:v +bitexact -map_metadata -1 video-view.cover.mp4
 ```
 
 ## Google Gemma 4 template
