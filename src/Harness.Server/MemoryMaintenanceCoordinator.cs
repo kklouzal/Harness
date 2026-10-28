@@ -1044,6 +1044,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             throw new ProviderProtocolException(
                 $"Dreaming returned {count} edits; at most {MaxDreamCandidates} are allowed.");
         var suppliedIds = suppliedMessages.Select(message => message.Id).ToHashSet();
+        var conversationIds = suppliedMessages.Select(message => message.ConversationId).ToHashSet();
         var edits = new List<MemoryMaintenanceStore.DreamEdit>();
         var identities = new HashSet<string>(StringComparer.Ordinal);
         var index = -1;
@@ -1073,11 +1074,18 @@ internal sealed class MemoryMaintenanceCoordinator(
             var evidenceIds = new List<Guid>();
             foreach (var value in evidence.EnumerateArray())
             {
-                if (value.ValueKind != JsonValueKind.String
-                    || !MemoryCuratorWorker.TryParseCanonicalGuid(value.GetString(), out var id)
-                    || !suppliedIds.Contains(id))
+                // The correction needs the exact rule that failed; the rejected value itself is
+                // never echoed (it is model output and would reach the logs).
+                var id = Guid.Empty;
+                var invalid = value.ValueKind != JsonValueKind.String ? "it is not a string"
+                    : !MemoryCuratorWorker.TryParseCanonicalGuid(value.GetString(), out id)
+                        ? "it is not a canonical lowercase UUID copied from messages[].id"
+                    : suppliedIds.Contains(id) ? null
+                    : conversationIds.Contains(id) ? "it is a conversationId; cite the message's own messages[].id"
+                    : "no supplied message has this id";
+                if (invalid is not null)
                     throw new ProviderProtocolException(
-                        $"edits[{index}].evidenceMessageIds[{evidenceIds.Count}] is not an exact supplied message id.");
+                        $"edits[{index}].evidenceMessageIds[{evidenceIds.Count}] is not an exact supplied message id: {invalid}.");
                 if (evidenceIds.Contains(id))
                     throw new ProviderProtocolException(
                         $"edits[{index}].evidenceMessageIds[{evidenceIds.Count}] repeats an earlier id.");
@@ -1108,28 +1116,45 @@ internal sealed class MemoryMaintenanceCoordinator(
         var supplied = suppliedPages.Select(page => page.Id).ToHashSet();
         var used = new HashSet<Guid>();
         var deletes = new List<Guid>();
+        var index = -1;
         foreach (var group in root.GetProperty("groups").EnumerateArray())
         {
-            if (!HasExactProperties(group, ["keepPageId", "deletePageIds"])
-                || group.GetProperty("keepPageId").ValueKind != JsonValueKind.String
-                || !MemoryCuratorWorker.TryParseCanonicalGuid(
-                    group.GetProperty("keepPageId").GetString(), out var keep)
-                || !supplied.Contains(keep) || !used.Add(keep)
-                || group.GetProperty("deletePageIds").ValueKind != JsonValueKind.Array
-                || group.GetProperty("deletePageIds").GetArrayLength() == 0)
-                throw new ProviderProtocolException("Memory consolidation returned an invalid group.");
-            foreach (var value in group.GetProperty("deletePageIds").EnumerateArray())
+            index++;
+            // Each rule names itself so the one correction can fix the exact mistake.
+            if (!HasExactProperties(group, ["keepPageId", "deletePageIds"]))
+                throw new ProviderProtocolException(
+                    $"Memory consolidation returned an invalid group: groups[{index}] must contain exactly keepPageId and deletePageIds.");
+            if (PageIdProblem(group.GetProperty("keepPageId"), out var keep) is { } keepProblem)
+                throw new ProviderProtocolException(
+                    $"Memory consolidation returned an invalid group: groups[{index}].keepPageId {keepProblem}.");
+            if (group.GetProperty("deletePageIds") is not { ValueKind: JsonValueKind.Array } targets
+                || targets.GetArrayLength() == 0)
+                throw new ProviderProtocolException(
+                    $"Memory consolidation returned an invalid group: groups[{index}].deletePageIds must be a nonempty array.");
+            var target = -1;
+            foreach (var value in targets.EnumerateArray())
             {
-                if (value.ValueKind != JsonValueKind.String
-                    || !MemoryCuratorWorker.TryParseCanonicalGuid(value.GetString(), out var id)
-                    || !supplied.Contains(id) || !used.Add(id))
-                    throw new ProviderProtocolException("Memory consolidation returned an invalid page id.");
+                target++;
+                if (PageIdProblem(value, out var id) is { } problem)
+                    throw new ProviderProtocolException(
+                        $"Memory consolidation returned an invalid page id: groups[{index}].deletePageIds[{target}] {problem}.");
                 deletes.Add(id);
             }
         }
         if (deletes.Count > MaxConsolidationDeletes)
             throw new ProviderProtocolException("Memory consolidation returned too many deletions.");
         return deletes;
+
+        string? PageIdProblem(JsonElement value, out Guid id)
+        {
+            id = default;
+            return value.ValueKind != JsonValueKind.String ? "is not a string"
+                : !MemoryCuratorWorker.TryParseCanonicalGuid(value.GetString(), out id)
+                    ? "is not a canonical lowercase UUID copied from pages[].id"
+                : !supplied.Contains(id) ? "is not the id of a supplied page"
+                : !used.Add(id) ? "already appears earlier in this decision; each page may be kept or deleted once"
+                : null;
+        }
     }
 
     internal sealed record WikiConsolidationUpdate(Guid PageId, string Title, string Markdown);
