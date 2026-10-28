@@ -286,6 +286,10 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
         internal LatestEventStream<ProviderProgressEvent> ProviderProgress { get; }
         internal LatestEventStream<ToolProgressEvent> ToolProgress { get; }
         internal ChannelReader<bool> DurableStateChanges { get; }
+        // The hub's current provider-turn boundary. A read item with an older boundary is
+        // superseded even when the reader has not yet observed the newer reset: channel reads
+        // complete asynchronously, so a reset can be published before its read task completes.
+        internal long CurrentBoundary => _hub.Boundary;
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0) _hub.Unsubscribe(_id);
@@ -296,6 +300,7 @@ internal sealed class AssistantDeltaBroadcaster : IDisposable
     {
         private readonly object _gate = new();
         private readonly Dictionary<Guid, Subscriber> _subscribers = [];
+        internal long Boundary { get { lock (_gate) return _boundary; } }
         private Guid? _runId;
         private long _sequence;
         private long _reasoningSequence;
