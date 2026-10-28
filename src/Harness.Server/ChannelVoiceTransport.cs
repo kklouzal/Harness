@@ -413,9 +413,14 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     {
         const string sql = """
             WITH recovered AS (
+                -- Without the first-audio marker nothing was handed to the bridge: the reply was
+                -- never heard, and is not replayed this late.
                 UPDATE channel_voice_outbox
-                SET status='indeterminate', lease_until=NULL,
-                    last_error='Harness restarted while voice playback was in progress; playback completion is unknown.',
+                SET status=CASE WHEN first_audio_at IS NULL THEN 'skipped' ELSE 'indeterminate' END,
+                    lease_until=NULL,
+                    last_error=CASE WHEN first_audio_at IS NULL
+                        THEN 'Harness restarted before voice playback began; the response was not played.'
+                        ELSE 'Harness restarted while voice playback was in progress; playback completion is unknown.' END,
                     updated_at=clock_timestamp()
                 WHERE status='playing' AND lease_until < clock_timestamp()
             ), candidate AS (
@@ -464,6 +469,28 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         return new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
             reader.GetInt32(3), new(reader.GetString(4), reader.GetString(5)),
             reader.GetString(6), reader.GetBoolean(7));
+    }
+
+    /// <summary>
+    /// The first-audio marker (docs/channels.md#voice-turn-coalescing): set by compare-and-set
+    /// immediately before the claimed delivery hands its first audio to the bridge. False when the
+    /// delivery no longer holds the row unmarked, because a combined voice turn superseded it
+    /// (<see cref="ChannelVoiceCoalescing"/>, which skips only rows without the marker): nothing may
+    /// be played then. Exactly one of the two compare-and-sets wins.
+    /// </summary>
+    internal async Task<bool> MarkFirstAudioAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_voice_outbox
+            SET first_audio_at=clock_timestamp(), updated_at=clock_timestamp()
+            WHERE id=@id AND status='playing' AND attempt_count=@attempt AND first_audio_at IS NULL;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("id", item.Id);
+        command.Parameters.AddWithValue("attempt", item.AttemptNumber);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
     internal async Task CompleteAsync(
@@ -562,6 +589,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                 cancellationToken);
             return;
         }
+        var first = true;
         foreach (var chunk in SpeechChunks(SpokenContent(item.Content)))
         {
             var directory = Path.Combine(settings.MediaRootPath,
@@ -587,6 +615,9 @@ internal sealed class ChannelVoiceOutboxWorker(
                 }
                 await WriteOwnedAudioAsync(spool, async (destination, token) =>
                     await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), lifetime.Token);
+                // A superseded reply is never heard: its synthesized audio is discarded unplayed.
+                if (first && !await store.MarkFirstAudioAsync(item, lifetime.Token)) return;
+                first = false;
                 transferred = true;
                 await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, lifetime.Token);
             }

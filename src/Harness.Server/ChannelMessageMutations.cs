@@ -361,7 +361,9 @@ internal sealed class ChannelMessageMutationService(
                    e.sender_label, e.reply_label
             FROM channel_inbound_events e
             WHERE e.owner_user_id=@owner AND e.account_id=@account
-              AND e.kind='message' AND e.native_message_id=@message_id
+              -- Only typed messages have native edits and deletes; a voice utterance may share its
+              -- run with others (ChannelVoiceCoalescing), which a per-message rewrite cannot express.
+              AND e.kind='message' AND e.channel_mode='text' AND e.native_message_id=@message_id
               AND e.native_scope_id IS NOT DISTINCT FROM @scope_id
               AND (e.native_conversation_id=@conversation_id
                    OR e.native_thread_id=@conversation_id)

@@ -943,6 +943,11 @@ internal static partial class ChannelManagementEndpoints
                 multi_user = CASE WHEN @conversation_kind = 'group'
                     THEN COALESCE(@multi_user, multi_user)
                     ELSE FALSE END,
+                -- Omitted: kept on a voice binding, on for a binding that becomes voice.
+                voice_coalescing = CASE WHEN @channel_mode = 'voice'
+                    THEN COALESCE(@voice_coalescing,
+                        CASE WHEN channel_mode = 'voice' THEN voice_coalescing ELSE TRUE END)
+                    ELSE FALSE END,
                 show_thinking = COALESCE(@show_thinking, show_thinking),
                 show_token_usage = COALESCE(@show_token_usage, show_token_usage),
                 project_id = @project_id,
@@ -1311,7 +1316,8 @@ internal static partial class ChannelManagementEndpoints
             input = new(
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
                 request.ShowThinking, request.ShowTokenUsage,
-                request.RequireAgentName, users, request.ProjectId, request.AttachDiff, request.MultiUser);
+                request.RequireAgentName, users, request.ProjectId, request.AttachDiff, request.MultiUser,
+                request.VoiceCoalescing);
             error = null;
             return true;
         }
@@ -1429,6 +1435,8 @@ internal static partial class ChannelManagementEndpoints
         NormalizedBinding input) =>
         (input, input.RequireAgentName is true && input.ChannelMode != "voice"
             ? Invalid("Require agent name is available only for voice channels.")
+            : input.VoiceCoalescing is true && input.ChannelMode != "voice"
+            ? Invalid("Combining rapid voice messages is available only for voice channels.")
             : input.ProjectId is not null && input.ChannelMode != "text"
                 ? Invalid("A project can be bound only to a text channel or forum.")
                 : null);
@@ -1850,7 +1858,7 @@ internal static partial class ChannelManagementEndpoints
                 display_name, conversation_kind, native_scope_id,
                 native_conversation_id, native_thread_id, routing_mode,
                 channel_mode, require_agent_name, show_thinking, show_token_usage,
-                project_id, attach_diff, multi_user, enabled)
+                project_id, attach_diff, multi_user, voice_coalescing, enabled)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
@@ -1858,7 +1866,8 @@ internal static partial class ChannelManagementEndpoints
                 @channel_mode, COALESCE(@require_agent_name, FALSE),
                 COALESCE(@show_thinking, TRUE),
                 COALESCE(@show_token_usage, TRUE), @project_id,
-                COALESCE(@attach_diff, FALSE), COALESCE(@multi_user, FALSE), @enabled);
+                COALESCE(@attach_diff, FALSE), COALESCE(@multi_user, FALSE),
+                COALESCE(@voice_coalescing, @channel_mode = 'voice'), @enabled);
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
         AddBindingParameters(
@@ -1900,6 +1909,8 @@ internal static partial class ChannelManagementEndpoints
             (object?)input.AttachDiff ?? DBNull.Value;
         command.Parameters.Add("multi_user", NpgsqlDbType.Boolean).Value =
             (object?)input.MultiUser ?? DBNull.Value;
+        command.Parameters.Add("voice_coalescing", NpgsqlDbType.Boolean).Value =
+            (object?)input.VoiceCoalescing ?? DBNull.Value;
         command.Parameters.AddWithValue("enabled", input.Enabled);
     }
 
@@ -1957,7 +1968,7 @@ internal static partial class ChannelManagementEndpoints
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    b.native_available, b.native_availability_reason,
                    b.native_observed_at, b.require_agent_name,
-                   b.project_id, project.name, b.attach_diff, b.multi_user
+                   b.project_id, project.name, b.attach_diff, b.multi_user, b.voice_coalescing
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -2007,7 +2018,7 @@ internal static partial class ChannelManagementEndpoints
                 reader.GetBoolean(27),
                 reader.IsDBNull(28) ? null : reader.GetGuid(28),
                 reader.IsDBNull(29) ? null : reader.GetString(29),
-                reader.GetBoolean(30), reader.GetBoolean(31)));
+                reader.GetBoolean(30), reader.GetBoolean(31), reader.GetBoolean(32)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -2030,7 +2041,7 @@ internal static partial class ChannelManagementEndpoints
             row.ReasoningEffort,
             row.NativeAvailable, row.NativeAvailabilityReason,
             row.NativeObservedAt, row.RequireAgentName,
-            row.ProjectId, row.ProjectName, row.AttachDiff, row.MultiUser,
+            row.ProjectId, row.ProjectName, row.AttachDiff, row.MultiUser, row.VoiceCoalescing,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
                 : Array.Empty<ChannelAllowedUserResponse>())).ToArray();
@@ -2263,7 +2274,8 @@ internal static partial class ChannelManagementEndpoints
         bool? RequireAgentName = null,
         Guid? ProjectId = null,
         bool? AttachDiff = null,
-        bool? MultiUser = null);
+        bool? MultiUser = null,
+        bool? VoiceCoalescing = null);
 
     private sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -2283,7 +2295,8 @@ internal static partial class ChannelManagementEndpoints
         IReadOnlyList<NormalizedAllowedUser> AllowedUsers,
         Guid? ProjectId,
         bool? AttachDiff,
-        bool? MultiUser);
+        bool? MultiUser,
+        bool? VoiceCoalescing);
 
     private sealed record NormalizedAllowedUser(
         string NativeUserId,
@@ -2351,6 +2364,7 @@ internal static partial class ChannelManagementEndpoints
         string? ProjectName,
         bool AttachDiff,
         bool MultiUser,
+        bool VoiceCoalescing,
         IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers);
 
     private static object RotationResponse(
@@ -2406,7 +2420,8 @@ internal static partial class ChannelManagementEndpoints
         Guid? ProjectId,
         string? ProjectName,
         bool AttachDiff,
-        bool MultiUser);
+        bool MultiUser,
+        bool VoiceCoalescing);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,

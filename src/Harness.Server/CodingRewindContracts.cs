@@ -8,9 +8,12 @@ using Npgsql;
 /// <c>run_sequence</c> (a tool-group boundary), otherwise it stays visible whole. With
 /// <see cref="HidesTarget"/> (edit and resend) the target run is hidden too: the conversation
 /// returns to just before that turn's user message, and no visible-through point is allowed.
+/// <see cref="Supersede"/> marks a voice supersede (<see cref="ChannelVoiceCoalescing"/>): the target
+/// is the conversation's latest run, hidden alone; see <see cref="TranscriptVisibility.ApplyAsync"/>
+/// for what such a rewind leaves untouched.
 /// </summary>
 internal sealed record PendingConversationRewind(Guid RewindId, Guid TargetRunId, int? VisibleThroughRunSequence,
-    bool HidesTarget = false);
+    bool HidesTarget = false, bool Supersede = false);
 
 /// <summary>
 /// Source of pending files-and-conversation rewinds (owned by the projects slice, table

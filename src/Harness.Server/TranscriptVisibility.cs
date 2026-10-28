@@ -74,6 +74,13 @@ internal static class TranscriptVisibility
     /// visible, clears the native continuation, resets the goal ledger (evidence epoch), revokes
     /// autonomous follow-ups (autonomous epoch), drops skill deliveries anchored in hidden rows and
     /// pending questions asked in hidden runs (in any scope). Violated rewind invariants throw; the caller's transaction then rolls back whole.
+    /// A <see cref="PendingConversationRewind.Supersede"/> rewind (a voice turn replaced by the combined
+    /// turn that carries its utterances, <see cref="ChannelVoiceCoalescing"/>) hides only its target,
+    /// which must be the conversation's latest run and must not have run a tool with side effects. Rows
+    /// that turn did not write stay as they are: later run-less messages (owner notes) stay visible, the
+    /// goal ledger is kept (the evidence epoch still advances, as at a context reset, so an observation
+    /// in flight cannot accept the hidden rows; the hidden user text returns verbatim in the combined
+    /// turn), and the autonomous epoch is kept, so earlier turns' wakes and background jobs are not revoked.
     /// </summary>
     internal static async Task ApplyAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid ownerUserId,
@@ -108,6 +115,8 @@ internal static class TranscriptVisibility
             previousVisibleThrough = reader.IsDBNull(5) ? null : reader.GetInt32(5);
         }
         var visibleThrough = rewind.VisibleThroughRunSequence;
+        if (rewind.Supersede && !rewind.HidesTarget)
+            throw new InvalidOperationException("A voice supersede hides its target run.");
         if (rewind.HidesTarget && visibleThrough is not null)
             throw new InvalidOperationException("A rewind that hides its target run cannot keep part of it visible.");
         if (visibleThrough < 0)
@@ -119,6 +128,19 @@ internal static class TranscriptVisibility
         {
             scope.Parameters.AddWithValue("scope", scopeId);
             await scope.ExecuteScalarAsync(cancellationToken);
+        }
+
+        if (rewind.Supersede)
+        {
+            await using var later = new NpgsqlCommand("""
+                SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id=@conversation
+                    AND (created_at, id) > (@target_created, @target))
+                """, connection, transaction);
+            later.Parameters.AddWithValue("conversation", conversationId);
+            later.Parameters.AddWithValue("target_created", NpgsqlDbType.TimestampTz, targetCreatedAt);
+            later.Parameters.AddWithValue("target", rewind.TargetRunId);
+            if (await later.ExecuteScalarAsync(cancellationToken) is true)
+                throw new InvalidOperationException("A voice supersede target is not the conversation's latest run.");
         }
 
         var tailHidden = false;
@@ -159,6 +181,7 @@ internal static class TranscriptVisibility
                 UPDATE messages SET transcript_hidden_by=@rewind
                 WHERE execution_scope_id=@scope AND owner_user_id=@owner AND conversation_id=@conversation
                   AND run_id IS NULL AND transcript_hidden_by IS NULL AND created_at > @target_started
+                  AND NOT @supersede
                 RETURNING 1
             ), prefix AS (
                 UPDATE runs SET visible_through_sequence=@through
@@ -179,6 +202,7 @@ internal static class TranscriptVisibility
             hide.Parameters.Add("through", NpgsqlDbType.Integer).Value = (object?)visibleThrough ?? DBNull.Value;
             hide.Parameters.AddWithValue("tail_hidden", tailHidden);
             hide.Parameters.AddWithValue("hides_target", rewind.HidesTarget);
+            hide.Parameters.AddWithValue("supersede", rewind.Supersede);
             await using var reader = await hide.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
             // Admission refuses queued/running runs before applying; a hit is a broken invariant.
@@ -245,10 +269,10 @@ internal static class TranscriptVisibility
                 provider_continuation_fingerprint=NULL,
                 context_reset_at=CASE WHEN @reset_changed THEN @reset_at ELSE context_reset_at END,
                 evidence_epoch=evidence_epoch+1,
-                autonomous_epoch=autonomous_epoch+1
+                autonomous_epoch=autonomous_epoch+CASE WHEN @supersede THEN 0 ELSE 1 END
             WHERE id=@scope;
 
-            DELETE FROM goal_ledgers WHERE scope_id=@scope;
+            DELETE FROM goal_ledgers WHERE scope_id=@scope AND NOT @supersede;
 
             -- Guidance delivered inside hidden rows is no longer in context; its delivery
             -- record would otherwise block the same skill revision in this window.
@@ -280,6 +304,7 @@ internal static class TranscriptVisibility
             scope.Parameters.Add("active", NpgsqlDbType.Uuid).Value = (object?)activeCompactionId ?? DBNull.Value;
             scope.Parameters.AddWithValue("reset_changed", resetChanged);
             scope.Parameters.Add("reset_at", NpgsqlDbType.TimestampTz).Value = (object?)resetAt ?? DBNull.Value;
+            scope.Parameters.AddWithValue("supersede", rewind.Supersede);
             await scope.ExecuteNonQueryAsync(cancellationToken);
         }
     }

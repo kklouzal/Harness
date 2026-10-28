@@ -40,13 +40,20 @@ internal sealed record ChannelInboundReceipt(
 // it. senderLabel and replyLabel are the event's stored decisions: senderLabel null means
 // projected before labels existed (no prefix); replyLabel null on a reply means projected
 // before reply names existed (the earlier header), so admission and steering decide both
-// before projecting a new event.
+// before projecting a new event. A labelled projection neutralizes prefix-like text inside the
+// message and its quoted reply (ChannelSenderLabel.Neutralize): only its own prefix remains.
 internal static class ChannelInboundContent
 {
     internal static string Project(string content, string? senderLabel, string? replyMessageId, string? replyUserId,
         string? replyContent, string? replyLabel)
     {
-        var prefix = string.IsNullOrEmpty(senderLabel) ? "" : ChannelSenderLabel.Prefix(senderLabel);
+        var labelled = !string.IsNullOrEmpty(senderLabel);
+        var prefix = labelled ? ChannelSenderLabel.Prefix(senderLabel!) : "";
+        if (labelled)
+        {
+            content = ChannelSenderLabel.Neutralize(content);
+            if (replyContent is not null) replyContent = ChannelSenderLabel.Neutralize(replyContent);
+        }
         if (replyMessageId is null) return prefix + content;
         var header = ChannelReplyLabel.Header(replyLabel, replyMessageId, replyUserId);
         return replyContent is { } repliedContent
@@ -430,7 +437,8 @@ internal sealed class ChannelInboxWorker(
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelInboxWorker> logger,
     ProviderPluginDescriptorCatalog? providerPlugins = null,
-    McpElicitationService? mcpElicitations = null) : BackgroundService
+    McpElicitationService? mcpElicitations = null,
+    RunCancellationCoordinator? runCancellation = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -782,7 +790,8 @@ internal sealed class ChannelInboxWorker(
     {
         const string routeSql = """
             SELECT b.id, COALESCE(sc.conversation_id, b.conversation_id),
-                   b.require_agent_name, b.agent_id, b.multi_user, u.display_name, ru.display_name
+                   b.require_agent_name, b.agent_id, b.multi_user, u.display_name, ru.display_name,
+                   b.voice_coalescing
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
@@ -812,27 +821,6 @@ internal sealed class ChannelInboxWorker(
               AND u.native_user_id = @user_id AND u.enabled
             FOR UPDATE OF b;
             """;
-        const string admitSql = """
-            WITH admitted AS (
-                UPDATE channel_inbound_events
-                SET status='admitted', disposition='turn_admitted',
-                    binding_id=@binding_id, conversation_id=@conversation_id,
-                    run_id=@run_id, sender_label=@sender_label, reply_label=@reply_label,
-                    lease_until=NULL, error=NULL,
-                    updated_at=clock_timestamp()
-                WHERE id=@id AND status='processing'
-                RETURNING id, owner_user_id
-            )
-            UPDATE runs r
-            SET channel_origin_event_id=admitted.id
-            FROM admitted
-            WHERE r.id=@run_id
-              AND r.owner_user_id=admitted.owner_user_id
-              AND r.conversation_id=@conversation_id
-              AND (r.channel_origin_event_id IS NULL
-                   OR r.channel_origin_event_id=admitted.id);
-            """;
-
         await using var connection = new NpgsqlConnection(store.ConnectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
@@ -844,7 +832,7 @@ internal sealed class ChannelInboxWorker(
         }
         const string sourceSql = """
             SELECT status, content, turn_revision, source_mutation_revision, attempt_count, sender_label,
-                   reply_label
+                   reply_label, created_at
             FROM channel_inbound_events
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -852,6 +840,7 @@ internal sealed class ChannelInboxWorker(
         var turnRevision = 0;
         string? senderLabel;
         string? replyLabel;
+        DateTime createdAt;
         await using (var source = new NpgsqlCommand(sourceSql, connection, transaction))
         {
             source.Parameters.AddWithValue("id", receipt.Id);
@@ -882,11 +871,14 @@ internal sealed class ChannelInboxWorker(
             receipt = receipt with { Content = reader.GetString(1) };
             senderLabel = reader.IsDBNull(5) ? null : reader.GetString(5);
             replyLabel = reader.IsDBNull(6) ? null : reader.GetString(6);
+            createdAt = reader.GetDateTime(7);
         }
         Guid bindingId;
         Guid conversationId;
         Guid agentId;
         bool requireAgentName;
+        bool multiUser;
+        bool voiceCoalescing;
         await using (var route = new NpgsqlCommand(routeSql, connection, transaction))
         {
             route.Parameters.AddWithValue("account_id", receipt.AccountId);
@@ -905,14 +897,17 @@ internal sealed class ChannelInboxWorker(
             conversationId = reader.GetGuid(1);
             requireAgentName = reader.GetBoolean(2);
             agentId = reader.GetGuid(3);
+            multiUser = reader.GetBoolean(4);
+            voiceCoalescing = reader.GetBoolean(7);
             // Decided on first projection and stored with the admitted turn below, so a
             // replay, a later steering or edit, and a binding toggle all keep these labels.
-            senderLabel ??= ChannelSenderLabel.Decide(reader.GetBoolean(4), receipt.NativeUserDisplayName,
+            senderLabel ??= ChannelSenderLabel.Decide(multiUser, receipt.NativeUserDisplayName,
                 reader.IsDBNull(5) ? null : reader.GetString(5));
             if (receipt.RepliedTo is { } reply)
                 replyLabel ??= ChannelReplyLabel.Decide(reply.NativeUserDisplayName,
                     reader.IsDBNull(6) ? null : reader.GetString(6));
         }
+        string? agentName = null;
         if (receipt.ChannelMode == "voice" && requireAgentName)
         {
             // Binding -> agent -> conversation is also the deletion/rotation lock order.
@@ -925,12 +920,19 @@ internal sealed class ChannelInboxWorker(
                 """, connection, transaction);
             agent.Parameters.AddWithValue("agent", agentId);
             agent.Parameters.AddWithValue("owner", receipt.OwnerUserId);
-            var name = (string?)await agent.ExecuteScalarAsync(cancellationToken);
-            if (name is null)
+            agentName = (string?)await agent.ExecuteScalarAsync(cancellationToken);
+            if (agentName is null)
                 return new(ConversationTurnAdmissionStatus.NotFound);
-            if (!ChannelAgentNameMatcher.IsPresent(receipt.Content!, name))
+            if (!ChannelAgentNameMatcher.IsPresent(receipt.Content!, agentName))
                 return new(ConversationTurnAdmissionStatus.AgentNameNotPresent);
         }
+        // A plain triggering utterance of a coalescing voice binding (no command, file, answer or reply,
+        // none of which voice ingress produces) may join or replace other voice turns.
+        if (receipt.ChannelMode == "voice" && voiceCoalescing && commandTurn is null && attachmentIds.Count == 0
+            && receipt.Attachments.Count == 0 && receipt.QuestionId is null && receipt.RepliedTo is null)
+            return await AdmitVoiceTurnAsync(connection, transaction, receipt, turnRevision, createdAt,
+                new(receipt.OwnerUserId, receipt.AccountId, bindingId, conversationId, receipt.Address, multiUser, agentName),
+                senderLabel, cancellationToken);
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId,
             ProjectContent(commandTurn is null ? receipt : receipt with { Content = commandTurn.Content }, senderLabel,
@@ -947,18 +949,138 @@ internal sealed class ChannelInboxWorker(
                 ConversationTurnAdmissionStatus.Admitted or
                 ConversationTurnAdmissionStatus.Replayed))
             return outcome;
-        await using (var admit = new NpgsqlCommand(admitSql, connection, transaction))
-        {
-            admit.Parameters.AddWithValue("binding_id", bindingId);
-            admit.Parameters.AddWithValue("conversation_id", conversationId);
-            admit.Parameters.AddWithValue("run_id", outcome.RunId!.Value);
-            admit.Parameters.AddWithValue("id", receipt.Id);
-            admit.Parameters.AddWithValue("sender_label", senderLabel);
-            ChannelInboxStore.AddNullableText(admit, "reply_label", replyLabel);
-            if (await admit.ExecuteNonQueryAsync(cancellationToken) != 1)
-                throw new InvalidOperationException("Channel event was no longer leased while admitting it.");
-        }
+        await AdmitEventAsync(connection, transaction, receipt.Id, bindingId, conversationId, outcome.RunId!.Value,
+            senderLabel, replyLabel, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        return outcome;
+    }
+
+    // Marks the claimed event admitted to its run, which it becomes the channel origin of.
+    private static async Task AdmitEventAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid eventId, Guid bindingId, Guid conversationId, Guid runId, string senderLabel, string? replyLabel,
+        CancellationToken cancellationToken)
+    {
+        const string admitSql = """
+            WITH admitted AS (
+                UPDATE channel_inbound_events
+                SET status='admitted', disposition='turn_admitted',
+                    binding_id=@binding_id, conversation_id=@conversation_id,
+                    run_id=@run_id, sender_label=@sender_label, reply_label=@reply_label,
+                    lease_until=NULL, error=NULL,
+                    updated_at=clock_timestamp()
+                WHERE id=@id AND status='processing'
+                RETURNING id, owner_user_id
+            )
+            UPDATE runs r
+            SET channel_origin_event_id=admitted.id
+            FROM admitted
+            WHERE r.id=@run_id
+              AND r.owner_user_id=admitted.owner_user_id
+              AND r.conversation_id=@conversation_id
+              AND (r.channel_origin_event_id IS NULL
+                   OR r.channel_origin_event_id=admitted.id);
+            """;
+        await using var admit = new NpgsqlCommand(admitSql, connection, transaction);
+        admit.Parameters.AddWithValue("binding_id", bindingId);
+        admit.Parameters.AddWithValue("conversation_id", conversationId);
+        admit.Parameters.AddWithValue("run_id", runId);
+        admit.Parameters.AddWithValue("id", eventId);
+        admit.Parameters.AddWithValue("sender_label", senderLabel);
+        ChannelInboxStore.AddNullableText(admit, "reply_label", replyLabel);
+        if (await admit.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Channel event was no longer leased while admitting it.");
+    }
+
+    // Voice turn coalescing (ChannelVoiceCoalescing), in the head event's admission transaction, which
+    // holds the owner, event, binding and agent locks. One commit either supersedes the conversation's
+    // unheard voice turn (cancelled first when still active, so admission finds no active run, or its
+    // reply skipped by the first-audio compare-and-set) and admits the combined turn that hides it, or
+    // admits the head with every waiting utterance; any refusal rolls all of it back. While an active
+    // turn cannot be superseded the head waits (Busy) as before.
+    private async Task<ConversationTurnAdmissionOutcome> AdmitVoiceTurnAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        ChannelInboundReceipt receipt,
+        int turnRevision,
+        DateTime createdAt,
+        ChannelVoiceCoalescing.Route route,
+        string senderLabel,
+        CancellationToken cancellationToken)
+    {
+        var head = new ChannelVoiceCoalescing.Utterance(receipt.Id, turnRevision, receipt.NativeUserId, senderLabel,
+            receipt.Content!);
+        var latest = await ChannelVoiceCoalescing.ReadLatestAsync(connection, transaction, route, providerPlugins,
+            cancellationToken);
+        var candidate = latest.Candidate;
+        if (latest.Contended || latest.Active && candidate is null) return new(ConversationTurnAdmissionStatus.Busy);
+        // The superseded turn's utterances are never dropped: they must all fit beside the head.
+        if (candidate is not null && (candidate.Utterances.Count + 1 > ChannelVoiceCoalescing.MaximumUtterances
+                || candidate.Utterances.Sum(ChannelVoiceCoalescing.ContentBytes) + ChannelVoiceCoalescing.ContentBytes(head)
+                    > ChannelVoiceCoalescing.MaximumContentBytes))
+        {
+            if (candidate.Active) return new(ConversationTurnAdmissionStatus.Busy);
+            candidate = null;
+        }
+        var carried = candidate is null ? [head] : candidate.Utterances.Append(head).ToList();
+        var waiting = await ChannelVoiceCoalescing.ReadWaitingAsync(connection, transaction, route, receipt.Id, createdAt,
+            ChannelVoiceCoalescing.MaximumUtterances - carried.Count,
+            ChannelVoiceCoalescing.MaximumContentBytes - (long)carried.Sum(ChannelVoiceCoalescing.ContentBytes),
+            cancellationToken);
+        var utterances = carried.Concat(waiting.Joined).ToList();
+        var requestId = ChannelVoiceCoalescing.RequestId(utterances);
+        // A turn admitted for exactly these events replays through admission, never superseding again.
+        if (candidate is not null)
+        {
+            await using var existing = new NpgsqlCommand(
+                "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id=@conversation AND request_id=@request)",
+                connection, transaction);
+            existing.Parameters.AddWithValue("conversation", route.ConversationId);
+            existing.Parameters.AddWithValue("request", requestId);
+            if (await existing.ExecuteScalarAsync(cancellationToken) is true)
+            {
+                if (candidate.Active) return new(ConversationTurnAdmissionStatus.Busy);
+                candidate = null;
+                utterances = [head, .. waiting.Joined];
+                requestId = ChannelVoiceCoalescing.RequestId(utterances);
+            }
+        }
+        RunCancellationMutation? cancelled = null;
+        if (candidate is { Active: true })
+        {
+            cancelled = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
+                receipt.OwnerUserId, candidate.RunId, cancellationToken)
+                ?? throw new InvalidOperationException("A locked active voice turn could not be cancelled.");
+        }
+        else if (candidate is not null
+                 && !await ChannelVoiceCoalescing.SkipUnheardReplyAsync(connection, transaction, candidate.RunId, cancellationToken))
+        {
+            // Its reply is already being heard: the turn stands, and these utterances form the next one.
+            candidate = null;
+            utterances = [head, .. waiting.Joined];
+            requestId = ChannelVoiceCoalescing.RequestId(utterances);
+        }
+        var supersedeId = candidate is null ? (Guid?)null : Guid.NewGuid();
+        var outcome = await turnAdmission.AdmitInTransactionAsync(
+            connection, transaction, receipt.OwnerUserId, route.ConversationId,
+            ChannelVoiceCoalescing.Combine(utterances), requestId, [], cancellationToken,
+            editRewind: candidate is null ? null
+                : new(supersedeId!.Value, candidate.RunId, null, HidesTarget: true, Supersede: true));
+        if (outcome.Status is not (ConversationTurnAdmissionStatus.Admitted or ConversationTurnAdmissionStatus.Replayed))
+            return outcome;
+        if (outcome.Status == ConversationTurnAdmissionStatus.Replayed && candidate is not null)
+            throw new InvalidOperationException("A superseding voice turn replayed an earlier admission.");
+        await AdmitEventAsync(connection, transaction, receipt.Id, route.BindingId, route.ConversationId,
+            outcome.RunId!.Value, senderLabel, null, cancellationToken);
+        await ChannelVoiceCoalescing.RecordAsync(connection, transaction, route, outcome.RunId!.Value, candidate,
+            supersedeId, waiting.Joined, waiting.Ignored, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        if (candidate is not null)
+        {
+            // Durable first; the worker that still executes the cancelled turn stops at its next check.
+            if (cancelled?.StartedAt is not null) runCancellation?.Cancel(candidate.RunId);
+            broadcaster.NotifyDurableStateChanged(receipt.OwnerUserId, route.ConversationId);
+            if (cancelled is not null) broadcaster.Complete(receipt.OwnerUserId, route.ConversationId, candidate.RunId);
+        }
         return outcome;
     }
 

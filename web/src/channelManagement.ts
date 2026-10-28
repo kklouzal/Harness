@@ -132,6 +132,9 @@ export type ChannelBinding = {
   // A multi-user channel: each inbound message reaches the model as "[user: NAME]: MESSAGE".
   // Group bindings only.
   multiUser: boolean
+  // Voice turn coalescing: rapid utterances before the reply is heard become one combined turn.
+  // Voice bindings only.
+  voiceCoalescing: boolean
   showThinking: boolean
   showTokenUsage: boolean
   // A coding binding: every conversation it creates codes in this project.
@@ -415,6 +418,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
         || !['text', 'voice'].includes(String(item.channelMode))
         || typeof item.requireAgentName !== 'boolean'
         || typeof item.multiUser !== 'boolean' || item.multiUser && item.conversationKind !== 'group'
+        || typeof item.voiceCoalescing !== 'boolean' || item.voiceCoalescing && item.channelMode !== 'voice'
         || typeof item.showThinking !== 'boolean'
         || typeof item.showTokenUsage !== 'boolean'
         || !nullableString(item.projectId, 100) || !nullableString(item.projectName, 100)
@@ -468,6 +472,7 @@ export function decodeChannelBindings(value: unknown): ChannelBinding[] {
       channelMode: item.channelMode as ChannelBinding['channelMode'],
       requireAgentName: item.requireAgentName,
       multiUser: item.multiUser,
+      voiceCoalescing: item.voiceCoalescing,
       showThinking: item.showThinking,
       showTokenUsage: item.showTokenUsage,
       projectId: item.projectId,
