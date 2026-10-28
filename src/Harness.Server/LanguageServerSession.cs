@@ -63,6 +63,9 @@ internal sealed class LanguageSession
 
     internal void Release() { lock (_gate) { _users--; LastUsed = _time.GetUtcNow(); } }
 
+    /// <summary>Records a use that needs no server (listing analysed files): it restarts the idle grace.</summary>
+    internal LanguageSession Touch() { lock (_gate) LastUsed = _time.GetUtcNow(); return this; }
+
     /// <summary>Starts the servers when none run, or restarts crashed ones once their backoff elapsed.</summary>
     internal void EnsureRunning()
     {
@@ -111,7 +114,8 @@ internal sealed class LanguageSession
         try
         {
             started.Add(await LanguageServerInstance.StartAsync(this, Pack.Manifest.LanguageServer, primary: true, _options));
-            foreach (var linter in Pack.Manifest.Linters)
+            foreach (var linter in Pack.Manifest.Linters.Where(linter => linter.WhenFiles.Count == 0
+                         || RootHasMarker(Root.Directory, linter.WhenFiles)))
             {
                 try { started.Add(await LanguageServerInstance.StartAsync(this, linter, primary: false, _options)); }
                 catch (Exception exception) when (exception is not OutOfMemoryException)
@@ -148,6 +152,17 @@ internal sealed class LanguageSession
         // A server that ended before it was published raised no crash yet.
         foreach (var instance in started.Where(instance => instance.Ended)) OnInstanceExited(instance);
         return Ready;
+    }
+
+    // A linter with marker files (for example an ESLint configuration) runs only in roots that have one.
+    private static bool RootHasMarker(string root, IReadOnlyList<string> markers)
+    {
+        try
+        {
+            return Directory.EnumerateFileSystemEntries(root).Select(Path.GetFileName).OfType<string>().Take(10_000)
+                .Any(name => markers.Any(marker => LanguageProjectCheckRunner.MarkerMatches(marker, name)));
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
     }
 
     /// <summary>A server process ended or broke the protocol while the session was live.</summary>

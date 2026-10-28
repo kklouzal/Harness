@@ -1,0 +1,601 @@
+// The execution sidecar and its project caches are Linux-only; Unix modes are part of their handling.
+#pragma warning disable CA1416
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+
+/// <summary>
+/// A coding worktree as project checks see it: the worktree (read-only and executable for the
+/// check), the repository (read-only), and the project directory whose
+/// <c>caches/project-checks/&lt;conversation&gt;/</c> holds each check's persistent scratch directory.
+/// </summary>
+internal sealed record ProjectCheckRoot(string Worktree, string Repository, string ProjectDirectory, Guid ConversationId)
+{
+    internal string ScratchParent => Path.Combine(ProjectDirectory, ExecutionRootLayout.CachesDirectory, LanguageProjectCheckRunner.CacheDirectory);
+}
+
+/// <summary>
+/// Execution-sidecar project checks (docs/language-packs.md#project-checks). Checks run only when
+/// the server asks (<c>/v1/language/project-check</c>): one at a time across the sidecar, at low CPU
+/// priority (<c>nice -n 10</c>), through the trusted launcher under a policy that makes the worktree
+/// and repository read-only and only the check's own scratch directory writable. The scratch
+/// directory (HOME, TMPDIR, XDG caches and the pack's build caches such as CARGO_TARGET_DIR or
+/// GOCACHE through <c>${scratch}</c>) persists between runs so repeated checks are incremental; it
+/// lives under the project's caches, outside the worktree, and is bounded by size and age and
+/// removed once its worktree is gone. Commands get no network: proxy variables point at a closed
+/// port and the package managers are switched offline. Output is captured up to a byte bound and
+/// parsed by the check's declared parser; findings are bounded per check.
+/// </summary>
+internal sealed partial class LanguageProjectCheckRunner(LanguageServerManager manager)
+{
+    internal const string CacheDirectory = "project-checks";
+    internal const string Ok = "ok";
+    internal const string Timeout = "timeout";
+    internal const string Failed = "failed";
+    internal const string Unavailable = "unavailable";
+    internal const string Skipped = "skipped";
+    internal const string NiceExecutable = "/usr/bin/nice";
+    internal const int NiceLevel = 10;
+    private static readonly TimeSpan SampleInterval = TimeSpan.FromMilliseconds(200);
+
+    // Directories never enumerated for a full "files" run: version control, Harness runtime state
+    // and dependency trees. Hidden directories are skipped as well.
+    private static readonly HashSet<string> SkippedDirectories = new(StringComparer.Ordinal)
+    {
+        "node_modules", "__pycache__", "target", "vendor"
+    };
+
+    // Applied to every check process after the pack's own variables: no network, no user config.
+    private static readonly KeyValuePair<string, string>[] OfflineEnvironment =
+    [
+        new("HTTP_PROXY", "http://127.0.0.1:9"), new("HTTPS_PROXY", "http://127.0.0.1:9"), new("ALL_PROXY", "http://127.0.0.1:9"),
+        new("http_proxy", "http://127.0.0.1:9"), new("https_proxy", "http://127.0.0.1:9"), new("all_proxy", "http://127.0.0.1:9"),
+        new("NO_PROXY", ""), new("no_proxy", ""),
+        new("CARGO_NET_OFFLINE", "true"), new("GOPROXY", "off"), new("GOTOOLCHAIN", "local"),
+        new("npm_config_offline", "true"), new("PIP_NO_INDEX", "1"), new("UV_OFFLINE", "1")
+    ];
+
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private LanguageRuntimeOptions Options => manager.Options;
+
+    /// <summary>
+    /// Runs the project checks of the given packs (every published pack with checks when null) in
+    /// pack-id order within <paramref name="budget"/>. <paramref name="changedPaths"/> scopes the run:
+    /// checks no changed path is relevant to are skipped and "files" checks analyse only the changed
+    /// files; null runs every applicable check over the whole root.
+    /// </summary>
+    internal async Task<ProjectCheckReply> RunAsync(ProjectCheckRoot root, IReadOnlyList<string>? packIds,
+        IReadOnlyCollection<string>? changedPaths, TimeSpan budget, CancellationToken cancellationToken)
+    {
+        var deadline = DateTimeOffset.UtcNow + budget;
+        var packs = ResolvePacks(packIds);
+        var results = new List<ProjectCheckResult>();
+        PruneScratch(root);
+        foreach (var (id, pack, problem) in packs)
+        {
+            if (pack is null)
+            {
+                results.Add(ProjectCheckResult.Without(id, "", null, Unavailable, problem));
+                continue;
+            }
+            foreach (var check in pack.Manifest.ProjectChecks)
+                results.Add(await RunCheckAsync(root, pack, check, changedPaths, deadline, cancellationToken));
+        }
+        return new ProjectCheckReply(LanguagePackProjectChecks.FitReply(results, LanguagePackProjectChecks.MaximumReplyBytes));
+    }
+
+    private List<(string Id, InstalledLanguagePack? Pack, string? Problem)> ResolvePacks(IReadOnlyList<string>? packIds)
+    {
+        IReadOnlyList<LanguagePackIndexEntry> index;
+        try { index = new LanguagePackFiles(Options.ToolsRoot).ReadIndex(); }
+        catch (Exception exception) when (exception is IOException or InvalidDataException or System.Text.Json.JsonException
+                                          or UnauthorizedAccessException)
+        {
+            throw new LanguageOperationException(LanguageStatus.Unavailable, "The language-pack index could not be read: " + exception.Message);
+        }
+        var ids = packIds ?? index.Select(entry => entry.Id).Order(StringComparer.Ordinal).ToArray();
+        var resolved = new List<(string, InstalledLanguagePack?, string?)>();
+        foreach (var id in ids.Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal))
+        {
+            var entry = index.FirstOrDefault(item => item.Id == id);
+            if (entry is null)
+            {
+                if (packIds is not null) resolved.Add((id, null, $"Language pack {id} is not installed in the execution runtime."));
+                continue;
+            }
+            try
+            {
+                var pack = manager.ResolvePack(entry.Id, entry.Version);
+                if (pack.Manifest.ProjectChecks.Count > 0 || packIds is not null) resolved.Add((id, pack, null));
+            }
+            catch (LanguageOperationException exception) { resolved.Add((id, null, exception.Message)); }
+        }
+        return resolved;
+    }
+
+    private async Task<ProjectCheckResult> RunCheckAsync(ProjectCheckRoot root, InstalledLanguagePack pack,
+        LanguagePackProjectCheck check, IReadOnlyCollection<string>? changedPaths, DateTimeOffset deadline,
+        CancellationToken cancellationToken)
+    {
+        var scope = check.Scope == LanguagePackCheckScope.Files ? "files" : "project";
+        ProjectCheckResult Outcome(string status, string message, IReadOnlyList<string>? scoped = null) =>
+            ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, status, message) with { Scope = scope, ScopedPaths = scoped };
+
+        foreach (var requirement in pack.Manifest.Requires)
+            if (!File.Exists(requirement.Path))
+                return Outcome(Unavailable, $"Language pack {pack.Id} requires {requirement.Name} at {requirement.Path}, which this execution image does not provide.");
+        var rootNames = RootEntryNames(root.Worktree);
+        if (check.WhenFiles.Count > 0 && !rootNames.Any(name => check.WhenFiles.Any(marker => MarkerMatches(marker, name))))
+            return Outcome(Skipped, $"No {string.Join(" or ", check.WhenFiles)} at the root of the worktree.");
+
+        IReadOnlyList<string>? scopedPaths = null;
+        IReadOnlyList<string>? files = null;
+        if (changedPaths is not null)
+        {
+            var relevant = changedPaths.Where(path => IsRelevant(check, path)).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+            if (relevant.Length == 0) return Outcome(Skipped, "No changed file is relevant to this check.");
+            if (check.Scope == LanguagePackCheckScope.Files)
+            {
+                scopedPaths = relevant.Where(path => check.MatchesFile(Path.GetFileName(path))).ToArray();
+                files = scopedPaths.Where(path => IsRegularFile(root.Worktree, path)).ToArray();
+                // Only markers (configuration) changed: re-check every file.
+                if (scopedPaths.Count == 0) scopedPaths = null;
+                else if (files.Count == 0)
+                    return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, null) with
+                    {
+                        Scope = scope, ScopedPaths = scopedPaths, AnalyzedFiles = 0
+                    };
+            }
+        }
+        var missing = check.RequiresPaths.FirstOrDefault(path => !Path.Exists(Path.Combine(root.Worktree, path)));
+        if (missing is not null)
+            return Outcome(Unavailable, $"{missing} does not exist in the worktree; install the project's dependencies first.", scopedPaths);
+
+        var truncatedFiles = false;
+        if (check.Scope == LanguagePackCheckScope.Files && files is null)
+        {
+            (files, truncatedFiles) = EnumerateFiles(root.Worktree, pack, check, Options.MaximumProjectCheckFiles);
+            if (files.Count == 0)
+                return ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, "No file of this check exists in the worktree.") with
+                {
+                    Scope = scope, AnalyzedFiles = 0
+                };
+        }
+
+        var remaining = deadline - DateTimeOffset.UtcNow;
+        if (remaining <= TimeSpan.Zero) return Outcome(Timeout, "The request's time budget ended before this check could start.", scopedPaths);
+        if (!_gate.Wait(0) && !await _gate.WaitAsync(remaining, cancellationToken))
+            return Outcome(Timeout, "Another project check held the runtime for the whole time budget; this check did not start.", scopedPaths);
+        try
+        {
+            remaining = deadline - DateTimeOffset.UtcNow;
+            if (remaining <= TimeSpan.Zero) return Outcome(Timeout, "The request's time budget ended before this check could start.", scopedPaths);
+            var timeout = TimeSpan.FromSeconds(check.TimeoutSeconds);
+            if (remaining < timeout) timeout = remaining;
+            var scratch = PrepareScratch(root, pack, check);
+            var arguments = scopedPaths is not null ? check.FileArgs ?? check.Args : check.Args;
+            var argv = new List<string> { NiceExecutable, "-n", NiceLevel.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                pack.Manifest.Expand(check.Command, pack.Directory, root.Worktree, scratch: scratch) };
+            foreach (var argument in arguments)
+            {
+                if (argument == LanguagePackManifest.FilesPlaceholder) argv.AddRange(files!.Select(file => "./" + file));
+                else argv.Add(pack.Manifest.Expand(argument, pack.Directory, root.Worktree, scratch: scratch));
+            }
+            var run = await ExecuteAsync(root, pack, check, argv, scratch, timeout, cancellationToken);
+            var result = Interpret(root, pack, check, run, scopedPaths, files?.Count, truncatedFiles) with { Scope = scope };
+            var note = EnforceScratchBound(root, pack, check);
+            return note is null ? result : result with { Message = result.Message is null ? note : result.Message + " " + note };
+        }
+        finally
+        {
+            _gate.Release();
+        }
+    }
+
+    private static bool IsRelevant(LanguagePackProjectCheck check, string path)
+    {
+        var name = Path.GetFileName(path);
+        if (check.MatchesFile(name)) return true;
+        return check.WhenFiles.Any(marker => MarkerMatches(marker, name));
+    }
+
+    private static bool IsRegularFile(string root, string path)
+    {
+        try
+        {
+            var info = new FileInfo(Path.Combine(root, path));
+            return info.Exists && info.LinkTarget is null;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return false; }
+    }
+
+    internal static bool MarkerMatches(string marker, string name) =>
+        Regex.IsMatch(name, "^" + string.Join(".*", marker.Split('*').Select(Regex.Escape)) + "$", RegexOptions.CultureInvariant,
+            TimeSpan.FromMilliseconds(100));
+
+    private static string[] RootEntryNames(string root)
+    {
+        try { return Directory.EnumerateFileSystemEntries(root).Select(Path.GetFileName).OfType<string>().Take(10_000).ToArray(); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return []; }
+    }
+
+    /// <summary>
+    /// Every file of the worktree a "files" check analyses in a full run, in path order: matching
+    /// file names, without following links, outside hidden directories, dependency trees and the
+    /// pack's ignored directories. Bounded by count; the second value says the bound cut the list.
+    /// </summary>
+    internal static (IReadOnlyList<string> Files, bool Truncated) EnumerateFiles(string root, InstalledLanguagePack pack,
+        LanguagePackProjectCheck check, int maximum)
+    {
+        var ignored = new HashSet<string>(SkippedDirectories, StringComparer.Ordinal);
+        foreach (var pattern in pack.Manifest.DefaultIgnores)
+            if (pattern.EndsWith('/') && pattern.IndexOfAny(['/', '*', '?', '['], 0, pattern.Length - 1) < 0)
+                ignored.Add(pattern[..^1]);
+        var found = new List<string>();
+        var options = new EnumerationOptions
+        {
+            RecurseSubdirectories = false, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true,
+            ReturnSpecialDirectories = false
+        };
+        var pending = new Stack<(string Directory, string Relative, int Depth)>();
+        pending.Push((root, "", 0));
+        var visited = 0;
+        while (pending.Count > 0)
+        {
+            var (directory, relative, depth) = pending.Pop();
+            IEnumerable<string> entries;
+            try { entries = Directory.EnumerateFileSystemEntries(directory, "*", options).Order(StringComparer.Ordinal).ToArray(); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { continue; }
+            var subdirectories = new List<(string, string, int)>();
+            foreach (var entry in entries)
+            {
+                if (++visited > 200_000) return (found, true);
+                var name = Path.GetFileName(entry);
+                var path = relative.Length == 0 ? name : relative + "/" + name;
+                if (Directory.Exists(entry))
+                {
+                    if (depth < 32 && !name.StartsWith('.') && !ignored.Contains(name)) subdirectories.Add((entry, path, depth + 1));
+                }
+                else if (check.MatchesFile(name) && LanguagePackManifest.IsSafeRelativePath(path, 1024))
+                {
+                    if (found.Count >= maximum) return (found, true);
+                    found.Add(path);
+                }
+            }
+            for (var index = subdirectories.Count - 1; index >= 0; index--) pending.Push(subdirectories[index]);
+        }
+        found.Sort(StringComparer.Ordinal);
+        return (found, false);
+    }
+
+    private sealed record Run(int ExitCode, byte[] Output, bool OutputComplete, string StderrTail, bool TimedOut,
+        string? Killed, long DurationMilliseconds, long? CpuMilliseconds, long? PeakResidentBytes);
+
+    private async Task<Run> ExecuteAsync(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check,
+        IReadOnlyList<string> argv, string scratch, TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        var policy = new ExecSandboxPolicy(
+            [
+                new ExecSandboxRule(root.Worktree, ExecSandboxAccess.ReadExecute),
+                new ExecSandboxRule(root.Repository, ExecSandboxAccess.ReadOnly),
+                new ExecSandboxRule(scratch, ExecSandboxAccess.ReadWrite)
+            ], []);
+        var overrides = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["HOME"] = Path.Combine(scratch, "home"),
+            ["TMPDIR"] = Path.Combine(scratch, "tmp"),
+            ["TMUX_TMPDIR"] = Path.Combine(scratch, "tmp"),
+            ["XDG_CACHE_HOME"] = Path.Combine(scratch, "cache"),
+            ["XDG_CONFIG_HOME"] = Path.Combine(scratch, "config"),
+            ["XDG_DATA_HOME"] = Path.Combine(scratch, "data"),
+            ["XDG_STATE_HOME"] = Path.Combine(scratch, "state")
+        };
+        foreach (var (name, value) in check.Environment)
+            overrides[name] = pack.Manifest.Expand(value, pack.Directory, root.Worktree, scratch: scratch);
+        foreach (var (name, value) in OfflineEnvironment) overrides[name] = value;
+        var stopwatch = Stopwatch.StartNew();
+        using var process = LanguageProcess.Start(new LanguageRoot("check:" + root.Worktree, root.Worktree, policy), pack, argv,
+            new Dictionary<string, string>(), Options.UseTrustedLauncher, overrides);
+        process.StandardInput.Close();
+        var stderrPrimary = LanguagePackCheckOutputs.ReadsStandardError(check.Output);
+        var stdout = new PrefixCapture(stderrPrimary ? 0 : Options.MaximumProjectCheckOutputBytes);
+        var stderr = new PrefixCapture(stderrPrimary ? Options.MaximumProjectCheckOutputBytes : 0, tail: 4_096);
+        var drains = Task.WhenAll(stdout.DrainAsync(process.StandardOutput.BaseStream), stderr.DrainAsync(process.StandardError.BaseStream));
+        long? peak = null;
+        long? cpu = null;
+        string? killed = null;
+        var timedOut = false;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
+        try
+        {
+            var exited = process.WaitForExitAsync(deadline.Token);
+            while (!exited.IsCompleted)
+            {
+                await Task.WhenAny(exited, Task.Delay(SampleInterval, CancellationToken.None));
+                if (exited.IsCompleted) break;
+                if (LanguageProcess.TreeResidentBytes(process.Id) is { } resident)
+                {
+                    peak = Math.Max(peak ?? 0, resident);
+                    if (resident > Options.MaximumProjectCheckResidentBytes)
+                    {
+                        killed = $"{check.Name} used {resident >> 20} MiB, above the {Options.MaximumProjectCheckResidentBytes >> 20} MiB project-check memory bound, and was stopped.";
+                        await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+                        break;
+                    }
+                }
+                if (TreeCpuMilliseconds(process.Id) is { } used) cpu = Math.Max(cpu ?? 0, used);
+            }
+            await exited;
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            timedOut = true;
+            await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+        }
+        catch
+        {
+            await LanguageProcess.StopAsync(process, Options.UseTrustedLauncher);
+            throw;
+        }
+        try { await drains.WaitAsync(TimeSpan.FromSeconds(2), CancellationToken.None); }
+        catch (TimeoutException) { /* A descendant kept a pipe open after the check ended; what was read stands. */ }
+        stopwatch.Stop();
+        var primary = stderrPrimary ? stderr : stdout;
+        return new Run(timedOut || killed is not null ? -1 : process.ExitCode, primary.ToArray(), !primary.Overflowed, stderr.Tail,
+            timedOut, killed, stopwatch.ElapsedMilliseconds, cpu, peak);
+    }
+
+    private ProjectCheckResult Interpret(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check, Run run,
+        IReadOnlyList<string>? scopedPaths, int? fileCount, bool truncatedFiles)
+    {
+        var baseline = ProjectCheckResult.Without(pack.Id, check.Id, pack.Version, Ok, null) with
+        {
+            DurationMs = run.DurationMilliseconds, CpuMs = run.CpuMilliseconds, PeakRssBytes = run.PeakResidentBytes,
+            ScopedPaths = scopedPaths, AnalyzedFiles = fileCount
+        };
+        if (run.TimedOut)
+            return baseline with { Status = Timeout, Message = $"{check.Name} exceeded its time limit and was stopped." };
+        if (run.Killed is not null) return baseline with { Status = Failed, Message = run.Killed };
+        var parsed = LanguagePackCheckOutputs.Parse(check.Output, run.Output, run.OutputComplete, root.Worktree, check.Id);
+        var findings = parsed.Items.Count + parsed.OutsideRoot;
+        var explained = run.ExitCode == 0
+                        || LanguagePackCheckOutputs.FindingsExitCodes(check.Output).Contains(run.ExitCode) && findings > 0;
+        if (!explained || parsed.Malformed && run.OutputComplete)
+            return baseline with
+            {
+                Status = Failed,
+                Message = TextBounds.BoundDiagnostic(
+                    (parsed.Malformed ? $"{check.Name} output could not be read as {check.Output}" : $"{check.Name} exited with {run.ExitCode}")
+                    + (run.StderrTail.Trim().Length > 0 ? ": " + run.StderrTail.Trim() : "."), 1_000)
+            };
+        var ordered = parsed.Items
+            .OrderBy(item => SeverityRank(item.Severity)).ThenBy(item => item.Path, StringComparer.Ordinal)
+            .ThenBy(item => item.Line).ThenBy(item => item.Column).ToArray();
+        var notes = new List<string>();
+        if (!run.OutputComplete) notes.Add($"Output beyond {Options.MaximumProjectCheckOutputBytes >> 20} MiB was not read.");
+        if (truncatedFiles) notes.Add($"Only the first {Options.MaximumProjectCheckFiles} files were checked.");
+        if (parsed.OutsideRoot > 0) notes.Add($"{parsed.OutsideRoot} findings outside the worktree were omitted.");
+        return baseline with
+        {
+            Totals = ProjectCheckTotals.Of(parsed.Items),
+            Items = ordered.Take(Options.MaximumProjectCheckItems).ToArray(),
+            Truncated = ordered.Length > Options.MaximumProjectCheckItems || !run.OutputComplete || truncatedFiles,
+            AnalyzedFiles = parsed.AnalysedFiles ?? fileCount,
+            Message = notes.Count == 0 ? null : string.Join(" ", notes)
+        };
+    }
+
+    internal static int SeverityRank(string severity) => severity switch
+    {
+        "error" => 0,
+        "warning" => 1,
+        "info" => 2,
+        _ => 3
+    };
+
+    // ---- Scratch directories: <project>/caches/project-checks/<conversation>/<pack>.<check>/ ----
+
+    private static string ScratchName(InstalledLanguagePack pack, LanguagePackProjectCheck check) => $"{pack.Id}.{check.Id}";
+
+    private string PrepareScratch(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check)
+    {
+        var conversation = root.ConversationId.ToString("D");
+        var name = ScratchName(pack, check);
+        // Created on owned descriptors with links refused; only the sidecar writes above the check directory.
+        using (var project = WorkspaceFileSystem.OpenExistingDirectoryChain(root.ProjectDirectory, []))
+        using (var caches = project.EnsureDirectory(ExecutionRootLayout.CachesDirectory, "project caches"))
+        using (var checks = caches.EnsureDirectory(CacheDirectory, "project-check caches"))
+        using (var owner = checks.EnsureDirectory(conversation, "project-check caches"))
+        using (owner.EnsureDirectory(name, "project-check cache")) { }
+        var directory = Path.Combine(root.ScratchParent, conversation, name);
+        var temporary = Path.Combine(directory, "tmp");
+        if (Directory.Exists(temporary)) DeleteTree(temporary);
+        foreach (var child in new[] { "home", "tmp", "cache", "config", "data", "state" })
+            Directory.CreateDirectory(Path.Combine(directory, child));
+        File.WriteAllText(Path.Combine(root.ScratchParent, conversation, name + ".used"), "");
+        return directory;
+    }
+
+    // A check directory over its bound is deleted after the run: the next run is cold but the
+    // volume stays bounded.
+    private string? EnforceScratchBound(ProjectCheckRoot root, InstalledLanguagePack pack, LanguagePackProjectCheck check)
+    {
+        var directory = Path.Combine(root.ScratchParent, root.ConversationId.ToString("D"), ScratchName(pack, check));
+        var size = TreeBytes(directory);
+        if (size <= Options.MaximumProjectCheckCacheBytes) return null;
+        DeleteTree(directory);
+        return $"Its cache ({size >> 20} MiB) exceeded {Options.MaximumProjectCheckCacheBytes >> 20} MiB and was cleared; the next run starts cold.";
+    }
+
+    /// <summary>
+    /// Removes check caches of worktrees that no longer exist and caches unused for the age bound,
+    /// then the least recently used ones until the project's caches fit the project bound.
+    /// </summary>
+    internal void PruneScratch(ProjectCheckRoot root)
+    {
+        if (!Directory.Exists(root.ScratchParent)) return;
+        var worktrees = Path.Combine(root.ProjectDirectory, ExecutionRootLayout.WorktreesDirectory);
+        var now = DateTime.UtcNow;
+        var live = new List<(string Directory, DateTime Used, long Bytes)>();
+        foreach (var owner in Directory.EnumerateDirectories(root.ScratchParent, "*", new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint }))
+        {
+            var name = Path.GetFileName(owner);
+            if (!Guid.TryParseExact(name, "D", out _) || !Directory.Exists(Path.Combine(worktrees, name)))
+            {
+                DeleteTree(owner);
+                continue;
+            }
+            foreach (var check in Directory.EnumerateDirectories(owner, "*", new EnumerationOptions { AttributesToSkip = FileAttributes.ReparsePoint }))
+            {
+                var stamp = new FileInfo(check + ".used");
+                var used = stamp.Exists ? stamp.LastWriteTimeUtc : Directory.GetLastWriteTimeUtc(check);
+                if (now - used > Options.ProjectCheckCacheAge)
+                {
+                    DeleteTree(check);
+                    stamp.Delete();
+                    continue;
+                }
+                live.Add((check, used, TreeBytes(check)));
+            }
+        }
+        var total = live.Sum(item => item.Bytes);
+        foreach (var (directory, _, bytes) in live.OrderBy(item => item.Used))
+        {
+            if (total <= Options.MaximumProjectCacheBytes) break;
+            DeleteTree(directory);
+            File.Delete(directory + ".used");
+            total -= bytes;
+        }
+    }
+
+    private static readonly EnumerationOptions TreeOptions = new()
+    {
+        RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint, IgnoreInaccessible = true
+    };
+
+    internal static long TreeBytes(string directory)
+    {
+        if (!Directory.Exists(directory)) return 0;
+        long total = 0;
+        try
+        {
+            foreach (var file in new DirectoryInfo(directory).EnumerateFiles("*", TreeOptions)) total += file.Length;
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        return total;
+    }
+
+    // Check output may hold read-only directories (module caches) and links; links are removed,
+    // never followed.
+    internal static void DeleteTree(string directory)
+    {
+        if (!Directory.Exists(directory)) return;
+        foreach (var child in Directory.EnumerateDirectories(directory, "*", TreeOptions))
+        {
+            try { File.SetUnixFileMode(child, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute); }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+        }
+        Directory.Delete(directory, recursive: true);
+    }
+
+    // ---- Resource sampling ----
+
+    [LibraryImport("libc", EntryPoint = "sysconf")]
+    private static partial long SystemConfiguration(int name);
+
+    private static readonly Lazy<long> ClockTicks = new(() =>
+    {
+        const int ClockTicksName = 2; // _SC_CLK_TCK
+        var ticks = SystemConfiguration(ClockTicksName);
+        return ticks > 0 ? ticks : 100;
+    });
+
+    /// <summary>
+    /// CPU time of a process tree from /proc: each live process's own and reaped children's user
+    /// and system time. Sampled, so time of descendants that exit between samples is counted once
+    /// their parent reaps them; null when unreadable.
+    /// </summary>
+    internal static long? TreeCpuMilliseconds(int rootPid, string procRoot = "/proc")
+    {
+        var stats = new Dictionary<int, (int Parent, long Ticks)>();
+        try
+        {
+            foreach (var directory in Directory.EnumerateDirectories(procRoot))
+            {
+                if (!int.TryParse(Path.GetFileName(directory), out var pid)) continue;
+                try
+                {
+                    var stat = File.ReadAllText(Path.Combine(directory, "stat"));
+                    var fields = stat[(stat.LastIndexOf(')') + 2)..].Split(' ');
+                    // Fields after the command: state(0) ppid(1) ... utime(11) stime(12) cutime(13) cstime(14).
+                    if (fields.Length > 14 && int.TryParse(fields[1], out var parent))
+                        stats[pid] = (parent, long.Parse(fields[11]) + long.Parse(fields[12]) + long.Parse(fields[13]) + long.Parse(fields[14]));
+                }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or FormatException) { }
+            }
+        }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { return null; }
+        if (!stats.ContainsKey(rootPid)) return null;
+        var tree = new HashSet<int> { rootPid };
+        bool added;
+        do
+        {
+            added = false;
+            foreach (var (pid, (parent, _)) in stats)
+                if (tree.Contains(parent) && tree.Add(pid)) added = true;
+        } while (added);
+        return tree.Sum(pid => stats[pid].Ticks) * 1000 / ClockTicks.Value;
+    }
+
+    /// <summary>Bounded capture of one stream: the first <c>limit</c> bytes, and optionally a tail for error messages.</summary>
+    private sealed class PrefixCapture(int limit, int tail = 0)
+    {
+        private readonly MemoryStream _prefix = new();
+        private readonly Queue<byte[]> _tail = new();
+        private int _tailBytes;
+        internal bool Overflowed { get; private set; }
+
+        internal async Task DrainAsync(Stream stream)
+        {
+            var chunk = new byte[65_536];
+            try
+            {
+                while (true)
+                {
+                    var read = await stream.ReadAsync(chunk);
+                    if (read == 0) return;
+                    lock (_prefix)
+                    {
+                        var room = (int)Math.Max(0, limit - _prefix.Length);
+                        if (room > 0) _prefix.Write(chunk, 0, Math.Min(room, read));
+                        if (read > room && limit > 0) Overflowed = true;
+                        if (tail > 0)
+                        {
+                            _tail.Enqueue(chunk[..read]);
+                            _tailBytes += read;
+                            while (_tailBytes - _tail.Peek().Length >= tail) _tailBytes -= _tail.Dequeue().Length;
+                        }
+                    }
+                }
+            }
+            catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+        }
+
+        internal byte[] ToArray() { lock (_prefix) return _prefix.ToArray(); }
+
+        internal string Tail
+        {
+            get
+            {
+                lock (_prefix)
+                {
+                    var bytes = _tail.SelectMany(part => part).ToArray();
+                    var text = Encoding.UTF8.GetString(bytes.Length > tail ? bytes[^tail..] : bytes);
+                    return text;
+                }
+            }
+        }
+    }
+}
