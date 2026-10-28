@@ -3,7 +3,9 @@ import test, { type TestContext } from 'node:test'
 import {
   decodePushConfiguration,
   isHarnessNotification,
-  isNotificationState,
+  attentionPagePath,
+  decodeAttentionPage,
+  isAttentionInvalidation,
   notificationText,
   pushSubscriptionPath,
   updatePushPreferences,
@@ -18,10 +20,56 @@ const pending = {
   createdAt: '2026-09-04T12:00:00Z', reminderDueAt: '2026-09-04T12:15:00Z',
 }
 
-test('attention state validates durable pending question identity and times', () => {
-  assert.equal(isNotificationState({ pendingQuestions: [pending] }), true)
-  assert.equal(isNotificationState({ pendingQuestions: [{ ...pending, executionId: '' }] }), false)
-  assert.equal(isNotificationState({ pendingQuestions: [{ ...pending, reminderDueAt: 'later' }] }), false)
+const cursor = `a1767225600123456.${'0'.repeat(31)}1`
+const page = {
+  protocol: 'attention-pages-v1', totalCount: 51, pendingQuestions: [pending],
+  previousCursor: null, nextCursor: cursor, agent: null, selected: null,
+}
+const unscoped = { cursor: null, agentId: null, conversationId: null }
+
+test('attention pages validate durable pending question identity and times', () => {
+  assert.deepEqual(decodeAttentionPage(page, unscoped)?.pendingQuestions, [pending])
+  assert.equal(decodeAttentionPage({ ...page, pendingQuestions: [{ ...pending, executionId: '' }] }, unscoped), null)
+  assert.equal(decodeAttentionPage({ ...page, pendingQuestions: [{ ...pending, reminderDueAt: 'later' }] }, unscoped), null)
+})
+
+test('attention pages reject an older shape, more than one page and inconsistent counts', () => {
+  assert.equal(decodeAttentionPage({ pendingQuestions: [pending] }, unscoped), null)
+  assert.equal(decodeAttentionPage({ ...page, protocol: 'attention-pages-v2' }, unscoped), null)
+  const rows = Array.from({ length: 51 }, (_, index) => ({
+    ...pending, conversationId: `conversation-${index}`, executionId: `execution-${index}` }))
+  assert.equal(decodeAttentionPage({ ...page, totalCount: 51, pendingQuestions: rows }, unscoped), null)
+  assert.equal(decodeAttentionPage({ ...page, totalCount: 51, pendingQuestions: rows.slice(0, 50) }, unscoped)?.pendingQuestions.length, 50)
+  assert.equal(decodeAttentionPage({ ...page, totalCount: 0 }, unscoped), null)
+  assert.equal(decodeAttentionPage({ ...page, totalCount: 2 ** 53 }, unscoped), null)
+  assert.equal(decodeAttentionPage({ ...page, pendingQuestions: [pending, { ...pending, executionId: 'other' }] }, unscoped), null)
+  assert.equal(decodeAttentionPage({ ...page, nextCursor: 'a1.0' }, unscoped), null)
+})
+
+test('attention pages answer exactly the requested agent and selected conversation', () => {
+  const request = { cursor: null, agentId: 'agent-a', conversationId: 'conversation-a' }
+  const scoped = { ...page, agent: { agentId: 'agent-a', pendingConversationIds: ['conversation-a'] },
+    selected: { conversationId: 'conversation-a', pendingQuestion: pending } }
+  const decoded = decodeAttentionPage(scoped, request)
+  assert.deepEqual(decoded?.agent, { agentId: 'agent-a', pendingConversationIds: ['conversation-a'] })
+  assert.equal(decoded?.selected?.pendingQuestion?.executionId, 'execution-a')
+  assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-a', pendingQuestion: null } },
+    request)?.selected?.pendingQuestion, null)
+  assert.equal(decodeAttentionPage(scoped, unscoped), null)
+  assert.equal(decodeAttentionPage({ ...scoped, agent: { ...scoped.agent, agentId: 'agent-b' } }, request), null)
+  assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-b', pendingQuestion: null } }, request), null)
+  assert.equal(decodeAttentionPage({ ...scoped, selected: { conversationId: 'conversation-a',
+    pendingQuestion: { ...pending, conversationId: 'conversation-b' } } }, request), null)
+  assert.equal(attentionPagePath(unscoped), '/api/notifications/state/v2')
+  assert.equal(attentionPagePath({ ...request, cursor }),
+    `/api/notifications/state/v2?cursor=${cursor}&agentId=agent-a&conversationId=conversation-a`)
+})
+
+test('attention invalidations are the one constant protocol event', () => {
+  assert.equal(isAttentionInvalidation('{"protocol":"attention-pages-v1"}'), true)
+  assert.equal(isAttentionInvalidation('{"protocol":"attention-pages-v1","pendingQuestions":[]}'), false)
+  assert.equal(isAttentionInvalidation('{"pendingQuestions":[]}'), false)
+  assert.equal(isAttentionInvalidation('not json'), false)
 })
 
 const pushConfiguration = {

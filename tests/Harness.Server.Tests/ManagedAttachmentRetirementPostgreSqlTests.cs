@@ -67,6 +67,33 @@ public sealed class ManagedAttachmentRetirementPostgreSqlTests
         Assert.True(await fixture.ScalarAsync<bool>("SELECT completed_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
     }
 
+    // An offline remote project share is an unavailable root: the failure is the typed cleanup
+    // outcome (retained copy, bounded retry), never an untyped exception that aborts the sweep.
+    [PostgreSqlFact]
+    public async Task AnOfflineProjectShareRetainsTheWorktreeCopyAsAnUnavailableRoot()
+    {
+        await using var fixture = await Fixture.CreateAsync("upload", project: Guid.NewGuid());
+        await fixture.RetireAsync();
+        var source = new TestCodingRoots();
+        source.Bindings[fixture.Copy.ConversationId] = new(Guid.NewGuid(), fixture.Copy.ConversationId, CodingMode.Plan);
+        var offline = new ExecutionRootResolver(fixture.Settings, source, new OfflineProjectTrees());
+        var unavailable = await Assert.ThrowsAsync<AttachmentRetirementCleanupException>(() => ManagedAttachmentRetirements.CleanupAsync(
+            fixture.ConnectionString, offline, fixture.Copy, explicitReconciliation: true, CancellationToken.None));
+        Assert.Equal("workspace_unavailable", unavailable.ErrorCode);
+        Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(fixture.SourcePath));
+        Assert.False(await fixture.ScalarAsync<bool>("SELECT completed_at IS NOT NULL FROM managed_attachment_retirements WHERE attachment_id=@id"));
+
+        Assert.True(await ManagedAttachmentRetirements.CleanupAsync(fixture.ConnectionString, fixture.Roots, fixture.Copy,
+            explicitReconciliation: true, CancellationToken.None));
+        Assert.False(File.Exists(fixture.SourcePath));
+    }
+
+    private sealed class OfflineProjectTrees : IProjectTreeGate
+    {
+        public Task RequireTreeAvailableAsync(Guid projectId, CancellationToken cancellationToken) =>
+            throw new ProjectStorageOfflineException(projectId, "The test share is unreachable.");
+    }
+
     [PostgreSqlFact]
     public async Task ExactLegacyPathCheckUpgradesAndUnknownDefinitionsFailClosed()
     {

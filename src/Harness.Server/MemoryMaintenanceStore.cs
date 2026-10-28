@@ -123,6 +123,9 @@ internal sealed partial class MemoryMaintenanceStore
                         WHERE receipt.owner_user_id=conversation.owner_user_id
                           AND message.conversation_id=conversation.id
                           AND receipt.stage=1
+                          -- The legacy loader never returns a rewound message; scheduling it
+                          -- would create an empty run on every scan once the gate reopened.
+                          AND {TranscriptVisibility.MessageSql("message")}
                           AND receipt.created_at <= clock_timestamp() - interval '24 hours'
                           AND NOT EXISTS (
                               SELECT 1 FROM memory_dream_receipts later

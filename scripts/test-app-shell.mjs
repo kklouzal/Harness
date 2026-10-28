@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto'
 import { createRequire } from 'node:module'
 import { EventEmitter, once } from 'node:events'
 import { fileURLToPath } from 'node:url'
+import { attentionPage } from './attention-test-fixture.mjs'
 import { COMPOSER_SESSION_KEY, encodeComposerSession } from '../web/src/composerSession.ts'
 import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
 
@@ -432,7 +433,7 @@ try {
       }
       if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings', '/api/projects'].includes(p)) return json([])
       if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
-      if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
+      if (p === '/api/notifications/state/v2') return json(attentionPage(url))
       if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
       if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
       if (p === '/api/skills/settings') return json({ mode: 'shadow' })
