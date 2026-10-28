@@ -792,7 +792,10 @@ internal sealed class CodexAppServerRuntime(
                                     if (status is not ("completed" or "failed" or "interrupted"))
                                         throw new CodexAppServerProtocolException("Codex app-server turn/completed returned a non-terminal status.");
                                     if (status == "failed")
-                                        throw new CodexAppServerProtocolException(completedTurn.Turn.Error?.Message ?? "Codex app-server turn failed.");
+                                        // Native error text is unbounded; keep it to the native error-message bound.
+                                        throw new CodexAppServerProtocolException(completedTurn.Turn.Error?.Message is { } nativeError
+                                            ? TextBounds.Truncate(nativeError, CodexAppServerClient.MaxErrorLength)
+                                            : "Codex app-server turn failed.");
                                     if (status == "interrupted" && !contextCheckpoint)
                                         throw new OperationCanceledException("Codex app-server turn was interrupted.");
                                     RetainEvent(events, new(notification.Method, threadId, turnId));
@@ -1001,13 +1004,20 @@ internal sealed class CodexAppServerRuntime(
         }
         catch (Exception exception)
         {
+            // A failed transport completes the collector channel with its failure;
+            // a pending read reports that failure wrapped in ChannelClosedException.
+            // Surface the transport failure itself, not the channel mechanics.
+            var failure = exception is ChannelClosedException { InnerException: CodexAppServerProtocolException transport }
+                ? transport : exception;
             var partial = PartialTurn(pendingOutput);
             if (partial.Content is not null || partial.ReasoningContent is not null)
             {
-                if (exception is CodexAppServerProtocolException protocol)
+                if (failure is CodexAppServerProtocolException protocol)
                     throw new CodexAppServerPartialProtocolException(protocol, partial);
-                throw new CodexAppServerPartialFailureException(exception, partial);
+                throw new CodexAppServerPartialFailureException(failure, partial);
             }
+            if (!ReferenceEquals(failure, exception))
+                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(failure);
             throw;
         }
         finally
