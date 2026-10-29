@@ -1118,6 +1118,53 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void BridgeMusicResultsCarryABoundedResultObjectOrTheError()
+    {
+        var id = Guid.NewGuid();
+        Assert.True(CloakBridgeProcess.TryReadMusicResult(JsonSerializer.SerializeToElement(new
+        {
+            type = "music_result",
+            operationId = id,
+            succeeded = true,
+            result = new { message = "Paused.", volume = 6 }
+        }), out var parsedId, out var ok));
+        Assert.Equal(id, parsedId);
+        Assert.True(ok.Succeeded);
+        Assert.Equal("""{"message":"Paused.","volume":6}""", ok.Result.GetRawText());
+
+        Assert.True(CloakBridgeProcess.TryReadMusicResult(JsonSerializer.SerializeToElement(new
+        {
+            operationId = id,
+            succeeded = false,
+            error = "The bot is not in a voice channel in this server."
+        }), out _, out var failed));
+        Assert.Equal((false, "The bot is not in a voice channel in this server."), (failed.Succeeded, failed.Error));
+
+        // A success without a result object, or one too large for a tool result, is a failure.
+        foreach (var body in new object?[] { null, "text", new { message = new string('x', 17_000) } })
+        {
+            Assert.True(CloakBridgeProcess.TryReadMusicResult(JsonSerializer.SerializeToElement(new
+            {
+                operationId = id,
+                succeeded = true,
+                result = body
+            }), out _, out var invalid));
+            Assert.False(invalid.Succeeded);
+        }
+        Assert.False(CloakBridgeProcess.TryReadMusicResult(JsonSerializer.SerializeToElement(new
+        {
+            operationId = "not-a-guid",
+            succeeded = true,
+            result = new { }
+        }), out _, out _));
+        Assert.False(CloakBridgeProcess.TryReadMusicResult(JsonSerializer.SerializeToElement(new
+        {
+            operationId = id,
+            succeeded = "yes"
+        }), out _, out _));
+    }
+
+    [Fact]
     public void BridgeActivityResultsRequireExactOperationIdentityAndBooleanOutcome()
     {
         var id = Guid.NewGuid();

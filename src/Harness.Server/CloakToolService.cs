@@ -16,6 +16,9 @@ internal interface ICloakMediaTransport
     Task<CloakMediaUserResult> LookupMediaUserAsync(Guid accountId, ChannelVoiceTarget target, string query, CancellationToken cancellationToken);
     Task<IReadOnlyList<CloakMediaStream>> ReadMediaStreamsAsync(Guid accountId, ChannelVoiceTarget target, CancellationToken cancellationToken);
     Task<CloakCaptureResult> CaptureMediaAsync(Guid accountId, ChannelVoiceTarget target, CloakToolArguments arguments, CancellationToken cancellationToken);
+    // Runs one cloak_music action in the bridge for server scopeId; resolves the bridge's result
+    // object ({ message, now_playing, volume, ... }).
+    Task<JsonElement> MusicAsync(Guid accountId, string scopeId, CloakToolArguments arguments, string? requester, CancellationToken cancellationToken);
 }
 
 // Account, canonical route and user authorization belong to Harness. The native
@@ -30,6 +33,15 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
 
     public async Task<bool> IsBoundAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
         (await ReadBindingsAsync(_connectionString, ownerUserId, conversationId, cancellationToken)).Count > 0;
+
+    public async Task<CloakToolScope> ReadScopeAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
+        Scope(await ReadBindingsAsync(_connectionString, ownerUserId, conversationId, cancellationToken));
+
+    // A server voice binding is a voice channel the bot can play music in (cloak_music).
+    internal static CloakToolScope Scope(IReadOnlyList<Binding> bindings) =>
+        bindings.Count == 0 ? CloakToolScope.None
+        : bindings.Any(binding => binding.Mode == "voice" && binding.ScopeId is not null) ? CloakToolScope.Voice
+        : CloakToolScope.Bound;
 
     internal static async Task<IReadOnlyList<Binding>> ReadBindingsAsync(string connectionString,
         Guid owner, Guid conversation, CancellationToken cancellationToken,
@@ -75,6 +87,18 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
         var bindings = await ReadBindingsAsync(_connectionString, claim.OwnerUserId, claim.ConversationId, cancellationToken);
         if (bindings.Count == 0 || bindings.Any(item => item.AgentId != agentId))
             throw new InvalidOperationException("This conversation is no longer bound to an enabled, authenticated and available Cloak channel.");
+        if (toolName == CloakTools.MusicName)
+        {
+            // The bot plays in one voice channel per server; the binding names that server.
+            var voice = bindings.Where(item => item.Mode == "voice" && item.ScopeId is not null).ToArray();
+            if (voice.Length == 0)
+                throw new InvalidOperationException("Music needs this conversation's bound Cloak voice channel; nothing was changed.");
+            if (voice.Select(item => (item.AccountId, item.ScopeId)).Distinct().Count() > 1)
+                throw new InvalidOperationException("This conversation is bound to voice channels in several Cloak servers; music control cannot tell which one is meant.");
+            var requester = await ReadRequesterAsync(claim, cancellationToken);
+            var result = await transport.MusicAsync(voice[0].AccountId, voice[0].ScopeId!, arguments, requester, cancellationToken);
+            return new(result.GetRawText(), true);
+        }
         if (toolName == "cloak_user")
         {
             var matches = new List<object>();
@@ -332,6 +356,33 @@ internal sealed class CloakToolService(IConfiguration configuration, ICloakMedia
         // This short authority interval is the completion point; no locks are
         // held during recording or filesystem reads.
         await transaction.CommitAsync(token);
+    }
+
+    // Who asked, for the queue's "requested by": the speaker of the voice turn that started this run.
+    private async Task<string?> ReadRequesterAsync(RunWorker.RunClaim claim, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT COALESCE(e.native_user_display_name, e.native_user_name)
+            FROM runs r
+            JOIN channel_inbound_events e ON e.id=r.channel_origin_event_id AND e.owner_user_id=r.owner_user_id
+            WHERE r.id=@run AND r.owner_user_id=@owner
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("run", claim.Id);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        return await command.ExecuteScalarAsync(cancellationToken) is string name ? CleanRequester(name) : null;
+    }
+
+    // At most 64 UTF-16 units with no control characters, as the bridge admits it. The cut never
+    // splits a surrogate pair: the bridge rejects a malformed string, and with it the whole call.
+    internal static string? CleanRequester(string name)
+    {
+        var cleaned = new string(name.Select(character => char.IsControl(character) ? ' ' : character).ToArray()).Trim();
+        if (cleaned.Length > 64)
+            cleaned = cleaned[..(char.IsHighSurrogate(cleaned[63]) ? 63 : 64)].TrimEnd();
+        return cleaned.Length == 0 ? null : cleaned;
     }
 
     private async Task RequireExecutionAsync(RunWorker.RunClaim claim, Guid agent, Guid execution, string tool, CancellationToken token,

@@ -118,6 +118,100 @@ public sealed class CloakToolsTests
         Assert.NotNull(TextualToolCall.Detect("<tool_call>{\"name\":\"cloak_streams\",\"arguments\":{}}</tool_call>", bound));
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void MusicIsAdvertisedOnlyForABoundVoiceChannel(bool child)
+    {
+        var bound = HarnessToolCatalog.ForConversation(child, true, false);
+        var voice = HarnessToolCatalog.ForConversation(child, true, false, cloakVoice: true);
+        Assert.Same(HarnessToolCatalog.ForConversation(child, false, false),
+            HarnessToolCatalog.ForConversation(child, false, false, cloakVoice: true));
+        Assert.Equal(bound.Append(CloakTools.MusicDefinition), voice);
+        Assert.Contains(HarnessToolCatalog.KnownTools, tool => ReferenceEquals(tool, CloakTools.MusicDefinition));
+        const string call = """{"action":"pause"}""";
+        Assert.Null(RunWorker.AdmitToolCall(new("call", CloakTools.MusicName, call), "test", voice).Error);
+        Assert.NotNull(RunWorker.AdmitToolCall(new("call", CloakTools.MusicName, call), "test", bound).Error);
+        // The description says when to call it and how "stop" is meant.
+        var description = CloakTools.MusicDefinition.Description;
+        foreach (var phrase in new[] { "play some music", "stop the music", "a plain \"stop\" is pause", "when:", "change", "status",
+                     "find me something by", "call search", "Prefer actual music", "confident match" })
+            Assert.Contains(phrase, description);
+    }
+
+    [Theory]
+    [InlineData("""{"action":"play","query":"bohemian rhapsody"}""", "play", "bohemian rhapsody", null, null, null, null, null)]
+    [InlineData("""{"action":"play","url":"https://youtu.be/dQw4w9WgXcQ","when":"now"}""", "play", null, "https://youtu.be/dQw4w9WgXcQ", "now", null, null, null)]
+    [InlineData("""{"action":"playlist","query":"lofi hip hop","when":"next"}""", "playlist", "lofi hip hop", null, "next", null, null, null)]
+    [InlineData("""{"action":"volume","level":10}""", "volume", null, null, null, 10, null, null)]
+    [InlineData("""{"action":"volume","change":-2}""", "volume", null, null, null, null, -2, null)]
+    [InlineData("""{"action":"remove","number":3}""", "remove", null, null, null, null, null, 3)]
+    [InlineData("""{"action":"status"}""", "status", null, null, null, null, null, null)]
+    [InlineData("""{"action":"skip"}""", "skip", null, null, null, null, null, null)]
+    [InlineData("""{"action":"search","query":"chill jazz"}""", "search", "chill jazz", null, null, null, null, null)]
+    public void MusicArgumentsParseByAction(string json, string action, string? query, string? url, string? when,
+        int? level, int? change, int? number)
+    {
+        Assert.True(CloakTools.TryParseArguments(CloakTools.MusicName, json, out var arguments, out var error), error);
+        Assert.Equal((action, query, url, when, level, change, number),
+            (arguments!.MusicAction, arguments.Query, arguments.Url, arguments.When, arguments.Level, arguments.Change, arguments.Number));
+    }
+
+    [Theory]
+    [InlineData("""{}""")]
+    [InlineData("""{"action":"stop"}""")]
+    [InlineData("""{"action":"play"}""")]
+    [InlineData("""{"action":"play","query":"a","url":"https://youtu.be/dQw4w9WgXcQ"}""")]
+    [InlineData("""{"action":"play","query":""}""")]
+    [InlineData("""{"action":"play","query":"a","when":"later"}""")]
+    [InlineData("""{"action":"play","query":"a","level":3}""")]
+    [InlineData("""{"action":"pause","query":"a"}""")]
+    [InlineData("""{"action":"volume"}""")]
+    [InlineData("""{"action":"volume","level":5,"change":1}""")]
+    [InlineData("""{"action":"volume","level":11}""")]
+    [InlineData("""{"action":"volume","change":10}""")]
+    [InlineData("""{"action":"volume","level":"5"}""")]
+    [InlineData("""{"action":"remove"}""")]
+    [InlineData("""{"action":"remove","number":1}""")]
+    [InlineData("""{"action":"status","extra":true}""")]
+    [InlineData("""{"action":"search"}""")]
+    [InlineData("""{"action":"search","query":"a","kind":"album"}""")]
+    [InlineData("""{"action":"search","url":"https://youtu.be/dQw4w9WgXcQ"}""")]
+    [InlineData("""{"action":"play","query":"a","kind":"song"}""")]
+    public void MusicArgumentsRejectWhatTheActionDoesNotTake(string json) =>
+        Assert.False(CloakTools.TryParseArguments(CloakTools.MusicName, json, out _, out _));
+
+    [Fact]
+    public void MusicRequesterIsBoundedWithoutSplittingACharacter()
+    {
+        Assert.Null(CloakToolService.CleanRequester(" \t\u0000 "));
+        Assert.Equal("Ann  Lee", CloakToolService.CleanRequester(" Ann\n\u0000Lee "));
+        Assert.Equal(new string('a', 64), CloakToolService.CleanRequester(new string('a', 80)));
+        // A pair straddling the 64-unit cut is dropped whole, never left as a lone high surrogate.
+        var straddling = CloakToolService.CleanRequester(new string('a', 63) + "\U0001F3B5" + "tail")!;
+        Assert.Equal(new string('a', 63), straddling);
+        Assert.True(straddling.EnumerateRunes().All(rune => rune.Value != 0xFFFD));
+        Assert.Equal(new string('a', 62) + "\U0001F3B5", CloakToolService.CleanRequester(new string('a', 62) + "\U0001F3B5" + "tail"));
+    }
+
+    [Fact]
+    public void MusicSearchKindIsParsed()
+    {
+        Assert.True(CloakTools.TryParseArguments(CloakTools.MusicName, """{"action":"search","query":"lofi","kind":"playlist"}""",
+            out var arguments, out var error), error);
+        Assert.Equal(("search", "lofi", "playlist"), (arguments!.MusicAction, arguments.Query, arguments.Kind));
+    }
+
+    [Fact]
+    public async Task AServiceWithoutAScopeQueryIsBoundButNotVoice()
+    {
+        var service = new RecordingCloakTools { BoundConversation = Guid.NewGuid() };
+        ICloakToolService tools = service;
+        Assert.Equal(CloakToolScope.Bound, await tools.ReadScopeAsync(Guid.NewGuid(), service.BoundConversation!.Value,
+            TestContext.Current.CancellationToken));
+        Assert.Equal(CloakToolScope.None, await tools.ReadScopeAsync(Guid.NewGuid(), Guid.NewGuid(), TestContext.Current.CancellationToken));
+    }
+
     [Fact]
     public async Task BindingSnapshotUsesActualConversationAndRefreshesAtBoundary()
     {

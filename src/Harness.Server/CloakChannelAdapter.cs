@@ -1185,6 +1185,8 @@ internal sealed partial class CloakBridgeProcess(
         _pendingBotState = [];
     private readonly Dictionary<Guid, TaskCompletionSource<VoiceOperationResult>>
         _pendingVoice = [];
+    private readonly Dictionary<Guid, TaskCompletionSource<(bool Succeeded, JsonElement Result, string? Error)>>
+        _pendingMusic = [];
     private readonly Dictionary<Guid, TaskCompletionSource<CloakChannelResolutionResult>>
         _pendingChannelResolution = [];
     private readonly Dictionary<Guid, TaskCompletionSource<AttachmentOperationResult>>
@@ -1259,7 +1261,7 @@ internal sealed partial class CloakBridgeProcess(
         // Called under _gate. The corresponding Node queues are also bounded;
         // timeout of a caller is not an assertion that SDK work was canceled.
         if (_disposed || process.HasExited || _pending.Count + _pendingVoice.Count
-            + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingBotState.Count
+            + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingBotState.Count + _pendingMusic.Count
             + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
             throw new ChannelAuthenticationUnavailableException("Cloak unresolved-operation admission is closed or exhausted; this operation was not dispatched.");
     }
@@ -1280,7 +1282,7 @@ internal sealed partial class CloakBridgeProcess(
                 return new(ChannelSendOutcome.Retryable,
                     "The Cloak bridge stopped before dispatch.");
             if (_pending.Count >= MaxPendingSends || _pending.Count + _pendingVoice.Count
-                + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingBotState.Count
+                + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingBotState.Count + _pendingMusic.Count
                 + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
                 return new(ChannelSendOutcome.Retryable,
                     "Cloak has too many unresolved sends; this delivery was not dispatched.");
@@ -1821,6 +1823,51 @@ internal sealed partial class CloakBridgeProcess(
         }
     }
 
+    // One cloak_music action (voice-music.mjs via bridge handleMusicTool). The bridge answers once
+    // the action took effect; a search and a playlist read are bounded there (60 s and 2 minutes).
+    internal async Task<JsonElement> MusicAsync(string scopeId, CloakToolArguments arguments, string? requester,
+        CancellationToken cancellationToken)
+    {
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
+        if (string.IsNullOrWhiteSpace(scopeId) || arguments.MusicAction is null)
+            throw new ChannelProtocolException("Cloak music request is invalid.");
+        var completion = new TaskCompletionSource<(bool Succeeded, JsonElement Result, string? Error)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var operationId = Guid.NewGuid();
+        lock (_gate) { CheckPendingAdmission(); _pendingMusic.Add(operationId, completion); }
+        try
+        {
+            var command = new Dictionary<string, object?>
+            {
+                ["type"] = "music",
+                ["operationId"] = operationId,
+                ["scopeId"] = scopeId,
+                ["action"] = arguments.MusicAction,
+            };
+            if (arguments.Query is not null) command["query"] = arguments.Query;
+            if (arguments.Url is not null) command["url"] = arguments.Url;
+            if (arguments.When is not null) command["when"] = arguments.When;
+            if (arguments.Kind is not null) command["kind"] = arguments.Kind;
+            if (arguments.Level is not null) command["level"] = arguments.Level;
+            if (arguments.Change is not null) command["change"] = arguments.Change;
+            if (arguments.Number is not null) command["number"] = arguments.Number;
+            if (requester is not null) command["requester"] = requester;
+            await WriteAsync(command, cancellationToken);
+            var result = await completion.Task.WaitAsync(TimeSpan.FromMinutes(4), cancellationToken);
+            return result.Succeeded ? result.Result
+                : throw new InvalidOperationException(result.Error ?? "Cloak could not run the music action.");
+        }
+        catch (TimeoutException exception)
+        {
+            throw new ChannelProtocolException("Cloak did not report a music outcome before the timeout.", exception);
+        }
+        finally
+        {
+            lock (_gate) _pendingMusic.Remove(operationId);
+        }
+    }
+
     internal async Task<CloakChannelResolution> ResolveChannelAsync(
         ChannelNativeAddress address,
         CancellationToken cancellationToken)
@@ -2264,6 +2311,12 @@ internal sealed partial class CloakBridgeProcess(
                     lock (_gate) _pendingActivity.TryGetValue(activityId, out completion);
                     completion?.TrySetResult(activityResult);
                 }
+                else if (type == "music_result" && TryReadMusicResult(value, out var musicId, out var musicResult))
+                {
+                    TaskCompletionSource<(bool Succeeded, JsonElement Result, string? Error)>? completion;
+                    lock (_gate) _pendingMusic.TryGetValue(musicId, out completion);
+                    completion?.TrySetResult(musicResult);
+                }
                 else if (type == "bot_state_result"
                          && TryReadActivityResult(value, out var botStateId,
                              out var botStateResult, "operationId"))
@@ -2409,6 +2462,9 @@ internal sealed partial class CloakBridgeProcess(
                 foreach (var completion in _pendingBotState.Values)
                     completion.TrySetResult((false, true,
                         "The Cloak bridge stopped before updating the bot's activity state."));
+                foreach (var completion in _pendingMusic.Values)
+                    completion.TrySetResult((false, default,
+                        "The Cloak bridge stopped before the music action reported its outcome; it may or may not have taken effect."));
                 foreach (var completion in _pendingVoice.Values)
                     completion.TrySetResult(new(false, null,
                         "The Cloak bridge stopped before updating its voice session."));
@@ -2635,6 +2691,35 @@ internal sealed partial class CloakBridgeProcess(
                     && errorValue.ValueKind == JsonValueKind.String
             ? CloakBridgeLauncher.Bound(errorValue.GetString()!, 1_000) : null;
         result = (succeeded.GetBoolean(), retryable.GetBoolean(), error);
+        return true;
+    }
+
+    // A music_result: the bridge's result object (cloned; it becomes the agent's tool result, so
+    // bounded to 16 KiB) or its error.
+    internal static bool TryReadMusicResult(JsonElement value, out Guid operationId,
+        out (bool Succeeded, JsonElement Result, string? Error) result)
+    {
+        operationId = Guid.Empty;
+        result = default;
+        if (!value.TryGetProperty("operationId", out var id) || id.ValueKind != JsonValueKind.String
+            || !Guid.TryParse(id.GetString(), out operationId)
+            || !value.TryGetProperty("succeeded", out var succeeded)
+            || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+            return false;
+        if (succeeded.GetBoolean())
+        {
+            if (!value.TryGetProperty("result", out var body) || body.ValueKind != JsonValueKind.Object
+                || body.GetRawText().Length > 16 * 1024)
+            {
+                result = (false, default, "Cloak returned an invalid music result.");
+                return true;
+            }
+            result = (true, body.Clone(), null);
+            return true;
+        }
+        var error = value.TryGetProperty("error", out var errorValue) && errorValue.ValueKind == JsonValueKind.String
+            ? CloakBridgeLauncher.Bound(errorValue.GetString()!, 1_000) : null;
+        result = (false, default, error);
         return true;
     }
 

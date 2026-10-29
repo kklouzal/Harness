@@ -195,6 +195,16 @@ public sealed partial class ChannelTransportPostgreSqlTests
         internal int StreamReads;
         internal IReadOnlyList<CloakMediaStream> Streams = [];
         internal CloakMediaUserResult UserLookup = new([], []);
+        internal readonly List<(Guid AccountId, string ScopeId, CloakToolArguments Arguments, string? Requester)> MusicCalls = [];
+        internal Exception? MusicFailure;
+        public Task<JsonElement> MusicAsync(Guid accountId, string scopeId, CloakToolArguments arguments, string? requester,
+            CancellationToken cancellationToken)
+        {
+            MusicCalls.Add((accountId, scopeId, arguments, requester));
+            return MusicFailure is null
+                ? Task.FromResult(JsonSerializer.SerializeToElement(new { message = "Queued." }))
+                : Task.FromException<JsonElement>(MusicFailure);
+        }
         public Task<CloakMediaUserResult> LookupMediaUserAsync(Guid accountId, ChannelVoiceTarget target, string query, CancellationToken cancellationToken) =>
             Task.FromResult(UserLookup);
         public Task<IReadOnlyList<CloakMediaStream>> ReadMediaStreamsAsync(Guid accountId, ChannelVoiceTarget target, CancellationToken cancellationToken)

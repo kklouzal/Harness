@@ -108,6 +108,8 @@ import {
   validateActivityCommand,
   validateTypingCommand,
   validateVoiceCommand,
+  validateMusicToolCommand,
+  musicCandidates,
   validateVoicePlaybackTarget,
   voiceSessionEnvelope,
   voiceFollowTargetPresent,
@@ -5082,4 +5084,38 @@ test('a reply waits for dead air before it starts, and a room that never quiets 
   assert.throws(() => validateVoiceCommand({ type: 'voice_status', operationId: 's', awaitQuiet: true }))
   assert.throws(() => validateVoiceCommand({ type: 'voice_play', operationId: 'p', audioPath: '/a', scopeId: 's',
     conversationId: 'c', awaitQuiet: 'yes' }))
+})
+
+test('the agent music command is validated again at the bridge boundary', () => {
+  const base = { type: 'music', operationId: 'op', scopeId: 'server' }
+  for (const command of [
+    { ...base, action: 'play', query: 'bohemian rhapsody', when: 'next', requester: 'Kyle' },
+    { ...base, action: 'playlist', url: 'https://www.youtube.com/playlist?list=PL1' },
+    { ...base, action: 'volume', change: -2 },
+    { ...base, action: 'volume', level: 10 },
+    { ...base, action: 'remove', number: 4 },
+    { ...base, action: 'status' },
+    { ...base, action: 'search', query: 'chill jazz', kind: 'playlist' },
+  ]) assert.equal(validateMusicToolCommand(command), command)
+  for (const command of [
+    null, { ...base, action: 'stop' }, { ...base, action: 'play', when: 'soon' }, { ...base, operationId: '' , action: 'skip' },
+    { ...base, scopeId: null, action: 'skip' }, { ...base, action: 'volume', level: 11 }, { ...base, action: 'volume', change: 1.5 },
+    { ...base, action: 'remove', number: 1 }, { ...base, action: 'play', query: 'x'.repeat(201) },
+    { ...base, action: 'play', query: 'a', requester: 'x'.repeat(65) },
+    { ...base, action: 'search', query: 'a', kind: 'album' },
+  ]) assert.throws(() => validateMusicToolCommand(command), /Invalid Cloak music command/)
+})
+
+test('search candidates list YouTube Music songs with their artist, then playable YouTube videos', () => {
+  assert.deepEqual(musicCandidates(
+    [{ videoId: 'BSTsnWoslP4', title: 'Bohemian Rhapsody' }, { videoId: 'X5E-C93lhG0', title: null }],
+    [{ title: 'Bohemian Rhapsody', author: 'Queen - Topic' }, { title: 'Bohemian Rhapsody (Live)', author: null }],
+    [{ videoId: 'fJ9rUzIMcZQ', title: 'Queen – Bohemian Rhapsody', duration: 360, channel: 'Queen Official', views: 2 },
+      { videoId: 'livestream1', title: 'Live', duration: null, channel: 'Radio', views: 1 },
+      { videoId: 'toolongvid1', title: 'Ten hours', duration: 36_000, channel: null, views: null }]), [
+    { source: 'youtube_music_song', title: 'Bohemian Rhapsody', artist: 'Queen - Topic', url: 'https://www.youtube.com/watch?v=BSTsnWoslP4' },
+    { source: 'youtube_music_song', title: 'Bohemian Rhapsody (Live)', url: 'https://www.youtube.com/watch?v=X5E-C93lhG0' },
+    { source: 'youtube_video', title: 'Queen – Bohemian Rhapsody', channel: 'Queen Official', length: '6:00', views: 2,
+      url: 'https://www.youtube.com/watch?v=fJ9rUzIMcZQ' },
+  ])
 })

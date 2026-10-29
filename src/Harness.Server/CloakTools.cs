@@ -9,21 +9,39 @@ internal sealed record CloakToolArguments(
     int? DurationSeconds = null,
     string? AudioPublicationId = null,
     string? Query = null,
-    bool? IncludeAudio = null);
+    bool? IncludeAudio = null,
+    // cloak_music only (CloakTools.MusicDefinition).
+    string? MusicAction = null,
+    string? Url = null,
+    string? When = null,
+    int? Level = null,
+    int? Change = null,
+    int? Number = null,
+    string? Kind = null);
 
 internal interface ICloakToolService
 {
     Task<bool> IsBoundAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken);
+    // Which Cloak tools the conversation gets: cloak_music needs a bound server voice channel.
+    async Task<CloakToolScope> ReadScopeAsync(Guid ownerUserId, Guid conversationId, CancellationToken cancellationToken) =>
+        await IsBoundAsync(ownerUserId, conversationId, cancellationToken) ? CloakToolScope.Bound : CloakToolScope.None;
     Task<HarnessToolResult> ExecuteAsync(RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId,
         string workspace, string toolName, CloakToolArguments arguments,
         bool supportsImages, bool supportsVideos, bool supportsAudio, CancellationToken cancellationToken);
 }
+
+internal enum CloakToolScope { None, Bound, Voice }
 
 internal static class CloakTools
 {
     internal const string StreamsName = "cloak_streams";
     internal const string UserName = "cloak_user";
     internal const string CaptureName = "cloak_capture";
+    internal const string MusicName = "cloak_music";
+    internal const int MaxMusicQueryCharacters = 200;
+    internal const int MaxMusicUrlCharacters = 2048;
+    internal static readonly string[] MusicActions =
+        ["search", "play", "playlist", "pause", "resume", "skip", "clear", "shuffle", "volume", "remove", "status"];
     internal const int MaxIdentifierCharacters = 256;
     internal const int MaxDurationSeconds = 30;
     internal const int DefaultDurationSeconds = 5;
@@ -83,9 +101,73 @@ internal static class CloakTools
             additionalProperties = false
         }), RequiresStrictArguments: false);
 
-    internal static readonly IReadOnlyList<HarnessToolDefinition> Definitions = [StreamsDefinition, UserDefinition, CaptureDefinition];
+    // Advertised only in a conversation bound to a Cloak server voice channel; the bridge plays the
+    // music (src/Harness.CloakAdapter/voice-music.mjs, docs/channels.md "Voice music").
+    internal static readonly HarnessToolDefinition MusicDefinition = new(
+        MusicName,
+        "Control the music the Cloak bot plays in this voice channel from YouTube and YouTube Music: find, play or queue " +
+        "songs and playlists, pause, resume, skip, clear, shuffle, change the music volume, remove a queued track, or report " +
+        "what is playing. Call it whenever someone asks for any of this, however casually it is worded: \"play some music\", " +
+        "\"put on <song, artist or genre>\", \"find me something by <artist>\", \"search for <song>\", \"play <song> by <artist>\", " +
+        "\"add <song> to the queue\", \"play <song> next\", \"next song\", \"skip this\", \"pause the music\", \"stop the music\", " +
+        "\"unpause\", \"keep playing\", \"turn it up\", \"quieter\", \"shuffle\", \"clear the queue\", \"what song is this?\", " +
+        "\"what's next?\", \"remove number three\". Do not call it for questions about music in general that neither change nor " +
+        "ask about what is playing here.\n" +
+        "Finding something to play: when someone asks to find, search for or play a song, artist, album, genre or mood, call " +
+        "search with their words as query, choose the candidate that best matches what they asked for, then call play with " +
+        "that candidate's url (or playlist with a youtube_playlist candidate's url). Prefer actual music: youtube_music_song " +
+        "results, official artist channels and \"<artist> - Topic\" channels, the original over covers, remixes, lyric or " +
+        "reaction videos unless those were asked for. Take a non-music video only when it clearly matches the request better " +
+        "(a podcast, a speech, a sound effect, ambience). For a genre or mood (\"some jazz\", \"music to study to\"), a long mix " +
+        "video or search with kind \"playlist\" suits better than one song. If no candidate is a confident match, say what you " +
+        "found and ask, or search again with better words. Skip search only when the request already is a link.\n" +
+        "Actions:\n" +
+        "- search: query (required) and kind: \"song\" (default; YouTube Music songs and YouTube videos) or \"playlist\". " +
+        "Returns candidates (source, title, artist or channel, length, views, url) and queues nothing.\n" +
+        "- play: queue one song by url (a search candidate's, or a YouTube or YouTube Music link someone gave). query instead " +
+        "plays the first YouTube result unseen; use it only for an exact song and artist when speed matters. when: \"last\" " +
+        "(default: the end of the queue, which starts at once if nothing is playing), \"next\" (right after the current song), " +
+        "or \"now\" (replaces the current song at once: \"play X now\", \"switch to X\", \"play X instead\").\n" +
+        "- playlist: queue a whole playlist by url (a youtube_playlist candidate's or a playlist link), or by query (the first " +
+        "YouTube playlist found). Takes when.\n" +
+        "- pause: keeps the place. Use it for \"stop the music\", \"stop\", \"hold on\", \"quiet for a second\".\n" +
+        "- resume: \"resume\", \"unpause\", \"continue\", \"keep playing\".\n" +
+        "- skip: the next track.\n" +
+        "- clear: stops playing and empties the queue. Only when someone explicitly asks to clear or empty the queue, or to stop " +
+        "and get rid of everything; a plain \"stop\" is pause.\n" +
+        "- shuffle: shuffles the upcoming tracks.\n" +
+        "- volume: the music volume from 1 to 10 (10 is the song's own level; your voice is not affected). Pass level for an " +
+        "absolute value (\"volume five\", \"all the way up\" is 10), or change for a relative one: +1 or +2 for \"a bit louder\" " +
+        "or \"turn it up\", -1 or -2 for \"a bit quieter\" or \"turn it down\", more for \"a lot\".\n" +
+        "- remove: takes track number (2 or more, as numbered by status) out of the queue; call status first when the number " +
+        "is not known.\n" +
+        "- status: what is playing, its position and state, the volume, the numbered upcoming tracks and recent tracks that " +
+        "could not play.\n" +
+        "Music plays only in the voice channel the bot is in. Results have a message saying what happened; play and the other " +
+        "actions also return the music's state. Answer in one short sentence (the music dims while you speak), naming the song " +
+        "you chose; do not read links aloud, and mention track numbers only when asked.",
+        JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            properties = new
+            {
+                action = new { type = "string", @enum = MusicActions },
+                query = new { type = "string", minLength = 1, maxLength = MaxMusicQueryCharacters, description = "search: what to look for. play/playlist: search and take the first result, instead of url." },
+                kind = new { type = "string", @enum = new[] { "song", "playlist" }, description = "search: song (default) or playlist." },
+                url = new { type = "string", minLength = 1, maxLength = MaxMusicUrlCharacters, description = "play/playlist: a search candidate's url or a YouTube or YouTube Music link." },
+                when = new { type = "string", @enum = new[] { "last", "next", "now" }, description = "play/playlist: where it goes in the queue; default last." },
+                level = new { type = "integer", minimum = 1, maximum = 10, description = "volume: the new level." },
+                change = new { type = "integer", minimum = -9, maximum = 9, description = "volume: steps up (positive) or down (negative) from the current level." },
+                number = new { type = "integer", minimum = 2, maximum = 10000, description = "remove: the track's number from status." }
+            },
+            required = new[] { "action" },
+            additionalProperties = false
+        }), RequiresStrictArguments: false);
 
-    internal static bool IsKnown(string name) => name is StreamsName or UserName or CaptureName;
+    internal static readonly IReadOnlyList<HarnessToolDefinition> Definitions = [StreamsDefinition, UserDefinition, CaptureDefinition];
+    internal static readonly IReadOnlyList<HarnessToolDefinition> VoiceDefinitions = [MusicDefinition];
+
+    internal static bool IsKnown(string name) => name is StreamsName or UserName or CaptureName or MusicName;
 
     internal static bool TryParseArguments(string name, string json, out CloakToolArguments? arguments, out string? error)
     {
@@ -95,6 +177,7 @@ internal static class CloakTools
             error = "Unknown Cloak tool.";
             return false;
         }
+        if (name == MusicName) return TryParseMusicArguments(json, out arguments, out error);
         if (!AttachmentToolJson.TryParseObject(json, name,
                 name == StreamsName ? [] : name == UserName ? ["query", "binding_id"]
                     : ["binding_id", "user_id", "publication_id", "mode", "duration_seconds", "audio_publication_id", "include_audio"],
@@ -175,6 +258,102 @@ internal static class CloakTools
             return true;
         }
     }
+
+    // Which fields each action takes: play/playlist exactly one of query or url (and optional when),
+    // volume exactly one of level or change, remove a number, the rest nothing.
+    private static bool TryParseMusicArguments(string json, out CloakToolArguments? arguments, out string? error)
+    {
+        arguments = null;
+        if (!AttachmentToolJson.TryParseObject(json, MusicName,
+                ["action", "query", "kind", "url", "when", "level", "change", "number"], out var document, out error)) return false;
+        using (document)
+        {
+            var root = document.RootElement;
+            if (!AttachmentToolJson.TryRequiredString(root, MusicName, "action", 16, false, out var action, out error)) return false;
+            if (!MusicActions.Contains(action))
+            {
+                error = $"cloak_music action must be one of {string.Join(", ", MusicActions)}.";
+                return false;
+            }
+            string[] allowed = action switch
+            {
+                "search" => ["action", "query", "kind"],
+                "play" or "playlist" => ["action", "query", "url", "when"],
+                "volume" => ["action", "level", "change"],
+                "remove" => ["action", "number"],
+                _ => ["action"]
+            };
+            foreach (var property in root.EnumerateObject())
+                if (!allowed.Contains(property.Name))
+                {
+                    error = $"cloak_music {action} does not take {property.Name}.";
+                    return false;
+                }
+            string? query = null, url = null, when = null, kind = null;
+            if (root.TryGetProperty("query", out _)
+                && !AttachmentToolJson.TryRequiredString(root, MusicName, "query", MaxMusicQueryCharacters, true, out query, out error)) return false;
+            if (root.TryGetProperty("url", out _)
+                && !AttachmentToolJson.TryRequiredString(root, MusicName, "url", MaxMusicUrlCharacters, false, out url, out error)) return false;
+            if (root.TryGetProperty("kind", out _))
+            {
+                if (!AttachmentToolJson.TryRequiredString(root, MusicName, "kind", 8, false, out kind, out error)) return false;
+                if (kind is not ("song" or "playlist"))
+                {
+                    error = "cloak_music kind must be song or playlist.";
+                    return false;
+                }
+            }
+            if (action == "search" && query is null)
+            {
+                error = "cloak_music search needs query.";
+                return false;
+            }
+            if (root.TryGetProperty("when", out _))
+            {
+                if (!AttachmentToolJson.TryRequiredString(root, MusicName, "when", 4, false, out when, out error)) return false;
+                if (when is not ("last" or "next" or "now"))
+                {
+                    error = "cloak_music when must be last, next or now.";
+                    return false;
+                }
+            }
+            if (action is "play" or "playlist" && (query is null) == (url is null))
+            {
+                error = $"cloak_music {action} needs exactly one of query (what to search for) or url.";
+                return false;
+            }
+            if (!TryOptionalInteger(root, "level", 1, 10, out var level, out error)
+                || !TryOptionalInteger(root, "change", -9, 9, out var change, out error)
+                || !TryOptionalInteger(root, "number", 2, 10_000, out var number, out error)) return false;
+            if (action == "volume" && (level is null) == (change is null))
+            {
+                error = "cloak_music volume needs exactly one of level (1-10) or change (-9 to 9).";
+                return false;
+            }
+            if (action == "remove" && number is null)
+            {
+                error = "cloak_music remove needs number (2 or more, from status).";
+                return false;
+            }
+            arguments = new(Query: query, MusicAction: action, Url: url, When: when, Level: level, Change: change, Number: number,
+                Kind: kind);
+            return true;
+        }
+    }
+
+    private static bool TryOptionalInteger(JsonElement root, string name, int minimum, int maximum, out int? value, out string? error)
+    {
+        value = null;
+        error = null;
+        if (!root.TryGetProperty(name, out var element)) return true;
+        if (element.ValueKind != JsonValueKind.Number || !element.TryGetInt32(out var parsed) || parsed < minimum || parsed > maximum)
+        {
+            error = $"cloak_music {name} must be an integer from {minimum} to {maximum}.";
+            return false;
+        }
+        value = parsed;
+        return true;
+    }
 }
 
 // A boundary snapshot of the actual conversation's binding. Children use their
@@ -193,9 +372,10 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
 
     internal async Task<bool> RefreshAsync(CancellationToken cancellationToken)
     {
-        var bound = cloak is not null && await cloak.IsBoundAsync(ownerUserId, conversationId, cancellationToken);
+        var scope = cloak is null ? CloakToolScope.None : await cloak.ReadScopeAsync(ownerUserId, conversationId, cancellationToken);
         var language = languagePacksInstalled is not null && await languagePacksInstalled(cancellationToken);
-        var next = WithMcp(HarnessToolCatalog.ForConversation(isSubagent, bound, Coding, language), mcp);
+        var next = WithMcp(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None, Coding, language,
+            scope == CloakToolScope.Voice), mcp);
         var changed = !HarnessToolCatalog.StructurallyEqual(Tools, next);
         if (changed) Tools = next;
         return changed;
@@ -217,10 +397,11 @@ internal sealed class ConversationToolCatalog(bool isSubagent, ICloakToolService
             await connection.OpenAsync(cancellationToken);
             mcp = await McpRunCatalog.LoadAsync(connection, null, ownerUserId, conversationId, runId, cancellationToken);
         }
-        return WithMcp(HarnessToolCatalog.ForConversation(isSubagent,
-            (await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken)).Count > 0,
+        var scope = CloakToolService.Scope(
+            await CloakToolService.ReadBindingsAsync(connectionString, ownerUserId, conversationId, cancellationToken));
+        return WithMcp(HarnessToolCatalog.ForConversation(isSubagent, scope != CloakToolScope.None,
             await CodingStore.IsCodingConversationAsync(connectionString, conversationId, cancellationToken),
-            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken)), mcp);
+            await LanguagePackStore.AnyInstalledAsync(connectionString, cancellationToken), scope == CloakToolScope.Voice), mcp);
     }
 }
 

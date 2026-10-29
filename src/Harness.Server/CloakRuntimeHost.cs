@@ -842,6 +842,14 @@ internal sealed class CloakRuntimeHost(
         return await process.ReadMediaStreamsAsync(target, cancellationToken);
     }
 
+    public async Task<JsonElement> MusicAsync(
+        Guid accountId, string scopeId, CloakToolArguments arguments, string? requester, CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken)
+            ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
+        return await process.MusicAsync(scopeId, arguments, requester, cancellationToken);
+    }
+
     public async Task<CloakCaptureResult> CaptureMediaAsync(
         Guid accountId, ChannelVoiceTarget target, CloakToolArguments arguments, CancellationToken cancellationToken)
     {

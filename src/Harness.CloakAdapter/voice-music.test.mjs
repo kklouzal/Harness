@@ -8,7 +8,7 @@ import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import {
   MUSIC_MAX_BYTES, MUSIC_MAX_SECONDS, MUSIC_QUEUE_MAX, MUSIC_VOLUME_DEFAULT,
-  createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createVoiceMix, createYtDlpDownloader,
+  createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createVoiceMix, createYtDlpDownloader, createYtDlpSearch, firstPlayable,
   formatMusicTime, formatNowPlaying, formatQueue,
   createYtDlpPlaylistReader, downloadFailureText, musicGain, parseMusicCommand, prepareMusicDirectory, youtubeLink,
 } from './voice-music.mjs'
@@ -946,21 +946,24 @@ test('pausing during a mixed reply lets the reply finish, then the track waits a
   await music.close()
 })
 
-test('one playlist is read at a time, and a refused read leaves the other server its queue', async () => {
+test('lookups are bounded at two, and a refused one leaves the other server its queue', async () => {
   const h = playlistHarness({ PL1: () => ({ title: 't', tracks: ids(2), total: 2 }) })
   h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'aaaaaaaaaaa' }], reply() {} })
-  const reading = h.music.enqueuePlaylist({ serverId: 's1', playlistId: 'PL1', reply() {} })
-  await until(() => h.lookups.length === 1, 'lookup')
-  await assert.rejects(h.music.enqueuePlaylist({ serverId: 's2', playlistId: 'PL1', reply() {} }), /still being read/)
-  assert.equal(h.lookups.length, 1)
-  assert.equal(h.lookups[0].signal.aborted, false)
+  const first = h.music.enqueuePlaylist({ serverId: 's1', playlistId: 'PL1', reply() {} })
+  const second = h.music.enqueuePlaylist({ serverId: 's1', playlistId: 'PL1', reply() {} })
+  await until(() => h.lookups.length === 2, 'lookups')
+  await assert.rejects(h.music.enqueuePlaylist({ serverId: 's2', playlistId: 'PL1', reply() {} }), /still running/)
+  assert.equal(h.lookups.length, 2)
+  assert.ok(h.lookups.every(lookup => !lookup.signal.aborted))
   h.lookups[0].resolve()
-  assert.deepEqual(await reading, { place: 1, added: 2, title: 't', total: 2 })
-  // The slot is free again once the read has settled.
-  const next = h.music.enqueuePlaylist({ serverId: 's1', playlistId: 'PL1', reply() {} })
-  await until(() => h.lookups.length === 2, 'second lookup')
+  assert.deepEqual(await first, { place: 1, added: 2, title: 't', total: 2 })
+  // A slot is free again once a lookup has settled.
+  const third = h.music.enqueuePlaylist({ serverId: 's1', playlistId: 'PL1', reply() {} })
+  await until(() => h.lookups.length === 3, 'third lookup')
   h.lookups[1].resolve()
-  assert.equal((await next).added, 2)
+  h.lookups[2].resolve()
+  assert.equal((await second).added, 2)
+  assert.equal((await third).added, 2)
   await h.music.close()
 })
 
@@ -1028,16 +1031,18 @@ test('oEmbed names a track by its video id, bounded and failing quietly', async 
       return new Response(new ReadableStream({ pull(controller) { pulled++; controller.enqueue(new Uint8Array(16_384).fill(120)) },
         cancel() { oversized = pulled } }))
     }
-    return new Response(JSON.stringify({ title: ' Song\ttitle ' }))
+    if (url.includes('eeeeeeeeeee')) return new Response(JSON.stringify({ author_name: 'untitled' }))
+    return new Response(JSON.stringify({ title: ' Song\ttitle ', author_name: 'Queen - Topic' }))
   } })
   const signal = new AbortController().signal
-  assert.equal(await describe('aaaaaaaaaaa', signal), 'Song title')
+  assert.deepEqual(await describe('aaaaaaaaaaa', signal), { title: 'Song title', author: 'Queen - Topic' })
+  assert.equal(await describe('eeeeeeeeeee', signal), null)
   assert.equal(requests[0].url, `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent('https://www.youtube.com/watch?v=aaaaaaaaaaa')}`)
   assert.equal(requests[0].options.redirect, 'error')
   assert.ok(requests[0].options.signal instanceof AbortSignal)
   for (const id of ['bbbbbbbbbbb', 'ccccccccccc', 'ddddddddddd']) assert.equal(await describe(id, signal), null, id)
   assert.equal(await describe('bad;id', signal), null)
-  assert.equal(requests.length, 4)
+  assert.equal(requests.length, 5)
   assert.ok(oversized !== null && oversized <= 6, String(oversized))
 })
 
@@ -1053,7 +1058,7 @@ test('a /play track is named before its turn, and /nowplaying reads the playing 
       return { resource: { pcm: (async function* () {})(), close() {} }, ended: () => decoder.ended,
         positionSeconds: () => offset + 31, settled: async () => {} }
     },
-    describe: async (videoId) => { named.push(videoId); return videoId === 'bbbbbbbbbbb' ? 'Named B' : null },
+    describe: async (videoId) => { named.push(videoId); return videoId === 'bbbbbbbbbbb' ? { title: 'Named B', author: 'B' } : null },
     volume: () => 10, removeFile: () => {}, resumeGraceMs: 0, pollMs: 5,
   })
   assert.equal(h.music.nowPlaying('s1'), null)
@@ -1123,5 +1128,82 @@ test('a playlist of unplayable tracks posts its first few notices, and an emptie
   h.enqueue('bbbbbbbbbbb')
   h.downloads.get('bbbbbbbbbbb').finish('B')
   await until(() => h.player.active, 'plays without resume')
+  await h.music.close()
+})
+
+test('searches list YouTube videos, YouTube Music songs and playlists from their own pages', async () => {
+  let invocation
+  const reply = (lines) => createYtDlpSearch({ executable: '/opt/yt-dlp', jsRuntime: '/node', spawnChild(executable, args) {
+    invocation = { executable, args }
+    const child = fakeChild()
+    queueMicrotask(() => { child.stdout.write(lines.map(line => `${JSON.stringify(line)}\n`).join('')); child.finish(0) })
+    return child
+  } })
+  const videos = reply([
+    { id: 'livestream1', title: 'Live now', duration: null, channel: 'Radio', view_count: 10, ie_key: 'Youtube' },
+    { id: 'fJ9rUzIMcZQ', title: 'Queen – Bohemian Rhapsody', duration: 360, channel: 'Queen Official', view_count: 1_900_000_000, ie_key: 'Youtube' },
+    { id: 'PLnotavideo', title: 'a playlist', ie_key: 'YoutubeTab' },
+  ])
+  assert.deepEqual(await videos(' bohemian\nrhapsody ', 'video'), [
+    { videoId: 'livestream1', title: 'Live now', duration: null, channel: 'Radio', views: 10 },
+    { videoId: 'fJ9rUzIMcZQ', title: 'Queen – Bohemian Rhapsody', duration: 360, channel: 'Queen Official', views: 1_900_000_000 },
+  ])
+  assert.deepEqual(invocation.args.slice(-2), ['--', 'ytsearch5:bohemian rhapsody'])
+  assert.ok(invocation.args.includes('--flat-playlist'))
+  assert.deepEqual(firstPlayable(await videos('x', 'video')), { videoId: 'fJ9rUzIMcZQ', title: 'Queen – Bohemian Rhapsody',
+    duration: 360, channel: 'Queen Official', views: 1_900_000_000 })
+  const songs = reply([{ id: 'BSTsnWoslP4', title: 'Bohemian Rhapsody', ie_key: 'Youtube' }])
+  assert.deepEqual(await songs('bohemian rhapsody', 'music'), [{ videoId: 'BSTsnWoslP4', title: 'Bohemian Rhapsody' }])
+  assert.equal(invocation.args.at(-1), 'https://music.youtube.com/search?q=bohemian%20rhapsody#songs')
+  const playlists = reply([
+    { id: 'aaaaaaaaaaa', title: 'a video', duration: 10, ie_key: 'Youtube' },
+    { id: 'PLXIclLvfETS3AgCnZg4N6QqHu', title: 'Lofi Hip Hop', ie_key: 'YoutubeTab' },
+  ])
+  assert.deepEqual(await playlists('lofi hip hop', 'playlist'), [{ playlistId: 'PLXIclLvfETS3AgCnZg4N6QqHu', title: 'Lofi Hip Hop' }])
+  assert.equal(invocation.args.at(-1), 'https://www.youtube.com/results?search_query=lofi%20hip%20hop&sp=EgIQAw%3D%3D')
+  assert.deepEqual(await reply([{ id: 'x', title: 'nothing usable' }])('anything', 'video'), [])
+  assert.equal(firstPlayable([{ videoId: 'a', duration: null }, { videoId: 'b', duration: 36_000 }]), null)
+  await assert.rejects(videos('  ', 'video'), /empty/)
+  await assert.rejects(videos('x', 'channel'), /Invalid search source/)
+})
+
+test('play now replaces the current track and play next goes ahead of the upcoming ones', async () => {
+  const h = harness()
+  h.enqueue('aaaaaaaaaaa')
+  h.enqueue('bbbbbbbbbbb')
+  h.downloads.get('aaaaaaaaaaa').finish('A')
+  await until(() => h.player.active && h.downloads.has('bbbbbbbbbbb'), 'playing, next prefetched')
+  const nextDownload = h.downloads.get('bbbbbbbbbbb')
+  assert.deepEqual(h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'ccccccccccc', title: 'C' }], reply() {}, when: 'next' }),
+    { place: 1, added: 1 })
+  assert.deepEqual(h.music.upcoming('s1').map(track => track.url.slice(-11)), ['ccccccccccc', 'bbbbbbbbbbb'])
+  // The track that lost the front place gave up its download.
+  assert.equal(nextDownload.signal.aborted, true)
+  assert.deepEqual(h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'ddddddddddd', title: 'D' }], reply() {}, when: 'now' }),
+    { place: 0, added: 1 })
+  await until(() => h.removed.includes('/m/aaaaaaaaaaa.webm'), 'current dropped')
+  await until(() => h.downloads.has('ddddddddddd'), 'now track downloading')
+  h.downloads.get('ddddddddddd').finish('D')
+  await until(() => h.music.nowPlaying('s1')?.title === 'D' && h.player.active, 'now track playing')
+  assert.deepEqual(h.music.upcoming('s1').map(track => track.url.slice(-11)), ['ccccccccccc', 'bbbbbbbbbbb'])
+  assert.throws(() => h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'eeeeeeeeeee' }], reply() {}, when: 'soon' }), /Invalid queue position/)
+  await h.music.close()
+})
+
+test('recent failures remember the last few tracks that could not play, and a clear forgets them', async () => {
+  const h = harness()
+  for (let index = 0; index < 7; index++) h.enqueue(`f${String(index).padStart(10, '0')}`)
+  for (let index = 0; index < 7; index++) {
+    const id = `f${String(index).padStart(10, '0')}`
+    await until(() => h.downloads.has(id), `download ${index}`)
+    h.downloads.get(id).reject(new Error(`gone ${index}`))
+  }
+  await until(() => h.music.recentFailures('s1').length === 5 && h.music.recentFailures('s1')[0].reason === 'gone 6', 'failures')
+  assert.deepEqual(h.music.recentFailures('s1').map(failure => failure.reason), ['gone 6', 'gone 5', 'gone 4', 'gone 3', 'gone 2'])
+  assert.deepEqual(h.music.recentFailures('other'), [])
+  h.enqueue('aaaaaaaaaaa')
+  h.music.clear('s1')
+  h.enqueue('bbbbbbbbbbb')
+  assert.deepEqual(h.music.recentFailures('s1'), [])
   await h.music.close()
 })

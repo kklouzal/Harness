@@ -12,7 +12,7 @@ import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
 import { createThreadRecoveryRuntime } from './thread-recovery.mjs'
 import { VisibleNameCache, cleanName, createNamedLane, createVisibleNameResolver, visibleName } from './visible-names.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
-import { MUSIC_QUEUE_MAX, createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createYtDlpDownloader, createYtDlpPlaylistReader, formatNowPlaying, formatQueue, musicWatchUrl, parseMusicCommand, prepareMusicDirectory } from './voice-music.mjs'
+import { MUSIC_QUEUE_MAX, createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createYtDlpDownloader, createYtDlpPlaylistReader, createYtDlpSearch, firstPlayable, formatMusicTime, formatNowPlaying, formatQueue, musicPlaylistUrl, musicWatchUrl, youtubeLink, parseMusicCommand, prepareMusicDirectory } from './voice-music.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
   ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakRestError,
@@ -127,6 +127,9 @@ let voiceMedia = null
 // Music in the bot's voice channel (voice-music.mjs); runtime mode only.
 let voiceMusic = null
 let musicVolumes = null
+let musicPlaylists = null
+let musicSearch = null
+let musicDescribe = null
 const handledMusicMessages = new Set()
 // The SDK membership (VoiceConnection object) the current media was attached for.
 let voiceMediaConnection = null
@@ -5502,17 +5505,15 @@ async function handleMusicCommand(msg, command) {
       const connection = client?.voiceConnection()
       if (!connection || normalizedCloakId(connection.serverId) !== serverId)
         return await reply("I'm not in a voice channel in this server.")
-      // /play queues the link's own song, or the first song of a playlist link without one.
-      if (!whole && command.videoId !== null) {
-        const { place } = music.enqueue({ serverId, tracks: [{ videoId: command.videoId }], requester, reply })
-        if (place > 0 || music.paused(serverId))
-          await reply(`Queued as #${place + 1}: ${musicWatchUrl(command.videoId)}${pausedNote(music, serverId)}`)
-        return
-      }
-      const result = await music.enqueuePlaylist({ serverId, playlistId: command.playlistId,
-        limit: whole ? undefined : 1, requester, reply })
+      const result = await queueMusic(music, { serverId, videoId: command.videoId, playlistId: command.playlistId,
+        whole, requester, reply })
       if (result === null)
         return await reply('The playlist was not queued: the queue was cleared or replaced while I read it.')
+      if (!whole && result.videoId !== null) {
+        if (result.place > 0 || music.paused(serverId))
+          await reply(`Queued as #${result.place + 1}: ${musicWatchUrl(result.videoId)}${pausedNote(music, serverId)}`)
+        return
+      }
       const name = result.title ? `"${result.title}"` : 'the playlist'
       if (!whole) {
         if (result.place > 0 || music.paused(serverId))
@@ -5567,6 +5568,181 @@ async function handleMusicCommand(msg, command) {
   }
 }
 
+// Queues one song (a video, else a playlist's first song) or, with whole, a playlist; with a query
+// instead of ids, the first matching song or playlist from a YouTube search. Resolves
+// { videoId, place, added, title, total } (videoId null for a playlist), { added: 0 } when a
+// search finds nothing, or null when the queue was cleared or replaced during a lookup.
+async function queueMusic(music, { serverId, videoId = null, playlistId = null, query = null, whole = false,
+  when = 'last', requester, reply }) {
+  if (query !== null) {
+    const search = musicSearch
+    if (!search) throw new Error('Music search is unavailable.')
+    if (!whole) {
+      let found = null
+      const result = await music.enqueueLookup({ serverId, requester, reply, when, lookup: async (room, signal) => {
+        found = firstPlayable(await search(query, 'video', signal))
+        return { title: null, tracks: found ? [{ videoId: found.videoId, title: found.title, duration: found.duration }] : [], total: null }
+      } })
+      return result && { ...result, videoId: found?.videoId ?? null, title: found?.title ?? null }
+    }
+    const result = await music.enqueueLookup({ serverId, requester, reply, when, lookup: async (room, signal) => {
+      const [found] = await search(query, 'playlist', signal)
+      if (!found) return { title: null, tracks: [], total: null }
+      const listed = await musicPlaylists(found.playlistId, room, signal)
+      return { ...listed, title: listed.title ?? found.title }
+    } })
+    return result && { ...result, videoId: null }
+  }
+  if (!whole && videoId !== null) {
+    const { place, added } = music.enqueue({ serverId, tracks: [{ videoId }], requester, reply, when })
+    return { videoId, place, added, title: null, total: null }
+  }
+  const result = await music.enqueuePlaylist({ serverId, playlistId, limit: whole ? undefined : 1, requester, reply, when })
+  return result && { ...result, videoId: null }
+}
+
+const MUSIC_TOOL_ACTIONS = new Set(['search', 'play', 'playlist', 'pause', 'resume', 'skip', 'clear', 'shuffle', 'volume', 'remove', 'status'])
+
+// The agent's cloak_music tool (Core's CloakToolService validates and authorizes it first). The
+// result is data for the agent: what happened in a sentence, and the music's state afterwards.
+export function validateMusicToolCommand(command) {
+  const optionalString = (name, maximum) => command[name] == null || validString(command[name], maximum)
+  const optionalInteger = (name, minimum, maximum) => command[name] == null
+    || Number.isSafeInteger(command[name]) && command[name] >= minimum && command[name] <= maximum
+  if (!command || typeof command !== 'object' || !validString(command.operationId, 100)
+      || !validString(command.scopeId) || !MUSIC_TOOL_ACTIONS.has(command.action)
+      || !optionalString('query', 200) || !optionalString('url', 2_048) || !optionalString('requester', 64)
+      || command.when != null && !['now', 'next', 'last'].includes(command.when)
+      || command.kind != null && !['song', 'playlist'].includes(command.kind)
+      || !optionalInteger('level', 1, 10) || !optionalInteger('change', -9, 9) || !optionalInteger('number', 2, 10_000))
+    throw new Error('Invalid Cloak music command.')
+  return command
+}
+
+function musicState(music, volumes, serverId, detailed) {
+  const now = music.nowPlaying(serverId)
+  const upcoming = music.upcoming(serverId)
+  const describe = (track, number) => ({ number, title: track.title ?? track.url,
+    ...(track.duration ? { length: formatMusicTime(track.duration) } : {}),
+    ...(track.requester ? { requested_by: track.requester } : {}) })
+  return {
+    now_playing: now === null ? null : { ...describe(now, 1), state: now.state, position: formatMusicTime(now.elapsed) },
+    volume: volumes.get(serverId),
+    upcoming_count: upcoming.length,
+    ...(detailed ? {
+      upcoming: upcoming.slice(0, 20).map((track, index) => describe(track, index + 2)),
+      recent_failures: music.recentFailures(serverId).map(failure => ({ title: failure.title ?? failure.url, reason: failure.reason })),
+    } : {}),
+  }
+}
+
+// One search at a time (it runs two yt-dlp lookups in parallel); shutdown abandons it.
+let musicSearching = false
+let musicSearchController = new AbortController()
+
+// Candidates for the agent to choose from: for songs, YouTube Music's songs (named with their
+// channel, often "<artist> - Topic") and YouTube's videos (channel, length, views); for playlists,
+// YouTube's playlists. Each carries the url to pass to play or playlist.
+async function searchMusicCandidates(query, kind) {
+  const search = musicSearch
+  if (!search) throw new Error('Music search is unavailable.')
+  if (musicSearching) throw new Error('Another music search is still running; try again in a moment.')
+  musicSearching = true
+  const signal = AbortSignal.any([musicSearchController.signal, AbortSignal.timeout(90_000)])
+  try {
+    if (kind === 'playlist')
+      return (await search(query, 'playlist', signal)).map(found => ({ source: 'youtube_playlist',
+        title: found.title, url: musicPlaylistUrl(found.playlistId) }))
+    const [songs, videos] = await Promise.allSettled([search(query, 'music', signal), search(query, 'video', signal)])
+    if (songs.status === 'rejected' && videos.status === 'rejected') throw videos.reason
+    const describe = musicDescribe
+    const named = songs.status === 'fulfilled'
+      ? await Promise.all(songs.value.map(song => describe ? describe(song.videoId, signal).catch(() => null) : null)) : []
+    return musicCandidates(songs.status === 'fulfilled' ? songs.value : [], named,
+      videos.status === 'fulfilled' ? videos.value : [])
+  } finally { musicSearching = false }
+}
+
+// YouTube Music songs first (named[i] is song i's oEmbed { title, author } or null), then the
+// YouTube videos that can play (a live stream or one over the length limit could not).
+export function musicCandidates(songs, named, videos) {
+  return [
+    ...songs.map((song, index) => ({ source: 'youtube_music_song', title: song.title ?? named[index]?.title ?? null,
+      ...(named[index]?.author ? { artist: named[index].author } : {}), url: musicWatchUrl(song.videoId) })),
+    ...videos.filter(video => firstPlayable([video]) !== null).map(video => ({ source: 'youtube_video', title: video.title,
+      ...(video.channel ? { channel: video.channel } : {}), length: formatMusicTime(video.duration),
+      ...(video.views !== null ? { views: video.views } : {}), url: musicWatchUrl(video.videoId) })),
+  ]
+}
+
+async function handleMusicTool(command) {
+  validateMusicToolCommand(command)
+  const music = voiceMusic, volumes = musicVolumes
+  if (!music || !volumes) throw new Error('Music is unavailable while the Cloak bridge starts or stops.')
+  const serverId = normalizedCloakId(command.scopeId)
+  const requester = command.requester ?? null
+  const action = command.action
+  // Tracks the agent queues have no message to answer: the agent speaks the outcome itself, and
+  // a later failure is reported in status (recent_failures).
+  const reply = () => {}
+  let message
+  if (action === 'search') {
+    if (command.query == null) throw new Error('search needs a query.')
+    const kind = command.kind ?? 'song'
+    const candidates = await searchMusicCandidates(command.query, kind)
+    return { message: candidates.length === 0 ? `Nothing playable was found for "${command.query}".`
+      : `${candidates.length} candidate${candidates.length === 1 ? '' : 's'} for "${command.query}". Pick the one that best matches the request and call ${kind === 'playlist' ? 'playlist' : 'play'} with its url; if none is a confident match, say what you found or ask.`,
+      candidates }
+  }
+  if (action === 'play' || action === 'playlist') {
+    const whole = action === 'playlist'
+    const connection = client?.voiceConnection()
+    if (!connection || normalizedCloakId(connection.serverId) !== serverId)
+      throw new Error("The bot is not in a voice channel in this server, so nothing was queued.")
+    let videoId = null, playlistId = null, query = null
+    if (command.url != null) {
+      const link = youtubeLink(command.url)
+      if (!link || (whole ? link.playlistId === null : link.videoId === null && link.playlistId === null))
+        throw new Error(whole ? 'That is not a YouTube or YouTube Music playlist link.' : 'That is not a YouTube or YouTube Music link.')
+      ;({ videoId, playlistId } = link)
+    } else if (command.query != null) query = command.query
+    else throw new Error(`${action} needs a query (what to search for) or a url.`)
+    const result = await queueMusic(music, { serverId, videoId, playlistId, query, whole,
+      when: command.when ?? 'last', requester, reply })
+    if (result === null) message = 'Nothing was queued: the queue was cleared or replaced while the lookup ran.'
+    else if (result.added === 0) message = `No playable ${whole ? 'playlist' : 'song'} was found for "${query}".`
+    else {
+      const what = whole ? `${result.added} track${result.added === 1 ? '' : 's'} from ${result.title ? `"${result.title}"` : 'the playlist'}`
+        : result.title ? `"${result.title}"` : 'the song'
+      message = `Queued ${what}` + (result.place === 0 ? '; it starts now.' : ` as #${result.place + 1}.`)
+        + (whole && result.total !== null && result.total > result.added ? ` The playlist has ${result.total}; the queue holds ${MUSIC_QUEUE_MAX}.` : '')
+        + (music.paused(serverId) ? ' Music is paused, so it waits until resumed.' : '')
+    }
+  } else if (action === 'pause') {
+    const outcome = music.pause(serverId)
+    message = outcome === 'paused' ? 'Paused.' : outcome === 'already' ? 'It was already paused.' : 'Nothing is playing.'
+  } else if (action === 'resume') message = music.resume(serverId) ? 'Resumed.' : 'Nothing is paused.'
+  else if (action === 'skip') message = music.skip(serverId) ? 'Skipped to the next track.' : 'Nothing is playing.'
+  else if (action === 'clear') message = music.clear(serverId) ? 'Stopped and cleared the queue.' : 'The queue was already empty.'
+  else if (action === 'shuffle') {
+    const count = music.shuffle(serverId)
+    message = count < 2 ? 'There was nothing to shuffle.' : `Shuffled ${count} upcoming tracks.`
+  } else if (action === 'remove') {
+    if (command.number == null) throw new Error('remove needs the track number from status (2 or more).')
+    const removed = music.remove(serverId, command.number)
+    message = removed === null ? `There is no #${command.number} in the queue.` : `Removed #${command.number}: ${removed.title ?? removed.url}.`
+  } else if (action === 'volume') {
+    if ((command.level == null) === (command.change == null)) throw new Error('volume needs exactly one of level (1-10) or change (-9 to 9).')
+    const level = command.level ?? Math.max(1, Math.min(10, volumes.get(serverId) + command.change))
+    try { await volumes.set(serverId, level); message = `Volume set to ${level}/10.` }
+    catch (reason) {
+      emit({ type: 'error', error: safeError(reason) })
+      message = `Volume set to ${level}/10 for now; it could not be saved and resets when the bot restarts.`
+    }
+  } else message = 'Current music status.'
+  return { message, ...musicState(music, volumes, serverId, action === 'status') }
+}
+
 async function startMusic(config) {
   const directory = join(config.mediaRoot, 'music')
   await prepareMusicDirectory(directory)
@@ -5574,12 +5750,17 @@ async function startMusic(config) {
   try { await volumes.load() }
   catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
   const onError = reason => emit({ type: 'error', error: safeError(reason) })
+  const playlists = createYtDlpPlaylistReader()
+  musicDescribe = createOEmbedDescriber()
+  musicPlaylists = playlists
+  musicSearch = createYtDlpSearch()
+  musicSearchController = new AbortController()
   musicVolumes = volumes
   voiceMusic = createMusicPlayer({
     media: currentMusicMedia,
     download: createYtDlpDownloader({ directory }),
-    listPlaylist: createYtDlpPlaylistReader(),
-    describe: createOEmbedDescriber(),
+    listPlaylist: playlists,
+    describe: musicDescribe,
     decode: createMusicDecoder,
     volume: serverId => volumes.get(serverId),
     removeFile: path => rm(path, { force: true }),
@@ -5616,6 +5797,7 @@ function quiesce() {
   invalidateMediaCaptures('Cloak account is shutting down.')
   const music = voiceMusic
   voiceMusic = null
+  musicSearchController.abort(new Error('Cloak account is shutting down.'))
   const musicClosed = music?.close()
   interruptVoicePlayback()
   quiescing = (async () => {
@@ -5653,6 +5835,9 @@ function quiesce() {
     mediaCaptureRuntime = null
     mediaCommandRuntime = null
     musicVolumes = null
+    musicPlaylists = null
+    musicSearch = null
+    musicDescribe = null
   })().catch(reason => { quiescing = null; throw reason })
   return quiescing
 }
@@ -6451,6 +6636,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         type: 'activity_result', activityId: safeCorrelationId(value?.activityId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
+    } else if (value?.type === 'music') {
+      void handleMusicTool(value).then(
+        result => emit({ type: 'music_result', operationId: value.operationId, succeeded: true, result }),
+        reason => emit({ type: 'music_result', operationId: safeCorrelationId(value?.operationId),
+          succeeded: false, error: safeError(reason) }))
     } else if (value?.type === 'bot_state') {
       void botStateQueue.run(() => handleBotState(value)).catch((reason) => emit({
         type: 'bot_state_result', operationId: safeCorrelationId(value?.operationId),
