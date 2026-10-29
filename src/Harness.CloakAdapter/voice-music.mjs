@@ -5,14 +5,16 @@ import { basename, dirname, join } from 'node:path'
 import { MENTION_ENTITY_RE, pcmChunks } from '@cloak-software/bot-sdk'
 
 // Music in the bot's voice channel (docs/channels.md, "Voice music"): "@bot /play <YouTube link>",
-// "/stop", "/skip" and "/volume 1-10" from any channel of a server. yt-dlp downloads the audio to a
+// "/playlist <link>", "/skip", "/stop", "/pause", "/resume", "/queue", "/nowplaying", "/shuffle",
+// "/remove <number>" and "/volume 1-10" from any channel of a server. yt-dlp downloads the audio to a
 // private file, ffmpeg decodes it with the server's volume applied to every chunk, and the session's
 // one VoicePlayer plays it. A spoken reply that arrives while a track plays is mixed into it, with
 // the music ducked under the voice (createVoiceMix). A reply while no track plays holds the player:
 // a track due to start waits until a moment after the reply's last chunk.
 
 export const MUSIC_VOLUME_DEFAULT = 6
-export const MUSIC_QUEUE_MAX = 50
+// Queued tracks cost nothing until their turn (one download at a time), so a whole playlist fits.
+export const MUSIC_QUEUE_MAX = 500
 export const MUSIC_MAX_SECONDS = 2 * 60 * 60
 // Files live in the server's memory-backed /tmp, at most the playing and the next track at a time.
 // The voice channel carries mono Opus at speech bitrates, so a ~70 kbps Opus source loses nothing
@@ -20,6 +22,14 @@ export const MUSIC_MAX_SECONDS = 2 * 60 * 60
 export const MUSIC_MAX_BYTES = 96 * 1024 * 1024
 const MUSIC_FORMAT = 'bestaudio[abr<=96]/bestaudio/best'
 const MUSIC_DOWNLOAD_TIMEOUT_MS = 10 * 60_000
+const MUSIC_LIST_TIMEOUT_MS = 2 * 60_000
+// Playlist reads running at once, counted until their yt-dlp has exited (an abandoned one too):
+// each is a process, and every /playlist message would otherwise start another.
+const MUSIC_LOOKUPS_MAX = 1
+// Title lookups for /play tracks in flight at once (see createOEmbedDescriber).
+const MUSIC_DESCRIBE_MAX = 4
+// Failure notices one playlist posts before it skips its unplayable tracks quietly.
+const MUSIC_BATCH_NOTICES = 3
 const MUSIC_KILL_GRACE_MS = 5_000
 // How long a track waits for the bot to be back in its server's voice channel before the queue ends.
 const MUSIC_MEDIA_WAIT_MS = 60_000
@@ -40,9 +50,11 @@ const SAMPLE_RATE = 48_000
 const CHUNK_SAMPLES = 4_800
 const MAX_SERVERS = 1_024
 const MAX_OUTPUT_CHARS = 64 * 1024
+const MAX_LIST_OUTPUT_CHARS = 512 * 1024
 const MAX_ERROR_CHARS = 8 * 1024
 
 const VIDEO_ID = /^[A-Za-z0-9_-]{11}$/
+const PLAYLIST_ID = /^[A-Za-z0-9_-]{2,64}$/
 const YOUTUBE_HOSTS = new Set(['youtube.com', 'www.youtube.com', 'm.youtube.com', 'music.youtube.com'])
 
 // The command carried by a server message that starts with a mention of this bot, or null for any
@@ -52,11 +64,18 @@ export function parseMusicCommand(content, botId) {
   const mention = new RegExp(`^\\s*${MENTION_ENTITY_RE.source}\\s*`).exec(content)
   if (!mention || mention[1].replaceAll('-', '').toLowerCase() !== botId.replaceAll('-', '').toLowerCase())
     return null
-  const match = /^\/(play|stop|skip|volume)(?:\s+([\s\S]*))?$/i.exec(content.slice(mention[0].length).trim())
+  const match = /^\/(play|playlist|stop|skip|pause|resume|volume|queue|nowplaying|shuffle|remove)(?:\s+([\s\S]*))?$/i.exec(content.slice(mention[0].length).trim())
   if (!match) return null
   const name = match[1].toLowerCase()
   const argument = match[2]?.trim() || null
-  if (name === 'play') return { name, videoId: argument === null ? null : youtubeVideoId(argument) }
+  // /play queues one song: the link's video, else the first song of its playlist. /playlist queues
+  // the link's whole playlist from the start, whatever song the link points at.
+  if (name === 'play' || name === 'playlist') {
+    const link = argument === null ? null : youtubeLink(argument)
+    return { name, videoId: link?.videoId ?? null, playlistId: link?.playlistId ?? null }
+  }
+  if (name === 'remove')
+    return { name, number: argument !== null && /^[1-9]\d{0,3}$/.test(argument) ? Number(argument) : null }
   if (name === 'volume') {
     if (argument === null) return { name, level: null }
     return { name, level: /^(?:10|[1-9])$/.test(argument) ? Number(argument) : 'invalid' }
@@ -64,9 +83,10 @@ export function parseMusicCommand(content, botId) {
   return { name }
 }
 
-// The video a YouTube or YouTube Music link names, or null. Only the 11-character id leaves this
-// function: yt-dlp is always given the canonical watch URL built from it.
-export function youtubeVideoId(text) {
+// The video and the playlist a YouTube or YouTube Music link names ({ videoId, playlistId }, either
+// null), or null when it names neither. Only these ids leave this function: yt-dlp is always given
+// a canonical URL built from them.
+export function youtubeLink(text) {
   // Clients HTML-escape message bodies; links may be wrapped in <...>.
   const link = /https?:\/\/[^\s<>]+/i.exec(String(text).replaceAll('&amp;', '&'))?.[0]
   if (!link) return null
@@ -74,13 +94,18 @@ export function youtubeVideoId(text) {
   try { url = new URL(link) } catch { return null }
   const host = url.hostname.toLowerCase()
   const segments = url.pathname.split('/').filter(Boolean)
-  let id = null
-  if (host === 'youtu.be') id = segments[0] ?? null
+  let videoId = null
+  if (host === 'youtu.be') videoId = segments[0] ?? null
   else if (YOUTUBE_HOSTS.has(host)) {
-    if (segments[0] === 'watch') id = url.searchParams.get('v')
-    else if (['shorts', 'live', 'embed'].includes(segments[0])) id = segments[1] ?? null
-  }
-  return id !== null && VIDEO_ID.test(id) ? id : null
+    if (segments[0] === 'watch') videoId = url.searchParams.get('v')
+    else if (['shorts', 'live', 'embed'].includes(segments[0])) videoId = segments[1] ?? null
+  } else return null
+  if (videoId !== null && !VIDEO_ID.test(videoId)) videoId = null
+  let playlistId = url.searchParams.get('list')
+  if (playlistId !== null && !PLAYLIST_ID.test(playlistId)) playlistId = null
+  if (playlistId !== null && host !== 'youtu.be' && !['watch', 'playlist'].includes(segments[0]))
+    playlistId = null
+  return videoId === null && playlistId === null ? null : { videoId, playlistId }
 }
 
 // 3 dB a step: 10 is the track's own level, 1 is 27 dB below it.
@@ -90,6 +115,10 @@ export function musicGain(level) {
 
 export function musicWatchUrl(videoId) {
   return `https://www.youtube.com/watch?v=${videoId}`
+}
+
+export function musicPlaylistUrl(playlistId) {
+  return `https://www.youtube.com/playlist?list=${playlistId}`
 }
 
 // Per-server volume, kept in a small private file beside the account keystore so it survives
@@ -135,13 +164,91 @@ export function createMusicVolumes(path, { io = { open, readFile, rename } } = {
   }
 }
 
+// A title or duration from yt-dlp or oEmbed, or null when it is missing or unusable.
+function trackTitle(value) {
+  if (typeof value !== 'string') return null
+  const title = value.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim()
+  return title ? title.slice(0, 200) : null
+}
+function trackDuration(value) {
+  return Number.isFinite(value) && value > 0 && value <= 366 * 24 * 3600 ? value : null
+}
+
+// "m:ss", or "h:mm:ss" from an hour.
+export function formatMusicTime(seconds) {
+  const total = Math.max(0, Math.floor(seconds))
+  const hours = Math.floor(total / 3600), minutes = Math.floor(total / 60) % 60, rest = String(total % 60).padStart(2, '0')
+  return hours > 0 ? `${hours}:${String(minutes).padStart(2, '0')}:${rest}` : `${minutes}:${rest}`
+}
+
+const trackLabel = track => track.title ?? track.url
+const trackLine = (number, track, length) => `#${number} ${trackLabel(track).slice(0, 90)}`
+  + (length ? ` (${length})` : '') + (track.requester ? ` · ${track.requester}` : '')
+export function formatNowPlaying(track) {
+  const position = formatMusicTime(track.elapsed) + (track.duration ? ` / ${formatMusicTime(track.duration)}` : '')
+  const state = track.state === 'paused' ? 'Paused' : track.state === 'loading' ? 'Getting ready' : 'Now playing'
+  return `${state}: ${trackLabel(track)} (${position})${track.requester ? `, requested by ${track.requester}` : ''}. ${track.url}`
+}
+// /nowplaying's answer is formatNowPlaying; /queue's is formatQueue: the queue as numbered lines (#1 is the current track), at most 15 and about 1,800 characters.
+export function formatQueue(current, upcoming) {
+  if (current === null) return 'The queue is empty.'
+  const lines = [`Queue (${upcoming.length + 1} track${upcoming.length === 0 ? '' : 's'}):`]
+  const state = current.state === 'paused' ? 'paused' : current.state === 'loading' ? 'getting ready' : 'playing'
+  lines.push(`${trackLine(1, current, `${state}, ${formatMusicTime(current.elapsed)}${current.duration ? ` / ${formatMusicTime(current.duration)}` : ''}`)}`)
+  let shown = 0, size = lines.join('\n').length
+  for (const [index, track] of upcoming.entries()) {
+    const line = trackLine(index + 2, track, track.duration ? formatMusicTime(track.duration) : null)
+    if (shown >= 14 || size + line.length + 1 > 1_750) break
+    lines.push(line)
+    size += line.length + 1
+    shown++
+  }
+  if (upcoming.length > shown) lines.push(`…and ${upcoming.length - shown} more.`)
+  return lines.join('\n')
+}
+
+// Looks up a video's title with YouTube's public oEmbed endpoint (one small JSON request, no
+// yt-dlp), for /play tracks whose title is not known until their download. Resolves the title or
+// null; bounded to 5 seconds and 64 KiB.
+export function createOEmbedDescriber({ fetchJson = fetch, timeoutMs = 5_000 } = {}) {
+  return async function describe(videoId, signal) {
+    if (!VIDEO_ID.test(videoId)) return null
+    const url = `https://www.youtube.com/oembed?format=json&url=${encodeURIComponent(musicWatchUrl(videoId))}`
+    const response = await fetchJson(url, { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]),
+      redirect: 'error', headers: { accept: 'application/json' } })
+    if (!response.ok) return null
+    const text = await boundedText(response, 64 * 1024)
+    if (text === null) return null
+    try { return trackTitle(JSON.parse(text)?.title) } catch { return null }
+  }
+}
+
+// A response body as text, or null past `limit` bytes; reading stops there (text() would buffer
+// the whole body first).
+async function boundedText(response, limit) {
+  if (!response.body) return ''
+  const reader = response.body.getReader()
+  const decoder = new TextDecoder()
+  let text = '', size = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return text + decoder.decode()
+      size += value.byteLength
+      if (size > limit) return null
+      text += decoder.decode(value, { stream: true })
+    }
+  } finally { await reader.cancel().catch(() => {}) }
+}
+
 function lastLine(text) {
   return text.trim().split('\n').filter(Boolean).pop() ?? ''
 }
 
 // What yt-dlp said went wrong, as a short sentence for the channel.
 export function downloadFailureText(stderr) {
-  const line = lastLine(stderr).replace(/^ERROR:\s*(?:\[[^\]]*\]\s*)?(?:[A-Za-z0-9_-]{11}:\s*)?/, '')
+  // "ERROR: [extractor] <video or playlist id>: what went wrong"
+  const line = lastLine(stderr).replace(/^ERROR:\s*(?:\[[^\]]*\]\s*(?:[A-Za-z0-9_-]+:\s*)?)?/, '')
   return (line || 'yt-dlp failed').slice(0, 200)
 }
 
@@ -157,7 +264,65 @@ function terminate(child, joined) {
   return joined.finally(() => clearTimeout(timer))
 }
 
-// Downloads one video's audio into `directory` as <uuid>.<ext>. Resolves { path, title };
+// Runs yt-dlp once and joins it: { code, stdout, stderr } with both outputs bounded. Rejects when
+// it cannot start, outlives timeoutMs (timeoutText) or is aborted; the child is terminated first.
+async function runYtDlp(spawnChild, executable, args, { signal, timeoutMs, timeoutText, maxOutput = MAX_OUTPUT_CHARS }) {
+  signal?.throwIfAborted()
+  const child = spawnChild(executable, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: false })
+  let stdout = '', stderr = '', spawnError = null
+  child.stdout.on('data', chunk => { if (stdout.length < maxOutput) stdout += chunk })
+  child.stderr.on('data', chunk => { if (stderr.length < MAX_ERROR_CHARS) stderr += chunk })
+  child.on('error', reason => { spawnError = reason })
+  const joined = new Promise(resolve => child.once('close', (code, killedBy) => resolve({ code, killedBy })))
+  let timedOut = false
+  const stop = () => { void terminate(child, joined) }
+  const timer = setTimeout(() => { timedOut = true; stop() }, timeoutMs)
+  signal?.addEventListener('abort', stop, { once: true })
+  try {
+    const { code } = await joined
+    signal?.throwIfAborted()
+    if (timedOut) throw new Error(timeoutText)
+    if (spawnError) throw new Error(`yt-dlp could not start: ${spawnError.message}`)
+    return { code, stdout, stderr }
+  } finally {
+    clearTimeout(timer)
+    signal?.removeEventListener('abort', stop)
+  }
+}
+
+// Lists a playlist's videos without downloading anything: { title, tracks, total } with at most
+// `limit` tracks ({ videoId, title, duration }) in playlist order; total is the playlist's own count
+// when YouTube reports it. Entries without a usable id are left out; a private or removed video is
+// still listed and fails its own download later.
+export function createYtDlpPlaylistReader({ executable = 'yt-dlp', jsRuntime = process.execPath,
+  spawnChild = spawn, timeoutMs = MUSIC_LIST_TIMEOUT_MS } = {}) {
+  return async function list(playlistId, limit, signal) {
+    if (!PLAYLIST_ID.test(playlistId)) throw new Error('That is not a YouTube playlist link.')
+    if (!Number.isSafeInteger(limit) || limit < 1) throw new Error('Invalid playlist limit.')
+    const args = ['--ignore-config', '--flat-playlist', '--no-warnings', '--no-cache-dir',
+      '--js-runtimes', `node:${jsRuntime}`, '--socket-timeout', '30', '--retries', '3',
+      '--playlist-items', `1:${limit}`, '--print', '%(.{id,title,duration,playlist_title,playlist_count})j',
+      '--', musicPlaylistUrl(playlistId)]
+    const { code, stdout, stderr } = await runYtDlp(spawnChild, executable, args, { signal, timeoutMs,
+      timeoutText: 'Reading the playlist took too long.', maxOutput: MAX_LIST_OUTPUT_CHARS })
+    if (code !== 0) throw new Error(downloadFailureText(stderr))
+    const tracks = []
+    let title = null, total = null
+    for (const line of stdout.split('\n')) {
+      let entry
+      // A line cut off by the output bound is not JSON and is left out.
+      try { entry = JSON.parse(line) } catch { continue }
+      if (!VIDEO_ID.test(entry?.id ?? '') || tracks.length >= limit) continue
+      tracks.push({ videoId: entry.id, title: trackTitle(entry.title), duration: trackDuration(entry.duration) })
+      title ??= trackTitle(entry.playlist_title)
+      total ??= Number.isSafeInteger(entry.playlist_count) && entry.playlist_count > 0 ? entry.playlist_count : null
+    }
+    if (tracks.length === 0) throw new Error('The playlist is empty or unavailable.')
+    return { title, tracks, total }
+  }
+}
+
+// Downloads one video's audio into `directory` as <uuid>.<ext>. Resolves { path, title, duration };
 // rejects with a message fit for the channel. Live streams, unknown or over-long durations and files
 // over MUSIC_MAX_BYTES are refused before or during the download. Every file this download created
 // is removed when it fails or is aborted.
@@ -169,28 +334,15 @@ export function createYtDlpDownloader({ directory, executable = 'yt-dlp', jsRunt
   }
   return async function download(videoId, signal) {
     if (!VIDEO_ID.test(videoId)) throw new Error('That is not a YouTube video link.')
-    signal?.throwIfAborted()
     const stem = randomUUID()
     const args = ['--ignore-config', '--no-playlist', '--no-warnings', '--no-progress', '--no-cache-dir',
       '--no-mtime', '--js-runtimes', `node:${jsRuntime}`, '--socket-timeout', '30', '--retries', '3',
       '--format', MUSIC_FORMAT, '--match-filters', `!is_live & duration <= ${MUSIC_MAX_SECONDS}`,
       '--max-filesize', String(MUSIC_MAX_BYTES), '--output', join(directory, `${stem}.%(ext)s`),
-      '--no-simulate', '--print', 'after_move:%(.{title,filepath})j', '--', musicWatchUrl(videoId)]
-    const child = spawnChild(executable, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: false })
-    let stdout = '', stderr = '', spawnError = null
-    child.stdout.on('data', chunk => { if (stdout.length < MAX_OUTPUT_CHARS) stdout += chunk })
-    child.stderr.on('data', chunk => { if (stderr.length < MAX_ERROR_CHARS) stderr += chunk })
-    child.on('error', reason => { spawnError = reason })
-    const joined = new Promise(resolve => child.once('close', (code, killedBy) => resolve({ code, killedBy })))
-    let timedOut = false
-    const stop = () => { void terminate(child, joined) }
-    const timer = setTimeout(() => { timedOut = true; stop() }, timeoutMs)
-    signal?.addEventListener('abort', stop, { once: true })
+      '--no-simulate', '--print', 'after_move:%(.{title,duration,filepath})j', '--', musicWatchUrl(videoId)]
     try {
-      const { code } = await joined
-      signal?.throwIfAborted()
-      if (timedOut) throw new Error('The download took too long.')
-      if (spawnError) throw new Error(`yt-dlp could not start: ${spawnError.message}`)
+      const { code, stdout, stderr } = await runYtDlp(spawnChild, executable, args, { signal, timeoutMs,
+        timeoutText: 'The download took too long.' })
       if (code !== 0) throw new Error(downloadFailureText(stderr))
       const printed = lastLine(stdout)
       if (!printed)
@@ -201,15 +353,10 @@ export function createYtDlpDownloader({ directory, executable = 'yt-dlp', jsRunt
         throw new Error('yt-dlp reported an unexpected output file.')
       const size = (await stat(path)).size
       if (size <= 0 || size > MUSIC_MAX_BYTES) throw new Error('The downloaded audio is empty or too large.')
-      const title = typeof result.title === 'string' && result.title.trim()
-        ? result.title.trim().slice(0, 200) : musicWatchUrl(videoId)
-      return { path, title }
+      return { path, title: trackTitle(result.title) ?? musicWatchUrl(videoId), duration: trackDuration(result.duration) }
     } catch (reason) {
       await removeStem(stem)
       throw reason
-    } finally {
-      clearTimeout(timer)
-      signal?.removeEventListener('abort', stop)
     }
   }
 }
@@ -328,7 +475,13 @@ export function createVoiceMix(music) {
         for (const speech of captured) speech.complete()
         captured = []
         let chunk = null
-        if (!musicDone && abandon) { musicDone = true; await iterator.return?.() }
+        if (!musicDone && abandon) {
+          musicDone = true
+          // The decoder counts a chunk once the next is asked for: pull one more (never played) so
+          // the chunk just captured counts and a paused track resumes after it, not 100 ms before.
+          try { if (!(await iterator.next()).done) await iterator.return?.() }
+          catch { /* The music was being abandoned; its failure changes nothing. */ }
+        }
         if (!musicDone) {
           try {
             const next = await iterator.next()
@@ -387,13 +540,22 @@ export function createVoiceMix(music) {
 // One queue for the server whose voice channel the bot is in. Dependencies:
 // - media(): { serverId, player, current(), takeQueuedMs() } while voice media is ready, else null.
 //   takeQueuedMs() drops the PCM still queued in the native source and returns its duration.
-// - download(videoId, signal), decode(path, offsetSeconds, gain) as above; volume(serverId).
+// - download(videoId, signal), decode(path, offsetSeconds, gain) and
+//   listPlaylist(playlistId, limit, signal) as above; volume(serverId).
 // - removeFile(path); onError(reason) for failures nobody can be told about.
 // Each item carries reply(text), which answers in the channel the request came from.
-export function createMusicPlayer({ media, download, decode, volume, removeFile, onError = () => {},
-  now = () => performance.now(), mediaWaitMs = MUSIC_MEDIA_WAIT_MS, resumeGraceMs = MUSIC_RESUME_GRACE_MS,
+export function createMusicPlayer({ media, download, decode, volume, removeFile, listPlaylist,
+  describe = null, onError = () => {}, now = () => performance.now(), mediaWaitMs = MUSIC_MEDIA_WAIT_MS, resumeGraceMs = MUSIC_RESUME_GRACE_MS,
   pollMs = MUSIC_POLL_MS } = {}) {
   const queue = []
+  // Playlist lookups still running for this queue; clearing the queue abandons them.
+  const listings = new Set()
+  let lookups = 0
+  // Title lookups (describe) in flight; past the bound a track shows its link until it downloads.
+  let describing = 0
+  // The server this queue, its pending lookups and its pause belong to.
+  let owner = null
+  let paused = false
   let current = null
   let loop = null
   let closed = false
@@ -403,6 +565,9 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
   let pumping = null
   let pumpingPlayer = null
   let activeMix = null
+  // What /nowplaying reads while a track plays.
+  let activeDecoder = null
+  let activeSession = null
   let wake = null
   let downloading = false
   // Downloads and file removals that may outlive their item; close() joins them.
@@ -424,11 +589,12 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     if (item.download) return
     if (downloading) return
     downloading = true
-    item.download = download(item.videoId, item.controller.signal)
+    const started = item.download = download(item.videoId, item.controller.signal)
     // Rejections are read by the loop or discard(); this joins the process and starts the next one.
-    track(item.download.then(() => {}, () => {}).finally(() => {
+    track(started.then(() => {}, () => {}).finally(() => {
       downloading = false
-      item.fetched = true
+      // A refetch() replaced this download: the item is not fetched until its new one settles.
+      if (item.download === started) item.fetched = true
       if (!closed) { prefetch(); signal() }
     }))
   }
@@ -441,11 +607,31 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     item.controller.abort()
     if (item.download) track(item.download.then(file => removeFile(file.path), () => {}))
   }
+  // Drops a queued track's download (shuffled away from the front) so it downloads again in its
+  // turn: a shuffled queue never keeps more than the playing and the next file.
+  const refetch = item => {
+    discard(item)
+    item.controller = new AbortController()
+    item.download = null
+    item.fetched = false
+  }
+  const nameTrack = item => {
+    if (item.title !== null || describe === null || describing >= MUSIC_DESCRIBE_MAX) return
+    describing++
+    const signal = item.controller.signal
+    track(Promise.resolve().then(() => describe(item.videoId, signal))
+      .then(title => { if (title && item.title === null) item.title = title }, () => {})
+      .finally(() => { describing-- }))
+  }
+  const describeItem = item => ({ title: item.title, url: musicWatchUrl(item.videoId),
+    duration: item.duration, requester: item.requester })
 
   async function play(item, file, session) {
     const decoder = decode(file.path, item.offset, () => musicGain(volume(item.serverId)))
     const mix = createVoiceMix(decoder.resource.pcm)
     activeMix = mix
+    activeDecoder = decoder
+    activeSession = session
     let failure = null
     try {
       await session.player.play({ pcm: mix.pcm, sampleRate: SAMPLE_RATE, channels: 1,
@@ -454,6 +640,7 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     catch (reason) { failure = reason }
     finally {
       if (activeMix === mix) activeMix = null
+      if (activeDecoder === decoder) { activeDecoder = null; activeSession = null }
       mix.close()
     }
     let finished = true
@@ -477,7 +664,8 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     while (!closed) {
       if (!current) {
         current = queue.shift() ?? null
-        if (!current) return
+        // A pause lasts while there is music; an emptied queue starts the next /play at once.
+        if (!current) { paused = false; return }
       }
       const item = current
       prefetch()
@@ -489,20 +677,27 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       catch (reason) {
         if (item === current) {
           current = null
-          if (!closed) say(item, `Couldn't play ${musicWatchUrl(item.videoId)}: ${reason.message}`)
+          // A playlist of unavailable videos notices its first few, not every one.
+          const failures = item.batch ? ++item.batch.failures : 1
+          if (!closed && failures <= MUSIC_BATCH_NOTICES)
+            say(item, `Couldn't play ${item.title ?? musicWatchUrl(item.videoId)}: ${reason.message}`
+              + (failures === MUSIC_BATCH_NOTICES ? ' Further tracks of this playlist that cannot play are skipped without a notice.' : ''))
         }
         continue
       }
       if (item !== current) continue
+      item.title ??= file.title
+      item.duration ??= file.duration ?? null
       let deadline = now() + mediaWaitMs
       let session = null
       while (!closed && item === current) {
         const ready = media()
         const here = ready !== null && ready.serverId === item.serverId
-        if (here && holds === 0 && now() - releasedAt >= resumeGraceMs) { session = ready; break }
-        if (here) deadline = now() + mediaWaitMs
+        if (here && holds === 0 && !paused && now() - releasedAt >= resumeGraceMs) { session = ready; break }
+        // A paused queue waits for /resume, not for media; the media wait starts after it.
+        if (here || paused) deadline = now() + mediaWaitMs
         else if (now() >= deadline) break
-        await pause(here && holds === 0 ? Math.max(1, resumeGraceMs - (now() - releasedAt)) : pollMs)
+        await pause(here && holds === 0 && !paused ? Math.max(1, resumeGraceMs - (now() - releasedAt)) : pollMs)
       }
       if (closed || item !== current) continue
       if (session === null) {
@@ -535,12 +730,22 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       if (!closed && (current || queue.length)) ensureRunning()
     })
   }
+  // Requests from another server replace this queue (the bot plays in one voice channel).
+  const claim = serverId => {
+    if (owner !== null && owner !== serverId) clear()
+    owner = serverId
+  }
+  const owns = serverId => owner === serverId && (current !== null || queue.length > 0 || listings.size > 0)
   // A reply being mixed keeps playing: only the music under it ends.
   const stopActive = () => {
     if (activeMix?.speaking) activeMix.endMusic()
     else pumpingPlayer?.stop()
   }
   function clear() {
+    for (const listing of listings) listing.abort(new Error('The queue was cleared.'))
+    listings.clear()
+    owner = null
+    paused = false
     for (const item of queue.splice(0)) discard(item)
     if (current) { discard(current); current = null }
     stopActive()
@@ -548,20 +753,54 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
   }
 
   return {
-    // Adds a track. Returns 0 when it is the one playing (or about to), else its place in line.
-    enqueue({ serverId, videoId, reply }) {
+    // Adds tracks in order, as many as fit. Returns { place, added }: place is 0 when the first one
+    // is playing (or about to), else its place in line.
+    // tracks: [{ videoId, title?, duration? }]; requester names who asked (or null). A batch (a
+    // playlist) shares its failure notices.
+    enqueue({ serverId, tracks, requester = null, reply }) {
       if (closed) throw new Error('Music is shutting down.')
-      const active = current ?? queue[0]
-      if (active && active.serverId !== serverId) clear()
-      if (queue.length + (current ? 1 : 0) >= MUSIC_QUEUE_MAX)
-        throw new Error(`The queue is full (${MUSIC_QUEUE_MAX} tracks).`)
-      const item = { serverId, videoId, reply, controller: new AbortController(), download: null,
-        fetched: false, offset: 0, announced: false }
-      queue.push(item)
-      const place = (current ? 1 : 0) + queue.length - 1
+      claim(serverId)
+      const room = MUSIC_QUEUE_MAX - queue.length - (current ? 1 : 0)
+      if (room <= 0) throw new Error(`The queue is full (${MUSIC_QUEUE_MAX} tracks).`)
+      const place = (current ? 1 : 0) + queue.length
+      const added = tracks.slice(0, room)
+      const batch = added.length > 1 ? { failures: 0 } : null
+      for (const { videoId, title = null, duration = null } of added) {
+        const item = { serverId, videoId, title, duration, requester, batch, reply,
+          controller: new AbortController(), download: null, fetched: false, offset: 0, announced: false }
+        queue.push(item)
+        nameTrack(item)
+      }
       prefetch()
       ensureRunning()
-      return place
+      return { place, added: added.length }
+    },
+    // Looks a playlist up and adds its first `limit` songs (all that fit when limit is omitted).
+    // Resolves { place, added, title, total }, or null when the queue was cleared or replaced (a
+    // stop, or a request from another server) while the lookup ran.
+    async enqueuePlaylist({ serverId, playlistId, limit, requester = null, reply }) {
+      if (closed) throw new Error('Music is shutting down.')
+      // Refused before claim(): a refused request must not replace another server's queue.
+      if (lookups >= MUSIC_LOOKUPS_MAX) throw new Error('A playlist is still being read; try again once it is queued.')
+      claim(serverId)
+      const listing = new AbortController()
+      listings.add(listing)
+      try {
+        const room = MUSIC_QUEUE_MAX - queue.length - (current ? 1 : 0)
+        if (room <= 0) throw new Error(`The queue is full (${MUSIC_QUEUE_MAX} tracks).`)
+        lookups++
+        let found
+        try { found = Promise.resolve(listPlaylist(playlistId, Math.min(limit ?? room, room), listing.signal)) }
+        catch (reason) { lookups--; throw reason }
+        // Joined by close(); its rejection is answered in the channel, not reported again.
+        track(found.then(() => {}, () => {}).finally(() => { lookups-- }))
+        let result
+        try { result = await found }
+        catch (reason) { if (listing.signal.aborted) return null; throw reason }
+        if (listing.signal.aborted || closed) return null
+        const { place, added } = this.enqueue({ serverId, tracks: result.tracks, requester, reply })
+        return { place, added, title: result.title, total: result.total }
+      } finally { listings.delete(listing) }
     },
     skip(serverId) {
       if (current?.serverId !== serverId) return false
@@ -572,9 +811,59 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       return true
     },
     stop(serverId) {
-      if ((current ?? queue[0])?.serverId !== serverId) return false
+      if (!owns(serverId)) return false
       clear()
       return true
+    },
+    // Pauses the playing track where listeners are; nothing plays until resume(). A reply being
+    // mixed in finishes on its own. Returns 'paused', 'already' or 'idle' (nothing to pause).
+    pause(serverId) {
+      if (owner !== serverId || current === null) return 'idle'
+      if (paused) return 'already'
+      paused = true
+      stopActive()
+      return 'paused'
+    },
+    resume(serverId) {
+      if (owner !== serverId || !paused) return false
+      paused = false
+      signal()
+      return true
+    },
+    paused(serverId) { return owner === serverId && paused },
+    // The current track for /nowplaying: { title, url, duration, requester, elapsed, state } with
+    // state 'playing', 'paused' or 'loading' (downloading or waiting for voice), or null.
+    nowPlaying(serverId) {
+      if (owner !== serverId || current === null) return null
+      const playing = activeDecoder !== null && pumping !== null
+      const elapsed = playing
+        ? Math.max(0, activeDecoder.positionSeconds() - (activeSession.queuedMs?.() ?? 0) / 1000)
+        : current.offset
+      return { ...describeItem(current), elapsed,
+        state: paused ? 'paused' : playing ? 'playing' : 'loading' }
+    },
+    // The upcoming tracks in order (#2 onward), for /queue.
+    upcoming(serverId) { return owner === serverId ? queue.map(describeItem) : [] },
+    // Removes the track at place `number` (#1 is the current track, so 2 or more). Resolves the
+    // removed track's description, or null when there is no such place.
+    remove(serverId, number) {
+      if (owner !== serverId || !Number.isSafeInteger(number) || number < 2 || number - 2 >= queue.length) return null
+      const [item] = queue.splice(number - 2, 1)
+      discard(item)
+      prefetch()
+      return describeItem(item)
+    },
+    // Shuffles the upcoming tracks (the current one stays). Returns how many were shuffled.
+    shuffle(serverId, random = Math.random) {
+      if (owner !== serverId) return 0
+      const front = queue[0]
+      for (let index = queue.length - 1; index > 0; index--) {
+        const other = Math.floor(random() * (index + 1))
+        ;[queue[index], queue[other]] = [queue[other], queue[index]]
+      }
+      if (front && queue[0] !== front && front.download) refetch(front)
+      prefetch()
+      return queue.length
     },
     // Whether a track is playing that speak() can mix a reply into.
     mixing() { return activeMix?.accepting === true },

@@ -12,7 +12,7 @@ import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
 import { createThreadRecoveryRuntime } from './thread-recovery.mjs'
 import { VisibleNameCache, cleanName, createNamedLane, createVisibleNameResolver, visibleName } from './visible-names.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
-import { createMusicDecoder, createMusicPlayer, createMusicVolumes, createYtDlpDownloader, musicWatchUrl, parseMusicCommand, prepareMusicDirectory } from './voice-music.mjs'
+import { MUSIC_QUEUE_MAX, createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createYtDlpDownloader, createYtDlpPlaylistReader, formatNowPlaying, formatQueue, musicWatchUrl, parseMusicCommand, prepareMusicDirectory } from './voice-music.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
   ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakRestError,
@@ -5479,29 +5479,74 @@ function currentMusicMedia() {
       || !voiceMediaReadiness(session, voiceReceiveError, voiceCaptureRoom).mediaReady) return null
   return { serverId: normalizedCloakId(connection.serverId), player: session.player,
     current: () => voiceMedia === session && session.isClosed !== true,
-    takeQueuedMs: () => owner.takeQueuedMs() }
+    takeQueuedMs: () => owner.takeQueuedMs(), queuedMs: () => owner.queuedMs() }
 }
 
-// "@bot /play|/skip|/stop|/volume" from any channel of a server (docs/channels.md, "Voice music").
+const pausedNote = (music, serverId) => music.paused(serverId) ? ' Music is paused; /resume to play.' : ''
+
+// "@bot /play|/playlist|/skip|/stop|/pause|/resume|/queue|/nowplaying|/shuffle|/remove|/volume" from any channel of a server (docs/channels.md, "Voice music").
 // Anyone who can mention the bot may use them; answers go to the channel the command came from.
 async function handleMusicCommand(msg, command) {
   const music = voiceMusic, volumes = musicVolumes
   const reply = text => msg.reply(text).catch(reason => emit({ type: 'error', error: safeError(reason) }))
   if (!music || !volumes || !validString(msg.serverId)) return
   const serverId = normalizedCloakId(msg.serverId)
+  // One line in /queue: no control characters, a bounded length.
+  const requester = cleanName(msg.authorName)?.replace(/[\u0000-\u001f\u007f]+/g, ' ').trim().slice(0, 64) || null
   try {
-    if (command.name === 'play') {
-      if (command.videoId === null)
-        return await reply('Mention me with /play and a YouTube or YouTube Music video link.')
+    if (command.name === 'play' || command.name === 'playlist') {
+      const whole = command.name === 'playlist'
+      if (whole ? command.playlistId === null : command.videoId === null && command.playlistId === null)
+        return await reply(whole ? 'Mention me with /playlist and a YouTube or YouTube Music playlist link.'
+          : 'Mention me with /play and a YouTube or YouTube Music link.')
       const connection = client?.voiceConnection()
       if (!connection || normalizedCloakId(connection.serverId) !== serverId)
         return await reply("I'm not in a voice channel in this server.")
-      const place = music.enqueue({ serverId, videoId: command.videoId, reply })
-      if (place > 0) await reply(`Queued as #${place} in line: ${musicWatchUrl(command.videoId)}`)
+      // /play queues the link's own song, or the first song of a playlist link without one.
+      if (!whole && command.videoId !== null) {
+        const { place } = music.enqueue({ serverId, tracks: [{ videoId: command.videoId }], requester, reply })
+        if (place > 0 || music.paused(serverId))
+          await reply(`Queued as #${place + 1}: ${musicWatchUrl(command.videoId)}${pausedNote(music, serverId)}`)
+        return
+      }
+      const result = await music.enqueuePlaylist({ serverId, playlistId: command.playlistId,
+        limit: whole ? undefined : 1, requester, reply })
+      if (result === null)
+        return await reply('The playlist was not queued: the queue was stopped or replaced while I read it.')
+      const name = result.title ? `"${result.title}"` : 'the playlist'
+      if (!whole) {
+        if (result.place > 0 || music.paused(serverId))
+          await reply(`Queued as #${result.place + 1}: the first song of ${name}.${pausedNote(music, serverId)}`)
+        return
+      }
+      const cut = result.total !== null && result.total > result.added
+      await reply(`Queued ${result.added}${cut ? ` of ${result.total}` : ''} track${result.added === 1 ? '' : 's'} from ${name}`
+        + (result.place > 0 ? `, starting at #${result.place + 1}.` : '.')
+        + (cut ? ` The queue holds ${MUSIC_QUEUE_MAX} tracks.` : '') + pausedNote(music, serverId))
     } else if (command.name === 'skip') {
-      await reply(music.skip(serverId) ? 'Skipped.' : 'Nothing is playing.')
+      await reply(!music.skip(serverId) ? 'Nothing is playing.'
+        : music.paused(serverId) ? 'Skipped. Music is still paused; /resume to play.' : 'Skipped.')
     } else if (command.name === 'stop') {
       await reply(music.stop(serverId) ? 'Stopped, and cleared the queue.' : 'Nothing is playing.')
+    } else if (command.name === 'pause') {
+      const outcome = music.pause(serverId)
+      await reply(outcome === 'paused' ? 'Paused.' : outcome === 'already' ? 'Already paused.' : 'Nothing is playing.')
+    } else if (command.name === 'resume') {
+      await reply(music.resume(serverId) ? 'Resumed.' : 'Nothing is paused.')
+    } else if (command.name === 'nowplaying') {
+      const track = music.nowPlaying(serverId)
+      await reply(track === null ? 'Nothing is playing.' : formatNowPlaying(track))
+    } else if (command.name === 'queue') {
+      await reply(formatQueue(music.nowPlaying(serverId), music.upcoming(serverId)))
+    } else if (command.name === 'shuffle') {
+      const count = music.shuffle(serverId)
+      await reply(count < 2 ? 'There is nothing to shuffle.' : `Shuffled ${count} upcoming tracks.`)
+    } else if (command.name === 'remove') {
+      if (command.number === null) return await reply('Mention me with /remove and a number from /queue.')
+      if (command.number === 1) return await reply('#1 is playing now; use /skip for it.')
+      const removed = music.remove(serverId, command.number)
+      await reply(removed === null ? `There is no #${command.number} in the queue.`
+        : `Removed #${command.number}: ${removed.title ?? removed.url}.`)
     } else if (command.level === null) {
       await reply(`Volume is ${volumes.get(serverId)}/10.`)
     } else if (command.level === 'invalid') {
@@ -5530,6 +5575,8 @@ async function startMusic(config) {
   voiceMusic = createMusicPlayer({
     media: currentMusicMedia,
     download: createYtDlpDownloader({ directory }),
+    listPlaylist: createYtDlpPlaylistReader(),
+    describe: createOEmbedDescriber(),
     decode: createMusicDecoder,
     volume: serverId => volumes.get(serverId),
     removeFile: path => rm(path, { force: true }),
