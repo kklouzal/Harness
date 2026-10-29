@@ -330,9 +330,22 @@ internal sealed class ChannelVoiceIngressWorker(
             // Atomic acceptance detaches retirement cancellation before durable
             // original-route input begins; accepted input survives a later move.
             var authority = await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, requestToken);
-            if (!authority.CanCollect || !contexts.TryAcceptSession(item.Account, item.Context, registration)) return;
+            if (!authority.CanCollect || !contexts.TryAcceptSession(item.Account, item.Context, registration))
+            {
+                if (logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation(
+                        "Dropped voice utterance from {NativeUserId} on account {AccountId}: {Reason}",
+                        item.Utterance.NativeUserId, item.Account.Id,
+                        authority.CanCollect ? "voice session ended" : "binding no longer collects this room");
+                return;
+            }
             // No-speech is a successful provider result, with no transcript or
             // agent input to retain. Authority/session checks still precede it.
+            if (logger.IsEnabled(LogLevel.Information) && (transcription.Text.Length == 0 || !authority.CanTrigger))
+                logger.LogInformation(
+                    "Voice utterance from {NativeUserId} on account {AccountId} kept as room context only: {Reason}",
+                    item.Utterance.NativeUserId, item.Account.Id,
+                    transcription.Text.Length == 0 ? "no speech" : "speaker is not an allowed user of the binding");
             if (transcription.Text.Length > 0)
             {
                 contexts.Append(item.Account, item.Context, item.Utterance, transcription.Text);

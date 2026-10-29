@@ -585,6 +585,18 @@ internal sealed class ChannelInboxWorker(
         }
     }
 
+    // An ignored event leaves no turn, so a voice utterance that went unanswered is otherwise
+    // invisible: say why, without its content (docs/channels.md, "Voice").
+    private Task<bool> IgnoreAsync(ChannelInboundReceipt receipt, string disposition, string? error,
+        CancellationToken cancellationToken)
+    {
+        if (receipt.ChannelMode == "voice" && logger.IsEnabled(LogLevel.Information))
+            logger.LogInformation(
+                "Ignored voice utterance {EventId} from {NativeUserId}: {Disposition} ({Characters} characters)",
+                receipt.Id, receipt.NativeUserId, disposition, receipt.Content?.Length ?? 0);
+        return store.FinishAsync(receipt, "ignored", disposition, error, cancellationToken);
+    }
+
     internal async Task ProcessAsync(
         ChannelInboundReceipt receipt,
         CancellationToken cancellationToken)
@@ -601,13 +613,13 @@ internal sealed class ChannelInboxWorker(
         if (prepared.Status == ChannelRoutePreparationStatus.NativeUnavailable)
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
-            await store.FinishAsync(receipt, "ignored", "native_target_unavailable", null, cancellationToken);
+            await IgnoreAsync(receipt, "native_target_unavailable", null, cancellationToken);
             return;
         }
         if (prepared.Status == ChannelRoutePreparationStatus.DeniedOrNotFound)
         {
             await DiscardAttachmentsAsync(receipt, cancellationToken);
-            await store.FinishAsync(receipt, "ignored", "not_authorized",
+            await IgnoreAsync(receipt, "not_authorized",
                 null, cancellationToken);
             return;
         }
@@ -627,7 +639,7 @@ internal sealed class ChannelInboxWorker(
             var outcome = await commandService.ExecuteAsync(receipt, cancellationToken);
             if (!outcome.Authorized)
             {
-                await store.FinishAsync(receipt, "ignored", "not_authorized",
+                await IgnoreAsync(receipt, "not_authorized",
                     null, cancellationToken);
                 return;
             }
@@ -675,7 +687,7 @@ internal sealed class ChannelInboxWorker(
             if (!commandFailure.Authorized)
             {
                 await DiscardAttachmentsAsync(receipt, cancellationToken);
-                await store.FinishAsync(receipt, "ignored", "not_authorized", null, cancellationToken);
+                await IgnoreAsync(receipt, "not_authorized", null, cancellationToken);
             }
             else
             {
@@ -740,11 +752,11 @@ internal sealed class ChannelInboxWorker(
                 break;
             case ConversationTurnAdmissionStatus.NotFound:
                 await DiscardAttachmentsAsync(receipt, cancellationToken);
-                await store.FinishAsync(receipt, "ignored", "not_authorized", null, cancellationToken);
+                await IgnoreAsync(receipt, "not_authorized", null, cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.AgentNameNotPresent:
                 await DiscardAttachmentsAsync(receipt, cancellationToken);
-                await store.FinishAsync(receipt, "ignored", "agent_name_not_present", null, cancellationToken);
+                await IgnoreAsync(receipt, "agent_name_not_present", null, cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.ProviderDisabled:
             case ConversationTurnAdmissionStatus.ProviderUnsupported:
