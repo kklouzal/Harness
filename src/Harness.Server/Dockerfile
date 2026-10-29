@@ -19,6 +19,7 @@ COPY src/Harness.CloakAdapter/thread-recovery.mjs src/Harness.CloakAdapter/threa
 COPY src/Harness.CloakAdapter/visible-names.mjs src/Harness.CloakAdapter/visible-names.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs src/Harness.CloakAdapter/media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs src/Harness.CloakAdapter/keystore.mjs
+COPY src/Harness.CloakAdapter/voice-music.mjs src/Harness.CloakAdapter/voice-music.mjs
 # libharness_bash.so comes from the glibc-matched bash-parser stage below.
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore \
     -p:HarnessBuildBashParser=false
