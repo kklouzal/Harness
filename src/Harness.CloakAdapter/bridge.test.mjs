@@ -5031,3 +5031,24 @@ test('bot state commands show and clear Thinking through the SDK and report thei
   assert.deepEqual(results.map(event => [event.operationId, event.succeeded, event.retryable]),
     [['a', true, false], ['b', true, false], ['c', false, false], ['d', false, false]])
 })
+
+test('voice receive repair fires for a stream with no frames or with speech the bot cannot decode', async () => {
+  const { voiceReceiveNeedsRepair } = await import('./bridge.mjs')
+  const base = { startedAt: 0, subscribedAt: 0 }
+  // A working stream: frames keep arriving, silence included.
+  assert.equal(voiceReceiveNeedsRepair({ ...base, now: 60_000, lastFrameAt: 59_980 }), null)
+  // Just attached: not yet judged.
+  assert.equal(voiceReceiveNeedsRepair({ ...base, now: 10_000 }), null)
+  // No frame for 15 s since the subscription.
+  assert.equal(voiceReceiveNeedsRepair({ ...base, now: 15_000 }), 'no-frames')
+  assert.equal(voiceReceiveNeedsRepair({ ...base, now: 40_000, subscribedAt: 30_000 }), null)
+  // The SFU reports speech, frames arrive, none reaches speech level for 8 s: undecryptable.
+  assert.equal(voiceReceiveNeedsRepair({ ...base, now: 60_000, lastFrameAt: 59_990, lastLoudAt: 50_000,
+    sfuSpeakingAt: 58_000 }), 'undecrypted')
+  // Quiet and not speaking per the SFU: a silent person is not broken.
+  assert.equal(voiceReceiveNeedsRepair({ ...base, now: 60_000, lastFrameAt: 59_990, lastLoudAt: 10_000,
+    sfuSpeakingAt: 40_000 }), null)
+  // Speaking and decoding: fine.
+  assert.equal(voiceReceiveNeedsRepair({ ...base, now: 60_000, lastFrameAt: 59_990, lastLoudAt: 59_000,
+    sfuSpeakingAt: 59_500 }), null)
+})

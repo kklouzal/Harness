@@ -158,8 +158,87 @@ function recordVoiceLevel(identity, frame) {
     const value = Math.abs(data[index])
     if (value > peak) peak = value
   }
+  const now = performance.now()
+  voiceLastFrameAt.set(identity, now)
   voiceLevels.set(identity, Math.max(voiceLevels.get(identity) ?? 0, peak))
-  if (frameIsSpeech(frame, VOICE_VAD_THRESHOLD)) countVoiceDiagnostic('speech-frame', identity)
+  if (frameIsSpeech(frame, VOICE_VAD_THRESHOLD)) {
+    voiceLastLoudAt.set(identity, now)
+    countVoiceDiagnostic('speech-frame', identity)
+  }
+}
+
+// Receive repair. A participant whose frame key never got installed (the SDK installs the keys of
+// the roster it sees at attach and of later joins, so someone it missed at attach stays
+// undecryptable) or whose subscription produced no stream is otherwise silent for the whole call:
+// LiveKit drops undecryptable frames without any event. A working subscribed track delivers frames
+// continuously, silence included, and the SFU reports speaking from the unencrypted audio level.
+// So an allowed, unmuted, publishing participant with no frames for VOICE_SILENT_STREAM_MS, or one
+// the SFU says is speaking while no frame has reached speech level for VOICE_UNDECRYPTED_SPEECH_MS,
+// gets every frame key re-installed and their audio re-subscribed, with a doubling per-identity
+// backoff.
+const VOICE_REPAIR_CHECK_MS = 5_000
+const VOICE_SILENT_STREAM_MS = 15_000
+const VOICE_UNDECRYPTED_SPEECH_MS = 8_000
+const VOICE_REPAIR_FIRST_BACKOFF_MS = 30_000
+const VOICE_REPAIR_MAX_BACKOFF_MS = 300_000
+// livekit.proto TrackKind.KIND_AUDIO.
+const LIVEKIT_TRACK_KIND_AUDIO = 1
+const voiceLastFrameAt = new Map()
+const voiceLastLoudAt = new Map()
+const voiceSubscribedAt = new Map()
+const voiceRepairBackoff = new Map()
+
+export function voiceReceiveNeedsRepair({ now, startedAt, subscribedAt = 0, lastFrameAt = 0, lastLoudAt = 0,
+  sfuSpeakingAt = Number.NEGATIVE_INFINITY }) {
+  if (now - Math.max(startedAt, subscribedAt, lastFrameAt) >= VOICE_SILENT_STREAM_MS) return 'no-frames'
+  if (now - sfuSpeakingAt <= VOICE_REPAIR_CHECK_MS
+      && now - Math.max(startedAt, subscribedAt, lastLoudAt) >= VOICE_UNDECRYPTED_SPEECH_MS) return 'undecrypted'
+  return null
+}
+
+function startVoiceReceiveRepair(session, connection, room, speakerAllowed) {
+  const startedAt = performance.now()
+  const sfuSpeakingAt = new Map()
+  const onSpeakers = (speakers) => {
+    const now = performance.now()
+    for (const participant of Array.isArray(speakers) ? speakers : [])
+      if (validString(participant?.identity)) sfuSpeakingAt.set(participant.identity, now)
+  }
+  room.on?.('activeSpeakersChanged', onSpeakers)
+  const timer = setInterval(() => {
+    if (session !== voiceMedia || session.isClosed) {
+      clearInterval(timer)
+      room.off?.('activeSpeakersChanged', onSpeakers)
+      return
+    }
+    const now = performance.now()
+    for (const participant of room.remoteParticipants?.values?.() ?? []) {
+      const identity = participant?.identity
+      if (!validString(identity) || identity === session.identity || !speakerAllowed(identity)
+          || voiceRuntime?.speakerMuted(identity) === true) continue
+      const publishing = [...(participant.trackPublications?.values?.() ?? [])]
+        .some(publication => publication?.kind === LIVEKIT_TRACK_KIND_AUDIO && publication.muted !== true)
+      if (!publishing) continue
+      const reason = voiceReceiveNeedsRepair({ now, startedAt, subscribedAt: voiceSubscribedAt.get(identity),
+        lastFrameAt: voiceLastFrameAt.get(identity), lastLoudAt: voiceLastLoudAt.get(identity),
+        sfuSpeakingAt: sfuSpeakingAt.get(identity) })
+      if (reason === null) continue
+      const backoff = voiceRepairBackoff.get(identity)
+      if (backoff && now < backoff.until) continue
+      const delay = backoff ? Math.min(VOICE_REPAIR_MAX_BACKOFF_MS, backoff.delay * 2) : VOICE_REPAIR_FIRST_BACKOFF_MS
+      voiceRepairBackoff.set(identity, { until: now + delay, delay })
+      countVoiceDiagnostic(`repair-${reason}`, identity)
+      void voiceQueue.runInternal(async () => {
+        if (session !== voiceMedia || session.isClosed) return
+        const key = client?.voiceKeys?.getVoiceKey(connection.serverId)
+        if (key) await session.setVoiceKey(key)
+        await session.setSubscribed(identity, false)
+        await session.setSubscribed(identity, true)
+        voiceSubscribedAt.set(identity, performance.now())
+      }).catch((failure) => emit({ type: 'error', error: safeError(failure) }))
+    }
+  }, VOICE_REPAIR_CHECK_MS)
+  timer.unref?.()
 }
 function reportVoiceDiagnostics() {
   for (const [identity, peak] of voiceLevels) voiceDiagnostics.set(`peak:${identity}`, peak)
@@ -2147,6 +2226,7 @@ async function attachVoiceMedia(connection) {
         // The failed stream has returned/cleared its owned buffers. Do not
         // advertise duplex readiness; native owners remain until explicit detach.
       })
+    startVoiceReceiveRepair(session, connection, voiceCaptureRoom, speakerAllowed)
   }
   // Initial SDK refresh intentionally cycles allowed microphone subscriptions.
   // Media capture must not observe that intermediate state or alter its taps.
@@ -2833,6 +2913,7 @@ export async function refreshAllowedVoiceSubscriptions(session, speakerAllowed, 
     if (identity === session.identity) continue
     if (!speakerAllowed(identity)) { countVoiceDiagnostic('subscribe-skipped', identity); continue }
     countVoiceDiagnostic('subscribe-cycled', identity)
+    voiceSubscribedAt.set(identity, performance.now())
     // A participant can already have subscribed while VoiceMediaSession.attach
     // is wiring its receive callback. Re-subscribing the current authorized
     // roster once guarantees a fresh event without cycling the room.
