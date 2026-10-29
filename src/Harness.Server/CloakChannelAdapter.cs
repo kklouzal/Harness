@@ -2074,14 +2074,25 @@ internal sealed partial class CloakBridgeProcess(
         VoiceOperationAsync("voice_leave", null, cancellationToken);
 
     // Consumes this generated audio file, including failure before dispatch.
-    internal Task<ChannelVoiceSession> PlayOwnedAudioAsync(
+    internal async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(
         ChannelVoiceTarget target,
         CloakSpoolOwnership.Lease spool,
         CancellationToken cancellationToken,
-        bool awaitQuiet = false) =>
-        VoiceOperationAsync("voice_play", target, cancellationToken, spool, awaitQuiet: awaitQuiet);
+        bool awaitQuiet = false)
+    {
+        var result = await VoiceOperationResultAsync("voice_play", target, cancellationToken, spool, awaitQuiet: awaitQuiet);
+        return new(result.Session!, result.Playback);
+    }
 
     private async Task<ChannelVoiceSession> VoiceOperationAsync(
+        string type,
+        ChannelVoiceTarget? target,
+        CancellationToken cancellationToken,
+        CloakSpoolOwnership.Lease? spool = null,
+        bool refreshRoster = true) =>
+        (await VoiceOperationResultAsync(type, target, cancellationToken, spool, refreshRoster)).Session!;
+
+    private async Task<VoiceOperationResult> VoiceOperationResultAsync(
         string type,
         ChannelVoiceTarget? target,
         CancellationToken cancellationToken,
@@ -2131,8 +2142,8 @@ internal sealed partial class CloakBridgeProcess(
             if (!result.Succeeded)
                 throw new ChannelProtocolException(
                     result.Error ?? "Cloak could not update its voice session.");
-            return result.Session
-                ?? throw new ChannelProtocolException(
+            return result.Session is not null ? result
+                : throw new ChannelProtocolException(
                     "Cloak returned no voice-session state.");
         }
         catch (TimeoutException exception)
@@ -2147,7 +2158,7 @@ internal sealed partial class CloakBridgeProcess(
             && completion.Task.IsCompletedSuccessfully && completion.Task.Result.Succeeded
             && completion.Task.Result.Session is not null)
         {
-            return completion.Task.Result.Session;
+            return completion.Task.Result;
         }
         catch (Exception exception) { primary = exception; throw; }
         finally
@@ -2627,6 +2638,26 @@ internal sealed partial class CloakBridgeProcess(
         return true;
     }
 
+    // Diagnostics only: a malformed or absent timing is dropped, never a failed playback.
+    internal static VoicePlaybackTiming? ReadPlaybackTiming(JsonElement value)
+    {
+        if (!value.TryGetProperty("playback", out var playback) || playback.ValueKind != JsonValueKind.Object
+            || !playback.TryGetProperty("startedAt", out var started) || started.ValueKind != JsonValueKind.String
+            || !DateTime.TryParse(started.GetString(), System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var startedAt))
+            return null;
+        DateTime? endedAt = playback.TryGetProperty("endedAt", out var ended) && ended.ValueKind == JsonValueKind.String
+            && DateTime.TryParse(ended.GetString(), System.Globalization.CultureInfo.InvariantCulture,
+                System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal, out var parsedEnd)
+            ? parsedEnd : null;
+        var waited = playback.TryGetProperty("waitedMs", out var waitedValue) && waitedValue.ValueKind == JsonValueKind.Number
+            && waitedValue.TryGetInt32(out var milliseconds) && milliseconds >= 0 ? milliseconds : 0;
+        var outcome = playback.TryGetProperty("waitOutcome", out var outcomeValue) && outcomeValue.ValueKind == JsonValueKind.String
+            && outcomeValue.GetString() is "none" or "quiet" or "waited" or "timeout" or "interrupted"
+            ? outcomeValue.GetString()! : "none";
+        return new(startedAt, endedAt, waited, outcome);
+    }
+
     internal static bool TryReadVoiceResult(
         JsonElement value,
         out Guid operationId,
@@ -2649,7 +2680,7 @@ internal sealed partial class CloakBridgeProcess(
         }
         if (!value.TryGetProperty("session", out var session)
             || !TryReadVoiceSession(session, out var parsedSession)) return false;
-        result = new(true, parsedSession, null);
+        result = new(true, parsedSession, null, ReadPlaybackTiming(value));
         return true;
     }
 
@@ -2893,7 +2924,14 @@ internal sealed partial class CloakBridgeProcess(
 internal sealed record VoiceOperationResult(
     bool Succeeded,
     ChannelVoiceSession? Session,
-    string? Error);
+    string? Error,
+    VoicePlaybackTiming? Playback = null);
+
+/// <summary>When a played chunk really started and ended in the room, and how long it first waited for
+/// dead air (WaitOutcome: none, quiet, waited, timeout or interrupted).</summary>
+internal sealed record VoicePlaybackTiming(DateTime StartedAt, DateTime? EndedAt, int WaitedMs, string WaitOutcome);
+
+internal sealed record ChannelVoicePlayback(ChannelVoiceSession Session, VoicePlaybackTiming? Timing);
 
 internal sealed record AttachmentOperationResult(
     bool Succeeded,

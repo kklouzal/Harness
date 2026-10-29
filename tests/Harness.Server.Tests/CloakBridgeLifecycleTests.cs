@@ -706,7 +706,7 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
             var lastSpool = spools.Reserve(account, last, ".audio", "N");
             var result = await bridge.PlayOwnedAudioAsync(new("server", "channel"), lastSpool, deadline.Token);
             await lastSpool.ConsumerCompletion.Task.WaitAsync(deadline.Token);
-            Assert.Equal("disconnected", result.Status);
+            Assert.Equal("disconnected", result.Session.Status);
             Assert.False(File.Exists(last));
             Assert.Equal(0, spools.OwnerCount);
         }

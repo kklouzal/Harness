@@ -24,8 +24,11 @@ internal sealed class ChannelVoiceActivityWorker(
     ChannelVoiceActivityWakeSignal wakeSignal,
     DatabaseInitializationReadiness readiness,
     TimeProvider timeProvider,
-    ILogger<ChannelVoiceActivityWorker> logger) : BackgroundService
+    ILogger<ChannelVoiceActivityWorker> logger,
+    ChannelVoiceActivityLog? activityLog = null) : BackgroundService
 {
+    private static readonly TimeSpan PruneInterval = TimeSpan.FromHours(1);
+    private long? _prunedAt;
     internal const int TtlSeconds = 45;
     internal static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(20);
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(1);
@@ -49,7 +52,17 @@ internal sealed class ChannelVoiceActivityWorker(
         {
             while (!stoppingToken.IsCancellationRequested)
             {
-                try { await ReconcileOnceAsync(stoppingToken); }
+                try
+                {
+                    await ReconcileOnceAsync(stoppingToken);
+                    // The voice activity log keeps 30 days; old rows go in bounded batches each hour.
+                    if (activityLog is not null
+                        && (_prunedAt is not { } prunedAt || timeProvider.GetElapsedTime(prunedAt) >= PruneInterval))
+                    {
+                        _prunedAt = timeProvider.GetTimestamp();
+                        while (await activityLog.PruneAsync(stoppingToken) > 0 && !stoppingToken.IsCancellationRequested) { }
+                    }
+                }
                 catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
                 {
                     if (logger.IsEnabled(LogLevel.Warning))

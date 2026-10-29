@@ -446,7 +446,8 @@ internal sealed class ChannelInboxWorker(
     ProviderPluginDescriptorCatalog? providerPlugins = null,
     McpElicitationService? mcpElicitations = null,
     RunCancellationCoordinator? runCancellation = null,
-    ChannelVoiceActivityWakeSignal? voiceActivityWakeSignal = null) : BackgroundService
+    ChannelVoiceActivityWakeSignal? voiceActivityWakeSignal = null,
+    ChannelVoiceActivityLog? voiceActivity = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -1085,6 +1086,15 @@ internal sealed class ChannelInboxWorker(
         await ChannelVoiceCoalescing.RecordAsync(connection, transaction, route, outcome.RunId!.Value, candidate,
             supersedeId, waiting.Joined, waiting.Ignored, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (candidate is not null && voiceActivity is not null)
+            await voiceActivity.RecordAsync(new(receipt.OwnerUserId, receipt.AccountId, "supersede", DateTime.UtcNow,
+                receipt.Address.ScopeId, receipt.Address.ConversationId, receipt.NativeUserId,
+                NativeMessageId: receipt.NativeMessageId, RunId: outcome.RunId,
+                Detail: new
+                {
+                    supersededRunId = candidate.RunId, generation = candidate.Generation + 1,
+                    utterances = utterances.Count, cancelledWhileRunning = cancelled?.StartedAt is not null
+                }), CancellationToken.None);
         if (candidate is not null)
         {
             // Durable first; the worker that still executes the cancelled turn stops at its next check.

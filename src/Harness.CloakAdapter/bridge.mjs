@@ -267,6 +267,7 @@ function startVoiceReceiveRepair(session, connection, room, speakerAllowed) {
       const delay = backoff ? Math.min(VOICE_REPAIR_MAX_BACKOFF_MS, backoff.delay * 2) : VOICE_REPAIR_FIRST_BACKOFF_MS
       voiceRepairBackoff.set(identity, { until: now + delay, delay })
       countVoiceDiagnostic(`repair-${reason}`, identity)
+      emitVoiceEvent('receive_repair', connection, { userId: identity, reason })
       void voiceQueue.runInternal(async () => {
         if (session !== voiceMedia || session.isClosed) return
         const key = client?.voiceKeys?.getVoiceKey(connection.serverId)
@@ -278,6 +279,11 @@ function startVoiceReceiveRepair(session, connection, room, speakerAllowed) {
     }
   }, VOICE_REPAIR_CHECK_MS)
   timer.unref?.()
+}
+// A durable voice moment for Core's activity log (ChannelVoiceActivityLog): identities and times only.
+function emitVoiceEvent(kind, connection, fields = {}) {
+  emit({ type: 'voice_event', kind, scopeId: connection?.serverId ?? null,
+    conversationId: connection?.channelId ?? null, occurredAt: new Date().toISOString(), ...fields })
 }
 function reportVoiceDiagnostics() {
   for (const [identity, peak] of voiceLevels) voiceDiagnostics.set(`peak:${identity}`, peak)
@@ -2103,6 +2109,7 @@ async function ensureMediaCaptureRuntime() {
 
 async function detachVoiceMedia() {
   const session = voiceMedia
+  if (session) emitVoiceEvent('bot_detached', voiceMediaConnection)
   invalidateVoiceContext()
   const framesClosed = voiceReceiveFrames?.close().then(() => null, reason => reason)
   invalidateMediaCaptures('Cloak voice media is detaching.')
@@ -2274,6 +2281,7 @@ async function attachVoiceMedia(connection) {
   // Media capture must not observe that intermediate state or alter its taps.
   attached = true
   voiceCaptureReady = session.scope === 'room' && voiceReceiveError === null
+  emitVoiceEvent('bot_attached', connection, { participants: voiceCaptureRoom?.remoteParticipants?.size ?? null })
 }
 
 // SDK 0.7.1 ends a session for good when the engine drops its room: every voice
@@ -5364,6 +5372,7 @@ export function createMediaCommandRuntime({ getRuntime, getSession, lookupUser, 
 }
 
 async function handleVoice(command) {
+  let playbackTiming = null
   try {
     if (!client?.user) throw new Error('Cloak client is not ready.')
     validateVoiceCommand(command)
@@ -5382,11 +5391,14 @@ async function handleVoice(command) {
       if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
         throw new Error('Cloak voice media is unavailable, disconnected or its receive stream failed.')
       const audioPath = await validateVoiceAudioPath(command.audioPath)
+      let waitOutcome = 'none'
+      const waitStartedAt = performance.now()
       if (command.awaitQuiet === true) {
         const media = voiceMedia
-        countVoiceDiagnostic(`dead-air-${await waitForVoiceDeadAir({
-          isCurrent: () => voiceMedia === media && media?.isClosed !== true })}`)
+        waitOutcome = await waitForVoiceDeadAir({ isCurrent: () => voiceMedia === media && media?.isClosed !== true })
+        countVoiceDiagnostic(`dead-air-${waitOutcome}`)
       }
+      const waitedMs = Math.round(performance.now() - waitStartedAt)
       // Synthesis, spool validation and the dead-air wait can outlive a manual move or auto-follow.
       // Bind playback to its source room with no await before starting the player.
       validateVoicePlaybackTarget(command, client.voiceConnection())
@@ -5397,8 +5409,10 @@ async function handleVoice(command) {
       voiceDecoder = decoder
       const playbackOwner = voiceNativeOwner
       let playbackError = null
+      playbackTiming = { startedAt: new Date().toISOString(), endedAt: null, waitedMs, waitOutcome }
       try {
         await playAndDrainVoiceResource(voiceMedia.player, decoder.resource, playbackOwner)
+        playbackTiming.endedAt = new Date().toISOString()
       }
       catch (reason) { playbackError = reason }
       try { decoder.stop(); await decoder.settled() }
@@ -5409,7 +5423,8 @@ async function handleVoice(command) {
         throw new Error('Cloak voice playback was interrupted by a session change.')
     }
     emit({ type: 'voice_result', operationId: command.operationId,
-      succeeded: true, session: voiceSessionEnvelope(client) })
+      succeeded: true, session: voiceSessionEnvelope(client),
+      ...(command.type === 'voice_play' && playbackTiming ? { playback: playbackTiming } : {}) })
     voiceRuntime?.refreshContextRoster()
   } catch (reason) {
     emit({ type: 'voice_result', operationId: safeCorrelationId(command?.operationId),
@@ -5791,6 +5806,8 @@ async function start(raw) {
   activeClient.on('voiceConnectionState', observeVoiceContext)
   activeClient.on('voiceKeyUpdate', ({ serverId }) => {
     countVoiceDiagnostic('key-update')
+    const keyConnection = activeClient.voiceConnection()
+    if (keyConnection?.serverId === serverId) emitVoiceEvent('key_update', keyConnection)
     const observed = activeClient.voiceConnection()
     if (!voiceMedia || !observed || observed.serverId !== serverId) return
     invalidateMediaCaptures('Cloak voice keys changed.')

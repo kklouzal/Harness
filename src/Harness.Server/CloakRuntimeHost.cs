@@ -502,7 +502,8 @@ internal sealed class CloakRuntimeHost(
     ChannelVoiceContextStore voiceContexts,
     CloakSpoolOwnership spools,
     ChannelRuntimeWakeSignal wakeSignal,
-    ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter
+    ILogger<CloakRuntimeHost> logger,
+    ChannelVoiceActivityLog? voiceActivity = null) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -714,6 +715,36 @@ internal sealed class CloakRuntimeHost(
             await process.SetTypingAsync(indicator, isTyping, cancellationToken);
     }
 
+    private static ChannelVoiceActivityEntry UtteranceDrop(ChannelAccountContext account, CloakVoiceUtterance utterance,
+        string outcome) =>
+        new(account.OwnerUserId, account.Id, "utterance", utterance.StartedAt ?? utterance.OccurredAt ?? DateTime.UtcNow,
+            utterance.ScopeId, utterance.ConversationId, utterance.NativeUserId, utterance.EndedAt,
+            utterance.NativeMessageId, Detail: new { outcome });
+
+    // A bridge voice_event (bot_attached, bot_detached, receive_repair, key_update). Diagnostics only:
+    // anything malformed is dropped.
+    internal static ChannelVoiceActivityEntry? ReadVoiceEvent(ChannelAccountContext account, JsonElement value)
+    {
+        string? Text(string name, int maximum = 500) =>
+            value.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.String
+            && property.GetString() is { Length: > 0 } text && text.Length <= maximum ? text : null;
+        var kind = Text("kind");
+        if (kind is not ("bot_attached" or "bot_detached" or "receive_repair" or "key_update")) return null;
+        var occurredAt = DateTime.TryParse(Text("occurredAt", 100), System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.AdjustToUniversal | System.Globalization.DateTimeStyles.AssumeUniversal,
+            out var parsed) ? parsed : DateTime.UtcNow;
+        int? participants = value.TryGetProperty("participants", out var count) && count.ValueKind == JsonValueKind.Number
+            && count.TryGetInt32(out var number) && number >= 0 ? number : null;
+        var reason = Text("reason", 50);
+        return new(account.OwnerUserId, account.Id, kind, occurredAt, Text("scopeId"), Text("conversationId"),
+            Text("userId"), Detail: kind switch
+            {
+                "bot_attached" => new { participants },
+                "receive_repair" => (object)new { reason },
+                _ => null
+            });
+    }
+
     public async Task SetBotStateAsync(
         Guid accountId,
         string scopeId,
@@ -879,7 +910,7 @@ internal sealed class CloakRuntimeHost(
 
     /// <param name="awaitQuiet">Hold the audio until nobody in the room is speaking (the first chunk of
     /// a reply: docs/channels.md, "Speaking into dead air").</param>
-    internal async Task<ChannelVoiceSession> PlayOwnedAudioAsync(
+    internal async Task<ChannelVoicePlayback> PlayOwnedAudioAsync(
         Guid accountId,
         ChannelVoiceTarget target,
         CloakSpoolOwnership.Lease spool,
@@ -1538,6 +1569,9 @@ internal sealed class CloakRuntimeHost(
                     voiceContexts.TryCapture(account, utterance, out var context);
                     if (context is null)
                     {
+                        if (voiceActivity is not null)
+                            await voiceActivity.RecordAsync(UtteranceDrop(account, utterance, "dropped_no_voice_context"),
+                                CancellationToken.None);
                         if (logger.IsEnabled(LogLevel.Information))
                             logger.LogInformation(
                                 "Dropped voice utterance from {NativeUserId} on account {AccountId}: no current voice context owns its session",
@@ -1549,6 +1583,9 @@ internal sealed class CloakRuntimeHost(
                     }
                     if (!voiceIngress.TryEnqueue(account, utterance, context))
                     {
+                        if (voiceActivity is not null)
+                            await voiceActivity.RecordAsync(UtteranceDrop(account, utterance, "dropped_admission_full"),
+                                CancellationToken.None);
                         await ReportVoiceIngressAsync(account, succeeded: false);
                         if (logger.IsEnabled(LogLevel.Warning))
                             logger.LogWarning(
@@ -1764,6 +1801,12 @@ internal sealed class CloakRuntimeHost(
                             credentials.ClearToken(account);
                         }
                     }
+                    break;
+                }
+            case "voice_event":
+                {
+                    if (voiceActivity is not null && ReadVoiceEvent(account, value) is { } entry)
+                        await voiceActivity.RecordAsync(entry, CancellationToken.None);
                     break;
                 }
             case "diagnostic":

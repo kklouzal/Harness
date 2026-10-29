@@ -301,6 +301,21 @@ Several people often address the agent in quick succession, before it has said a
 
 A reply does not talk over people. The bridge holds a reply's first audio chunk until nobody in the room has spoken for 0.7 seconds, judged from the voice server's active speakers (the unencrypted audio level, so it covers everyone, including people the bot cannot hear) and from the bot's own speech detection on the audio it receives. The rest of the reply then plays straight through. A room that never falls quiet still gets the answer after 30 seconds of waiting. While it waits the reply counts as unheard (the bot shows "Thinking…", see [Voice activity state](#voice-activity-state)) but is never superseded: new utterances become the next turn ([Voice turn coalescing](#voice-turn-coalescing)). A restart during the wait records the delivery as indeterminate.
 
+### Voice activity log
+
+`channel_voice_activity` keeps a compact timeline of each voice session for 30 days (pruned hourly in bounded batches), so a session can be reconstructed after the fact. Times are real-world UTC; no transcript text is copied (an utterance's transcript stays in `channel_inbound_events`, joined by `native_message_id`, and a reply's text in `channel_voice_outbox`, joined by `outbox_id`). Recording is best effort and never affects voice.
+
+| Kind | When | Fields |
+|---|---|---|
+| `utterance` | every utterance the bot captured, from any participant | speaker, `occurred_at`/`ended_at` = speech start and end; `detail`: `outcome` (`sent_to_agent`, `room_context`, `no_speech`, `dropped_not_collected`, `dropped_session_ended`, `dropped_no_voice_context`, `dropped_admission_full`, `failed`), `sttMs`, `characters` |
+| `agent_speech` | every reply delivery | `occurred_at`/`ended_at` = when the agent really started and stopped speaking; `detail`: `outcome` (`played`, `skipped_*`, `failed`), `chunks`, `chunksPlayed`, `characters`, `synthesisMs`, `deadAirWaitMs`, `deadAirOutcome` (`quiet`, `waited`, `timeout`, `interrupted`), `attempt` |
+| `supersede` | a rollback-and-combine | `run_id` = the combined turn; `detail`: `supersededRunId`, `generation`, `utterances`, `cancelledWhileRunning` |
+| `bot_attached`, `bot_detached` | the bot's audio joins or leaves a room | `detail.participants` on attach |
+| `receive_repair` | a participant's receive stream was repaired | speaker; `detail.reason` (`no-frames`, `undecrypted`) |
+| `key_update` | the server's voice key changed | |
+
+For example, the delay from someone finishing a request to the agent starting its answer is the `agent_speech` row's `occurred_at` minus the `ended_at` of the `utterance` rows whose inbound event's run produced that delivery.
+
 ### Voice receive repair
 
 Voice is end-to-end encrypted with a frame key per participant. The SDK installs the keys of the people it sees when the bot attaches to a room and of everyone who joins later; someone it misses at attach is undecryptable for the rest of the call, and LiveKit drops undecryptable frames without any event. The bridge therefore watches every allowed, unmuted participant who publishes audio. A working subscription delivers frames continuously, silence included, and the voice server reports speaking from the unencrypted audio level. When a participant has delivered no frame for 15 seconds, or the server says they are speaking while none of their frames has reached speech level for 8 seconds, the bridge re-installs every frame key and re-subscribes that participant's audio. Repairs back off per participant (30 seconds, doubling to 5 minutes).

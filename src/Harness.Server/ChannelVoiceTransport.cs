@@ -262,8 +262,19 @@ internal sealed class ChannelVoiceIngressWorker(
     ChannelVoiceContextStore contexts,
     ChannelVoiceContextAuthorization authorization,
     DatabaseInitializationReadiness readiness,
-    ILogger<ChannelVoiceIngressWorker> logger) : BackgroundService
+    ILogger<ChannelVoiceIngressWorker> logger,
+    ChannelVoiceActivityLog? activity = null) : BackgroundService
 {
+    // One utterance row of the voice activity log; the transcript itself stays in the inbound event.
+    private Task RecordUtteranceAsync(ChannelVoiceIngressItem item, string outcome, long? sttMs = null,
+        int? characters = null) =>
+        activity?.RecordAsync(new(item.Account.OwnerUserId, item.Account.Id, "utterance",
+            item.Utterance.StartedAt ?? item.Utterance.OccurredAt ?? DateTime.UtcNow,
+            item.Utterance.ScopeId, item.Utterance.ConversationId, item.Utterance.NativeUserId,
+            item.Utterance.EndedAt ?? item.Utterance.OccurredAt, item.Utterance.NativeMessageId,
+            Detail: new { outcome, sttMs, characters }), CancellationToken.None)
+        ?? Task.CompletedTask;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         Exception? primary = null;
@@ -321,12 +332,15 @@ internal sealed class ChannelVoiceIngressWorker(
                 if (logger.IsEnabled(LogLevel.Information))
                     logger.LogInformation("Ignored unauthorized Cloak voice speaker {NativeUserId} for account {AccountId}",
                         item.Utterance.NativeUserId, item.Account.Id);
+                await RecordUtteranceAsync(item, "dropped_not_collected");
                 return;
             }
             await using var audio = new FileStream(path, FileMode.Open, FileAccess.Read,
                 FileShare.Read, 81_920, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            var transcriptionStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             var transcription = await speech.TranscribeAsync(item.Account.OwnerUserId,
                 new(audio, item.Utterance.MediaType, FileName: Path.GetFileName(path)), requestToken);
+            var sttMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(transcriptionStarted).TotalMilliseconds;
             // Atomic acceptance detaches retirement cancellation before durable
             // original-route input begins; accepted input survives a later move.
             var authority = await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, requestToken);
@@ -337,6 +351,8 @@ internal sealed class ChannelVoiceIngressWorker(
                         "Dropped voice utterance from {NativeUserId} on account {AccountId}: {Reason}",
                         item.Utterance.NativeUserId, item.Account.Id,
                         authority.CanCollect ? "voice session ended" : "binding no longer collects this room");
+                await RecordUtteranceAsync(item, authority.CanCollect ? "dropped_session_ended" : "dropped_not_collected",
+                    sttMs, transcription.Text.Length);
                 return;
             }
             // No-speech is a successful provider result, with no transcript or
@@ -357,6 +373,8 @@ internal sealed class ChannelVoiceIngressWorker(
                         item.Utterance.NativeMessageId, null, transcription.Text,
                         item.Utterance.OccurredAt, "voice", NativeUserName: item.Utterance.NativeUserName), requestToken);
             }
+            await RecordUtteranceAsync(item, transcription.Text.Length == 0 ? "no_speech"
+                : authority.CanTrigger ? "sent_to_agent" : "room_context", sttMs, transcription.Text.Length);
             await cloak.ReportVoiceIngressAsync(item.Account, succeeded: true);
         }
         catch (OperationCanceledException) when (item.Spool.Token.IsCancellationRequested
@@ -367,6 +385,7 @@ internal sealed class ChannelVoiceIngressWorker(
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
+            await RecordUtteranceAsync(item, "failed");
             try { await cloak.ReportVoiceIngressAsync(item.Account, succeeded: false); }
             catch (Exception persistence)
             { throw new AggregateException("Cloak voice admission failed and its owned warning could not be recorded.", exception, persistence); }
@@ -544,7 +563,8 @@ internal sealed class ChannelVoiceOutboxWorker(
     ProviderSpeechService speech,
     CloakAdapterSettings settings,
     DatabaseInitializationReadiness readiness,
-    ILogger<ChannelVoiceOutboxWorker> logger) : BackgroundService
+    ILogger<ChannelVoiceOutboxWorker> logger,
+    ChannelVoiceActivityLog? activity = null) : BackgroundService
 {
     internal const int MaxSpokenResponseCharacters = 4_000;
     private const string TruncationNotice =
@@ -596,12 +616,48 @@ internal sealed class ChannelVoiceOutboxWorker(
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
     }
 
+    // What one delivery did, for the voice activity log (agent_speech).
+    private sealed class SpokenReply
+    {
+        internal string Outcome = "failed";
+        internal int Chunks;
+        internal int ChunksPlayed;
+        internal int Characters;
+        internal long SynthesisMs;
+        internal VoicePlaybackTiming? First;
+        internal DateTime? EndedAt;
+    }
+
     private async Task DeliverAsync(
         ChannelVoiceOutboxItem item,
         CancellationToken cancellationToken)
     {
+        var reply = new SpokenReply();
+        try { await DeliverAsync(item, reply, cancellationToken); }
+        finally
+        {
+            if (activity is not null)
+                await activity.RecordAsync(new(item.OwnerUserId, item.AccountId, "agent_speech",
+                    reply.First?.StartedAt ?? DateTime.UtcNow, item.Target.ScopeId, item.Target.ConversationId,
+                    EndedAt: reply.EndedAt, OutboxId: item.Id,
+                    Detail: new
+                    {
+                        outcome = reply.Outcome, chunks = reply.Chunks, chunksPlayed = reply.ChunksPlayed,
+                        characters = reply.Characters, synthesisMs = reply.SynthesisMs,
+                        deadAirWaitMs = reply.First?.WaitedMs, deadAirOutcome = reply.First?.WaitOutcome,
+                        attempt = item.AttemptNumber
+                    }), CancellationToken.None);
+        }
+    }
+
+    private async Task DeliverAsync(
+        ChannelVoiceOutboxItem item,
+        SpokenReply reply,
+        CancellationToken cancellationToken)
+    {
         if (!item.BindingActive)
         {
+            reply.Outcome = "skipped_binding_inactive";
             await store.CompleteAsync(item, "skipped",
                 "The source voice binding or account is no longer active.",
                 cancellationToken);
@@ -614,8 +670,10 @@ internal sealed class ChannelVoiceOutboxWorker(
                 item.AccountId.ToString("N"));
             var path = Path.Combine(directory, $"{Guid.NewGuid():N}.audio");
             var spool = await cloak.ReserveOwnedAudioAsync(item.AccountId, path, cancellationToken);
+            reply.Chunks++;
             if (spool is null)
             {
+                reply.Outcome = "skipped_not_media_ready";
                 await store.CompleteAsync(item, "skipped", "The bot was not media-ready in the source voice channel when the response completed.", cancellationToken);
                 return;
             }
@@ -628,21 +686,31 @@ internal sealed class ChannelVoiceOutboxWorker(
                 if (session.Status != "connected" || !session.CanSpeak
                     || session.ScopeId != item.Target.ScopeId || session.ConversationId != item.Target.ConversationId)
                 {
+                    reply.Outcome = "skipped_not_media_ready";
                     await store.CompleteAsync(item, "skipped", "The bot was not media-ready in the source voice channel when the response completed.", lifetime.Token);
                     return;
                 }
+                var synthesisStarted = System.Diagnostics.Stopwatch.GetTimestamp();
                 await WriteOwnedAudioAsync(spool, async (destination, token) =>
                     await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), lifetime.Token);
+                reply.SynthesisMs += (long)System.Diagnostics.Stopwatch.GetElapsedTime(synthesisStarted).TotalMilliseconds;
                 // A delivery that no longer holds its row unmarked is discarded unplayed. The first chunk
                 // waits in the bridge until the room is quiet; the rest follow it directly.
                 var firstChunk = first;
                 if (!await HandOverAsync(first, () => store.MarkFirstAudioAsync(item, lifetime.Token), async () =>
                     {
                         transferred = true;
-                        await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, lifetime.Token,
+                        var played = await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, lifetime.Token,
                             awaitQuiet: firstChunk);
+                        reply.ChunksPlayed++;
+                        reply.Characters += chunk.Length;
+                        if (firstChunk) reply.First = played.Timing;
+                        reply.EndedAt = played.Timing?.EndedAt ?? DateTime.UtcNow;
                     }))
+                {
+                    reply.Outcome = "skipped_settled_elsewhere";
                     return;
+                }
                 first = false;
             }
             catch (Exception exception) { primary = exception; throw; }
@@ -658,6 +726,7 @@ internal sealed class ChannelVoiceOutboxWorker(
             }
         }
         await store.CompleteAsync(item, "played", null, cancellationToken);
+        reply.Outcome = "played";
     }
 
     /// <summary>
