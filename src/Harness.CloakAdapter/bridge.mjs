@@ -16,7 +16,7 @@ import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKey
 import {
   ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakRestError,
   CloakSendTimeoutError,
-  Op, VoiceMediaSession,
+  BotState, Op, VoiceMediaSession,
   assertCardMessage, encodeBotEmbed,
   channelTypeName, ffmpegResource, pcmFrameBytes,
   parseFileRefs, parseMentions, userMention,
@@ -106,6 +106,8 @@ const directoryQueue = createBoundedSerialQueue(4)
 // work has separate admission so a full command backlog can never drop a media release.
 const voiceQueue = createBoundedSerialQueue(16, 16)
 const voiceStatusQueue = createBoundedSerialQueue(16)
+// Activity-state writes ("Thinking…" on the bot's member row and voice tile); the SDK paces them.
+const botStateQueue = createBoundedSerialQueue(16)
 const playbackStatusQueue = createBoundedSerialQueue(16)
 let quiescing = null
 let shutdownTask = null
@@ -4495,6 +4497,24 @@ async function handleActivity(command) {
   }
 }
 
+// Shows or clears "Thinking…" on the bot in one server (SDK setBotState, op 822). Core decides
+// when and refreshes it before its TTL ends, so a lost clear expires on its own.
+export async function handleBotState(command, activeClient = client) {
+  try {
+    if (!activeClient?.user || typeof activeClient.setBotState !== 'function')
+      throw new Error('Cloak client is not ready.')
+    if (!validString(command?.scopeId) || !['thinking', 'clear'].includes(command.state)
+        || !Number.isSafeInteger(command.ttlSeconds) || command.ttlSeconds < 3 || command.ttlSeconds > 60)
+      throw Object.assign(new Error('Invalid Cloak bot state command.'), { retryable: false })
+    await activeClient.setBotState(command.scopeId,
+      command.state === 'thinking' ? BotState.THINKING : BotState.CLEAR, { ttlSeconds: command.ttlSeconds })
+    emit({ type: 'bot_state_result', operationId: command.operationId, succeeded: true, retryable: false })
+  } catch (reason) {
+    emit({ type: 'bot_state_result', operationId: safeCorrelationId(command?.operationId),
+      succeeded: false, retryable: reason?.retryable !== false, error: safeError(reason) })
+  }
+}
+
 async function ensureVoiceSession(activeClient, target) {
   let current = activeClient.voiceConnection()
   if (current && (current.serverId !== target.scopeId
@@ -6110,6 +6130,11 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     } else if (value?.type === 'activity') {
       void sendQueue.run(() => handleActivity(value)).catch((reason) => emit({
         type: 'activity_result', activityId: safeCorrelationId(value?.activityId),
+        succeeded: false, retryable: true, error: safeError(reason),
+      }))
+    } else if (value?.type === 'bot_state') {
+      void botStateQueue.run(() => handleBotState(value)).catch((reason) => emit({
+        type: 'bot_state_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'voice_status') {

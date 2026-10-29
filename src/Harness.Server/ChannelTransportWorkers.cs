@@ -445,7 +445,8 @@ internal sealed class ChannelInboxWorker(
     ILogger<ChannelInboxWorker> logger,
     ProviderPluginDescriptorCatalog? providerPlugins = null,
     McpElicitationService? mcpElicitations = null,
-    RunCancellationCoordinator? runCancellation = null) : BackgroundService
+    RunCancellationCoordinator? runCancellation = null,
+    ChannelVoiceActivityWakeSignal? voiceActivityWakeSignal = null) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -718,6 +719,7 @@ internal sealed class ChannelInboxWorker(
                 runWakeSignal.Signal();
                 typingWakeSignal.Signal();
                 activityWakeSignal.Signal();
+                if (receipt.ChannelMode == "voice") voiceActivityWakeSignal?.Signal();
                 broadcaster.NotifyDurableStateChanged(
                     receipt.OwnerUserId, admission.ConversationId!.Value);
                 break;

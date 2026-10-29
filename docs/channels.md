@@ -298,6 +298,12 @@ Several people often address the agent in quick succession, before it has said a
 - **Identity.** The combined turn's request ID is derived from its events and their revisions (`channel-voice:` and a SHA-256), so a replay compares the same content hash. Every carried inbound event records the run that finally carried it (`channel_inbound_events.run_id`) and its own sender label; a superseded event is never lost, because its utterance is in the combined turn. Each supersede is recorded in `channel_voice_supersedes` (the hidden run, the combined run, the supersede count, and whether the turn was generating or waiting to be heard).
 - **Native edits.** An utterance that a combined turn carries is final: a native edit or delete of it is recorded as ignored (`combined_voice_turn`), because changing or cancelling the turn for one utterance would lose the others. A lone utterance keeps the ordinary edit and delete behaviour.
 
+### Voice activity state
+
+While Harness works on a voice turn, the Cloak bot shows **"Thinking…"** on its member-list row and its voice tile in that server (the SDK's activity state, `setBotState`). It appears as soon as the turn is admitted and stays until the spoken reply has finished playing. A turn that fails is cleared once its spoken failure notice has played; a turn that is cancelled or replaced by a combined turn is cleared at once, and a reply that never reaches voice clears after 60 seconds.
+
+The state is written with a 45-second expiry and refreshed every 20 seconds while the server is busy, so if the server, the bridge or the connection stops, the indicator disappears on its own within 45 seconds. It is presentation only: a write that fails is retried with backoff and never affects the turn. A Cloak backend without activity-state support (cloak-backend plan 146) makes the SDK reject the writes; Harness logs one warning per failing server and keeps backing off.
+
 ### Live voice context
 
 While a Cloak account listens in an enabled bound voice room, Harness maintains

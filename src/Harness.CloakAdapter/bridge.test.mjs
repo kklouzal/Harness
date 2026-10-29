@@ -5012,3 +5012,22 @@ test('a question card is retired from the cache or found again in history, idemp
       (error) => error.retryable === false)
   await assert.rejects(retireQuestionCard(retireCommand(), { capabilities: () => ({}) }, null), /not ready/)
 })
+
+test('bot state commands show and clear Thinking through the SDK and report their outcome', async () => {
+  const { handleBotState } = await import('./bridge.mjs')
+  const writes = []
+  const client = { user: { id: 'bot' }, async setBotState(scopeId, state, options) { writes.push([scopeId, state, options]) } }
+  const events = []
+  const original = process.stdout.write
+  process.stdout.write = (chunk) => { events.push(...String(chunk).trim().split('\n').map(line => JSON.parse(line))); return true }
+  try {
+    await handleBotState({ operationId: 'a', scopeId: 'server', state: 'thinking', ttlSeconds: 45 }, client)
+    await handleBotState({ operationId: 'b', scopeId: 'server', state: 'clear', ttlSeconds: 45 }, client)
+    await handleBotState({ operationId: 'c', scopeId: 'server', state: 'busy', ttlSeconds: 45 }, client)
+    await handleBotState({ operationId: 'd', scopeId: 'server', state: 'thinking', ttlSeconds: 90 }, client)
+  } finally { process.stdout.write = original }
+  assert.deepEqual(writes, [['server', 1, { ttlSeconds: 45 }], ['server', 0, { ttlSeconds: 45 }]])
+  const results = events.filter(event => event.type === 'bot_state_result')
+  assert.deepEqual(results.map(event => [event.operationId, event.succeeded, event.retryable]),
+    [['a', true, false], ['b', true, false], ['c', false, false], ['d', false, false]])
+})

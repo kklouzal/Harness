@@ -502,7 +502,7 @@ internal sealed class CloakRuntimeHost(
     ChannelVoiceContextStore voiceContexts,
     CloakSpoolOwnership spools,
     ChannelRuntimeWakeSignal wakeSignal,
-    ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport
+    ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport, ICloakBotStateWriter
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -712,6 +712,19 @@ internal sealed class CloakRuntimeHost(
         var process = await ReadReadyProcessAsync(accountId, cancellationToken);
         if (process is not null)
             await process.SetTypingAsync(indicator, isTyping, cancellationToken);
+    }
+
+    public async Task SetBotStateAsync(
+        Guid accountId,
+        string scopeId,
+        bool thinking,
+        int ttlSeconds,
+        CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken);
+        if (process is null)
+            throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
+        await process.SetBotStateAsync(scopeId, thinking, ttlSeconds, cancellationToken);
     }
 
     internal async Task SetActivityAsync(

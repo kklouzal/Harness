@@ -1180,6 +1180,9 @@ internal sealed partial class CloakBridgeProcess(
     private readonly Dictionary<Guid,
         TaskCompletionSource<(bool Succeeded, bool Retryable, string? Error)>>
         _pendingQuestionRetirements = [];
+    private readonly Dictionary<Guid,
+        TaskCompletionSource<(bool Succeeded, bool Retryable, string? Error)>>
+        _pendingBotState = [];
     private readonly Dictionary<Guid, TaskCompletionSource<VoiceOperationResult>>
         _pendingVoice = [];
     private readonly Dictionary<Guid, TaskCompletionSource<CloakChannelResolutionResult>>
@@ -1256,7 +1259,7 @@ internal sealed partial class CloakBridgeProcess(
         // Called under _gate. The corresponding Node queues are also bounded;
         // timeout of a caller is not an assertion that SDK work was canceled.
         if (_disposed || process.HasExited || _pending.Count + _pendingVoice.Count
-            + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count
+            + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingBotState.Count
             + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
             throw new ChannelAuthenticationUnavailableException("Cloak unresolved-operation admission is closed or exhausted; this operation was not dispatched.");
     }
@@ -1277,7 +1280,7 @@ internal sealed partial class CloakBridgeProcess(
                 return new(ChannelSendOutcome.Retryable,
                     "The Cloak bridge stopped before dispatch.");
             if (_pending.Count >= MaxPendingSends || _pending.Count + _pendingVoice.Count
-                + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count
+                + _pendingTyping.Count + _pendingActivity.Count + _pendingQuestionRetirements.Count + _pendingBotState.Count
                 + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
                 return new(ChannelSendOutcome.Retryable,
                     "Cloak has too many unresolved sends; this delivery was not dispatched.");
@@ -1781,6 +1784,43 @@ internal sealed partial class CloakBridgeProcess(
         }
     }
 
+    // Shows ("Thinking…") or clears the bot's activity state in one server for ttl seconds.
+    internal async Task SetBotStateAsync(string scopeId, bool thinking, int ttlSeconds,
+        CancellationToken cancellationToken)
+    {
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
+        if (string.IsNullOrWhiteSpace(scopeId) || ttlSeconds is < 3 or > 60)
+            throw new ChannelProtocolException("Cloak bot state target is invalid.");
+        var completion = new TaskCompletionSource<
+            (bool Succeeded, bool Retryable, string? Error)>(
+            TaskCreationOptions.RunContinuationsAsynchronously);
+        var operationId = Guid.NewGuid();
+        lock (_gate) { CheckPendingAdmission(); _pendingBotState.Add(operationId, completion); }
+        try
+        {
+            await WriteAsync(new
+            {
+                type = "bot_state",
+                operationId,
+                scopeId,
+                state = thinking ? "thinking" : "clear",
+                ttlSeconds
+            }, cancellationToken);
+            var result = await completion.Task.WaitAsync(TimeSpan.FromSeconds(30), cancellationToken);
+            if (!result.Succeeded)
+                throw new ChannelProtocolException(result.Error ?? "Cloak could not update the bot's activity state.");
+        }
+        catch (TimeoutException exception)
+        {
+            throw new ChannelProtocolException("Cloak did not report a bot state outcome before the timeout.", exception);
+        }
+        finally
+        {
+            lock (_gate) _pendingBotState.Remove(operationId);
+        }
+    }
+
     internal async Task<CloakChannelResolution> ResolveChannelAsync(
         ChannelNativeAddress address,
         CancellationToken cancellationToken)
@@ -2210,6 +2250,15 @@ internal sealed partial class CloakBridgeProcess(
                     lock (_gate) _pendingActivity.TryGetValue(activityId, out completion);
                     completion?.TrySetResult(activityResult);
                 }
+                else if (type == "bot_state_result"
+                         && TryReadActivityResult(value, out var botStateId,
+                             out var botStateResult, "operationId"))
+                {
+                    TaskCompletionSource<
+                        (bool Succeeded, bool Retryable, string? Error)>? completion;
+                    lock (_gate) _pendingBotState.TryGetValue(botStateId, out completion);
+                    completion?.TrySetResult(botStateResult);
+                }
                 else if (type == "question_retire_result"
                          && TryReadActivityResult(value, out var retirementId,
                              out var retirementResult, "operationId"))
@@ -2343,6 +2392,9 @@ internal sealed partial class CloakBridgeProcess(
                 foreach (var completion in _pendingQuestionRetirements.Values)
                     completion.TrySetResult((false, true,
                         "The Cloak bridge stopped before retiring the question card."));
+                foreach (var completion in _pendingBotState.Values)
+                    completion.TrySetResult((false, true,
+                        "The Cloak bridge stopped before updating the bot's activity state."));
                 foreach (var completion in _pendingVoice.Values)
                     completion.TrySetResult(new(false, null,
                         "The Cloak bridge stopped before updating its voice session."));
