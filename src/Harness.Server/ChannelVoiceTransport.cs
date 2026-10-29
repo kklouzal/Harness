@@ -490,11 +490,11 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
     }
 
     /// <summary>
-    /// The first-audio marker (docs/channels.md#voice-turn-coalescing): set by compare-and-set
-    /// immediately before the claimed delivery hands its first audio to the bridge. False when the
-    /// delivery no longer holds the row unmarked, because a combined voice turn superseded it
-    /// (<see cref="ChannelVoiceCoalescing"/>, which skips only rows without the marker): nothing may
-    /// be played then. Exactly one of the two compare-and-sets wins.
+    /// The first-audio marker: set by compare-and-set immediately before the claimed delivery hands its
+    /// first audio to the bridge (where it may still wait for the room to fall quiet). Restart recovery
+    /// reads it: a delivery interrupted before it was set was never heard and is skipped, one after it is
+    /// indeterminate. False when the delivery no longer holds the row unmarked (recovery or an
+    /// administrative change settled it meanwhile): nothing may be played then.
     /// </summary>
     internal async Task<bool> MarkFirstAudioAsync(ChannelVoiceOutboxItem item, CancellationToken cancellationToken)
     {
@@ -633,11 +633,14 @@ internal sealed class ChannelVoiceOutboxWorker(
                 }
                 await WriteOwnedAudioAsync(spool, async (destination, token) =>
                     await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), lifetime.Token);
-                // A superseded reply is never heard: its synthesized audio is discarded unplayed.
+                // A delivery that no longer holds its row unmarked is discarded unplayed. The first chunk
+                // waits in the bridge until the room is quiet; the rest follow it directly.
+                var firstChunk = first;
                 if (!await HandOverAsync(first, () => store.MarkFirstAudioAsync(item, lifetime.Token), async () =>
                     {
                         transferred = true;
-                        await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, lifetime.Token);
+                        await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, lifetime.Token,
+                            awaitQuiet: firstChunk);
                     }))
                     return;
                 first = false;
@@ -659,8 +662,8 @@ internal sealed class ChannelVoiceOutboxWorker(
 
     /// <summary>
     /// Hands one synthesized chunk to the bridge. Before the first chunk the first-audio marker is set by
-    /// compare-and-set (<see cref="ChannelVoiceOutboxStore.MarkFirstAudioAsync"/>); when that fails, a
-    /// combined voice turn superseded this reply, and nothing is played (false).
+    /// compare-and-set (<see cref="ChannelVoiceOutboxStore.MarkFirstAudioAsync"/>); when that fails, the
+    /// delivery was settled elsewhere, and nothing is played (false).
     /// </summary>
     internal static async Task<bool> HandOverAsync(bool firstChunk, Func<Task<bool>> markFirstAudio, Func<Task> play)
     {

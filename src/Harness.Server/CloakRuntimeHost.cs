@@ -877,11 +877,14 @@ internal sealed class CloakRuntimeHost(
         finally { _gate.Release(); }
     }
 
+    /// <param name="awaitQuiet">Hold the audio until nobody in the room is speaking (the first chunk of
+    /// a reply: docs/channels.md, "Speaking into dead air").</param>
     internal async Task<ChannelVoiceSession> PlayOwnedAudioAsync(
         Guid accountId,
         ChannelVoiceTarget target,
         CloakSpoolOwnership.Lease spool,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool awaitQuiet = false)
     {
         var transferred = false;
         Exception? primary = null;
@@ -893,7 +896,7 @@ internal sealed class CloakRuntimeHost(
             var process = await ReadReadyProcessAsync(accountId, cancellationToken)
                 ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
             transferred = true;
-            return await process.PlayOwnedAudioAsync(target, spool, cancellationToken);
+            return await process.PlayOwnedAudioAsync(target, spool, cancellationToken, awaitQuiet);
         }
         catch (Exception exception) { primary = exception; throw; }
         finally

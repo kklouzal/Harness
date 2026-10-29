@@ -226,8 +226,8 @@ internal static class ChannelVoiceCoalescing
         return new(joined, ignored);
     }
 
-    /// <summary>A voice turn that a combined turn may replace, with the utterances it carries.</summary>
-    internal sealed record Candidate(Guid RunId, bool Active, DateTime? StartedAt, int Generation,
+    /// <summary>A voice turn still being worked on that a combined turn may replace, with the utterances it carries.</summary>
+    internal sealed record Candidate(Guid RunId, DateTime? StartedAt, int Generation,
         IReadOnlyList<Utterance> Utterances);
 
     /// <summary>
@@ -238,8 +238,8 @@ internal static class ChannelVoiceCoalescing
 
     /// <summary>
     /// The conversation's latest run, row-locked, when it is still in the coalescing window and may be
-    /// superseded: a visible ordinary-context voice turn of this binding and address, active (queued or
-    /// running) or terminal with a reply (succeeded or failed), within the bounds, that has not run a tool
+    /// superseded: a visible ordinary-context voice turn of this binding and address that is still being
+    /// worked on (queued or running), within the bounds, that has not run a tool
     /// with possible side effects (<see cref="ReadOnlyBuiltInTools"/>, read-only MCP tools and MCP
     /// resource tools aside), and not followed by an explicit context reset of its scope. A claimed turn's provider must run tools through Harness
     /// (<see cref="ProviderCapabilities.DeferredToolExecution"/>), where every tool start is recorded
@@ -250,8 +250,9 @@ internal static class ChannelVoiceCoalescing
     /// to the run the caller hides). The run worker locks a run before its conversation, so the run and
     /// tool locks never wait: rows locked by other work make the result <see cref="Latest.Contended"/>.
     /// <see cref="Latest.Active"/> tells whether the latest run is queued or running, whether or not it
-    /// can be superseded. Whether a terminal turn's reply is still unheard is the caller's
-    /// compare-and-set (<see cref="SkipUnheardReplyAsync"/>).
+    /// can be superseded. A finished turn is never superseded: its reply is kept and spoken, even while it
+    /// waits for the room to fall quiet, and new utterances form the next turn (no generated work is
+    /// thrown away).
     /// </summary>
     internal static async Task<Latest> ReadLatestAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Route route, ProviderPluginDescriptorCatalog? providerPlugins, CancellationToken cancellationToken)
@@ -330,7 +331,7 @@ internal static class ChannelVoiceCoalescing
         }
         var isActive = status is "queued" or "running";
         var refused = new Latest(isActive, false, null);
-        if (!shaped || !inWindow || generation >= MaximumSupersedes || status is not ("queued" or "running" or "succeeded" or "failed"))
+        if (!isActive || !shaped || !inWindow || generation >= MaximumSupersedes)
             return refused;
         // An unclaimed (queued) run has executed nothing; a claimed one is judged by its provider snapshot.
         if (status != "queued" && !(providerType is not null && providerPlugins is not null && providerPlugins.TryGet(providerType, out var descriptor)
@@ -387,45 +388,7 @@ internal static class ChannelVoiceCoalescing
                     reader.GetString(3)));
             }
         }
-        return utterances.Count == 0 ? refused : new(isActive, false, new(runId, isActive, startedAt, generation, utterances));
-    }
-
-    /// <summary>
-    /// The supersede side of the first-audio compare-and-set: marks the terminal turn's reply skipped
-    /// while its first audio has not been handed to the bridge (queued, or claimed but still being
-    /// synthesized), creating the skipped row when the reply was not projected yet. False when the reply
-    /// is already being heard (or was otherwise settled): the turn then stays, and is spoken.
-    /// </summary>
-    internal static async Task<bool> SkipUnheardReplyAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid runId, CancellationToken cancellationToken)
-    {
-        await using var command = new NpgsqlCommand("""
-            INSERT INTO channel_voice_outbox (
-                id, owner_user_id, account_id, binding_id, source_event_id, source_run_id,
-                native_scope_id, native_conversation_id, content, status, last_error, completed_at, created_at)
-            SELECT gen_random_uuid(), e.owner_user_id, e.account_id, e.binding_id, e.id, r.id,
-                   e.native_scope_id, e.native_conversation_id,
-                   COALESCE(CASE WHEN r.status='succeeded' THEN terminal.content END,
-                       'Harness could not complete that request.'),
-                   'skipped', @reason, clock_timestamp(), r.created_at
-            FROM runs r
-            JOIN channel_inbound_events e ON e.id=r.channel_origin_event_id AND e.owner_user_id=r.owner_user_id
-            LEFT JOIN LATERAL (
-                SELECT content FROM messages
-                WHERE run_id=r.id AND owner_user_id=r.owner_user_id AND role='assistant'
-                ORDER BY run_sequence DESC, created_at DESC, id DESC LIMIT 1
-            ) terminal ON TRUE
-            WHERE r.id=@run
-            ON CONFLICT (source_run_id) WHERE source_run_id IS NOT NULL DO UPDATE
-            SET status='skipped', lease_until=NULL, last_error=EXCLUDED.last_error,
-                completed_at=clock_timestamp(), updated_at=clock_timestamp()
-            WHERE channel_voice_outbox.status IN ('queued','playing')
-              AND channel_voice_outbox.first_audio_at IS NULL
-            RETURNING id;
-            """, connection, transaction);
-        command.Parameters.AddWithValue("run", runId);
-        command.Parameters.AddWithValue("reason", "Superseded before it was played: a combined voice turn answers these utterances.");
-        return await command.ExecuteScalarAsync(cancellationToken) is Guid;
+        return utterances.Count == 0 ? refused : new(true, false, new(runId, startedAt, generation, utterances));
     }
 
     /// <summary>
@@ -451,7 +414,8 @@ internal static class ChannelVoiceCoalescing
             command.Parameters.AddWithValue("superseded", superseded.RunId);
             command.Parameters.AddWithValue("combined", combinedRunId);
             command.Parameters.AddWithValue("generation", superseded.Generation + 1);
-            command.Parameters.AddWithValue("reason", superseded.Active ? "generating" : "before_audio");
+            // Only a turn still being worked on is superseded now; 'before_audio' rows are historical.
+            command.Parameters.AddWithValue("reason", "generating");
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
         if (joined.Count > 0)

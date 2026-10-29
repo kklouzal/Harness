@@ -243,126 +243,44 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task SupersedeBeforeFirstAudioSkipsTheUnheardReplyAndLosesToAMarkedOne()
+    public async Task AFinishedReplyIsNeverSupersededItIsSpokenAndTheNextUtteranceIsItsOwnTurn()
     {
-        await WithVoiceFixtureAsync("before-audio", async voice =>
+        await WithVoiceFixtureAsync("finished-reply", async voice =>
         {
-            // Generated, not projected yet: a skipped delivery is recorded, and projection adds none.
+            // Generated, not projected yet: the reply is kept, and the next utterance is its own turn.
             var first = await voice.SayAsync("a1", "allowed", "james", "Nova, what's the weather?");
             var r1 = await voice.RunOfAsync(first);
             await voice.CompleteAsync(r1, "It is sunny.");
             var second = await voice.SayAsync("b1", "ann", null, "and Berlin?");
             var r2 = await voice.RunOfAsync(second);
-            Assert.Equal("succeeded:hidden", await voice.RunStateAsync(r1));
-            Assert.Equal(r2, await voice.RunOfAsync(first));
-            Assert.Equal("skipped:null", await ScalarAsync<string>(voice.Cs, """
-                SELECT status || ':' || COALESCE(first_audio_at::text, 'null') FROM channel_voice_outbox
-                WHERE source_run_id=@id AND last_error LIKE 'Superseded before it was played%'
-                """, r1));
-            await voice.Outbox.ProjectTerminalRunsAsync(CancellationToken.None);
-            Assert.Null(await voice.Outbox.ClaimAsync(CancellationToken.None));
+            Assert.NotEqual(r1, r2);
+            Assert.Equal("succeeded", await voice.RunStateAsync(r1));
+            Assert.Equal(r1, await voice.RunOfAsync(first));
+            Assert.Equal("[user: Ann]: and Berlin?", await voice.InputAsync(r2));
 
-            // Claimed and being synthesized: the supersede wins the compare-and-set, so the
-            // delivery's own marker fails and nothing is played.
-            await voice.CompleteAsync(r2, "Sunny in both.");
+            // Claimed and waiting to be spoken (synthesizing, or holding for dead air): it still
+            // plays, and a third utterance is again its own turn.
             await voice.Outbox.ProjectTerminalRunsAsync(CancellationToken.None);
-            var synthesizing = Require(await voice.Outbox.ClaimAsync(CancellationToken.None));
-            Assert.Equal("Sunny in both.", synthesizing.Content);
+            var waiting = Require(await voice.Outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("It is sunny.", waiting.Content);
+            await voice.CompleteAsync(r2, "Sunny in Berlin too.");
             var third = await voice.SayAsync("c1", "allowed", "james", "and Rome?");
             var r3 = await voice.RunOfAsync(third);
-            Assert.False(await voice.Outbox.MarkFirstAudioAsync(synthesizing, CancellationToken.None));
-            Assert.Equal("skipped", await ScalarAsync<string>(voice.Cs, "SELECT status FROM channel_voice_outbox WHERE id=@id", synthesizing.Id));
-            Assert.Equal("succeeded:hidden", await voice.RunStateAsync(r2));
-            Assert.Equal("[user: james]: Nova, what's the weather?\n\n[user: Ann]: and Berlin?\n\n[user: james]: and Rome?",
-                await voice.InputAsync(r3));
-            Assert.Equal("2:before_audio", await ScalarAsync<string>(voice.Cs,
-                "SELECT generation || ':' || reason FROM channel_voice_supersedes WHERE combined_run_id=@id", r3));
-            Assert.Equal([r3, r3, r3], new[] { await voice.RunOfAsync(first), await voice.RunOfAsync(second), await voice.RunOfAsync(third) });
+            Assert.Equal("succeeded", await voice.RunStateAsync(r2));
+            Assert.Equal("[user: james]: and Rome?", await voice.InputAsync(r3));
+            Assert.True(await voice.Outbox.MarkFirstAudioAsync(waiting, CancellationToken.None));
+            Assert.False(await voice.Outbox.MarkFirstAudioAsync(waiting, CancellationToken.None));
+            await voice.Outbox.CompleteAsync(waiting, "played", null, CancellationToken.None);
 
-            // Its first audio handed over: the reply stands and the next utterance is its own turn.
-            await voice.CompleteAsync(r3, "Sunny in all three.");
+            // The replies are spoken in order; nothing was skipped or superseded.
             await voice.Outbox.ProjectTerminalRunsAsync(CancellationToken.None);
-            var playing = Require(await voice.Outbox.ClaimAsync(CancellationToken.None));
-            Assert.True(await voice.Outbox.MarkFirstAudioAsync(playing, CancellationToken.None));
-            Assert.False(await voice.Outbox.MarkFirstAudioAsync(playing, CancellationToken.None));
-            var fourth = await voice.SayAsync("d1", "ann", null, "thanks!");
-            var r4 = await voice.RunOfAsync(fourth);
-            Assert.Equal("succeeded", await voice.RunStateAsync(r3));
-            Assert.Equal("playing", await ScalarAsync<string>(voice.Cs, "SELECT status FROM channel_voice_outbox WHERE id=@id", playing.Id));
-            Assert.Equal("[user: Ann]: thanks!", await voice.InputAsync(r4));
-            Assert.Equal($"channel:{fourth:N}:0", await ScalarAsync<string>(voice.Cs, "SELECT request_id FROM runs WHERE id=@id", r4));
-            Assert.Equal(2L, await voice.SupersedesAsync());
+            var next = Require(await voice.Outbox.ClaimAsync(CancellationToken.None));
+            Assert.Equal("Sunny in Berlin too.", next.Content);
+            Assert.Equal(0L, await voice.SupersedesAsync());
+            foreach (var run in new[] { r1, r2 })
+                Assert.Equal(0L, await ScalarAsync<long>(voice.Cs,
+                    "SELECT count(*) FROM channel_voice_outbox WHERE source_run_id=@id AND status='skipped'", run));
         });
-    }
-
-    [PostgreSqlFact]
-    public async Task TheFirstAudioCompareAndSetHasExactlyOneWinnerUnderConcurrency()
-    {
-        await WithVoiceFixtureAsync("cas-race", async voice =>
-        {
-            async Task<ChannelVoiceOutboxItem> SynthesizingAsync(string key)
-            {
-                var run = await voice.RunOfAsync(await voice.SayAsync(key, "allowed", "james", key));
-                await voice.CompleteAsync(run, "reply " + key);
-                await voice.Outbox.ProjectTerminalRunsAsync(CancellationToken.None);
-                return Require(await voice.Outbox.ClaimAsync(CancellationToken.None));
-            }
-            async Task<bool> SkipAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid deliveryId) =>
-                await ChannelVoiceCoalescing.SkipUnheardReplyAsync(connection, transaction,
-                    await ScalarAsync<Guid>(voice.Cs, "SELECT source_run_id FROM channel_voice_outbox WHERE id=@id", deliveryId),
-                    CancellationToken.None);
-
-            // The supersede's compare-and-set holds the row: the marker waits for it, then fails.
-            var first = await SynthesizingAsync("one");
-            await using (var connection = new NpgsqlConnection(voice.Cs))
-            {
-                await connection.OpenAsync();
-                await using var transaction = await connection.BeginTransactionAsync();
-                Assert.True(await SkipAsync(connection, transaction, first.Id));
-                var marker = voice.Outbox.MarkFirstAudioAsync(first, CancellationToken.None);
-                await Task.Delay(300);
-                Assert.False(marker.IsCompleted);
-                await transaction.CommitAsync();
-                Assert.False(await marker);
-            }
-            // A supersede that rolls back (its admission was refused) leaves the delivery to play.
-            await ExecuteAsync(voice.Cs, "UPDATE runs SET transcript_hidden_by=NULL WHERE conversation_id=@id", voice.Conversation.Id);
-            var second = await SynthesizingAsync("two");
-            await using (var connection = new NpgsqlConnection(voice.Cs))
-            {
-                await connection.OpenAsync();
-                await using var transaction = await connection.BeginTransactionAsync();
-                Assert.True(await SkipAsync(connection, transaction, second.Id));
-                var marker = voice.Outbox.MarkFirstAudioAsync(second, CancellationToken.None);
-                await Task.Delay(300);
-                await transaction.RollbackAsync();
-                Assert.True(await marker);
-            }
-            // The marker holds the row first: the supersede waits for it, then loses.
-            var third = await SynthesizingAsync("three");
-            await using (var connection = new NpgsqlConnection(voice.Cs))
-            {
-                await connection.OpenAsync();
-                await using var hold = await connection.BeginTransactionAsync();
-                await using (var mark = new NpgsqlCommand(
-                    "UPDATE channel_voice_outbox SET first_audio_at=clock_timestamp() WHERE id=@id AND first_audio_at IS NULL",
-                    connection, hold))
-                {
-                    mark.Parameters.AddWithValue("id", third.Id);
-                    Assert.Equal(1, await mark.ExecuteNonQueryAsync());
-                }
-                await using var other = new NpgsqlConnection(voice.Cs);
-                await other.OpenAsync();
-                await using var supersede = await other.BeginTransactionAsync();
-                var skip = SkipAsync(other, supersede, third.Id);
-                await Task.Delay(300);
-                Assert.False(skip.IsCompleted);
-                await hold.CommitAsync();
-                Assert.False(await skip);
-                await supersede.RollbackAsync();
-            }
-            Assert.Equal("playing", await ScalarAsync<string>(voice.Cs, "SELECT status FROM channel_voice_outbox WHERE id=@id", third.Id));
-        }, coalescing: false);
     }
 
     [PostgreSqlFact]

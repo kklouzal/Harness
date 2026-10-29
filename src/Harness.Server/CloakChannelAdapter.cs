@@ -2077,15 +2077,17 @@ internal sealed partial class CloakBridgeProcess(
     internal Task<ChannelVoiceSession> PlayOwnedAudioAsync(
         ChannelVoiceTarget target,
         CloakSpoolOwnership.Lease spool,
-        CancellationToken cancellationToken) =>
-        VoiceOperationAsync("voice_play", target, cancellationToken, spool);
+        CancellationToken cancellationToken,
+        bool awaitQuiet = false) =>
+        VoiceOperationAsync("voice_play", target, cancellationToken, spool, awaitQuiet: awaitQuiet);
 
     private async Task<ChannelVoiceSession> VoiceOperationAsync(
         string type,
         ChannelVoiceTarget? target,
         CancellationToken cancellationToken,
         CloakSpoolOwnership.Lease? spool = null,
-        bool refreshRoster = true)
+        bool refreshRoster = true,
+        bool awaitQuiet = false)
     {
         var audioPath = spool?.Path;
         var callerCancellation = cancellationToken;
@@ -2117,6 +2119,7 @@ internal sealed partial class CloakBridgeProcess(
                 ["audioPath"] = audioPath
             };
             if (type == "voice_status") command["refreshRoster"] = refreshRoster;
+            if (type == "voice_play" && awaitQuiet) command["awaitQuiet"] = true;
             await WriteAsync(command, cancellationToken, beforeWrite: () =>
             {
                 if (audioPath is not null) _pendingSpools.Add(operationId, [audioPath]);

@@ -163,6 +163,7 @@ function recordVoiceLevel(identity, frame) {
   voiceLevels.set(identity, Math.max(voiceLevels.get(identity) ?? 0, peak))
   if (frameIsSpeech(frame, VOICE_VAD_THRESHOLD)) {
     voiceLastLoudAt.set(identity, now)
+    voiceRoomSpeechAt = now
     countVoiceDiagnostic('speech-frame', identity)
   }
 }
@@ -185,6 +186,35 @@ const VOICE_REPAIR_MAX_BACKOFF_MS = 300_000
 const LIVEKIT_TRACK_KIND_AUDIO = 1
 const voiceLastFrameAt = new Map()
 const voiceLastLoudAt = new Map()
+// Who is speaking in the bot's room right now (the SFU's active speakers, from the unencrypted audio
+// level, without the bot), and when anyone last spoke (that list or a decoded frame at speech level).
+let voiceRoomSpeakers = new Set()
+let voiceRoomSpeechAt = Number.NEGATIVE_INFINITY
+
+// A reply's first chunk waits for dead air: nobody speaking for VOICE_DEAD_AIR_MS. A room that never
+// falls quiet still gets its answer after VOICE_DEAD_AIR_MAX_WAIT_MS.
+const VOICE_DEAD_AIR_MS = 700
+const VOICE_DEAD_AIR_MAX_WAIT_MS = 30_000
+export async function waitForVoiceDeadAir({
+  isCurrent,
+  now = () => performance.now(),
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  speaking = () => voiceRoomSpeakers.size > 0,
+  lastSpeechAt = () => voiceRoomSpeechAt,
+  quietMs = VOICE_DEAD_AIR_MS,
+  maxWaitMs = VOICE_DEAD_AIR_MAX_WAIT_MS,
+} = {}) {
+  const startedAt = now()
+  let waited = false
+  for (;;) {
+    if (!isCurrent()) return 'interrupted'
+    const at = now()
+    if (!speaking() && at - lastSpeechAt() >= quietMs) return waited ? 'waited' : 'quiet'
+    if (at - startedAt >= maxWaitMs) return 'timeout'
+    waited = true
+    await sleep(100)
+  }
+}
 const voiceSubscribedAt = new Map()
 const voiceRepairBackoff = new Map()
 
@@ -199,10 +229,19 @@ export function voiceReceiveNeedsRepair({ now, startedAt, subscribedAt = 0, last
 function startVoiceReceiveRepair(session, connection, room, speakerAllowed) {
   const startedAt = performance.now()
   const sfuSpeakingAt = new Map()
+  voiceRoomSpeakers = new Set()
   const onSpeakers = (speakers) => {
+    if (session !== voiceMedia) return
     const now = performance.now()
+    const speaking = new Set()
     for (const participant of Array.isArray(speakers) ? speakers : [])
-      if (validString(participant?.identity)) sfuSpeakingAt.set(participant.identity, now)
+      if (validString(participant?.identity) && participant.identity !== session.identity) {
+        sfuSpeakingAt.set(participant.identity, now)
+        speaking.add(participant.identity)
+      }
+    // Speech that just ended still counts as speech now, so dead air starts at this moment.
+    if (speaking.size > 0 || voiceRoomSpeakers.size > 0) voiceRoomSpeechAt = now
+    voiceRoomSpeakers = speaking
   }
   room.on?.('activeSpeakersChanged', onSpeakers)
   const timer = setInterval(() => {
@@ -1895,6 +1934,9 @@ export function validateVoiceCommand(command) {
   if (Object.hasOwn(command, 'refreshRoster')
       && (command.type !== 'voice_status' || typeof command.refreshRoster !== 'boolean'))
     throw new Error('Invalid Cloak voice roster refresh setting.')
+  if (Object.hasOwn(command, 'awaitQuiet')
+      && (command.type !== 'voice_play' || typeof command.awaitQuiet !== 'boolean'))
+    throw new Error('Invalid Cloak voice playback wait setting.')
   if (command.type === 'voice_join') {
     if (!validString(command.scopeId) || !validString(command.conversationId))
       throw new Error('Invalid Cloak voice target.')
@@ -5340,7 +5382,12 @@ async function handleVoice(command) {
       if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
         throw new Error('Cloak voice media is unavailable, disconnected or its receive stream failed.')
       const audioPath = await validateVoiceAudioPath(command.audioPath)
-      // Synthesis and spool validation can outlive a manual move or auto-follow.
+      if (command.awaitQuiet === true) {
+        const media = voiceMedia
+        countVoiceDiagnostic(`dead-air-${await waitForVoiceDeadAir({
+          isCurrent: () => voiceMedia === media && media?.isClosed !== true })}`)
+      }
+      // Synthesis, spool validation and the dead-air wait can outlive a manual move or auto-follow.
       // Bind playback to its source room with no await before starting the player.
       validateVoicePlaybackTarget(command, client.voiceConnection())
       if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)

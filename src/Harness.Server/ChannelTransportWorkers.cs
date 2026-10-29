@@ -1020,10 +1020,10 @@ internal sealed class ChannelInboxWorker(
 
     // Voice turn coalescing (ChannelVoiceCoalescing), in the head event's admission transaction, which
     // holds the owner, event, binding and agent locks. One commit either supersedes the conversation's
-    // unheard voice turn (cancelled first when still active, so admission finds no active run, or its
-    // reply skipped by the first-audio compare-and-set) and admits the combined turn that hides it, or
-    // admits the head with every waiting utterance; any refusal rolls all of it back. While an active
-    // turn cannot be superseded the head waits (Busy) as before.
+    // voice turn that is still being worked on (cancelled first, so admission finds no active run) and
+    // admits the combined turn that hides it, or admits the head with every waiting utterance; any
+    // refusal rolls all of it back. While an active turn cannot be superseded the head waits (Busy) as
+    // before. A finished turn is never superseded: its reply is spoken and this utterance is the next turn.
     private async Task<ConversationTurnAdmissionOutcome> AdmitVoiceTurnAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
@@ -1044,10 +1044,7 @@ internal sealed class ChannelInboxWorker(
         if (candidate is not null && (candidate.Utterances.Count + 1 > ChannelVoiceCoalescing.MaximumUtterances
                 || candidate.Utterances.Sum(ChannelVoiceCoalescing.ContentBytes) + ChannelVoiceCoalescing.ContentBytes(head)
                     > ChannelVoiceCoalescing.MaximumContentBytes))
-        {
-            if (candidate.Active) return new(ConversationTurnAdmissionStatus.Busy);
-            candidate = null;
-        }
+            return new(ConversationTurnAdmissionStatus.Busy);
         var carried = candidate is null ? [head] : candidate.Utterances.Append(head).ToList();
         var waiting = await ChannelVoiceCoalescing.ReadWaitingAsync(connection, transaction, route, receipt.Id, createdAt,
             ChannelVoiceCoalescing.MaximumUtterances - carried.Count,
@@ -1064,27 +1061,14 @@ internal sealed class ChannelInboxWorker(
             existing.Parameters.AddWithValue("conversation", route.ConversationId);
             existing.Parameters.AddWithValue("request", requestId);
             if (await existing.ExecuteScalarAsync(cancellationToken) is true)
-            {
-                if (candidate.Active) return new(ConversationTurnAdmissionStatus.Busy);
-                candidate = null;
-                utterances = [head, .. waiting.Joined];
-                requestId = ChannelVoiceCoalescing.RequestId(utterances);
-            }
+                return new(ConversationTurnAdmissionStatus.Busy);
         }
         RunCancellationMutation? cancelled = null;
-        if (candidate is { Active: true })
+        if (candidate is not null)
         {
             cancelled = await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
                 receipt.OwnerUserId, candidate.RunId, cancellationToken)
                 ?? throw new InvalidOperationException("A locked active voice turn could not be cancelled.");
-        }
-        else if (candidate is not null
-                 && !await ChannelVoiceCoalescing.SkipUnheardReplyAsync(connection, transaction, candidate.RunId, cancellationToken))
-        {
-            // Its reply is already being heard: the turn stands, and these utterances form the next one.
-            candidate = null;
-            utterances = [head, .. waiting.Joined];
-            requestId = ChannelVoiceCoalescing.RequestId(utterances);
         }
         var supersedeId = candidate is null ? (Guid?)null : Guid.NewGuid();
         var outcome = await turnAdmission.AdmitInTransactionAsync(

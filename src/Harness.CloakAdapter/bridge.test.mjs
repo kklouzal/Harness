@@ -5052,3 +5052,34 @@ test('voice receive repair fires for a stream with no frames or with speech the 
   assert.equal(voiceReceiveNeedsRepair({ ...base, now: 60_000, lastFrameAt: 59_990, lastLoudAt: 59_000,
     sfuSpeakingAt: 59_500 }), null)
 })
+
+test('a reply waits for dead air before it starts, and a room that never quiets still gets it', async () => {
+  const { waitForVoiceDeadAir, validateVoiceCommand } = await import('./bridge.mjs')
+  let clock = 0
+  const sleep = async (ms) => { clock += ms }
+  const run = (speakingUntil, lastSpeechAt) => waitForVoiceDeadAir({
+    isCurrent: () => true, now: () => clock, sleep,
+    speaking: () => clock < speakingUntil, lastSpeechAt: () => Math.min(clock, Math.max(lastSpeechAt, speakingUntil)),
+  })
+  clock = 10_000
+  assert.equal(await run(0, 0), 'quiet')
+  // Someone is talking: playback starts 700 ms after they stop.
+  clock = 10_000
+  assert.equal(await run(12_000, 0), 'waited')
+  assert.ok(clock >= 12_700 && clock < 12_900, `started at ${clock}`)
+  // Speech ended 300 ms ago: wait out the rest of the gap.
+  clock = 10_000
+  assert.equal(await run(0, 9_700), 'waited')
+  assert.ok(clock >= 10_400 && clock < 10_600)
+  // Never quiet: the answer still plays after 30 s.
+  clock = 0
+  assert.equal(await run(Number.POSITIVE_INFINITY, 0), 'timeout')
+  assert.ok(clock >= 30_000 && clock < 30_200)
+  // A room change while waiting ends the wait.
+  assert.equal(await waitForVoiceDeadAir({ isCurrent: () => false }), 'interrupted')
+  assert.equal(validateVoiceCommand({ type: 'voice_play', operationId: 'p', audioPath: '/a', scopeId: 's',
+    conversationId: 'c', awaitQuiet: true }).awaitQuiet, true)
+  assert.throws(() => validateVoiceCommand({ type: 'voice_status', operationId: 's', awaitQuiet: true }))
+  assert.throws(() => validateVoiceCommand({ type: 'voice_play', operationId: 'p', audioPath: '/a', scopeId: 's',
+    conversationId: 'c', awaitQuiet: 'yes' }))
+})
