@@ -2,8 +2,8 @@ import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
 import { spawn } from 'node:child_process'
-import { lstat, readFile, unlink, writeFile } from 'node:fs/promises'
-import { dirname, relative, resolve } from 'node:path'
+import { lstat, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { dirname, join, relative, resolve } from 'node:path'
 import { TextDecoder } from 'node:util'
 import { bindVoiceTransportEvents, createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure, playAndDrainVoiceResource } from './voice-engine.mjs'
 import { createMediaCaptureRuntime, loadNativeMediaReaders } from './media-capture.mjs'
@@ -12,6 +12,7 @@ import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
 import { createThreadRecoveryRuntime } from './thread-recovery.mjs'
 import { VisibleNameCache, cleanName, createNamedLane, createVisibleNameResolver, visibleName } from './visible-names.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
+import { createMusicDecoder, createMusicPlayer, createMusicVolumes, createYtDlpDownloader, musicWatchUrl, parseMusicCommand, prepareMusicDirectory } from './voice-music.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
   ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakRestError,
@@ -123,6 +124,10 @@ let inboundAttachmentMaxBytes = null
 // the endpoint policy stays fixed until that process and its media owners exit.
 let voiceAllowInsecure = false
 let voiceMedia = null
+// Music in the bot's voice channel (voice-music.mjs); runtime mode only.
+let voiceMusic = null
+let musicVolumes = null
+const handledMusicMessages = new Set()
 // The SDK membership (VoiceConnection object) the current media was attached for.
 let voiceMediaConnection = null
 let voiceNativeOwner = null
@@ -2150,6 +2155,7 @@ async function detachVoiceMedia() {
 }
 
 function interruptVoicePlayback() {
+  voiceMusic?.interrupted()
   voicePlaybackInterlock.interrupt(voiceMedia)
   voiceDecoder?.stop()
 }
@@ -5399,28 +5405,41 @@ async function handleVoice(command) {
         countVoiceDiagnostic(`dead-air-${waitOutcome}`)
       }
       const waitedMs = Math.round(performance.now() - waitStartedAt)
-      // Synthesis, spool validation and the dead-air wait can outlive a manual move or auto-follow.
-      // Bind playback to its source room with no await before starting the player.
-      validateVoicePlaybackTarget(command, client.voiceConnection())
-      if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
-        throw new Error('Cloak voice media is not attached and connected.')
-      const generation = voicePlaybackInterlock.begin()
-      const decoder = createOwnedFfmpegResource(audioPath)
-      voiceDecoder = decoder
-      const playbackOwner = voiceNativeOwner
-      let playbackError = null
-      playbackTiming = { startedAt: new Date().toISOString(), endedAt: null, waitedMs, waitOutcome }
+      // A reply is mixed into a playing track; otherwise it holds the player so no track starts
+      // under it (voice-music.mjs). No await between this check and speak() below.
+      const music = voiceMusic
+      const mixing = music?.mixing() === true
+      if (!mixing) await music?.hold()
       try {
-        await playAndDrainVoiceResource(voiceMedia.player, decoder.resource, playbackOwner)
-        playbackTiming.endedAt = new Date().toISOString()
-      }
-      catch (reason) { playbackError = reason }
-      try { decoder.stop(); await decoder.settled() }
-      catch (cleanup) { throw new AggregateError(playbackError ? [playbackError, cleanup] : [cleanup], 'Cloak playback cleanup is unconfirmed.') }
-      if (voiceDecoder === decoder) voiceDecoder = null
-      if (playbackError) throw playbackError
-      if (voicePlaybackInterlock.interrupted(generation))
-        throw new Error('Cloak voice playback was interrupted by a session change.')
+        // Synthesis, spool validation and the dead-air wait can outlive a manual move or auto-follow.
+        // Bind playback to its source room with no await before starting the player.
+        validateVoicePlaybackTarget(command, client.voiceConnection())
+        if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
+          throw new Error('Cloak voice media is not attached and connected.')
+        const generation = voicePlaybackInterlock.begin()
+        const decoder = createOwnedFfmpegResource(audioPath)
+        voiceDecoder = decoder
+        const playbackOwner = voiceNativeOwner
+        let playbackError = null
+        playbackTiming = { startedAt: new Date().toISOString(), endedAt: null, waitedMs, waitOutcome }
+        try {
+          const mixed = mixing ? music.speak(decoder.resource, { onStart: () => {
+            playbackTiming.startedAt = new Date(Date.now() + playbackOwner.queuedMs()).toISOString()
+          } }) : null
+          if (mixed) {
+            await mixed
+            await playbackOwner.waitForQueuedAudio()
+          } else await playAndDrainVoiceResource(voiceMedia.player, decoder.resource, playbackOwner)
+          playbackTiming.endedAt = new Date().toISOString()
+        }
+        catch (reason) { playbackError = reason }
+        try { decoder.stop(); await decoder.settled() }
+        catch (cleanup) { throw new AggregateError(playbackError ? [playbackError, cleanup] : [cleanup], 'Cloak playback cleanup is unconfirmed.') }
+        if (voiceDecoder === decoder) voiceDecoder = null
+        if (playbackError) throw playbackError
+        if (voicePlaybackInterlock.interrupted(generation))
+          throw new Error('Cloak voice playback was interrupted by a session change.')
+      } finally { if (!mixing) music?.release() }
     }
     emit({ type: 'voice_result', operationId: command.operationId,
       succeeded: true, session: voiceSessionEnvelope(client),
@@ -5451,6 +5470,73 @@ export function createOwnedFfmpegResource(audioPath, { spawnChild = spawn } = {}
   }
 }
 
+// What the music player may play into: the attached, ready media of the bot's current voice channel.
+function currentMusicMedia() {
+  const session = voiceMedia, owner = voiceNativeOwner, connection = voiceMediaConnection
+  const current = client?.voiceConnection()
+  if (!session || !owner || !connection || !current
+      || normalizedCloakId(current.serverId) !== normalizedCloakId(connection.serverId)
+      || !voiceMediaReadiness(session, voiceReceiveError, voiceCaptureRoom).mediaReady) return null
+  return { serverId: normalizedCloakId(connection.serverId), player: session.player,
+    current: () => voiceMedia === session && session.isClosed !== true,
+    takeQueuedMs: () => owner.takeQueuedMs() }
+}
+
+// "@bot /play|/skip|/stop|/volume" from any channel of a server (docs/channels.md, "Voice music").
+// Anyone who can mention the bot may use them; answers go to the channel the command came from.
+async function handleMusicCommand(msg, command) {
+  const music = voiceMusic, volumes = musicVolumes
+  const reply = text => msg.reply(text).catch(reason => emit({ type: 'error', error: safeError(reason) }))
+  if (!music || !volumes || !validString(msg.serverId)) return
+  const serverId = normalizedCloakId(msg.serverId)
+  try {
+    if (command.name === 'play') {
+      if (command.videoId === null)
+        return await reply('Mention me with /play and a YouTube or YouTube Music video link.')
+      const connection = client?.voiceConnection()
+      if (!connection || normalizedCloakId(connection.serverId) !== serverId)
+        return await reply("I'm not in a voice channel in this server.")
+      const place = music.enqueue({ serverId, videoId: command.videoId, reply })
+      if (place > 0) await reply(`Queued as #${place} in line: ${musicWatchUrl(command.videoId)}`)
+    } else if (command.name === 'skip') {
+      await reply(music.skip(serverId) ? 'Skipped.' : 'Nothing is playing.')
+    } else if (command.name === 'stop') {
+      await reply(music.stop(serverId) ? 'Stopped, and cleared the queue.' : 'Nothing is playing.')
+    } else if (command.level === null) {
+      await reply(`Volume is ${volumes.get(serverId)}/10.`)
+    } else if (command.level === 'invalid') {
+      await reply('Volume must be a whole number from 1 to 10.')
+    } else {
+      try { await volumes.set(serverId, command.level) }
+      catch (reason) {
+        emit({ type: 'error', error: safeError(reason) })
+        return await reply(`Volume set to ${command.level}/10, but it could not be saved; it resets when I restart.`)
+      }
+      await reply(`Volume set to ${command.level}/10.`)
+    }
+  } catch (reason) {
+    await reply(`Couldn't do that: ${reason?.message ?? 'unknown error'}`)
+  }
+}
+
+async function startMusic(config) {
+  const directory = join(config.mediaRoot, 'music')
+  await prepareMusicDirectory(directory)
+  const volumes = createMusicVolumes(join(dirname(config.keystorePath), 'music-volume.json'))
+  try { await volumes.load() }
+  catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
+  const onError = reason => emit({ type: 'error', error: safeError(reason) })
+  musicVolumes = volumes
+  voiceMusic = createMusicPlayer({
+    media: currentMusicMedia,
+    download: createYtDlpDownloader({ directory }),
+    decode: createMusicDecoder,
+    volume: serverId => volumes.get(serverId),
+    removeFile: path => rm(path, { force: true }),
+    onError,
+  })
+}
+
 function shutdown(exitCode = 0) {
   if (shutdownTask) return shutdownTask
   stopping = true
@@ -5478,6 +5564,9 @@ function quiesce() {
   const activeClient = client
   mediaCommandRuntime?.close()
   invalidateMediaCaptures('Cloak account is shutting down.')
+  const music = voiceMusic
+  voiceMusic = null
+  const musicClosed = music?.close()
   interruptVoicePlayback()
   quiescing = (async () => {
     const failures = []
@@ -5486,7 +5575,7 @@ function quiesce() {
     const joined = await Promise.allSettled([
       ...runtimes.map(runtime => runtime.settled()),
       sendQueue.settled(), directoryQueue.settled(), directoryRuntime?.settled(), voiceQueue.settled(), voiceStatusQueue.settled(), playbackStatusQueue.settled(),
-      mediaCommandRuntime?.settled(), inboundLane?.settled(),
+      mediaCommandRuntime?.settled(), inboundLane?.settled(), musicClosed, musicVolumes?.settled(),
     ])
     for (const result of joined) if (result.status === 'rejected') failures.push(result.reason)
     try { await mediaCaptureLoading; await mediaCaptureRuntime?.cleanup() }
@@ -5513,6 +5602,7 @@ function quiesce() {
     activityReactionIds = null
     mediaCaptureRuntime = null
     mediaCommandRuntime = null
+    musicVolumes = null
   })().catch(reason => { quiescing = null; throw reason })
   return quiescing
 }
@@ -5524,6 +5614,7 @@ async function start(raw) {
   mediaRoot = config.mediaRoot
   outboundAttachmentLimits = config.outboundAttachmentLimits
   inboundAttachmentMaxBytes = config.inboundAttachmentMaxBytes
+  if (config.mode === 'runtime') await startMusic(config)
   const names = new VisibleNameCache()
   mediaCommandRuntime = createMediaCommandRuntime({
     getRuntime: ensureMediaCaptureRuntime,
@@ -5990,6 +6081,21 @@ async function start(raw) {
       emit({ type: 'dropped', reason: 'empty_or_undecryptable',
         eventKey: validString(msg.messageId) ? `message:${msg.messageId}` : null })
       return false
+    }
+    if (!msg.isDM && msg.mentionsMe === true) {
+      // Music commands are the bridge's own and never reach Core; history recovery never replays one.
+      const music = parseMusicCommand(msg.content, activeClient.user?.id)
+      if (music) {
+        // Not counted as recovered work either.
+        if (recovered) return false
+        // A redelivered message runs its command once.
+        if (!handledMusicMessages.has(msg.messageId)) {
+          handledMusicMessages.add(msg.messageId)
+          if (handledMusicMessages.size > 256) handledMusicMessages.delete(handledMusicMessages.values().next().value)
+          void handleMusicCommand(msg, music)
+        }
+        return true
+      }
     }
     msg = resolveThreadParent(msg, activeClient)
     const groupId = activeClient.messageLocation(msg.messageId)?.groupId

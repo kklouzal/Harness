@@ -527,3 +527,31 @@ test('native event and public connection-state recovery work in either FFI event
     assert.equal(generations, 1)
   }
 })
+
+test('stopped music hands back how much of it was still queued and none of it plays', async () => {
+  const owner = createVoiceResourceOwner()
+  assert.equal(owner.takeQueuedMs(), 0)
+  let cleared = 0, queued = 640
+  const source = { get queuedDuration() { return queued }, clearQueue() { cleared++; queued = 0 }, close: async () => {} }
+  owner.ownResource({ mediaConnected: true, disconnect: async () => {} }, 'room')
+  owner.ownResource(source, 'source')
+  assert.equal(owner.takeQueuedMs(), 640)
+  assert.equal(cleared, 1)
+  assert.equal(owner.takeQueuedMs(), 0)
+  await owner.cleanup()
+  assert.equal(owner.takeQueuedMs(), 0)
+  assert.equal(cleared, 2)
+})
+
+test('mixed audio playout waits out exactly the queue at that moment, on a connected transport', async () => {
+  const owner = createVoiceResourceOwner()
+  await assert.rejects(owner.waitForQueuedAudio(async () => {}), /transport is unavailable/)
+  const room = { mediaConnected: true, disconnect: async () => {} }
+  owner.ownResource(room, 'room')
+  owner.ownResource({ queuedDuration: 820, close: async () => {} }, 'source')
+  assert.equal(owner.queuedMs(), 820)
+  const waits = []
+  await owner.waitForQueuedAudio(async (ms) => { waits.push(ms) })
+  assert.deepEqual(waits, [820])
+  await assert.rejects(owner.waitForQueuedAudio(async () => { room.mediaConnected = false }), /changed before playout/)
+})

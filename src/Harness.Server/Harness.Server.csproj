@@ -59,6 +59,10 @@
              Link="CloakAdapter/keystore.mjs"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../Harness.CloakAdapter/voice-music.mjs"
+             Link="CloakAdapter/voice-music.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!--

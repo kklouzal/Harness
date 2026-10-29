@@ -61,6 +61,7 @@ COPY src/Harness.CloakAdapter/thread-recovery.mjs ./thread-recovery.mjs
 COPY src/Harness.CloakAdapter/visible-names.mjs ./visible-names.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs ./media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs ./keystore.mjs
+COPY src/Harness.CloakAdapter/voice-music.mjs ./voice-music.mjs
 
 FROM node:24.22.1-bookworm-slim AS cloak-supervisor
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
@@ -201,6 +202,26 @@ RUN --mount=type=cache,id=harness-go-modules,target=/root/go/pkg/mod,sharing=loc
     && test "$(/opt/harness-go-tools/bin/gopls version | head -1)" = "golang.org/x/tools/gopls ${GOPLS_VERSION}" \
     && /opt/go/bin/go version -m /opt/harness-go-tools/bin/gopls > /usr/share/harness/package-audit/gopls-modules.txt \
     && rm -rf /root/.cache/go-build
+
+# yt-dlp downloads the audio of "@bot /play <YouTube link>" (Cloak voice music). The onedir
+# release bundles Python and the YouTube challenge solver scripts unpacked, so a run extracts
+# nothing into the server's memory-backed /tmp; the bridge's Node is its JavaScript runtime.
+# YouTube changes break old extractors, so this pin is bumped when /play downloads fail.
+FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS yt-dlp
+COPY --chmod=0755 scripts/fetch-pinned-archive /usr/local/bin/harness-fetch-pinned-archive
+ARG YT_DLP_VERSION=2026.10.26
+ARG YT_DLP_ARCHIVE_BYTES=41236547
+ARG YT_DLP_ARCHIVE_SHA256=f34053415136e55073dd64ba5326d161ecc23ce0e98c081d8752867b37809450
+RUN --mount=type=cache,id=harness-yt-dlp,target=/var/cache/harness-yt-dlp,sharing=locked \
+    apt-get -o APT::Update::Error-Mode=any update \
+    && apt-get install -y --no-install-recommends ca-certificates curl unzip \
+    && harness-fetch-pinned-archive \
+        "https://github.com/yt-dlp/yt-dlp/releases/download/${YT_DLP_VERSION}/yt-dlp_linux.zip" \
+        "${YT_DLP_ARCHIVE_BYTES}" "${YT_DLP_ARCHIVE_SHA256}" /var/cache/harness-yt-dlp/yt-dlp_linux.zip \
+    && unzip -q /var/cache/harness-yt-dlp/yt-dlp_linux.zip -d /opt/yt-dlp \
+    && chmod 0755 /opt/yt-dlp/yt-dlp_linux \
+    && test "$(/opt/yt-dlp/yt-dlp_linux --version)" = "${YT_DLP_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS exec-runtime
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
@@ -347,7 +368,9 @@ COPY --from=claude-code /usr/local/bin/claude /usr/local/bin/claude
 COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
 COPY --from=cloak-adapter /cloak /app/CloakAdapter
 COPY --from=cloak-supervisor /usr/local/bin/harness-cloak-supervisor /usr/local/bin/harness-cloak-supervisor
-RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/claude /var/lib/harness/channels/cloak /var/lib/harness/web-search \
+COPY --from=yt-dlp /opt/yt-dlp /opt/yt-dlp
+RUN ln -s /opt/yt-dlp/yt-dlp_linux /usr/local/bin/yt-dlp \
+    && mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/claude /var/lib/harness/channels/cloak /var/lib/harness/web-search \
     && touch /var/lib/harness/web-search/.harness-volume \
     && chown -R $APP_UID:$APP_UID /var/lib/harness \
     && chmod 0700 /var/lib/harness/codex /var/lib/harness/claude /var/lib/harness/channels/cloak /var/lib/harness/web-search

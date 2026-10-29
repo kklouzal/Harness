@@ -416,6 +416,28 @@ export function createVoiceResourceOwner() {
       if (closing || !room.mediaConnected)
         throw new Error('Cloak native voice transport changed before playout completed.')
     },
+    queuedMs() {
+      const queued = resources.get('source')?.queuedDuration
+      return Number.isFinite(queued) && queued > 0 ? queued : 0
+    },
+    // Waits out the audio queued in the owned source now, for audio mixed into a stream that keeps
+    // the queue full (waitForPlayout would wait for the stream to end).
+    async waitForQueuedAudio(sleep = ms => new Promise(resolve => setTimeout(resolve, ms))) {
+      const room = resources.get('room')
+      if (closing || !room?.mediaConnected) throw new Error('Cloak native voice transport is unavailable.')
+      await sleep(this.queuedMs())
+      if (closing || !room.mediaConnected)
+        throw new Error('Cloak native voice transport changed before playout completed.')
+    },
+    // Drops the PCM still queued in the owned source (music that was stopped) and returns how many
+    // milliseconds of it there were.
+    takeQueuedMs() {
+      const source = resources.get('source')
+      if (closing || typeof source?.clearQueue !== 'function') return 0
+      const queued = source.queuedDuration
+      source.clearQueue()
+      return Number.isFinite(queued) && queued > 0 ? queued : 0
+    },
     ownResource(resource, kind) {
       if (closing || !['room', 'source'].includes(kind) || resources.has(kind))
         throw new Error('Cloak voice native-resource admission is closed or exhausted.')

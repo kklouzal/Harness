@@ -326,6 +326,23 @@ While Harness works on a voice turn, the Cloak bot shows **"Thinking…"** on it
 
 The state is written with a 45-second expiry and refreshed every 20 seconds while the server is busy, so if the server, the bridge or the connection stops, the indicator disappears on its own within 45 seconds. It is presentation only: a write that fails is retried with backoff and never affects the turn. A Cloak backend without activity-state support (cloak-backend plan 146) makes the SDK reject the writes; Harness logs one warning per failing server and keeps backing off.
 
+### Voice music
+
+The Cloak bot plays YouTube audio in the voice channel it is in. Anyone who can post in any channel of that server controls it by starting a message with a mention of the bot:
+
+| Command | Effect |
+|---|---|
+| `@bot /play <link>` | Queue a YouTube or YouTube Music video (`youtube.com/watch?v=…`, `music.youtube.com/watch?v=…`, `youtu.be/…`, `/shorts/…`, `/live/…`). It starts at once when nothing is playing; otherwise the reply says its place in line. |
+| `@bot /skip` | Skip to the next track. |
+| `@bot /stop` | Stop playing and clear the queue. |
+| `@bot /volume <1-10>` | Set the server's music volume; without a number, report it. |
+
+- **Addressing.** Only the leading-mention form is recognised, in server channels whether or not the channel is bound to an agent. These messages are the bridge's own: they never reach Harness as agent turns or appear in a transcript, and history recovery never replays them. A plain `/stop` stays Harness's control command.
+- **Where it plays.** Music plays in the bot's current voice channel in the server the command came from; `/play` answers "I'm not in a voice channel in this server" otherwise. There is one queue, for the server the bot is in. Queuing from another server replaces it, and if the bot is out of that server's voice for 60 seconds the queue ends with a notice.
+- **Download.** yt-dlp (a pinned standalone build, with the bridge's Node as its JavaScript runtime) downloads only the video the link names: no playlists, no live streams, at most 2 hours and 96 MiB, within 10 minutes. It prefers Opus audio around 70 kbps, because the voice channel itself carries mono speech-rate Opus. Files live in the account's memory-backed media directory (`music/`). There is one download at a time: the playing track, then the next one ahead of its turn. Each file is deleted once played, skipped or stopped, and the directory is emptied when the bridge starts. A failed download is reported in the channel and the queue moves on.
+- **Volume.** Ten steps of 3 dB: 10 is the track's own level and 1 is 27 dB below it. A server starts at 6. The level is applied to each 100 ms of audio as it plays, so a change is heard within about a second. It is kept per server in `music-volume.json` beside the account keystore, written atomically, so it survives restarts until it is changed.
+- **Spoken replies.** A reply that comes while a track is playing is mixed into it, so the music never stops. The music ducks 12 dB under the voice: it fades down over 150 ms before the voice starts and back up over 400 ms once the voice has been quiet for 1.5 seconds, so it stays down between the sentences of one reply. The voice is never scaled by the music volume, and the sum is clipped to the sample range. The reply starts behind the music already queued for the voice connection (up to about a second), and it is recorded as finished once its last sample has played out. If the track ends, or is skipped or stopped, during the reply, the reply finishes over silence. A reply when no track is playing plays on its own, and a track due to start waits until 2.5 seconds after the reply's last chunk. A media detach or reattach pauses the track, which resumes from where listeners left off.
+
 ### Live voice context
 
 While a Cloak account listens in an enabled bound voice room, Harness maintains
