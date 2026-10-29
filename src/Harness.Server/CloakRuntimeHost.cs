@@ -1522,6 +1522,10 @@ internal sealed class CloakRuntimeHost(
                     voiceContexts.TryCapture(account, utterance, out var context);
                     if (context is null)
                     {
+                        if (logger.IsEnabled(LogLevel.Information))
+                            logger.LogInformation(
+                                "Dropped voice utterance from {NativeUserId} on account {AccountId}: no current voice context owns its session",
+                                utterance.NativeUserId, account.Id);
                         // No active matching session owns this completed WAV.
                         // Existing exact-path ownership rules guard its retirement.
                         voiceIngress.DeleteIfOwned(account.Id, utterance.AudioPath);
@@ -1744,6 +1748,16 @@ internal sealed class CloakRuntimeHost(
                             credentials.ClearToken(account);
                         }
                     }
+                    break;
+                }
+            case "diagnostic":
+                {
+                    var message = value.TryGetProperty("message", out var messageValue)
+                                  && messageValue.ValueKind == JsonValueKind.String
+                        ? CloakBridgeLauncher.Bound(messageValue.GetString()!, 4_000)
+                        : "(none)";
+                    if (logger.IsEnabled(LogLevel.Information))
+                        logger.LogInformation("Cloak account {AccountId} diagnostic: {Message}", account.Id, message);
                     break;
                 }
             case "error":

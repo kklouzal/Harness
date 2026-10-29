@@ -132,6 +132,25 @@ let voiceDecoder = null
 let voiceCaptureRoom = null
 let voiceCaptureGeneration = 0
 let voiceCaptureReady = false
+// Per-speaker voice receive counters, reported to Core as 'diagnostic' events when they change
+// (counts and identities only, never audio or text).
+const voiceDiagnostics = new Map()
+let voiceDiagnosticsReported = ''
+let voiceDiagnosticsTimer = null
+export function countVoiceDiagnostic(kind, identity = '-') {
+  const key = `${kind}:${identity}`
+  voiceDiagnostics.set(key, (voiceDiagnostics.get(key) ?? 0) + 1)
+  if (voiceDiagnosticsTimer === null && voiceDiagnostics.size <= 512) {
+    voiceDiagnosticsTimer = setInterval(reportVoiceDiagnostics, 30_000)
+    voiceDiagnosticsTimer.unref?.()
+  }
+}
+function reportVoiceDiagnostics() {
+  const summary = [...voiceDiagnostics].sort().map(([key, count]) => `${key}=${count}`).join(' ')
+  if (summary === voiceDiagnosticsReported) return
+  voiceDiagnosticsReported = summary
+  emit({ type: 'diagnostic', message: `voice receive: ${summary}`.slice(0, 4_000) })
+}
 let mediaCaptureRuntime = null
 let mediaCommandRuntime = null
 let mediaCaptureLoading = null
@@ -2714,10 +2733,10 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
     }
     const metadata = inputOwner?.frameMetadata?.(item?.frame?.data)
     const nextStream = streamVersion()
-    if (metadata && metadata.epoch !== nextStream) continue
+    if (metadata && metadata.epoch !== nextStream) { countVoiceDiagnostic('stale-stream', identity); continue }
     if (metadata?.identity != null && normalizedCloakId(metadata.identity) !== normalizedCloakId(identity))
       throw new Error('Cloak voice frame participant does not match its native reader.')
-    if (metadata && metadata.speakerEpoch !== speakerEpoch(identity)) continue
+    if (metadata && metadata.speakerEpoch !== speakerEpoch(identity)) { countVoiceDiagnostic('stale-speaker', identity); continue }
     receivedAt = metadata?.receivedAt ?? now()
     if (!Number.isSafeInteger(receivedAt) || !Number.isFinite(new Date(receivedAt).getTime()))
       throw new Error('Cloak voice receiver clock is invalid.')
@@ -2733,6 +2752,7 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
       segmenters.delete(identity)
     }
     if (!speakerAllowed(identity)) {
+      countVoiceDiagnostic('not-allowed', identity)
       if (segmenters.has(identity)) discard(segmenters.get(identity))
       segmenters.delete(identity)
       continue
@@ -2754,7 +2774,9 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
       segmenters.set(identity, state)
     }
     state.lastReceivedAt = receivedAt
+    countVoiceDiagnostic('frame', identity)
     for (const pcm of state.segmenter.push(item.frame)) {
+      countVoiceDiagnostic('utterance', identity)
       await consume(identity, state, pcm)
       if (state.invalid) break
     }
@@ -2789,7 +2811,9 @@ export async function refreshAllowedVoiceSubscriptions(session, speakerAllowed, 
   }
   const failures = []
   for (const identity of new Set([...session.installedIdentities, ...participantIdentities])) {
-    if (identity === session.identity || !speakerAllowed(identity)) continue
+    if (identity === session.identity) continue
+    if (!speakerAllowed(identity)) { countVoiceDiagnostic('subscribe-skipped', identity); continue }
+    countVoiceDiagnostic('subscribe-cycled', identity)
     // A participant can already have subscribed while VoiceMediaSession.attach
     // is wiring its receive callback. Re-subscribing the current authorized
     // roster once guarantees a fresh event without cycling the room.
@@ -2810,7 +2834,10 @@ export async function prepareVoiceUtteranceSpool(path, pcm, bufferBudget, readFe
   remove = unlink,
 } = {}) {
   const admitted = readFence()
-  if (!admitted?.sessionId || !admitted.speakerEpoch) return null
+  if (!admitted?.sessionId || !admitted.speakerEpoch) {
+    countVoiceDiagnostic(admitted ? (admitted.sessionId ? 'no-speaker-epoch' : 'no-session') : 'fence-refused')
+    return null
+  }
   bufferBudget.reserve(pcm.length + 44)
   try { await write(path, pcm16Wave(pcm), { flag: 'wx', mode: 0o600 }) }
   catch (reason) {
@@ -2833,6 +2860,7 @@ export async function prepareVoiceUtteranceSpool(path, pcm, bufferBudget, readFe
     return null
   }
   // No suspension separates the final membership check from ingress emission.
+  countVoiceDiagnostic('published')
   publish(admitted.sessionId)
   return admitted.sessionId
 }
