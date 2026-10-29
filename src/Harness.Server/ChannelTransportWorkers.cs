@@ -1092,8 +1092,10 @@ internal sealed class ChannelInboxWorker(
                 NativeMessageId: receipt.NativeMessageId, RunId: outcome.RunId,
                 Detail: new
                 {
-                    supersededRunId = candidate.RunId, generation = candidate.Generation + 1,
-                    utterances = utterances.Count, cancelledWhileRunning = cancelled?.StartedAt is not null
+                    supersededRunId = candidate.RunId,
+                    generation = candidate.Generation + 1,
+                    utterances = utterances.Count,
+                    cancelledWhileRunning = cancelled?.StartedAt is not null
                 }), CancellationToken.None);
         if (candidate is not null)
         {

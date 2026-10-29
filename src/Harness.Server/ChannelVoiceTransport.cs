@@ -642,9 +642,13 @@ internal sealed class ChannelVoiceOutboxWorker(
                     EndedAt: reply.EndedAt, OutboxId: item.Id,
                     Detail: new
                     {
-                        outcome = reply.Outcome, chunks = reply.Chunks, chunksPlayed = reply.ChunksPlayed,
-                        characters = reply.Characters, synthesisMs = reply.SynthesisMs,
-                        deadAirWaitMs = reply.First?.WaitedMs, deadAirOutcome = reply.First?.WaitOutcome,
+                        outcome = reply.Outcome,
+                        chunks = reply.Chunks,
+                        chunksPlayed = reply.ChunksPlayed,
+                        characters = reply.Characters,
+                        synthesisMs = reply.SynthesisMs,
+                        deadAirWaitMs = reply.First?.WaitedMs,
+                        deadAirOutcome = reply.First?.WaitOutcome,
                         attempt = item.AttemptNumber
                     }), CancellationToken.None);
         }
