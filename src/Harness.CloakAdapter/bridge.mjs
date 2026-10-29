@@ -147,7 +147,23 @@ export function countVoiceDiagnostic(kind, identity = '-') {
     voiceDiagnosticsTimer.unref?.()
   }
 }
+// Peak sample level per speaker (decrypted silence or a muted microphone stays near zero) and how
+// many frames reach the speech threshold.
+const voiceLevels = new Map()
+function recordVoiceLevel(identity, frame) {
+  const data = frame?.data
+  if (!(data instanceof Int16Array)) return
+  let peak = 0
+  for (let index = 0; index < data.length; index++) {
+    const value = Math.abs(data[index])
+    if (value > peak) peak = value
+  }
+  voiceLevels.set(identity, Math.max(voiceLevels.get(identity) ?? 0, peak))
+  if (frameIsSpeech(frame, VOICE_VAD_THRESHOLD)) countVoiceDiagnostic('speech-frame', identity)
+}
 function reportVoiceDiagnostics() {
+  for (const [identity, peak] of voiceLevels) voiceDiagnostics.set(`peak:${identity}`, peak)
+  voiceLevels.clear()
   const summary = [...voiceDiagnostics].sort().map(([key, count]) => `${key}=${count}`).join(' ')
   if (summary === voiceDiagnosticsReported) return
   voiceDiagnosticsReported = summary
@@ -2777,6 +2793,7 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
     }
     state.lastReceivedAt = receivedAt
     countVoiceDiagnostic('frame', identity)
+    recordVoiceLevel(identity, item.frame)
     for (const pcm of state.segmenter.push(item.frame)) {
       countVoiceDiagnostic('utterance', identity)
       await consume(identity, state, pcm)
@@ -5645,6 +5662,7 @@ async function start(raw) {
   activeClient.on('voiceStateUpdate', observeVoiceContext)
   activeClient.on('voiceConnectionState', observeVoiceContext)
   activeClient.on('voiceKeyUpdate', ({ serverId }) => {
+    countVoiceDiagnostic('key-update')
     const observed = activeClient.voiceConnection()
     if (!voiceMedia || !observed || observed.serverId !== serverId) return
     invalidateMediaCaptures('Cloak voice keys changed.')
