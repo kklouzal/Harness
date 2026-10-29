@@ -1,0 +1,62 @@
+using Npgsql;
+using NpgsqlTypes;
+
+/// <summary>
+/// The latest display name and username Harness has stored for a channel user, for an inbound event
+/// that arrives without them. Cloak voice utterances carry only the bridge's cached names, and the
+/// bridge's cache starts empty after a restart (the member list it could fill it from is not served
+/// by the current Cloak backend), so without this a multi-user voice binding labels everyone
+/// "unknown user" until each person sends a text message. Names from the same server are preferred.
+/// Answers are cached briefly; a miss is cached too, so an unknown user costs one query per window.
+/// </summary>
+internal sealed class ChannelKnownNames(IConfiguration configuration, TimeProvider timeProvider)
+{
+    private const int MaximumEntries = 2_048;
+    private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(10);
+    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly Dictionary<(Guid Account, string? Scope, string User), (long At, string? Display, string? UserName)> _cache = [];
+    private readonly Lock _gate = new();
+
+    internal static string SchemaSql => """
+        CREATE INDEX IF NOT EXISTS channel_inbound_events_known_name_idx
+            ON channel_inbound_events (owner_user_id, account_id, native_user_id, created_at DESC)
+            WHERE native_user_display_name IS NOT NULL OR native_user_name IS NOT NULL;
+        """;
+
+    internal async Task<(string? DisplayName, string? UserName)> ReadAsync(Guid ownerUserId, Guid accountId,
+        string? scopeId, string nativeUserId, CancellationToken cancellationToken)
+    {
+        var key = (accountId, scopeId, nativeUserId);
+        lock (_gate)
+            if (_cache.TryGetValue(key, out var cached) && timeProvider.GetElapsedTime(cached.At) < Lifetime)
+                return (cached.Display, cached.UserName);
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT native_user_display_name, native_user_name
+            FROM channel_inbound_events
+            WHERE owner_user_id=@owner AND account_id=@account AND native_user_id=@user
+              AND (native_user_display_name IS NOT NULL OR native_user_name IS NOT NULL)
+            ORDER BY native_scope_id IS NOT DISTINCT FROM @scope DESC, created_at DESC
+            LIMIT 1;
+            """, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("account", accountId);
+        command.Parameters.AddWithValue("user", nativeUserId);
+        command.Parameters.Add("scope", NpgsqlDbType.Text).Value = (object?)scopeId ?? DBNull.Value;
+        string? display = null, userName = null;
+        await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
+            if (await reader.ReadAsync(cancellationToken))
+            {
+                display = reader.IsDBNull(0) ? null : reader.GetString(0);
+                userName = reader.IsDBNull(1) ? null : reader.GetString(1);
+            }
+        lock (_gate)
+        {
+            if (_cache.Count >= MaximumEntries) _cache.Clear();
+            _cache[key] = (timeProvider.GetTimestamp(), display, userName);
+        }
+        return (display, userName);
+    }
+}

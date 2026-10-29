@@ -158,6 +158,7 @@ builder.Services.AddSingleton<ChannelTypingWakeSignal>();
 builder.Services.AddSingleton<ChannelActivityWakeSignal>();
 builder.Services.AddSingleton<ChannelVoiceActivityWakeSignal>();
 builder.Services.AddSingleton<ChannelVoiceActivityLog>();
+builder.Services.AddSingleton<ChannelKnownNames>();
 builder.Services.AddSingleton<ChannelMcpElicitationCardWakeSignal>();
 builder.Services.AddSingleton<ChannelTopologyWakeSignal>();
 builder.Services.AddSingleton<RunActivityTracker>();

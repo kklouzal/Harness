@@ -263,7 +263,8 @@ internal sealed class ChannelVoiceIngressWorker(
     ChannelVoiceContextAuthorization authorization,
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelVoiceIngressWorker> logger,
-    ChannelVoiceActivityLog? activity = null) : BackgroundService
+    ChannelVoiceActivityLog? activity = null,
+    ChannelKnownNames? knownNames = null) : BackgroundService
 {
     // One utterance row of the voice activity log; the transcript itself stays in the inbound event.
     private Task RecordUtteranceAsync(ChannelVoiceIngressItem item, string outcome, long? sttMs = null,
@@ -317,6 +318,28 @@ internal sealed class ChannelVoiceIngressWorker(
         }
     }
 
+    // The bridge names a speaker only from its own cache; fill a nameless utterance from the names Harness
+    // already stored for that user (ChannelKnownNames). A failed lookup keeps the utterance nameless.
+    private async Task<ChannelVoiceIngressItem> WithKnownNamesAsync(ChannelVoiceIngressItem item,
+        CancellationToken cancellationToken)
+    {
+        if (knownNames is null || item.Utterance.NativeUserDisplayName is not null || item.Utterance.NativeUserName is not null)
+            return item;
+        try
+        {
+            var (displayName, userName) = await knownNames.ReadAsync(item.Account.OwnerUserId, item.Account.Id,
+                item.Utterance.ScopeId, item.Utterance.NativeUserId, cancellationToken);
+            return displayName is null && userName is null ? item
+                : item with { Utterance = item.Utterance with { NativeUserDisplayName = displayName, NativeUserName = userName } };
+        }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Known names for voice speaker {NativeUserId} could not be read", item.Utterance.NativeUserId);
+            return item;
+        }
+    }
+
     private async Task ProcessRegisteredAsync(ChannelVoiceIngressItem item,
         CancellationTokenSource requestLifetime, ChannelVoiceSessionRegistration registration,
         CancellationToken cancellationToken)
@@ -364,14 +387,15 @@ internal sealed class ChannelVoiceIngressWorker(
                     transcription.Text.Length == 0 ? "no speech" : "speaker is not an allowed user of the binding");
             if (transcription.Text.Length > 0)
             {
-                contexts.Append(item.Account, item.Context, item.Utterance, transcription.Text);
+                var utterance = (await WithKnownNamesAsync(item, requestToken)).Utterance;
+                contexts.Append(item.Account, item.Context, utterance, transcription.Text);
                 if (authority.CanTrigger)
                     await inbox.ReceiveAsync(item.Account, new(
-                        item.Utterance.EventKey, "message", "group",
-                        new(item.Utterance.ScopeId, item.Utterance.ConversationId, null),
-                        item.Utterance.NativeUserId, item.Utterance.NativeUserDisplayName,
-                        item.Utterance.NativeMessageId, null, transcription.Text,
-                        item.Utterance.OccurredAt, "voice", NativeUserName: item.Utterance.NativeUserName), requestToken);
+                        utterance.EventKey, "message", "group",
+                        new(utterance.ScopeId, utterance.ConversationId, null),
+                        utterance.NativeUserId, utterance.NativeUserDisplayName,
+                        utterance.NativeMessageId, null, transcription.Text,
+                        utterance.OccurredAt, "voice", NativeUserName: utterance.NativeUserName), requestToken);
             }
             await RecordUtteranceAsync(item, transcription.Text.Length == 0 ? "no_speech"
                 : authority.CanTrigger ? "sent_to_agent" : "room_context", sttMs, transcription.Text.Length);
