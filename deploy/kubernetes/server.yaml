@@ -34,7 +34,7 @@ spec:
       serviceAccountName: harness-server
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:511e95120c3e
+          image: harness-server:d0807ccaa8ca
           imagePullPolicy: IfNotPresent
           command:
             - /bin/bash
@@ -115,7 +115,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:511e95120c3e
+          image: harness-server:d0807ccaa8ca
           imagePullPolicy: IfNotPresent
           # Listens on 8080 through the base image's ASPNETCORE_HTTP_PORTS; setting
           # ASPNETCORE_URLS as well only makes ASP.NET Core log an override warning.
