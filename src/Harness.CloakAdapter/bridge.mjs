@@ -5484,7 +5484,7 @@ function currentMusicMedia() {
 
 const pausedNote = (music, serverId) => music.paused(serverId) ? ' Music is paused; /resume to play.' : ''
 
-// "@bot /play|/playlist|/skip|/stop|/pause|/resume|/queue|/nowplaying|/shuffle|/remove|/volume" from any channel of a server (docs/channels.md, "Voice music").
+// "@bot /play|/playlist|/skip|/clear|/pause|/resume|/queue|/nowplaying|/shuffle|/remove|/volume" from any channel of a server (docs/channels.md, "Voice music").
 // Anyone who can mention the bot may use them; answers go to the channel the command came from.
 async function handleMusicCommand(msg, command) {
   const music = voiceMusic, volumes = musicVolumes
@@ -5512,7 +5512,7 @@ async function handleMusicCommand(msg, command) {
       const result = await music.enqueuePlaylist({ serverId, playlistId: command.playlistId,
         limit: whole ? undefined : 1, requester, reply })
       if (result === null)
-        return await reply('The playlist was not queued: the queue was stopped or replaced while I read it.')
+        return await reply('The playlist was not queued: the queue was cleared or replaced while I read it.')
       const name = result.title ? `"${result.title}"` : 'the playlist'
       if (!whole) {
         if (result.place > 0 || music.paused(serverId))
@@ -5526,8 +5526,11 @@ async function handleMusicCommand(msg, command) {
     } else if (command.name === 'skip') {
       await reply(!music.skip(serverId) ? 'Nothing is playing.'
         : music.paused(serverId) ? 'Skipped. Music is still paused; /resume to play.' : 'Skipped.')
+    } else if (command.name === 'clear') {
+      await reply(music.clear(serverId) ? 'Stopped, and cleared the queue.' : 'The queue is already empty.')
     } else if (command.name === 'stop') {
-      await reply(music.stop(serverId) ? 'Stopped, and cleared the queue.' : 'Nothing is playing.')
+      // Not a command any more: an easy slip that would lose the whole queue.
+      await reply('Use /pause to pause, or /clear to stop the music and clear the queue.')
     } else if (command.name === 'pause') {
       const outcome = music.pause(serverId)
       await reply(outcome === 'paused' ? 'Paused.' : outcome === 'already' ? 'Already paused.' : 'Nothing is playing.')

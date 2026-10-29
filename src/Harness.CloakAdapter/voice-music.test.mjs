@@ -20,7 +20,9 @@ const VIDEO = 'dQw4w9WgXcQ'
 
 test('music commands need a leading mention of this bot', () => {
   assert.deepEqual(parseMusicCommand(`&lt;@${BOT}&gt; /skip`, BOT), { name: 'skip' })
-  assert.deepEqual(parseMusicCommand(`  <@${BOT_DASHED}>   /STOP  `, BOT), { name: 'stop' })
+  assert.deepEqual(parseMusicCommand(`  <@${BOT_DASHED}>   /CLEAR  `, BOT), { name: 'clear' })
+  // /stop is only a hint now (the bridge answers it); it no longer clears anything.
+  assert.deepEqual(parseMusicCommand(`<@${BOT}> /stop`, BOT), { name: 'stop' })
   assert.deepEqual(parseMusicCommand(`<@${BOT}> /play https://youtu.be/${VIDEO}`, BOT_DASHED),
     { name: 'play', videoId: VIDEO, playlistId: null })
   assert.deepEqual(parseMusicCommand(`<@${BOT}> /play`, BOT), { name: 'play', videoId: null, playlistId: null })
@@ -441,7 +443,7 @@ test('music stays paused between the chunks of one reply', async () => {
 test('skip moves to the next track and stop clears everything', async () => {
   const h = harness()
   assert.equal(h.music.skip('s1'), false)
-  assert.equal(h.music.stop('s1'), false)
+  assert.equal(h.music.clear('s1'), false)
   h.enqueue('aaaaaaaaaaa')
   h.enqueue('bbbbbbbbbbb')
   h.enqueue('ccccccccccc')
@@ -456,7 +458,7 @@ test('skip moves to the next track and stop clears everything', async () => {
   await until(() => h.downloads.has('bbbbbbbbbbb'), 'next download')
   h.downloads.get('bbbbbbbbbbb').finish()
   await until(() => h.player.active && h.decoders.length === 2, 'next play')
-  assert.equal(h.music.stop('s1'), true)
+  assert.equal(h.music.clear('s1'), true)
   await until(() => h.player.active === null, 'stopped')
   await new Promise(resolve => setTimeout(resolve, 30))
   assert.equal(h.decoders.length, 2)
@@ -856,7 +858,7 @@ test('a stop or another server during the lookup abandons the playlist', async (
   h.music.enqueue({ serverId: 's1', tracks: [{ videoId: 'aaaaaaaaaaa' }], reply() {} })
   const stopped = h.music.enqueuePlaylist({ serverId: 's1', playlistId: 'PL1', reply() {} })
   await until(() => h.lookups.length === 1, 'lookup')
-  assert.equal(h.music.stop('s1'), true)
+  assert.equal(h.music.clear('s1'), true)
   assert.equal(await stopped, null)
   assert.equal(h.lookups[0].signal.aborted, true)
   assert.equal(h.music.skip('s1'), false)
@@ -865,7 +867,7 @@ test('a stop or another server during the lookup abandons the playlist', async (
   await until(() => h.lookups.length === 2, 'second lookup')
   h.music.enqueue({ serverId: 's2', tracks: [{ videoId: 'bbbbbbbbbbb' }], reply() {} })
   assert.equal(await replaced, null)
-  assert.equal(h.music.stop('s1'), false)
+  assert.equal(h.music.clear('s1'), false)
 
   const failing = h.music.enqueuePlaylist({ serverId: 's2', playlistId: 'PL1', reply() {} })
   await until(() => h.lookups.length === 3, 'third lookup')
@@ -908,7 +910,7 @@ test('pause keeps the place and resume plays on from it; skip and new tracks sta
   assert.equal(h.music.paused('s1'), true)
   await new Promise(resolve => setTimeout(resolve, 60))
   assert.equal(h.decoders.length, 2)
-  assert.equal(h.music.stop('s1'), true)
+  assert.equal(h.music.clear('s1'), true)
   assert.equal(h.music.paused('s1'), false)
   assert.equal(h.music.resume('s1'), false)
   await h.music.close()

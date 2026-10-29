@@ -5,7 +5,7 @@ import { basename, dirname, join } from 'node:path'
 import { MENTION_ENTITY_RE, pcmChunks } from '@cloak-software/bot-sdk'
 
 // Music in the bot's voice channel (docs/channels.md, "Voice music"): "@bot /play <YouTube link>",
-// "/playlist <link>", "/skip", "/stop", "/pause", "/resume", "/queue", "/nowplaying", "/shuffle",
+// "/playlist <link>", "/skip", "/clear", "/pause", "/resume", "/queue", "/nowplaying", "/shuffle",
 // "/remove <number>" and "/volume 1-10" from any channel of a server. yt-dlp downloads the audio to a
 // private file, ffmpeg decodes it with the server's volume applied to every chunk, and the session's
 // one VoicePlayer plays it. A spoken reply that arrives while a track plays is mixed into it, with
@@ -64,7 +64,7 @@ export function parseMusicCommand(content, botId) {
   const mention = new RegExp(`^\\s*${MENTION_ENTITY_RE.source}\\s*`).exec(content)
   if (!mention || mention[1].replaceAll('-', '').toLowerCase() !== botId.replaceAll('-', '').toLowerCase())
     return null
-  const match = /^\/(play|playlist|stop|skip|pause|resume|volume|queue|nowplaying|shuffle|remove)(?:\s+([\s\S]*))?$/i.exec(content.slice(mention[0].length).trim())
+  const match = /^\/(play|playlist|clear|stop|skip|pause|resume|volume|queue|nowplaying|shuffle|remove)(?:\s+([\s\S]*))?$/i.exec(content.slice(mention[0].length).trim())
   if (!match) return null
   const name = match[1].toLowerCase()
   const argument = match[2]?.trim() || null
@@ -777,7 +777,7 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
     },
     // Looks a playlist up and adds its first `limit` songs (all that fit when limit is omitted).
     // Resolves { place, added, title, total }, or null when the queue was cleared or replaced (a
-    // stop, or a request from another server) while the lookup ran.
+    // /clear, or a request from another server) while the lookup ran.
     async enqueuePlaylist({ serverId, playlistId, limit, requester = null, reply }) {
       if (closed) throw new Error('Music is shutting down.')
       // Refused before claim(): a refused request must not replace another server's queue.
@@ -810,7 +810,8 @@ export function createMusicPlayer({ media, download, decode, volume, removeFile,
       ensureRunning()
       return true
     },
-    stop(serverId) {
+    // Stops whatever plays and empties the queue (and any playlist still being read).
+    clear(serverId) {
       if (!owns(serverId)) return false
       clear()
       return true

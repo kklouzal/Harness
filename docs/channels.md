@@ -335,7 +335,7 @@ The Cloak bot plays YouTube audio in the voice channel it is in. Anyone who can 
 | `@bot /play <link>` | Queue one song. A video link (`youtube.com/watch?v=…`, `music.youtube.com/watch?v=…`, `youtu.be/…`, `/shorts/…`, `/live/…`) queues that video, also when the link points into a playlist; a playlist link with no song in it (`…/playlist?list=…`) queues the playlist's first song. It starts at once when nothing is playing; otherwise the reply gives its place (#1 is the playing track). |
 | `@bot /playlist <link>` | Queue a whole playlist from its first song, in order, whatever song the link points at. Any link with a `list=` works. The reply says how many tracks were queued; a playlist longer than the room left in the 500-track queue adds what fits and says so. |
 | `@bot /skip` | Skip to the next track. |
-| `@bot /stop` | Stop playing and clear the queue (and any playlist still being read). |
+| `@bot /clear` | Stop whatever is playing and clear the queue (and any playlist still being read). `@bot /stop` is not a music command, so a slip never loses the queue: it only answers with `/pause` and `/clear`. |
 | `@bot /pause` | Pause the track where listeners are. Nothing plays, and new or skipped-to tracks wait, until `/resume`. |
 | `@bot /resume` | Play on from where the track was paused. |
 | `@bot /queue` | List the queue as numbered lines: #1 is the current track (playing, paused or getting ready, with its position), then the upcoming tracks, each with its title, length and who asked for it. It shows up to 15 lines and then how many more there are. |
