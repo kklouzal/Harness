@@ -31,21 +31,32 @@ public sealed class ToolSchemaParityTests
             """{"action":"open","url":"https://example.org","device":"iPhone 13","idle_minutes":30,"session":"main"}""",
             """{"action":"open","url":"about:blank","mobile":true}""",
             """{"action":"find","pattern":"Sign.*in"}""",
+            """{"action":"find","text":"Sign in"}""",
             """{"action":"snapshot","target":"e1","depth":4,"boxes":true}""",
-            """{"action":"click","target":"e1","button":"left","modifiers":["Shift"]}""",
+            """{"action":"resize","width":800,"height":600}""",
+            """{"action":"tab_select","index":0}""",
+            """{"action":"screenshot","path":"shot.png","full_page":true,"high_resolution":true}"""
+        ],
+        ["playwright_act"] =
+        [
+            """{"action":"click","target":"e1","button":"left","modifiers":["Shift"],"session":"main"}""",
             """{"action":"fill","target":"e1","text":"query","submit":true}""",
             """{"action":"select","target":"e1","value":"two"}""",
             """{"action":"press","key":"Enter"}""",
             """{"action":"drag","target":"e1","target2":"e2"}""",
-            """{"action":"upload","paths":["a.txt"]}""",
-            """{"action":"resize","width":800,"height":600}""",
-            """{"action":"tab_select","index":0}""",
-            """{"action":"screenshot","path":"shot.png","full_page":true,"high_resolution":true}""",
-            """{"action":"console","level":"info","clear":true}""",
+            """{"action":"drop","target":"e1","text":"x","content_type":"text/plain"}""",
+            """{"action":"upload","paths":["a.txt"]}"""
+        ],
+        ["playwright_inspect"] =
+        [
+            """{"action":"console","level":"info","clear":true,"session":"main"}""",
             """{"action":"requests","filter":"api","include_static":true}""",
+            """{"action":"request","index":1,"path":"request.json"}""",
             """{"action":"route","pattern":"**/api","status_code":200,"text":"{}","content_type":"application/json"}""",
             """{"action":"network","state":"offline"}""",
-            """{"action":"evaluate","code":"document.title"}"""
+            """{"action":"evaluate","code":"el => el.textContent","target":"e1"}""",
+            """{"action":"video_start","path":"video.webm","width":800,"height":600}""",
+            """{"action":"state_load","path":"auth.json","idle_minutes":30}"""
         ],
         ["web_search"] =
         [

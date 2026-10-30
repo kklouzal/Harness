@@ -56,7 +56,7 @@ internal static class CodingOverlay
                 ? " only through a GitHub pull request from this branch, which the user opens or updates with /pr; never merge into it yourself.\n"
                 : " only through pull requests, which this local project does not have (it has no GitHub upstream); never merge into it yourself.\n");
         builder.Append("Plan and Build modes: you are in Build mode unless a Harness coding notice at a turn's input says Plan mode.\n");
-        builder.Append("playwright_page stays rooted at the agent workspace, not this worktree.\n");
+        builder.Append("The Playwright tools stay rooted at the agent workspace, not this worktree.\n");
         // Toolchain notes live here, not in a frame: they are standing instructions that change only
         // when a pack is installed or removed (or the project's pack selection changes), so the
         // prompt, and the continuation fingerprint, stay stable between those owner actions.

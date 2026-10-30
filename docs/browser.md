@@ -2,7 +2,13 @@
 
 ## Runtime and ownership
 
-Use `playwright_page` for managed browser work. It runs the pinned Playwright CLI and bundled headless Chromium inside the credential-separated execution sidecar. Firefox, WebKit, headed/desktop control, external-browser attachment and runtime browser installation are not supplied capabilities.
+Three tools share one managed browser session, split by what the agent is doing so that each stays within the [per-tool advertisement budget](providers.md#tool-advertisements):
+
+- `playwright_page` opens and looks at pages: navigation, `find` and `snapshot` (which return element refs), screenshots, PDFs, tabs, `resize`, `status` and `close`.
+- `playwright_act` acts on those element refs: clicks, typing, filling, selecting, drag and drop, uploads and dialogs.
+- `playwright_inspect` is the devtools side: console, network requests, routes and mocks, offline mode, `evaluate`/`run_code`, traces, video and `state_save`/`state_load`.
+
+An action sent to the wrong one of the three is rejected with the name of the tool that has it. All three take the same arguments and run the same way. The browser runs the pinned Playwright CLI and bundled headless Chromium inside the credential-separated execution sidecar. Firefox, WebKit, headed/desktop control, external-browser attachment and runtime browser installation are not supplied capabilities.
 
 A native session belongs to a conversation; its optional `session` is a short local alias, not a global name. Operations are serialized per session. Limits are two native sessions per conversation and eight runtime-wide. **Idle lifetime defaults to 30 minutes**; `open` and `state_load` accept 1–120 minutes. A one-minute sweep closes eligible idle sessions after their current action settles.
 
@@ -19,15 +25,16 @@ The direct `playwright-cli` command remains available through exec for diagnosti
 
 ## Actions and validation
 
-| Group | Actions |
-|---|---|
-| Lifecycle/navigation | `open`, `goto`, `back`, `forward`, `reload`, `status`, `close` |
-| Discovery | `find`, `snapshot` |
-| Interaction | `click`, `double_click`, `hover`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `drag`, `drop`, `upload`, dialog accept/dismiss, `resize` |
-| Tabs | `tab_new`, `tab_select`, `tab_close` |
-| Artifacts/state | `screenshot`, `pdf`, `state_save`, `state_load`, trace/video start/stop |
-| Diagnostics/network | `console`, `requests`, `request`, `route`, `routes`, `unroute`, `network` |
-| Escape hatches | `evaluate` and `run_code` for bounded JavaScript, not TypeScript |
+| Tool | Group | Actions |
+|---|---|---|
+| `playwright_page` | Lifecycle/navigation | `open`, `goto`, `back`, `forward`, `reload`, `status`, `close` |
+| `playwright_page` | Discovery and capture | `find`, `snapshot`, `screenshot`, `pdf` |
+| `playwright_page` | Viewport | `resize` |
+| `playwright_act` | Interaction | `click`, `double_click`, `hover`, `fill`, `type`, `press`, `select`, `check`, `uncheck`, `drag`, `drop`, `upload`, `dialog_accept`, `dialog_dismiss` |
+| `playwright_page` | Tabs | `tab_new`, `tab_select`, `tab_close` |
+| `playwright_inspect` | State and recording | `state_save`, `state_load`, `trace_start`, `trace_stop`, `video_start`, `video_stop` |
+| `playwright_inspect` | Diagnostics/network | `console`, `requests`, `request`, `route`, `routes`, `unroute`, `network` |
+| `playwright_inspect` | Escape hatches | `evaluate` and `run_code` for bounded JavaScript, not TypeScript |
 
 Only fields belonging to the selected action are accepted. The tool description lists each action's required fields (a test keeps that list equal to the parser's), and field descriptions name the actions that use them. A missing required field is reported with a valid example for that action and the names (never values) of the fields that arrived, so a provider-dropped argument is visible. A rejected field lists the accepted ones and, for common confusions, the intended field (`fill` text is `text`, `type` has no `target`, state files use one `path`). In particular, `submit` is for `fill`/`type`, `full_page` and `high_resolution` for `screenshot`, `boxes` for `snapshot`, `include_static` for `requests`, and `clear` for `console`/`requests`. These are action-specific flags, not global browser options. Targets use a current snapshot reference or a unique selector; ambiguous targets fail. HTTP(S) and `about:blank` are accepted; embedded credentials and `file:`, `data:` and `javascript:` URLs are not. URL rejections say which case applies (blocked `file:` with the loopback-serving recipe, credentials, missing scheme, other scheme) without echoing the URL, which may carry tokens. Two corrections are unambiguous and applied with a reported `note`: surrounding whitespace is removed, and an explicit loopback host without a scheme (`localhost:8000/x`, `127.0.0.1:8000`, `[::1]:3000`) gets `http://`. A schemeless public-looking name is rejected instead, because it may be a file name (`index.html`). Artifact/file paths are relative to the workspace and checked for escape/symlink violations. No provider string is interpolated into a shell command: the runtime uses fixed executable/argv translation.
 

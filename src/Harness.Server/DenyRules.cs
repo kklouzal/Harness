@@ -128,7 +128,7 @@ internal static class DenyRuleValidation
 
     internal static IReadOnlySet<string> KnownToolNames { get; } = new HashSet<string>(
         HarnessToolCatalog.All.Select(tool => tool.Name)
-            .Concat([CloakTools.StreamsName, CloakTools.UserName, CloakTools.CaptureName]),
+            .Concat(CloakTools.Definitions.Concat(CloakTools.VoiceDefinitions).Select(tool => tool.Name)),
         StringComparer.Ordinal);
 
     /// <summary>Validates text fields from a request or rules file into a definition.</summary>
@@ -447,7 +447,12 @@ internal static class DenyRuleEvaluator
 
         if (request.ToolName is { } tool)
             Decide(rules, DenyRuleKind.Tool, null, "tool", tool, "tool",
-                rule => McpToolNaming.RuleMatches(rule.Rule.Pattern, tool) ? PatternMatch.Definite : PatternMatch.None, denials, matches,
+                rule => McpToolNaming.RuleMatches(rule.Rule.Pattern, tool)
+                    // playwright_page was the one browser tool when rules naming it were written; the
+                    // three tools share its session (run_code can still navigate), so the rule keeps
+                    // covering all of them.
+                    || rule.Rule.Pattern == PlaywrightPageTool.Name && PlaywrightPageTool.IsTool(tool)
+                    ? PatternMatch.Definite : PatternMatch.None, denials, matches,
                 $"Use another tool, or ask the user to change the rule in Settings → Rules.");
 
         if (request.ShellCommand is { } command && rules.RequiresShellAnalysis)

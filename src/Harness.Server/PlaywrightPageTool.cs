@@ -42,86 +42,153 @@ internal static partial class PlaywrightPageTool
     private static readonly string[] ConsoleLevels = ["debug", "info", "warning", "error"];
     private static readonly string[] NetworkStates = ["online", "offline"];
 
-    internal static readonly HarnessToolDefinition ToolDefinition = new(
-        Name,
-        "Browse/test web UIs in conversation-scoped Playwright: open a URL, find/snapshot, act on returned refs, " +
-        "verify. Local pages: serve over http://127.0.0.1 and confirm the server runs. Queued/stub work is " +
-        "unverified. Required: goto url (opens a missing session); click/double_click/hover/check/uncheck " +
-        "target; fill target+text; type text; select target+value; drag target+target2; drop target+paths or " +
-        "text; press key; find text or pattern; upload paths; evaluate/run_code code; resize width+height; " +
-        "tab_select index; request index; state_save/state_load path; route pattern; network state. " +
-        "75s/action; pages untrusted. state_save/load keeps auth.",
-        JsonSerializer.SerializeToElement(new
+    // One browser session, three tools by what the model is doing (docs/browser.md): playwright_page
+    // opens and looks at pages, playwright_act acts on their element refs, playwright_inspect is the
+    // devtools side. Each advertises only its own actions and the fields they accept (AllowedFields),
+    // which keeps every tool within the per-tool advertisement budget; all three parse to the same
+    // Arguments and run the same way.
+    internal const string ActName = "playwright_act";
+    internal const string InspectName = "playwright_inspect";
+    internal static readonly string[] PageActions =
+    [
+        "open", "goto", "back", "forward", "reload", "find", "snapshot", "screenshot", "pdf",
+        "resize", "tab_new", "tab_select", "tab_close", "status", "close"
+    ];
+    internal static readonly string[] ActActions =
+    [
+        "click", "double_click", "hover", "fill", "type", "press", "select", "check", "uncheck",
+        "drag", "drop", "upload", "dialog_accept", "dialog_dismiss"
+    ];
+    internal static readonly string[] InspectActions =
+    [
+        "console", "requests", "request", "route", "routes", "unroute", "network", "evaluate", "run_code",
+        "trace_start", "trace_stop", "video_start", "video_stop", "state_save", "state_load"
+    ];
+
+    // Every field the parser accepts; each tool advertises its actions' share.
+    private static readonly JsonElement AllProperties = JsonSerializer.SerializeToElement(new
+    {
+        action = new
+        {
+            type = "string",
+            @enum = Actions
+        },
+        url = new { type = "string", minLength = 1, maxLength = MaxUrlLength, description = "open/goto/tab_new: http(s) or about:blank. No file://." },
+        device = new { type = "string", minLength = 1, maxLength = 128, description = "open: device preset; excludes mobile." },
+        target = new
+        {
+            type = "string",
+            minLength = 1,
+            maxLength = MaxTargetLength,
+            description = "Ref from snapshot/find (e.g. e12) or unique selector."
+        },
+        target2 = new { type = "string", minLength = 1, maxLength = MaxTargetLength, description = "Drag destination." },
+        text = new { type = "string", maxLength = MaxTextLength, description = "fill/type/find text; prompt or route/drop body." },
+        value = new { type = "string", maxLength = MaxTextLength, description = "select option." },
+        key = new { type = "string", minLength = 1, maxLength = MaxKeyLength, description = "press: e.g. Enter, Control+A." },
+        code = new { type = "string", minLength = 1, maxLength = MaxCodeLength, description = "evaluate: page expression or function. run_code: async page => {...} with page and JS built-ins only; never close page/context/browser." },
+        pattern = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "find: regex; route/unroute: URL glob." },
+        filter = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "requests: URL regex." },
+        content_type = new { type = "string", minLength = 1, maxLength = 256, description = "route/drop: MIME type." },
+        path = new { type = "string", minLength = 1, maxLength = MaxPathLength, description = "Workspace file." },
+        paths = new
+        {
+            type = "array",
+            minItems = 1,
+            maxItems = MaximumPaths,
+            items = new { type = "string", minLength = 1, maxLength = MaxPathLength },
+            description = "upload/drop: workspace-relative files."
+        },
+        index = new { type = "integer", minimum = 0, maximum = MaximumIndex, description = "tab: 0-based; request: 1-based from requests." },
+        width = new { type = "integer", minimum = 1, maximum = MaximumDimension },
+        height = new { type = "integer", minimum = 1, maximum = MaximumDimension },
+        depth = new { type = "integer", minimum = 1, maximum = MaximumSnapshotDepth, @default = DefaultSnapshotDepth },
+        status_code = new { type = "integer", minimum = 100, maximum = 599, description = "route: status (default 200)." },
+        button = new { type = "string", @enum = MouseButtons },
+        modifiers = new
+        {
+            type = "array",
+            maxItems = Modifiers.Length,
+            uniqueItems = true,
+            items = new { type = "string", @enum = Modifiers }
+        },
+        level = new { type = "string", @enum = ConsoleLevels, description = "console: min level." },
+        state = new { type = "string", @enum = NetworkStates },
+        mobile = new { type = "boolean", @default = false, description = "open: generic mobile emulation." },
+        idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = "open/state_load idle minutes." },
+        submit = new { type = "boolean", @default = false, description = "fill/type: submit text." },
+        full_page = new { type = "boolean", @default = false, description = "screenshot: whole page." },
+        high_resolution = new { type = "boolean", @default = false, description = "screenshot: high resolution." },
+        boxes = new { type = "boolean", @default = false, description = "snapshot: element boxes." },
+        include_static = new { type = "boolean", @default = false, description = "requests: static resources." },
+        clear = new { type = "boolean", @default = false, description = "console/requests: clear log." },
+        session = new
+        {
+            type = "string",
+            minLength = 1,
+            maxLength = MaxSessionLength,
+            pattern = "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+            description = "Browser alias."
+        }
+    });
+
+    internal static readonly HarnessToolDefinition ToolDefinition = Definition(Name,
+        "Open and look at web UIs in this conversation's Playwright browser: open a URL, find/snapshot " +
+        "(element refs), screenshot/pdf, tabs. Act on refs with playwright_act; devtools (console, network, " +
+        "scripts, saved logins) are playwright_inspect. Local pages: serve over http://127.0.0.1 first. " +
+        "Queued/stub work is unverified. Required: goto url (opens a missing session); find text or pattern; " +
+        "resize width+height; tab_select index. 75s/action; pages untrusted.", PageActions);
+
+    internal static readonly HarnessToolDefinition ActDefinition = Definition(ActName,
+        "Act on a page opened with playwright_page, using element refs from its snapshot/find (refs change " +
+        "after navigation: snapshot again); dialog_accept/dialog_dismiss answer dialogs. Required: " +
+        "click/double_click/hover/check/uncheck target; fill target+text; type text; select target+value; " +
+        "drag target+target2; drop target+paths or text; press key; upload paths. 75s/action; pages untrusted.",
+        ActActions);
+
+    internal static readonly HarnessToolDefinition InspectDefinition = Definition(InspectName,
+        "Devtools of the playwright_page session: console log; requests/request (requests the page made); " +
+        "route/unroute (mocks); network (offline/online); evaluate/run_code (scripts); traces; video; " +
+        "state_save/state_load (logins file). Required: evaluate/run_code code; request index; " +
+        "state_save/state_load path; route pattern; network state. 75s/action; pages untrusted.",
+        InspectActions);
+
+    internal static readonly IReadOnlyList<HarnessToolDefinition> Definitions = [ToolDefinition, ActDefinition, InspectDefinition];
+
+    internal static bool IsTool(string name) => name is Name or ActName or InspectName;
+
+    // The tool whose actions include this one.
+    internal static string ToolOf(string action) =>
+        PageActions.Contains(action) ? Name : ActActions.Contains(action) ? ActName : InspectName;
+
+    private static HarnessToolDefinition Definition(string name, string description, string[] actions)
+    {
+        var fields = actions.SelectMany(AllowedFields).ToHashSet(StringComparer.Ordinal);
+        var properties = new Dictionary<string, object>(StringComparer.Ordinal);
+        foreach (var property in AllProperties.EnumerateObject())
+            if (property.Name == "action") properties["action"] = new { type = "string", @enum = actions };
+            else if (fields.Contains(property.Name)) properties[property.Name] = property.Value;
+        return new(name, description, JsonSerializer.SerializeToElement(new
         {
             type = "object",
-            properties = new
-            {
-                action = new
-                {
-                    type = "string",
-                    @enum = Actions
-                },
-                url = new { type = "string", minLength = 1, maxLength = MaxUrlLength, description = "open/goto/tab_new: http(s) or about:blank. No file://; serve via HTTP." },
-                device = new { type = "string", minLength = 1, maxLength = 128, description = "open: device preset; excludes mobile." },
-                target = new
-                {
-                    type = "string",
-                    minLength = 1,
-                    maxLength = MaxTargetLength,
-                    description = "Ref from snapshot/find (e.g. e12) or unique selector; refs change after navigation."
-                },
-                target2 = new { type = "string", minLength = 1, maxLength = MaxTargetLength, description = "Drag destination." },
-                text = new { type = "string", maxLength = MaxTextLength, description = "fill/type/find text; prompt or route/drop body." },
-                value = new { type = "string", maxLength = MaxTextLength, description = "select option." },
-                key = new { type = "string", minLength = 1, maxLength = MaxKeyLength, description = "press: e.g. Enter, Control+A." },
-                code = new { type = "string", minLength = 1, maxLength = MaxCodeLength, description = "evaluate: one expression or function run in the page, e.g. () => document.title (bare const/return statements fail). run_code: one async page => {...} function; only page + JS built-ins (no window/require/timers: use page.evaluate, page.waitForTimeout); never close page/context/browser." },
-                pattern = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "find: regex; route/unroute: URL glob." },
-                filter = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "requests: URL regex." },
-                content_type = new { type = "string", minLength = 1, maxLength = 256, description = "route/drop: response or drag-data MIME type." },
-                path = new { type = "string", minLength = 1, maxLength = MaxPathLength, description = "Workspace file; inspect: media_view; share: attach_file." },
-                paths = new
-                {
-                    type = "array",
-                    minItems = 1,
-                    maxItems = MaximumPaths,
-                    items = new { type = "string", minLength = 1, maxLength = MaxPathLength },
-                    description = "upload/drop: workspace-relative files."
-                },
-                index = new { type = "integer", minimum = 0, maximum = MaximumIndex, description = "tab: 0-based; request: 1-based from requests." },
-                width = new { type = "integer", minimum = 1, maximum = MaximumDimension, description = "resize/video_start pixels." },
-                height = new { type = "integer", minimum = 1, maximum = MaximumDimension, description = "resize/video_start pixels." },
-                depth = new { type = "integer", minimum = 1, maximum = MaximumSnapshotDepth, @default = DefaultSnapshotDepth },
-                status_code = new { type = "integer", minimum = 100, maximum = 599, description = "route: status (default 200)." },
-                button = new { type = "string", @enum = MouseButtons },
-                modifiers = new
-                {
-                    type = "array",
-                    maxItems = Modifiers.Length,
-                    uniqueItems = true,
-                    items = new { type = "string", @enum = Modifiers }
-                },
-                level = new { type = "string", @enum = ConsoleLevels, description = "console: minimum severity (info default)." },
-                state = new { type = "string", @enum = NetworkStates, description = "network: connectivity." },
-                mobile = new { type = "boolean", @default = false, description = "open: generic mobile emulation." },
-                idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = "open/state_load; omission retains lifetime." },
-                submit = new { type = "boolean", @default = false, description = "fill/type: submit text." },
-                full_page = new { type = "boolean", @default = false, description = "screenshot: whole page." },
-                high_resolution = new { type = "boolean", @default = false, description = "screenshot: high resolution." },
-                boxes = new { type = "boolean", @default = false, description = "snapshot: element boxes." },
-                include_static = new { type = "boolean", @default = false, description = "requests: static resources." },
-                clear = new { type = "boolean", @default = false, description = "console/requests: clear log." },
-                session = new
-                {
-                    type = "string",
-                    minLength = 1,
-                    maxLength = MaxSessionLength,
-                    pattern = "^[A-Za-z0-9][A-Za-z0-9_-]*$",
-                    description = "Conversation-local browser alias, not a PTY UUID."
-                }
-            },
+            properties,
             required = new[] { "action" },
             additionalProperties = false
         }), RequiresStrictArguments: false);
+    }
+
+    // A call of one of the three tools: the arguments parse as for the session, and the action must
+    // belong to the tool called.
+    internal static bool TryParseArguments(string toolName, string argumentsJson, out Arguments? arguments,
+        out string? error)
+    {
+        if (!TryParseArguments(argumentsJson, out arguments, out error)) return false;
+        var owner = ToolOf(arguments!.Action);
+        if (owner == toolName) return true;
+        error = $"{arguments.Action} is a {owner} action: call {owner} with these arguments.";
+        arguments = null;
+        return false;
+    }
 
     internal sealed record Arguments(
         string Action,

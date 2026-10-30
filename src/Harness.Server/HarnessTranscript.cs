@@ -140,6 +140,8 @@ internal static class HarnessToolCatalog
     {
         ExecTool.ToolDefinition,
         PlaywrightPageTool.ToolDefinition,
+        PlaywrightPageTool.ActDefinition,
+        PlaywrightPageTool.InspectDefinition,
         WebSearchTool.ToolDefinition,
         WebFetchTool.ToolDefinition,
         ExecInteractiveTool.ToolDefinition,

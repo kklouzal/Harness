@@ -158,7 +158,7 @@ internal sealed class ConversationWakeStore(
                 (SELECT channel_origin_event_id FROM runs WHERE conversation_id=c.id ORDER BY created_at DESC,id DESC LIMIT 1)
             FROM conversations c WHERE EXISTS (
                 SELECT 1 FROM tool_executions t WHERE t.conversation_id=c.id
-                    AND t.provider_tool_name='playwright_page' AND t.started_at >= @since AND t.started_at <= @before)
+                    AND t.provider_tool_name IN ('playwright_page','playwright_act','playwright_inspect') AND t.started_at >= @since AND t.started_at <= @before)
             ON CONFLICT (kind,source_id) DO NOTHING;
             """, connection);
         // MD5 is only a deterministic deduplication identity, never authentication.

@@ -84,9 +84,15 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal(["action"], schema.GetProperty("required")
             .EnumerateArray().Select(value => value.GetString()).ToArray());
         Assert.Equal(
-            PlaywrightPageTool.Actions,
+            PlaywrightPageTool.PageActions,
             schema.GetProperty("properties").GetProperty("action").GetProperty("enum")
                 .EnumerateArray().Select(value => value.GetString()).ToArray());
+        // The three tools split the session's actions exactly, each advertising only its own.
+        Assert.Equal(PlaywrightPageTool.Actions.Order(StringComparer.Ordinal), PlaywrightPageTool.PageActions
+            .Concat(PlaywrightPageTool.ActActions).Concat(PlaywrightPageTool.InspectActions).Order(StringComparer.Ordinal));
+        foreach (var definition in PlaywrightPageTool.Definitions)
+            foreach (var action in definition.InputSchema.GetProperty("properties").GetProperty("action").GetProperty("enum").EnumerateArray())
+                Assert.Equal(definition.Name, PlaywrightPageTool.ToolOf(action.GetString()!));
         Assert.Equal(PlaywrightPageTool.MaximumSnapshotDepth,
             schema.GetProperty("properties").GetProperty("depth")
                 .GetProperty("maximum").GetInt32());

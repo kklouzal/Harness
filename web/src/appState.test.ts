@@ -766,6 +766,10 @@ test('tool bubble presentation retains provider-neutral names across durable lif
     phaseNote: null,
     summary: 'browser · succeeded · exit 0 · playwright find',
   })
+  for (const providerToolName of ['playwright_act', 'playwright_inspect'])
+    assert.equal(toolBubblePresentation({
+      status: 'succeeded', exitCode: 0, providerToolName, command: 'playwright click',
+    }).ariaLabel, 'browser tool succeeded')
   assert.deepEqual(toolBubblePresentation({
     status: 'failed', exitCode: 7, providerToolName: null, command: 'exit 7',
   }), {

@@ -20,9 +20,11 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Recall agent facts, preferences or past decisions: call it before answering what you remember about " +
-        "someone or something; do not guess. Procedures use skill_lookup. Ranked subset, not proof of " +
-        "absence. memory_get reads IDs.",
+        "Recall saved facts, preferences, past decisions and earlier conversation about people or things: " +
+        "call it whenever someone asks what you remember or know about them or about something said before " +
+        "(\"what do you remember about me?\", \"what is Neo's dog called?\"); do not answer from the visible " +
+        "conversation alone or guess. Procedures use skill_lookup. Ranked subset, not proof of absence. " +
+        "memory_get reads IDs.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

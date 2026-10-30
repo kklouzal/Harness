@@ -146,7 +146,7 @@ public sealed class CodingContractTests
         Assert.Equal(prompt, CodingOverlay.EffectiveSystemPrompt("Agent prompt.", false, coding with { }));
         Assert.StartsWith("Agent prompt.\n\n" + CodingOverlay.BlockOpen, prompt);
         foreach (var expected in new[] { "Project: Parser", "harness/fix-1234abcd", "based on main", GitTools.InspectName,
-                     GitTools.CheckpointName, GitTools.SyncName, "pull requests", "Plan mode", "playwright_page stays rooted at the agent workspace" })
+                     GitTools.CheckpointName, GitTools.SyncName, "pull requests", "Plan mode", "The Playwright tools stay rooted at the agent workspace" })
             Assert.Contains(expected, prompt);
         Assert.DoesNotContain("currently", prompt);
         var child = CodingOverlay.EffectiveSystemPrompt("Agent prompt.", true, coding with { Child = true });

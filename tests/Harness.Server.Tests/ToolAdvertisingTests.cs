@@ -13,6 +13,8 @@ public sealed class ToolAdvertisingTests
         (string Name, string Trigger, string Json)[] examples = [
             ("exec", "builds", "{\"command\":\"printf ready\"}"),
             ("playwright_page", "web UIs", "{\"action\":\"open\",\"url\":\"https://example.org\"}"),
+            ("playwright_act", "element refs", "{\"action\":\"click\",\"target\":\"e12\"}"),
+            ("playwright_inspect", "console log", "{\"action\":\"console\",\"level\":\"error\"}"),
             ("web_search", "current facts", "{\"query\":\"site:learn.microsoft.com ASP.NET Core\",\"count\":3}"),
             ("web_fetch", "documentation", "{\"url\":\"https://learn.microsoft.com/dotnet/core/whats-new/dotnet-10/overview\"}"),
             ("exec_interactive", "interactive", "{\"action\":\"start\",\"command\":\"python3 -i\"}"),
@@ -60,13 +62,13 @@ public sealed class ToolAdvertisingTests
     public void EveryCurrentForegroundToolHasExactlyOneSelectionExample()
     {
         Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name), Examples().Select(row => (string)row[0]));
-        Assert.Equal(32, HarnessToolCatalog.All.Count);
+        Assert.Equal(34, HarnessToolCatalog.All.Count);
     }
 
     [Fact]
     public void ChildCatalogOmitsUnsupportedContinuationsAndDescribesItsActualQuestionRecipient()
     {
-        Assert.Equal(27, HarnessToolCatalog.ChildTools.Count);
+        Assert.Equal(29, HarnessToolCatalog.ChildTools.Count);
         var expected = HarnessToolCatalog.All.Where(tool => !SubagentTools.IsKnown(tool.Name) && tool.Name != YieldUntilTool.Name);
         Assert.Equal(expected.Select(tool => tool.Name), HarnessToolCatalog.ChildTools.Select(tool => tool.Name));
         foreach (var child in HarnessToolCatalog.ChildTools)
@@ -244,7 +246,8 @@ public sealed class ToolAdvertisingTests
         var options = JsonSerializer.Deserialize<Dictionary<string, object>>(fields)!;
         options["action"] = action; options[flag] = true;
         Assert.True(PlaywrightPageTool.TryParseArguments(JsonSerializer.Serialize(options), out _, out var error), error);
-        Assert.Contains(action, PlaywrightPageTool.ToolDefinition.InputSchema.GetProperty("properties").GetProperty(flag).GetProperty("description").GetString());
+        var definition = PlaywrightPageTool.Definitions.Single(tool => tool.Name == PlaywrightPageTool.ToolOf(action));
+        Assert.Contains(action, definition.InputSchema.GetProperty("properties").GetProperty(flag).GetProperty("description").GetString());
         options["action"] = invalidAction;
         Assert.False(PlaywrightPageTool.TryParseArguments(JsonSerializer.Serialize(options), out _, out _));
     }
@@ -255,7 +258,7 @@ public sealed class ToolAdvertisingTests
         "web_fetch" => WebFetchTool.TryParseArguments(json, out _, out _),
         "exec" => ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out _),
         "exec_interactive" => ExecInteractiveTool.TryParseArguments(json, out _, out _),
-        "playwright_page" => PlaywrightPageTool.TryParseArguments(json, out _, out _),
+        "playwright_page" or "playwright_act" or "playwright_inspect" => PlaywrightPageTool.TryParseArguments(name, json, out _, out _),
         "exec_status" => ExecStatusTool.TryParseArguments(json, out _, out _),
         "exec_history" => ExecHistoryTool.TryParseArguments(json, out _, out _),
         "exec_cancel" => ExecCancelTool.TryParseArguments(json, out _, out _),

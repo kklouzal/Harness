@@ -80,13 +80,14 @@ internal static class CloakTools
         CaptureName,
         "See or hear a live Cloak stream now, using binding_id, user_id and publication_id from cloak_user " +
         "or cloak_streams: image for a still frame of a screen or camera, video for motion, audio for " +
-        "sounds, music or speech. Capture starts when called; there is no past footage or buffering. Clips " +
-        "last 1-30 seconds (default 5; omit duration for image); video samples up to 30 fps and includes the " +
-        "same user's matching stream audio unless include_audio is false, and audio_publication_id selects " +
-        "that audio explicitly. Audio is also saved as WAV; separate publications are not guaranteed in " +
-        "sync. Files are kept, but only inputs the current model supports are supplied (images/video need " +
-        "its visual path, sound needs real audio input); no transcript substitutes for sound. Check the " +
-        "receipt; never claim unseen/unheard evidence.",
+        "sounds, music or speech. Capture starts when called; there is no past footage or buffering. " +
+        "Arguments by mode: image takes no duration_seconds or include_audio; audio takes duration_seconds " +
+        "(1-30, default 5) only; video takes duration_seconds, include_audio (default true: the same user's " +
+        "matching stream audio) and audio_publication_id (selects that audio explicitly), and samples up to " +
+        "30 fps. Audio is also saved as WAV; separate publications are not guaranteed in sync. Files are " +
+        "kept, but only inputs the current model supports are supplied (images/video need its visual path, " +
+        "sound needs real audio input); no transcript substitutes for sound. Check the receipt; never claim " +
+        "unseen/unheard evidence.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -108,37 +109,34 @@ internal static class CloakTools
     // music (src/Harness.CloakAdapter/voice-music.mjs, docs/channels.md "Voice music").
     internal static readonly HarnessToolDefinition MusicDefinition = new(
         MusicName,
-        "Plays and controls the music in this voice channel (YouTube and YouTube Music). It is the only way " +
-        "to search for, play, queue, pause, resume, skip, clear, shuffle, change the volume of, or check the " +
-        "music: call it for any such request, however casual: \"play some music\", \"find me something by " +
-        "<artist>\", \"put on <song>\", \"next song\", \"stop the music\", \"turn it down\", \"what's " +
-        "playing?\". Not for talk about music in general.\nTo play something: call search with what they " +
-        "asked for in a few words (kind \"playlist\" for a genre or mood mix), then call play with the best " +
-        "candidate's url (playlist for a youtube_playlist candidate: play queues only its first song); skip search " +
-        "only for a link. Prefer actual music: youtube_music_song results, " +
-        "official or \"<artist> - Topic\" channels, originals over covers, remixes, lyric or reaction videos " +
-        "unless asked; a non-music video only when it clearly fits better. If no candidate is a confident " +
-        "match, say what you found and ask, or search again.\nActions: search (query, kind); play (url, or " +
-        "query to take the first result unseen); playlist (url or query); play and playlist take when: last " +
+        "Plays and controls the music in this voice channel (YouTube and YouTube Music), the only way to " +
+        "play, queue, pause, skip, change or check it: call it for any such request, however casual: play " +
+        "some music, find me something by an artist, put on a song, next song, stop the music, turn it down, " +
+        "what is playing? Not for talk about music in general.\nTo play something: call search with what " +
+        "they asked for in a few words (kind playlist for a genre or mood mix), then call play with the url " +
+        "of the best candidate (playlist for a youtube_playlist candidate: play queues only its first song); " +
+        "skip search only for a link. Prefer actual music: youtube_music_song results, official or Topic " +
+        "channels, originals over covers or remixes unless asked. If no candidate is a confident match, say " +
+        "what you found and ask, or search again.\nActions: search (query, kind); play (url, or query to " +
+        "take the first result unseen); playlist (url or query); play and playlist take when: last " +
         "(default), next, now (replaces the current song); pause (keeps the place; a plain \"stop\" is " +
         "pause); resume; skip; clear (only when asked to clear or empty the queue); shuffle; volume (level " +
-        "1-10, 10 is the song's own level, or change: +1/+2 a bit louder, -1/-2 a bit quieter); remove " +
-        "(track number from status); status (what is playing, the queue, the volume, recent " +
-        "failures).\nResults say what happened. Answer in one short sentence naming what you chose; never " +
-        "read links aloud.",
+        "1-10, 10 is full track level, or change: 1 or 2 for a bit louder, -1 or -2 for a bit quieter); " +
+        "remove (track number from status); status (now playing, queue, volume, recent failures).\nAnswer in " +
+        "one short sentence naming what you chose; never read links aloud.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
             properties = new
             {
                 action = new { type = "string", @enum = MusicActions },
-                query = new { type = "string", minLength = 1, maxLength = MaxMusicQueryCharacters, description = "search: what to look for. play/playlist: search and take the first result, instead of url." },
+                query = new { type = "string", minLength = 1, maxLength = MaxMusicQueryCharacters, description = "search: what to look for; play/playlist: take the first result instead of url." },
                 kind = new { type = "string", @enum = new[] { "song", "playlist" }, description = "search: song (default) or playlist." },
-                url = new { type = "string", minLength = 1, maxLength = MaxMusicUrlCharacters, description = "play/playlist: a search candidate's url or a YouTube or YouTube Music link." },
-                when = new { type = "string", @enum = new[] { "last", "next", "now" }, description = "play/playlist: where it goes in the queue; default last." },
+                url = new { type = "string", minLength = 1, maxLength = MaxMusicUrlCharacters, description = "play/playlist: a search candidate url or a YouTube link." },
+                when = new { type = "string", @enum = new[] { "last", "next", "now" }, description = "play/playlist: queue position; default last." },
                 level = new { type = "integer", minimum = 1, maximum = 10, description = "volume: the new level." },
-                change = new { type = "integer", minimum = -9, maximum = 9, description = "volume: steps up (positive) or down (negative) from the current level." },
-                number = new { type = "integer", minimum = 2, maximum = 10000, description = "remove: the track's number from status." }
+                change = new { type = "integer", minimum = -9, maximum = 9, description = "volume: relative steps; negative is quieter." },
+                number = new { type = "integer", minimum = 2, maximum = 10000, description = "remove: track number from status." }
             },
             required = new[] { "action" },
             additionalProperties = false

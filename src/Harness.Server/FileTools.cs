@@ -319,6 +319,8 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition CreateToolDefinition = new(
         CreateName,
+        "Create or replace a whole workspace file: call it when asked to write, create or save a file, instead " +
+        "of exec with echo/printf/cat redirection. " +
         $"Atomically create/replace a whole UTF-8 file ({MaxCallTextBytes} UTF-8 bytes). An existing file is " +
         "replaced only when expected_sha256 is its current sha256 (returns a diff); file_edit for local changes.",
         JsonSerializer.SerializeToElement(new

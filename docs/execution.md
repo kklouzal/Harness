@@ -7,7 +7,7 @@
 | One bounded command | `exec`; wait for completion. |
 | Independent long-running command | `exec` with `background: true`; a durable job and later result, not a detached foreground descendant. |
 | Program requiring stdin/terminal state | `exec_interactive`; a PTY owned by the current run. |
-| Browser work across turns | `playwright_page`; conversation-scoped managed browser, subject to idle expiry. |
+| Browser work across turns | `playwright_page`, `playwright_act` and `playwright_inspect`; one conversation-scoped managed browser, subject to idle expiry. |
 | Read one public web page as text | `web_fetch`; Core-executed, private-network guarded, no browser or JavaScript ([Web Fetch](web-fetch.md)). |
 | Files | `file_list`, `file_search`, `file_read`, `file_create`, `file_edit`; confined to the conversation's execution root. |
 | Compiler/type-checker problems, semantic navigation | `diagnostics`, `code_navigate`; offered while a [language pack](language-packs.md) is installed. |
@@ -219,7 +219,7 @@ Deny rules are guardrails the user sets in **Settings → Rules** (and, for a co
 
 | Kind | Pattern | Checked on |
 |---|---|---|
-| `tool` | One exact Harness tool name, or MCP tools as `<server>__<tool>` where `*` matches any characters (`github__*`, `*__delete_*`). MCP names are dynamic, so these patterns are validated by form; they can never match a built-in. | Every call of that tool. The tool stays in the advertised catalogue (changing the request would drop prompt caches and native threads); its calls are refused. |
+| `tool` | One exact Harness tool name, or MCP tools as `<server>__<tool>` where `*` matches any characters (`github__*`, `*__delete_*`). MCP names are dynamic, so these patterns are validated by form; they can never match a built-in. | Every call of that tool; a `playwright_page` rule also covers `playwright_act` and `playwright_inspect`, which share its browser session. The tool stays in the advertised catalogue (changing the request would drop prompt caches and native threads); its calls are refused. |
 | `shell` | Command words (below). | `exec` commands (foreground and background) and `exec_interactive` **start** commands. Input sent to a running PTY is keystrokes, not analysable shell text, and is not checked. The user's [project terminals](coding.md#project-terminals) are not agent tool calls and are not checked either; their sandbox applies. |
 | `path` (`read`, `write`, `read_write`) | Gitignore-style glob, root-relative. | `file_read`, `attach_file`, `media_view` (read); `file_create` (write; a replacement with `expected_sha256` also reads, since its diff shows the old content); `file_edit` (both); `file_list`/`file_search` (the path read; entries/matches under read-denied paths are removed from results with a note); `playwright_page` files (`upload`/`drop` paths and `state_load` read; `screenshot`, `pdf`, `snapshot`, `state_save`, `request`, `evaluate` and `video_start` paths write); the file tools never reveal read-denied paths as `did_you_mean` suggestions or nested `project_instructions`; shell redirect targets and the file operands of well-known commands. |
 

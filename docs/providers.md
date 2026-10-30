@@ -35,6 +35,10 @@ A well-formed terminal turn with neither an answer nor a tool call—for example
 
 A terminal turn whose whole content is tool-call markup naming an advertised tool—an envelope the server's parser rejected and returned as text—is not an answer either. Harness executes nothing from it, keeps the reply, and continues with a bounded runtime correction (at most two per run; a third fails the run). See [tool calls returned as text](development.md#tool-calls-returned-as-text).
 
+### Tool advertisements
+
+Every tool Harness defines stays within 640 tokens of tool advertisement: its name, description and parameter schema as the model receives them. That list is rendered once, at the start of the prompt, so it sits in the cached prefix. A tool that needs more is doing several jobs and is split, as the Playwright tools were. Tests enforce the budget as 2,560 serialized bytes per tool: 640 tokens at 4 bytes each, which stays under 640 tokens at the densest ratio measured with TensorFold's tokenizer (4.05 bytes per token). MCP tools are not Harness's to rewrite and are outside this budget. Descriptions are measured, not guessed: `review/tool-calling-20261030/RESULTS.md` records the benchmark behind them.
+
 ### Leaked reasoning and control-token markup
 
 Some Gemma 4 fine-tunes write their reasoning markup as text: a wrong or empty channel name, an unclosed channel, or Qwen's `</think>`. A server that splits reasoning only on the exact text `<|channel>thought` then returns the raw markup as the reply, and a server that tokenizes message text with special-token parsing turns literal control-token text in later requests back into real control tokens. Harness works around both at the llama.cpp, vLLM and TensorFold boundary ([`ReasoningMarkup.cs`](../src/Harness.Server/ReasoningMarkup.cs)). Every rule acts only on these exact signatures, so clean provider output and a server that later fixes its own parsing or escaping see no change. Native Codex and Claude Code never pass through this boundary.

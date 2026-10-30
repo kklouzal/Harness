@@ -151,7 +151,14 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
     [Fact]
     public void AdvertisedRequiredFieldsMatchTheParser()
     {
-        var description = PlaywrightPageTool.ToolDefinition.Description;
+        foreach (var (definition, actions) in new[] { (PlaywrightPageTool.ToolDefinition, PlaywrightPageTool.PageActions),
+                     (PlaywrightPageTool.ActDefinition, PlaywrightPageTool.ActActions),
+                     (PlaywrightPageTool.InspectDefinition, PlaywrightPageTool.InspectActions) })
+            AssertRequiredClauseMatchesTheParser(definition.Description, actions);
+    }
+
+    private static void AssertRequiredClauseMatchesTheParser(string description, string[] actions)
+    {
         var start = description.IndexOf("Required: ", StringComparison.Ordinal) + "Required: ".Length;
         var clause = description[start..description.IndexOf(". 75s", start, StringComparison.Ordinal)];
         var advertised = new Dictionary<string, string[]>(StringComparer.Ordinal);
@@ -162,7 +169,7 @@ public sealed class PlaywrightPageUsabilityTests : IDisposable
             foreach (var action in words[0].Split('/')) advertised.Add(action, fields);
         }
 
-        foreach (var action in PlaywrightPageTool.Actions)
+        foreach (var action in actions)
         {
             var alone = PlaywrightPageTool.TryParseArguments($"{{\"action\":\"{action}\"}}", out _, out _);
             Assert.True(alone != advertised.ContainsKey(action), action);

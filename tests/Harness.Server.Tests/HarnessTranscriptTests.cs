@@ -6,8 +6,12 @@ namespace Harness.Server.Tests;
 
 public sealed class HarnessTranscriptTests
 {
-    // Four bounded delegation controls add at most 2 KiB; children keep the prior catalog budget.
-    private const int MaxStaticToolDefinitionBytes = 32_768;
+    // The per-tool advertisement budget: 640 tokens. Tests cannot run a tokenizer, so they hold the
+    // serialized definition to 2,560 bytes, 640 tokens at 4 bytes each; the densest catalog tool
+    // measured 4.05 bytes per token (gemma4 on TensorFold, review/tool-calling-20261030), so this stays
+    // under 640 tokens. A tool that needs more is doing several jobs and is split, as the Playwright tools
+    // were. MCP tools are outside this budget: Harness does not author them.
+    private const int MaxToolDefinitionBytes = 2_560;
     private const int MaxCompactionAwarenessBytes = 384;
 
     [Fact]
@@ -18,7 +22,8 @@ public sealed class HarnessTranscriptTests
         Assert.Equal(names.Length, names.Distinct(StringComparer.Ordinal).Count());
         Assert.Equal(
             [
-                "exec", "playwright_page", "web_search", "web_fetch", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
+                "exec", "playwright_page", "playwright_act", "playwright_inspect", "web_search", "web_fetch", "exec_interactive",
+                "exec_status", "exec_history", "exec_cancel",
                 "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
@@ -54,36 +59,18 @@ public sealed class HarnessTranscriptTests
     }
 
     [Fact]
-    public void RecurringProviderContractsStayWithinExplicitPromptBudgets()
+    public void EveryToolAdvertisementFitsThePerToolBudget()
     {
+        var tools = HarnessToolCatalog.KnownTools.Concat(HarnessToolCatalog.ChildTools).ToArray();
         var request = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
-            "model", [HarnessMessage.User("turn")], true, 128);
+            "model", [HarnessMessage.User("turn")], true, 128, tools: tools);
         using var document = JsonDocument.Parse(request);
-        var toolBytes = Encoding.UTF8.GetByteCount(
-            document.RootElement.GetProperty("tools").GetRawText());
-
-        var imageTool = document.RootElement.GetProperty("tools").EnumerateArray()
-            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == ImageGenerateTool.Name);
-        var imageToolBytes = Encoding.UTF8.GetByteCount(imageTool.GetRawText());
-        var viewTool = document.RootElement.GetProperty("tools").EnumerateArray()
-            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == MediaViewTool.Name);
-        var viewToolBytes = Encoding.UTF8.GetByteCount(viewTool.GetRawText());
-        var skillTool = document.RootElement.GetProperty("tools").EnumerateArray()
-            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == SkillLookupTool.Name);
-        var skillToolBytes = Encoding.UTF8.GetByteCount(skillTool.GetRawText());
-        var searchTool = document.RootElement.GetProperty("tools").EnumerateArray()
-            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == WebSearchTool.Name);
-        var searchToolBytes = Encoding.UTF8.GetByteCount(searchTool.GetRawText());
-        Assert.InRange(searchToolBytes, 1, 2048);
-        var fetchTool = document.RootElement.GetProperty("tools").EnumerateArray()
-            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == WebFetchTool.Name);
-        var fetchToolBytes = Encoding.UTF8.GetByteCount(fetchTool.GetRawText());
-        Assert.InRange(fetchToolBytes, 1, 1536);
-        // Keep the pre-existing catalog budget intact; separately cap each added capability.
-        Assert.InRange(imageToolBytes, 1, 1024);
-        Assert.InRange(viewToolBytes, 1, 1024);
-        Assert.InRange(skillToolBytes, 1, 512);
-        Assert.InRange(toolBytes - imageToolBytes - viewToolBytes - skillToolBytes - searchToolBytes - fetchToolBytes - 5, 1, MaxStaticToolDefinitionBytes);
+        foreach (var tool in document.RootElement.GetProperty("tools").EnumerateArray())
+        {
+            var name = tool.GetProperty("function").GetProperty("name").GetString();
+            var bytes = Encoding.UTF8.GetByteCount(tool.GetRawText());
+            Assert.True(bytes <= MaxToolDefinitionBytes, $"{name}: {bytes} bytes, over the {MaxToolDefinitionBytes}-byte per-tool budget.");
+        }
         Assert.InRange(
             Encoding.UTF8.GetByteCount(HarnessTranscript.CompactionAwarenessInstruction),
             1,

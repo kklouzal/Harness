@@ -120,11 +120,11 @@ public sealed class ToolCallNormalizerTests
     [Fact]
     public void ArrayItemEnumsFoldWithoutTouchingOtherItems()
     {
-        var result = Normalize(PlaywrightPageTool.Name,
+        var result = Normalize(PlaywrightPageTool.ActName,
             "{\"action\":\"click\",\"target\":\"e1\",\"modifiers\":[\"shift\",\"Alt\"]}");
         Assert.Equal("{\"action\":\"click\",\"target\":\"e1\",\"modifiers\":[\"Shift\",\"Alt\"]}", result.ArgumentsJson);
         Assert.Single(result.Corrections);
-        Assert.Null(Admit(PlaywrightPageTool.Name, result.ArgumentsJson).Error);
+        Assert.Null(Admit(PlaywrightPageTool.ActName, result.ArgumentsJson).Error);
     }
 
     [Fact]

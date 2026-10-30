@@ -2429,10 +2429,10 @@ internal sealed class RunWorker(
                     Interactive: arguments)
                 : Malformed(error);
         }
-        if (call.Name == PlaywrightPageTool.Name)
+        if (PlaywrightPageTool.IsTool(call.Name))
         {
             return PlaywrightPageTool.TryParseArguments(
-                call.ArgumentsJson, out var arguments, out var error)
+                call.Name, call.ArgumentsJson, out var arguments, out var error)
                 ? new ParsedToolCall(
                     call, null, null, null, null, null, null,
                     Playwright: arguments)

@@ -184,6 +184,26 @@ public sealed class DenyRuleEvaluatorTests
     }
 
     [Fact]
+    public void EveryCloakToolIncludingMusicCanBeNamedByAToolRule()
+    {
+        foreach (var name in new[] { CloakTools.StreamsName, CloakTools.UserName, CloakTools.CaptureName, CloakTools.MusicName })
+            Assert.NotNull(DenyRuleValidation.Validate("tool", "deny", null, name, "", out _));
+    }
+
+    [Fact]
+    public void APlaywrightPageRuleCoversAllThreeBrowserTools()
+    {
+        DenyRule[] page = [Rule(DenyRuleScope.Agent, DenyRuleKind.Tool, DenyRuleEffect.Deny, PlaywrightPageTool.Name)];
+        foreach (var tool in new[] { PlaywrightPageTool.Name, PlaywrightPageTool.ActName, PlaywrightPageTool.InspectName })
+            Assert.Single(Evaluate(page, tool: tool).Denials);
+        // A rule on one of the newer tools stays exact.
+        DenyRule[] act = [Rule(DenyRuleScope.Agent, DenyRuleKind.Tool, DenyRuleEffect.Deny, PlaywrightPageTool.ActName)];
+        Assert.Single(Evaluate(act, tool: PlaywrightPageTool.ActName).Denials);
+        Assert.Empty(Evaluate(act, tool: PlaywrightPageTool.Name).Denials);
+        Assert.Empty(Evaluate(act, tool: PlaywrightPageTool.InspectName).Denials);
+    }
+
+    [Fact]
     public void PathRulesApplyByAccessToFileToolsAndShellOperands()
     {
         DenyRule[] rules = [
