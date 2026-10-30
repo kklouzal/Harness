@@ -446,7 +446,12 @@ export function createMusicDecoder(path, offsetSeconds, gain, { executable = 'ff
   }
   return {
     resource: { pcm: pcm(), sampleRate: SAMPLE_RATE, channels: 1,
-      close() { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL') } },
+      // Also drops the output read: a child's close (settled) waits for its pipes, and unread
+      // output left in a paused pipe would hold it open forever.
+      close() {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+        child.stdout?.destroy()
+      } },
     ended: () => ended,
     positionSeconds: () => offsetSeconds + samples / SAMPLE_RATE,
     async settled() { await joined },
@@ -566,7 +571,12 @@ export function createVoiceMix(music) {
         }
         yield chunk
       }
-    } finally { end() }
+    } finally {
+      end()
+      // A stopped player (skip, pause, a reply taking it) ends the mix mid-track: close the music too,
+      // or its decoder keeps a paused read of ffmpeg's output and never settles.
+      if (!musicDone) await Promise.resolve(iterator?.return?.()).catch(() => {})
+    }
   }
   return {
     pcm: pcm(),

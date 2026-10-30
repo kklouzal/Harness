@@ -291,4 +291,40 @@ public sealed class ReasoningMarkupNormalizerTests
         Assert.Throws<InvalidOperationException>(() => provider.AppendReasoning("12345", null));
         Assert.Equal(new ReasoningMarkupNormalizer.Result("", null), provider.Interrupted());
     }
+
+    [Fact]
+    public void ProviderReasoningLosesStrayControlTokensEvenSplitAcrossDeltas()
+    {
+        static (ReasoningMarkupNormalizer.Result Result, string Streamed) Run(params string[] deltas)
+        {
+            var normalizer = new ReasoningMarkupNormalizer(1024, () => new InvalidOperationException("limit"));
+            var emissions = new List<ReasoningMarkupNormalizer.Emission>();
+            foreach (var delta in deltas) normalizer.AppendReasoning(delta, emissions);
+            normalizer.AppendContent("Skipped.", emissions);
+            var result = normalizer.Complete(emissions);
+            return (result, string.Concat(emissions.Where(emission => emission.Reasoning).Select(emission => emission.Text)));
+        }
+        // A second opener inside a thought channel (gemma4 fine-tune, thinking off).
+        var stray = Run("<|channel> emm\n");
+        Assert.Equal(new ReasoningMarkupNormalizer.Result("Skipped.", " emm\n"), stray.Result);
+        Assert.Equal(" emm\n", stray.Streamed);
+        // A token split across deltas never streams; a partial that never completes is literal.
+        Assert.Equal(("ab", "ab"), (Run("a<|chan", "nel>b").Result.Reasoning, Run("a<|chan", "nel>b").Streamed));
+        Assert.Equal("a<|cha", Run("a<|cha").Result.Reasoning);
+        // Removal to a fixed point, and reasoning that is only whitespace afterwards is none.
+        Assert.Equal("x", Run("<|ch<|channel>annel>x").Result.Reasoning);
+        Assert.Null(Run("<|channel>\n", "<channel|> ").Result.Reasoning);
+        // Clean reasoning is unchanged.
+        Assert.Equal("Let me think about <b>this</b>.", Run("Let me think about <b>", "this</b>.").Result.Reasoning);
+    }
+
+    [Fact]
+    public void ProviderReasoningThatWasOnlyATokenStillCountsForTheThinkEndRule()
+    {
+        // A4 keys on the provider having sent reasoning; A5 removing all of it must not turn A4 off.
+        var normalizer = new ReasoningMarkupNormalizer(1024, () => new InvalidOperationException("limit"));
+        normalizer.AppendReasoning("<|channel>", null);
+        normalizer.AppendContent("Thinking aloud\n</think>\nThe reply.", null);
+        Assert.Equal(new ReasoningMarkupNormalizer.Result("The reply.", "Thinking aloud"), normalizer.Complete(null));
+    }
 }

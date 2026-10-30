@@ -38,6 +38,35 @@ internal static class GemmaControlTokens
         return false;
     }
 
+    // A5: the text without any literal token, removed to a fixed point (a token that a removal joins
+    // together is removed too). Unchanged text is returned as the same instance.
+    internal static string Remove(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+        for (var round = 0; round < 64 && ContainsToken(text); round++)
+        {
+            var result = new StringBuilder(text.Length);
+            var copied = 0;
+            for (var found = text.AsSpan().IndexOfAny(TokenSearch); found >= 0;
+                 found = text.AsSpan(copied).IndexOfAny(TokenSearch))
+            {
+                var index = copied + found;
+                result.Append(text, copied, index - copied);
+                copied = index + Tokens.First(token => text.AsSpan(index).StartsWith(token)).Length;
+            }
+            text = result.Append(text, copied, text.Length - copied).ToString();
+        }
+        return text;
+    }
+
+    // The length of a suffix that could still become a token once more text arrives (only a suffix
+    // starting at the last '<' can).
+    internal static int PartialSuffixLength(string text)
+    {
+        var start = text.LastIndexOf('<');
+        return start >= 0 && IsProperPrefix(text.AsSpan(start)) ? text.Length - start : 0;
+    }
+
     // Text without a literal token is left unchanged by B1 and by rules A1-A3:
     // a token that a removal joins together needs a removal first.
     internal static bool ContainsToken(ReadOnlySpan<char> text) => text.IndexOfAny(TokenSearch) >= 0;
@@ -137,8 +166,12 @@ internal static class GemmaControlTokens
 //
 // No rule applies inside a fenced code block or to a token written directly
 // after a backtick (`<|channel>` as inline code). After a removal at the very
-// start of the reply, its leading blank lines are dropped. Provider reasoning
-// passes through unchanged.
+// start of the reply, its leading blank lines are dropped.
+//
+//   A5  Provider reasoning loses its literal control tokens too (to a fixed point;
+//       a partial token at a delta's end is held until the next one), and reasoning
+//       that is only whitespace afterwards is none. A fine-tune that writes a second
+//       "<|channel>" inside its thought channel otherwise shows it in the reasoning.
 //
 // Streaming holds back only what could still become a marker or be dropped: a
 // suffix that is a prefix of a token, an open channel's name line (at most 33
@@ -164,6 +197,10 @@ internal sealed class ReasoningMarkupNormalizer
     private readonly StringBuilder content = new();
     private readonly StringBuilder reasoning = new();
     private int reasoningBytes;
+    // A5: provider reasoning that could still become a control token.
+    private string reasoningPending = "";
+    // The provider sent reasoning, even if A5 left none of it: A4 keys on that, not on the text.
+    private bool providerReasoning;
 
     // Content: partial tokens awaiting their next surviving character.
     private readonly StringBuilder pending = new();
@@ -226,13 +263,30 @@ internal sealed class ReasoningMarkupNormalizer
         ThrowIfCompleted();
         if (value.Length == 0) return;
         ReceivedOutput = true;
+        providerReasoning = true;
         Begin(emissions);
         var bytes = Encoding.UTF8.GetByteCount(value);
         if (bytes > maxReasoningBytes - reasoningBytes) throw reasoningLimitExceeded();
         reasoningBytes += bytes;
-        reasoning.Append(value);
-        Emit(true, value);
+        var text = GemmaControlTokens.Remove(reasoningPending + value);
+        var held = GemmaControlTokens.PartialSuffixLength(text);
+        reasoningPending = text[^held..];
+        var ready = text[..^held];
+        if (ready.Length != 0)
+        {
+            reasoning.Append(ready);
+            Emit(true, ready);
+        }
         End();
+    }
+
+    // A5: a held partial token that never completed is literal reasoning.
+    private void FlushReasoning(bool emit)
+    {
+        if (reasoningPending.Length == 0) return;
+        reasoning.Append(reasoningPending);
+        if (emit) Emit(true, reasoningPending);
+        reasoningPending = "";
     }
 
     internal void AppendContent(string value, List<Emission>? emissions)
@@ -255,6 +309,7 @@ internal sealed class ReasoningMarkupNormalizer
     {
         if (result is { } completed) return completed;
         Begin(emissions);
+        FlushReasoning(emit: true);
         if (inChannel)
         {
             // A2. An unfinished name line is not a name; held closer text is literal.
@@ -277,6 +332,7 @@ internal sealed class ReasoningMarkupNormalizer
     {
         if (result is { } completed) return completed;
         Begin(null);
+        FlushReasoning(emit: false);
         if (inChannel)
         {
             CommitBody();
@@ -290,7 +346,7 @@ internal sealed class ReasoningMarkupNormalizer
     private Result Finish(bool reasoningPresent)
     {
         var text = content.ToString();
-        if ((reasoningPresent || reasoning.Length != 0)
+        if ((reasoningPresent || providerReasoning || reasoning.Length != 0)
             && TrySplitThinkEnd(text, out var before, out var after)
             && Encoding.UTF8.GetByteCount(before) + 2 <= maxReasoningBytes - reasoningBytes)
         {
@@ -301,7 +357,8 @@ internal sealed class ReasoningMarkupNormalizer
             }
             text = after;
         }
-        var final = new Result(text, reasoning.Length == 0 ? null : reasoning.ToString());
+        // A5: reasoning that is only whitespace (for example once its stray tokens are gone) is none.
+        var final = new Result(text, string.IsNullOrWhiteSpace(reasoning.ToString()) ? null : reasoning.ToString());
         result = final;
         return final;
     }

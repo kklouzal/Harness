@@ -1207,3 +1207,30 @@ test('recent failures remember the last few tracks that could not play, and a cl
   assert.deepEqual(h.music.recentFailures('s1'), [])
   await h.music.close()
 })
+
+test('skipping a real ffmpeg track under the mix settles it and plays the next track', { skip: !hasFfmpeg, timeout: 30_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'harness-music-skip-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const path = await sineFile(directory, 30)
+  const player = pullingPlayer()
+  const decodes = []
+  const music = createMusicPlayer({
+    media: () => ({ serverId: 's1', player, current: () => true, takeQueuedMs: () => 0, queuedMs: () => 0 }),
+    download: async (videoId) => ({ path, title: videoId, duration: 30 }),
+    decode: (file, offset, gain) => { decodes.push(file); return createMusicDecoder(file, offset, gain) },
+    volume: () => 10, removeFile: () => {}, resumeGraceMs: 0, pollMs: 5,
+  })
+  music.enqueue({ serverId: 's1', tracks: [{ videoId: 'aaaaaaaaaaa' }, { videoId: 'bbbbbbbbbbb' }], reply: () => {} })
+  await until(() => player.playing && player.captured.length > 3, 'first track playing')
+  assert.equal(music.skip('s1'), true)
+  await until(() => decodes.length === 2 && player.playing, 'second track playing')
+  // A reply after a skip gets the player (hold settles), and pausing a real track settles too.
+  await music.hold()
+  music.release()
+  assert.equal(music.pause('s1'), 'paused')
+  await until(() => !player.playing, 'paused')
+  const held = await Promise.race([music.hold().then(() => 'held'), new Promise(resolve => setTimeout(() => resolve('hung'), 3_000))])
+  assert.equal(held, 'held')
+  music.release()
+  await music.close()
+})
