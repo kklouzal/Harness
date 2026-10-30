@@ -135,7 +135,8 @@ public sealed class CloakToolsTests
         // The description says when to call it and how "stop" is meant.
         var description = CloakTools.MusicDefinition.Description;
         foreach (var phrase in new[] { "play some music", "stop the music", "a plain \"stop\" is pause", "when:", "change", "status",
-                     "find me something by", "call search", "Prefer actual music", "confident match" })
+                     "find me something by", "call search", "Prefer actual music", "confident match",
+                     "playlist for a youtube_playlist candidate" })
             Assert.Contains(phrase, description);
     }
 

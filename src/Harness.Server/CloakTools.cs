@@ -48,19 +48,22 @@ internal static class CloakTools
 
     internal static readonly HarnessToolDefinition StreamsDefinition = new(
         StreamsName,
-        "Find live Cloak streams when asked to inspect someone's screen, camera or audio in this conversation's " +
-        "bound channels. Lists current users and actual publications with binding_id, user_id, publication_id " +
-        "and source type. Use cloak_user to resolve a named/mentioned person; choose the requested source, then use cloak_capture; ask for clarification if " +
-        "ambiguous. Listing captures nothing and does not join channels.",
+        "List the live Cloak streams (screens, cameras, audio) in this conversation's bound channels, with " +
+        "binding_id, user_id, publication_id and source type. Call it when someone asks who is streaming or " +
+        "asks you to look at, watch or listen to a stream; use cloak_user to resolve a named person, choose " +
+        "the requested source, then call cloak_capture. Ask if ambiguous. Listing captures nothing and does " +
+        "not join channels.",
         JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false }));
 
     internal static readonly HarnessToolDefinition UserDefinition = new(
         UserName,
-        "Resolve a Cloak user by name, mention or ID when a request refers to a person in this conversation's " +
-        "bound channels. Returns stable user identity and their current stream publications. Use binding_id " +
-        "to narrow the channel; if multiple people match, choose using the returned candidates or ask the user. " +
-        "Pass the selected user_id and publication_id to cloak_capture to inspect a screen, camera or sound. " +
-        "Identity lookup captures no media; metadata alone is not visual evidence.",
+        "Look up a person in this conversation's bound Cloak channels by name or name prefix, mention or ID. " +
+        "Call it whenever a request refers to someone (\"Tater's screen\", \"Neo's camera\", \"who is " +
+        "tat?\"). Returns stable user identity and their current stream publications; pass the chosen " +
+        "user_id and publication_id to cloak_capture to see or hear a screen, camera or sound. Narrow with " +
+        "binding_id; if several people match, choose from the candidates or ask. Lookup captures no media " +
+        "and you cannot know what a stream shows without cloak_capture; metadata alone is not visual " +
+        "evidence.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -75,15 +78,15 @@ internal static class CloakTools
 
     internal static readonly HarnessToolDefinition CaptureDefinition = new(
         CaptureName,
-        "Inspect a live Cloak stream selected from cloak_user or cloak_streams: image for a still frame, video for motion, " +
-        "audio for sounds, music or speech. Capture starts when called; there is no past footage or background buffering. " +
-        "Use binding/user/publication IDs from discovery. Clips last 1-30 seconds (default 5), video samples up to 30 fps; omit duration " +
-        "for image. Video includes matching same-user stream audio by default when available; include_audio:false " +
-        "requests video only. audio_publication_id explicitly selects audio instead. Audio is also saved as WAV; " +
-        "separate publications have no guaranteed synchronization. Capture files are retained even if the current " +
-        "model cannot analyze a modality. Only supported current-model inputs are supplied: images/video require " +
-        "the provider's corresponding visual path; raw audio requires actual audio-input support and exact admission. " +
-        "No transcript substitutes for sound. Check the receipt for capture/input outcomes; do not claim unseen/unheard evidence.",
+        "See or hear a live Cloak stream now, using binding_id, user_id and publication_id from cloak_user " +
+        "or cloak_streams: image for a still frame of a screen or camera, video for motion, audio for " +
+        "sounds, music or speech. Capture starts when called; there is no past footage or buffering. Clips " +
+        "last 1-30 seconds (default 5; omit duration for image); video samples up to 30 fps and includes the " +
+        "same user's matching stream audio unless include_audio is false, and audio_publication_id selects " +
+        "that audio explicitly. Audio is also saved as WAV; separate publications are not guaranteed in " +
+        "sync. Files are kept, but only inputs the current model supports are supplied (images/video need " +
+        "its visual path, sound needs real audio input); no transcript substitutes for sound. Check the " +
+        "receipt; never claim unseen/unheard evidence.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -105,47 +108,24 @@ internal static class CloakTools
     // music (src/Harness.CloakAdapter/voice-music.mjs, docs/channels.md "Voice music").
     internal static readonly HarnessToolDefinition MusicDefinition = new(
         MusicName,
-        "Control the music the Cloak bot plays in this voice channel from YouTube and YouTube Music: find, play or queue " +
-        "songs and playlists, pause, resume, skip, clear, shuffle, change the music volume, remove a queued track, or report " +
-        "what is playing. Call it whenever someone asks for any of this, however casually it is worded: \"play some music\", " +
-        "\"put on <song, artist or genre>\", \"find me something by <artist>\", \"search for <song>\", \"play <song> by <artist>\", " +
-        "\"add <song> to the queue\", \"play <song> next\", \"next song\", \"skip this\", \"pause the music\", \"stop the music\", " +
-        "\"unpause\", \"keep playing\", \"turn it up\", \"quieter\", \"shuffle\", \"clear the queue\", \"what song is this?\", " +
-        "\"what's next?\", \"remove number three\". Do not call it for questions about music in general that neither change nor " +
-        "ask about what is playing here.\n" +
-        "Finding something to play: when someone asks to find, search for or play a song, artist, album, genre or mood, call " +
-        "search with their words as query, choose the candidate that best matches what they asked for, then call play with " +
-        "that candidate's url (or playlist with a youtube_playlist candidate's url). Prefer actual music: youtube_music_song " +
-        "results, official artist channels and \"<artist> - Topic\" channels, the original over covers, remixes, lyric or " +
-        "reaction videos unless those were asked for. Take a non-music video only when it clearly matches the request better " +
-        "(a podcast, a speech, a sound effect, ambience). For a genre or mood (\"some jazz\", \"music to study to\"), a long mix " +
-        "video or search with kind \"playlist\" suits better than one song. If no candidate is a confident match, say what you " +
-        "found and ask, or search again with better words. Skip search only when the request already is a link.\n" +
-        "Actions:\n" +
-        "- search: query (required) and kind: \"song\" (default; YouTube Music songs and YouTube videos) or \"playlist\". " +
-        "Returns candidates (source, title, artist or channel, length, views, url) and queues nothing.\n" +
-        "- play: queue one song by url (a search candidate's, or a YouTube or YouTube Music link someone gave). query instead " +
-        "plays the first YouTube result unseen; use it only for an exact song and artist when speed matters. when: \"last\" " +
-        "(default: the end of the queue, which starts at once if nothing is playing), \"next\" (right after the current song), " +
-        "or \"now\" (replaces the current song at once: \"play X now\", \"switch to X\", \"play X instead\").\n" +
-        "- playlist: queue a whole playlist by url (a youtube_playlist candidate's or a playlist link), or by query (the first " +
-        "YouTube playlist found). Takes when.\n" +
-        "- pause: keeps the place. Use it for \"stop the music\", \"stop\", \"hold on\", \"quiet for a second\".\n" +
-        "- resume: \"resume\", \"unpause\", \"continue\", \"keep playing\".\n" +
-        "- skip: the next track.\n" +
-        "- clear: stops playing and empties the queue. Only when someone explicitly asks to clear or empty the queue, or to stop " +
-        "and get rid of everything; a plain \"stop\" is pause.\n" +
-        "- shuffle: shuffles the upcoming tracks.\n" +
-        "- volume: the music volume from 1 to 10 (10 is the song's own level; your voice is not affected). Pass level for an " +
-        "absolute value (\"volume five\", \"all the way up\" is 10), or change for a relative one: +1 or +2 for \"a bit louder\" " +
-        "or \"turn it up\", -1 or -2 for \"a bit quieter\" or \"turn it down\", more for \"a lot\".\n" +
-        "- remove: takes track number (2 or more, as numbered by status) out of the queue; call status first when the number " +
-        "is not known.\n" +
-        "- status: what is playing, its position and state, the volume, the numbered upcoming tracks and recent tracks that " +
-        "could not play.\n" +
-        "Music plays only in the voice channel the bot is in. Results have a message saying what happened; play and the other " +
-        "actions also return the music's state. Answer in one short sentence (the music dims while you speak), naming the song " +
-        "you chose; do not read links aloud, and mention track numbers only when asked.",
+        "Plays and controls the music in this voice channel (YouTube and YouTube Music). It is the only way " +
+        "to search for, play, queue, pause, resume, skip, clear, shuffle, change the volume of, or check the " +
+        "music: call it for any such request, however casual: \"play some music\", \"find me something by " +
+        "<artist>\", \"put on <song>\", \"next song\", \"stop the music\", \"turn it down\", \"what's " +
+        "playing?\". Not for talk about music in general.\nTo play something: call search with what they " +
+        "asked for in a few words (kind \"playlist\" for a genre or mood mix), then call play with the best " +
+        "candidate's url (playlist for a youtube_playlist candidate: play queues only its first song); skip search " +
+        "only for a link. Prefer actual music: youtube_music_song results, " +
+        "official or \"<artist> - Topic\" channels, originals over covers, remixes, lyric or reaction videos " +
+        "unless asked; a non-music video only when it clearly fits better. If no candidate is a confident " +
+        "match, say what you found and ask, or search again.\nActions: search (query, kind); play (url, or " +
+        "query to take the first result unseen); playlist (url or query); play and playlist take when: last " +
+        "(default), next, now (replaces the current song); pause (keeps the place; a plain \"stop\" is " +
+        "pause); resume; skip; clear (only when asked to clear or empty the queue); shuffle; volume (level " +
+        "1-10, 10 is the song's own level, or change: +1/+2 a bit louder, -1/-2 a bit quieter); remove " +
+        "(track number from status); status (what is playing, the queue, the volume, recent " +
+        "failures).\nResults say what happened. Answer in one short sentence naming what you chose; never " +
+        "read links aloud.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

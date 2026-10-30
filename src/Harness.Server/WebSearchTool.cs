@@ -15,8 +15,11 @@ internal static class WebSearchTool
     internal static readonly string[] Languages =
         "ar eu bn bg ca zh-hans zh-hant hr cs da nl en en-gb et fi fr gl de gu he hi hu is it jp kn ko lv lt ms ml mr nb pl pt-br pt-pt pa ro ru sr sk sl es sv ta te th tr uk vi".Split(' ');
     internal static readonly HarnessToolDefinition ToolDefinition = new(Name,
-        "Search the public web for current facts, documentation, error explanations and sources. Returns links and excerpts, not full pages. " +
-        "Use targeted queries, quotes and site: filters; read important pages with web_fetch (playwright_page if interactive). Keep secrets/private records out of queries.",
+        "Search the public web for current facts, documentation, error explanations and sources. Call it " +
+        "whenever an answer depends on recent or changing information (news, weather, scores, prices, " +
+        "release dates); do not answer those from memory or an earlier reply. Returns links and excerpts, " +
+        "not full pages; read important pages with web_fetch (playwright_page if interactive). Use targeted " +
+        "queries, quotes and site: filters. Keep secrets/private records out of queries.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

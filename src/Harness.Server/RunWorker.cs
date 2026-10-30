@@ -4740,7 +4740,8 @@ internal sealed class RunWorker(
             var useSystemRole = await runtimeContextStatusService.IsSupportedAsync(
                 provider, providerRuntimeSystemMessage, cancellationToken);
             var status = await runtimeContextStatusService.CreateAsync(
-                provider, reasoningEffort, promptTokenCount, contextMaximum, cancellationToken);
+                provider, reasoningEffort, promptTokenCount, contextMaximum, cancellationToken,
+                providerRuntimeSystemMessage.RuntimeSystemMessageTools);
             if (RuntimeStatusFrames.TryProject(
                     messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy))
             {

@@ -20,7 +20,8 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Recall agent facts, preferences or past decisions; procedures use skill_lookup. Ranked subset, not proof of " +
+        "Recall agent facts, preferences or past decisions: call it before answering what you remember about " +
+        "someone or something; do not guess. Procedures use skill_lookup. Ranked subset, not proof of " +
         "absence. memory_get reads IDs.",
         JsonSerializer.SerializeToElement(new
         {
@@ -67,8 +68,11 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Remember verified facts/preferences for future tasks; searchable immediately, ranking not guaranteed. " +
-        "Revise/forget asynchronously: identify obsolete fact/ID and correction, then check receipt.",
+        "Remember verified facts/preferences for future tasks: call it with remember when someone asks you " +
+        "to remember something or shares a lasting preference, and with revise/forget when told a fact " +
+        "changed or to forget it. Replying that you will remember or forget saves or removes no memory now; " +
+        "only this call does. Searchable immediately, ranking not guaranteed. Revise/forget asynchronously: " +
+        "identify obsolete fact/ID and correction, then check receipt.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

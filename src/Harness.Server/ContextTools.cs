@@ -17,8 +17,9 @@ internal static class ContextTools
 
     internal static readonly HarnessToolDefinition StatusToolDefinition = new(
         StatusName,
-        "Inspect last-measured capacity and eligible history before large input or long work. No model call. Not a " +
-        "live meter; threshold is not a deadline.",
+        "Inspect last-measured context capacity (tokens used of the window) and eligible history: when asked " +
+        "how full your context is, or before large input or long work. No model call. Not a live meter; " +
+        "threshold is not a deadline.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -28,9 +29,9 @@ internal static class ContextTools
 
     internal static readonly HarnessToolDefinition CompactToolDefinition = new(
         CompactName,
-        "Request room for continuing long/noisy work by compacting eligible history; current/recent work stays " +
-        "protected. Final tool in the segment. Hints guide retention, not verbatim guarantees. Deferred is not " +
-        "completed; do not repeat unchanged attempts.",
+        "Request room for continuing long/noisy work by compacting eligible history, also when asked to " +
+        "compact; current/recent work stays protected. Final tool in the segment. Hints guide retention, not " +
+        "verbatim guarantees. Deferred is not completed; do not repeat unchanged attempts.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

@@ -12,8 +12,9 @@ internal static class AttachFileTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Deliver a workspace file as an attachment on the next assistant message; a path alone is not a download. " +
-        "Snapshots bytes; media_type for ambiguous names. No inline bytes.",
+        "Send a workspace file to the chat as an attachment on the next assistant message, when someone asks " +
+        "for a file; a path alone is not a download. Snapshots bytes; media_type for ambiguous names. No " +
+        "inline bytes.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -80,9 +81,10 @@ internal static class TextToSpeechTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "When asked for spoken output, synthesize with the enabled TTS default and configured voice, then attach " +
-        "audio to the next assistant message. Returns an attachment receipt; no attach_file or duplicate " +
-        "transcript needed.",
+        "Make an audio file of spoken output when asked for a voice message, audio clip or recording: " +
+        "synthesizes the text with the enabled TTS default and configured voice and attaches the audio to " +
+        "the next assistant message. Ordinary voice-channel replies are spoken already and need no tts. " +
+        "Returns an attachment receipt; no attach_file or duplicate transcript needed.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

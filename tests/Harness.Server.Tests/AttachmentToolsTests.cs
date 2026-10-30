@@ -73,7 +73,7 @@ public sealed class AttachmentToolsTests
     {
         var definition = TextToSpeechTool.ToolDefinition;
         Assert.Equal("tts", definition.Name);
-        Assert.Contains("When asked for spoken output", definition.Description,
+        Assert.Contains("audio file of spoken output", definition.Description,
             StringComparison.OrdinalIgnoreCase);
         Assert.Contains("configured voice", definition.Description,
             StringComparison.OrdinalIgnoreCase);

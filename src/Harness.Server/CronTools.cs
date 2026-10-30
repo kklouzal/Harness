@@ -13,8 +13,9 @@ internal static class CronTools
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
-        "Inspect schedules/IDs/revisions before edits. job_id alone: full definition; else follow next_offset when " +
-        "has_more. limit 1..50 (20 default), offset 0..10000.",
+        "Inspect schedules/IDs/revisions: call it when asked what is scheduled and before edits or removals; " +
+        "the conversation does not show the schedule. job_id alone: full definition; else follow next_offset " +
+        "when has_more. limit 1..50 (20 default), offset 0..10000.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -29,12 +30,13 @@ internal static class CronTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Schedule requested recurring work, or a separate one-shot job. create: prompt + interval_seconds " +
-        "(60..31536000), no job_id/revision; first run after one interval, repeats at that cadence. Inherits " +
-        "provider/model/thinking. edit/remove: copy job_id + revision (as expected_revision) from cron_list, " +
-        "re-read conflicts. edit sends changes only; remove sends nothing else. isolated separates occurrences; " +
-        "one_shot removes job/history after terminal work, execution cleanup, continuations and pending goal " +
-        "observations settle.",
+        "Schedule requested recurring work (\"remind us every hour\", \"every day post ...\"), or a separate " +
+        "one-shot job; nothing is scheduled, changed or cancelled unless you call this. create: prompt + " +
+        "interval_seconds (60..31536000), no job_id/revision; first run after one interval, repeats at that " +
+        "cadence. Inherits provider/model/thinking. edit/remove: copy job_id + revision (as " +
+        "expected_revision) from cron_list, re-read conflicts. edit sends changes only; remove sends nothing " +
+        "else. isolated separates occurrences; one_shot removes job/history after terminal work, execution " +
+        "cleanup, continuations and pending goal observations settle.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

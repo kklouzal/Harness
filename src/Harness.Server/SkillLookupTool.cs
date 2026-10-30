@@ -6,9 +6,9 @@ internal static class SkillLookupTool
     internal const string Name = "skill_lookup";
     internal const int MaximumResponseBytes = 32 * 1024;
     internal static readonly HarnessToolDefinition ToolDefinition = new(Name,
-        "Find a shared procedure before unfamiliar work or after a changed obstacle; automatic guidance is not " +
-        "exhaustive. Query operation/tool/obstacle, or {} for current task. Reuse matching procedures already in context. " +
-        "Check applicability; guidance is not authorization.",
+        "Find a shared procedure (skill) before unfamiliar work, after a changed obstacle, or when asked if " +
+        "one exists; automatic guidance is not exhaustive. Query operation/tool/obstacle, or {} for current " +
+        "task. Reuse ones already in context. Check applicability; guidance is not authorization.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

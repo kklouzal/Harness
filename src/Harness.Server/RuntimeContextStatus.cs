@@ -16,7 +16,7 @@ internal sealed class RuntimeContextStatusService(
 
     internal async Task<string> CreateAsync(
         ProviderConfig provider, string? reasoningEffort, int promptTokens, int contextMaximum,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
         cancellationToken.ThrowIfCancellationRequested();
         Task<ExecutionResourceBudget> snapshot;
@@ -31,7 +31,7 @@ internal sealed class RuntimeContextStatusService(
         }
         // Cancellation of one run does not cancel a shared, independently bounded read.
         var budget = await snapshot.WaitAsync(cancellationToken);
-        return Create(provider, reasoningEffort, promptTokens, contextMaximum, budget);
+        return Create(provider, reasoningEffort, promptTokens, contextMaximum, budget, tools);
     }
 
     private async Task<ExecutionResourceBudget> ReadBudgetAsync()
@@ -119,7 +119,8 @@ internal sealed class RuntimeContextStatusService(
         string? reasoningEffort,
         int promptTokens,
         int contextMaximum,
-        ExecutionResourceBudget? executionBudget = null)
+        ExecutionResourceBudget? executionBudget = null,
+        IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
@@ -149,7 +150,33 @@ internal sealed class RuntimeContextStatusService(
             "the current task, pending work and recent suffix stay protected. Continue normal work. " +
             "Use context_status for newer last-request usage, thresholds or summary boundaries; " +
             "context_compact requests a safe checkpoint when useful, not on a schedule.\n" +
+            ToolUseNudge(tools) +
             "[/Harness context status]";
+    }
+
+    // Measured against a long, tool-free voice history with thinking off (review/tool-calling-20261030):
+    // models there answer in character and describe tool results they never got. This line, at the
+    // turn's input, is what made them call the tool; naming the tool areas the conversation actually
+    // has mattered, and so did "the next message".
+    private static readonly (string Area, string[] Tools)[] ToolAreas =
+    [
+        ("web lookups", ["web_search", "web_fetch"]),
+        ("memory", ["memory_search", "memory_edit"]),
+        ("schedules", ["cron_edit"]),
+        ("files", ["file_read", "file_edit"]),
+        ("streams", ["cloak_streams", "cloak_capture"]),
+        ("music", ["cloak_music"]),
+    ];
+
+    internal static string ToolUseNudge(IReadOnlyList<HarnessToolDefinition>? tools)
+    {
+        if (tools is null || tools.Count == 0) return "";
+        var areas = ToolAreas.Where(area => area.Tools.Any(name => tools.Any(tool => tool.Name == name)))
+            .Select(area => area.Area).ToArray();
+        return "Tools come first: if a tool can do or answer the next message" +
+            (areas.Length == 0 ? "" : $" ({string.Join(", ", areas)})") +
+            ", call it now, before any reply text, and answer from its result. " +
+            "Never claim an action, lookup or result you did not get from a tool this turn.\n";
     }
 
     private readonly record struct ProviderIdentity(
