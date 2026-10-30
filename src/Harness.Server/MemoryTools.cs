@@ -68,11 +68,11 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Remember verified facts/preferences for future tasks: call it with remember when someone asks you " +
-        "to remember something or shares a lasting preference, and with revise/forget when told a fact " +
-        "changed or to forget it. Replying that you will remember or forget saves or removes no memory now; " +
-        "only this call does. Searchable immediately, ranking not guaranteed. Revise/forget asynchronously: " +
-        "identify obsolete fact/ID and correction, then check receipt.",
+        "Call this whenever someone says remember, forget or update something: remember saves verified " +
+        "facts/preferences for future tasks; revise/forget correct or drop them. A reply like \"noted\" " +
+        "saves or removes no memory now; only this call does. Searchable immediately, ranking not " +
+        "guaranteed. Revise/forget asynchronously: identify obsolete fact/ID and correction, then check " +
+        "receipt.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

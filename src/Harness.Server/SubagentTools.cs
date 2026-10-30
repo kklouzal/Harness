@@ -25,10 +25,10 @@ internal static class SubagentTools
     internal static readonly IReadOnlyList<HarnessToolDefinition> ToolDefinitions =
     [
         new(CreateName,
-            "Start a subagent for scoped research, implementation or verification while you keep working or " +
-            "talking, e.g. when asked to delegate something. Shares workspace/provider, not parent history; " +
-            "avoid overlapping edits. Reports arrive automatically; verify/integrate them. Limits: 4 " +
-            "active/scope, 32 creations/turn, 1h/child.",
+            "Start a subagent (helper agent) when asked to delegate, or for scoped research, implementation " +
+            "or verification while you keep working or talking. Shares workspace/provider, not parent " +
+            "history; avoid overlapping edits. Reports arrive automatically; verify/integrate them. Limits: " +
+            "4 active/scope, 32 creations/turn, 1h/child.",
             JsonSerializer.SerializeToElement(new
             {
                 type = "object",

@@ -23,8 +23,10 @@ internal static class YieldUntilTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Wait until a future check without sleeping/polling in exec. Final tool: stop; Harness resumes eligible " +
-        "work. Exactly one of delay_seconds/wake_at_utc plus reason. cron_edit is for recurring work.",
+        "Call it to check back later or act at a set time: waits until that future check without " +
+        "sleeping/polling in exec; saying you will check later schedules nothing. Final tool: stop; Harness " +
+        "resumes eligible work. Exactly one of delay_seconds/wake_at_utc plus reason. cron_edit is for " +
+        "recurring work.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -35,19 +37,19 @@ internal static class YieldUntilTool
                     type = "integer",
                     minimum = 1,
                     maximum = MaximumDelaySeconds,
-                    description = "Relative delay; mutually exclusive with wake_at_utc."
+                    description = "Relative delay in seconds."
                 },
                 wake_at_utc = new
                 {
                     type = "string",
-                    description = "Future RFC 3339 UTC time ending in Z; mutually exclusive with delay_seconds."
+                    description = "Future RFC 3339 UTC time ending in Z."
                 },
                 reason = new
                 {
                     type = "string",
                     minLength = 1,
                     maxLength = MaximumReasonCharacters,
-                    description = "Concise context to resume when the timer elapses."
+                    description = "Context to resume with when the timer elapses."
                 }
             },
             required = new[] { "reason" },

@@ -50,9 +50,9 @@ internal static class CloakTools
         StreamsName,
         "List the live Cloak streams (screens, cameras, audio) in this conversation's bound channels, with " +
         "binding_id, user_id, publication_id and source type. Call it when someone asks who is streaming or " +
-        "asks you to look at, watch or listen to a stream; use cloak_user to resolve a named person, choose " +
-        "the requested source, then call cloak_capture. Ask if ambiguous. Listing captures nothing and does " +
-        "not join channels.",
+        "sharing a screen, or asks you to look at, watch or listen to a stream; use cloak_user to resolve a " +
+        "named person, choose the requested source, then call cloak_capture. Ask if ambiguous. Listing " +
+        "captures nothing and does not join channels.",
         JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false }));
 
     internal static readonly HarnessToolDefinition UserDefinition = new(
@@ -96,8 +96,8 @@ internal static class CloakTools
                 user_id = new { type = "string", minLength = 1, maxLength = MaxIdentifierCharacters },
                 publication_id = new { type = "string", minLength = 1, maxLength = MaxIdentifierCharacters, description = "Video publication for image/video; audio publication for audio." },
                 mode = new { type = "string", @enum = new[] { "image", "video", "audio" } },
-                duration_seconds = new { type = "integer", minimum = 1, maximum = MaxDurationSeconds, description = "Video/audio only; default 5 seconds." },
-                include_audio = new { type = "boolean", description = "Video only; defaults true, includes matching available stream audio. False requests video-only and forbids audio_publication_id." },
+                duration_seconds = new { type = "integer", minimum = 1, maximum = MaxDurationSeconds, description = "Clip seconds for video/audio (default 5); never send it for image." },
+                include_audio = new { type = "boolean", description = "Only for mode video (default true); never send it for image or audio. False requests video only and forbids audio_publication_id." },
                 audio_publication_id = new { type = "string", minLength = 1, maxLength = MaxIdentifierCharacters, description = "Video only: optional same-user audio publication, captured separately." }
             },
             required = new[] { "binding_id", "user_id", "publication_id", "mode" },

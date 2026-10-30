@@ -15,10 +15,10 @@ internal static class AskUserTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Ask one question with 2..12 choices, rendered as controls or numbered replies: use for a blocking " +
-        "choice, ambiguity or needed approval, or when someone asks to pick from options; a list in your " +
-        "reply text is not a choice control. Enable free-form when needed. Final tool: stop for the reply, " +
-        "do not restate the question.",
+        "Call this to give someone choices to pick from (2..12, rendered as controls or numbered replies): " +
+        "for a blocking choice, ambiguity or needed approval, or when asked for options to choose; a list or " +
+        "markup in your reply text is not a choice control. Enable free-form when needed. Final tool: stop " +
+        "for the reply, do not restate the question.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
