@@ -18,7 +18,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
                 {
                     action = "revise",
                     content = "The dog's name is Frank.",
-                    evidenceMessageIds = new[] { user.Id.ToString("D") }
+                    evidenceMessageIds = new[] { "m1" }
                 }
             }
         });
@@ -37,7 +37,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
                     {
                         action = "forget",
                         content = "Forget the prior dog name.",
-                        evidenceMessageIds = new[] { assistant.Id.ToString("D") }
+                        evidenceMessageIds = new[] { "m2" }
                     }
                 }
             }), [user, assistant]));
@@ -61,17 +61,17 @@ public sealed class MemoryMaintenanceCoordinatorTests
 
         Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseDreamDecision(
-                Decision(Guid.NewGuid().ToString("D")), [message]));
+                Decision("m2"), [message]));
         Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseDreamDecision(
-                Decision(message.Id.ToString("D"), new string('x', 1_001)), [message]));
+                Decision("m1", new string('x', 1_001)), [message]));
         var duplicate = JsonSerializer.Serialize(new
         {
             edits = Enumerable.Repeat(new
             {
                 action = "remember",
                 content = "Durable preference.",
-                evidenceMessageIds = new[] { message.Id.ToString("D") }
+                evidenceMessageIds = new[] { "m1" }
             }, 2)
         });
         Assert.Throws<ProviderProtocolException>(() =>
@@ -90,7 +90,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
         Assert.Equal(1, evidence.GetProperty("minItems").GetInt32());
         Assert.Equal(MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages,
             evidence.GetProperty("maxItems").GetInt32());
-        Assert.Contains("at most sixteen exact message ids", MemoryMaintenanceCoordinator.DreamSystemPrompt);
+        Assert.Contains("at most sixteen message ids, such as m3, copied exactly from messages[].id", MemoryMaintenanceCoordinator.DreamSystemPrompt);
         Assert.Equal(16, MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages);
 
         var messages = Enumerable.Range(0, MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages + 1)
@@ -103,7 +103,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
                 {
                     action = "remember",
                     content = "Durable fact.",
-                    evidenceMessageIds = messages.Take(count).Select(message => message.Id.ToString("D")).ToArray()
+                    evidenceMessageIds = messages.Take(count).Select((_, index) => $"m{index + 1}").ToArray()
                 }
             }
         });
@@ -127,7 +127,7 @@ public sealed class MemoryMaintenanceCoordinatorTests
         {
             edits = new[]
             {
-                new { action = "remember", content = "Valid first.", evidenceMessageIds = new[] { user.Id.ToString("D") } },
+                new { action = "remember", content = "Valid first.", evidenceMessageIds = new[] { "m1" } },
                 new { action, content, evidenceMessageIds = evidence }
             }
         });
@@ -136,26 +136,28 @@ public sealed class MemoryMaintenanceCoordinatorTests
 
         var cases = new Dictionary<string, string>
         {
+            [Decision("remember", modelText, "m3")] =
+                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
             [Decision("remember", modelText, Guid.NewGuid().ToString("D"))] =
-                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id.",
-            [Decision("remember", modelText, user.Id.ToString("D"), user.Id.ToString("D"))] =
+                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
+            [Decision("remember", modelText, "m1", "m1")] =
                 "edits[1].evidenceMessageIds[1] repeats an earlier id.",
-            [Decision("remember", modelText + new string('x', 1_000), user.Id.ToString("D"))] =
+            [Decision("remember", modelText + new string('x', 1_000), "m1")] =
                 "edits[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
-            [Decision("remember", " " + modelText, user.Id.ToString("D"))] =
+            [Decision("remember", " " + modelText, "m1")] =
                 "edits[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
-            [Decision("forget", modelText, assistant.Id.ToString("D"))] =
+            [Decision("forget", modelText, "m2")] =
                 "edits[1] (forget) requires direct user_request evidence.",
-            [Decision("remember", "Valid first.", user.Id.ToString("D"))] =
+            [Decision("remember", "Valid first.", "m1")] =
                 "edits[1] duplicates an earlier edit with the same action and content.",
-            [Decision("archive", modelText, user.Id.ToString("D"))] =
+            [Decision("archive", modelText, "m1")] =
                 "edits[1].action must be remember, revise or forget.",
             [Decision("remember", modelText)] =
                 "edits[1].evidenceMessageIds must contain 1 to 16 ids; found 0.",
             [Decision("remember", modelText, user.ConversationId.ToString("D"))] =
-                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: it is a conversationId; cite the message's own messages[].id.",
-            [Decision("remember", modelText, user.Id.ToString("D").ToUpperInvariant())] =
-                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: it is not a canonical lowercase UUID copied from messages[].id."
+                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
+            [Decision("remember", modelText, "M1")] =
+                "edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1."
         };
         foreach (var (json, expected) in cases)
         {
@@ -223,8 +225,8 @@ public sealed class MemoryMaintenanceCoordinatorTests
             {
                 new
                 {
-                    keepPageId = pages[0].Id.ToString("D"),
-                    deletePageIds = new[] { pages[1].Id.ToString("D") }
+                    keepPageId = "p1",
+                    deletePageIds = new[] { "p2" }
                 }
             }
         });
@@ -237,8 +239,8 @@ public sealed class MemoryMaintenanceCoordinatorTests
             {
                 new
                 {
-                    keepPageId = pages[0].Id.ToString("D"),
-                    deletePageIds = new[] { pages[0].Id.ToString("D") }
+                    keepPageId = "p1",
+                    deletePageIds = new[] { "p1" }
                 }
             }
         });
@@ -252,16 +254,16 @@ public sealed class MemoryMaintenanceCoordinatorTests
         string Rejection(object groups) => Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseConsolidationDecision(
                 JsonSerializer.Serialize(new { groups }), pages)).Message;
-        var one = pages[0].Id.ToString("D");
-        var two = pages[1].Id.ToString("D");
+        var one = "p1";
+        var two = "p2";
         Assert.Equal("Memory consolidation returned an invalid page id: groups[0].deletePageIds[0] already appears earlier in this decision; each page may be kept or deleted once.",
             Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { one } } }));
         Assert.Equal("Memory consolidation returned an invalid group: groups[1].keepPageId already appears earlier in this decision; each page may be kept or deleted once.",
             Rejection(new[] { new { keepPageId = one, deletePageIds = new[] { two } },
-                new { keepPageId = two, deletePageIds = new[] { pages[2].Id.ToString("D") } } }));
-        Assert.Equal("Memory consolidation returned an invalid group: groups[0].keepPageId is not the id of a supplied page.",
-            Rejection(new[] { new { keepPageId = Guid.NewGuid().ToString("D"), deletePageIds = new[] { two } } }));
-        Assert.Equal("Memory consolidation returned an invalid group: groups[0].keepPageId is not a canonical lowercase UUID copied from pages[].id.",
+                new { keepPageId = two, deletePageIds = new[] { "p3" } } }));
+        Assert.Equal("Memory consolidation returned an invalid group: groups[0].keepPageId is not the id of a supplied page; copy one of pages[].id, such as p1.",
+            Rejection(new[] { new { keepPageId = "p4", deletePageIds = new[] { two } } }));
+        Assert.Equal("Memory consolidation returned an invalid group: groups[0].keepPageId is not the id of a supplied page; copy one of pages[].id, such as p1.",
             Rejection(new[] { new { keepPageId = one.ToUpperInvariant(), deletePageIds = new[] { two } } }));
         Assert.Equal("Memory consolidation returned an invalid group: groups[0].deletePageIds must be a nonempty array.",
             Rejection(new[] { new { keepPageId = one, deletePageIds = Array.Empty<string>() } }));
@@ -335,6 +337,102 @@ public sealed class MemoryMaintenanceCoordinatorTests
             MemoryMaintenanceCoordinator.PreserveCompleteTurnBoundary(messages[2..], 1));
         Assert.Equal(4,
             MemoryMaintenanceCoordinator.PreserveCompleteTurnBoundary(messages, 4));
+    }
+
+    [Fact]
+    public void DreamEvidenceHandlesMapBackToTheSuppliedMessagesInOrder()
+    {
+        var messages = new[] { Message("user", "one"), Message("user", "two"), Message("user", "three") };
+        var edit = Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(JsonSerializer.Serialize(new
+        {
+            edits = new[] { new { action = "remember", content = "Fact.", evidenceMessageIds = new[] { "m3", "m1" } } }
+        }), messages));
+        Assert.Equal([messages[2].Id, messages[0].Id], edit.EvidenceMessageIds);
+        // A real message UUID is not a handle: only the supplied chunk-local ids resolve.
+        Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseDreamDecision(
+            JsonSerializer.Serialize(new
+            {
+                edits = new[] { new { action = "remember", content = "Fact.", evidenceMessageIds = new[] { messages[0].Id.ToString("D") } } }
+            }), messages));
+    }
+
+    [Fact]
+    public void ConsolidationHandlesMapBackToSuppliedPagesAndEachUpdateRuleNamesItself()
+    {
+        var pages = new[] { Page("one"), Page("two"), Page("three"), Page("four") };
+        Assert.Equal([pages[2].Id, pages[0].Id], MemoryMaintenanceCoordinator.ParseConsolidationDecision(
+            JsonSerializer.Serialize(new { groups = new[] { new { keepPageId = "p2", deletePageIds = new[] { "p3", "p1" } } } }),
+            pages));
+
+        string Plan(object groups, params object[] updates) => JsonSerializer.Serialize(new { groups, updates });
+        var plan = MemoryMaintenanceCoordinator.ParseConsolidationPlan(
+            Plan(new[] { new { keepPageId = "p1", deletePageIds = new[] { "p2" } } },
+                new { pageId = "p3", title = "Three", markdown = "Reorganized." }), pages);
+        Assert.Equal([pages[1].Id], plan.Deletes);
+        Assert.Equal(pages[2].Id, Assert.Single(plan.Updates).PageId);
+
+        string Rejection(string json) => Assert.Throws<ProviderProtocolException>(() =>
+            MemoryMaintenanceCoordinator.ParseConsolidationPlan(json, pages)).Message;
+        var deletion = new[] { new { keepPageId = "p1", deletePageIds = new[] { "p2" } } };
+        Assert.Equal("Consolidation updates[0] pageId is not the id of a supplied page; copy one of pages[].id, such as p1.",
+            Rejection(Plan(Array.Empty<object>(), new { pageId = "p5", title = "T", markdown = "M" })));
+        Assert.Equal("Consolidation updates[1] updates the same page as an earlier update.",
+            Rejection(Plan(Array.Empty<object>(), new { pageId = "p3", title = "T", markdown = "M" },
+                new { pageId = "p3", title = "T", markdown = "N" })));
+        Assert.Equal("Consolidation updates[0] updates a page this batch deletes.",
+            Rejection(Plan(deletion, new { pageId = "p2", title = "T", markdown = "M" })));
+        Assert.Equal("Consolidation updates[0] must contain exactly a string pageId, title and markdown.",
+            Rejection(Plan(Array.Empty<object>(), new { pageId = "p3", title = "T" })));
+    }
+
+    [Fact]
+    public void ConsolidationSchemaCannotDecodeAKeepOnlyGroup()
+    {
+        var deletes = MemoryCompletionSchemas.Consolidation.Schema.GetProperty("properties")
+            .GetProperty("groups").GetProperty("items").GetProperty("properties")
+            .GetProperty("deletePageIds");
+        Assert.Equal(1, deletes.GetProperty("minItems").GetInt32());
+        Assert.Equal(MemoryMaintenanceCoordinator.MaxConsolidationDeletes,
+            deletes.GetProperty("maxItems").GetInt32());
+    }
+
+    [Fact]
+    public void PromptTokenLimitLeavesOnlyTheCompletionAndFeedbackReserve()
+    {
+        // A correction that cannot also fit narrows the chunk instead of shrinking every prompt.
+        Assert.Equal(262_144 - 16_384 - MemoryMaintenanceCoordinator.CorrectionFeedbackReserveTokens,
+            MemoryMaintenanceCoordinator.PromptTokenLimit(262_144, 16_384));
+        Assert.Equal(32_768 - 4_096 - MemoryMaintenanceCoordinator.CorrectionFeedbackReserveTokens,
+            MemoryMaintenanceCoordinator.PromptTokenLimit(32_768, 4_096));
+        Assert.Equal(0, MemoryMaintenanceCoordinator.PromptTokenLimit(16_384, 16_384));
+        Assert.Equal(0, MemoryMaintenanceCoordinator.PromptTokenLimit(1, int.MaxValue));
+    }
+
+    [Fact]
+    public void MemoryMaintenanceReasoningBudgetIsAClampedShareOfContext()
+    {
+        Assert.Equal(65_536 * 8 / 100,
+            ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 65_536));
+        Assert.Equal(16_384, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 262_144));
+        Assert.Equal(2_048, ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 8_192));
+        Assert.Throws<ArgumentOutOfRangeException>(() =>
+            ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 0));
+    }
+
+    [Theory]
+    [InlineData("```\n{\"edits\":[]}\n```", "{\"edits\":[]}")]
+    [InlineData("  ```json\n{\"edits\":[]}\n```  ", "{\"edits\":[]}")]
+    [InlineData("```JSON\n{\"edits\":[]}\n```", "{\"edits\":[]}")]
+    [InlineData("{\"edits\":[]}", "{\"edits\":[]}")]
+    [InlineData("```json\n{\"content\":\"```inner```\"}\n```", "```json\n{\"content\":\"```inner```\"}\n```")]
+    [InlineData("Here it is:\n```json\n{\"edits\":[]}\n```", "Here it is:\n```json\n{\"edits\":[]}\n```")]
+    [InlineData("```python\n{\"edits\":[]}\n```", "```python\n{\"edits\":[]}\n```")]
+    [InlineData("```{\"edits\":[]}```", "```{\"edits\":[]}```")]
+    public void UnfenceJsonRemovesOnlyOneWholeReplyJsonFence(string content, string expected)
+    {
+        // Only a reply that is entirely one plain or json fence is unwrapped; anything
+        // else reaches the strict parser unchanged and is rejected there.
+        Assert.Equal(expected, MemoryMaintenanceCoordinator.UnfenceJson(content));
     }
 
     private static MemoryMaintenanceStore.DreamMessage Message(string role, string content) =>

@@ -19,7 +19,9 @@ internal sealed partial class MemoryMaintenanceStore
     internal static readonly TimeSpan ConsolidationAssuranceInterval = TimeSpan.FromDays(30);
     internal static readonly TimeSpan ConsolidationOverdueInterval = TimeSpan.FromHours(6);
     internal static readonly TimeSpan DreamStageDelay = TimeSpan.FromHours(24);
-    internal static readonly TimeSpan IdleTailDelay = TimeSpan.FromHours(168);
+    // A transcript message becomes Dream evidence once its turn has been complete this
+    // long. Activity elsewhere in the conversation never defers it.
+    internal static readonly TimeSpan DreamMessageAge = TimeSpan.FromHours(24);
     // Model-facing role is not human authorship. These tables are Core-owned
     // admission provenance; the transcript content/hash itself stays unchanged.
     private const string DreamOriginSql = """
@@ -40,6 +42,17 @@ internal sealed partial class MemoryMaintenanceStore
             ELSE 'assistant_report'
         END
         """;
+    // A user turn ends when its run does; an assistant reply counts only from a
+    // succeeded run. A run-less message is complete when written. No message is complete
+    // before it exists, so a frozen run never admits one written after its cutoff.
+    // 'infinity' selects every completed turn (backlog counts).
+    internal static string DreamMessageEligibleSql(string message, string run, string eligibleBefore) => $"""
+        ({message}.created_at <= {eligibleBefore}
+          AND ({message}.run_id IS NULL
+            OR ({run}.completed_at <= {eligibleBefore} AND (
+                ({message}.role='user' AND {run}.status IN ('succeeded','failed','cancelled'))
+                OR ({message}.role='assistant' AND {run}.status='succeeded')))))
+        """;
     private readonly string _connectionString;
 
     internal MemoryMaintenanceStore(IConfiguration configuration)
@@ -55,19 +68,14 @@ internal sealed partial class MemoryMaintenanceStore
     {
         var sql = $"""
             INSERT INTO memory_maintenance_runs (
-                id, owner_user_id, agent_id, conversation_id, kind, cutoff_at,
-                dream_idle_tail_eligible)
+                id, owner_user_id, agent_id, conversation_id, kind, cutoff_at)
             SELECT gen_random_uuid(), conversation.owner_user_id, conversation.agent_id,
-                   conversation.id, 'dream', clock_timestamp(), tail.is_eligible
+                   conversation.id, 'dream', clock_timestamp()
             FROM conversations conversation
             LEFT JOIN LATERAL (
                 SELECT
                   max(previous.cutoff_at) FILTER (
                     WHERE previous.status IN ('succeeded','failed')) AS last_assessment_at,
-                  max(previous.cutoff_at) FILTER (
-                    WHERE previous.status IN ('succeeded','failed')
-                      AND (previous.provider_calls > 0 OR previous.processed_count > 0))
-                    AS last_substantive_at,
                   max(COALESCE(previous.completed_at, previous.cutoff_at)) FILTER (
                     WHERE previous.status='failed') AS last_failure_at
                 FROM memory_maintenance_runs previous
@@ -75,33 +83,6 @@ internal sealed partial class MemoryMaintenanceStore
                   AND previous.conversation_id=conversation.id
                   AND previous.kind='dream'
             ) schedule ON TRUE
-            LEFT JOIN LATERAL (
-                SELECT NOT EXISTS (
-                           SELECT 1 FROM runs active_run
-                           WHERE active_run.owner_user_id=conversation.owner_user_id
-                             AND active_run.conversation_id=conversation.id
-                             AND active_run.status IN ('queued','running'))
-                   AND COALESCE((
-                           SELECT max(activity_at) FROM (
-                               SELECT max(activity_message.created_at) AS activity_at
-                               FROM messages activity_message
-                               WHERE activity_message.owner_user_id=conversation.owner_user_id
-                                 AND activity_message.conversation_id=conversation.id
-                               UNION ALL
-                               SELECT max(COALESCE(activity_run.completed_at,
-                                                   activity_run.started_at,
-                                                   activity_run.created_at))
-                               FROM runs activity_run
-                               WHERE activity_run.owner_user_id=conversation.owner_user_id
-                                 AND activity_run.conversation_id=conversation.id
-                               UNION ALL
-                               SELECT max(cursor.last_projection_changed_at)
-                               FROM memory_dream_transcript_cursors cursor
-                               WHERE cursor.owner_user_id=conversation.owner_user_id
-                                 AND cursor.conversation_id=conversation.id
-                           ) activity), '-infinity'::timestamptz)
-                       <= clock_timestamp() - interval '168 hours' AS is_eligible
-            ) tail ON TRUE
             WHERE NOT EXISTS (
                     SELECT 1 FROM memory_maintenance_runs active
                     WHERE active.owner_user_id=conversation.owner_user_id
@@ -110,14 +91,17 @@ internal sealed partial class MemoryMaintenanceStore
                       AND active.status IN ('pending','processing'))
               AND COALESCE(schedule.last_failure_at, '-infinity'::timestamptz)
                     <= clock_timestamp() - interval '24 hours'
-              AND (
-                    ((EXISTS (
+              -- One run per conversation per day drains everything due at its cutoff;
+              -- completed stages become due exactly one day after that cutoff.
+              AND COALESCE(schedule.last_assessment_at, '-infinity'::timestamptz)
+                    <= clock_timestamp() - @stage_delay
+              AND (EXISTS (
                         SELECT 1 FROM memory_dream_pages page
                         WHERE page.owner_user_id=conversation.owner_user_id
                           AND page.conversation_id=conversation.id
                           AND page.stage_three_completed_at IS NULL
                           AND page.available_at <= clock_timestamp())
-                      OR EXISTS (
+                    OR EXISTS (
                         SELECT 1 FROM memory_dream_receipts receipt
                         JOIN messages message ON message.id=receipt.source_message_id
                         WHERE receipt.owner_user_id=conversation.owner_user_id
@@ -133,35 +117,21 @@ internal sealed partial class MemoryMaintenanceStore
                                 AND later.stage=2)
                           AND NOT EXISTS (
                               SELECT 1 FROM memory_dream_page_messages item
-                              WHERE item.source_message_id=receipt.source_message_id)))
-                     AND COALESCE(schedule.last_substantive_at, '-infinity'::timestamptz)
-                         <= clock_timestamp() - interval '24 hours')
-                    OR (EXISTS (
+                              WHERE item.source_message_id=receipt.source_message_id))
+                    OR EXISTS (
                         SELECT 1 FROM messages message
                         LEFT JOIN runs source_run ON source_run.id=message.run_id
                         WHERE message.owner_user_id=conversation.owner_user_id
                           AND message.conversation_id=conversation.id
                           AND message.role IN ('user','assistant')
                           AND {TranscriptVisibility.MessageSql("message")}
-                          AND (message.run_id IS NULL
-                            OR (source_run.completed_at IS NOT NULL AND (
-                                (message.role='user' AND source_run.status IN (
-                                    'succeeded','failed','cancelled'))
-                                OR (message.role='assistant'
-                                    AND source_run.status='succeeded'))))
+                          AND {DreamMessageEligibleSql("message", "source_run", "clock_timestamp() - @message_age")}
                           AND NOT EXISTS (
                               SELECT 1 FROM memory_dream_receipts receipt
                               WHERE receipt.source_message_id=message.id AND receipt.stage=1)
                           AND NOT EXISTS (
                               SELECT 1 FROM memory_dream_page_messages item
-                              WHERE item.source_message_id=message.id))
-                      AND ((tail.is_eligible
-                            AND COALESCE(schedule.last_substantive_at,
-                                         '-infinity'::timestamptz)
-                                <= clock_timestamp() - interval '24 hours')
-                        OR COALESCE(schedule.last_assessment_at,
-                                    '-infinity'::timestamptz)
-                            <= clock_timestamp() - interval '24 hours')))
+                              WHERE item.source_message_id=message.id)))
             ON CONFLICT (owner_user_id, conversation_id)
                 WHERE kind='dream' AND conversation_id IS NOT NULL
                   AND status IN ('pending','processing')
@@ -249,6 +219,11 @@ internal sealed partial class MemoryMaintenanceStore
                       OR continuation.failed_embedding_profile_fingerprint IS DISTINCT FROM
                           harness_embedding_attempt_fingerprint(embedding_provider.*)
                       OR (NOT continuation.incomplete AND page.revision > continuation.target_revision))
+                    -- An incomplete window inherits its frozen target, which never
+                    -- indexes a newer revision; counting one reopened the window
+                    -- as soon as it closed, every few minutes, all day.
+                    AND (NOT COALESCE(continuation.incomplete, FALSE)
+                      OR page.revision <= continuation.target_revision)
                     AND (indexed.page_id IS NULL
                       OR indexed.indexed_revision <> page.revision
                       OR indexed.embedding IS NULL
@@ -265,6 +240,8 @@ internal sealed partial class MemoryMaintenanceStore
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("message_age", DreamMessageAge);
+        command.Parameters.AddWithValue("stage_delay", DreamStageDelay);
         command.Parameters.AddWithValue("baseline_calls", BaselineConsolidationProviderCalls);
         command.Parameters.AddWithValue("maximum_calls", MaxConsolidationProviderCallsPerDay);
         command.Parameters.AddWithValue("catch_up_days", ConsolidationCatchUpTargetDays);
@@ -328,7 +305,7 @@ internal sealed partial class MemoryMaintenanceStore
             FROM candidate, lease
             WHERE run.id = candidate.id
             RETURNING run.id, run.owner_user_id, run.agent_id, run.conversation_id,
-                      run.dream_idle_tail_eligible, run.kind,
+                      run.kind,
                       run.cutoff_at, run.cursor_path, run.provider_calls,
                       run.processed_count, run.skipped_count, run.attempts, run.lease_id,
                       run.target_revision, run.target_page_count, run.provider_call_limit,
@@ -345,15 +322,14 @@ internal sealed partial class MemoryMaintenanceStore
         return new MaintenanceRun(
             reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
             reader.IsDBNull(3) ? null : reader.GetGuid(3),
-            reader.GetBoolean(4),
-            reader.GetString(5) == "dream" ? MaintenanceKind.Dream : MaintenanceKind.Consolidate,
-            reader.GetDateTime(6), reader.IsDBNull(7) ? null : reader.GetString(7),
-            reader.GetInt32(8), reader.GetInt32(9), reader.GetInt32(10),
-            reader.GetInt32(11), reader.GetGuid(12),
-            reader.IsDBNull(13) ? null : reader.GetInt64(13), reader.GetInt32(14),
-            reader.GetInt32(15), reader.GetInt32(16), reader.GetInt32(17),
-            reader.GetInt32(18), reader.GetInt32(19), reader.GetBoolean(20),
-            reader.GetBoolean(21));
+            reader.GetString(4) == "dream" ? MaintenanceKind.Dream : MaintenanceKind.Consolidate,
+            reader.GetDateTime(5), reader.IsDBNull(6) ? null : reader.GetString(6),
+            reader.GetInt32(7), reader.GetInt32(8), reader.GetInt32(9),
+            reader.GetInt32(10), reader.GetGuid(11),
+            reader.IsDBNull(12) ? null : reader.GetInt64(12), reader.GetInt32(13),
+            reader.GetInt32(14), reader.GetInt32(15), reader.GetInt32(16),
+            reader.GetInt32(17), reader.GetInt32(18), reader.GetBoolean(19),
+            reader.GetBoolean(20));
     }
 
     internal async Task<DreamMessageBatch> LoadDreamMessageBatchAsync(
@@ -385,13 +361,9 @@ internal sealed partial class MemoryMaintenanceStore
             WHERE message.owner_user_id = @owner_user_id
               AND conversation.agent_id = @agent_id
               AND conversation.id = @conversation_id
-              AND message.created_at <= @cutoff_at
               AND message.role IN ('user','assistant')
               AND {TranscriptVisibility.MessageSql("message")}
-              AND (message.run_id IS NULL
-                   OR (run.completed_at <= @cutoff_at AND (
-                       (message.role='user' AND run.status IN ('succeeded','failed','cancelled'))
-                       OR (message.role='assistant' AND run.status='succeeded'))))
+              AND {DreamMessageEligibleSql("message", "run", "@eligible_before")}
               AND (@after_created_at::timestamptz IS NULL
                    OR (message.created_at, message.id) > (@after_created_at, @after_id))
               AND NOT EXISTS (SELECT 1 FROM memory_dream_page_messages item
@@ -416,7 +388,7 @@ internal sealed partial class MemoryMaintenanceStore
         command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
         command.Parameters.AddWithValue("agent_id", run.AgentId);
         command.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
-        command.Parameters.AddWithValue("cutoff_at", run.CutoffAt);
+        command.Parameters.AddWithValue("eligible_before", run.CutoffAt - DreamMessageAge);
         command.Parameters.AddWithValue("stage_cutoff", run.CutoffAt - DreamStageDelay);
         command.Parameters.AddWithValue("legacy_stage_one", legacyStageOne);
         command.Parameters.AddWithValue("after_created_at", NpgsqlDbType.TimestampTz,
@@ -447,7 +419,7 @@ internal sealed partial class MemoryMaintenanceStore
         const string pageSql = """
             SELECT id, current_stage, stage_item_cursor, stage_character_offset,
                    stage_one_completed_at, stage_two_completed_at, stage_three_completed_at,
-                   available_at
+                   available_at, stage_chunk_limit
             FROM memory_dream_pages
             WHERE owner_user_id=@owner_user_id AND agent_id=@agent_id
               AND conversation_id=@conversation_id
@@ -471,7 +443,7 @@ internal sealed partial class MemoryMaintenanceStore
             reader.IsDBNull(4) ? null : reader.GetDateTime(4),
             reader.IsDBNull(5) ? null : reader.GetDateTime(5),
             reader.IsDBNull(6) ? null : reader.GetDateTime(6),
-            reader.GetDateTime(7), []);
+            reader.GetDateTime(7), [], reader.IsDBNull(8) ? null : reader.GetInt32(8));
         await reader.DisposeAsync();
         var (messages, anyHidden) = await LoadPageMessagesAsync(connection, page.Id, cancellationToken);
         if (anyHidden)
@@ -562,41 +534,8 @@ internal sealed partial class MemoryMaintenanceStore
             item.Parameters.AddWithValue("message", messages[ordinal].Id);
             await item.ExecuteNonQueryAsync(cancellationToken);
         }
-        var last = messages[^1];
-        await using (var cursor = new NpgsqlCommand("""
-            INSERT INTO memory_dream_transcript_cursors (
-                conversation_id, owner_user_id, agent_id,
-                last_message_created_at, last_message_id)
-            VALUES (@conversation, @owner, @agent, @created_at, @message)
-            ON CONFLICT (conversation_id) DO UPDATE
-            SET last_message_created_at=EXCLUDED.last_message_created_at,
-                last_message_id=EXCLUDED.last_message_id,
-                updated_at=clock_timestamp()
-            WHERE memory_dream_transcript_cursors.last_message_created_at IS NULL
-               OR (memory_dream_transcript_cursors.last_message_created_at,
-                   memory_dream_transcript_cursors.last_message_id)
-                  < (EXCLUDED.last_message_created_at, EXCLUDED.last_message_id);
-            """, connection, transaction))
-        {
-            cursor.Parameters.AddWithValue("conversation", run.ConversationId.Value);
-            cursor.Parameters.AddWithValue("owner", run.OwnerUserId);
-            cursor.Parameters.AddWithValue("agent", run.AgentId);
-            cursor.Parameters.AddWithValue("created_at", last.CreatedAt);
-            cursor.Parameters.AddWithValue("message", last.Id);
-            await cursor.ExecuteNonQueryAsync(cancellationToken);
-        }
         await transaction.CommitAsync(cancellationToken);
         return true;
-    }
-
-    internal Task<bool> IsConversationIdleAsync(
-        MaintenanceRun run,
-        CancellationToken cancellationToken = default)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(run.Kind == MaintenanceKind.Dream
-            && run.ConversationId is not null
-            && run.DreamIdleTailEligible);
     }
 
     internal async Task<MaintenanceRun?> RegisterProviderCallAsync(
@@ -672,7 +611,7 @@ internal sealed partial class MemoryMaintenanceStore
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
-    internal async Task<bool> RecordDreamProgressAsync(
+    internal Task<bool> RecordDreamProgressAsync(
         MaintenanceRun run,
         DreamPage page,
         IReadOnlyList<DreamMessage> suppliedMessages,
@@ -680,8 +619,92 @@ internal sealed partial class MemoryMaintenanceStore
         int nextItemCursor,
         int nextCharacterOffset,
         bool stageComplete,
+        CancellationToken cancellationToken = default) =>
+        RecordDreamChunkAsync(run, page, suppliedMessages, edits, nextItemCursor,
+            nextCharacterOffset, stageComplete, unprocessable: false, cancellationToken);
+
+    // The single message at the cursor was reviewed, alone, and still drew no valid
+    // decision. Its stage advances past it with an 'unprocessable' receipt, so the page
+    // keeps moving without certifying the message as curated evidence. The skip
+    // extends the run's failure streak; only a valid decision resets it.
+    internal Task<bool> RecordUnprocessableDreamMessageAsync(
+        MaintenanceRun run,
+        DreamPage page,
+        DreamMessage suppliedMessage,
         CancellationToken cancellationToken = default)
     {
+        var nextItemCursor = page.StageItemCursor + 1;
+        return RecordDreamChunkAsync(run, page, [suppliedMessage], [], nextItemCursor, 0,
+            nextItemCursor == page.Messages.Count, unprocessable: true, cancellationToken);
+    }
+
+    // An invalid decision for a multi-message chunk narrows later chunks of this stage.
+    // The limit strictly shrinks, so repeated failures reach a single message.
+    internal async Task<bool> NarrowDreamChunkAsync(
+        MaintenanceRun run,
+        DreamPage page,
+        int chunkLimit,
+        string error,
+        CancellationToken cancellationToken = default)
+    {
+        if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
+            || page.ConversationId != run.ConversationId || chunkLimit < 1
+            || chunkLimit >= (page.StageChunkLimit ?? int.MaxValue)) return false;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await using (var narrow = new NpgsqlCommand("""
+            UPDATE memory_dream_pages
+            SET stage_chunk_limit=@chunk_limit, updated_at=clock_timestamp()
+            WHERE id=@page_id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND conversation_id=@conversation_id AND current_stage=@stage
+              AND stage_item_cursor=@item_cursor
+              AND stage_character_offset=@character_offset;
+            """, connection, transaction))
+        {
+            narrow.Parameters.AddWithValue("chunk_limit", chunkLimit);
+            narrow.Parameters.AddWithValue("page_id", page.Id);
+            narrow.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            narrow.Parameters.AddWithValue("agent_id", run.AgentId);
+            narrow.Parameters.AddWithValue("conversation_id", run.ConversationId.Value);
+            narrow.Parameters.AddWithValue("stage", page.Stage);
+            narrow.Parameters.AddWithValue("item_cursor", page.StageItemCursor);
+            narrow.Parameters.AddWithValue("character_offset", page.StageCharacterOffset);
+            if (await narrow.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                throw new DreamProjectionChangedException();
+            }
+        }
+        await using (var record = new NpgsqlCommand("""
+            UPDATE memory_maintenance_runs
+            SET last_error=@error, locked_at=clock_timestamp(), updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND status='processing' AND lease_id=@lease_id;
+            """, connection, transaction))
+        {
+            AddScopeParameters(record, run);
+            record.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic(error, 1_000));
+            if (await record.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
+        }
+        await transaction.CommitAsync(cancellationToken);
+        return true;
+    }
+
+    private async Task<bool> RecordDreamChunkAsync(
+        MaintenanceRun run,
+        DreamPage page,
+        IReadOnlyList<DreamMessage> suppliedMessages,
+        IReadOnlyList<DreamEdit> edits,
+        int nextItemCursor,
+        int nextCharacterOffset,
+        bool stageComplete,
+        bool unprocessable,
+        CancellationToken cancellationToken)
+    {
+        if (unprocessable && (edits.Count != 0 || suppliedMessages.Count != 1
+                || nextItemCursor != page.StageItemCursor + 1)) return false;
         if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
             || page.ConversationId != run.ConversationId || suppliedMessages.Count == 0
             || page.StageItemCursor >= page.Messages.Count
@@ -767,11 +790,44 @@ internal sealed partial class MemoryMaintenanceStore
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
 
-        if (stageComplete && await InsertReceiptsAsync(
-                connection, transaction, run, page, cancellationToken) != page.Messages.Count)
+        if (unprocessable)
         {
-            await transaction.RollbackAsync(cancellationToken);
-            return false;
+            var source = page.Messages[page.StageItemCursor];
+            await using var skip = new NpgsqlCommand("""
+                INSERT INTO memory_dream_receipts (
+                    source_message_id, owner_user_id, agent_id, maintenance_run_id,
+                    outcome, content_hash, projection_version, stage, page_id)
+                VALUES (@message_id, @owner_user_id, @agent_id, @run_id,
+                        'unprocessable', @content_hash, @projection_version, @stage, @page_id)
+                ON CONFLICT (source_message_id, stage) DO NOTHING;
+                """, connection, transaction);
+            skip.Parameters.AddWithValue("message_id", source.Id);
+            skip.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
+            skip.Parameters.AddWithValue("agent_id", run.AgentId);
+            skip.Parameters.AddWithValue("run_id", run.Id);
+            skip.Parameters.AddWithValue("stage", page.Stage);
+            skip.Parameters.AddWithValue("page_id", page.Id);
+            skip.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea,
+                SHA256.HashData(Encoding.UTF8.GetBytes(source.Content)));
+            skip.Parameters.AddWithValue(
+                "projection_version", AttachmentIndexProjection.Version);
+            if (await skip.ExecuteNonQueryAsync(cancellationToken) != 1)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
+        }
+        var processed = 0;
+        if (stageComplete)
+        {
+            var (inserted, unprocessableCount) = await InsertReceiptsAsync(
+                connection, transaction, run, page, cancellationToken);
+            if (inserted + unprocessableCount != page.Messages.Count)
+            {
+                await transaction.RollbackAsync(cancellationToken);
+                return false;
+            }
+            processed = inserted;
         }
         await using (var updatePage = new NpgsqlCommand("""
             UPDATE memory_dream_pages
@@ -780,6 +836,11 @@ internal sealed partial class MemoryMaintenanceStore
                     ELSE current_stage END,
                 stage_item_cursor=CASE WHEN @stage_complete THEN 0 ELSE @next_item_cursor END,
                 stage_character_offset=CASE WHEN @stage_complete THEN 0 ELSE @next_character_offset END,
+                -- A valid decision doubles a narrowed limit back toward whole chunks.
+                stage_chunk_limit=CASE
+                    WHEN @stage_complete THEN NULL
+                    WHEN @unprocessable THEN stage_chunk_limit
+                    ELSE NULLIF(LEAST(stage_chunk_limit::bigint * 2, @max_chunk), @max_chunk)::integer END,
                 stage_one_completed_at=CASE
                     WHEN @stage_complete AND current_stage=1 THEN clock_timestamp()
                     ELSE stage_one_completed_at END,
@@ -789,10 +850,10 @@ internal sealed partial class MemoryMaintenanceStore
                 stage_three_completed_at=CASE
                     WHEN @stage_complete AND current_stage=3 THEN clock_timestamp()
                     ELSE stage_three_completed_at END,
+                -- Anchored to the cutoff, so the next daily run finds the stage due.
                 available_at=CASE
                     WHEN @stage_complete AND current_stage < 3
-                        THEN clock_timestamp() + interval '24 hours'
-                    WHEN @stage_complete THEN available_at
+                        THEN @run_cutoff + @stage_delay
                     ELSE available_at END,
                 updated_at=clock_timestamp()
             WHERE id=@page_id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
@@ -802,6 +863,10 @@ internal sealed partial class MemoryMaintenanceStore
             """, connection, transaction))
         {
             updatePage.Parameters.AddWithValue("stage_complete", stageComplete);
+            updatePage.Parameters.AddWithValue("unprocessable", unprocessable);
+            updatePage.Parameters.AddWithValue("max_chunk", (long)page.Messages.Count);
+            updatePage.Parameters.AddWithValue("run_cutoff", run.CutoffAt);
+            updatePage.Parameters.AddWithValue("stage_delay", DreamStageDelay);
             updatePage.Parameters.AddWithValue("next_item_cursor", nextItemCursor);
             updatePage.Parameters.AddWithValue("next_character_offset", nextCharacterOffset);
             updatePage.Parameters.AddWithValue("page_id", page.Id);
@@ -816,14 +881,17 @@ internal sealed partial class MemoryMaintenanceStore
         await using (var updateRun = new NpgsqlCommand("""
             UPDATE memory_maintenance_runs
             SET processed_count=processed_count + @processed,
-                attempts=0, last_error=NULL, locked_at=clock_timestamp(),
-                updated_at=clock_timestamp()
+                skipped_count=skipped_count + CASE WHEN @unprocessable THEN 1 ELSE 0 END,
+                attempts=CASE WHEN @unprocessable THEN attempts + 1 ELSE 0 END,
+                last_error=CASE WHEN @unprocessable THEN 'dream_unprocessable' END,
+                locked_at=clock_timestamp(), updated_at=clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
               AND status='processing' AND lease_id=@lease_id;
             """, connection, transaction))
         {
             AddScopeParameters(updateRun, run);
-            updateRun.Parameters.AddWithValue("processed", stageComplete ? page.Messages.Count : 0);
+            updateRun.Parameters.AddWithValue("processed", processed);
+            updateRun.Parameters.AddWithValue("unprocessable", unprocessable);
             if (await updateRun.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
         }
         await transaction.CommitAsync(cancellationToken);
@@ -1681,11 +1749,7 @@ internal sealed partial class MemoryMaintenanceStore
                  AND conversation.agent_id = @agent_id
                  AND message.role IN ('user','assistant')
                  AND {TranscriptVisibility.MessageSql("message")}
-                 AND (message.run_id IS NULL
-                      OR (run.completed_at IS NOT NULL AND (
-                          (message.role='user' AND run.status IN (
-                              'succeeded','failed','cancelled'))
-                          OR (message.role='assistant' AND run.status='succeeded'))))
+                 AND {DreamMessageEligibleSql("message", "run", "'infinity'::timestamptz")}
                  AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
                      WHERE receipt.source_message_id = message.id AND receipt.stage=3
                        AND receipt.projection_version=@projection_version)),
@@ -1715,7 +1779,10 @@ internal sealed partial class MemoryMaintenanceStore
                FROM memory_maintenance_runs active
                WHERE active.owner_user_id=@owner_user_id AND active.agent_id=@agent_id
                  AND active.kind='dream' AND active.conversation_id IS NOT NULL
-                 AND active.status IN ('pending','processing'));
+                 AND active.status IN ('pending','processing')),
+              (SELECT count(DISTINCT receipt.source_message_id) FROM memory_dream_receipts receipt
+               WHERE receipt.owner_user_id=@owner_user_id AND receipt.agent_id=@agent_id
+                 AND receipt.outcome='unprocessable');
             SELECT DISTINCT ON (kind)
                    kind, conversation_id, status, cutoff_at, provider_calls, processed_count, skipped_count,
                    attempts, available_at, last_error, created_at, updated_at, completed_at,
@@ -1732,11 +1799,7 @@ internal sealed partial class MemoryMaintenanceStore
                  AND message.conversation_id=conversation.id
                  AND message.role IN ('user','assistant')
                  AND {TranscriptVisibility.MessageSql("message")}
-                 AND (message.run_id IS NULL
-                   OR (source_run.completed_at IS NOT NULL AND (
-                       (message.role='user' AND source_run.status IN (
-                           'succeeded','failed','cancelled'))
-                       OR (message.role='assistant' AND source_run.status='succeeded'))))
+                 AND {DreamMessageEligibleSql("message", "source_run", "'infinity'::timestamptz")}
                  AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
                    WHERE receipt.source_message_id=message.id AND receipt.stage=3
                      AND receipt.projection_version=@projection_version)),
@@ -1778,12 +1841,7 @@ internal sealed partial class MemoryMaintenanceStore
                       AND message.conversation_id=conversation.id
                       AND message.role IN ('user','assistant')
                       AND {TranscriptVisibility.MessageSql("message")}
-                      AND (message.run_id IS NULL
-                        OR (source_run.completed_at IS NOT NULL AND (
-                            (message.role='user' AND source_run.status IN (
-                                'succeeded','failed','cancelled'))
-                            OR (message.role='assistant'
-                                AND source_run.status='succeeded'))))
+                      AND {DreamMessageEligibleSql("message", "source_run", "'infinity'::timestamptz")}
                       AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
                         WHERE receipt.source_message_id=message.id AND receipt.stage=3
                           AND receipt.projection_version=@projection_version))
@@ -1860,6 +1918,7 @@ internal sealed partial class MemoryMaintenanceStore
         var stageTwoPages = reader.GetInt64(7);
         var stageThreePages = reader.GetInt64(8);
         var activeTranscripts = reader.GetInt64(9);
+        var unprocessableMessages = reader.GetInt64(10);
         await reader.NextResultAsync(cancellationToken);
         var runs = new List<MaintenanceRunStatus>();
         while (await reader.ReadAsync(cancellationToken))
@@ -1897,16 +1956,30 @@ internal sealed partial class MemoryMaintenanceStore
         return new MaintenanceStatus(
             true, pageCount, backlog, lastDreamSuccess, lastConsolidationSuccess,
             pendingPages, delayedPages, stageOnePages, stageTwoPages,
-            stageThreePages, activeTranscripts, runs, transcripts, consolidation);
+            stageThreePages, activeTranscripts, runs, transcripts, consolidation,
+            unprocessableMessages);
     }
 
-    private static async Task<int> InsertReceiptsAsync(
+    private static async Task<(int Inserted, int Unprocessable)> InsertReceiptsAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         MaintenanceRun run,
         DreamPage page,
         CancellationToken cancellationToken)
     {
+        int unprocessable;
+        await using (var skipped = new NpgsqlCommand("""
+            SELECT count(*)::integer FROM memory_dream_receipts
+            WHERE source_message_id=ANY(@message_ids) AND stage=@stage
+              AND page_id=@page_id AND outcome='unprocessable';
+            """, connection, transaction))
+        {
+            // Receipts have no page_id index; the (source_message_id, stage) key serves this.
+            skipped.Parameters.AddWithValue("message_ids", page.Messages.Select(message => message.Id).ToArray());
+            skipped.Parameters.AddWithValue("page_id", page.Id);
+            skipped.Parameters.AddWithValue("stage", page.Stage);
+            unprocessable = (int)(await skipped.ExecuteScalarAsync(cancellationToken))!;
+        }
         var inserted = 0;
         foreach (var message in page.Messages)
         {
@@ -1937,7 +2010,7 @@ internal sealed partial class MemoryMaintenanceStore
                 "projection_version", AttachmentIndexProjection.Version);
             inserted += await command.ExecuteNonQueryAsync(cancellationToken);
         }
-        return inserted;
+        return (inserted, unprocessable);
     }
 
     private static async Task<bool> ValidateDreamPageMessagesAsync(
@@ -1968,14 +2041,9 @@ internal sealed partial class MemoryMaintenanceStore
             WHERE message.id=ANY(@message_ids)
               AND message.owner_user_id=@owner_user_id
               AND message.conversation_id=@conversation_id
-              AND message.created_at <= @cutoff_at
               AND message.role IN ('user','assistant')
               AND {TranscriptVisibility.MessageSql("message")}
-              AND (message.run_id IS NULL
-                OR (source_run.completed_at <= @cutoff_at AND (
-                    (message.role='user' AND source_run.status IN (
-                        'succeeded','failed','cancelled'))
-                    OR (message.role='assistant' AND source_run.status='succeeded'))))
+              AND {DreamMessageEligibleSql("message", "source_run", "@eligible_before")}
               AND NOT EXISTS (SELECT 1 FROM memory_dream_page_messages item
                               WHERE item.source_message_id=message.id)
               AND ((@initial_stage=1 AND stage_one.source_message_id IS NULL)
@@ -1991,7 +2059,7 @@ internal sealed partial class MemoryMaintenanceStore
             command.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
             command.Parameters.AddWithValue("agent_id", run.AgentId);
             command.Parameters.AddWithValue("conversation_id", run.ConversationId!.Value);
-            command.Parameters.AddWithValue("cutoff_at", run.CutoffAt);
+            command.Parameters.AddWithValue("eligible_before", run.CutoffAt - DreamMessageAge);
             command.Parameters.AddWithValue("stage_cutoff", run.CutoffAt - DreamStageDelay);
             command.Parameters.AddWithValue("initial_stage", initialStage);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -2274,7 +2342,7 @@ internal sealed partial class MemoryMaintenanceStore
     internal enum MaintenanceKind { Dream, Consolidate }
     internal sealed record MaintenanceRun(
         Guid Id, Guid OwnerUserId, Guid AgentId, Guid? ConversationId,
-        bool DreamIdleTailEligible, MaintenanceKind Kind,
+        MaintenanceKind Kind,
         DateTime CutoffAt, string? CursorPath, int ProviderCalls,
         int ProcessedCount, int SkippedCount, int Attempts, Guid LeaseId,
         long? TargetRevision = null, int TargetPageCount = 0,
@@ -2288,7 +2356,7 @@ internal sealed partial class MemoryMaintenanceStore
             Guid id, Guid ownerUserId, Guid agentId, MaintenanceKind kind,
             DateTime cutoffAt, string? cursorPath, int providerCalls,
             int processedCount, int skippedCount, int attempts, Guid leaseId)
-            : this(id, ownerUserId, agentId, null, false, kind, cutoffAt, cursorPath,
+            : this(id, ownerUserId, agentId, null, kind, cutoffAt, cursorPath,
                 providerCalls, processedCount, skippedCount, attempts, leaseId)
         {
         }
@@ -2308,7 +2376,8 @@ internal sealed partial class MemoryMaintenanceStore
         Guid Id, Guid ConversationId, int Stage, int StageItemCursor,
         int StageCharacterOffset, DateTime? StageOneCompletedAt,
         DateTime? StageTwoCompletedAt, DateTime? StageThreeCompletedAt,
-        DateTime AvailableAt, IReadOnlyList<DreamMessage> Messages);
+        DateTime AvailableAt, IReadOnlyList<DreamMessage> Messages,
+        int? StageChunkLimit = null);
     internal sealed record ConsolidationEmbeddingPage(
         Guid PageId, long Revision, string RoutingText);
     internal sealed record ConsolidationPage(
@@ -2325,7 +2394,8 @@ internal sealed partial class MemoryMaintenanceStore
         long ActiveDreamTranscripts,
         IReadOnlyList<MaintenanceRunStatus> Runs,
         IReadOnlyList<DreamTranscriptStatus> Transcripts,
-        ConsolidationStatus? Consolidation = null);
+        ConsolidationStatus? Consolidation = null,
+        long UnprocessableDreamMessages = 0);
     internal sealed record MaintenanceRunStatus(
         string Kind, Guid? ConversationId, string Status, DateTime CutoffAt, int ProviderCalls,
         int ProcessedCount, int SkippedCount, int Attempts, DateTime AvailableAt,

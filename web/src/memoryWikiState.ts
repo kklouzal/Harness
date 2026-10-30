@@ -61,7 +61,7 @@ export function decodeMemoryMaintenanceStatus(value: unknown): MemoryMaintenance
   const progress = isRecord(value) ? value.consolidationProgress : undefined
   if (!isRecord(value) || !isCuration(value.curation) ||
     !['pageCount', 'dreamBacklog', 'pendingDreamPages', 'delayedDreamPages', 'stageOnePages', 'stageTwoPages',
-      'stageThreePages', 'activeDreamTranscripts', 'idleTailHours', 'stageDelayHours', 'consolidationAssuranceDays',
+      'stageThreePages', 'activeDreamTranscripts', 'unprocessableDreamMessages', 'messageAgeHours', 'stageDelayHours', 'consolidationAssuranceDays',
       'consolidationTargetCatchUpDays', 'consolidationHardCallLimit'].every((field) => count(value[field])) ||
     !(progress === null || isRecord(progress) && ['currentRevision', 'lastConsolidatedRevision', 'dirtyIndexPages',
       'pendingReviewPages', 'embeddedPages', 'activeChunkPages', 'wikiChangesLastSevenDays', 'pagesReviewedLastSevenDays',

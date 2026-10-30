@@ -30,7 +30,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 new { content = "I always use dark mode." });
             var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
             await AgeMessageAsync(connectionString, message.Id,
-                MemoryMaintenanceStore.IdleTailDelay + TimeSpan.FromHours(1));
+                MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
             var logger = new RecordingLogger<MemoryMaintenanceCoordinator>();
             var coordinator = Coordinator(owner.Id, _ => throw new HttpRequestException(
                 HttpRequestError.ConnectionError, "Connection refused (provider.invalid:8888)"),
@@ -73,7 +73,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 new { content = "I always use dark mode." });
             var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
             await AgeMessageAsync(connectionString, message.Id,
-                MemoryMaintenanceStore.IdleTailDelay + TimeSpan.FromHours(1));
+                MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
             var logger = new RecordingLogger<MemoryMaintenanceCoordinator>();
             var coordinator = Coordinator(owner.Id, request => Task.FromResult(
                 request.RequestUri!.AbsolutePath.EndsWith("/v1/chat/completions", StringComparison.Ordinal)
@@ -85,7 +85,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                             {
                                 action = "remember",
                                 content = modelText,
-                                evidenceMessageIds = new[] { Guid.NewGuid().ToString("D") }
+                                evidenceMessageIds = new[] { "m9" }
                             }
                         }
                     })
@@ -97,10 +97,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 connectionString, owner.Id, conversation.Id);
             Assert.Equal(2, providerCalls);
             Assert.Equal(1, attempts);
-            Assert.Equal("provider_protocol", lastError);
+            Assert.Equal("dream_unprocessable", lastError);
             var warning = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Warning);
-            Assert.Contains("failed with category provider_protocol: ProviderProtocolException: "
-                + "edits[0].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id.",
+            Assert.Contains($"recorded message {message.Id} as unprocessable at stage 1: ProviderProtocolException: "
+                + "edits[0].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
                 warning.Message, StringComparison.Ordinal);
             Assert.All(logger.Entries, entry =>
                 Assert.DoesNotContain(modelText, entry.Message, StringComparison.Ordinal));
@@ -141,7 +141,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 Assert.Equal(1, await update.ExecuteNonQueryAsync());
             }
             await AgeMessageAsync(connectionString, message.Id,
-                MemoryMaintenanceStore.IdleTailDelay + TimeSpan.FromHours(1));
+                MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
             var requestContentBytes = new List<int>();
             string? suppliedSegment = null;
             var coordinator = Coordinator(owner.Id, async request =>

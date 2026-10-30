@@ -126,7 +126,8 @@ internal static class MemoryWikiEndpoints
             status.StageTwoPages,
             status.StageThreePages,
             status.ActiveDreamTranscripts,
-            idleTailHours = (int)MemoryMaintenanceStore.IdleTailDelay.TotalHours,
+            status.UnprocessableDreamMessages,
+            messageAgeHours = (int)MemoryMaintenanceStore.DreamMessageAge.TotalHours,
             stageDelayHours = (int)MemoryMaintenanceStore.DreamStageDelay.TotalHours,
             consolidationAssuranceDays = (int)MemoryMaintenanceStore
                 .ConsolidationAssuranceInterval.TotalDays,

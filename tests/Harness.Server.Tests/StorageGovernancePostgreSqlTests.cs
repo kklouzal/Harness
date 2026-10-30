@@ -364,6 +364,7 @@ public sealed class StorageGovernancePostgreSqlTests
         var recent = Guid.NewGuid();
         var blocked = Guid.NewGuid();
         var blockedSibling = Guid.NewGuid();
+        var unreviewed = Guid.NewGuid();
         var dream = Guid.NewGuid();
         var dreamPage = Guid.NewGuid();
         var blockedDreamPage = Guid.NewGuid();
@@ -387,7 +388,9 @@ public sealed class StorageGovernancePostgreSqlTests
                       (@recent, @owner, @conversation, 'user', 'durable recent fact', @recent_at),
                       (@blocked, @owner, @conversation, 'user', 'durable blocked fact', @old),
                       (@blocked_sibling, @owner, @conversation, 'user',
-                       'durable sibling on the blocked page', @old);
+                       'durable sibling on the blocked page', @old),
+                      (@unreviewed, @owner, @conversation, 'user',
+                       'durable fact the model could not review once', @old);
                     INSERT INTO agent_memories (
                         memory_id, owner_user_id, agent_id, conversation_id, source_message_id,
                         role, content, content_hash, embedding, embedding_provider,
@@ -397,7 +400,7 @@ public sealed class StorageGovernancePostgreSqlTests
                            '[1,0,0]'::public.vector, 'test', 'test', 3, @projection_version, message.created_at
                     FROM messages message
                     WHERE message.id IN (
-                        @eligible, @eligible_sibling, @recent, @blocked, @blocked_sibling);
+                        @eligible, @eligible_sibling, @recent, @blocked, @blocked_sibling, @unreviewed);
                     INSERT INTO memory_maintenance_runs (
                         id, owner_user_id, agent_id, conversation_id, kind, status, cutoff_at,
                         completed_at, created_at, updated_at, target_revision,
@@ -423,12 +426,16 @@ public sealed class StorageGovernancePostgreSqlTests
                     VALUES (@dream_page, 0, @eligible),
                            (@dream_page, 1, @eligible_sibling),
                            (@dream_page, 2, @recent),
+                           (@dream_page, 3, @unreviewed),
                            (@blocked_dream_page, 0, @blocked),
                            (@blocked_dream_page, 1, @blocked_sibling);
                     INSERT INTO memory_dream_receipts (
                         source_message_id, owner_user_id, agent_id, maintenance_run_id,
                         outcome, content_hash, created_at, stage, page_id, projection_version)
-                    SELECT message.id, @owner, @agent, @dream, 'processed',
+                    -- One stage could not review @unreviewed; later stages processed it.
+                    SELECT message.id, @owner, @agent, @dream,
+                           CASE WHEN message.id=@unreviewed AND stage=1
+                                THEN 'unprocessable' ELSE 'processed' END,
                            sha256(convert_to(message.content, 'UTF8')),
                            @dream_at, stage,
                            CASE WHEN message.id IN (@blocked, @blocked_sibling)
@@ -436,7 +443,7 @@ public sealed class StorageGovernancePostgreSqlTests
                     FROM messages message
                     CROSS JOIN generate_series(1, 3) stage
                     WHERE message.id IN (
-                        @eligible, @eligible_sibling, @recent, @blocked, @blocked_sibling);
+                        @eligible, @eligible_sibling, @recent, @blocked, @blocked_sibling, @unreviewed);
                     INSERT INTO memory_write_candidates (
                         id, owner_user_id, agent_id, action, content, content_hash, origin,
                         effective_at, evidence_message_ids, status, attempts, available_at,
@@ -455,6 +462,7 @@ public sealed class StorageGovernancePostgreSqlTests
                 command.Parameters.AddWithValue("recent", recent);
                 command.Parameters.AddWithValue("blocked", blocked);
                 command.Parameters.AddWithValue("blocked_sibling", blockedSibling);
+                command.Parameters.AddWithValue("unreviewed", unreviewed);
                 command.Parameters.AddWithValue("projection_version", AttachmentIndexProjection.Version);
                 command.Parameters.AddWithValue("dream", dream);
                 command.Parameters.AddWithValue("dream_page", dreamPage);
@@ -521,6 +529,8 @@ public sealed class StorageGovernancePostgreSqlTests
                     includeNewPage.Parameters.AddWithValue("agent", agent);
                     Assert.Equal(1, await includeNewPage.ExecuteNonQueryAsync());
                 }
+                // A message any stage recorded unprocessable never certifies retirement.
+                Assert.Equal(2L, (await store.GetStatusAsync(owner.Id)).EligibleSemanticIndexCount);
                 Assert.Equal(2, await store.RetireSemanticIndexesAsync());
                 var status = await store.GetStatusAsync(owner.Id);
                 Assert.Equal(StorageGovernanceStore.MinimumAgeDays, status.MinimumAgeDays);
@@ -543,6 +553,10 @@ public sealed class StorageGovernancePostgreSqlTests
                     eligibleSibling));
                 Assert.Equal(1L, await ScalarAsync(verify,
                     "SELECT count(*) FROM agent_memories WHERE source_message_id=@id", recent));
+                Assert.Equal(1L, await ScalarAsync(verify,
+                    "SELECT count(*) FROM agent_memories WHERE source_message_id=@id", unreviewed));
+                Assert.Equal(0L, await ScalarAsync(verify,
+                    "SELECT count(*) FROM memory_index_retirements WHERE source_message_id=@id", unreviewed));
                 Assert.Equal(1L, await ScalarAsync(verify,
                     "SELECT count(*) FROM agent_memories WHERE source_message_id=@id", blocked));
                 Assert.Equal(1L, await ScalarAsync(verify,

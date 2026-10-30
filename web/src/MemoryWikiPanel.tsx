@@ -100,7 +100,8 @@ export function MemoryWikiPanel({
                 Revision {wikiMaintenance.consolidationProgress.lastConsolidatedRevision}/{wikiMaintenance.consolidationProgress.currentRevision} · {wikiMaintenance.consolidationProgress.pendingReviewPages} pages pending · {wikiMaintenance.consolidationProgress.dirtyIndexPages} routing indexes pending · {wikiMaintenance.consolidationProgress.embeddedPages} embedded · minimum budget windows, not an ETA: {wikiMaintenance.consolidationProgress.estimatedCatchUpDays} day{wikiMaintenance.consolidationProgress.estimatedCatchUpDays === 1 ? '' : 's'}
               </small>}
               <small>{wikiMaintenance.activeDreamTranscripts} active transcripts · {wikiMaintenance.pendingDreamPages} open pages ({wikiMaintenance.delayedDreamPages} age-gated) · stages {wikiMaintenance.stageOnePages}/{wikiMaintenance.stageTwoPages}/{wikiMaintenance.stageThreePages}</small>
-              <small>Partial tails flush after {wikiMaintenance.idleTailHours} idle hours; later stages wait {wikiMaintenance.stageDelayHours} hours.</small>
+              <small>Messages become eligible {wikiMaintenance.messageAgeHours} hours after their turn completes; later stages wait {wikiMaintenance.stageDelayHours} hours.</small>
+              {wikiMaintenance.unprocessableDreamMessages > 0 && <small>{wikiMaintenance.unprocessableDreamMessages} message{wikiMaintenance.unprocessableDreamMessages === 1 ? '' : 's'} could not be reviewed and stay in ordinary memory</small>}
               {wikiMaintenance.transcripts.length > 0 && <details>
                 <summary>{wikiMaintenance.transcripts.length} transcript{wikiMaintenance.transcripts.length === 1 ? '' : 's'} with review work</summary>
                 {wikiMaintenance.transcripts.map((transcript) => <small key={transcript.conversationId}>

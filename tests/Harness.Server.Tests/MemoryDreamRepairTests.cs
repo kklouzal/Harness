@@ -15,8 +15,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         var source = await CreateDreamRepairSourceAsync();
         try
         {
-            var rejected = DreamRepairDecision(source.Message, Guid.NewGuid());
-            var corrected = DreamRepairDecision(source.Message, source.Message);
+            var rejected = DreamRepairDecision("m1", "m2");
+            var corrected = DreamRepairDecision("m1", "m1");
             string? originalSource = null;
             var calls = 0;
             var coordinator = Coordinator(source.Owner, async request =>
@@ -40,7 +40,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);
                 Assert.Equal("harness_dream_validation", feedback.RootElement.GetProperty("origin").GetString());
                 Assert.False(feedback.RootElement.GetProperty("applied").GetBoolean());
-                Assert.Equal("edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id.",
+                Assert.Equal("edits[1].evidenceMessageIds[0] is not an exact supplied message id: no supplied message has this id; copy one of messages[].id, such as m1.",
                     feedback.RootElement.GetProperty("error").GetString());
                 Assert.Equal((0L, 0L, 0), await DreamRepairProgressAsync(source.Owner));
                 Assert.Equal(2, (await DreamRunStateAsync(PostgreSqlFactAttribute.ConnectionString!,
@@ -75,10 +75,14 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
     }
 
+    // A one-message chunk that stays invalid after its correction cannot narrow further:
+    // it is recorded unprocessable and the page moves on, extending the failure streak.
+    // The streak's last attempt fails the run instead, so a systematically broken
+    // provider cannot skip through a transcript.
     [PostgreSqlTheory]
     [InlineData(0, "pending", 1)]
     [InlineData(4, "failed", 5)]
-    public async Task DreamRepairStopsAfterItsSecondInvalidDecisionAndKeepsTheFailedChunkBudget(
+    public async Task DreamRepairSecondInvalidDecisionRecordsTheMessageUnprocessableUntilTheStreakEnds(
         int priorFailures, string expectedStatus, int expectedFailures)
     {
         var source = await CreateDreamRepairSourceAsync();
@@ -97,7 +101,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 seed.Parameters.AddWithValue("owner", source.Owner);
                 Assert.Equal(1, await seed.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
             }
-            var rejected = DreamRepairDecision(source.Message, Guid.NewGuid());
+            var rejected = DreamRepairDecision("m1", "m2");
             var calls = 0;
             var coordinator = Coordinator(source.Owner, request =>
             {
@@ -112,9 +116,23 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.True(result.Claimed);
             Assert.False(result.GeneratedCandidates);
             Assert.Equal(2, calls);
-            Assert.Equal((expectedStatus, 2, expectedFailures, "provider_protocol"),
+            var skipped = expectedStatus == "pending";
+            Assert.Equal((expectedStatus, 2, expectedFailures, skipped ? "dream_unprocessable" : "provider_protocol"),
                 await DreamRunStateAsync(PostgreSqlFactAttribute.ConnectionString!, source.Owner, source.Conversation));
-            Assert.Equal((0L, 0L, 0), await DreamRepairProgressAsync(source.Owner));
+            Assert.Equal((0L, skipped ? 1L : 0L, 0), await DreamRepairProgressAsync(source.Owner));
+            await using var verify = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+            await verify.OpenAsync(TestContext.Current.CancellationToken);
+            await using var state = new NpgsqlCommand("""
+                SELECT (SELECT current_stage FROM memory_dream_pages WHERE owner_user_id=@owner),
+                    (SELECT string_agg(outcome || ':' || stage, ',') FROM memory_dream_receipts WHERE owner_user_id=@owner),
+                    (SELECT skipped_count FROM memory_maintenance_runs WHERE owner_user_id=@owner AND kind='dream');
+                """, verify);
+            state.Parameters.AddWithValue("owner", source.Owner);
+            await using var reader = await state.ExecuteReaderAsync(TestContext.Current.CancellationToken);
+            Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
+            Assert.Equal(skipped ? 2 : 1, reader.GetInt16(0));
+            Assert.Equal(skipped ? "unprocessable:1" : null, reader.IsDBNull(1) ? null : reader.GetString(1));
+            Assert.Equal(skipped ? 1 : 0, reader.GetInt32(2));
         }
         finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
     }
@@ -137,7 +155,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                     "UPDATE messages SET content='Corrected facts supersede the frozen source.' WHERE id=@message;", connection);
                 correction.Parameters.AddWithValue("message", source.Message);
                 Assert.Equal(1, await correction.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
-                return Completion(JsonSerializer.Deserialize<JsonElement>(DreamRepairDecision(source.Message, Guid.NewGuid())));
+                return Completion(JsonSerializer.Deserialize<JsonElement>(DreamRepairDecision("m1", "m2")));
             });
 
             var result = await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
@@ -155,7 +173,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task DreamRepairRecountsItsCompleteHistoryBeforeRegisteringAnotherGeneration()
+    // The correction is measured with its full history before another generation; one
+    // that cannot fit sends nothing and the original invalid decision narrows the
+    // chunk, here a single message recorded unprocessable.
+    public async Task DreamCorrectionThatCannotFitSendsNoGenerationAndFallsBackToNarrowing()
     {
         var source = await CreateDreamRepairSourceAsync();
         try
@@ -169,12 +190,12 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 {
                     Assert.Equal(1, ++calls);
                     return Task.FromResult(Completion(JsonSerializer.Deserialize<JsonElement>(
-                        DreamRepairDecision(source.Message, Guid.NewGuid()))));
+                        DreamRepairDecision("m1", "m2"))));
                 }
                 if (calls == 1 && path.EndsWith("/tokenize", StringComparison.Ordinal))
                 {
                     repairMeasurements++;
-                    return Task.FromResult(Json("{\"count\":30000,\"tokens\":[1]}"));
+                    return Task.FromResult(Json("{\"count\":60000,\"tokens\":[1]}"));
                 }
                 return Task.FromResult(Admission(request));
             });
@@ -185,9 +206,9 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.False(result.GeneratedCandidates);
             Assert.Equal(1, calls);
             Assert.Equal(1, repairMeasurements);
-            Assert.Equal(("pending", 1, 1, "context_unavailable"), await DreamRunStateAsync(
+            Assert.Equal(("pending", 1, 1, "dream_unprocessable"), await DreamRunStateAsync(
                 PostgreSqlFactAttribute.ConnectionString!, source.Owner, source.Conversation));
-            Assert.Equal((0L, 0L, (int?)0), await DreamRepairProgressAsync(source.Owner));
+            Assert.Equal((0L, 1L, (int?)0), await DreamRepairProgressAsync(source.Owner));
         }
         finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
     }
@@ -208,7 +229,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 {
                     Assert.Equal(1, ++calls);
                     return Task.FromResult(Completion(JsonSerializer.Deserialize<JsonElement>(
-                        DreamRepairDecision(source.Message, Guid.NewGuid()))));
+                        DreamRepairDecision("m1", "m2"))));
                 }
                 if (calls == 1 && path.EndsWith("/tokenize", StringComparison.Ordinal))
                 {
@@ -229,12 +250,13 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(PostgreSqlFactAttribute.ConnectionString!, source.Owner); }
     }
 
-    private static string DreamRepairDecision(Guid firstEvidence, Guid secondEvidence) => JsonSerializer.Serialize(new
+    // Evidence cites chunk-local handles; the one-message source is m1.
+    private static string DreamRepairDecision(string firstEvidence, string secondEvidence) => JsonSerializer.Serialize(new
     {
         edits = new[]
         {
-            new { action = "remember", content = "Dark mode is preferred.", evidenceMessageIds = new[] { firstEvidence.ToString("D") } },
-            new { action = "remember", content = "UTC is preferred.", evidenceMessageIds = new[] { secondEvidence.ToString("D") } }
+            new { action = "remember", content = "Dark mode is preferred.", evidenceMessageIds = new[] { firstEvidence } },
+            new { action = "remember", content = "UTC is preferred.", evidenceMessageIds = new[] { secondEvidence } }
         }
     });
 
@@ -252,7 +274,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 new { content = "I prefer dark mode and UTC." }, TestContext.Current.CancellationToken);
             response.EnsureSuccessStatusCode();
             var message = (await response.Content.ReadFromJsonAsync<MessageResponse>(TestContext.Current.CancellationToken))!;
-            await AgeMessageAsync(connectionString, message.Id, MemoryMaintenanceStore.IdleTailDelay + TimeSpan.FromHours(1));
+            await AgeMessageAsync(connectionString, message.Id, MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
             return (owner.Id, conversation.Id, message.Id);
         }
         catch

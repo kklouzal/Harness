@@ -26,7 +26,7 @@ public sealed class MemoryWikiTextAndOriginTests
     {
         var human = Message("user", "user_request");
         var json = "{\"edits\":[{\"action\":\"remember\",\"content\":\"" + encoded
-            + "\",\"evidenceMessageIds\":[\"" + human.Id.ToString("D") + "\"]}]}";
+            + "\",\"evidenceMessageIds\":[\"m1\"]}]}";
         Assert.Throws<ProviderProtocolException>(() =>
             MemoryMaintenanceCoordinator.ParseDreamDecision(json, [human]));
     }
@@ -81,14 +81,14 @@ public sealed class MemoryWikiTextAndOriginTests
         Assert.Equal(allowed, message.IsHumanEvidence);
         foreach (var action in new[] { "revise", "forget" })
         {
-            var json = Decision(action, message.Id);
+            var json = Decision(action, "m1");
             if (allowed) Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(json, [message]));
             else Assert.Throws<ProviderProtocolException>(() =>
                 MemoryMaintenanceCoordinator.ParseDreamDecision(json, [message]));
         }
         // Nonhuman context remains evidence data, not forcibly discarded. The
         // model still decides whether it supports a genuinely durable remember.
-        Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(Decision("remember", message.Id), [message]));
+        Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(Decision("remember", "m1"), [message]));
     }
 
     [Fact]
@@ -97,7 +97,7 @@ public sealed class MemoryWikiTextAndOriginTests
         var user = Message("user", "user_request");
         var report = Message("assistant", "delegated_assistant_report");
         var edit = Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(
-            Decision("revise", user.Id, report.Id), [user, report]));
+            Decision("revise", "m1", "m2"), [user, report]));
         Assert.Equal(new[] { user.Id, report.Id }, edit.EvidenceMessageIds);
         Assert.False(report.IsHumanEvidence);
         Assert.Equal("unchanged evidence", report.Content);
@@ -111,9 +111,10 @@ public sealed class MemoryWikiTextAndOriginTests
         new(Guid.NewGuid(), Guid.NewGuid(), role, "unchanged evidence", new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc))
         { Origin = origin };
 
-    private static string Decision(string action, params Guid[] evidence) => JsonSerializer.Serialize(new
+    // Evidence cites the chunk-local handles (m1, m2, ...) supplied to the model.
+    private static string Decision(string action, params string[] evidence) => JsonSerializer.Serialize(new
     {
         edits = new[] { new { action, content = "The supplied direct correction establishes the new value.",
-            evidenceMessageIds = evidence.Select(id => id.ToString("D")).ToArray() } }
+            evidenceMessageIds = evidence } }
     });
 }

@@ -164,7 +164,8 @@ export type MemoryMaintenanceStatus = {
   stageTwoPages: number
   stageThreePages: number
   activeDreamTranscripts: number
-  idleTailHours: number
+  unprocessableDreamMessages: number
+  messageAgeHours: number
   stageDelayHours: number
   consolidationAssuranceDays: number
   consolidationTargetCatchUpDays: number

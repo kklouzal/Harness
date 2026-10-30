@@ -187,10 +187,12 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.Null(await memory.GetAsync(f.Owner, f.Agent, hiddenMemory, f.Token));
             Assert.NotNull(await memory.GetAsync(f.Owner, f.Agent, visibleMemory, f.Token));
 
-            // Memory dreaming batches.
+            // Memory dreaming batches, read by a run one message age later so these turns are eligible.
             var dream = await new MemoryMaintenanceStore(f.ConnectionString).LoadDreamMessageBatchAsync(
-                new MemoryMaintenanceStore.MaintenanceRun(Guid.NewGuid(), f.Owner, f.Agent, f.Conversation, false,
-                    MemoryMaintenanceStore.MaintenanceKind.Dream, DateTime.UtcNow, null, 0, 0, 0, 0, Guid.NewGuid()), 50, cancellationToken: f.Token);
+                new MemoryMaintenanceStore.MaintenanceRun(Guid.NewGuid(), f.Owner, f.Agent, f.Conversation,
+                    MemoryMaintenanceStore.MaintenanceKind.Dream,
+                    DateTime.UtcNow + MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromMinutes(1),
+                    null, 0, 0, 0, 0, Guid.NewGuid()), 50, cancellationToken: f.Token);
             Assert.NotEmpty(dream.Messages);
             AssertVisibleOnly(dream.Messages.Select(item => item.Content), "R1 USER", "R1 FIRST ANSWER");
 

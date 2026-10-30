@@ -79,7 +79,7 @@ const maintenance = {
     state: 'idle', completed: 1, applied: 1, alreadyRepresented: 0, notRetained: 0, headLastError: null,
     failedErrors: [{ error: 'context_unavailable', count: 2 }] },
   pageCount: 0, dreamBacklog: 0, pendingDreamPages: 0, delayedDreamPages: 0, stageOnePages: 0, stageTwoPages: 0,
-  stageThreePages: 0, activeDreamTranscripts: 0, idleTailHours: 6, stageDelayHours: 12, consolidationAssuranceDays: 30,
+  stageThreePages: 0, activeDreamTranscripts: 0, unprocessableDreamMessages: 0, messageAgeHours: 6, stageDelayHours: 12, consolidationAssuranceDays: 30,
   consolidationTargetCatchUpDays: 7, consolidationHardCallLimit: 64, consolidationProgress: null, transcripts: [],
   dream: { status: 'failed', cutoffAt: stamp(0), conversationId: null, providerCalls: 1, callLimit: null, processedCount: 0,
     skippedCount: 0, targetRevision: null, targetPageCount: 0, databasePages: 0, databasePageLimit: null, candidateCount: 0,

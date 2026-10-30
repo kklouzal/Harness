@@ -101,7 +101,7 @@ public sealed class AttachmentProjectionMigrationPostgreSqlTests
             Assert.Equal(0L, await Scalar<long>(verify, "SELECT count(*) FROM memory_write_candidates WHERE owner_user_id=@id AND status='pending'", owner.Id));
             Assert.Equal(5L, await Scalar<long>(verify, "SELECT count(*) FROM messages WHERE owner_user_id=@id", owner.Id));
             var run = new MemoryMaintenanceStore.MaintenanceRun(maintenance, owner.Id, agent, conversation,
-                true, MemoryMaintenanceStore.MaintenanceKind.Dream, DateTime.UtcNow, null, 0, 0, 0, 0, Guid.NewGuid());
+                MemoryMaintenanceStore.MaintenanceKind.Dream, DateTime.UtcNow, null, 0, 0, 0, 0, Guid.NewGuid());
             var available = await new MemoryMaintenanceStore(cs).LoadDreamMessageBatchAsync(run, 10);
             Assert.Equal(new[] { old, unfinished, legacy, sibling }.Order(), available.Messages.Select(message => message.Id).Order());
 

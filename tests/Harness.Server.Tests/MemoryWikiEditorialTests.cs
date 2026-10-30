@@ -104,21 +104,23 @@ public sealed class MemoryWikiEditorialTests
         var one = Page("systems/database", "Investigated PostgreSQL; selected PostgreSQL; migration is not deployed.");
         var two = Page("systems/notes", "The migration has not been deployed.");
         var replacement = "# Database\n\n## Current state\nPostgreSQL was selected. Production migration is not deployed.";
-        string Decision(object[] groups) => JsonSerializer.Serialize(new { groups, updates = new[] { new { pageId = one.Id.ToString("D"), title = "Database", markdown = replacement } } });
+        string Decision(object[] groups) => JsonSerializer.Serialize(new { groups, updates = new[] { new { pageId = "p1", title = "Database", markdown = replacement } } });
         var result = MemoryMaintenanceCoordinator.ParseConsolidationPlan(Decision([]), [one, two]);
         Assert.Empty(result.Deletes);
         Assert.Equal(one.Id, Assert.Single(result.Updates).PageId);
         Assert.Equal(replacement, result.Updates[0].Markdown);
-        Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseConsolidationPlan(
-            Decision([new { keepPageId = one.Id.ToString("D"), deletePageIds = new[] { two.Id.ToString("D") } }]), [one, two]));
+        var keeper = Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseConsolidationPlan(
+            Decision([new { keepPageId = "p1", deletePageIds = new[] { "p2" } }]), [one, two]));
+        Assert.Equal("Consolidation updates[0] updates a page kept by a deletion group; a keeper must stay unchanged in that batch.", keeper.Message);
     }
 
     [Fact]
     public void OversizedLegacyPageCannotBeReplacedFromARestrictedEditorialOperation()
     {
         var page = Page("legacy/large", new string('a', 65537));
-        var json = JsonSerializer.Serialize(new { groups = Array.Empty<object>(), updates = new[] { new { pageId = page.Id.ToString("D"), title = "New title", markdown = "Not a complete representation." } } });
-        Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseConsolidationPlan(json, [page]));
+        var json = JsonSerializer.Serialize(new { groups = Array.Empty<object>(), updates = new[] { new { pageId = "p1", title = "New title", markdown = "Not a complete representation." } } });
+        var oversized = Assert.Throws<ProviderProtocolException>(() => MemoryMaintenanceCoordinator.ParseConsolidationPlan(json, [page]));
+        Assert.Equal("Consolidation updates[0] updates a source page larger than 65536 bytes.", oversized.Message);
     }
 
     [Fact]

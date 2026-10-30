@@ -32,6 +32,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 $"/api/conversations/{conversation.Id}/messages",
                 new { content = "I prefer tabs over spaces." });
             var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
+            await AgeMessageAsync(connectionString, message.Id,
+                MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
             var (run, dreamApplication, dreamStore) = await ClaimConversationDreamAsync(
                 connectionString, conversation.Id);
             var batch = (await dreamStore.LoadDreamMessageBatchAsync(run, 10)).Messages;
@@ -106,6 +108,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
                 $"/api/conversations/{conversation.Id}/messages",
                 new { content = "I deploy on Fridays." });
             var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
+            await AgeMessageAsync(connectionString, message.Id,
+                MemoryMaintenanceStore.DreamMessageAge + TimeSpan.FromHours(1));
             var (run, dreamApplication, dreamStore) = await ClaimConversationDreamAsync(
                 connectionString, conversation.Id);
             var batch = (await dreamStore.LoadDreamMessageBatchAsync(run, 10)).Messages;

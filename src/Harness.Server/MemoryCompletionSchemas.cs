@@ -157,9 +157,13 @@ internal static class MemoryCompletionSchemas
                         properties = new
                         {
                             keepPageId = new { type = "string" },
+                            // Constrained decoding cannot then emit a "keep only"
+                            // group, which validation rejects (live replay).
                             deletePageIds = new
                             {
                                 type = "array",
+                                minItems = 1,
+                                maxItems = MemoryMaintenanceCoordinator.MaxConsolidationDeletes,
                                 items = new { type = "string" }
                             }
                         },

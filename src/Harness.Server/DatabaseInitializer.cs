@@ -3650,7 +3650,7 @@ internal sealed class DatabaseInitializer(
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             agent_id uuid NOT NULL,
             maintenance_run_id uuid NOT NULL,
-            outcome text NOT NULL CHECK (outcome='processed'),
+            outcome text NOT NULL CHECK (outcome IN ('processed','unprocessable')),
             content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 32),
             projection_version integer NOT NULL DEFAULT 2 CHECK (projection_version >= 1),
             created_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -3722,8 +3722,6 @@ internal sealed class DatabaseInitializer(
         CREATE UNIQUE INDEX IF NOT EXISTS conversations_id_owner_agent_idx
             ON conversations (id, owner_user_id, agent_id);
         ALTER TABLE memory_maintenance_runs ADD COLUMN IF NOT EXISTS conversation_id uuid;
-        ALTER TABLE memory_maintenance_runs
-            ADD COLUMN IF NOT EXISTS dream_idle_tail_eligible boolean NOT NULL DEFAULT FALSE;
         DROP INDEX IF EXISTS memory_maintenance_runs_active_idx;
         DO $migration$
         BEGIN
@@ -3752,17 +3750,10 @@ internal sealed class DatabaseInitializer(
                 FOREIGN KEY (conversation_id, owner_user_id, agent_id)
                 REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE;
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint
-                WHERE conrelid='memory_maintenance_runs'::regclass
-                  AND conname='memory_maintenance_runs_dream_idle_tail_check') THEN
-                ALTER TABLE memory_maintenance_runs
-                    ADD CONSTRAINT memory_maintenance_runs_dream_idle_tail_check
-                    CHECK (kind='dream' OR NOT dream_idle_tail_eligible);
-            END IF;
-        END
-        $migration$;
+        -- Message age, not conversation idleness, now admits transcript evidence.
+        ALTER TABLE memory_maintenance_runs
+            DROP CONSTRAINT IF EXISTS memory_maintenance_runs_dream_idle_tail_check;
+        ALTER TABLE memory_maintenance_runs DROP COLUMN IF EXISTS dream_idle_tail_eligible;
         UPDATE memory_maintenance_runs
         SET status='succeeded', completed_at=clock_timestamp(), locked_at=NULL,
             lease_id=NULL, updated_at=clock_timestamp()
@@ -3995,41 +3986,6 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS memory_consolidation_page_state_search_idx
             ON memory_consolidation_page_state USING gin (search_vector);
 
-        CREATE TABLE IF NOT EXISTS memory_dream_transcript_cursors (
-            conversation_id uuid PRIMARY KEY,
-            owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
-            agent_id uuid NOT NULL,
-            last_message_created_at timestamp with time zone,
-            last_message_id uuid,
-            last_projection_changed_at timestamp with time zone,
-            updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
-            FOREIGN KEY (conversation_id, owner_user_id, agent_id)
-                REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
-            CHECK ((last_message_created_at IS NULL) = (last_message_id IS NULL))
-        );
-        ALTER TABLE memory_dream_transcript_cursors
-            ADD COLUMN IF NOT EXISTS last_projection_changed_at timestamp with time zone;
-
-        CREATE OR REPLACE FUNCTION harness_note_dream_projection_change(source_id uuid)
-        RETURNS void
-        LANGUAGE sql
-        AS $function$
-            INSERT INTO memory_dream_transcript_cursors (
-                conversation_id, owner_user_id, agent_id, last_projection_changed_at)
-            SELECT message.conversation_id, message.owner_user_id, conversation.agent_id,
-                   clock_timestamp()
-            FROM messages message
-            JOIN conversations conversation
-              ON conversation.id=message.conversation_id
-             AND conversation.owner_user_id=message.owner_user_id
-            WHERE message.id=source_id
-            ON CONFLICT (conversation_id) DO UPDATE
-            SET last_projection_changed_at=GREATEST(
-                    COALESCE(memory_dream_transcript_cursors.last_projection_changed_at,
-                             '-infinity'::timestamptz),
-                    EXCLUDED.last_projection_changed_at),
-                updated_at=clock_timestamp();
-        $function$;
 
         CREATE TABLE IF NOT EXISTS memory_dream_pages (
             id uuid PRIMARY KEY,
@@ -4077,6 +4033,12 @@ internal sealed class DatabaseInitializer(
             END IF;
         END
         $migration$;
+        -- A chunk whose decision stayed invalid is halved for the rest of its stage.
+        ALTER TABLE memory_dream_pages ADD COLUMN IF NOT EXISTS stage_chunk_limit integer;
+        DO $$ BEGIN
+            ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_stage_chunk_limit_check
+                CHECK (stage_chunk_limit IS NULL OR stage_chunk_limit > 0);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         CREATE INDEX IF NOT EXISTS memory_dream_pages_due_idx
             ON memory_dream_pages (available_at, created_at, id)
             WHERE stage_three_completed_at IS NULL;
@@ -4109,10 +4071,12 @@ internal sealed class DatabaseInitializer(
         DELETE FROM memory_dream_receipts WHERE outcome='skipped_oversized';
         DO $migration$
         BEGIN
+            -- 'unprocessable' records a single message the model reviewed but could
+            -- not decide validly. It never certifies semantic-index retirement.
             IF EXISTS (SELECT 1 FROM pg_constraint
                 WHERE conrelid='memory_dream_receipts'::regclass
                   AND conname='memory_dream_receipts_outcome_check'
-                  AND pg_get_constraintdef(oid) ILIKE '%skipped_oversized%') THEN
+                  AND pg_get_constraintdef(oid) NOT ILIKE '%unprocessable%') THEN
                 ALTER TABLE memory_dream_receipts
                     DROP CONSTRAINT memory_dream_receipts_outcome_check;
             END IF;
@@ -4121,7 +4085,7 @@ internal sealed class DatabaseInitializer(
                   AND conname='memory_dream_receipts_outcome_check') THEN
                 ALTER TABLE memory_dream_receipts
                     ADD CONSTRAINT memory_dream_receipts_outcome_check
-                    CHECK (outcome='processed');
+                    CHECK (outcome IN ('processed','unprocessable'));
             END IF;
         END
         $migration$;
@@ -4279,7 +4243,6 @@ internal sealed class DatabaseInitializer(
                 RETURN NEW;
             END IF;
             IF TG_OP='UPDATE' THEN
-                PERFORM harness_note_dream_projection_change(NEW.id);
             END IF;
             DELETE FROM memory_dream_pages page
             WHERE EXISTS (
@@ -4309,7 +4272,6 @@ internal sealed class DatabaseInitializer(
         LANGUAGE plpgsql
         AS $function$
         BEGIN
-            PERFORM harness_note_dream_projection_change(OLD.id);
             DELETE FROM memory_dream_pages page
             WHERE EXISTS (
                 SELECT 1 FROM memory_dream_page_messages item
@@ -5679,7 +5641,6 @@ internal sealed class DatabaseInitializer(
             END IF;
             source_id := CASE WHEN TG_OP='DELETE' THEN OLD.message_id ELSE NEW.message_id END;
             IF source_id IS NOT NULL THEN
-                PERFORM harness_note_dream_projection_change(source_id);
                 DELETE FROM memory_dream_pages page
                 WHERE EXISTS (
                     SELECT 1 FROM memory_dream_page_messages item
@@ -5701,7 +5662,6 @@ internal sealed class DatabaseInitializer(
             END IF;
             IF TG_OP = 'UPDATE' AND OLD.message_id IS NOT NULL
                AND OLD.message_id IS DISTINCT FROM NEW.message_id THEN
-                PERFORM harness_note_dream_projection_change(OLD.message_id);
                 DELETE FROM memory_dream_pages page
                 WHERE EXISTS (
                     SELECT 1 FROM memory_dream_page_messages item
@@ -5815,8 +5775,6 @@ internal sealed class DatabaseInitializer(
                         WHERE receipt.source_message_id=retirement.source_message_id
                           AND receipt.stage=3 AND receipt.projection_version >= 3)
                 ) stale;
-                PERFORM harness_note_dream_projection_change(source_message_id)
-                FROM harness_projection_v3_sources;
                 -- Also recover legacy retirements lacking page membership. The
                 -- existing page trigger performs the same recovery for page siblings.
                 INSERT INTO memory_index_jobs(source_message_id, memory_id)
@@ -6011,6 +5969,11 @@ internal sealed class DatabaseInitializer(
         CREATE TRIGGER runs_enqueue_user_notification
         AFTER UPDATE OF status ON runs
         FOR EACH ROW EXECUTE FUNCTION harness_enqueue_run_notification();
+
+        -- Transcript cursors fed only the retired Dream idle tail. Dropped last, after
+        -- every trigger function above was replaced without its projection note.
+        DROP FUNCTION IF EXISTS harness_note_dream_projection_change(uuid);
+        DROP TABLE IF EXISTS memory_dream_transcript_cursors;
 
         INSERT INTO users (id, trusted_lan_identity_key, display_name)
         VALUES (@id, @identity_key, @display_name)

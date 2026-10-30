@@ -253,14 +253,17 @@ public sealed class MemoryWikiIntegrityTests
                     UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@parent;
                     """, ("parent", parent), ("tool", tool), ("c", conversation), ("r", run));
             }
+            // The turn completed more than DreamMessageAge ago, so it is Dream evidence.
             await f.Sql("""
-                UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@r;
+                UPDATE runs SET status='succeeded',started_at=started_at-interval '26 hours',
+                    completed_at=clock_timestamp()-interval '25 hours' WHERE id=@r;
+                UPDATE messages SET created_at=created_at-interval '26 hours' WHERE run_id=@r;
                 INSERT INTO memory_maintenance_runs(id,owner_user_id,agent_id,conversation_id,kind,cutoff_at,
-                    status,locked_at,lease_id,dream_idle_tail_eligible)
-                VALUES(@maintenance,@owner,@agent,@c,'dream',clock_timestamp(),'processing',clock_timestamp(),@lease,true);
+                    status,locked_at,lease_id)
+                VALUES(@maintenance,@owner,@agent,@c,'dream',clock_timestamp(),'processing',clock_timestamp(),@lease);
                 """, ("r", run), ("maintenance", maintenance), ("lease", lease), ("c", conversation));
             var cutoff = Assert.IsType<DateTime>(await f.Value("SELECT cutoff_at FROM memory_maintenance_runs WHERE id=@id", ("id", maintenance)));
-            var work = new MemoryMaintenanceStore.MaintenanceRun(maintenance, f.Owner, f.Agent, conversation, true,
+            var work = new MemoryMaintenanceStore.MaintenanceRun(maintenance, f.Owner, f.Agent, conversation,
                 MemoryMaintenanceStore.MaintenanceKind.Dream, cutoff, null, 0, 0, 0, 0, lease);
             var batch = await store.LoadDreamMessageBatchAsync(work, 10, cancellationToken: f.Token);
             var initial = Assert.Single(batch.Messages, item => item.Id == message);

@@ -101,6 +101,9 @@ internal sealed class StorageGovernanceStore
                   AND receipt.outcome='processed' AND receipt.content_hash=memory.content_hash
                   AND receipt.projection_version=@projection_version
                   AND dream_page.stage_three_completed_at IS NOT NULL
+                  AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts unreviewed
+                    WHERE unreviewed.source_message_id=message.id
+                      AND unreviewed.outcome='unprocessable')
                   AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
                     WHERE active_candidate.owner_user_id=@owner
                       AND active_candidate.agent_id=conversation.agent_id
@@ -148,11 +151,7 @@ internal sealed class StorageGovernanceStore
                  LEFT JOIN runs run ON run.id=message.run_id
                 WHERE message.owner_user_id=@owner
                   AND message.role IN ('user','assistant')
-                  AND (message.run_id IS NULL
-                    OR (run.completed_at IS NOT NULL AND (
-                        (message.role='user' AND run.status IN (
-                            'succeeded','failed','cancelled'))
-                        OR (message.role='assistant' AND run.status='succeeded'))))
+                  AND {MemoryMaintenanceStore.DreamMessageEligibleSql("message", "run", "'infinity'::timestamptz")}
                   AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts receipt
                     WHERE receipt.source_message_id=message.id AND receipt.stage=3
                       AND receipt.projection_version=@projection_version)),
@@ -214,6 +213,11 @@ internal sealed class StorageGovernanceStore
               AND receipt.content_hash=memory.content_hash
               AND receipt.projection_version=@projection_version
               AND dream_page.stage_three_completed_at IS NOT NULL
+              -- A stage-3 receipt proves the whole review only when no earlier stage
+              -- recorded this message as unprocessable; such a message stays indexed.
+              AND NOT EXISTS (SELECT 1 FROM memory_dream_receipts unreviewed
+                WHERE unreviewed.source_message_id=message.id
+                  AND unreviewed.outcome='unprocessable')
               AND NOT EXISTS (SELECT 1 FROM memory_write_candidates active_candidate
                 WHERE active_candidate.owner_user_id=message.owner_user_id
                   AND active_candidate.agent_id=conversation.agent_id
