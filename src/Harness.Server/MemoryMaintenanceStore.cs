@@ -638,32 +638,50 @@ internal sealed partial class MemoryMaintenanceStore
             nextItemCursor == page.Messages.Count, unprocessable: true, cancellationToken);
     }
 
-    // An invalid decision for a multi-message chunk narrows later chunks of this stage.
-    // The limit strictly shrinks, so repeated failures reach a single message.
+    // A rejected multi-message range narrows later chunks. Keep that cap until
+    // the failed range has been traversed rather than regrowing into the same
+    // rejected input after the first valid subchunk. A poison message clears the
+    // range when it is retired unprocessable, so unrelated input can regrow.
     internal async Task<bool> NarrowDreamChunkAsync(
         MaintenanceRun run,
         DreamPage page,
-        int chunkLimit,
+        int failedMessageCount,
         string error,
         CancellationToken cancellationToken = default)
     {
         if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null
-            || page.ConversationId != run.ConversationId || chunkLimit < 1
-            || chunkLimit >= (page.StageChunkLimit ?? int.MaxValue)) return false;
+            || page.ConversationId != run.ConversationId || failedMessageCount < 2
+            || page.StageItemCursor < 0 || page.StageItemCursor >= page.Messages.Count
+            || failedMessageCount > page.Messages.Count - page.StageItemCursor) return false;
+        var chunkLimit = failedMessageCount / 2;
+        if (chunkLimit >= (page.StageChunkLimit ?? int.MaxValue)) return false;
+        // The range is bounded by the immutable page's message count above.
+        var retryUntilItem = page.StageItemCursor + failedMessageCount;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
-        await using (var narrow = new NpgsqlCommand("""
-            UPDATE memory_dream_pages
-            SET stage_chunk_limit=@chunk_limit, updated_at=clock_timestamp()
+        await using (var narrow = new NpgsqlCommand($"""
+            UPDATE memory_dream_pages current
+            SET stage_chunk_limit=@chunk_limit,
+                stage_retry_stage=@stage::smallint,
+                stage_retry_until_item=CASE
+                    WHEN stage_retry_stage=current_stage AND stage_retry_until_item>stage_item_cursor
+                        THEN greatest(stage_retry_until_item,@retry_until_item)
+                    ELSE @retry_until_item END,
+                updated_at=clock_timestamp()
             WHERE id=@page_id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
               AND conversation_id=@conversation_id AND current_stage=@stage
               AND stage_item_cursor=@item_cursor
-              AND stage_character_offset=@character_offset;
+              AND stage_character_offset=@character_offset
+              AND (SELECT count(*) FROM memory_dream_page_messages item
+                   WHERE item.page_id=current.id)=@message_count
+              AND NOT {HiddenPageMemberSql("current")};
             """, connection, transaction))
         {
             narrow.Parameters.AddWithValue("chunk_limit", chunkLimit);
+            narrow.Parameters.AddWithValue("retry_until_item", retryUntilItem);
+            narrow.Parameters.AddWithValue("message_count", page.Messages.Count);
             narrow.Parameters.AddWithValue("page_id", page.Id);
             narrow.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
             narrow.Parameters.AddWithValue("agent_id", run.AgentId);
@@ -836,11 +854,24 @@ internal sealed partial class MemoryMaintenanceStore
                     ELSE current_stage END,
                 stage_item_cursor=CASE WHEN @stage_complete THEN 0 ELSE @next_item_cursor END,
                 stage_character_offset=CASE WHEN @stage_complete THEN 0 ELSE @next_character_offset END,
-                -- A valid decision doubles a narrowed limit back toward whole chunks.
+                -- Hold the narrowed cap until the cursor reaches/passes the rejected
+                -- range's end; subchunks need not stop exactly at that boundary.
+                -- After that, or when a poison message is retired, growth resumes.
+                -- Stage-tagged metadata from older-image writes is ignored/cleared.
                 stage_chunk_limit=CASE
                     WHEN @stage_complete THEN NULL
-                    WHEN @unprocessable THEN stage_chunk_limit
+                    WHEN @unprocessable THEN 1
+                    WHEN stage_retry_stage=current_stage AND stage_retry_until_item>@next_item_cursor
+                        THEN stage_chunk_limit
                     ELSE NULLIF(LEAST(stage_chunk_limit::bigint * 2, @max_chunk), @max_chunk)::integer END,
+                stage_retry_stage=CASE
+                    WHEN NOT @stage_complete AND NOT @unprocessable
+                        AND stage_retry_stage=current_stage AND stage_retry_until_item>@next_item_cursor
+                        THEN stage_retry_stage END,
+                stage_retry_until_item=CASE
+                    WHEN NOT @stage_complete AND NOT @unprocessable
+                        AND stage_retry_stage=current_stage AND stage_retry_until_item>@next_item_cursor
+                        THEN stage_retry_until_item END,
                 stage_one_completed_at=CASE
                     WHEN @stage_complete AND current_stage=1 THEN clock_timestamp()
                     ELSE stage_one_completed_at END,

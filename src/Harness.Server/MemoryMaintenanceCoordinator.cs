@@ -31,6 +31,7 @@ internal sealed class MemoryMaintenanceCoordinator(
     // also counts the instructions exactly as the pre-generation guard does.
     internal const int MaxSourceUtf8Bytes = 1024 * 1024;
     internal const int MaxDreamCompletionTokens = 16_384;
+    internal const string DreamCorrectionInstruction = "No edits were applied. Return the complete corrected intended decision against the same supplied messages, retaining every still-supported edit. Copy evidenceMessageIds only from messages[].id, never ids mentioned inside content. Do not guess or silently replace facts to pass validation. Return edits:[] only when the supplied evidence supports no durable candidate.";
     internal const int MaxConsolidationCompletionTokens = 4_096;
     internal const int MaxResponseBytes = 131_072;
     // A prompt uses the provider's whole advertised context except its completion
@@ -246,7 +247,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                         "Dream review for run {RunId} narrowed a {Count}-message chunk after an invalid decision: {FailureDiagnostic}",
                         run.Id, admitted.Count, MaintenanceFailureDiagnostics.Describe(exception));
                 await RequireTransitionAsync(store.NarrowDreamChunkAsync(
-                    run, page, admitted.Count / 2, "dream_chunk_narrowed", cancellationToken), run.Id);
+                    run, page, admitted.Count, "dream_chunk_narrowed", cancellationToken), run.Id);
                 return new(run, false);
             }
             // Consecutive unprocessable messages point at the provider, not the content.
@@ -318,7 +319,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                         origin = "harness_dream_validation",
                         applied = false,
                         error = TextBounds.BoundDiagnostic(exception.Message, 1500),
-                        instruction = "No edits were applied. Return the complete corrected intended decision against the same supplied messages, retaining every still-supported edit. Copy evidenceMessageIds only from messages[].id, never ids mentioned inside content. Do not guess or silently replace facts to pass validation. Return edits:[] only when the supplied evidence supports no durable candidate."
+                        instruction = DreamCorrectionInstruction
                     }))]);
             }
             catch (CorrectionDoesNotFitException)

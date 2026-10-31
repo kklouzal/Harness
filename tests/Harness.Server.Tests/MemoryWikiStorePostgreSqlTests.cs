@@ -142,7 +142,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                         await request.Content!.ReadAsByteArrayAsync(cancellationToken));
                     using var sourceJson = JsonDocument.Parse(requestJson.RootElement
                         .GetProperty("messages")[1].GetProperty("content").GetString()!);
-                    var observed = Assert.Single(sourceJson.RootElement.GetProperty("existingPages").EnumerateArray());
+                    Assert.Single(sourceJson.RootElement.GetProperty("existingPages").EnumerateArray());
                     await store.UpsertAsync(owner.Id, agent, "z-existing", "Concurrent", "concurrent", cancellationToken);
                     return CuratorResponse(new
                     {
@@ -151,15 +151,12 @@ public sealed class MemoryWikiStorePostgreSqlTests
                             new
                             {
                                 action = "upsert",
-                                path = "a-new", title = "Must roll back", markdown = "body",
-                                existingPageId = (string?)null, existingUpdatedAt = (string?)null
+                                path = "a-new", title = "Must roll back", markdown = "body"
                             },
                             new
                             {
-                                action = "upsert",
-                                path = "z-existing", title = "Stale", markdown = "stale",
-                                existingPageId = observed.GetProperty("id").GetString(),
-                                existingUpdatedAt = observed.GetProperty("updatedAt").GetString()
+                                action = "append",
+                                path = "z-existing", markdown = "stale addition"
                             }
                         },
                         suppressMemoryIds = Array.Empty<string>()
@@ -206,8 +203,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                         new
                         {
                             action = "upsert",
-                            path = "must-not-write", title = "Must not write", markdown = "body",
-                            existingPageId = (string?)null, existingUpdatedAt = (string?)null
+                            path = "must-not-write", title = "Must not write", markdown = "body"
                         }
                     },
                     suppressMemoryIds = Array.Empty<string>()
@@ -267,9 +263,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                         new
                         {
                             action = "upsert",
-                            path = "oversized", title = "Destructive", markdown = "truncated replacement",
-                            existingPageId = oversized.Id.ToString("D"),
-                            existingUpdatedAt = MemoryCuratorWorker.CanonicalTimestamp(oversized.UpdatedAt)
+                            path = "oversized", title = "Destructive", markdown = "truncated replacement"
                         }
                     },
                     suppressMemoryIds = Array.Empty<string>()
@@ -282,7 +276,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Assert.Equal(oversizedMarkdown, unchanged.Markdown);
             await AssertCandidateState(connectionString,
                 await CandidateIds(connectionString, owner.Id, agent), "pending", 1,
-                "wiki_validation_failed: wiki_page_context (oversized): The complete existing page is not in existingPages. Load its scoped body using loadPageIds before replacing or deleting it; directory metadata does not authorize an edit.");
+                $"wiki_validation_failed: wiki_page_context (oversized): This path already belongs to page {oversized.Id:D}. Load its complete body before updating it; do not invent another spelling of the same subject.");
         }
         finally
         {
@@ -319,7 +313,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                     .GetProperty("editRequests").EnumerateArray());
                 Assert.Equal("forget", edit.GetProperty("action").GetString());
                 Assert.Equal("Forget that Seattle is the current city.", edit.GetProperty("content").GetString());
-                var observed = Assert.Single(
+                Assert.Single(
                     sourceJson.RootElement.GetProperty("existingPages").EnumerateArray(),
                     page => page.GetProperty("path").GetString() == target.Path);
                 return CuratorResponse(new
@@ -329,9 +323,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                         new
                         {
                             action = "delete",
-                            path = target.Path,
-                            existingPageId = observed.GetProperty("id").GetString(),
-                            existingUpdatedAt = observed.GetProperty("updatedAt").GetString()
+                            path = target.Path
                         }
                     },
                     suppressMemoryIds = Array.Empty<string>()
@@ -1229,7 +1221,8 @@ public sealed class MemoryWikiStorePostgreSqlTests
         MemoryWikiStore store,
         Guid ownerId,
         HttpMessageHandler handler, int maxAdmittedRequests = 5, bool fixtureAnswersMeasurement = true,
-        string providerType = ProviderTypes.Vllm, BackgroundProviderLoadGate? loadGate = null)
+        string providerType = ProviderTypes.Vllm, BackgroundProviderLoadGate? loadGate = null,
+        Func<TensorFoldProviderAdapter, IProviderPlugin>? decorateTensorFold = null)
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", providerType,
@@ -1244,11 +1237,12 @@ public sealed class MemoryWikiStorePostgreSqlTests
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
+        var tensorFold = new TensorFoldProviderAdapter(new TensorFoldContextService(contextService,
+            ThinkingTestConfiguration.UnavailableMetadata()), statusProbe, transport);
         var adapters = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings),
             new VllmProviderAdapter(contextService, statusProbe, transport, embeddings),
-            new TensorFoldProviderAdapter(new TensorFoldContextService(contextService,
-                ThinkingTestConfiguration.UnavailableMetadata()), statusProbe, transport)]);
+            decorateTensorFold?.Invoke(tensorFold) ?? tensorFold]);
         var registry = new StaticProviderRegistryReader(provider);
         var maintenanceStore = new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!);
         var maintenance = new MemoryMaintenanceCoordinator(
@@ -1264,8 +1258,10 @@ public sealed class MemoryWikiStorePostgreSqlTests
 
     // The gate admits a claimed batch once (here at its deferral bound); the
     // admission-size retry of its smaller part is that same work, not a new check.
-    [PostgreSqlFact]
-    public async Task TensorFoldAdmissionRetryOfAnAdmittedBatchIsNotGatedAgain()
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TensorFoldAdmissionRetryOfAnAdmittedBatchIsNotGatedAgain(bool allowReplacement)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
@@ -1276,8 +1272,9 @@ public sealed class MemoryWikiStorePostgreSqlTests
             await InsertAgent(connectionString, owner.Id, agent, "load-retry");
             var store = new MemoryWikiStore(connectionString);
             var queue = new MemoryEditQueue(connectionString);
-            await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "The first durable fact.");
-            await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "The second durable fact.");
+            var action = allowReplacement ? MemoryEditAction.Revise : MemoryEditAction.Remember;
+            await queue.EnqueueAsync(owner.Id, agent, action, "The first durable fact.");
+            await queue.EnqueueAsync(owner.Id, agent, action, "The second durable fact.");
             var completions = 0;
             var handler = new DelegateHandler(async (request, cancellationToken) =>
             {
@@ -1286,6 +1283,10 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 if (path == "/health") return JsonResponse("{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":32768}");
                 using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
                 using var source = JsonDocument.Parse(json.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
+                Assert.Equal(allowReplacement ? "revision" : "additions_only", source.RootElement.GetProperty("editMode").GetString());
+                Assert.Equal((allowReplacement ? MemoryCompletionSchemas.Curator : MemoryCompletionSchemas.AdditiveCurator).Name,
+                    json.RootElement.GetProperty("response_format").GetProperty("json_schema").GetProperty("name").GetString());
+                MemoryCuratorWorkerTests.AssertScopedOutcomeIdentities(json.RootElement, source.RootElement);
                 if (path == "/v1/tokenize")
                     return JsonResponse("{\"harness_tokenizer_version\":1,\"model\":\"test-model\",\"context_length\":32768,\"count\":"
                         + (source.RootElement.GetProperty("editRequests").GetArrayLength() > 1 ? 32768 : 100) + "}");
@@ -1298,8 +1299,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                     {
                         new
                         {
-                            action = "upsert", path = "facts/first", title = "First fact", markdown = "The first durable fact.",
-                            existingPageId = (string?)null, existingUpdatedAt = (string?)null
+                            action = "upsert", path = "facts/first", title = "First fact", markdown = "The first durable fact."
                         }
                     },
                     suppressMemoryIds = Array.Empty<string>()
@@ -1396,12 +1396,22 @@ public sealed class MemoryWikiStorePostgreSqlTests
     private static HttpResponseMessage CuratorResponse(object decision, JsonElement source, string[]? represented = null)
     {
         var value = JsonSerializer.SerializeToElement(decision);
-        var destinations = value.GetProperty("operations").EnumerateArray()
-            .Where(op => op.GetProperty("action").GetString() == "upsert").Select(op => op.GetProperty("path").GetString()!).ToArray();
+        var additionsOnly = source.GetProperty("editRequests").EnumerateArray().All(edit => edit.GetProperty("action").GetString() == "remember");
+        Assert.Equal(additionsOnly ? "additions_only" : "revision", source.GetProperty("editMode").GetString());
+        var operations = value.GetProperty("operations").EnumerateArray().Select(operation =>
+        {
+            var fields = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(operation.GetRawText())!;
+            if (additionsOnly && operation.GetProperty("action").GetString() == "upsert"
+                && !source.GetProperty("existingPages").EnumerateArray().Any(page => page.GetProperty("path").GetString() == operation.GetProperty("path").GetString()))
+                fields["action"] = JsonSerializer.SerializeToElement("create");
+            return fields;
+        }).ToArray();
+        var destinations = operations.Where(op => op["action"].GetString() is "upsert" or "create" or "append")
+            .Select(op => op["path"].GetString()!).ToArray();
         var changed = value.GetProperty("operations").GetArrayLength() > 0 || value.GetProperty("suppressMemoryIds").GetArrayLength() > 0;
         return CuratorResponse(new
         {
-            operations = value.GetProperty("operations"),
+            operations,
             suppressMemoryIds = value.GetProperty("suppressMemoryIds"),
             loadPageIds = Array.Empty<string>(),
             outcomes = source.GetProperty("editRequests").EnumerateArray().Select(edit => new

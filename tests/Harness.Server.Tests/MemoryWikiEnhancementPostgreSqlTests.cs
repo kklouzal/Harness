@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class MemoryWikiEnhancementPostgreSqlTests
+public sealed partial class MemoryWikiEnhancementPostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task CommittedEditWakesTheConsumerButDoesNotBypassAnOlderBackoff()
@@ -160,14 +160,74 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             Assert.Equal(0, source.GetProperty("remainingContextRequests").GetInt32());
             var body = Assert.Single(source.GetProperty("existingPages").EnumerateArray(), page => page.GetProperty("id").GetGuid() == old.Id);
             Assert.Equal(old.Markdown, body.GetProperty("markdown").GetString());
-            return Task.FromResult(Decision(source, [new(CuratorPageAction.Upsert, old.Path, old.Title,
-                old.Markdown + "\nThe additional preference is recorded without erasing the restriction.", old.Id, old.UpdatedAt)]));
+            return Task.FromResult(Decision(source, [New(old.Path, old.Title,
+                "The additional preference is recorded without erasing the restriction.")], append: true));
         });
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
         Assert.Equal(2, calls);
         var updated = (await f.Wiki.GetAsync(f.Owner, f.Agent, old.Path, f.Token))!;
         Assert.Equal(old.Id, updated.Id);
         Assert.Contains(old.Markdown, updated.Markdown);
+    }
+
+    [PostgreSqlFact]
+    public async Task FiveOrderedRememberAppendsToTwoPagesPreserveBothSnapshotsAndCompleteTheBatchAtomically()
+    {
+        await using var f = await Fixture.Create();
+        var alpha = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/alpha", "Alpha 中文",
+            "Keep the 640-token limit and the independent deployment guard. 😀", f.Token);
+        var beta = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/beta", "Beta",
+            "The 0.25 s interval and 262144-token context remain qualified.", f.Token);
+        var privatePage = await f.Wiki.UpsertAsync(f.Owner, f.OtherAgent, alpha.Path, "Private",
+            "Other-agent knowledge must remain untouched.", f.Token);
+        for (var index = 0; index < 5; index++)
+            await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember, $"Supported new fact {index}.", f.Token);
+        var paths = new[] { alpha.Path, beta.Path, alpha.Path, beta.Path, alpha.Path };
+        string[] additions = [];
+        var calls = 0;
+        var worker = f.Worker(async (_, source) =>
+        {
+            calls++;
+            Assert.Equal(0, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).Completed);
+            Assert.Equal(alpha, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, alpha.Id, f.Token));
+            Assert.Equal(beta, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, beta.Id, f.Token));
+            var requests = source.GetProperty("editRequests").EnumerateArray().ToArray();
+            Assert.Equal(5, requests.Length);
+            Assert.Equal(2, source.GetProperty("existingPages").GetArrayLength());
+            Assert.DoesNotContain(source.GetProperty("existingPages").EnumerateArray(), page => page.GetProperty("id").GetGuid() == privatePage.Id);
+            additions = requests.Select(request => request.GetProperty("content").GetString()!).ToArray();
+            return new
+            {
+                operations = additions.Select((addition, index) => new
+                { action = "append", path = paths[index], markdown = addition }).ToArray(),
+                suppressMemoryIds = Array.Empty<string>(),
+                loadPageIds = Array.Empty<string>(),
+                outcomes = requests.Select((request, index) => new
+                {
+                    requestId = request.GetProperty("id").GetString(),
+                    status = "applied",
+                    reason = "The supported addition was retained beside the exact prior knowledge.",
+                    pagePaths = new[] { paths[index] }
+                }).ToArray()
+            };
+        });
+        Assert.Equal(5, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(1, calls);
+        var storedAlpha = (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, alpha.Id, f.Token))!;
+        var storedBeta = (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, beta.Id, f.Token))!;
+        Assert.Equal(alpha.Markdown + "\n\n" + string.Join("\n\n", additions.Where((_, index) => index % 2 == 0)), storedAlpha.Markdown);
+        Assert.Equal(beta.Markdown + "\n\n" + string.Join("\n\n", additions.Where((_, index) => index % 2 != 0)), storedBeta.Markdown);
+        Assert.Equal(alpha.Title, storedAlpha.Title);
+        Assert.Equal(beta.Title, storedBeta.Title);
+        Assert.Equal(alpha.CreatedAt, storedAlpha.CreatedAt);
+        Assert.Equal(beta.CreatedAt, storedBeta.CreatedAt);
+        Assert.Equal(privatePage, await f.Wiki.GetByIdAsync(f.Owner, f.OtherAgent, privatePage.Id, f.Token));
+        var queue = await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token);
+        Assert.Equal(5, queue.Completed);
+        Assert.Equal(5, queue.Applied);
+        Assert.Equal(0, queue.Failed);
+        Assert.Equal(0, queue.Delayed);
+        Assert.Equal(2, (await f.Wiki.DirectoryAsync(f.Owner, f.Agent, null, null, 100, f.Token)).Pages.Count);
     }
 
     [PostgreSqlFact]
@@ -203,6 +263,45 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
         Assert.Equal(0, status.Completed);
         Assert.Equal(1, status.Delayed);
         Assert.Equal(0L, await f.Value("SELECT count(*) FROM agent_memory_wiki_pages WHERE agent_id=@agent"));
+    }
+
+    [PostgreSqlFact]
+    public async Task AProviderIgnoringTheAdmittedIdentityEnumCannotPublishAWrongRequestOutcome()
+    {
+        await using var f = await Fixture.Create();
+        var admitted = await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember,
+            "A durable database preference remains pending until this request is accounted for.", f.Token);
+        var wrongId = Guid.NewGuid();
+        Assert.NotEqual(admitted.Id, wrongId);
+        var calls = 0;
+        var worker = f.Worker(async (messages, source) =>
+        {
+            calls++;
+            Assert.Null(await f.Wiki.GetAsync(f.Owner, f.Agent, "systems/database", f.Token));
+            Assert.Equal(0, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).Completed);
+            Assert.Equal(admitted.Id, Assert.Single(source.GetProperty("editRequests").EnumerateArray()).GetProperty("id").GetGuid());
+            if (calls == 2)
+            {
+                using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);
+                Assert.False(feedback.RootElement.GetProperty("applied").GetBoolean());
+                Assert.Contains("wiki_request_coverage", feedback.RootElement.GetProperty("error").GetString());
+            }
+            return new
+            {
+                operations = new[] { new { action = "create", path = "systems/database", title = "Database", markdown = "A valid page proposal with an unaccounted request must not publish." } },
+                suppressMemoryIds = Array.Empty<string>(),
+                loadPageIds = Array.Empty<string>(),
+                outcomes = new[] { new { requestId = wrongId.ToString("D"), status = "applied", reason = "The provider ignored its identity constraint.", pagePaths = new[] { "systems/database" } } }
+            };
+        });
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(2, calls);
+        Assert.Null(await f.Wiki.GetAsync(f.Owner, f.Agent, "systems/database", f.Token));
+        var status = await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token);
+        Assert.Equal(0, status.Completed);
+        Assert.Equal(1, status.Delayed);
+        Assert.Contains("wiki_request_coverage", Assert.IsType<string>(await f.Value("SELECT last_error FROM memory_write_candidates WHERE id=@id", ("id", admitted.Id))));
+        Assert.IsType<DBNull>(await f.Value("SELECT curation_outcome FROM memory_write_candidates WHERE id=@id", ("id", admitted.Id)));
     }
 
     [PostgreSqlFact]
@@ -315,7 +414,7 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task AStableMiscopiedPageIdentityIsRepairedInTheSameCurationAttempt()
+    public async Task CanonicalPathAppendPreservesTheSuppliedPageWithoutAnIdentityCorrection()
     {
         await using var f = await Fixture.Create();
         var original = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/database", "Database",
@@ -327,23 +426,73 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
         {
             calls++;
             Assert.Equal(original, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token));
-            if (calls == 2)
+            Assert.Equal(2, messages.GetArrayLength());
+            Assert.Contains(source.GetProperty("existingPages").EnumerateArray(),
+                page => page.GetProperty("path").GetString() == original.Path);
+            return Decision(source, [New(original.Path, original.Title,
+                "Tests now pass; production authorization remains pending.")], append: true);
+        });
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(1, calls);
+        Assert.Equal(0, await f.Value("SELECT attempts FROM memory_write_candidates WHERE owner_user_id=@owner AND agent_id=@agent"));
+        Assert.Equal(1, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).Applied);
+        var stored = (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token))!;
+        Assert.Equal(original.Id, stored.Id);
+        Assert.Equal(original.CreatedAt, stored.CreatedAt);
+        Assert.Equal(original.Markdown + "\n\nTests now pass; production authorization remains pending.", stored.Markdown);
+    }
+
+    [PostgreSqlFact]
+    public async Task RememberReplacementRejectionPublishesOnlyTheCorrectedAppendAndItsSiblingCreateAtomically()
+    {
+        await using var f = await Fixture.Create();
+        const string originalBody = "# Runtime\n\nNever deploy without human approval. Preserve the independent rollback oracle.\nThe ticker is 0.25 s, the context is 262144 tokens and the tool budget is 640 tokens. 中文 café 😀";
+        const string addition = "A supported new preference is to use UTC for reports.";
+        var original = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/runtime", "Runtime 中文 😀", originalBody, f.Token);
+        await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember,
+            "Use UTC for reports and retain the independent deployment guard.", f.Token);
+        var calls = 0;
+        var worker = f.Worker(async (messages, source) =>
+        {
+            calls++;
+            Assert.Equal(original, await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token));
+            Assert.Null(await f.Wiki.GetAsync(f.Owner, f.Agent, "facts/reporting", f.Token));
+            Assert.Equal(0, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).Completed);
+            var proposed = JsonSerializer.SerializeToElement(Decision(source,
+                [New("facts/reporting", "Reporting", "Reports use UTC."),
+                    New(original.Path, "A lossy rewritten title", "The newest preference is UTC; unrelated engineering restrictions are omitted.")]));
+            if (calls == 1) return proposed;
+            Assert.Equal(2, calls);
+            Assert.Equal(4, messages.GetArrayLength());
+            using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);
+            Assert.Equal("harness_curator_validation", feedback.RootElement.GetProperty("origin").GetString());
+            Assert.False(feedback.RootElement.GetProperty("applied").GetBoolean());
+            Assert.Contains("wiki_remember_preservation", feedback.RootElement.GetProperty("error").GetString());
+            return new
             {
-                Assert.Equal(4, messages.GetArrayLength());
-                using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);
-                Assert.False(feedback.RootElement.GetProperty("applied").GetBoolean());
-                Assert.Contains("wiki_page_identity", feedback.RootElement.GetProperty("error").GetString());
-                Assert.Contains(original.Id.ToString("D"), feedback.RootElement.GetProperty("error").GetString());
-            }
-            return Decision(source, [new(CuratorPageAction.Upsert, original.Path, original.Title,
-                original.Markdown + " Tests now pass; production authorization remains pending.",
-                calls == 1 ? Guid.NewGuid() : original.Id, original.UpdatedAt)]);
+                operations = new object[]
+                {
+                    new { action = "create", path = "facts/reporting", title = "Reporting", markdown = "Reports use UTC." },
+                    new { action = "append", path = original.Path, markdown = addition }
+                },
+                suppressMemoryIds = proposed.GetProperty("suppressMemoryIds"),
+                outcomes = proposed.GetProperty("outcomes"),
+                loadPageIds = proposed.GetProperty("loadPageIds")
+            };
         });
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
         Assert.Equal(2, calls);
+        var stored = (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token))!;
+        Assert.Equal(original.Id, stored.Id);
+        Assert.Equal(original.Title, stored.Title);
+        Assert.Equal(original.CreatedAt, stored.CreatedAt);
+        Assert.Equal(originalBody + "\n\n" + addition, stored.Markdown);
+        Assert.Equal("Reports use UTC.", (await f.Wiki.GetAsync(f.Owner, f.Agent, "facts/reporting", f.Token))!.Markdown);
+        var queue = await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token);
+        Assert.Equal(1, queue.Applied);
+        Assert.Equal(1, queue.Completed);
+        Assert.Equal(0, queue.Failed);
         Assert.Equal(0, await f.Value("SELECT attempts FROM memory_write_candidates WHERE owner_user_id=@owner AND agent_id=@agent"));
-        Assert.Equal(1, (await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token)).Applied);
-        Assert.Contains("authorization remains pending", (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token))!.Markdown);
     }
 
     [PostgreSqlFact]
@@ -388,8 +537,8 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             Assert.Equal(0, source.GetProperty("remainingRepairs").GetInt32());
             Assert.Equal(0, source.GetProperty("remainingContextRequests").GetInt32());
             Assert.Contains(source.GetProperty("existingPages").EnumerateArray(), page => page.GetProperty("id").GetGuid() == existing.Id);
-            return Decision(source, [new(CuratorPageAction.Upsert, existing.Path, existing.Title,
-                existing.Markdown + " The durable preference is now recorded.", existing.Id, existing.UpdatedAt)]);
+            return Decision(source, [New(existing.Path, existing.Title,
+                "The durable preference is now recorded.")], append: true);
         });
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
         Assert.Equal(3, calls);
@@ -531,13 +680,51 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             Assert.Contains(source.GetProperty("existingPages").EnumerateArray(), page => page.GetProperty("id").GetGuid() == original.Id);
             await f.Wiki.UpsertAsync(f.Owner, f.Agent, original.Path, original.Title,
                 "Human correction: the location is now different.", f.Token);
-            return Decision(source, [new(CuratorPageAction.Upsert, original.Path, original.Title,
-                original.Markdown + " This stale proposal must remain unapplied.", original.Id, original.UpdatedAt)]);
+            return Decision(source, [New(original.Path, original.Title,
+                "This stale proposal must remain unapplied.")], append: true);
         });
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
         Assert.Equal(1, calls);
         Assert.Equal("Human correction: the location is now different.",
             (await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token))!.Markdown);
+        var queue = await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token);
+        Assert.Equal(0, queue.Completed);
+        Assert.Equal(1, queue.Delayed);
+        Assert.Equal("edit_conflict", await f.Value("SELECT last_error FROM memory_write_candidates WHERE owner_user_id=@owner AND agent_id=@agent"));
+    }
+
+    [PostgreSqlFact]
+    public async Task RecreatedPageAtTheSamePathAndTimestampCannotReceiveAnAppendFromTheOldIdentity()
+    {
+        await using var f = await Fixture.Create();
+        var original = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/current", "Current",
+            "The observed original restriction.", f.Token);
+        await f.Queue.EnqueueAsync(f.Owner, f.Agent, MemoryEditAction.Remember,
+            "Remember a supported addition to the current system.", f.Token);
+        Guid replacementId = default;
+        var calls = 0;
+        var worker = f.Worker(async (_, source) =>
+        {
+            calls++;
+            Assert.Equal(original.Id, Assert.Single(source.GetProperty("existingPages").EnumerateArray()).GetProperty("id").GetGuid());
+            await f.Sql("DELETE FROM agent_memory_wiki_pages WHERE owner_user_id=@owner AND agent_id=@agent AND id=@id", ("id", original.Id));
+            var replacement = await f.Wiki.UpsertAsync(f.Owner, f.Agent, original.Path, original.Title,
+                "An independently recreated page must remain unchanged.", f.Token);
+            replacementId = replacement.Id;
+            Assert.NotEqual(original.Id, replacementId);
+            // Equal timestamps make identity, independently of version time,
+            // the proof that this is a different authoritative page.
+            await f.Sql("UPDATE agent_memory_wiki_pages SET created_at=@created,updated_at=@updated WHERE owner_user_id=@owner AND agent_id=@agent AND id=@id",
+                ("created", original.CreatedAt), ("updated", original.UpdatedAt), ("id", replacementId));
+            return Decision(source, [New(original.Path, original.Title, "A stale append must not be published.")], append: true);
+        });
+        Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
+        Assert.Equal(1, calls);
+        var current = (await f.Wiki.GetAsync(f.Owner, f.Agent, original.Path, f.Token))!;
+        Assert.Equal(replacementId, current.Id);
+        Assert.Equal(original.UpdatedAt, current.UpdatedAt);
+        Assert.Equal("An independently recreated page must remain unchanged.", current.Markdown);
+        Assert.Null(await f.Wiki.GetByIdAsync(f.Owner, f.Agent, original.Id, f.Token));
         var queue = await f.Queue.GetQueueStatusAsync(f.Owner, f.Agent, f.Token);
         Assert.Equal(0, queue.Completed);
         Assert.Equal(1, queue.Delayed);
@@ -737,19 +924,21 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
 
     private static MemoryEditQueue.CuratorPageOperation New(string path, string title, string body) =>
         new(CuratorPageAction.Upsert, path, title, body, null, null);
-    private static object Decision(JsonElement source, IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations) => new
+    private static object Decision(JsonElement source, IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations, bool append = false) => new
     {
-        operations = operations.Select(op => op.Action == CuratorPageAction.Upsert
+        operations = operations.Select(op => append
+            ? (object)new { action = "append", path = op.Path, markdown = op.Markdown }
+            : op.Action == CuratorPageAction.Upsert
             ? (object)new
             {
-                action = "upsert",
+                action = source.GetProperty("editRequests").EnumerateArray().All(request => request.GetProperty("action").GetString() == "remember")
+                    && !source.GetProperty("existingPages").EnumerateArray().Any(page => page.GetProperty("path").GetString() == op.Path)
+                    ? "create" : "upsert",
                 path = op.Path,
                 title = op.Title,
-                markdown = op.Markdown,
-                existingPageId = op.ExistingPageId?.ToString("D"),
-                existingUpdatedAt = op.ExistingUpdatedAt is { } at ? MemoryCuratorWorker.CanonicalTimestamp(at) : null
+                markdown = op.Markdown
             }
-            : new { action = "delete", path = op.Path, existingPageId = op.ExistingPageId?.ToString("D"), existingUpdatedAt = MemoryCuratorWorker.CanonicalTimestamp(op.ExistingUpdatedAt!.Value) }).ToArray(),
+            : new { action = "delete", path = op.Path }).ToArray(),
         suppressMemoryIds = Array.Empty<string>(),
         loadPageIds = Array.Empty<string>(),
         outcomes = source.GetProperty("editRequests").EnumerateArray().Select((request, index) => new
@@ -808,8 +997,12 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
             var messages = body.RootElement.GetProperty("messages");
             Assert.False(body.RootElement.TryGetProperty("tools", out _));
-            Assert.Equal(MemoryCompletionSchemas.Curator.Name, body.RootElement.GetProperty("response_format").GetProperty("json_schema").GetProperty("name").GetString());
             using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
+            var additionsOnly = source.RootElement.GetProperty("editRequests").EnumerateArray().All(edit => edit.GetProperty("action").GetString() == "remember");
+            Assert.Equal(additionsOnly ? "additions_only" : "revision", source.RootElement.GetProperty("editMode").GetString());
+            Assert.Equal((additionsOnly ? MemoryCompletionSchemas.AdditiveCurator : MemoryCompletionSchemas.Curator).Name,
+                body.RootElement.GetProperty("response_format").GetProperty("json_schema").GetProperty("name").GetString());
+            MemoryCuratorWorkerTests.AssertScopedOutcomeIdentities(body.RootElement, source.RootElement);
             var content = JsonSerializer.Serialize(await response(messages, source.RootElement));
             return new(HttpStatusCode.OK)
             {

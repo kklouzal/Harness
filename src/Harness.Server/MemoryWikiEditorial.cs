@@ -159,35 +159,6 @@ internal static class MemoryWikiEditorial
                 + "No operations were applied.", true)]);
     }
 
-    // Model claims about the supplied immutable view are correctable mistakes,
-    // not database races. Check them before publication; the store still rechecks
-    // the actual current records and source proofs under its original locks.
-    internal static void ValidatePageReferences(IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations,
-        IReadOnlyList<MemoryEditQueue.ContextPage> supplied)
-    {
-        var known = supplied.ToDictionary(page => page.Path, StringComparer.Ordinal);
-        foreach (var operation in operations)
-        {
-            known.TryGetValue(operation.Path, out var page);
-            if (operation.ExistingPageId is null && operation.ExistingUpdatedAt is null)
-            {
-                if (operation.Action != CuratorPageAction.Upsert)
-                    throw new WikiEditorialException([new("wiki_page_identity", operation.Path,
-                        "Deletion requires the exact identity and timestamp of a supplied complete existing page.", true)]);
-                if (page is not null)
-                    throw new WikiEditorialException([new("wiki_page_identity", operation.Path,
-                        $"This supplied page already exists. Copy id {page.Id:D} and updatedAt {MemoryCuratorWorker.CanonicalTimestamp(page.UpdatedAt)}; do not create a second identity.", true)]);
-                continue;
-            }
-            if (page is null)
-                throw new WikiEditorialException([new("wiki_page_context", operation.Path,
-                    "The complete existing page is not in existingPages. Load its scoped body using loadPageIds before replacing or deleting it; directory metadata does not authorize an edit.", true)]);
-            if (operation.ExistingPageId != page.Id || operation.ExistingUpdatedAt != page.UpdatedAt)
-                throw new WikiEditorialException([new("wiki_page_identity", operation.Path,
-                    $"Copy the supplied id {page.Id:D} and updatedAt {MemoryCuratorWorker.CanonicalTimestamp(page.UpdatedAt)} exactly. No operations were applied.", true)]);
-        }
-    }
-
     // Every curated page writer participates in this short lock. Source/lease
     // locks are acquired first by callers; no network/model work holds the lock.
     internal static async Task AcquireAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,

@@ -2,8 +2,28 @@ using System.Text.Json;
 
 internal static class MemoryCompletionSchemas
 {
-    internal static readonly HarnessJsonSchema Curator = new(
-        "memory_curator_decision",
+    internal static readonly HarnessJsonSchema Curator = BuildCurator(allowReplacement: true);
+    internal static readonly HarnessJsonSchema AdditiveCurator = BuildCurator(allowReplacement: false);
+
+    internal static HarnessJsonSchema CuratorForRequests(bool allowReplacement, IReadOnlyList<Guid>? requestIds)
+    {
+        var baseline = allowReplacement ? Curator : AdditiveCurator;
+        if (requestIds is null) return baseline;
+        if (requestIds.Count is < 1 or > MemoryCuratorWorker.BatchSize)
+            throw new ArgumentOutOfRangeException(nameof(requestIds));
+        // The model selects an admitted identity; it never has to regenerate a
+        // UUID. Both counting and generation receive this same owned schema.
+        var schema = System.Text.Json.Nodes.JsonNode.Parse(baseline.Schema.GetRawText())!;
+        schema["properties"]!["outcomes"]!["items"]!["properties"]!["requestId"] = JsonSerializer.SerializeToNode(new
+        {
+            type = "string",
+            @enum = requestIds.Select(id => id.ToString("D")).ToArray()
+        });
+        return new HarnessJsonSchema(baseline.Name, JsonSerializer.SerializeToElement(schema));
+    }
+
+    private static HarnessJsonSchema BuildCurator(bool allowReplacement) => new(
+        allowReplacement ? "memory_curator_decision" : "memory_curator_additions",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -16,46 +36,9 @@ internal static class MemoryCompletionSchemas
                     maxItems = MemoryCuratorWorker.MaxOperations,
                     items = new
                     {
-                        // Both branches require different action constants, so they
+                        // Branches require different action constants, so they
                         // are disjoint: anyOf accepts exactly the same operations.
-                        anyOf = new object[]
-                        {
-                            new
-                            {
-                                type = "object",
-                                additionalProperties = false,
-                                properties = new
-                                {
-                                    action = new { @const = "upsert" },
-                                    path = new { type = "string" },
-                                    title = new { type = "string" },
-                                    markdown = new { type = "string" },
-                                    existingPageId = new { type = new[] { "string", "null" } },
-                                    existingUpdatedAt = new { type = new[] { "string", "null" } }
-                                },
-                                required = new[]
-                                {
-                                    "action", "path", "title", "markdown",
-                                    "existingPageId", "existingUpdatedAt"
-                                }
-                            },
-                            new
-                            {
-                                type = "object",
-                                additionalProperties = false,
-                                properties = new
-                                {
-                                    action = new { @const = "delete" },
-                                    path = new { type = "string" },
-                                    existingPageId = new { type = "string" },
-                                    existingUpdatedAt = new { type = "string" }
-                                },
-                                required = new[]
-                                {
-                                    "action", "path", "existingPageId", "existingUpdatedAt"
-                                }
-                            }
-                        }
+                        anyOf = CuratorOperations(allowReplacement)
                     }
                 },
                 outcomes = new
@@ -86,6 +69,47 @@ internal static class MemoryCompletionSchemas
             },
             required = new[] { "operations", "suppressMemoryIds", "outcomes", "loadPageIds" }
         }));
+
+    private static object[] CuratorOperations(bool allowReplacement)
+    {
+        object full = new
+        {
+            type = "object",
+            additionalProperties = false,
+            properties = new
+            {
+                action = new { @const = allowReplacement ? "upsert" : "create" },
+                path = new { type = "string" },
+                title = new { type = "string" },
+                markdown = new { type = "string" }
+            },
+            required = new[] { "action", "path", "title", "markdown" }
+        };
+        object append = new
+        {
+            type = "object",
+            additionalProperties = false,
+            properties = new
+            {
+                action = new { @const = "append" },
+                path = new { type = "string" },
+                markdown = new { type = "string" }
+            },
+            required = new[] { "action", "path", "markdown" }
+        };
+        if (!allowReplacement) return [full, append];
+        return [full, append, new
+        {
+            type = "object",
+            additionalProperties = false,
+            properties = new
+            {
+                action = new { @const = "delete" },
+                path = new { type = "string" }
+            },
+            required = new[] { "action", "path" }
+        }];
+    }
 
     internal static readonly HarnessJsonSchema Dream = new(
         "memory_dream_decision",

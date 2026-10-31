@@ -133,14 +133,14 @@ public sealed class ModelFacingContractTests
     {
         var prompt = MemoryCuratorWorker.SystemPrompt;
         Assert.DoesNotContain("Never change a path absent from existingPages", prompt);
-        Assert.Contains("Copy exact identity/timestamp from an existingPages body", prompt);
-        Assert.Contains("both identity fields are null only when creating a genuinely new topic", prompt);
+        Assert.Contains("Core binds that path to its supplied identity and version", prompt);
+        Assert.Contains("A path absent from existingPages is a provisional new page", prompt);
         Assert.Contains("preserving unaffected valid knowledge", prompt);
-        var decision = MemoryCuratorWorker.ParseDecision("{\"operations\":[{\"action\":\"upsert\",\"path\":\"new/topic\",\"title\":\"Topic\",\"markdown\":\"Verified knowledge.\",\"existingPageId\":null,\"existingUpdatedAt\":null}],\"suppressMemoryIds\":[]}");
+        var decision = MemoryCuratorWorker.ParseDecision("{\"operations\":[{\"action\":\"upsert\",\"path\":\"new/topic\",\"title\":\"Topic\",\"markdown\":\"Verified knowledge.\"}],\"suppressMemoryIds\":[]}");
         var operation = Assert.Single(decision.Operations);
         Assert.Equal(CuratorPageAction.Upsert, operation.Action);
         Assert.Null(operation.ExistingPageId);
-        Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision("{\"operations\":[{\"action\":\"delete\",\"path\":\"new/topic\",\"existingPageId\":null,\"existingUpdatedAt\":null}],\"suppressMemoryIds\":[]}"));
+        Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ParseDecision("{\"operations\":[{\"action\":\"delete\",\"path\":\"new/topic\"}],\"suppressMemoryIds\":[]}"));
     }
 
     [Fact]

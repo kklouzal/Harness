@@ -148,53 +148,6 @@ public sealed class MemoryWikiEditorialTests
     }
 
     [Theory]
-    [InlineData("wrong_id")]
-    [InlineData("wrong_timestamp")]
-    [InlineData("existing_as_new")]
-    [InlineData("missing_body")]
-    [InlineData("delete_missing_body")]
-    public void ImmutableContextMistakesReceivePreciseFeedbackBeforeTheCommitAttempt(string mistake)
-    {
-        var page = Page("systems/database", "Original restriction remains in force.");
-        var operation = new MemoryEditQueue.CuratorPageOperation(CuratorPageAction.Upsert, page.Path,
-            page.Title, page.Markdown, page.Id, page.UpdatedAt);
-        var supplied = new[] { new MemoryEditQueue.ContextPage(page.Path, page.Id, page.UpdatedAt) };
-        operation = mistake switch
-        {
-            "wrong_id" => operation with { ExistingPageId = Guid.NewGuid() },
-            "wrong_timestamp" => operation with { ExistingUpdatedAt = page.UpdatedAt.AddSeconds(-1) },
-            "existing_as_new" => operation with { ExistingPageId = null, ExistingUpdatedAt = null },
-            "delete_missing_body" => operation with { Action = CuratorPageAction.Delete, Title = null, Markdown = null },
-            _ => operation
-        };
-        if (mistake is "missing_body" or "delete_missing_body") supplied = [];
-        var error = Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.ValidatePageReferences([operation], supplied));
-        Assert.Contains(mistake.Contains("missing_body", StringComparison.Ordinal) ? "wiki_page_context" : "wiki_page_identity", error.Message);
-        Assert.Contains(page.Path, error.Message);
-        if (supplied.Length > 0)
-        {
-            Assert.Contains(page.Id.ToString("D"), error.Message);
-            Assert.Contains(MemoryCuratorWorker.CanonicalTimestamp(page.UpdatedAt), error.Message);
-        }
-        Assert.DoesNotContain(page.Markdown, error.Message);
-    }
-
-    [Fact]
-    public void ValidCompletePageMutationsAndGenuinelyNewPagesRetainTheirContract()
-    {
-        var page = Page("systems/database", "Complete known input.");
-        var proof = new[] { new MemoryEditQueue.ContextPage(page.Path, page.Id, page.UpdatedAt) };
-        MemoryWikiEditorial.ValidatePageReferences([
-            new(CuratorPageAction.Upsert, page.Path, page.Title, page.Markdown, page.Id, page.UpdatedAt),
-            new(CuratorPageAction.Upsert, "systems/host", "Host", "New supported input.", null, null)], proof);
-        MemoryWikiEditorial.ValidatePageReferences([
-            new(CuratorPageAction.Delete, page.Path, null, null, page.Id, page.UpdatedAt)], proof);
-        MemoryWikiEditorial.ValidatePageReferences([], proof);
-        Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.ValidatePageReferences([
-            new(CuratorPageAction.Delete, "unknown", null, null, null, null)], []));
-    }
-
-    [Theory]
     [InlineData("<wiki:systems/database>")]
     [InlineData("<WIKI:systems/database>")]
     [InlineData("[Database](wiki:systems/database) <wiki:systems/database>")]

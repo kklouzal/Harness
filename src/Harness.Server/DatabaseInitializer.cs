@@ -4033,11 +4033,22 @@ internal sealed class DatabaseInitializer(
             END IF;
         END
         $migration$;
-        -- A chunk whose decision stayed invalid is halved for the rest of its stage.
+        -- A chunk whose decision stayed invalid is halved for bounded retries.
         ALTER TABLE memory_dream_pages ADD COLUMN IF NOT EXISTS stage_chunk_limit integer;
         DO $$ BEGIN
             ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_stage_chunk_limit_check
                 CHECK (stage_chunk_limit IS NULL OR stage_chunk_limit > 0);
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        -- A rejected range is tagged by stage so rolling back to an older image
+        -- may leave metadata behind without constraining its stage/cursor writes.
+        -- New code ignores stale tags and clears them on its next progress write.
+        ALTER TABLE memory_dream_pages ADD COLUMN IF NOT EXISTS stage_retry_stage smallint;
+        ALTER TABLE memory_dream_pages ADD COLUMN IF NOT EXISTS stage_retry_until_item integer;
+        DO $$ BEGIN
+            ALTER TABLE memory_dream_pages ADD CONSTRAINT memory_dream_pages_stage_retry_check
+                CHECK ((stage_retry_stage IS NULL) = (stage_retry_until_item IS NULL)
+                    AND (stage_retry_stage IS NULL
+                        OR (stage_retry_stage BETWEEN 1 AND 3 AND stage_retry_until_item > 0)));
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         CREATE INDEX IF NOT EXISTS memory_dream_pages_due_idx
             ON memory_dream_pages (available_at, created_at, id)

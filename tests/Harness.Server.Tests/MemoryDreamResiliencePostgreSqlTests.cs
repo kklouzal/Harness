@@ -43,9 +43,10 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             for (var unit = 0; unit < 30 && await DreamRunStatusAsync(source.Owner) != "succeeded"; unit++)
                 await coordinator.ProcessOneAsync(TestContext.Current.CancellationToken);
 
-            // Halve on failure, double after a valid decision, and give up only on the one message.
-            Assert.Equal([4, 2, 1, 2, 1, 1, 1], firstCallSizes);
-            Assert.Equal(11, calls);
+            // A valid subchunk cannot regrow into the same rejected range. Retiring
+            // its isolated poison clears that range, so later valid input can grow.
+            Assert.Equal([4, 2, 1, 1, 1, 1], firstCallSizes);
+            Assert.Equal(9, calls);
             var completed = await DreamPageStateAsync(source.Owner);
             Assert.Equal((2, 0, (int?)null), (completed.Stage, completed.Cursor, completed.ChunkLimit));
             Assert.Equal(

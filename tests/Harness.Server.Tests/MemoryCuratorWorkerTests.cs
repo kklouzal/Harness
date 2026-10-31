@@ -11,9 +11,11 @@ public sealed class MemoryCuratorWorkerTests
     private const string Timestamp = "2026-08-21T13:57:00.0000000Z";
 
     [Theory]
-    [InlineData(ProviderTypes.LlamaCpp)]
-    [InlineData(ProviderTypes.Vllm)]
-    public async Task Completion_UsesConfiguredProviderAdapterAndPreservesCuratorRequest(string providerType)
+    [InlineData(ProviderTypes.LlamaCpp, true)]
+    [InlineData(ProviderTypes.LlamaCpp, false)]
+    [InlineData(ProviderTypes.Vllm, true)]
+    [InlineData(ProviderTypes.Vllm, false)]
+    public async Task Completion_UsesConfiguredProviderAdapterAndPreservesCuratorRequest(string providerType, bool allowReplacement)
     {
         HttpRequestMessage? observedRequest = null;
         string? observedBody = null;
@@ -66,7 +68,7 @@ public sealed class MemoryCuratorWorkerTests
                 ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
 
         var content = await MemoryCuratorWorker.CompleteAsync(
-            catalog, provider, "{\"editRequests\":[]}", CancellationToken.None);
+            catalog, provider, "{\"editRequests\":[]}", CancellationToken.None, allowReplacement: allowReplacement);
 
         Assert.Equal("{\"operations\":[],\"suppressMemoryIds\":[]}", content);
         Assert.Equal("/prefix/v1/chat/completions", observedRequest!.RequestUri!.AbsolutePath);
@@ -79,29 +81,95 @@ public sealed class MemoryCuratorWorkerTests
         Assert.False(payload.RootElement.TryGetProperty("tools", out _));
         var responseFormat = payload.RootElement.GetProperty("response_format");
         Assert.Equal("json_schema", responseFormat.GetProperty("type").GetString());
-        Assert.Equal(MemoryCompletionSchemas.Curator.Name,
+        Assert.Equal((allowReplacement ? MemoryCompletionSchemas.Curator : MemoryCompletionSchemas.AdditiveCurator).Name,
             responseFormat.GetProperty("json_schema").GetProperty("name").GetString());
         Assert.True(responseFormat.GetProperty("json_schema").GetProperty("strict").GetBoolean());
         var schema = responseFormat.GetProperty("json_schema").GetProperty("schema");
         Assert.Equal(JsonValueKind.Object, schema.ValueKind);
         var variants = schema.GetProperty("properties").GetProperty("operations")
             .GetProperty("items").GetProperty("anyOf");
-        Assert.Equal(2, variants.GetArrayLength());
+        Assert.Equal(allowReplacement ? 3 : 2, variants.GetArrayLength());
         // Required, distinct action constants make these branches disjoint:
         // the anyOf contract is exactly the former oneOf contract for every input.
-        Assert.Equal(new[] { "upsert", "delete" }, variants.EnumerateArray()
+        Assert.Equal(allowReplacement ? new[] { "upsert", "append", "delete" } : ["create", "append"], variants.EnumerateArray()
             .Select(branch => branch.GetProperty("properties").GetProperty("action").GetProperty("const").GetString()));
         Assert.All(variants.EnumerateArray(), branch => Assert.Contains("action",
             branch.GetProperty("required").EnumerateArray().Select(item => item.GetString())));
-        Assert.Equal(["string", "null"], variants[0].GetProperty("properties")
-            .GetProperty("existingPageId").GetProperty("type")
-            .EnumerateArray().Select(value => value.GetString()));
+        Assert.Equal(["action", "path", "title", "markdown"], variants[0]
+            .GetProperty("required").EnumerateArray().Select(value => value.GetString()));
+        Assert.Equal(["action", "path", "markdown"], variants[1]
+            .GetProperty("required").EnumerateArray().Select(value => value.GetString()));
+        if (allowReplacement)
+            Assert.Equal(["action", "path"], variants[2]
+                .GetProperty("required").EnumerateArray().Select(value => value.GetString()));
+        Assert.All(variants.EnumerateArray(), branch =>
+        {
+            Assert.False(branch.GetProperty("properties").TryGetProperty("existingPageId", out _));
+            Assert.False(branch.GetProperty("properties").TryGetProperty("existingUpdatedAt", out _));
+        });
         Assert.False(payload.RootElement.GetProperty("chat_template_kwargs")
             .GetProperty("enable_thinking").GetBoolean());
         var messages = payload.RootElement.GetProperty("messages");
         Assert.Equal(MemoryCuratorWorker.SystemPrompt, messages[0].GetProperty("content").GetString());
         Assert.Equal("{\"editRequests\":[]}", messages[1].GetProperty("content").GetString());
     }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ScopedOutcomeIdentitySchemasOwnOnlyTheirAdmittedRequestIds(bool allowReplacement)
+    {
+        var baseline = allowReplacement ? MemoryCompletionSchemas.Curator : MemoryCompletionSchemas.AdditiveCurator;
+        var original = baseline.Schema.GetRawText();
+        var otherBaseline = allowReplacement ? MemoryCompletionSchemas.AdditiveCurator : MemoryCompletionSchemas.Curator;
+        var otherOriginal = otherBaseline.Schema.GetRawText();
+        var firstIds = new[] { Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid() };
+        var secondIds = new[] { Guid.NewGuid() };
+        var first = MemoryCompletionSchemas.CuratorForRequests(allowReplacement, firstIds);
+        var second = MemoryCompletionSchemas.CuratorForRequests(allowReplacement, secondIds);
+        Assert.Equal(firstIds.Select(id => id.ToString("D")), OutcomeIdentity(first.Schema).GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
+        Assert.Equal(secondIds.Select(id => id.ToString("D")), OutcomeIdentity(second.Schema).GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
+        Assert.False(OutcomeIdentity(baseline.Schema).TryGetProperty("enum", out _));
+        Assert.Equal(original, baseline.Schema.GetRawText());
+        Assert.Equal(otherOriginal, otherBaseline.Schema.GetRawText());
+        Assert.Equal(original, MemoryCompletionSchemas.CuratorForRequests(allowReplacement, null).Schema.GetRawText());
+        Assert.Equal(baseline.Name, first.Name);
+        Assert.Equal(MemoryCuratorWorker.BatchSize, first.Schema.GetProperty("properties").GetProperty("outcomes").GetProperty("maxItems").GetInt32());
+        // An empty outcomes array is required for the existing load-only turn;
+        // the identity enum must not force a premature final disposition.
+        Assert.False(first.Schema.GetProperty("properties").GetProperty("outcomes").TryGetProperty("minItems", out _));
+        var loadOnly = MemoryCuratorWorker.ParseDecision(JsonSerializer.Serialize(new
+        {
+            operations = Array.Empty<object>(),
+            suppressMemoryIds = Array.Empty<string>(),
+            outcomes = Array.Empty<object>(),
+            loadPageIds = new[] { Guid.NewGuid().ToString("D") }
+        }), allowReplacement: allowReplacement);
+        Assert.Empty(loadOnly.Outcomes);
+        Assert.Single(loadOnly.LoadPageIds);
+    }
+
+    [Theory]
+    [InlineData(false, 0)]
+    [InlineData(false, 6)]
+    [InlineData(true, 0)]
+    [InlineData(true, 6)]
+    public void ScopedOutcomeIdentitySchemasRejectEmptyOrOversizedAdmission(bool allowReplacement, int count)
+    {
+        var ids = Enumerable.Range(0, count).Select(_ => Guid.NewGuid()).ToArray();
+        Assert.Throws<ArgumentOutOfRangeException>(() => MemoryCompletionSchemas.CuratorForRequests(allowReplacement, ids));
+    }
+
+    internal static void AssertScopedOutcomeIdentities(JsonElement requestBody, JsonElement source)
+    {
+        var expected = source.GetProperty("editRequests").EnumerateArray().Select(request => request.GetProperty("id").GetString()).Order(StringComparer.Ordinal);
+        var actual = OutcomeIdentity(requestBody.GetProperty("response_format").GetProperty("json_schema").GetProperty("schema"))
+            .GetProperty("enum").EnumerateArray().Select(id => id.GetString()).Order(StringComparer.Ordinal);
+        Assert.Equal(expected, actual);
+    }
+
+    private static JsonElement OutcomeIdentity(JsonElement schema) =>
+        schema.GetProperty("properties").GetProperty("outcomes").GetProperty("items").GetProperty("properties").GetProperty("requestId");
 
     [Fact]
     public void CompletionContractEnforcesTerminalContentAndByteBounds()
@@ -131,44 +199,70 @@ public sealed class MemoryCuratorWorkerTests
     }
 
     [Fact]
-    public void Operations_RequireExactShapeIdentityContractAndUniqueNormalizedPaths()
+    public void OperationsBindCanonicalPathsToOnlyTheSuppliedImmutablePageSnapshot()
     {
-        var existing = Parse(Operation("notes/page", $"\"{Id}\"", $"\"{Timestamp}\""));
-        Assert.Equal(Guid.Parse(Id), Assert.Single(existing.Operations).ExistingPageId);
-        Assert.True(Parse(Operation("new/page", "null", "null")).Operations.Single().ExistingPageId is null);
-        var deleted = Parse(DeleteOperation("notes/page", Id, Timestamp));
-        Assert.Equal(CuratorPageAction.Delete, Assert.Single(deleted.Operations).Action);
-        AssertInvalid(DeleteOperation("notes/page", "null", "null"));
+        var version = DateTime.Parse(Timestamp, null, System.Globalization.DateTimeStyles.RoundtripKind);
+        var supplied = MemoryCuratorWorker.SelectContextPages(
+            [new MemoryWikiStore.WikiPage(Guid.Parse(Id), "notes/page", "Title", "Original body.", version, version)]).ToArray();
+        var existing = MemoryCuratorWorker.ParseDecision(Operation("  Notes/Page  "), supplied);
+        var updated = Assert.Single(existing.Operations);
+        Assert.Equal(Guid.Parse(Id), updated.ExistingPageId);
+        Assert.Equal(version, updated.ExistingUpdatedAt);
+        Assert.Equal("notes/page", updated.Path);
 
+        var deleted = Assert.Single(MemoryCuratorWorker.ParseDecision(DeleteOperation("notes/page"), supplied).Operations);
+        Assert.Equal(CuratorPageAction.Delete, deleted.Action);
+        Assert.Equal(updated.ExistingPageId, deleted.ExistingPageId);
+        Assert.Equal(updated.ExistingUpdatedAt, deleted.ExistingUpdatedAt);
+
+        var created = Assert.Single(MemoryCuratorWorker.ParseDecision(Operation("new/page"), supplied).Operations);
+        Assert.Null(created.ExistingPageId);
+        Assert.Null(created.ExistingUpdatedAt);
+        Assert.Null(Assert.Single(Parse(Operation("notes/page")).Operations).ExistingPageId);
+        var missing = Assert.Throws<WikiEditorialException>(() => Parse(DeleteOperation("notes/page")));
+        Assert.Contains(missing.Issues, issue => issue.Code == "wiki_page_context");
+
+        // Binding retains the observed version; a later context/version cannot
+        // silently retarget an already parsed operation to a newer snapshot.
+        supplied[0] = supplied[0] with { PageUpdatedAt = version.AddTicks(1) };
+        Assert.Equal(version, updated.ExistingUpdatedAt);
+        Assert.Equal(Guid.Parse(Id), updated.ExistingPageId);
+        supplied[0] = supplied[0] with { PageId = Guid.NewGuid(), PageUpdatedAt = version };
+        Assert.Equal(Guid.Parse(Id), updated.ExistingPageId);
+        Assert.Equal(version, updated.ExistingUpdatedAt);
+    }
+
+    [Fact]
+    public void OperationsRequireExactShapeAndUniqueNormalizedPaths()
+    {
         var suppressed = Parse($"{{\"operations\":[],\"suppressMemoryIds\":[\"{Id}\"]}}");
         Assert.Equal(Guid.Parse(Id), Assert.Single(suppressed.SuppressedMemoryIds));
         AssertInvalid($"{{\"operations\":[],\"suppressMemoryIds\":[\"{Id}\",\"{Id}\"]}}");
-
-        AssertInvalid(Operation("page", "null", $"\"{Timestamp}\""));
-        AssertInvalid(Operation("page", $"\"{Id}\"", "null"));
-        AssertInvalid(Operation("page", $"\"{Id.ToUpperInvariant()}\"", $"\"{Timestamp}\""));
-        AssertInvalid(Operation("page", $"\" {Id}\"", $"\"{Timestamp}\""));
-        AssertInvalid(Operation("page", $"\"{Id}\"", "\"2026-08-21T13:57:00Z\""));
-        AssertInvalid(Operation("page", "null", "null", ",\"extra\":true"));
+        AssertInvalid(Operation("page", ",\"existingPageId\":null"));
+        AssertInvalid(Operation("page", $",\"existingPageId\":\"{Id}\",\"existingUpdatedAt\":\"{Timestamp}\""));
+        AssertInvalid(Operation("page", ",\"existingUpdatedAt\":null"));
+        AssertInvalid(Operation("page", ",\"extra\":true"));
+        AssertInvalid("{\"operations\":[{\"action\":\"delete\",\"path\":\"notes/page\",\"existingPageId\":null,\"existingUpdatedAt\":null}],\"suppressMemoryIds\":[]}");
+        AssertInvalid("{\"operations\":[{\"action\":\"upsert\",\"path\":\"page\",\"title\":\"Title\"}],\"suppressMemoryIds\":[]}");
         AssertInvalid("{\"operations\":[],\"extra\":true}");
         AssertInvalid("{\"operations\":[],\"operations\":[],\"suppressMemoryIds\":[]}");
         AssertInvalid("{\"operations\":[" + string.Join(',', Enumerable.Range(0, 6)
-            .Select(index => OperationObject($"page-{index}", "null", "null"))) + "],\"suppressMemoryIds\":[]}");
-        AssertInvalid("{\"operations\":[" + OperationObject("Mixed/Path", "null", "null") + "," +
-            OperationObject("mixed/path", "null", "null") + "],\"suppressMemoryIds\":[]}");
-        AssertInvalid("{\"operations\":[" + OperationObject("same", "null", "null") + "," +
-            OperationObject("same", "null", "null") + "],\"suppressMemoryIds\":[]}");
+            .Select(index => OperationObject($"page-{index}"))) + "],\"suppressMemoryIds\":[]}");
+        AssertInvalid("{\"operations\":[" + OperationObject("Mixed/Path") + "," +
+            OperationObject("mixed/path") + "],\"suppressMemoryIds\":[]}");
+        AssertInvalid("{\"operations\":[" + OperationObject("same") + "," +
+            OperationObject("same") + "],\"suppressMemoryIds\":[]}");
     }
 
     [Fact]
     public void Operations_EnforceBoundsAndJsonDepth()
     {
-        AssertInvalid(Operation("page", "null", "null", markdown: new string('é', 524_289)));
-        AssertInvalid(Operation(new string('a', MemoryWikiValidation.MaxPathLength + 1), "null", "null"));
-        AssertInvalid(Operation("page", "null", "null", title: new string('t', MemoryWikiValidation.MaxTitleLength + 1)));
-        Assert.Single(Parse(Operation("unicode-title", "null", "null", title:
+        AssertInvalid(Operation("page", markdown: new string('é', 524_289)));
+        AssertInvalid(Operation(new string('a', MemoryWikiValidation.MaxPathLength + 1)));
+        AssertInvalid(Operation("page", title: new string('t', MemoryWikiValidation.MaxTitleLength + 1)));
+        Assert.Single(Parse(Operation("unicode-title", title:
             string.Concat(Enumerable.Repeat("😀", MemoryWikiValidation.MaxTitleLength)))).Operations);
-        AssertInvalid(Operation("unicode-title", "null", "null", title:
+        AssertInvalid(Operation("unicode-title", title:
             string.Concat(Enumerable.Repeat("😀", MemoryWikiValidation.MaxTitleLength + 1))));
         Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(
             "{\"operations\":[],\"suppressMemoryIds\":[]}" + new string(' ', 1_048_577)));
@@ -185,6 +279,22 @@ public sealed class MemoryCuratorWorkerTests
     [InlineData("12345678-1234-4abc-8def-1234567890ab ", false)]
     public void CanonicalGuidParser_IsStrict(string value, bool expected) =>
         Assert.Equal(expected, MemoryCuratorWorker.TryParseCanonicalGuid(value, out _));
+
+    [Fact]
+    public void ContextSelectionRejectsConflictingSnapshotsBeforeInference()
+    {
+        var at = DateTime.UtcNow;
+        var first = new MemoryWikiStore.WikiPage(Guid.NewGuid(), "facts/editor", "Editor", "Vim.", at, at);
+        var recreated = first with { Id = Guid.NewGuid(), Markdown = "Emacs." };
+        var relocated = first with { Path = "facts/other-editor" };
+        foreach (var conflict in new[] { recreated, relocated })
+        {
+            var error = Assert.Throws<MemoryCuratorWorker.CuratorContextConflictException>(() =>
+                MemoryCuratorWorker.SelectContextPages([first, conflict]));
+            Assert.Equal("edit_conflict", MemoryCuratorWorker.FailureCategory(error));
+        }
+        Assert.Equal(first.Id, Assert.Single(MemoryCuratorWorker.SelectContextPages([first])).PageId);
+    }
 
     [Fact]
     public void ContextSelection_NeverTruncatesMarkdownAndUsesBoundedUtf8Json()
@@ -382,32 +492,20 @@ public sealed class MemoryCuratorWorkerTests
         new(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), action, content, 0,
             DateTime.UtcNow, DateTime.UtcNow, Guid.NewGuid());
 
-    private static void AssertInvalid(string json) => Assert.ThrowsAny<Exception>(() => Parse(json));
+    private static void AssertInvalid(string json) => Assert.Throws<ProviderProtocolException>(() => Parse(json));
 
     private static string Operation(
-        string path, string existingPageId, string existingUpdatedAt,
-        string extra = "", string title = "Title", string markdown = "body") =>
-        "{\"operations\":[" + OperationObject(path, existingPageId, existingUpdatedAt, extra, title, markdown) + "],\"suppressMemoryIds\":[]}";
+        string path, string extra = "", string title = "Title", string markdown = "body") =>
+        "{\"operations\":[" + OperationObject(path, extra, title, markdown) + "],\"suppressMemoryIds\":[]}";
 
     private static string OperationObject(
-        string path, string existingPageId, string existingUpdatedAt,
-        string extra = "", string title = "Title", string markdown = "body") =>
-        JsonSerializer.Serialize(new { action = "upsert", path, title, markdown })[..^1] +
-        $",\"existingPageId\":{existingPageId},\"existingUpdatedAt\":{existingUpdatedAt}{extra}}}";
+        string path, string extra = "", string title = "Title", string markdown = "body") =>
+        JsonSerializer.Serialize(new { action = "upsert", path, title, markdown })[..^1] + extra + "}";
 
-    private static string DeleteOperation(string path, string existingPageId, string existingUpdatedAt) =>
+    private static string DeleteOperation(string path) =>
         JsonSerializer.Serialize(new
         {
-            operations = new[]
-            {
-                new
-                {
-                    action = "delete",
-                    path,
-                    existingPageId,
-                    existingUpdatedAt
-                }
-            },
+            operations = new[] { new { action = "delete", path } },
             suppressMemoryIds = Array.Empty<string>()
         });
 

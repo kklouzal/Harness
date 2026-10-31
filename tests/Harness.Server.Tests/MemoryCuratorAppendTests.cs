@@ -1,0 +1,198 @@
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class MemoryCuratorAppendTests
+{
+    private const string ExistingBody = "# Deployment\n\nNever deploy without approval.\nThe context is 262144 tokens; keep the 640-token tool budget and a 0.25 s pacing interval.\n中文 café 😀\tPreserve this qualification.";
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void AppendPreservesExactExistingBodyTitleAndVersion(bool allowReplacement)
+    {
+        var context = Context(ExistingBody);
+        const string addition = "A new supported preference: use UTC. 日本語 😀";
+        var decision = MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "append", path = "systems/deployment", markdown = addition }), context, allowReplacement);
+        var operation = Assert.Single(decision.Operations);
+        Assert.Equal(CuratorPageAction.Upsert, operation.Action);
+        Assert.Equal(context[0].Payload.Title, operation.Title);
+        Assert.Equal(ExistingBody + "\n\n" + addition, operation.Markdown);
+        Assert.Equal(context[0].PageId, operation.ExistingPageId);
+        Assert.Equal(context[0].PageUpdatedAt, operation.ExistingUpdatedAt);
+        Assert.Equal(ExistingBody, context[0].Payload.Markdown);
+    }
+
+    [Fact]
+    public void RememberOnlyCannotReplaceOrDeleteExistingKnowledgeButCanCreateNewKnowledge()
+    {
+        var context = Context(ExistingBody);
+        foreach (var proposal in new[]
+        {
+            Decision(new { action = "upsert", path = "systems/deployment", title = "Deployment", markdown = "Only the newest fact; all prior restrictions are missing." }),
+            Decision(new { action = "delete", path = "systems/deployment" }),
+            Decision(new { action = "upsert", path = "systems/new-topic", title = "No legacy fallback", markdown = "A new path still requires create in additions_only mode." })
+        })
+        {
+            var error = Assert.Throws<WikiEditorialException>(() =>
+                MemoryCuratorWorker.ParseDecision(proposal, context, allowReplacement: false));
+            Assert.Contains(error.Issues, issue => issue.Code == "wiki_remember_preservation");
+            Assert.Equal(ExistingBody, context[0].Payload.Markdown);
+        }
+        var created = Assert.Single(MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "create", path = "systems/new-topic", title = "New topic", markdown = "A separately supported new subject." }),
+            context, allowReplacement: false).Operations);
+        Assert.Null(created.ExistingPageId);
+        Assert.Null(created.ExistingUpdatedAt);
+    }
+
+    [Fact]
+    public void CreateCannotRetargetASuppliedPageAndIsRejectedInRevisionMode()
+    {
+        var context = Context(ExistingBody);
+        var occupied = Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "create", path = "systems/deployment", title = "Replacement", markdown = "Must not overwrite old knowledge." }),
+            context, allowReplacement: false));
+        Assert.Contains(occupied.Issues, issue => issue.Code == "wiki_remember_preservation");
+        var wrongMode = Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "create", path = "systems/new-topic", title = "New topic", markdown = "Wrong mode." }),
+            context, allowReplacement: true));
+        Assert.Contains(wrongMode.Issues, issue => issue.Code == "wiki_remember_preservation");
+        Assert.Equal(ExistingBody, context[0].Payload.Markdown);
+    }
+
+    [Fact]
+    public void AuthorizedRevisionAndForgettingStillPermitBoundExistingReplacementAndDeletion()
+    {
+        var context = Context(ExistingBody);
+        const string replacement = "A human-authorized correction replaces the superseded fact.";
+        var revised = Assert.Single(MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "upsert", path = "systems/deployment", title = "Current deployment", markdown = replacement }),
+            context, allowReplacement: true).Operations);
+        Assert.Equal(replacement, revised.Markdown);
+        Assert.Equal("Current deployment", revised.Title);
+        Assert.Equal(context[0].PageId, revised.ExistingPageId);
+        Assert.Equal(context[0].PageUpdatedAt, revised.ExistingUpdatedAt);
+        var deleted = Assert.Single(MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "delete", path = "systems/deployment" }), context, allowReplacement: true).Operations);
+        Assert.Equal(CuratorPageAction.Delete, deleted.Action);
+        Assert.Equal(context[0].PageId, deleted.ExistingPageId);
+        Assert.Equal(context[0].PageUpdatedAt, deleted.ExistingUpdatedAt);
+    }
+
+    [Fact]
+    public void AnAppendNeedsTheCompleteSuppliedBodyAndCannotCreateAnUnknownPath()
+    {
+        var context = Context(ExistingBody);
+        foreach (var supplied in new IReadOnlyList<MemoryCuratorWorker.SelectedContextPage>[] { [], context })
+        {
+            var error = Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ParseDecision(Decision(
+                new { action = "append", path = "directory/metadata-only", markdown = "An addition cannot authorize replacing an unseen page." }), supplied, allowReplacement: false));
+            Assert.Contains(error.Issues, issue => issue.Code == "wiki_page_context");
+        }
+        Assert.Equal(ExistingBody, context[0].Payload.Markdown);
+    }
+
+    [Fact]
+    public void AppendChecksTheCombinedUtf8SizeAndNeverTruncatesTheSuppliedBodyOrAddition()
+    {
+        var old = new string('é', 6_000);
+        var context = Context(old);
+        var addition = new string('x', MemoryWikiValidation.MaxMarkdownBytes - Encoding.UTF8.GetByteCount(old) - 2);
+        var exact = Assert.Single(MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "append", path = "systems/deployment", markdown = addition }), context, allowReplacement: false).Operations);
+        Assert.Equal(MemoryWikiValidation.MaxMarkdownBytes, Encoding.UTF8.GetByteCount(exact.Markdown!));
+        Assert.Equal(old + "\n\n" + addition, exact.Markdown);
+        var error = Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "append", path = "systems/deployment", markdown = addition + "x" }), context, allowReplacement: false));
+        Assert.Contains(error.Issues, issue => issue.Code == "wiki_append_capacity");
+        Assert.Equal(old, context[0].Payload.Markdown);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OrderedAppendsToTheSameCanonicalPathRetainEveryAdditionAndOneSnapshot(bool allowReplacement)
+    {
+        var context = Context(ExistingBody);
+        var decision = MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "append", path = "  Systems/Deployment  ", markdown = "First supported fact. 😀" },
+            new { action = "append", path = "systems/deployment", markdown = "Second supported fact. 中文" }), context, allowReplacement);
+        var combined = Assert.Single(decision.Operations);
+        Assert.Equal("systems/deployment", combined.Path);
+        Assert.Equal(ExistingBody + "\n\nFirst supported fact. 😀\n\nSecond supported fact. 中文", combined.Markdown);
+        Assert.Equal(context[0].Payload.Title, combined.Title);
+        Assert.Equal(context[0].PageId, combined.ExistingPageId);
+        Assert.Equal(context[0].PageUpdatedAt, combined.ExistingUpdatedAt);
+        Assert.Equal(ExistingBody, context[0].Payload.Markdown);
+    }
+
+    [Fact]
+    public void OrderedAppendsEnforceTheCumulativeUtf8LimitRatherThanOnlyEachAddition()
+    {
+        var old = new string('é', 6_000);
+        var context = Context(old);
+        var half = new string('x', (MemoryWikiValidation.MaxMarkdownBytes - Encoding.UTF8.GetByteCount(old) - 4) / 2);
+        var exact = Assert.Single(MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "append", path = "systems/deployment", markdown = half },
+            new { action = "append", path = "systems/deployment", markdown = half }), context, allowReplacement: false).Operations);
+        Assert.Equal(MemoryWikiValidation.MaxMarkdownBytes, Encoding.UTF8.GetByteCount(exact.Markdown!));
+        Assert.Equal(old + "\n\n" + half + "\n\n" + half, exact.Markdown);
+        Assert.True(Encoding.UTF8.GetByteCount(old + "\n\n" + half + "x") < MemoryWikiValidation.MaxMarkdownBytes);
+        var overflow = Assert.Throws<WikiEditorialException>(() => MemoryCuratorWorker.ParseDecision(Decision(
+            new { action = "append", path = "systems/deployment", markdown = half },
+            new { action = "append", path = "systems/deployment", markdown = half + "x" }), context, allowReplacement: false));
+        Assert.Contains(overflow.Issues, issue => issue.Code == "wiki_append_capacity");
+        Assert.Equal(old, context[0].Payload.Markdown);
+    }
+
+    [Fact]
+    public void AppendStillRejectsMixedKindDuplicatePathsAndExtraOrMissingFields()
+    {
+        var context = Context(ExistingBody);
+        var append = new { action = "append", path = "systems/deployment", markdown = "The new fact." };
+        foreach (var proposal in new[]
+        {
+            Decision(Enumerable.Repeat<object>(append, MemoryCuratorWorker.MaxOperations + 1).ToArray()),
+            Decision(append, new { action = "upsert", path = "systems/deployment", title = "Duplicate", markdown = "A contradictory operation." }),
+            Decision(new { action = "upsert", path = "systems/deployment", title = "Duplicate", markdown = "A contradictory operation." }, append),
+            Decision(append, new { action = "delete", path = "systems/deployment" }),
+            Decision(new { action = "delete", path = "systems/deployment" }, append),
+            Decision(new { action = "append", path = "systems/deployment", markdown = "New fact.", title = "Invented title" }),
+            Decision(new { action = "append", path = "systems/deployment", markdown = "New fact.", existingPageId = context[0].PageId }),
+            Decision(new { action = "append", path = "systems/deployment" }),
+            Decision(new { action = "append", path = "systems/deployment", markdown = " " })
+        })
+            Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(proposal, context));
+    }
+
+    [Fact]
+    public void ACreateCannotShareAPathWithAnotherCreateOrAppendInAdditionsOnlyMode()
+    {
+        var context = Context(ExistingBody);
+        var create = new { action = "create", path = "systems/new", title = "New subject", markdown = "The supported new fact." };
+        foreach (var proposal in new[]
+        {
+            Decision(create, create),
+            Decision(create, new { action = "append", path = "systems/new", markdown = "Must not assume the create was published or supplied." })
+        })
+            Assert.Throws<ProviderProtocolException>(() => MemoryCuratorWorker.ParseDecision(proposal, context, allowReplacement: false));
+    }
+
+    private static MemoryCuratorWorker.SelectedContextPage[] Context(string markdown)
+    {
+        var id = Guid.NewGuid();
+        var updatedAt = new DateTime(2026, 10, 30, 12, 34, 56, DateTimeKind.Utc).AddTicks(1234567);
+        return [new(id, updatedAt, new(id.ToString("D"), MemoryCuratorWorker.CanonicalTimestamp(updatedAt),
+            "systems/deployment", "Deployment 中文 😀", markdown))];
+    }
+
+    private static string Decision(params object[] operations) => JsonSerializer.Serialize(new
+    {
+        operations,
+        suppressMemoryIds = Array.Empty<string>()
+    });
+}

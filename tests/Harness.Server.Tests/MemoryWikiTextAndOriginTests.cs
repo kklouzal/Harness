@@ -48,7 +48,7 @@ public sealed class MemoryWikiTextAndOriginTests
         var json = JsonSerializer.Serialize(new
         {
             operations = new[] { new { action = "upsert", path = "facts/unicode", title = "Résumé 😀",
-                markdown = body, existingPageId = (string?)null, existingUpdatedAt = (string?)null } },
+                markdown = body } },
             suppressMemoryIds = Array.Empty<string>()
         });
         var decision = MemoryCuratorWorker.ParseDecision(json);
@@ -105,7 +105,7 @@ public sealed class MemoryWikiTextAndOriginTests
 
     private static string CuratorJson(string encoded) =>
         "{\"operations\":[{\"action\":\"upsert\",\"path\":\"facts/test\",\"title\":\"Title\",\"markdown\":\""
-        + encoded + "\",\"existingPageId\":null,\"existingUpdatedAt\":null}],\"suppressMemoryIds\":[]}";
+        + encoded + "\"}],\"suppressMemoryIds\":[]}";
 
     private static MemoryMaintenanceStore.DreamMessage Message(string role, string origin) =>
         new(Guid.NewGuid(), Guid.NewGuid(), role, "unchanged evidence", new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc))
