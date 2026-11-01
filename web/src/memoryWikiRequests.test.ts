@@ -22,6 +22,7 @@ function effect(kind: Kind) {
 
 function fixture() {
   const calls: string[] = []
+  const remembered: Array<[string, string]> = []
   const state: Record<string, unknown> = {
     wikiMaintenance: { marker: 'previous-status' }, wikiMaintenanceUnavailable: false,
     wikiPages: [{ id: 'previous-page' }], selectedWikiPageId: 'previous-page',
@@ -35,10 +36,11 @@ function fixture() {
   }> = []
   const environment: Record<string, unknown> = {
     active: true, selectedAgentId: 'agent-a', selectedWikiPageId: 'page-a',
-    wikiQuery: '', wikiRefresh: 0, wikiAfter: null, wikiDirectoryOwner: { current: '' }, wikiCursorHistory: { current: [] }, wikiPageNavigationPending: { current: false },
+    wikiQuery: '', wikiRefresh: 0, wikiAfter: null, wikiDirectoryOwner: { current: '' }, wikiDirectoryAfter: { current: null }, wikiPageRestore: { current: null }, wikiCursorHistory: { current: [] }, wikiPageNavigationPending: { current: false },
     selectedWikiPage: state.selectedWikiPage,
     wikiListGenerationRef: { current: 0 }, wikiPageGenerationRef: { current: 0 },
-    initialWorkspaceNavigationRef: { current: null },
+    agentPlacesRef: { current: {} },
+    rememberWikiPage: (agentId: string, pageId: string) => { remembered.push([agentId, pageId]) },
     api: (path: string, init: { signal: AbortSignal }) => new Promise((resolve, reject) => {
       pending.push({ path, signal: init.signal, resolve, reject })
     }),
@@ -50,7 +52,7 @@ function fixture() {
       state[key] = typeof value === 'function' ? value(state[key]) : value
     }
   }
-  return { environment, pending, calls, state }
+  return { environment, pending, calls, state, remembered }
 }
 const validPage = { id: '12345678-1234-1234-1234-1234567890ab', title: 'Current page', path: 'current',
   createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' }
@@ -288,4 +290,167 @@ test('malformed maintenance and page responses are visible read failures, never 
   assert.equal(page.state.selectedWikiPage, null)
   assert.match(page.state.wikiError as string, /Invalid Wiki page response/)
   pageCleanup!()
+})
+
+// Where the Wiki was: the same listing keeps the open page; an agent change returns to that agent's.
+const otherPage = { ...validPage, id: '22345678-1234-1234-1234-1234567890ab', path: 'other', title: 'Other page' }
+const article = (page: typeof validPage) => ({ ...page, markdown: 'body' })
+const listing = (...pages: Array<typeof validPage>) => ({ pages, hasMore: false, nextCursor: null })
+function shownAgent(agentId = 'agent-a') {
+  const f = fixture()
+  f.environment.selectedWikiPageId = otherPage.id
+  f.state.selectedWikiPageId = otherPage.id
+  f.environment.wikiDirectoryOwner = { current: `${agentId}:` }
+  return f
+}
+
+test('leaving the view keeps the listing, position and open page', () => {
+  const f = shownAgent()
+  f.environment.active = false
+  f.environment.wikiAfter = 'cursor-b'
+  f.state.wikiPages = [otherPage]
+  assert.equal(effect('list')(f.environment), undefined)
+  assert.deepEqual(f.state.wikiPages, [otherPage])
+  assert.equal(f.state.selectedWikiPageId, otherPage.id)
+  assert.equal(f.state.wikiAfter, null, 'the fixture cursor state is untouched')
+  assert.equal(f.pending.length, 0)
+  assert.equal(f.state.wikiLoading, false)
+})
+
+test('re-reading the same directory page keeps the selection and the in-flight article read', async () => {
+  const f = shownAgent()
+  f.state.wikiPages = [otherPage]
+  const generation = f.environment.wikiPageGenerationRef as { current: number }
+  const before = generation.current
+  const cleanup = effect('list')(f.environment)
+  assert.equal(generation.current, before, 'an article read in flight stays current')
+  assert.deepEqual(f.state.wikiPages, [otherPage], 'the listing stays shown while it refreshes')
+  assert.equal(f.state.selectedWikiPageId, otherPage.id)
+  f.pending[0].resolve(listing(validPage, otherPage))
+  await flush()
+  assert.equal(f.state.selectedWikiPageId, otherPage.id)
+  assert.equal(f.state.wikiLoading, false)
+  cleanup!()
+})
+
+test('a re-read keeps a page the listing does not hold (a link target), and clears only when the Wiki is empty', async () => {
+  const unlisted = shownAgent()
+  const cleanup = effect('list')(unlisted.environment)
+  unlisted.pending[0].resolve(listing(validPage))
+  await flush()
+  assert.equal(unlisted.state.selectedWikiPageId, otherPage.id)
+  cleanup!()
+  const empty = shownAgent()
+  const cleanupEmpty = effect('list')(empty.environment)
+  empty.pending[0].resolve(listing())
+  await flush()
+  assert.equal(empty.state.selectedWikiPageId, null)
+  cleanupEmpty!()
+})
+
+test('a failed re-read leaves what is shown beside the error', async () => {
+  const f = shownAgent()
+  f.state.wikiPages = [otherPage]
+  const cleanup = effect('list')(f.environment)
+  f.pending[0].reject(new Error('Controlled failure'))
+  await flush()
+  assert.deepEqual(f.state.wikiPages, [otherPage])
+  assert.equal(f.state.selectedWikiPageId, otherPage.id)
+  assert.equal(f.state.wikiError, 'Controlled failure')
+  cleanup!()
+})
+
+test('a failed re-read keeps Next usable for the listing still shown', async () => {
+  const f = shownAgent()
+  f.state.wikiNext = 'cursor-b'
+  const cleanup = effect('list')(f.environment)
+  assert.equal(f.state.wikiNext, 'cursor-b')
+  f.pending[0].reject(new Error('Controlled failure'))
+  await flush()
+  assert.equal(f.state.wikiNext, 'cursor-b')
+  assert.equal((f.environment.wikiPageNavigationPending as { current: boolean }).current, false)
+  cleanup!()
+})
+
+test('a changed directory cursor opens that page of the listing', async () => {
+  const f = shownAgent()
+  f.environment.wikiAfter = 'cursor-b'
+  const cleanup = effect('list')(f.environment)
+  assert.equal(f.state.selectedWikiPageId, null)
+  f.pending[0].resolve(listing(validPage, otherPage))
+  await flush()
+  assert.equal(f.state.selectedWikiPageId, validPage.id)
+  cleanup!()
+})
+
+test('an agent change reopens that agent\'s remembered page while it is listed, else the first', async () => {
+  for (const [listed, expected] of [[[validPage, otherPage], otherPage.id], [[validPage], validPage.id]] as const) {
+    const f = fixture()
+    f.environment.wikiDirectoryOwner = { current: 'agent-b:' }
+    f.environment.agentPlacesRef = { current: { 'agent-a': { wikiPage: otherPage.id } } }
+    const cleanup = effect('list')(f.environment)
+    f.pending[0].resolve(listing(...listed))
+    await flush()
+    assert.equal(f.state.selectedWikiPageId, expected)
+    assert.equal((f.environment.wikiPageRestore as { current: string | null }).current, null)
+    cleanup!()
+  }
+})
+
+test('the remembered page survives an agent\'s first read being superseded', async () => {
+  const f = fixture()
+  f.environment.wikiDirectoryOwner = { current: 'agent-b:old search' }
+  f.environment.wikiQuery = 'old search'
+  f.environment.agentPlacesRef = { current: { 'agent-a': { wikiPage: otherPage.id } } }
+  effect('list')(f.environment)!()
+  f.environment.wikiQuery = ''
+  const cleanup = effect('list')(f.environment)
+  f.pending[1].resolve(listing(validPage, otherPage))
+  await flush()
+  assert.equal(f.state.selectedWikiPageId, otherPage.id)
+  cleanup!()
+})
+
+test('a search on the same agent opens its first result, not the remembered page', async () => {
+  const f = fixture()
+  f.environment.wikiDirectoryOwner = { current: 'agent-a:' }
+  f.environment.wikiQuery = 'search'
+  f.environment.agentPlacesRef = { current: { 'agent-a': { wikiPage: otherPage.id } } }
+  const cleanup = effect('list')(f.environment)
+  f.pending[0].resolve(listing(validPage, otherPage))
+  await flush()
+  assert.equal(f.state.selectedWikiPageId, validPage.id)
+  cleanup!()
+})
+
+test('only a current article read is remembered, under the agent that read it and by its real id', async () => {
+  const f = fixture()
+  f.environment.selectedWikiPageId = 'wiki:other'
+  const cleanup = effect('page')(f.environment)
+  f.pending[0].resolve(article(otherPage))
+  await flush()
+  assert.deepEqual(f.remembered, [['agent-a', otherPage.id]])
+  cleanup!()
+  const late = fixture()
+  late.environment.selectedWikiPageId = otherPage.id
+  const lateCleanup = effect('page')(late.environment)
+  lateCleanup!()
+  late.environment.selectedAgentId = 'agent-b'
+  late.pending[0].resolve(article(otherPage))
+  await flush()
+  assert.deepEqual(late.remembered, [], 'a superseded read records nothing')
+})
+
+test('clearing the selection during an article read ends its loading state', async () => {
+  const f = fixture()
+  f.environment.selectedWikiPageId = otherPage.id
+  const cleanup = effect('page')(f.environment)
+  assert.equal(f.state.wikiPageLoading, true)
+  cleanup!()
+  f.environment.selectedWikiPageId = null
+  assert.equal(effect('page')(f.environment), undefined)
+  assert.equal(f.state.wikiPageLoading, false)
+  f.pending[0].resolve(article(otherPage))
+  await flush()
+  assert.equal(f.state.selectedWikiPage, null)
 })

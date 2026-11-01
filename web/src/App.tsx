@@ -80,6 +80,7 @@ import {
 import { AgentsWorkspace } from './AgentsWorkspace.tsx'
 import { ChatWorkspace, type ChatWorkspaceHandle } from './ChatWorkspace.tsx'
 import { MemoryWikiWorkspace } from './MemoryWikiWorkspace.tsx'
+import { rememberAgentPlace, rememberedConversationId, rememberModeSelections, retainAgentPlaces, type AgentPlaces } from './agentPlaces.ts'
 import { SettingsWorkspace, type SettingsWorkspaceHandle } from './SettingsWorkspace.tsx'
 import { NotificationToasts, ShellErrors, ShellHeader, UnsentWorkNavigation } from './ShellChrome.tsx'
 import { LazyView } from './ViewLoading.tsx'
@@ -146,8 +147,9 @@ export function App() {
     ? 'chat'
     : viewFromRouteHash(window.location.hash) ?? initialWorkspaceNavigationRef.current?.view ?? 'chat')
   const viewRouteSyncedRef = useRef(false)
-  const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(() =>
-    initialWorkspaceNavigationRef.current?.wikiPageId ?? null)
+  const [wikiAgentId, setWikiAgentId] = useState<string | null>(() => initialWorkspaceNavigationRef.current?.wikiAgentId ?? null)
+  const [agentPlaces, setAgentPlaces] = useState<AgentPlaces>(() => initialWorkspaceNavigationRef.current?.agentPlaces ?? {})
+  const agentPlacesRef = useRef(agentPlaces)
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
   // One accepted bounded attention page (never the whole retained set), its cursor and a
   // revision bumped by each live invalidation; a failed reread keeps the last page as stale.
@@ -254,6 +256,7 @@ export function App() {
     selectedSettingsProviderIdRef.current = selectedSettingsProviderId
     selectedConversationIdRef.current = selectedConversationId
     selectedAgentIdRef.current = selectedAgentId
+    agentPlacesRef.current = agentPlaces
     chatModeRef.current = chatMode
     agentsRef.current = agents
     conversationsRef.current = conversations
@@ -278,22 +281,24 @@ export function App() {
         conversationId: selectedConversationId,
         settingsSection,
         settingsRegistry,
-        wikiPageId: selectedWikiPageId,
+        wikiAgentId,
         chatMode,
         otherModeSelection: modeSelections[otherChatMode(chatMode)],
+        agentPlaces,
       })
     } catch {
       // Navigation recovery is optional; a blocked storage area must not affect the workspace.
     }
   }, [
     activeView,
+    agentPlaces,
     chatMode,
     modeSelections,
     selectedAgentId,
     selectedConversationId,
-    selectedWikiPageId,
     settingsRegistry,
     settingsSection,
+    wikiAgentId,
     workspaceNavigationReady,
   ])
 
@@ -306,6 +311,13 @@ export function App() {
       conversations,
     }))
   }, [chatMode, conversations, reconciledConversationAgentId, selectedAgentId, selectedConversationId])
+
+  useEffect(() => setAgentPlaces((current) => rememberModeSelections(current, modeSelections)), [modeSelections])
+
+  // Also after each change of places: the other mode's selection can still name a deleted agent.
+  useEffect(() => {
+    if (!loadingAgents) setAgentPlaces((current) => retainAgentPlaces(current, agents.map((agent) => agent.id)))
+  }, [agentPlaces, agents, loadingAgents])
 
   useEffect(() => {
     setComposerConversations((current) => {
@@ -414,7 +426,6 @@ export function App() {
         if (restored?.agentId && !restoredMatch) {
           restored.agentId = null
           restored.conversationId = null
-          restored.wikiPageId = null
         }
         const firstAgent = requestedMatch ?? restoredMatch ?? items[0]
         if (firstAgent) setSelectedAgentId(firstAgent.id)
@@ -603,7 +614,9 @@ export function App() {
         } else if (restoredTarget) {
           showTarget(restoredTarget)
         } else if (!matchingPendingLoad) {
-          setSelectedConversationId(defaultModeConversationId(items, chatModeRef.current))
+          // An agent change without a target returns to where this agent last was.
+          setSelectedConversationId(rememberedConversationId(agentPlacesRef.current[agentId], items, chatModeRef.current)
+            ?? defaultModeConversationId(items, chatModeRef.current))
         }
       })
       .catch((reason: Error) => !controller.signal.aborted &&
@@ -742,6 +755,8 @@ export function App() {
     ).conversations)
   }
 
+  const rememberWikiPage = useCallback((agentId: string, pageId: string) =>
+    setAgentPlaces((current) => rememberAgentPlace(current, agentId, 'wikiPage', pageId)), [])
   const stableLoadProviders = useStableCallback((signal?: AbortSignal) => loadProviders(signal))
   const stableSelectView = useStableCallback(selectView)
   useEffect(() => {
@@ -875,11 +890,13 @@ export function App() {
       />
       <MemoryWikiWorkspace
         active={activeView === 'memory-wiki'}
-        initialWorkspaceNavigationRef={initialWorkspaceNavigationRef}
-        selectedAgent={selectedAgent}
-        selectedAgentId={selectedAgentId}
-        selectedWikiPageId={selectedWikiPageId}
-        setSelectedWikiPageId={setSelectedWikiPageId}
+        agentPlacesRef={agentPlacesRef}
+        agents={agents}
+        chatAgentId={selectedAgentId}
+        loadingAgents={loadingAgents}
+        rememberWikiPage={rememberWikiPage}
+        setWikiAgentId={setWikiAgentId}
+        wikiAgentId={wikiAgentId}
       />
       <SettingsWorkspace
         active={activeView === 'settings'}

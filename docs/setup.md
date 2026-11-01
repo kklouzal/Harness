@@ -52,8 +52,10 @@ On **Chat**, use the **Agent** dropdown directly below **Conversations** to
 switch agents and see their conversations. The **Agents** page manages agent
 creation, editing and deletion; choosing an agent there does not change Chat or
 discard its draft. Chat keeps its selection across view changes and same-tab
-reloads. If its selected agent is deleted, Chat selects a remaining agent, or
-shows the empty state when none remain.
+reloads, and returning to an agent reopens the conversation you last had open
+with it. If its selected agent is deleted, Chat selects a remaining agent, or
+shows the empty state when none remain. **Memory Wiki** has its own Agent
+dropdown; see [Wiki navigation](memory.md#wiki-navigation-and-maintenance-status).
 
 ## Persistent state and backup
 

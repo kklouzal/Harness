@@ -8,8 +8,9 @@ import {
   type WikiRequestEnvironment,
 } from './memoryWikiRequests.ts'
 import { api } from './appApi.ts'
+import type { AgentPlaces } from './agentPlaces.ts'
 import type { Agent, MemoryMaintenanceStatus, MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
-import type { WorkspaceNavigation } from './workspaceNavigation.ts'
+import { resolveWikiAgentId } from './memoryWikiState.ts'
 import { LazyView } from './ViewLoading.tsx'
 
 const MemoryWikiPanel = lazy(() => import('./MemoryWikiPanel.tsx').then((module) => ({ default: module.MemoryWikiPanel })))
@@ -18,18 +19,28 @@ type MemoryWikiWorkspaceProps = {
   /** Whether the Memory Wiki view is shown. Requests run only while shown; the
    * search and directory position survive switching to another view. */
   active: boolean
-  selectedAgent: Agent | null
-  selectedAgentId: string | null
-  selectedWikiPageId: string | null
-  setSelectedWikiPageId: Dispatch<SetStateAction<string | null>>
-  /** Same-tab navigation restore; its page id is consumed by the first matching list. */
-  initialWorkspaceNavigationRef: RefObject<WorkspaceNavigation | null>
+  agents: Agent[]
+  loadingAgents: boolean
+  /** Seeds the Wiki's own agent when it has none; later Chat changes do not move it. */
+  chatAgentId: string | null
+  wikiAgentId: string | null
+  setWikiAgentId: Dispatch<SetStateAction<string | null>>
+  agentPlacesRef: RefObject<AgentPlaces>
+  rememberWikiPage: (agentId: string, pageId: string) => void
 }
 
 /** Owner of Memory Wiki directory, page and maintenance requests. */
 export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
-  active, selectedAgent, selectedAgentId, selectedWikiPageId, setSelectedWikiPageId, initialWorkspaceNavigationRef,
+  active, agents, loadingAgents, chatAgentId, wikiAgentId: chosenAgentId, setWikiAgentId, agentPlacesRef, rememberWikiPage,
 }: MemoryWikiWorkspaceProps) {
+  // None until the agents have loaded, so no request can name a deleted agent. Inactive (no requests),
+  // the choice is left unresolved: its first show after that takes the Chat agent of that moment.
+  const selectedAgentId = loadingAgents ? null : active ? resolveWikiAgentId(chosenAgentId, agents, chatAgentId) : chosenAgentId
+  const selectedAgent = agents.find((agent) => agent.id === selectedAgentId) ?? null
+  useEffect(() => {
+    if (!loadingAgents && selectedAgentId !== chosenAgentId) setWikiAgentId(selectedAgentId)
+  }, [chosenAgentId, loadingAgents, selectedAgentId, setWikiAgentId])
+  const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(null)
   const [wikiQueryInput, setWikiQueryInput] = useState('')
   const [wikiQuery, setWikiQuery] = useState('')
   const [wikiAfter, setWikiAfter] = useState<string | null>(null)
@@ -37,6 +48,8 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
   const wikiCursorHistory = useRef<Array<string | null>>([])
   const wikiPageNavigationPending = useRef(false)
   const wikiDirectoryOwner = useRef('')
+  const wikiDirectoryAfter = useRef<string | null>(null)
+  const wikiPageRestore = useRef<string | null>(null)
   const [wikiLinks, setWikiLinks] = useState<WikiLinks | null>(null)
   const [wikiPages, setWikiPages] = useState<MemoryWikiPageSummary[]>([])
   const [selectedWikiPage, setSelectedWikiPage] = useState<MemoryWikiPage | null>(null)
@@ -50,11 +63,15 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
   const wikiListGenerationRef = useRef(0)
   const wikiPageGenerationRef = useRef(0)
 
-  useEffect(() => {
-    wikiListGenerationRef.current++
-    wikiPageGenerationRef.current++
+  // Everything below belongs to one agent. Cleared during render, so no request effect can ever
+  // pair the new agent with the previous agent's page or search.
+  const [stateAgentId, setStateAgentId] = useState(selectedAgentId)
+  if (stateAgentId !== selectedAgentId) {
+    setStateAgentId(selectedAgentId)
     setWikiQueryInput('')
     setWikiQuery('')
+    setWikiAfter(null)
+    setWikiNext(null)
     setWikiPages([])
     setSelectedWikiPageId(null)
     setSelectedWikiPage(null)
@@ -64,14 +81,18 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
     setWikiError(null)
     setWikiMaintenance(null)
     setWikiMaintenanceUnavailable(false)
+  }
+  useEffect(() => {
+    wikiListGenerationRef.current++
+    wikiPageGenerationRef.current++
   }, [selectedAgentId])
 
   // Every request effect reads this render's values; each effect re-runs only
   // when its own dependencies change, exactly as when the bodies were inline.
   const requestEnvironment: WikiRequestEnvironment = {
     active, selectedAgentId, selectedWikiPageId, selectedWikiPage, wikiQuery, wikiAfter, wikiDirectoryOwner,
-    wikiCursorHistory, wikiPageNavigationPending, wikiListGenerationRef, wikiPageGenerationRef,
-    initialWorkspaceNavigationRef, api, setWikiMaintenance, setWikiMaintenanceUnavailable, setWikiLoading,
+    wikiDirectoryAfter, wikiPageRestore, wikiCursorHistory, wikiPageNavigationPending, wikiListGenerationRef, wikiPageGenerationRef,
+    agentPlacesRef, rememberWikiPage, api, setWikiMaintenance, setWikiMaintenanceUnavailable, setWikiLoading,
     setWikiPageLoading, setWikiPages, setSelectedWikiPageId, setSelectedWikiPage, setWikiLinks, setWikiError,
     setWikiAfter, setWikiNext,
   }
@@ -79,7 +100,7 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
 
   useEffect(() => startWikiDirectoryRead(requestEnvironment), [active, selectedAgentId, wikiQuery, wikiRefresh, wikiAfter])
 
-  useEffect(() => startWikiPageRead(requestEnvironment), [active, selectedAgentId, selectedWikiPageId])
+  useEffect(() => startWikiPageRead(requestEnvironment), [active, selectedAgentId, selectedWikiPageId, wikiRefresh])
 
   useEffect(() => startWikiLinksRead(requestEnvironment), [active, selectedAgentId, selectedWikiPage])
 
@@ -87,6 +108,9 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
   return (
     <LazyView label="Memory Wiki">
       <MemoryWikiPanel
+        agents={agents}
+        loadingAgents={loadingAgents}
+        selectAgent={setWikiAgentId}
         selectedAgent={selectedAgent}
         selectedWikiPage={selectedWikiPage}
         selectedWikiPageId={selectedWikiPageId}

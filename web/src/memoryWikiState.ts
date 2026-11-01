@@ -17,6 +17,24 @@ export function normalizeMemoryWikiQuery(input: string): string {
   return query.slice(0, end)
 }
 
+/** The agent the Wiki shows: its own choice while that agent exists, else (first shown, or deleted)
+ * the Chat agent, else the first agent. Chat changes never move an existing choice. */
+export function resolveWikiAgentId(
+  chosen: string | null,
+  agents: readonly { id: string }[],
+  chatAgentId: string | null,
+): string | null {
+  const exists = (id: string | null) => id !== null && agents.some((agent) => agent.id === id)
+  return exists(chosen) ? chosen : exists(chatAgentId) ? chatAgentId : agents[0]?.id ?? null
+}
+
+/** After re-reading the same directory page (returning to the view, Refresh pages) the open article
+ * stays even when unlisted: a link can open a page outside this page, and its own read reports a page
+ * that is gone. */
+export function keepMemoryWikiSelection(current: string | null, pages: readonly { id: string }[]): string | null {
+  return pages.length === 0 ? null : current ?? pages[0]?.id ?? null
+}
+
 export function reconcileMemoryWikiSelection(
   current: string | null,
   pages: readonly { id: string }[],

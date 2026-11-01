@@ -533,6 +533,27 @@ export function CountBadge({ count, label }: { count: number; label: string }) {
   )
 }
 
+/** A view's own labelled agent choice; it never changes another view's agent. */
+export function AgentSelector({ agents, id, loading, onSelect, selectedAgentId }: {
+  agents: readonly { id: string; name: string }[]
+  id: string
+  loading: boolean
+  onSelect: (agentId: string) => void
+  selectedAgentId: string | null
+}) {
+  return (
+    <div className="agent-selector">
+      <label htmlFor={id}>Agent</label>
+      <select disabled={loading || agents.length === 0} id={id} onChange={(event) => onSelect(event.target.value)} value={selectedAgentId ?? ''}>
+        {!selectedAgentId && <option disabled value="">
+          {loading ? 'Loading agents…' : agents.length === 0 ? 'No agents available' : 'Select an agent'}
+        </option>}
+        {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+      </select>
+    </div>
+  )
+}
+
 export function WorkspaceHeader({
   title,
   titleId,

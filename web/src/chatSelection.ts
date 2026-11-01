@@ -5,7 +5,7 @@ import type { ChatMode, ChatSelection } from './workspaceNavigation.ts'
 // the shown conversation always belongs to the shown mode, and switching modes restores the
 // other mode's last selection or that mode's empty state.
 
-type ModeConversation = { id: string; projectId: string | null; parentConversationId?: string | null }
+export type ModeConversation = { id: string; projectId: string | null; parentConversationId?: string | null }
 
 /** Each mode's last settled selection; null until the mode has shown one. */
 export type ChatModeSelections = Readonly<Record<ChatMode, ChatSelection | null>>

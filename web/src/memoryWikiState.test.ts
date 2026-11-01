@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { MemoryWikiPageSummary } from './appTypes.ts'
-import { decodeMemoryMaintenanceStatus, normalizeMemoryWikiQuery, reconcileMemoryWikiSelection } from './memoryWikiState.ts'
+import { decodeMemoryMaintenanceStatus, keepMemoryWikiSelection, normalizeMemoryWikiQuery, reconcileMemoryWikiSelection, resolveWikiAgentId } from './memoryWikiState.ts'
 
 const page = (id: string): MemoryWikiPageSummary => ({
   id,
@@ -20,6 +20,22 @@ test('selection reconciliation preserves a valid selection and selects the first
   assert.equal(reconcileMemoryWikiSelection('b', [page('a'), page('b')]), 'b')
   assert.equal(reconcileMemoryWikiSelection('missing', [page('a'), page('b')]), 'a')
   assert.equal(reconcileMemoryWikiSelection('missing', []), null)
+})
+
+test('a re-read keeps the open page even when unlisted, opens the first when none is open, and clears on an empty Wiki', () => {
+  assert.equal(keepMemoryWikiSelection('missing', [page('a')]), 'missing')
+  assert.equal(keepMemoryWikiSelection(null, [page('a')]), 'a')
+  assert.equal(keepMemoryWikiSelection('missing', []), null)
+})
+
+test('the Wiki keeps its own agent; only a missing choice falls back to the Chat agent, then the first', () => {
+  const agents = [{ id: 'a' }, { id: 'b' }, { id: 'c' }]
+  assert.equal(resolveWikiAgentId('b', agents, 'c'), 'b')
+  assert.equal(resolveWikiAgentId(null, agents, 'c'), 'c')
+  assert.equal(resolveWikiAgentId('deleted', agents, 'c'), 'c')
+  assert.equal(resolveWikiAgentId('deleted', agents, 'deleted'), 'a')
+  assert.equal(resolveWikiAgentId(null, agents, null), 'a')
+  assert.equal(resolveWikiAgentId('b', [], 'c'), null)
 })
 
 test('query truncation follows the API scalar bound without splitting a surrogate pair', () => {

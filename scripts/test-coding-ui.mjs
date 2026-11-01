@@ -680,7 +680,7 @@ async function open({ viewport = { width: 1440, height: 900 }, navigation = null
   return { context, page, state, emitState, shot, overflow }
 }
 
-const coding = { view: 'chat', agentId: agentA, conversationId: c1, settingsSection: 'connections', settingsRegistry: 'providers', wikiPageId: null, chatMode: 'coding' }
+const coding = { view: 'chat', agentId: agentA, conversationId: c1, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'coding' }
 
 try {
   server = await createServer({ root: root + '/web', configFile: root + '/web/vite.config.ts', server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
@@ -895,6 +895,20 @@ try {
       await modeButton('Chat').click()
       await title.filter({ hasText: 'No conversation selected' }).waitFor()
       assert.equal(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentB)
+    })
+    await check('flipping the Chat agent returns to that agent\'s last chat, and Coding keeps its conversation', async () => {
+      assert.deepEqual(await rail.getByLabel('Agent', { exact: true }).inputValue(), agentB)
+      await rail.getByLabel('Agent', { exact: true }).selectOption(agentA)
+      await title.filter({ hasText: 'Notes' }).waitFor()
+      assert.deepEqual(await listed(), ['Plain chat', 'Notes'])
+      await rail.getByLabel('Agent', { exact: true }).selectOption(agentB)
+      await title.filter({ hasText: 'No conversation selected' }).waitFor()
+      await rail.getByLabel('Agent', { exact: true }).selectOption(agentA)
+      await title.filter({ hasText: 'Notes' }).waitFor()
+      await modeButton('Coding').click()
+      await title.filter({ hasText: 'Explore the parser' }).waitFor()
+      await modeButton('Chat').click()
+      await title.filter({ hasText: 'Notes' }).waitFor()
     })
     await check('separate selections: no unexpected requests or page errors', () => assert.deepEqual(state.errors, []))
     await context.close()
@@ -1875,7 +1889,7 @@ try {
   }
   // Subagents under the composer: Main first, live rates, drill-down into a child's live transcript, Back to Main,
   // finished children cleared at the parent's next turn, the coding variant, phones and forced colors.
-  const chat = { view: 'chat', agentId: agentA, conversationId: plain, settingsSection: 'connections', settingsRegistry: 'providers', wikiPageId: null, chatMode: 'conversation' }
+  const chat = { view: 'chat', agentId: agentA, conversationId: plain, settingsSection: 'connections', settingsRegistry: 'providers', chatMode: 'conversation' }
   const subagentEvents = (page, conversationId) => page.waitForFunction((match) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(match)),
     `/conversations/${conversationId}/events`)
   const streamOpen = (page, conversationId) => page.evaluate((match) => window.__sources.some(source => source.readyState !== 2 && source.url.includes(match)),

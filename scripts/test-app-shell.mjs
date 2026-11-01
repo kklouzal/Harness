@@ -186,7 +186,8 @@ try {
     const context = await browser.newContext({ viewport, locale: 'en-US' })
     const page = await context.newPage(); page.setDefaultTimeout(15000)
     const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0,
-      reasoningFails: false, failed: [], callDetailsFails: false, callDetailsOverrides: new Map(), authenticationEvents: new EventEmitter(), providersFail: false }
+      reasoningFails: false, failed: [], callDetailsFails: false, callDetailsOverrides: new Map(), authenticationEvents: new EventEmitter(), providersFail: false,
+      wikiPages: {}, wikiPaged: new Set() }
     page.on('pageerror', (error) => state.errors.push(error.message))
     page.on('requestfailed', (request) => state.failed.push({ path: new URL(request.url()).pathname, error: request.failure()?.errorText }))
     if (clock) await page.clock.install()
@@ -333,7 +334,18 @@ try {
       if (p === `/api/agents/${agentB}/conversations`) return json([conversation(beta, agentB, 'Beta conversation')])
       if (p === `/api/agents/${agentC}/conversations`) return json([])
       if (/\/memory-wiki\/maintenance$/.test(p)) return state.maintenanceFails ? json({ error: 'Controlled status failure' }, 503) : json(maintenance)
-      if (/\/memory-wiki\/directory$/.test(p)) return json({ pages: [], hasMore: false, nextCursor: null })
+      const wikiDirectory = /^\/api\/agents\/([^/]+)\/memory-wiki\/directory$/.exec(p)
+      if (wikiDirectory) {
+        const listed = state.wikiPages[wikiDirectory[1]] ?? []
+        // A paged agent's directory shows one page at a time.
+        if (!state.wikiPaged.has(wikiDirectory[1])) return json({ pages: listed, hasMore: false, nextCursor: null })
+        return url.searchParams.has('after') ? json({ pages: listed.slice(1), hasMore: false, nextCursor: null })
+          : json({ pages: listed.slice(0, 1), hasMore: true, nextCursor: 'later-page' })
+      }
+      const wikiArticle = /^\/api\/agents\/([^/]+)\/memory-wiki\/pages\/([^/]+)$/.exec(p)
+      const wikiPage = wikiArticle && state.wikiPages[wikiArticle[1]]?.find((item) => item.id === wikiArticle[2])
+      if (wikiPage) return json({ ...wikiPage, markdown: `${wikiPage.title} body` })
+      if (/\/memory-wiki\/pages\/[^/]+\/links$/.test(p)) return json({ error: 'Link inspection unavailable' }, 503)
       if (/\/memory-wiki\/curation\/retry$/.test(p)) { state.requeued++; state.maintenanceFails = true; return json({ requeued: 2, remainingFailed: 0 }) }
       if (/\/memory-index$/.test(p)) return json({ pending: 0, running: 0, retrying: 0, quarantined: 0, maxAttempts: 8, failures: [] })
       if (p === '/api/providers' && request.method() === 'POST') return json(null)
@@ -777,7 +789,7 @@ try {
       assert.equal(await page.getByRole('combobox', { name: 'Agent', exact: true }).inputValue(), agentA)
       assert.equal(requested(new RegExp(`/api/agents/${agentB}/conversations`)).length, betaLists)
       assert.equal(requested(new RegExp(`/api/conversations/${alpha}/messages`)).length, alphaReads)
-      const selector = page.locator('.chat-agent-selector')
+      const selector = page.locator('.agent-selector')
       // The rail header, then the Conversation/Coding switch, then the agent selector.
       assert.deepEqual(await selector.evaluate((element) => [element.previousElementSibling?.className,
         element.previousElementSibling?.previousElementSibling?.querySelector('h2')?.textContent]), ['chat-mode-bar', 'Conversations'])
@@ -2484,13 +2496,167 @@ try {
   }
 
   {
+    // Each view's place: Chat returns to an agent's conversation; the Wiki has its own agent and page.
+    const threeAgents = [{ id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: '' },
+      { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: '' },
+      { id: agentC, ownerUserId: 'fixture-user', name: 'Gamma agent', systemPrompt: '' }]
+    const wikiPage = (n, path, title) => ({ id: uuid(n), path, title, createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' })
+    const wikiPages = { [agentA]: [wikiPage(801, 'alpha-first', 'Alpha first'), wikiPage(802, 'alpha-second', 'Alpha second')],
+      [agentB]: [wikiPage(803, 'beta-first', 'Beta first'), wikiPage(804, 'beta-second', 'Beta second')] }
+    const { context, page, state, requested } = await open({ agents: threeAgents })
+    state.wikiPages = wikiPages
+    const viewButton = (name) => page.getByRole('banner').getByRole('button', { name, exact: true })
+    const chatTitle = (name) => page.getByRole('heading', { name, exact: true })
+    const article = (name) => page.locator('#wiki-page-title').filter({ hasText: name })
+    const openWikiPage = (name) => page.locator('.wiki-topic-page').getByRole('button', { name }).click()
+    await page.goto(origin)
+    await chatTitle('Alpha conversation').waitFor()
+    await check('flipping the Chat agent returns to that agent\'s last conversation, also after a reload', async () => {
+      await page.locator('.workspace-list').getByRole('button', { name: /Empty conversation/ }).click()
+      await chatTitle('Empty conversation').waitFor()
+      await page.locator('#chat-agent').selectOption(agentB)
+      await chatTitle('Beta conversation').waitFor()
+      await page.locator('#chat-agent').selectOption(agentA)
+      await chatTitle('Empty conversation').waitFor()
+      assert.equal(await chatTitle('Alpha conversation').count(), 0)
+      await page.reload()
+      await chatTitle('Empty conversation').waitFor()
+      await page.locator('#chat-agent').selectOption(agentB)
+      await chatTitle('Beta conversation').waitFor()
+      await page.locator('#chat-agent').selectOption(agentA)
+      await chatTitle('Empty conversation').waitFor()
+    })
+    await check('the Wiki opens on the Chat agent, then keeps its own agent through Chat and Agents selections', async () => {
+      await viewButton('Memory Wiki').click()
+      await article('Alpha first').waitFor()
+      assert.equal(await page.locator('#wiki-agent').inputValue(), agentA)
+      await openWikiPage('Alpha second')
+      await article('Alpha second').waitFor()
+      await page.getByLabel('Agent', { exact: true }).selectOption(agentB)
+      await article('Beta first').waitFor()
+      await openWikiPage('Beta second')
+      await article('Beta second').waitFor()
+      await viewButton('Chat').click()
+      assert.equal(await page.locator('#chat-agent').inputValue(), agentA, 'the Wiki selector does not move Chat')
+      await chatTitle('Empty conversation').waitFor()
+      await page.locator('#chat-agent').selectOption(agentC)
+      await page.getByText('No conversations yet.', { exact: true }).waitFor()
+      await viewButton('Agents').click()
+      await page.getByRole('button', { name: /^Alpha agent/ }).click()
+      await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Alpha agent')
+      const betaReads = requested(new RegExp(`/api/agents/${agentB}/memory-wiki/directory`)).length
+      const gammaReads = requested(new RegExp(`/api/agents/${agentC}/memory-wiki/directory`)).length
+      await viewButton('Memory Wiki').click()
+      await article('Beta second').waitFor()
+      assert.equal(await page.locator('#wiki-agent').inputValue(), agentB)
+      assert.equal(requested(new RegExp(`/api/agents/${agentC}/memory-wiki/directory`)).length, gammaReads)
+      assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki/directory`)).length, betaReads + 1, 'returning refreshes the listing')
+    })
+    await check('the open Wiki page survives Refresh, and each agent returns to its own page, also after a reload', async () => {
+      await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
+      await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
+      await article('Beta second').waitFor()
+      assert.match(await page.locator('.wiki-topic-page button[aria-current="page"]').textContent(), /^Beta second/)
+      await page.locator('#wiki-agent').selectOption(agentA)
+      await article('Alpha second').waitFor()
+      await page.reload()
+      await article('Alpha second').waitFor()
+      assert.equal(await page.locator('#wiki-agent').inputValue(), agentA)
+      await page.locator('#wiki-agent').selectOption(agentB)
+      await article('Beta second').waitFor()
+      await viewButton('Chat').click()
+      assert.equal(await page.locator('#chat-agent').inputValue(), agentC, 'a reload keeps each view\'s own agent')
+    })
+    await check('a remembered Wiki page that was deleted falls back to the first page on an agent flip', async () => {
+      await viewButton('Memory Wiki').click()
+      await article('Beta second').waitFor()
+      state.wikiPages = { ...wikiPages, [agentA]: [wikiPages[agentA][0]] }
+      await page.locator('#wiki-agent').selectOption(agentA)
+      await article('Alpha first').waitFor()
+      assert.equal(await page.locator('[role="alert"]').count(), 0)
+      state.wikiPages = wikiPages
+    })
+    await check('flipping the Wiki agent from a later directory page reads the new agent once', async () => {
+      state.wikiPaged.add(agentA)
+      await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
+      await page.getByRole('button', { name: 'Next topics' }).click()
+      await article('Alpha second').waitFor()
+      const betaReads = requested(new RegExp(`/api/agents/${agentB}/memory-wiki/directory`)).length
+      await page.locator('#wiki-agent').selectOption(agentB)
+      await article('Beta second').waitFor()
+      assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki/directory`)).length, betaReads + 1)
+      assert.equal(await page.getByRole('button', { name: 'Previous topics' }).isDisabled(), true, 'the old agent\'s position does not carry over')
+      state.wikiPaged.delete(agentA)
+      await page.locator('#wiki-agent').selectOption(agentA)
+      await article('Alpha').first().waitFor()
+    })
+    await check('deleting the Wiki\'s agent falls back to the Chat agent without reading the deleted agent again', async () => {
+      await page.locator('#wiki-agent').selectOption(agentB)
+      await article('Beta second').waitFor()
+      const crossed = (agent, pages) => pages.flatMap((item) => requested(new RegExp(`/api/agents/${agent}/memory-wiki/pages/${item.id}$`)))
+      assert.deepEqual([...crossed(agentA, wikiPages[agentB]), ...crossed(agentB, wikiPages[agentA])], [], 'an agent flip never reads the other agent\'s page')
+      await viewButton('Agents').click()
+      await page.getByRole('button', { name: /^Beta agent/ }).click()
+      await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Beta agent')
+      await page.locator('.agent-danger-zone > summary').click()
+      await page.getByRole('button', { name: 'Delete Beta agent', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+      await page.getByRole('button', { name: /^Beta agent/ }).waitFor({ state: 'detached' })
+      const betaReads = requested(new RegExp(`/api/agents/${agentB}/memory-wiki`)).length
+      await viewButton('Memory Wiki').click()
+      await page.waitForFunction((id) => document.querySelector('#wiki-agent')?.value === id, agentC)
+      await page.getByText('No matching Wiki pages.').waitFor()
+      await page.locator('.workspace-content').getByText('Loading wiki page').waitFor({ state: 'detached' })
+      assert.equal(requested(new RegExp(`/api/agents/${agentB}/memory-wiki`)).length, betaReads)
+      assert.equal(requested(new RegExp(`/api/agents/${agentC}/memory-wiki/pages/`)).length, 0, 'no page of another agent is read under this agent')
+      assert.equal(await page.locator('#wiki-agent option').filter({ hasText: 'Beta agent' }).count(), 0)
+      assert.deepEqual(state.errors, [])
+    })
+    await check('the Wiki selector spans the phone rail', async () => {
+      await page.setViewportSize({ width: 360, height: 800 })
+      const switcher = page.locator('.workspace-pane-switch').getByRole('button', { name: /Wiki pages/ })
+      if (await switcher.count()) await switcher.click()
+      await page.locator('#wiki-agent').waitFor()
+      const fit = await page.locator('#wiki-agent').evaluate((element) => {
+        const box = element.getBoundingClientRect()
+        return box.left >= 0 && box.right <= window.innerWidth && box.width > 200 && document.documentElement.scrollWidth <= window.innerWidth
+      })
+      assert.equal(fit, true)
+      if (process.env.HARNESS_TEST_SCREENSHOT_DIR) {
+        await fs.mkdir(process.env.HARNESS_TEST_SCREENSHOT_DIR, { recursive: true })
+        await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'wiki-phone.png') })
+        await page.setViewportSize({ width: 1400, height: 1000 })
+        await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'wiki-desktop.png') })
+      }
+    })
+    await context.close()
+  }
+
+  {
+    // The Wiki seeds from the Chat agent of the moment it is first shown, not of startup.
+    const { context, page, state } = await open({})
+    state.wikiPages = { [agentB]: [{ id: uuid(805), path: 'beta-only', title: 'Beta only', createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' }] }
+    await page.goto(origin)
+    await check('a Wiki not yet shown takes the Chat agent when first opened', async () => {
+      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
+      await page.locator('#chat-agent').selectOption(agentB)
+      await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
+      await page.getByRole('banner').getByRole('button', { name: 'Memory Wiki', exact: true }).click()
+      await page.locator('#wiki-page-title').filter({ hasText: 'Beta only' }).waitFor()
+      assert.equal(await page.locator('#wiki-agent').inputValue(), agentB)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
     const { context, page, state } = await open({ viewport: { width: 360, height: 800 } })
     await page.goto(origin)
     await check('phone Chat agent selector fits the rail and switches conversations', async () => {
       await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
       // Phones open on the conversation; its back control reveals the conversation rail.
       await page.getByRole('button', { name: 'Conversations', exact: true }).click()
-      const bounds = await page.locator('.chat-agent-selector').evaluate((element) => {
+      const bounds = await page.locator('.agent-selector').evaluate((element) => {
         const rail = element.parentElement.getBoundingClientRect(), field = element.getBoundingClientRect()
         return { railLeft: rail.left, railRight: rail.right, left: field.left, right: field.right, width: field.width }
       })
@@ -2583,7 +2749,7 @@ try {
     const queued = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'queued-turn-1', content: 'Queued work', phase: 'pending' }] },
       conversations: { [alpha]: { agentId: agentA, title: 'Alpha conversation' } } })
     const navigation = JSON.stringify({ view: 'settings', agentId: agentA, conversationId: alpha, settingsSection: 'connections',
-      settingsRegistry: 'providers', wikiPageId: null })
+      settingsRegistry: 'providers' })
     runs[alpha].push(run(uuid(303), alpha, 'running', 9))
     const { context, page, state, gate, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, queued], [WORKSPACE_NAVIGATION_KEY, navigation]] })
     const release = gate(new RegExp(`/api/conversations/${alpha}/runs$`))
@@ -2610,7 +2776,7 @@ try {
     const queued = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'queued-turn-2', content: 'With a file',
       attachmentIds: [file], phase: 'pending' }] }, conversations: { [alpha]: { agentId: agentA, title: 'Alpha conversation' } } })
     const navigation = JSON.stringify({ view: 'chat', agentId: agentA, conversationId: alpha, settingsSection: 'connections',
-      settingsRegistry: 'providers', wikiPageId: null })
+      settingsRegistry: 'providers' })
     const { context, page, state, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, queued], [WORKSPACE_NAVIGATION_KEY, navigation]] })
     await page.addInitScript(() => {
       const nativeFetch = window.fetch

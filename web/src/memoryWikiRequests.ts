@@ -1,9 +1,9 @@
 import type { Dispatch, SetStateAction } from 'react'
 import { api as defaultApi } from './appApi.ts'
 import type { MemoryMaintenanceStatus, MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
-import { decodeMemoryMaintenanceStatus, reconcileMemoryWikiSelection } from './memoryWikiState.ts'
+import type { AgentPlaces } from './agentPlaces.ts'
+import { decodeMemoryMaintenanceStatus, keepMemoryWikiSelection, reconcileMemoryWikiSelection } from './memoryWikiState.ts'
 import { decodeWikiDirectory, decodeWikiLinks, decodeWikiPage, wikiPageEndpoint, type WikiDirectoryPage, type WikiLinks } from './wikiNavigation.ts'
-import type { WorkspaceNavigation } from './workspaceNavigation.ts'
 
 type Setter<T> = Dispatch<SetStateAction<T>>
 
@@ -19,11 +19,16 @@ export type WikiRequestEnvironment = {
   wikiAfter: string | null
   /** `${agentId}:${query}` of the directory whose cursors are in use. */
   wikiDirectoryOwner: { current: string }
+  /** The cursor of the directory page last read for that owner. */
+  wikiDirectoryAfter: { current: string | null }
+  /** The page an agent change should reopen once its directory arrives. */
+  wikiPageRestore: { current: string | null }
   wikiCursorHistory: { current: Array<string | null> }
   wikiPageNavigationPending: { current: boolean }
   wikiListGenerationRef: { current: number }
   wikiPageGenerationRef: { current: number }
-  initialWorkspaceNavigationRef: { readonly current: WorkspaceNavigation | null }
+  agentPlacesRef: { readonly current: AgentPlaces }
+  rememberWikiPage: (agentId: string, pageId: string) => void
   api: typeof defaultApi
   setWikiMaintenance: Setter<MemoryMaintenanceStatus | null>
   setWikiMaintenanceUnavailable: Setter<boolean>
@@ -64,24 +69,31 @@ export function startWikiMaintenanceRead(environment: WikiRequestEnvironment): (
   return () => controller.abort()
 }
 
-/** One bounded directory page. Starting a list invalidates any page/link read at once,
- * and a cursor from another agent or query is never transmitted.
+/** One bounded directory page. Starting a different listing invalidates any page/link read at once;
+ * re-reading the same one leaves what is shown. A cursor from another agent or query is never transmitted.
  * Effect body for deps [active, selectedAgentId, wikiQuery, wikiRefresh, wikiAfter]; returns the abort cleanup. */
 export function startWikiDirectoryRead(environment: WikiRequestEnvironment): (() => void) | undefined {
-  const { active, selectedAgentId, wikiQuery, wikiAfter, wikiDirectoryOwner, wikiCursorHistory, wikiPageNavigationPending, wikiListGenerationRef, wikiPageGenerationRef, initialWorkspaceNavigationRef, api, setWikiLoading, setWikiPageLoading, setWikiPages, setSelectedWikiPageId, setSelectedWikiPage, setWikiLinks, setWikiError, setWikiAfter, setWikiNext } = environment
+  const { active, selectedAgentId, wikiQuery, wikiAfter, wikiDirectoryOwner, wikiCursorHistory, wikiDirectoryAfter, wikiPageRestore, wikiPageNavigationPending, wikiListGenerationRef, wikiPageGenerationRef, agentPlacesRef, api, setWikiLoading, setWikiPageLoading, setWikiPages, setSelectedWikiPageId, setSelectedWikiPage, setWikiLinks, setWikiError, setWikiAfter, setWikiNext } = environment
   if (!active || !selectedAgentId) {
     wikiPageNavigationPending.current = false
     setWikiLoading(false)
     setWikiPageLoading(false)
-    setWikiPages([])
-    setSelectedWikiPageId(null)
-    setSelectedWikiPage(null)
-    setWikiLinks(null)
+    // The listing, position and open page survive leaving the view.
+    if (!selectedAgentId) {
+      setWikiPages([])
+      setSelectedWikiPageId(null)
+      setSelectedWikiPage(null)
+      setWikiLinks(null)
+    }
     return
   }
   const ownerKey = `${selectedAgentId}:${wikiQuery}`
   const changedOwner = wikiDirectoryOwner.current !== ownerKey
   const after = changedOwner ? null : wikiAfter
+  const sameListing = !changedOwner && wikiDirectoryAfter.current === after
+  if (!wikiDirectoryOwner.current.startsWith(`${selectedAgentId}:`))
+    wikiPageRestore.current = agentPlacesRef.current[selectedAgentId]?.wikiPage ?? null
+  wikiDirectoryAfter.current = after
   if (changedOwner) {
     wikiDirectoryOwner.current = ownerKey
     wikiCursorHistory.current = []
@@ -90,21 +102,23 @@ export function startWikiDirectoryRead(environment: WikiRequestEnvironment): (()
   wikiPageNavigationPending.current = true
   const agentId = selectedAgentId
   const generation = ++wikiListGenerationRef.current
-  // Invalidate an old page immediately, including before React processes the
-  // cleared selection. Late responses cannot restore it during a new list load.
-  wikiPageGenerationRef.current++
   const controller = new AbortController()
   setWikiLoading(true)
-  setWikiPages([])
-  setSelectedWikiPageId(null)
-  setSelectedWikiPage(null)
-  setWikiLinks(null)
-  setWikiPageLoading(false)
+  if (!sameListing) {
+    // Invalidate an old page immediately, including before React processes the
+    // cleared selection. Late responses cannot restore it during a new list load.
+    wikiPageGenerationRef.current++
+    setWikiPages([])
+    setSelectedWikiPageId(null)
+    setSelectedWikiPage(null)
+    setWikiLinks(null)
+    setWikiPageLoading(false)
+    setWikiNext(null)
+  }
   setWikiError(null)
   const params = new URLSearchParams({ limit: '50' })
   if (wikiQuery) params.set('query', wikiQuery)
   if (after) params.set('after', after)
-  setWikiNext(null)
   void api<WikiDirectoryPage>(
     `/api/agents/${encodeURIComponent(agentId)}/memory-wiki/directory?${params.toString()}`,
     { signal: controller.signal },
@@ -112,18 +126,22 @@ export function startWikiDirectoryRead(environment: WikiRequestEnvironment): (()
     if (controller.signal.aborted || wikiListGenerationRef.current !== generation) return
     const page = decodeWikiDirectory(value, after)
     const pages = page.pages
-    const restored = initialWorkspaceNavigationRef.current
-    const restoredWikiPageId = restored?.agentId === agentId ? restored.wikiPageId : null
-    if (restoredWikiPageId && restored) restored.wikiPageId = null
+    const restore = wikiPageRestore.current
+    wikiPageRestore.current = null
     setWikiNext(page.nextCursor)
     setWikiPages(pages)
-    setSelectedWikiPageId((current) => reconcileMemoryWikiSelection(restoredWikiPageId ?? current, pages))
+    setSelectedWikiPageId((current) => sameListing && !restore
+      ? keepMemoryWikiSelection(current, pages)
+      : reconcileMemoryWikiSelection(restore ?? current, pages))
   }).catch((error) => {
     if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiListGenerationRef.current === generation) {
-      setWikiPages([])
-      setSelectedWikiPageId(null)
-      setSelectedWikiPage(null)
-      setWikiLinks(null)
+      // A failed re-read leaves what is already shown, beside the error.
+      if (!sameListing) {
+        setWikiPages([])
+        setSelectedWikiPageId(null)
+        setSelectedWikiPage(null)
+        setWikiLinks(null)
+      }
       setWikiError((error as Error).message)
     }
   }).finally(() => {
@@ -136,11 +154,13 @@ export function startWikiDirectoryRead(environment: WikiRequestEnvironment): (()
 }
 
 /** The selected article. Its generation also fences link inspection.
- * Effect body for deps [active, selectedAgentId, selectedWikiPageId]; returns the abort cleanup. */
+ * Effect body for deps [active, selectedAgentId, selectedWikiPageId, wikiRefresh]; returns the abort cleanup. */
 export function startWikiPageRead(environment: WikiRequestEnvironment): (() => void) | undefined {
-  const { active, selectedAgentId, selectedWikiPageId, wikiPageGenerationRef, api, setWikiPageLoading, setSelectedWikiPage, setWikiLinks, setWikiError } = environment
+  const { active, selectedAgentId, selectedWikiPageId, wikiPageGenerationRef, rememberWikiPage, api, setWikiPageLoading, setSelectedWikiPage, setWikiLinks, setWikiError } = environment
   const generation = ++wikiPageGenerationRef.current
   if (!active || !selectedAgentId || !selectedWikiPageId) {
+    // A superseded read's completion no longer owns the loading state.
+    setWikiPageLoading(false)
     setSelectedWikiPage(null)
     setWikiLinks(null)
     return
@@ -151,12 +171,15 @@ export function startWikiPageRead(environment: WikiRequestEnvironment): (() => v
   setWikiLinks(null)
   setWikiError(null)
   const selection = selectedWikiPageId
+  const agentId = selectedAgentId
   void api<unknown>(
-    wikiPageEndpoint(selectedAgentId, selection),
+    wikiPageEndpoint(agentId, selection),
     { signal: controller.signal },
   ).then((value) => {
     if (!controller.signal.aborted && wikiPageGenerationRef.current === generation) {
-      setSelectedWikiPage(decodeWikiPage(value, selection))
+      const page = decodeWikiPage(value, selection)
+      setSelectedWikiPage(page)
+      rememberWikiPage(agentId, page.id)
     }
   }).catch((error) => {
     if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiPageGenerationRef.current === generation) {

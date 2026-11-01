@@ -22,9 +22,10 @@ const navigation: WorkspaceNavigation = {
   conversationId: 'conversation-1',
   settingsSection: 'runtime',
   settingsRegistry: 'providers',
-  wikiPageId: 'wiki:summary',
+  wikiAgentId: 'agent-2',
   chatMode: 'conversation',
   otherModeSelection: null,
+  agentPlaces: { 'agent-1': { conversation: 'conversation-1', coding: 'coding-1', wikiPage: 'page-1' }, 'agent-2': { wikiPage: 'page-2' } },
 }
 
 test('round-trips a validated workspace navigation snapshot', () => {
@@ -69,8 +70,8 @@ test('both Chat page modes’ selections persist; a snapshot with one selection 
 })
 
 test('normalizes empty persisted identifiers to no selection', () => {
-  const storage = storageWith(JSON.stringify({ ...navigation, agentId: '', conversationId: 42, wikiPageId: null }))
-  assert.deepEqual(readWorkspaceNavigation(storage), { ...navigation, agentId: null, conversationId: null, wikiPageId: null })
+  const storage = storageWith(JSON.stringify({ ...navigation, agentId: '', conversationId: 42, wikiAgentId: '' }))
+  assert.deepEqual(readWorkspaceNavigation(storage), { ...navigation, agentId: null, conversationId: null, wikiAgentId: null })
 })
 
 
@@ -97,4 +98,10 @@ test('every Settings section restores, including owner-wide tool services', () =
     writeWorkspaceNavigation(storage, value)
     assert.deepEqual(readWorkspaceNavigation(storage), value)
   }
+})
+
+test('snapshots from before per-agent places restore none, and the Wiki picks its agent when first shown', () => {
+  const { wikiAgentId: _agent, agentPlaces: _places, ...older } = navigation
+  assert.deepEqual(readWorkspaceNavigation(storageWith(JSON.stringify({ ...older, wikiPageId: 'wiki:summary' }))),
+    { ...navigation, wikiAgentId: null, agentPlaces: {} })
 })

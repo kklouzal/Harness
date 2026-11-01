@@ -1,3 +1,4 @@
+import { readAgentPlaces, type AgentPlaces } from './agentPlaces.ts'
 import { workspaceViewIds, type WorkspaceViewId } from './viewArchitecture.ts'
 
 export const WORKSPACE_NAVIGATION_KEY = 'harness.workspace-navigation.v1'
@@ -11,15 +12,18 @@ export type ChatSelection = { agentId: string; conversationId: string | null }
 
 export type WorkspaceNavigation = {
   view: WorkspaceViewId
-  /** The shown selection, which belongs to `chatMode` (and whose agent the other views share). */
+  /** The shown selection, which belongs to `chatMode` (and whose agent views without their own selection share). */
   agentId: string | null
   conversationId: string | null
   settingsSection: SettingsSectionId
   settingsRegistry: SettingsRegistryId
-  wikiPageId: string | null
+  /** Memory Wiki's own agent; null until the Wiki has been shown. */
+  wikiAgentId: string | null
   chatMode: ChatMode
   /** The other Chat page mode's last selection, restored when the mode is switched back. */
   otherModeSelection: ChatSelection | null
+  /** Where each agent's views last were. */
+  agentPlaces: AgentPlaces
 }
 
 type StorageReader = Pick<Storage, 'getItem'>
@@ -59,10 +63,11 @@ export function readWorkspaceNavigation(storage: StorageReader): WorkspaceNaviga
       conversationId: optionalId(record.conversationId),
       settingsSection: record.settingsSection as SettingsSectionId,
       settingsRegistry: record.settingsRegistry as SettingsRegistryId,
-      wikiPageId: optionalId(record.wikiPageId),
+      wikiAgentId: optionalId(record.wikiAgentId),
       chatMode: (record.chatMode as ChatMode | undefined) ?? 'conversation',
       // Snapshots written before per-mode selections hold only the shown mode's selection.
       otherModeSelection: optionalSelection(record.otherModeSelection),
+      agentPlaces: readAgentPlaces(record.agentPlaces),
     }
   } catch {
     return null

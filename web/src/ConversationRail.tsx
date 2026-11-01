@@ -2,7 +2,7 @@ import { memo, useMemo, type FormEvent, type ReactNode } from 'react'
 import type { Agent, Conversation } from './appTypes.ts'
 import type { AttentionPage } from './notifications.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
-import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { AgentSelector, CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 
 /** The accepted bounded attention page and its navigation (owned by App). */
 export type AttentionView = {
@@ -74,20 +74,7 @@ export const ConversationRail = memo(function ConversationRail({
         titleId="conversations-title"
       />
       {modeSwitch}
-      <div className="chat-agent-selector">
-        <label htmlFor="chat-agent">Agent</label>
-        <select
-          disabled={loadingAgents || agents.length === 0}
-          id="chat-agent"
-          onChange={(event) => selectAgent(event.target.value)}
-          value={selectedAgent?.id ?? ''}
-        >
-          {!selectedAgent && <option disabled value="">
-            {loadingAgents ? 'Loading agents…' : agents.length === 0 ? 'No agents available' : 'Select an agent'}
-          </option>}
-          {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-        </select>
-      </div>
+      <AgentSelector agents={agents} id="chat-agent" loading={loadingAgents} onSelect={selectAgent} selectedAgentId={selectedAgent?.id ?? null} />
       {(totalCount > 0 || attention.cursor !== null) && page && <>
         <p className="context-label">Needs input ({totalCount})</p>
         {attention.stale && <p className="muted" role="status">

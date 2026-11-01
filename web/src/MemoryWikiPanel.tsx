@@ -12,6 +12,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { api } from './appApi.ts'
 import type { Agent, MemoryMaintenanceStatus, MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
 import {
+  AgentSelector,
   CountBadge,
   WorkspaceBody,
   WorkspaceContent,
@@ -22,6 +23,9 @@ import {
 } from './AppPrimitives.tsx'
 
 export type MemoryWikiPanelProps = {
+  agents: Agent[]
+  loadingAgents: boolean
+  selectAgent: (agentId: string) => void
   selectedAgent: Agent | null
   selectedWikiPage: MemoryWikiPage | null
   selectedWikiPageId: string | null
@@ -50,7 +54,7 @@ export type MemoryWikiPanelProps = {
 
 /** Lazily loaded Memory Wiki view; all request state is owned by MemoryWikiWorkspace. */
 export function MemoryWikiPanel({
-  selectedAgent, selectedWikiPage, selectedWikiPageId, wikiAfter, wikiCursorHistory, wikiError, wikiLinks,
+  agents, loadingAgents, selectAgent, selectedAgent, selectedWikiPage, selectedWikiPageId, wikiAfter, wikiCursorHistory, wikiError, wikiLinks,
   wikiLoading, wikiMaintenance, wikiMaintenanceUnavailable, wikiNext, wikiPageLoading, wikiPageNavigationPending,
   wikiPages, wikiQuery, wikiQueryInput, setSelectedWikiPageId, setWikiAfter, setWikiLoading,
   setWikiMaintenanceRefresh, setWikiNext, setWikiQuery, setWikiQueryInput, setWikiRefresh,
@@ -70,10 +74,10 @@ export function MemoryWikiPanel({
               {selectedAgent && <button disabled={wikiLoading} onClick={() => setWikiRefresh((value) => value + 1)} type="button">Refresh pages</button>}
               <CountBadge count={wikiPages.length} label={`${wikiPages.length} loaded wiki ${wikiPages.length === 1 ? 'page' : 'pages'}`} />
             </>}
-            eyebrow={selectedAgent ? `Agent · ${selectedAgent.name}` : 'No agent selected'}
             title="Memory Wiki"
             titleId="memory-wiki-title"
           />
+          <AgentSelector agents={agents} id="wiki-agent" loading={loadingAgents} onSelect={selectAgent} selectedAgentId={selectedAgent?.id ?? null} />
           {selectedAgent && <MemoryIndexPanel agentId={selectedAgent.id} key={selectedAgent.id} request={api} />}
           {selectedAgent && <details className="wiki-maintenance" aria-label="Memory maintenance status">
             <summary><span><strong>Maintenance</strong><small>{wikiMaintenance ? `${wikiMaintenance.pageCount} pages · ${wikiMaintenance.dreamBacklog} awaiting review` : wikiMaintenanceUnavailable ? 'Unavailable' : 'Loading…'}</small></span></summary>
