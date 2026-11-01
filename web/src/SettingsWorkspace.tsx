@@ -1082,6 +1082,7 @@ function useSettingsController({
     configureHttps,
     removeReviewedProvider,
     reviewProviderRemoval,
+    cancelProviderRemoval: () => setProviderRemovalReview(null),
     providerRemovalReview,
     goalLedgerDeploymentError,
     disableDesktopNotifications,

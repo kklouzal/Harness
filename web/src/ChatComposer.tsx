@@ -314,6 +314,7 @@ export const ChatComposer = memo(function ChatComposer({
           Expand Reasoning Blocks
         </label>
         <ConfirmButton
+          key={selectedConversationId}
           className="manual-compaction"
           confirmLabel="Confirm clear"
           disabled={contextEmpty || clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}

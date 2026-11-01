@@ -1,4 +1,4 @@
-import { Fragment, memo, type FormEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
+import { Fragment, memo, type FormEvent, type MouseEvent, type ReactNode, useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -11,6 +11,7 @@ import { userQuestionAnswer } from './askUser.ts'
 import { ToolMediaPreview } from './toolMediaPreview.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
+import { useStableCallback } from './workspaceControls.ts'
 import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 import { FileDiffView, ToolCallDetails } from './ToolCallDetails.tsx'
@@ -376,61 +377,123 @@ export function WorkspaceEmptyState({
 }
 
 /**
- * Two-step confirmation for a destructive or costly action, kept inline instead
- * of a blocking browser dialog. The first activation arms the button in place
- * (the same element keeps focus) and shows `message`, which is also announced
- * through a polite live region that describes the button; activating it again
- * runs `onConfirm`. Cancel or Escape disarms, as does the button becoming
- * disabled. The second click of a double-click never confirms, so the warning
- * is always presented first. While armed, Cancel, the button and the message
- * form one compact block (message below) that fits toolbars that do not wrap.
+ * A press this soon after arming answers nothing the user could have read: it is the rest of a
+ * double-click (the usual OS double-click time) or, after `prepare`, a press landing as Confirm appears.
  */
-export function ConfirmButton({ children, confirmLabel, message, onConfirm, disabled = false, className, label, title }: {
+const CONFIRM_ARMING_MS = 500
+
+/**
+ * Two-step confirmation for a destructive or costly action, kept inline instead of a blocking
+ * browser dialog. The first activation arms the button in place (the same element keeps focus and
+ * shows Confirm) beside a Cancel, without moving the layout around it; activating it again runs
+ * `onConfirm`. Cancel, Escape or a press elsewhere disarms, as does the button becoming disabled. A
+ * double-click never confirms. `message` is the Confirm button's tooltip and its screen-reader
+ * description, so state anything the user must see before acting in the surrounding view instead.
+ *
+ * `prepare` lets arming depend on a read: the button arms only if it resolves true, and keyboard
+ * focus returns to it either way. A press inside an ancestor marked `data-confirm-scope` (where that
+ * read's result is shown) does not disarm.
+ */
+export function ConfirmButton({ children, confirmLabel, message, onConfirm, onCancel, prepare, disabled = false, className, label, title }: {
   children: ReactNode
+  /** The Confirm button's accessible name; it must contain "Confirm", its visible text. */
   confirmLabel: string
-  message: string
+  /** A function is read when arming, for text that changes too often to pass through a memoized owner. */
+  message: string | (() => string)
   onConfirm: () => void
+  onCancel?: () => void
+  prepare?: () => Promise<boolean>
   disabled?: boolean
   className?: string
   /** Accessible name while idle, when the visible text alone is ambiguous. */
-  label?: string
+  label?: string | undefined
   /** Hover description of what the action does. */
   title?: string
 }) {
   const [armed, setArmed] = useState(false)
+  const [armedMessage, setArmedMessage] = useState('')
+  const shownMessage = typeof message === 'string' ? message : armedMessage
   const messageId = useId()
   const button = useRef<HTMLButtonElement>(null)
+  const wrapper = useRef<HTMLDivElement>(null)
+  const armedAt = useRef(0)
+  const [preparing, setPreparing] = useState(false)
+  const restoreFocus = useRef(false)
   if (armed && disabled) setArmed(false)
+  // After the commit that re-enables the button: a read that disabled it dropped its focus.
+  useLayoutEffect(() => {
+    if (preparing || disabled || !restoreFocus.current) return
+    restoreFocus.current = false
+    if (document.activeElement === document.body) button.current?.focus()
+  }, [preparing, disabled])
+  const disarm = useStableCallback(() => {
+    setArmed(false)
+    onCancel?.()
+  })
+  useEffect(() => {
+    if (!armed) return
+    const pressedElsewhere = (event: PointerEvent) => {
+      const target = event.target as Element | null
+      if (wrapper.current?.contains(target)) return
+      if (target?.closest('[data-confirm-scope]')?.contains(wrapper.current)) return
+      disarm()
+    }
+    document.addEventListener('pointerdown', pressedElsewhere, true)
+    return () => document.removeEventListener('pointerdown', pressedElsewhere, true)
+  }, [armed, disarm])
+  const justArmed = (event: MouseEvent<HTMLButtonElement>) => event.timeStamp - armedAt.current < CONFIRM_ARMING_MS
+  const arm = () => {
+    armedAt.current = performance.now()
+    if (typeof message === 'function') setArmedMessage(message())
+    setArmed(true)
+  }
   return <>
-    <div className="confirm-action" data-armed={armed ? 'true' : undefined}>
+    <div
+      className="confirm-action"
+      data-armed={armed ? 'true' : undefined}
+      onKeyDown={(event) => {
+        if (armed && event.key === 'Escape') {
+          event.preventDefault()
+          disarm()
+          button.current?.focus()
+        }
+        // A held key auto-repeats the click; only a fresh press can confirm.
+        else if (armed && event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault()
+      }}
+      ref={wrapper}
+    >
       {/* Cancel is inserted before the armed button so that, in end-aligned
           toolbars, the armed button keeps its position under the pointer. */}
-      {armed && <button onClick={() => { setArmed(false); button.current?.focus() }} type="button">Cancel</button>}
+      {armed && <button className={className?.split(' ').filter((name) => !name.startsWith('danger')).join(' ') || undefined} onClick={(event) => {
+        if (event.detail > 1 && justArmed(event)) return
+        disarm()
+        button.current?.focus()
+      }} type="button">Cancel</button>}
       <button
         ref={button}
         aria-describedby={messageId}
-        aria-label={armed ? undefined : label}
-        className={className}
+        aria-label={armed ? confirmLabel : label}
+        className={[className, armed ? 'confirm-action-confirm' : null].filter(Boolean).join(' ') || undefined}
         disabled={disabled}
-        title={title}
+        title={armed ? shownMessage : title}
         onClick={(event) => {
-          if (!armed) setArmed(true)
-          else if (event.detail <= 1) {
+          if (armed) {
+            if ((prepare || event.detail > 1) && justArmed(event)) return
             setArmed(false)
             onConfirm()
-          }
-        }}
-        onKeyDown={(event) => {
-          if (armed && event.key === 'Escape') {
-            event.preventDefault()
-            setArmed(false)
+          } else if (!prepare) arm()
+          else if (!preparing) {
+            setPreparing(true)
+            void prepare().then((ready) => { if (ready) arm() }).finally(() => {
+              restoreFocus.current = true
+              setPreparing(false)
+            })
           }
         }}
         type="button"
-      >{armed ? confirmLabel : children}</button>
-      {armed && <span aria-hidden="true" className="muted confirm-action-message">{message}</span>}
+      >{armed ? 'Confirm' : children}</button>
     </div>
-    <span className="visually-hidden" id={messageId} role="status">{armed ? message : ''}</span>
+    <span className="visually-hidden" id={messageId} role="status">{armed ? shownMessage : ''}</span>
   </>
 }
 

@@ -144,7 +144,6 @@ import {
   acquireRequest,
   adjacentConversationIdAfterDelete,
   applyToolCallStart,
-  conversationDeletionConfirmationMatches,
   conversationSelectionMatches,
   decodeRunProviderMetrics,
   decodeConversationMessages,
@@ -166,9 +165,7 @@ import {
   reconcileConversationResource,
   releaseRequest,
   RunProviderMetricsDecodeError,
-  transitionConversationDeletion,
   transitionConversationLoad,
-  type ConversationDeletionConfirmation,
   type LiveToolCallStart,
   type RequestGuard,
 } from './appState.ts'
@@ -442,8 +439,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const conversationMutationsRef = useRef<RequestGuard>(new Set())
   const [savingConversationId, setSavingConversationId] = useState<string | null>(null)
   const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null)
-  const [conversationDeletionConfirmation, setConversationDeletionConfirmation] =
-    useState<ConversationDeletionConfirmation | null>(null)
   const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
   const [contextEstimate, setContextEstimate] = useState<ContextEstimate | null>(null)
   const [contextEstimateIdentity, setContextEstimateIdentity] = useState<ContextEstimateIdentity | null>(null)
@@ -763,25 +758,18 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     deletionInProgress: deletingConversationId === selectedConversationId,
     localQueuedTurnCount: queuedTurns.length,
   })
-  const conversationDeletionArmed = conversationDeletionAllowed &&
-    conversationDeletionConfirmationMatches(
-      conversationDeletionConfirmation,
-      selectedAgentId && selectedConversationId
-        ? { agentId: selectedAgentId, conversationId: selectedConversationId }
-        : null,
-    )
   const selectedConversationUnsentWork = selectedConversationId
     ? summarizeConversationUnsentWork(composerSession, selectedConversationId, pendingUploadView)
     : null
-  const conversationDeletionAriaLabel = selectedConversation
-    ? conversationDeletionArmed
-      ? `Confirm deletion of conversation ${selectedConversation.title}. This cannot be undone.${
-          selectedConversationUnsentWork?.conversationCount
-            ? ` Local unsent work will also be deleted: ${describeLocalUnsentWork(selectedConversationUnsentWork)}`
-            : ''
-        }`
-      : `Delete conversation ${selectedConversation.title}`
-    : undefined
+  const conversationDeletionLabel = selectedConversation ? `Delete conversation ${selectedConversation.title}` : undefined
+  // Read when arming: the local unsent work changes with every keystroke, and the rail must not.
+  const conversationDeletionMessage = useStableCallback(() => selectedConversation
+    ? `Delete conversation ${selectedConversation.title}? This cannot be undone.${
+        selectedConversationUnsentWork?.conversationCount
+          ? ` Local unsent work will also be deleted: ${describeLocalUnsentWork(selectedConversationUnsentWork)}`
+          : ''
+      }`
+    : '')
 
   useEffect(() => {
     if (!editingQueuedTurn) return
@@ -934,14 +922,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (conversationCatalogAbortRef.current === controller) conversationCatalogAbortRef.current = null
     }
   }, [selectedConversationId, selectedConversation?.providerId, selectedConversation?.selectedModel, conversationLoadEnabled])
-
-  useEffect(() => {
-    setConversationDeletionConfirmation(null)
-  }, [active, selectedAgentId, selectedConversationId])
-
-  useEffect(() => {
-    if (!conversationDeletionAllowed) setConversationDeletionConfirmation(null)
-  }, [conversationDeletionAllowed])
 
   useEffect(() => {
     conversationReloadingRef.current = false
@@ -1717,7 +1697,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const adjacentConversationId = adjacentConversationIdAfterDelete(conversations, conversationId)
     const codingProjectId = codingSnapshot?.conversationId === conversationId ? codingSnapshot.value.projectId : null
     if (!tryAcquireConversationMutation(conversationId)) return
-    setConversationDeletionConfirmation(null)
     setDeletingConversationId(conversationId)
     setChannelError('mutation', null)
     try {
@@ -1749,23 +1728,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           { agentId, conversationId },
         )
     } finally {
-      setConversationDeletionConfirmation(null)
       releaseConversationMutation(conversationId)
       setDeletingConversationId((current) => current === conversationId ? null : current)
     }
-  }
-
-  function confirmConversationDeletion() {
-    const selection = selectedAgentId && selectedConversationId
-      ? { agentId: selectedAgentId, conversationId: selectedConversationId }
-      : null
-    const transition = transitionConversationDeletion(
-      conversationDeletionConfirmation,
-      selection,
-      conversationDeletionAllowed,
-    )
-    setConversationDeletionConfirmation(transition.confirmation)
-    if (transition.shouldDelete) void deleteConversation()
   }
 
   function currentAttachmentScope() {
@@ -2863,7 +2828,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversationEditStatus(null)
   })
   const stableCreateConversation = useStableCallback(createConversation)
-  const stableConfirmConversationDeletion = useStableCallback(confirmConversationDeletion)
+  const stableDeleteConversation = useStableCallback(() => void deleteConversation())
   const stableAnswerQuestion = useStableCallback(answerQuestion)
   const stableDismissQuestion = useStableCallback((executionId: string) => { void dismissQuestion(executionId) })
   // A Plan-mode question asking to switch to Build (ask_user intent request_build_mode): one
@@ -2966,20 +2931,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     pullRequest: codingSession.pullRequest?.value ?? null,
   } : null, [codingSession.mode, codingSession.pullRequest, codingSession.state, selectedCoding])
   const codingManageControls = useMemo(() => selectedCoding && selectedConversation ? <ConversationManageControls
+    conversationId={selectedConversation.id}
     conversationDeletionAllowed={conversationDeletionAllowed}
-    conversationDeletionAriaLabel={conversationDeletionAriaLabel}
-    conversationDeletionArmed={conversationDeletionArmed}
+    conversationDeletionLabel={conversationDeletionLabel}
+    conversationDeletionMessage={conversationDeletionMessage}
     conversationEditStatus={conversationEditStatus}
     deleting={deletingConversationId === selectedConversation.id}
     editConversationTitle={editConversationTitle}
-    confirmConversationDeletion={stableConfirmConversationDeletion}
+    deleteConversation={stableDeleteConversation}
     saveDisabled={selectedConversationMutating || selectedAgentMutating}
     saving={savingConversationId === selectedConversation.id}
     setEditConversationTitle={stableEditConversationTitle}
     updateConversation={stableUpdateConversation}
-  /> : null, [conversationDeletionAllowed, conversationDeletionAriaLabel, conversationDeletionArmed, conversationEditStatus,
+  /> : null, [conversationDeletionAllowed, conversationDeletionLabel, conversationDeletionMessage, conversationEditStatus,
     deletingConversationId, editConversationTitle, savingConversationId, selectedAgentMutating, selectedCoding, selectedConversation,
-    selectedConversationMutating, stableConfirmConversationDeletion, stableEditConversationTitle, stableUpdateConversation])
+    selectedConversationMutating, stableDeleteConversation, stableEditConversationTitle, stableUpdateConversation])
   const codingRailNotice = useMemo(() => codingNotice ? <div className={`coding-notice ${codingNotice.tone} rail-notice`} role="status">
     <p>{codingNotice.text}</p>
     {codingNotice.details.length > 0 && <details><summary>{codingNotice.details.length} large {codingNotice.details.length === 1 ? 'file' : 'files'} left out of history</summary>
@@ -3115,8 +3081,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         selectedConversationMutating={selectedConversationMutating}
         selectedAgentMutating={selectedAgentMutating}
         conversationDeletionAllowed={conversationDeletionAllowed}
-        conversationDeletionArmed={conversationDeletionArmed}
-        conversationDeletionAriaLabel={conversationDeletionAriaLabel}
+        conversationDeletionLabel={conversationDeletionLabel}
+        conversationDeletionMessage={conversationDeletionMessage}
         conversationTitle={conversationTitle}
         newConversationAgentId={newConversationAgentId}
         creatingConversation={creatingConversation}
@@ -3126,7 +3092,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         setNewConversationAgentId={setNewConversationAgentId}
         updateConversation={stableUpdateConversation}
         createConversation={stableCreateConversation}
-        confirmConversationDeletion={stableConfirmConversationDeletion}
+        deleteConversation={stableDeleteConversation}
         selectConversation={selectConversation}
         selectAgent={selectAgent}
         selectView={selectView}

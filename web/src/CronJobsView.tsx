@@ -700,7 +700,7 @@ export function CronJobsView({
                 <dl className="job-metadata"><div><dt>Started</dt><dd>{selectedJob.lastRun.startedAt ? new Date(selectedJob.lastRun.startedAt).toLocaleString() : 'Waiting'}</dd></div><div><dt>Completed</dt><dd>{selectedJob.lastRun.completedAt ? new Date(selectedJob.lastRun.completedAt).toLocaleString() : 'Not yet'}</dd></div></dl>
                 {selectedJob.lastRun.error && <p className="job-error">{selectedJob.lastRun.error}</p>}
               </section>}
-              {selectedJob && <section className="cron-danger-zone"><div><strong>Delete cron job</strong><p>Removes the schedule and its private execution history. Active jobs must be cancelled or allowed to finish first.</p></div><ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={cronJobIsActive(selectedJob) || mutatingJobId !== null}
+              {selectedJob && <section className="cron-danger-zone"><div><strong>Delete cron job</strong><p>Removes the schedule and its private execution history. Active jobs must be cancelled or allowed to finish first.</p></div><ConfirmButton key={selectedJob.id} className="danger-button" confirmLabel="Confirm delete" disabled={cronJobIsActive(selectedJob) || mutatingJobId !== null}
                 message="Delete this scheduled job and its execution history? This cannot be undone."
                 onConfirm={() => void remove(selectedJob)}>{mutatingJobId === selectedJob.id ? 'Deleting…' : 'Delete cron job'}</ConfirmButton></section>}
             </WorkspaceBody>

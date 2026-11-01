@@ -791,12 +791,13 @@ function UpstreamForm({ project, view, changed }: { project: CodingProject; view
     {view.lastFetch && <p className="muted dialog-note">Last sync <time dateTime={view.lastFetch.at}>{new Date(view.lastFetch.at).toLocaleString()}</time>
       {view.lastFetch.status ? ` · ${view.lastFetch.status.replaceAll('_', ' ')}` : ''}{view.lastFetch.error ? ` · ${view.lastFetch.error}` : ''}</p>}
     {sync && <p className={sync.status === 'diverged' ? 'coding-notice danger compact' : 'workspace-success'} role="status">{sync.message}</p>}
+    {view.configured && <p className="muted dialog-note">Remove upstream also deletes the saved token and every branch record. Pull requests stay on GitHub.</p>}
     <div className="dialog-actions">
       <button className="primary-button" disabled={busy !== null} type="submit">
         {busy === 'save' ? 'Verifying with GitHub…' : view.configured ? 'Save GitHub settings' : 'Connect repository'}</button>
       {view.configured && <button className="secondary-button" disabled={busy !== null} onClick={syncNow} type="button">
         <Icon name="refresh" />{busy === 'sync' ? 'Syncing…' : 'Sync from GitHub now'}</button>}
-      {view.configured && <ConfirmButton className="danger-button" confirmLabel="Remove upstream" disabled={busy !== null}
+      {view.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm remove" disabled={busy !== null}
         message="Removes the repository settings, the saved token and every branch record. Pull requests stay on GitHub."
         onConfirm={remove}>Remove upstream</ConfirmButton>}
     </div>
@@ -1014,7 +1015,7 @@ function DeleteProject({ project, deleted }: { project: CodingProject; deleted: 
       : 'Unmounts the share and deletes the project’s checkpoints, rules and credential from Harness; the repository and everything else on the share stay there.'}
       {' '}Branches already pushed to GitHub stay there. A project with conversations cannot be deleted: delete its conversations first.</p>
     {error && <p className="error" role="alert">{error}</p>}
-    <ConfirmButton className="danger-button" confirmLabel="Delete permanently" disabled={busy}
+    <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={busy}
       message={`Delete “${project.name}” and everything Harness stores for it? This cannot be undone.`} onConfirm={() => void remove()}>
       {busy ? 'Deleting…' : 'Delete project'}</ConfirmButton>
   </div>

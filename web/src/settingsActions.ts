@@ -366,8 +366,9 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
   // Removal is two steps: this read admits like a write (so no other registry
   // change interleaves with it) and shows the preview's consequences inline;
   // removeReviewedProvider then sends that preview's expectations once.
-  async function reviewProviderRemoval(provider: ProviderRecord) {
-    if (providerMutation !== null || providerMutationPendingRef.current) return
+  // True when the removal can be confirmed; a blocker is shown instead.
+  async function reviewProviderRemoval(provider: ProviderRecord): Promise<boolean> {
+    if (providerMutation !== null || providerMutationPendingRef.current) return false
     providerMutationPendingRef.current = true
     providerLoadGenerationRef.current += 1
     setProvidersLoading(false)
@@ -378,9 +379,12 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     try {
       const preview = decodeProviderDeletionPreview(await api<unknown>(
         `/api/providers/${encodeURIComponent(provider.id)}/deletion-preview`), provider.id)
-      if (selectedSettingsProviderIdRef.current === provider.id) setProviderRemovalReview(preview)
+      if (selectedSettingsProviderIdRef.current !== provider.id) return false
+      setProviderRemovalReview(preview)
+      return providerDeletionBlocker(preview) === null
     } catch (error) {
       setProviderError(error instanceof Error ? error.message : 'Provider removal could not be reviewed.')
+      return false
     } finally {
       providerMutationPendingRef.current = false
       setProviderMutation(null)

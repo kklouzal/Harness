@@ -193,7 +193,7 @@ legend { padding-inline: var(--space-1); color: var(--color-heading); font-size:
 :focus-visible { outline: var(--focus-ring); outline-offset: 2px; }
 :is(.workspace-row, .job-list-row, .provider-card-select, .wiki-topic-page button, .wiki-topic-folder summary,
   .provider-row-actions button, .jobs-inspector-toggle, .workspace-pane-switch button,
-  .conversation-controls > summary, .wiki-maintenance summary, .agent-danger-zone > summary, .provider-danger-zone > summary,
+  .conversation-controls > summary, .wiki-maintenance summary,
   .goal-ledger-inspector > summary, .workspace-body, .workspace-list, .messages, .jobs-inspector-body, .error-list,
   .assistant-message-body pre, .assistant-message-table-scroll, .language-pack-table, .tool-bubble pre, .job-output pre, .help-content pre,
   .interactive-terminal-scroll, .unsent-work, .status-list,
@@ -324,9 +324,11 @@ h3 { margin: 0; color: var(--color-heading); font-size: var(--text-sm); font-wei
 .unsent-work span { display: flex; flex: none; }
 .unsent-work button { min-height: 1.75rem; padding: 0 0.625rem; border-color: var(--color-border-strong); color: var(--color-heading); font-size: var(--text-xs); }
 .unsent-work span > button:first-child { border-radius: var(--radius-xs) 0 0 var(--radius-xs); }
-/* Remove is an inline ConfirmButton; its wrapper is display: contents while idle. */
-.unsent-work span > .confirm-action > button:last-of-type { border-left: 0; border-radius: 0 var(--radius-xs) var(--radius-xs) 0; color: var(--color-error-text); }
-.unsent-work span.attention button:first-child { border-color: var(--color-warning-border); color: var(--color-warning); }
+/* Remove is an inline ConfirmButton joined to the row; its wrapper is display: contents while idle. */
+.unsent-work span > .confirm-action[data-armed] { gap: 0; }
+.unsent-work span > .confirm-action > button { border-left: 0; border-radius: 0; }
+.unsent-work span > .confirm-action > button:last-of-type { border-radius: 0 var(--radius-xs) var(--radius-xs) 0; color: var(--color-error-text); }
+.unsent-work span.attention > button:first-child { border-color: var(--color-warning-border); color: var(--color-warning); }
 .unsent-work button:disabled { cursor: not-allowed; opacity: 0.7; }
 
 /* Canonical composition path for every application view. */
@@ -490,11 +492,13 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .agent-selector label { margin: 0; }
 .agent-selector select { width: 100%; min-width: 0; margin-top: 0.375rem; text-overflow: ellipsis; }
 
-/* Two-step confirmation (AppPrimitives ConfirmButton): idle it is just the button; armed,
-   Cancel + confirm sit on one row with the warning below, never widening the toolbar. */
+/* Two-step confirmation (AppPrimitives ConfirmButton): idle it is just the button; armed, Cancel
+   and Confirm sit in one line. (The phone composer gives them their own row.) */
 .confirm-action { display: contents; }
-.confirm-action[data-armed] { display: inline-grid; grid-template-columns: auto auto; align-items: center; gap: 0.375rem var(--space-2); }
-.confirm-action-message { grid-column: 1 / -1; width: 0; min-width: 100%; font-size: var(--text-xs); line-height: 1.45; }
+.confirm-action[data-armed] { display: inline-flex; flex: none; align-items: stretch; gap: var(--space-2); }
+.confirm-action[data-armed] > button { flex: none; margin: 0; white-space: nowrap; }
+/* Confirm is the action: a danger button already says so; any other takes the accent. */
+.confirm-action-confirm:not(.danger, .danger-button) { border-color: var(--color-accent-strong); color: var(--color-accent-strong); }
 
 /* Runtime inspector (chat). */
 .jobs-inspector { display: flex; min-width: 0; min-height: 0; overflow: hidden; flex-direction: column; border-left: 1px solid var(--color-border); background: var(--color-surface); }
@@ -794,21 +798,14 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .provider-live-status strong { color: var(--color-accent-soft); font-weight: 600; }
 .provider-detail-actions { display: flex; gap: var(--space-2); margin-top: var(--space-3); flex-wrap: wrap; }
 .provider-detail-actions button, .provider-auth-card .secondary-button, .provider-auth-login-flow .secondary-button { min-height: var(--control-height-sm); padding: 0 var(--space-3); font-size: var(--text-xs); }
-/* Destructive actions sit behind one disclosure pattern for agents and providers. */
+/* One compact danger row for agents and providers: the action is visible and asks once. */
 .provider-danger-zone { margin: var(--space-4) calc(-1 * var(--space-5)) calc(-1 * var(--space-4)); border-radius: 0 0 var(--radius-surface) var(--radius-surface); overflow: hidden; }
-:is(.agent-danger-zone, .provider-danger-zone) { border-top: 1px solid #33232a; background: #110d0f; }
-:is(.agent-danger-zone, .provider-danger-zone) > summary { display: flex; align-items: center; justify-content: space-between; min-height: 2.75rem; gap: var(--space-4); padding: var(--space-2) var(--space-4); color: #d8a8b3; list-style: none; transition: background-color var(--duration) ease, color var(--duration) ease; }
-:is(.agent-danger-zone, .provider-danger-zone) > summary::-webkit-details-marker { display: none; }
-:is(.agent-danger-zone, .provider-danger-zone) > summary:hover { color: var(--color-danger); background: #1e1116; }
-:is(.agent-danger-zone, .provider-danger-zone) > summary strong, :is(.agent-danger-zone, .provider-danger-zone) > summary small { display: block; }
-:is(.agent-danger-zone, .provider-danger-zone) > summary strong { font-size: var(--text-xs); font-weight: 600; }
-:is(.agent-danger-zone, .provider-danger-zone) > summary small { margin-top: 0.0625rem; color: #a88d94; font-size: var(--text-2xs); }
-:is(.agent-danger-zone, .provider-danger-zone) > summary > span:last-child { transition: transform var(--duration) var(--ease); }
-:is(.agent-danger-zone, .provider-danger-zone)[open] > summary > span:last-child { transform: rotate(90deg); }
-:is(.agent-danger-zone, .provider-danger-zone) > div { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); padding: var(--space-3) var(--space-4); border-top: 1px solid #33202a; background: #180f13; }
+:is(.agent-danger-zone, .provider-danger-zone) { border-top: 1px solid #33232a; background: #18101a; }
+:is(.agent-danger-zone, .provider-danger-zone) > div { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); min-height: 2.75rem; padding: var(--space-2) var(--space-4); }
+:is(.agent-danger-zone, .provider-danger-zone) > div + div { border-top: 1px solid #33202a; }
 :is(.agent-danger-zone, .provider-danger-zone) p { max-width: 46rem; margin: 0; color: #bda0a7; font-size: var(--text-xs); line-height: 1.5; }
-.agent-danger-zone > div > div > strong { color: #f2c7d0; font-size: var(--text-sm); font-weight: 600; }
-.agent-danger-zone > div > div > strong + p { margin-top: 0.2rem; }
+:is(.agent-danger-zone, .provider-danger-zone) > div > div > strong { color: #f2c7d0; font-size: var(--text-sm); font-weight: 600; }
+:is(.agent-danger-zone, .provider-danger-zone) > div > div > strong + p { margin-top: 0.125rem; }
 .settings-form small { display: block; margin-top: 0.375rem; color: var(--color-muted); font-size: var(--text-xs); font-weight: 450; line-height: 1.45; }
 .settings-form fieldset > :is(input, select, small) + label, .settings-actions { margin-top: var(--space-3); }
 .settings-input-suffix { display: flex; align-items: stretch; margin-top: 0.375rem; }
@@ -1021,7 +1018,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: var(--text
 .conversation-controls[open] > summary::before { transform: rotate(90deg); }
 .conversation-controls > summary:hover { color: var(--color-text); background: var(--color-surface-hover); }
 .conversation-controls[open] > summary { color: var(--color-accent-soft); }
-.conversation-controls .danger-button { margin-top: var(--space-3); }
+.conversation-controls .danger-button, .conversation-controls .confirm-action[data-armed] { margin-top: var(--space-3); }
 .create-form, .edit-form { padding: var(--space-1) var(--space-4) var(--space-4); flex: none; background: var(--color-surface); }
 .create-form > button { width: 100%; }
 .conversation-controls label { margin-bottom: var(--space-2); }
@@ -2003,6 +2000,7 @@ article[data-role] > .subagent-link { margin-top: var(--space-2); }
   .https-certificate-details div { grid-template-columns: minmax(0, 1fr); gap: 0.125rem; }
   :is(.agent-danger-zone, .provider-danger-zone) > div, .cron-danger-zone, .https-status-line, .provider-auth-error, .provider-auth-connected { align-items: stretch; flex-direction: column; }
   :is(.agent-danger-zone, .provider-danger-zone, .cron-danger-zone) .danger-button, .provider-auth-error button { width: 100%; }
+  :is(.agent-danger-zone, .provider-danger-zone, .cron-danger-zone) .confirm-action[data-armed] > button { flex: 1 1 0; width: auto; }
   .provider-danger-zone { margin-inline: calc(-1 * var(--space-4)); }
   .provider-auth-actions { justify-content: flex-start; width: 100%; }
   .provider-auth-actions label { min-width: 0; flex: 1 1 10rem; }

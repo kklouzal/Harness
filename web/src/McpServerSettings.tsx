@@ -367,7 +367,7 @@ export function McpServerRegistry({ active, onSelect, request = api, children }:
         <WorkspaceSurfaceHeader title="Delete server" titleId="mcp-server-delete-title"
           description="Removes the server, its stored credential and its tools from every conversation." />
         <div className="settings-actions">
-          <ConfirmButton className="danger" confirmLabel="Confirm deletion" disabled={busyAny} label={`Delete ${selected.name}`}
+          <ConfirmButton key={selected.id} className="danger" confirmLabel="Confirm deletion" disabled={busyAny} label={`Delete ${selected.name}`}
             message={`Delete ${selected.name}? Its tools disappear from every conversation from the next turn and its stored credential is deleted. Past transcripts keep their tool calls.`}
             onConfirm={() => void deleteServer(selected)}>Delete server</ConfirmButton>
         </div>
@@ -614,7 +614,7 @@ function McpToolRow({ server, tool, busy, onChange, onApprove }: {
       <p className="muted">Lines marked − are the approved definition the model sees now; lines marked + are what the server advertises instead.</p>
       <div className="mcp-definition-diff"><FileDiffView diff={pendingDiff} label={`${tool.name} definition changes`} /></div>
       <div className="settings-actions">
-        <ConfirmButton confirmLabel="Confirm approval" disabled={disabled} label={`Approve the changed definition of ${tool.name}`}
+        <ConfirmButton key={server.id} confirmLabel="Confirm approval" disabled={disabled} label={`Approve the changed definition of ${tool.name}`}
           message={`Approve the new definition of ${tool.name}? Conversations that use it are offered the new definition from their next turn.`}
           onConfirm={onApprove}>Approve change</ConfirmButton>
       </div>

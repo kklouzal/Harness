@@ -290,36 +290,6 @@ export function conversationSelectionMatches(
     request.conversationId === current.conversationId
 }
 
-export type ConversationDeletionConfirmation = {
-  agentId: string
-  conversationId: string
-}
-
-type ConversationDeletionTransition = {
-  confirmation: ConversationDeletionConfirmation | null
-  shouldDelete: boolean
-}
-
-export function conversationDeletionConfirmationMatches(
-  confirmation: ConversationDeletionConfirmation | null,
-  selection: ConversationDeletionConfirmation | null,
-): boolean {
-  return Boolean(confirmation && selection && confirmation.agentId === selection.agentId &&
-    confirmation.conversationId === selection.conversationId)
-}
-
-export function transitionConversationDeletion(
-  confirmation: ConversationDeletionConfirmation | null,
-  selection: ConversationDeletionConfirmation | null,
-  eligible: boolean,
-): ConversationDeletionTransition {
-  if (!selection || !eligible) return { confirmation: null, shouldDelete: false }
-  if (conversationDeletionConfirmationMatches(confirmation, selection)) {
-    return { confirmation: null, shouldDelete: true }
-  }
-  return { confirmation: selection, shouldDelete: false }
-}
-
 /** The conversation shown after deleting the shown one: its neighbour in the Chat rail
  * (ordinary conversations only); none for a coding conversation, so Coding mode shows its empty
  * state rather than a conversation of the other mode. */

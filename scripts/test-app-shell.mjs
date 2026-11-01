@@ -912,20 +912,64 @@ try {
       assert.equal(await confirm.evaluate((element) => element === document.activeElement), true)
       await page.getByRole('status').filter({ hasText: 'the next message starts with no prior conversation context' }).waitFor()
       assert.equal(writes('POST', /context-reset$/).length, 0)
+      // The armed state is Cancel and Confirm on one line: no paragraph, no taller composer.
+      const armed = page.locator('.confirm-action[data-armed]')
+      assert.deepEqual((await armed.locator('button').allTextContents()), ['Cancel', 'Confirm'])
+      assert.ok((await armed.boundingBox()).height < 48, 'the armed control stays one line')
+      assert.match(await confirm.getAttribute('title'), /next message starts with no prior conversation context/)
       await confirm.click()
       await page.waitForFunction(() => document.querySelector('.manual-compaction')?.textContent === 'Clear Ctx')
       assert.equal(writes('POST', /context-reset$/).length, 1)
     })
 
+    await check('an armed confirmation cancels by Escape, by Cancel or by pressing elsewhere, and a double-click never confirms', async () => {
+      const clear = page.getByRole('button', { name: 'Clear Ctx', exact: true })
+      const confirm = page.getByRole('button', { name: 'Confirm clear', exact: true })
+      const resets = writes('POST', /context-reset$/).length
+      const composer = page.locator('.composer-actions')
+      if (await clear.isDisabled()) await page.getByRole('button', { name: 'Compact' }).waitFor()
+      if (!(await clear.isDisabled())) {
+        const height = (await composer.boundingBox()).height
+        await clear.click(); await confirm.waitFor()
+        assert.ok(Math.abs((await composer.boundingBox()).height - height) < 2, 'arming does not change the composer height')
+        await page.keyboard.press('Escape'); await clear.waitFor()
+        assert.equal(await clear.evaluate((element) => element === document.activeElement), true)
+        await clear.click()
+        await page.locator('.confirm-action[data-armed]').getByRole('button', { name: 'Cancel', exact: true }).focus()
+        await page.keyboard.press('Escape'); await clear.waitFor()
+        await clear.click(); await confirm.waitFor()
+        await page.locator('#messages-title').click(); await clear.waitFor()
+        await clear.dblclick(); await page.waitForTimeout(100)
+        assert.equal(writes('POST', /context-reset$/).length, resets, 'a double-click confirmed')
+        assert.equal(await confirm.count(), 1, 'a double-click stays armed')
+        // A deliberate second press after the double-click window is not swallowed.
+        await page.waitForTimeout(450)
+        await page.locator('.confirm-action[data-armed]').getByRole('button', { name: 'Cancel', exact: true }).click(); await clear.waitFor()
+      }
+    })
+
     await check('provider removal shows the reviewed consequences inline, then deletes once with them', async () => {
       await page.getByRole('button', { name: 'Settings', exact: true }).click()
       await page.locator('.provider-card-select').filter({ hasText: 'Fixture provider' }).click()
-      await page.locator('.provider-danger-zone > summary').click()
-      await page.getByRole('button', { name: 'Review removal of Fixture provider', exact: true }).click()
-      await page.getByText('2 conversations will move to the default chat provider “Replacement provider” using model “replacement-model”', { exact: false }).waitFor()
+      await page.getByRole('button', { name: 'Remove Fixture provider', exact: true }).click()
+      const impact = page.locator('.provider-removal-review')
+      await impact.getByText('2 conversations will move to the default chat provider “Replacement provider” using model “replacement-model”', { exact: false }).waitFor()
+      const confirmRemoval = page.getByRole('button', { name: 'Confirm removal', exact: true })
+      await confirmRemoval.waitFor()
+      assert.equal(writes('DELETE', /^\/api\/providers\//).length, 0)
+      // Reading the impact does not cancel; Cancel leaves no stale impact behind.
+      await impact.getByText('2 conversations will move', { exact: false }).click()
+      await confirmRemoval.waitFor()
+      await page.locator('.provider-danger-zone').getByRole('button', { name: 'Cancel', exact: true }).click()
+      assert.equal(await impact.count(), 0)
       assert.equal(writes('DELETE', /^\/api\/providers\//).length, 0)
       await page.getByRole('button', { name: 'Remove Fixture provider', exact: true }).click()
-      await page.getByRole('button', { name: 'Confirm removal', exact: true }).click()
+      await confirmRemoval.waitFor()
+      // A press landing as Confirm appears is ignored: the impact has to be readable first.
+      await confirmRemoval.click()
+      assert.equal(writes('DELETE', /^\/api\/providers\//).length, 0, 'a press right after the read confirmed')
+      await page.waitForTimeout(550)
+      await confirmRemoval.click()
       await page.getByRole('status').filter({ hasText: 'Provider removed.' }).waitFor()
       const removals = writes('DELETE', /^\/api\/providers\//)
       assert.equal(removals.length, 1)
@@ -937,7 +981,6 @@ try {
 
     await check('agent deletion names its consequences inline and deletes only when confirmed', async () => {
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
-      await page.locator('.agent-danger-zone > summary').click()
       await page.getByRole('button', { name: 'Delete Alpha agent', exact: true }).click()
       await page.getByRole('status').filter({ hasText: 'Permanently delete agent “Alpha agent”' }).waitFor()
       await page.keyboard.press('Escape')
@@ -2417,7 +2460,6 @@ try {
       assert.equal(await page.locator('#message').inputValue(), 'Preserve Chat Alpha')
       assert.equal(await page.locator('#chat-agent option').filter({ hasText: 'Gamma agent' }).count(), 1)
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
-      await page.locator('.agent-danger-zone > summary').click()
       await page.getByRole('button', { name: 'Delete Gamma agent', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
       await page.getByRole('button', { name: /^Gamma agent/ }).waitFor({ state: 'detached' })
@@ -2436,7 +2478,6 @@ try {
     await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
     await check('delete confirmation resets with the editor target and a delayed delete preserves newly selected Chat', async () => {
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
-      await page.locator('.agent-danger-zone > summary').click()
       await page.getByRole('button', { name: 'Delete Alpha agent', exact: true }).click()
       await page.getByRole('button', { name: /^Beta agent/ }).click()
       assert.equal(await page.getByRole('button', { name: 'Confirm delete', exact: true }).count(), 0)
@@ -2483,7 +2524,6 @@ try {
       assert.equal(await selector.inputValue(), agentC)
       await page.getByText('No conversations yet.', { exact: true }).waitFor()
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
-      await page.locator('.agent-danger-zone > summary').click()
       await page.getByRole('button', { name: 'Delete First agent', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
       await page.getByRole('heading', { name: 'No agent selected' }).waitFor()
@@ -2598,7 +2638,6 @@ try {
       await viewButton('Agents').click()
       await page.getByRole('button', { name: /^Beta agent/ }).click()
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Beta agent')
-      await page.locator('.agent-danger-zone > summary').click()
       await page.getByRole('button', { name: 'Delete Beta agent', exact: true }).click()
       await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
       await page.getByRole('button', { name: /^Beta agent/ }).waitFor({ state: 'detached' })

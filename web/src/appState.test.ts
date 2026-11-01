@@ -8,7 +8,6 @@ import {
   latestRequestGuard,
   adjacentConversationIdAfterDelete,
   applyToolCallStart,
-  conversationDeletionConfirmationMatches,
   conversationSelectionMatches,
   decodeRunProviderMetrics,
   decodeRunsProviderMetrics,
@@ -32,7 +31,6 @@ import {
   toolBubblePresentation,
   toolGroupPresentation,
   isRecentToolCompletion,
-  transitionConversationDeletion,
   transitionConversationLoad,
 } from './appState.ts'
 import { reconcileRuns } from './runStatus.ts'
@@ -201,43 +199,6 @@ test('save and delete share one same-resource mutation guard', () => {
   const conversationMutation = acquireRequest(new Set<string>(), 'conversation-a')
   assert.strictEqual(acquireRequest(agentMutation, 'agent-a'), agentMutation)
   assert.strictEqual(acquireRequest(conversationMutation, 'conversation-a'), conversationMutation)
-})
-
-test('conversation deletion first click arms only and second click requests deletion', () => {
-  const selection = { agentId: 'agent-a', conversationId: 'conversation-a' }
-  const armed = transitionConversationDeletion(null, selection, true)
-  assert.deepEqual(armed, { confirmation: selection, shouldDelete: false })
-
-  const confirmed = transitionConversationDeletion(armed.confirmation, selection, true)
-  assert.deepEqual(confirmed, { confirmation: null, shouldDelete: true })
-})
-
-test('conversation deletion confirmation is scoped and resets when ineligible', () => {
-  const armed = { agentId: 'agent-a', conversationId: 'conversation-a' }
-  assert.equal(conversationDeletionConfirmationMatches(armed, armed), true)
-  assert.equal(conversationDeletionConfirmationMatches(armed, {
-    agentId: 'agent-a', conversationId: 'conversation-b',
-  }), false)
-  assert.equal(conversationDeletionConfirmationMatches(armed, {
-    agentId: 'agent-b', conversationId: 'conversation-a',
-  }), false)
-  assert.deepEqual(
-    transitionConversationDeletion(armed, {
-      agentId: 'agent-a', conversationId: 'conversation-b',
-    }, true),
-    {
-      confirmation: { agentId: 'agent-a', conversationId: 'conversation-b' },
-      shouldDelete: false,
-    },
-  )
-  assert.deepEqual(transitionConversationDeletion(armed, armed, false), {
-    confirmation: null,
-    shouldDelete: false,
-  })
-  assert.deepEqual(transitionConversationDeletion(armed, null, true), {
-    confirmation: null,
-    shouldDelete: false,
-  })
 })
 
 const listed = (...ids: string[]) => ids.map((id) => ({ id, projectId: id.startsWith('coding') ? 'project' : null }))

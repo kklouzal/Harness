@@ -1174,7 +1174,7 @@ try {
       await shot('desktop-settings-storage')
       await dialog.getByRole('tab', { name: 'Delete' }).click()
       await dialog.getByRole('button', { name: 'Delete project' }).click()
-      await dialog.getByRole('button', { name: 'Delete permanently' }).click()
+      await dialog.getByRole('button', { name: 'Confirm delete' }).click()
       await dialog.getByRole('alert').getByText('The project still has 3 conversations; delete them first.').waitFor()
       await dialog.getByRole('tab', { name: 'General' }).click()
       await dialog.getByRole('button', { name: 'Open in Settings → Rules' }).click()

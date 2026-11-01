@@ -2,7 +2,7 @@ import { memo, useMemo, type FormEvent, type ReactNode } from 'react'
 import type { Agent, Conversation } from './appTypes.ts'
 import type { AttentionPage } from './notifications.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
-import { AgentSelector, CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { AgentSelector, ConfirmButton, CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 
 /** The accepted bounded attention page and its navigation (owned by App). */
 export type AttentionView = {
@@ -30,8 +30,8 @@ type ConversationRailProps = {
   selectedConversationMutating: boolean
   selectedAgentMutating: boolean
   conversationDeletionAllowed: boolean
-  conversationDeletionArmed: boolean
-  conversationDeletionAriaLabel: string | undefined
+  conversationDeletionLabel: string | undefined
+  conversationDeletionMessage: () => string
   conversationTitle: string
   newConversationAgentId: string
   creatingConversation: boolean
@@ -41,7 +41,7 @@ type ConversationRailProps = {
   setNewConversationAgentId: (value: string) => void
   updateConversation: (event: FormEvent) => void
   createConversation: (event: FormEvent) => void
-  confirmConversationDeletion: () => void
+  deleteConversation: () => void
   selectConversation: (conversationId: string) => void
   selectAgent: (agentId: string) => void
   selectView: (view: WorkspaceViewId) => void
@@ -56,9 +56,9 @@ export const ConversationRail = memo(function ConversationRail({
   agents, conversations, attention, selectedAgent, selectedConversation, selectedConversationId,
   loadingAgents, loadingConversations, editConversationTitle, conversationEditStatus, savingConversationId,
   deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
-  conversationDeletionArmed, conversationDeletionAriaLabel, conversationTitle, newConversationAgentId,
+  conversationDeletionLabel, conversationDeletionMessage, conversationTitle, newConversationAgentId,
   creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
-  setNewConversationAgentId, updateConversation, createConversation, confirmConversationDeletion,
+  setNewConversationAgentId, updateConversation, createConversation, deleteConversation,
   selectConversation, selectAgent, selectView, openChannelConversation, modeSwitch,
 }: ConversationRailProps) {
   const page = attention.page
@@ -134,13 +134,14 @@ export const ConversationRail = memo(function ConversationRail({
             ))}
           </div>
           {selectedConversation && <ConversationManageControls
+            conversationId={selectedConversation.id}
             conversationDeletionAllowed={conversationDeletionAllowed}
-            conversationDeletionAriaLabel={conversationDeletionAriaLabel}
-            conversationDeletionArmed={conversationDeletionArmed}
+            conversationDeletionLabel={conversationDeletionLabel}
+            conversationDeletionMessage={conversationDeletionMessage}
             conversationEditStatus={conversationEditStatus}
             deleting={deletingConversationId === selectedConversation.id}
             editConversationTitle={editConversationTitle}
-            confirmConversationDeletion={confirmConversationDeletion}
+            deleteConversation={deleteConversation}
             saveDisabled={selectedConversationMutating || selectedAgentMutating}
             saving={savingConversationId === selectedConversation.id}
             setEditConversationTitle={setEditConversationTitle}
@@ -169,20 +170,21 @@ export const ConversationRail = memo(function ConversationRail({
 
 /** Rename and delete for the selected conversation; shared by the conversation and project rails. */
 export function ConversationManageControls({
-  editConversationTitle, conversationEditStatus, saving, deleting, saveDisabled, conversationDeletionAllowed,
-  conversationDeletionArmed, conversationDeletionAriaLabel, setEditConversationTitle, updateConversation, confirmConversationDeletion,
+  conversationId, editConversationTitle, conversationEditStatus, saving, deleting, saveDisabled, conversationDeletionAllowed,
+  conversationDeletionLabel, conversationDeletionMessage, setEditConversationTitle, updateConversation, deleteConversation,
 }: {
+  conversationId: string
   editConversationTitle: string
   conversationEditStatus: string | null
   saving: boolean
   deleting: boolean
   saveDisabled: boolean
   conversationDeletionAllowed: boolean
-  conversationDeletionArmed: boolean
-  conversationDeletionAriaLabel: string | undefined
+  conversationDeletionLabel: string | undefined
+  conversationDeletionMessage: () => string
   setEditConversationTitle: (value: string) => void
   updateConversation: (event: FormEvent) => void
-  confirmConversationDeletion: () => void
+  deleteConversation: () => void
 }) {
   return (
     <details className="conversation-controls">
@@ -195,17 +197,17 @@ export function ConversationManageControls({
           </button>
           {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
         </div>
-        <button
-          aria-label={conversationDeletionAriaLabel}
+        <ConfirmButton
           className="danger-button"
+          confirmLabel="Confirm delete"
           disabled={!conversationDeletionAllowed}
-          onClick={confirmConversationDeletion}
-          type="button"
+          key={conversationId}
+          label={conversationDeletionLabel}
+          message={conversationDeletionMessage}
+          onConfirm={deleteConversation}
         >
-          {deleting
-            ? 'Deleting…'
-            : conversationDeletionArmed ? 'Confirm' : 'Delete conversation'}
-        </button>
+          {deleting ? 'Deleting…' : 'Delete conversation'}
+        </ConfirmButton>
       </form>
     </details>
   )

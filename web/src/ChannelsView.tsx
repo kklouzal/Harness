@@ -1140,7 +1140,7 @@ export function ChannelSettings({
 
   const actions = bindingsActive ? <button type="button" disabled={loading || mutation} onClick={() => void load()}>Refresh bindings</button> : selectedAccount ? <>
     <button aria-label={`${selectedAccount.enabled ? 'Disable' : 'Enable'} ${selectedAccount.name}`} disabled={mutation || !selectedAccount.enabled && !accountAuthenticationReady(selectedAccount)} onClick={() => setAccountEnabled(!selectedAccount.enabled)} type="button">{selectedAccount.enabled ? 'Disable' : 'Enable'}</button>
-    <ConfirmButton className="danger" confirmLabel="Confirm delete" disabled={mutation} label={`Delete ${selectedAccount.name}`}
+    <ConfirmButton key={selectedAccount.id} className="danger" confirmLabel="Confirm delete" disabled={mutation} label={`Delete ${selectedAccount.name}`}
       message={`Delete channel account “${selectedAccount.name}”? Its bindings will be removed, but canonical Harness conversations and transcripts will be preserved.`}
       onConfirm={deleteAccount}>Delete</ConfirmButton>
   </> : null
@@ -1158,7 +1158,7 @@ export function ChannelSettings({
               <ConfigurationFields fields={credentialFields} values={credentialValues} onChange={(key, value) => setCredentialValues({ ...credentialValues, [key]: value })} />
               {selectedAccount.enabled && <small>Disable the account before replacing credentials so only one adapter process can use its durable identity.</small>}
               <div className={workspaceClasses.toolbar}>
-                {selectedAccount.authenticationState === 'authenticated' && <ConfirmButton className="danger" confirmLabel="Confirm clear" disabled={mutation}
+                {selectedAccount.authenticationState === 'authenticated' && <ConfirmButton key={selectedAccount.id} className="danger" confirmLabel="Confirm clear" disabled={mutation}
                   message={`Clear authentication for “${selectedAccount.name}”? The account will be disabled immediately.`}
                   onConfirm={clearAuthentication}>Clear authentication</ConfirmButton>}
                 <button disabled={mutation || selectedAccount.enabled} type="submit">{selectedAccount.authenticationState === 'authenticated' ? 'Replace credentials' : 'Authenticate'}</button>

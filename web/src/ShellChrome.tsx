@@ -211,7 +211,7 @@ export const UnsentWorkNavigation = memo(function UnsentWorkNavigation({
               {item.headStatus === 'failed' ? ' · failed head' : item.headStatus === 'ambiguous' ? ' · delivery unknown' : ''}
               {loadingTarget ? ' · verify target' : item.routeStatus === 'missing' ? ' · target missing' : ''}
             </button>
-            {removable && item.removalWarning !== null && <ConfirmButton confirmLabel="Confirm remove" label={`Remove orphaned unsent work for ${item.title}`}
+            {removable && item.removalWarning !== null && <ConfirmButton className="danger" confirmLabel="Confirm remove" label={`Remove orphaned unsent work for ${item.title}`}
               message={item.removalWarning} onConfirm={() => removeOrphanedUnsentWork(item.conversationId)}>Remove</ConfirmButton>}
           </span>
         })}

@@ -275,15 +275,14 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     }
   }
 
-  // The inline confirmation names the local unsent work this tab will lose.
+  // The local unsent work this tab would lose is shown beside the button.
   const agentDeletionWarning = useMemo(() => {
-    if (!active || !editingAgent) return ''
+    if (!active || !editingAgent) return { message: '', unsentWork: null }
     const localSummary = summarizeAgentUnsentWork(composerSession, editingAgent.id,
       conversations.filter((conversation) => conversation.agentId === editingAgent.id), pendingAttachmentWork)
-    const localDescription = localSummary.conversationCount === 0
-      ? 'No local drafts or queued turns are known for this agent.'
-      : `${localSummary.conversationCount} ${localSummary.conversationCount === 1 ? 'conversation has' : 'conversations have'} local unsent work: ${describeLocalUnsentWork(localSummary)} That local unsent work will also be permanently deleted from this tab.`
-    return `Permanently delete agent “${editingAgent.name}” and all of its conversations and history? ${localDescription} This cannot be undone.`
+    const unsentWork = localSummary.conversationCount === 0 ? null
+      : `${localSummary.conversationCount} ${localSummary.conversationCount === 1 ? 'conversation has' : 'conversations have'} local unsent work: ${describeLocalUnsentWork(localSummary)} That local work will also be deleted.`
+    return { message: `Permanently delete agent “${editingAgent.name}” and all of its conversations and history?${unsentWork ? ` ${unsentWork}` : ''} This cannot be undone.`, unsentWork }
   }, [active, composerSession, conversations, editingAgent, pendingAttachmentWork])
 
   if (!active) return null
@@ -401,16 +400,19 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 </section>
               </WorkspaceBody>
             </form>
-            <details className="agent-danger-zone">
-              <summary><span><strong>Danger zone</strong><small>Permanent agent removal</small></span><span aria-hidden="true">›</span></summary>
+            <section aria-label={`Delete ${editingAgent.name}`} className="agent-danger-zone">
               <div>
-                <div><strong>Delete this agent</strong><p>Deletes this agent and its conversations and history. Shared skills remain in the Skill Library; delete a skill there to withdraw it from every agent. You will be asked to confirm before anything is removed.</p></div>
+                <div>
+                  <strong>Delete this agent</strong>
+                  <p>Removes its conversations and history. Shared skills stay in the Skill Library.</p>
+                  {agentDeletionWarning.unsentWork && <p className="error">{agentDeletionWarning.unsentWork}</p>}
+                </div>
                 <ConfirmButton key={editingAgent.id} className="danger-button" confirmLabel="Confirm delete" disabled={editingAgentMutating}
-                  message={agentDeletionWarning} onConfirm={() => void deleteAgent()}>
+                  message={agentDeletionWarning.message} onConfirm={() => void deleteAgent()}>
                   {deletingAgentId === editingAgent.id ? 'Deleting…' : `Delete ${editingAgent.name}`}
                 </ConfirmButton>
               </div>
-            </details>
+            </section>
           </>
         ) : (
           <WorkspaceEmptyState

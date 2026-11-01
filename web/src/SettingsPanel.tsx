@@ -156,12 +156,16 @@ function SettingsRail({ settings, channelSettings, mcp }: { settings: SettingsCo
   )
 }
 
+// A provider error, or a removal's blocker or impact, can appear out of sight on a long provider
+// page. Module-level, so it runs when the result appears and not on every render.
+const showWhenItAppears = (element: HTMLElement | null) => element?.scrollIntoView({ block: 'nearest' })
+
 function SettingsContent({ settings, channelSettings, mcp }: { settings: SettingsController; channelSettings: ChannelSettingsView; mcp: McpRegistryView }) {
   const { authenticationPlugin, providerError, providerFormMode, providerNotice, selectedRegistryProvider,
     selectedSettingsProviderId, settingsSection, settingsSectionPresentation } = settings
   const providerGroupShown = providerFormMode !== 'closed' || Boolean(selectedRegistryProvider) || settingsSection === 'connections'
   const providerMessages = <>
-    {providerError && <p className="error" role="alert">{providerError}</p>}
+    {providerError && <p className="error" ref={showWhenItAppears} role="alert">{providerError}</p>}
     {providerNotice && <p className="workspace-success" role="status">{providerNotice}</p>}
   </>
   return (
@@ -321,7 +325,7 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
 }
 
 function ProviderDetailCard({ settings, provider }: { settings: SettingsController; provider: ProviderRecord }) {
-  const { mutateProvider, providerMutation, providerPlugins, providerRemovalReview, refreshRegistryProviderStatus,
+  const { cancelProviderRemoval, mutateProvider, providerMutation, providerPlugins, providerRemovalReview, refreshRegistryProviderStatus,
     registryProviderStatus, registryStatusLoading, removeReviewedProvider, reviewProviderRemoval } = settings
   // A review belongs to the provider it was read for.
   const review = providerRemovalReview?.providerId === provider.id ? providerRemovalReview : null
@@ -387,19 +391,21 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
         ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('image-generation'), 'DELETE', 'clear-image-generation', 'Image-generation default cleared.')} type="button">Clear image default</button>
         : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('image-generation', provider.id), 'PUT', `default-image-generation:${provider.id}`, 'Default image-generation provider saved.')} type="button">Set image default</button>)}
     </div>
-    <details className="provider-danger-zone">
-      <summary><span><strong>Remove provider</strong><small>Move conversations to the chat default; preserve history.</small></span><span aria-hidden="true">›</span></summary>
-      <div><p>Review affected conversations before removing <strong>{provider.name}</strong>. Default roles must be reassigned first, and queued or running work must finish.</p><button aria-label={`Review removal of ${provider.name}`} className="danger-button" disabled={providerMutation !== null} onClick={() => void reviewProviderRemoval(provider)} type="button">{providerMutation === `review-removal:${provider.id}` ? 'Checking removal…' : review ? 'Review again' : 'Review removal'}</button></div>
-      {review && <div className="provider-removal-review" aria-label={`Removal review for ${provider.name}`} role="group">
+    <section aria-label={`Remove ${provider.name}`} className="provider-danger-zone" data-confirm-scope>
+      <div>
+        <div><strong>Remove provider</strong><p>Its conversations move to the chat default; history is kept.</p></div>
+        <ConfirmButton key={provider.id} className="danger-button" confirmLabel="Confirm removal" disabled={providerMutation !== null}
+          message={`${review && !blocker ? `${providerDeletionConsequences(review).join(' ')} ` : ''}This cannot be undone.`}
+          onCancel={cancelProviderRemoval} onConfirm={() => void removeReviewedProvider()} prepare={() => reviewProviderRemoval(provider)}>
+          {providerMutation === `review-removal:${provider.id}` ? 'Checking…' : providerMutation === `delete:${provider.id}` ? 'Removing…' : `Remove ${provider.name}`}
+        </ConfirmButton>
+      </div>
+      {review && <div aria-label={`Removal review for ${provider.name}`} className="provider-removal-review" ref={showWhenItAppears} role="group">
         {blocker
           ? <p className="error" role="alert">{blocker}</p>
-          : <><div>{providerDeletionConsequences(review).map((paragraph) => <p key={paragraph}>{paragraph}</p>)}</div>
-            <ConfirmButton className="danger-button" confirmLabel="Confirm removal" disabled={providerMutation !== null}
-              message={`Remove provider “${review.providerName}”? This cannot be undone.`} onConfirm={() => void removeReviewedProvider()}>
-              {providerMutation === `delete:${provider.id}` ? 'Removing…' : `Remove ${provider.name}`}
-            </ConfirmButton></>}
+          : <div>{providerDeletionConsequences(review).map((paragraph) => <p key={paragraph}>{paragraph}</p>)}</div>}
       </div>}
-    </details>
+    </section>
   </article>
   )
 }
@@ -431,6 +437,7 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
           </dl>}
           {httpsAutomation.message && httpsAutomation.state !== 'ready' && <p className="muted">{httpsAutomation.message}</p>}
           <p className="muted">Browsers must trust the Harness CA before this HTTPS origin—and closed-browser Web Push—will be trusted. Install the downloaded CA as a trusted root; bypassing a browser warning is not equivalent.</p>
+          {httpsAutomation.configured && <p className="muted">Disabling HTTPS cuts off tabs on the HTTPS address; they must reopen at the direct HTTP address.</p>}
           <div className="form-actions">
             <button disabled={!httpsAutomation.supported || httpsSaving || httpsHostname.trim().length === 0} type="submit">{httpsSaving ? 'Saving…' : httpsAutomation.configured ? 'Update hostname' : 'Enable HTTPS'}</button>
             <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
