@@ -1781,6 +1781,172 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task EveryPartOfARequestTheTranscriptDoesNotShowIsRecordedOnceAtItsPlace()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var observed = new List<HarnessTurnRequest>();
+            var executor = new DelegateTurnExecutor((_, request, _) =>
+            {
+                observed.Add(request);
+                return Task.FromResult(observed.Count == 1
+                    ? new HarnessTurnResult(null, null, null, null, [new HarnessToolCall("status-tool", ExecTool.Name, "{}")],
+                        new HarnessTurnUsage(120, 2, null), HarnessFinishReason.ToolCalls)
+                    : new HarnessTurnResult(null, null, "Status-aware answer", null, [], new HarnessTurnUsage(130, 2, null),
+                        HarnessFinishReason.Completed));
+            }, ProviderTypes.LlamaCpp);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                providerTurnExecutor: executor, providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50),
+                runtimeContextStatusService: new RuntimeContextStatusService(),
+                providerRuntimeSystemMessage: new RuntimeStatusCapability(supported: false));
+
+            Assert.Equal(2, observed.Count);
+            // Capture runs beside the turn, so the record can arrive just after it.
+            ContextInjectionStore.Page? page = null;
+            for (var attempt = 0; attempt < 100; attempt++)
+            {
+                page = await ContextInjectionStore.ReadAsync(fixture.ConnectionString, fixture.UserId, fixture.ConversationId, 0, CancellationToken.None);
+                if (page!.Injections.Any(row => row.ProviderRequest == 2) || page.Injections.Any(row => row.Label == "Harness context status") && attempt > 20) break;
+                await Task.Delay(50);
+            }
+            var rows = page!.Injections;
+
+            // Context-wide parts are recorded once, though both requests carried them.
+            var prompt = Assert.Single(rows, row => row.Carrier == ContextInjectionExtractor.SystemPromptCarrier);
+            Assert.Equal(observed[0].Messages[0].Content, prompt.Content);
+            var tools = Assert.Single(rows, row => row.Carrier == ContextInjectionExtractor.ToolDefinitionsCarrier);
+            Assert.Equal(1, tools.ProviderRequest);
+            Assert.Contains(ExecTool.Name, tools.Content);
+
+            // The first request's user message is the stored text plus what the rows recorded.
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var read = new NpgsqlCommand("SELECT id, content FROM messages WHERE run_id=@run AND run_sequence=0;", connection);
+            read.Parameters.AddWithValue("run", claim.Id);
+            Guid input; string visible;
+            await using (var reader = await read.ExecuteReaderAsync())
+            {
+                Assert.True(await reader.ReadAsync());
+                input = reader.GetGuid(0); visible = reader.GetString(1);
+            }
+            var sent = observed[0].Messages.Single(message => message.Kind == HarnessMessageKind.User && message.SourceMessageId == input).Content!;
+            Assert.NotEqual(visible, sent);
+            var frame = Assert.Single(rows, row => row.Label == "Harness context status");
+            Assert.Equal(("user_prefix", input, "before"), (frame.Carrier, frame.AnchorId!.Value, frame.Position));
+            var added = rows.Where(row => row.Carrier == "user_prefix" && row.AnchorId == input).Select(row => row.Content);
+            Assert.Equal(sent, string.Join("\n\n", added) + "\n\n" + visible);
+
+            // Nobody else can read it.
+            Assert.Null(await ContextInjectionStore.ReadAsync(fixture.ConnectionString, Guid.NewGuid(), fixture.ConversationId, 0, CancellationToken.None));
+            var cursor = rows[^1].Sequence;
+            Assert.Empty((await ContextInjectionStore.ReadAsync(fixture.ConnectionString, fixture.UserId, fixture.ConversationId, cursor, CancellationToken.None))!.Injections);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task TheRecorderSeesARepeatedNoticeAtANewPlaceAndAPromptChangingBackWithinARun()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var recorder = new ContextInjectionRecorder(fixture.ConnectionString, fixture.UserId, fixture.ConversationId, claim.Id, null);
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            async Task<Guid> Tool(string call)
+            {
+                await using var read = new NpgsqlCommand("SELECT id FROM messages WHERE run_id=@run AND run_sequence=0;", connection);
+                read.Parameters.AddWithValue("run", claim.Id);
+                return (Guid)(await read.ExecuteScalarAsync())!;
+            }
+            var input = await Tool("input");
+            var sourced = HarnessMessage.User("x").WithSource(input);
+            const string notice = "[Harness step limit]\nLast call.";
+            recorder.CaptureRequest([HarnessMessage.Instruction("A"), HarnessMessage.User(notice)], null);
+            recorder.CaptureRequest([HarnessMessage.Instruction("B"), HarnessMessage.User(notice)], null);
+            recorder.CaptureRequest([HarnessMessage.Instruction("A"), sourced, HarnessMessage.User(notice)], null);
+            await recorder.DrainAsync();
+            var rows = (await ContextInjectionStore.ReadAsync(fixture.ConnectionString, fixture.UserId, fixture.ConversationId, 0, CancellationToken.None))!.Injections;
+            Assert.Equal(["A", "B", "A"], rows.Where(row => row.Carrier == ContextInjectionExtractor.SystemPromptCarrier).Select(row => row.Content));
+            var notices = rows.Where(row => row.Label == "Harness step limit").ToArray();
+            Assert.Equal(2, notices.Length);
+            Assert.Null(notices[0].AnchorId);
+            Assert.Equal(input, notices[1].AnchorId);
+
+            // Mid-turn native text follows the turn's latest tool.
+            var tool = Guid.NewGuid();
+            recorder.CaptureNativeToolResult(tool, "call", "result");
+            recorder.CaptureWireText(new("guidance", "Guidance", "native_steer", "text", "after"));
+            await recorder.DrainAsync();
+            var guidance = Assert.Single((await ContextInjectionStore.ReadAsync(fixture.ConnectionString, fixture.UserId, fixture.ConversationId, 0, CancellationToken.None))!.Injections, row => row.Label == "Guidance");
+            Assert.Equal(("tool", tool), (guidance.AnchorKind, guidance.AnchorId!.Value));
+
+            // A cut inside a surrogate pair must not fail the batch.
+            var boundary = new string('x', ContextInjectionStore.MaxContentUtf16 - 1) + "\U0001F600" + "tail";
+            await ContextInjectionStore.RecordAsync(connection, fixture.UserId, fixture.ConversationId, claim.Id, 9,
+                [new("notice", "Boundary", "user_message", ContextInjectionAnchor.None, null, "after", boundary)], CancellationToken.None);
+            Assert.Single((await ContextInjectionStore.ReadAsync(fixture.ConnectionString, fixture.UserId, fixture.ConversationId, 0, CancellationToken.None))!.Injections, row => row.Label == "Boundary");
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task ContextInjectionsAreBoundedPerConversationAndTrackPromptChanges()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            ContextInjection Prompt(string text) => new("system_prompt", "System prompt", ContextInjectionExtractor.SystemPromptCarrier,
+                ContextInjectionAnchor.None, null, "before", text);
+            async Task<int> Rows(string carrier)
+            {
+                await using var count = new NpgsqlCommand("SELECT count(*)::int FROM context_injections WHERE conversation_id=@c AND carrier=@carrier;", connection);
+                count.Parameters.AddWithValue("c", fixture.ConversationId);
+                count.Parameters.AddWithValue("carrier", carrier);
+                return (int)(await count.ExecuteScalarAsync())!;
+            }
+            // Unchanged across runs records nothing; each change records a row, also a change back.
+            foreach (var (text, run, expected) in new (string, Guid?, int)[] { ("A", claim.Id, 1), ("A", null, 1), ("B", claim.Id, 2), ("A", null, 3) })
+            {
+                await ContextInjectionStore.RecordAsync(connection, fixture.UserId, fixture.ConversationId, run, 1, [Prompt(text)], CancellationToken.None);
+                Assert.Equal(expected, await Rows(ContextInjectionExtractor.SystemPromptCarrier));
+            }
+            var many = Enumerable.Range(0, ContextInjectionStore.MaxRowsPerConversation + 25)
+                .Select(index => new ContextInjection("notice", "Notice", "user_message", ContextInjectionAnchor.None, null, "after", $"text {index}")).ToArray();
+            await ContextInjectionStore.RecordAsync(connection, fixture.UserId, fixture.ConversationId, claim.Id, 1, many, CancellationToken.None);
+            await using var total = new NpgsqlCommand("SELECT count(*)::int FROM context_injections WHERE conversation_id=@c;", connection);
+            total.Parameters.AddWithValue("c", fixture.ConversationId);
+            Assert.Equal(ContextInjectionStore.MaxRowsPerConversation, (int)(await total.ExecuteScalarAsync())!);
+            var large = new string('x', ContextInjectionStore.MaxContentUtf16 + 10);
+            await ContextInjectionStore.RecordAsync(connection, fixture.UserId, fixture.ConversationId, claim.Id, 2,
+                [new("notice", "Large", "user_message", ContextInjectionAnchor.None, null, "after", large)], CancellationToken.None);
+            await using var stored = new NpgsqlCommand("SELECT char_length(content), content_chars, right(content, 30) FROM context_injections WHERE label='Large';", connection);
+            await using var reader = await stored.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(large.Length, reader.GetInt32(1));
+            Assert.Contains("not stored", reader.GetString(2));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderRequestContainsExactOrderedContext_AndSuccessIsAtomic()
     {
         var fixture = await CreateFixture();

@@ -22,6 +22,9 @@ internal sealed class ChannelMessageMutationService(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private const string SupersededMarker = "[Superseded by edited channel message.]";
     private const string DeletedMarker = "[Deleted channel message.]";
+    private const string EditSteeringPreface = "The user's original channel message was edited while this run was in progress. " +
+        "Treat the following text as the complete replacement for that original instruction " +
+        "and adjust the current work accordingly:\n\n";
     private const string CapacityError = "Channel replacement cannot fit alongside accepted follow-ups and pending event receipts. " +
         "Existing transcript content was preserved; send the revision as a new message.";
 
@@ -274,6 +277,9 @@ internal sealed class ChannelMessageMutationService(
                     UPDATE messages
                     SET content=@deleted_content
                     WHERE run_id=@run_id AND role='user';
+
+                    -- Boundary steering and attachment manifests of this input were recorded as sent.
+                    DELETE FROM context_injections WHERE run_id=@run_id;
                     """;
                 await using var mark = new NpgsqlCommand(markSql, connection, transaction);
                 mark.Parameters.AddWithValue("id", source.Id);
@@ -312,9 +318,7 @@ internal sealed class ChannelMessageMutationService(
                 accepted = await IsCurrentGenerationAsync(generation, steeringHandoff.Token)
                     && await steeringCoordinator.TrySteerSourceReplacementAsync(
                     steeredId, mutationId.ToString("N"),
-                    "The user's original channel message was edited while this run was in progress. " +
-                    "Treat the following text as the complete replacement for that original instruction " +
-                    "and adjust the current work accordingly:\n\n" + steeredReplacement,
+                    EditSteeringPreface + steeredReplacement,
                     generation.EventId, generation.Revision, steeringHandoff.Token);
             }
             catch (Exception exception)
@@ -333,6 +337,11 @@ internal sealed class ChannelMessageMutationService(
                 await RequeueAfterMissedSteerAsync(
                     generation, steeredId, mutationId,
                     input.Content!, ProjectContent(input.Content!, source), recoveryCommit.Token);
+            }
+            else if (source.ConversationId is { } steeredConversation)
+            {
+                new ContextInjectionRecorder(_connectionString, account.OwnerUserId, steeredConversation, steeredId, logger).CaptureWireText(
+                    new("steering", "Channel edit preface", "native_steer", EditSteeringPreface.TrimEnd(), "after"));
             }
         }
         using var cleanupCommit = new CancellationTokenSource(TimeSpan.FromSeconds(10));

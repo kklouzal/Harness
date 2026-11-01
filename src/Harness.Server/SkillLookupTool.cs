@@ -132,7 +132,7 @@ internal static class SkillLookupTool
     {
         try
         {
-            const string prefix = "Durable summary of the earlier tool call/result pair: ";
+            const string prefix = HarnessTranscript.SummaryResultPrefix;
             if (Encoding.UTF8.GetByteCount(content) > MaximumResponseBytes + 4 * prefix.Length) return UnavailableReceipt;
             for (var depth = 0; depth < 4 && content.StartsWith(prefix, StringComparison.Ordinal); depth++)
                 content = content[prefix.Length..];

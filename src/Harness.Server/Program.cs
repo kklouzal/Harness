@@ -596,6 +596,7 @@ app.MapCronJobs();
 app.MapDenyRules();
 app.MapUpstream();
 app.MapMemoryWiki();
+app.MapContextInjections();
 app.MapStorageGovernance();
 app.MapCoding();
 app.MapProviderAuthentication();

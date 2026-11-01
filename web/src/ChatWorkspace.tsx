@@ -1,3 +1,4 @@
+import { useContextInjections } from './contextInjections.ts'
 import {
   lazy,
   memo,
@@ -370,6 +371,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
   const [expandReasoningBlocks, setExpandReasoningBlocks] = useState(false)
+  const [showInjections, setShowInjections] = useState(false)
   const [editingQueuedTurn, setEditingQueuedTurn] = useState<{
     conversationId: string
     original: QueuedTurn
@@ -561,6 +563,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     return { conversationId: viewedSubagent.conversationId, status: details?.status ?? null, error: details?.error ?? null,
       title: details?.title ?? (conversation ? subagentConversationTitle(conversation.title) : 'Subagent') }
   }, [conversations, listedSubagents, selectedConversationId, viewedSubagent])
+  // A shown child reads its own record (SubagentTranscript).
+  const contextInjections = useContextInjections(selectedConversationId, showInjections && active && shownSubagent === null,
+    `${messages.length}:${toolExecutions.length}:${runs.length}:${activeRun?.id ?? ''}`, activeRun !== null)
   const codingProjects = useCodingProjects(active && (chatMode === 'coding' || selectedCoding !== null))
   const codingProject = selectedCoding && codingProjects.projects?.status === 'loaded'
     ? codingProjects.projects.value.find(project => project.id === selectedCoding.projectId) ?? null : null
@@ -3218,7 +3223,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         )}
         {shownSubagent ? <SubagentTranscript active={active} assistantName={conversationAgentName} back={showMain}
           coding={selectedCoding !== null} conversationId={shownSubagent.conversationId} details={shownSubagent}
-          expandReasoningBlocks={expandReasoningBlocks} key={shownSubagent.conversationId} />
+          expandReasoningBlocks={expandReasoningBlocks} key={shownSubagent.conversationId} showInjections={showInjections} />
         : <McpLiveContext.Provider value={mcpLive}><div
           className="messages"
           onScroll={chatHistory.onScroll}
@@ -3254,6 +3259,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               editTurn={activeRun || pendingCompaction || queuedTurns.length > 0 || editedQueuedTurn || sendingTurnEdit
                 ? null : stableBeginSentTurnEdit}
               expandReasoningBlocks={expandReasoningBlocks}
+              injections={showInjections ? contextInjections : null}
               mcpResourceLinks={mcpResourceLinks}
               presentedQuestionIds={presentedQuestionIds}
               questionAction={buildQuestionAction}
@@ -3353,6 +3359,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           selectedConversationId={selectedConversationId}
           setComposerDrafts={setComposerDrafts}
           setExpandReasoningBlocks={setExpandReasoningBlocks}
+          setShowInjections={setShowInjections}
+          showInjections={showInjections}
           setResumeRuns={setResumeRuns}
           stageMcpAttachments={stableStageMcpAttachments}
           stagedAttachments={visibleStagedAttachments}

@@ -757,6 +757,7 @@ internal sealed class RunWorker(
         var textualToolCallCorrections = 0;
         // Accepted provider responses, for the optional per-run step limit.
         var providerSteps = 0;
+        var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
         // Retries of the current provider call after transient failures without output.
         var transientRetries = 0;
         var transientTimeoutRetries = 0;
@@ -895,6 +896,8 @@ internal sealed class RunWorker(
                     messages = await skillSession.SubmitAsync(messages, cancellationToken);
                 messages = await SubmitGoalInputAsync(goalSession, messages, logger, claim.Id, cancellationToken);
                 await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
+                // Before the provider's timeout and foreground activity start, which describe its call alone.
+                contextInjections.CaptureRequest(messages, toolCatalog.Tools);
                 providerTimeout.CancelAfter(provider.RequestTimeout);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 providerCallStarted = true;
@@ -1536,6 +1539,7 @@ internal sealed class RunWorker(
             goalLedgerProjection = null;
             await GoalLedgerRunWarnings.RecordAsync(connectionString, claim, reason, deltaBroadcaster, cancellationToken);
         }
+        var contextInjections = new ContextInjectionRecorder(connectionString, claim.OwnerUserId, claim.ConversationId, claim.Id, logger);
         var messages = supportsNativeContinuation
             ? SelectNativeTurnMessages(context.Messages,
                 RuntimeStatusFrames.ProjectInstructionsOnly(context.CurrentRunMessages, context.Frames), continuationId)
@@ -1634,7 +1638,8 @@ internal sealed class RunWorker(
             var admitted = input.Where(message => !message.OptionalSkill || skills.Contains(message)).ToList();
             // One native write, separate identities/receipts. A changed skill
             // selection cannot mutate the already measured offer's body.
-            return new(Text(), async sendToken =>
+            var offered = Text();
+            return new(offered, async sendToken =>
             {
                 var ready = false;
                 try
@@ -1683,6 +1688,8 @@ internal sealed class RunWorker(
                         else await SkillAuxiliaryAsync(skillSession.UnknownAsync, logger, claim.Id, receiptToken);
                     }
                     deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                    if (accepted)
+                        contextInjections.CaptureWireText(new("guidance", "Guidance sent during the turn", "native_steer", offered, "after"));
                 }
             });
         }
@@ -1961,8 +1968,10 @@ internal sealed class RunWorker(
                     // offer typed guidance after the whole known tool group, or
                     // retain it for the next supported request/compaction boundary.
                     await ObserveCompletedToolAsync();
+                    var modelFacing = ModelFacingResult(parsedCall, toolResult.Content);
+                    contextInjections.CaptureNativeToolResult(parsedCall.ExecutionId, parsedCall.Call.ProviderCallId, modelFacing);
                     return new HarnessToolResult(
-                        ModelFacingResult(parsedCall, toolResult.Content), toolResult.Success,
+                        modelFacing, toolResult.Success,
                         ContextCheckpointRequested: contextTools.Pending?.ExecutionId == parsedCall.ExecutionId,
                         Image: toolResult.Image, Video: toolResult.Video, Audio: toolResult.Audio);
                 }
@@ -1988,6 +1997,8 @@ internal sealed class RunWorker(
                         messages = await skillSession.SubmitAsync(messages, cancellationToken);
                     messages = await SubmitGoalInputAsync(goalSession, messages, logger, claim.Id, cancellationToken);
                     await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
+                    contextInjections.CaptureRequest(messages, toolCatalog.Tools, mediaEvidenceLabels: false,
+                        wireTexts: NativeWireTexts(provider.Type, resumeContextCheckpoint, continuationId, messages));
                     using var foregroundActivity = skillActivity?.BeginForeground(provider);
                     result = await providerTurnExecutor.ExecuteTurnAsync(
                         provider,
@@ -6295,6 +6306,21 @@ internal sealed class RunWorker(
     private static string NormalizeMemoryContent(string content) =>
         string.Join(' ', content.Split(
             (char[]?)null, StringSplitOptions.RemoveEmptyEntries)).ToLowerInvariant();
+
+    // What a native adapter wraps around the message list it receives (CodexMessageTranslator, ClaudeCodeRuntime.Input).
+    private static IReadOnlyList<ContextWireText> NativeWireTexts(string providerType, bool checkpointResume, string? continuationId,
+        IReadOnlyList<HarnessMessage> messages)
+    {
+        var texts = new List<ContextWireText>();
+        if (checkpointResume)
+            texts.Add(new("native", "Checkpoint resume input", "native_input", providerType == ProviderTypes.ClaudeCode
+                ? ClaudeCodeRuntime.ContextCheckpointResumeInput : CodexMessageTranslator.ContextCheckpointResumeInput));
+        if (providerType == ProviderTypes.ClaudeCode && continuationId is null
+            && SkillContextProjection.ForProvider(messages).Count(message => message.Kind is not (HarnessMessageKind.Instruction or HarnessMessageKind.RuntimeInstruction)) > (checkpointResume ? 0 : 1))
+            texts.Add(new("native", "Fresh-session history wrapper", "native_input",
+                ClaudeCodeRuntime.SettledContextHeader + "\n(prior messages as JSON)\n" + ClaudeCodeRuntime.CurrentRequestHeader));
+        return texts;
+    }
 
     internal sealed record RunClaim(Guid Id, Guid OwnerUserId, Guid ConversationId,
         Guid ProviderId, string ProviderName, string ProviderType, Uri? ProviderBaseUrl,

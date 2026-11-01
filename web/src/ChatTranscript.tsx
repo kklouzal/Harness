@@ -1,4 +1,6 @@
 import { memo, useEffect, useMemo, useState } from 'react'
+import { ContextInjectionCard, ContextInputSpanCard } from './ContextInjectionCards.tsx'
+import { placeInjections, type ContextInjectionState } from './contextInjections.ts'
 import type { ConversationCompaction, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
@@ -36,6 +38,8 @@ type ChatTranscriptProps = {
   deferredQuestionIds: ReadonlySet<string>
   presentedQuestionIds: ReadonlySet<string>
   expandReasoningBlocks: boolean
+  /** The conversation's recorded injections while Show Injections is on; null while it is off. */
+  injections?: ContextInjectionState | null
   /** Reads reasoning text when a row without it opens; stable for the conversation's lifetime. */
   reasoningContent: ContentLoader<string> | null
   /** Reads tool output when a row listed without it opens; stable for the conversation's lifetime. */
@@ -62,12 +66,14 @@ type ChatTranscriptProps = {
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
   presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
-  editTurn, subagentLinks, mcpResourceLinks,
+  editTurn, subagentLinks, mcpResourceLinks, injections = null,
 }: ChatTranscriptProps) {
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
   // Every prop except `rows` is a renderer input: row elements are reused only while all
   // of them are unchanged, so moving the history window re-renders only rows it adds.
+  const placement = useMemo(() => injections ? placeInjections(rows, injections.injections, injections.inputSpans) : null, [injections, rows])
   const elements = useMemo((): TranscriptElementCache => new Map(), [
+    placement,
     runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
     presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion, questionAction, assistantName,
     editTurn, subagentLinks, mcpResourceLinks,
@@ -142,6 +148,24 @@ export const ChatTranscript = memo(function ChatTranscript({
     ),
     elements,
     isRewoundRow,
+    placement ? (key) => {
+      const before = placement.before.get(key), after = placement.after.get(key), spans = placement.spans.get(key)
+      if (!before && !after && !spans) return null
+      return {
+        before: before?.map((injection) => <ContextInjectionCard injection={injection} key={injection.id} />),
+        after: <>
+          {spans?.map((span, index) => <ContextInputSpanCard key={index} span={span} />)}
+          {after?.map((injection) => <ContextInjectionCard injection={injection} key={injection.id} />)}
+        </>,
+      }
+    } : undefined,
+    injections && (injections.error || placement?.unplaced.length) ? <div className="context-injection-outside" data-transcript-key="injections:outside" key="injections:outside">
+      {injections.error && <p className="error" role="alert">Injections could not be read: {injections.error}</p>}
+      {placement && placement.unplaced.length > 0 && <details>
+        <summary>{placement.unplaced.length} {placement.unplaced.length === 1 ? 'injection' : 'injections'} from earlier history or outside any loaded message</summary>
+        {placement.unplaced.map((injection) => <ContextInjectionCard injection={injection} key={injection.id} />)}
+      </details>}
+    </div> : null,
   )
 })
 
@@ -208,7 +232,7 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage, assi
 /**
  * One durable reasoning row. Text that arrived with the row renders directly; otherwise it
  * is read through the conversation's loader only once the row is open (by the user or by
- * "Expand Reasoning Blocks"), so collapsed history holds sizes, not text. Toggling
+ * "Expand Reasoning"), so collapsed history holds sizes, not text. Toggling
  * expansion re-renders only reasoning rows, never message markdown.
  */
 const TranscriptReasoning = memo(function TranscriptReasoning({ id, content, contentBytes, expand, loader }: {

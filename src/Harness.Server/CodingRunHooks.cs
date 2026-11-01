@@ -115,6 +115,8 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
     /// The invariant guard after a call that can move git state (exec, exec_interactive, git
     /// tools): violations are added to that call's result and recorded for the UI.
     /// </summary>
+    internal const string InvariantViolationsMarker = "\n[Harness coding invariant violations] ";
+
     internal async Task<string> AppendGuardAsync(string content, CancellationToken cancellationToken)
     {
         var violations = await service.GuardAsync(Worktree, claim.Id, cancellationToken);
@@ -129,7 +131,7 @@ internal sealed class CodingRunSession(CodingService service, CodingWorktree wor
             result["coding_invariant_violations"] = report;
             return result.ToJsonString(ModelInputJson.Options);
         }
-        return content + "\n[Harness coding invariant violations] " + report.ToJsonString(ModelInputJson.Options);
+        return content + InvariantViolationsMarker + report.ToJsonString(ModelInputJson.Options);
     }
 
     /// <summary>

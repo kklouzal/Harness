@@ -199,6 +199,14 @@ public sealed partial class SkillEvidenceRegressionTests
         var lookup = await RunningSharedLookup(f, other.Agent, other.Conversation, other.Run);
         var claim = f.Claim with { Id = other.Run, AgentId = other.Agent, ConversationId = other.Conversation };
         await SkillLookupDelivery.CompleteAsync(f.ConnectionString, claim, other.Agent, lookup, f.Store, [skill], f.Token);
+        await using (var recording = new NpgsqlConnection(f.ConnectionString))
+        {
+            await recording.OpenAsync(f.Token);
+            await ContextInjectionStore.RecordAsync(recording, f.Owner, f.Claim.ConversationId, f.Claim.Id, 1, [
+                new("skill", "withdrawn body", "guidance", ContextInjectionAnchor.None, null, "before", $"[Harness procedural guidance: {skill.Id} revision 1]\n{skill.Body}"),
+                new("skill", "other body", "guidance", ContextInjectionAnchor.None, null, "before", $"[Harness procedural guidance: {Guid.NewGuid()} revision 1]\nOther"),
+            ], f.Token);
+        }
         await f.Execute("UPDATE execution_scopes SET provider_continuation_id='before-withdrawal',provider_continuation_fingerprint=repeat('a',64) WHERE id=ANY(@scopes)", ("scopes", new[] { f.Scope, other.Scope }));
         if (correction)
             await f.Execute("UPDATE messages SET content='Correction: archive technique did not establish the claimed result.' WHERE id=@evidence", ("evidence", origin.Evidence));
@@ -210,6 +218,9 @@ public sealed partial class SkillEvidenceRegressionTests
             using var response = await client.DeleteAsync($"/api/skills/{skill.Id}", f.Token);
             Assert.Equal(HttpStatusCode.NoContent, response.StatusCode);
         }
+        // The injection record keeps no copy of a withdrawn procedure, and only of that one.
+        Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM context_injections WHERE label='withdrawn body'"));
+        Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM context_injections WHERE label='other body'"));
         foreach (var run in new[] { f.Claim.Id, other.Run })
             Assert.Equal("cancelled", await f.Scalar("SELECT status FROM runs WHERE id=@target", ("target", run)));
         Assert.Equal("running", await f.Scalar("SELECT status FROM runs WHERE id=@target", ("target", unrelated.Run)));

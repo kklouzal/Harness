@@ -6097,6 +6097,8 @@ internal sealed class DatabaseInitializer(
             END $subagent_scope$;
             """, connection, transaction))
             await subagentScopes.ExecuteNonQueryAsync(cancellationToken);
+        await using (var contextInjections = new NpgsqlCommand(ContextInjectionStore.SchemaSql, connection, transaction))
+            await contextInjections.ExecuteNonQueryAsync(cancellationToken);
         await using (var goals = new NpgsqlCommand(PersistentGoalStore.SchemaSql, connection, transaction))
             await goals.ExecuteNonQueryAsync(cancellationToken);
         // The legacy goal migration reads messages through the rewind visibility predicate, so the

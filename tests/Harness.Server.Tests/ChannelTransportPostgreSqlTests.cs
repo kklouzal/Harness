@@ -692,6 +692,13 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 StringComparison.Ordinal);
             Assert.Contains("quoted content", canonicalReplacement, StringComparison.Ordinal);
             Assert.EndsWith("replacement", canonicalReplacement, StringComparison.Ordinal);
+            await using (var recording = new NpgsqlConnection(connectionString))
+            {
+                await recording.OpenAsync();
+                var activeConversation = await ScalarAsync<Guid>(connectionString, "SELECT conversation_id FROM runs WHERE id=@id", runId);
+                await ContextInjectionStore.RecordAsync(recording, owner.Id, activeConversation, runId, 1,
+                    [new("suffix", "deleted input", "user_suffix", ContextInjectionAnchor.None, null, "after", "manifest of the deleted input")], CancellationToken.None);
+            }
             await mutations.ReceiveAsync(account, new(
                 "message_delete:active", "delete", "active", "server", "channel"),
                 CancellationToken.None);
@@ -699,6 +706,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 "SELECT status FROM runs WHERE id=@id", runId));
             Assert.Equal("[Deleted channel message.]", await ScalarAsync<string>(connectionString,
                 "SELECT content FROM messages WHERE run_id=@id AND role='user'", runId));
+            // A deleted channel message leaves no copy in the injection record.
+            Assert.Equal(0L, await ScalarAsync<long>(connectionString, "SELECT count(*) FROM context_injections WHERE run_id=@id", runId));
             steering.Complete(runId);
 
             await inbox.ReceiveAsync(account, Envelope(

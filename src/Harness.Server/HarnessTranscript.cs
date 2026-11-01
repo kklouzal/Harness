@@ -1249,9 +1249,10 @@ internal static class HarnessTranscript
         return true;
     }
 
+    internal const string SummaryResultPrefix = "Durable summary of the earlier tool call/result pair: ";
+
     internal static string SummaryResultContent(string summary) =>
-        "Durable summary of the earlier tool call/result pair: " +
-        ExtractLegacyToolPairSummaryContent(summary);
+        SummaryResultPrefix + ExtractLegacyToolPairSummaryContent(summary);
 
     internal static string SummaryDerivedArguments() => JsonSerializer.Serialize(new
     {

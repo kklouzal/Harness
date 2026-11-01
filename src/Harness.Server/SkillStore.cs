@@ -173,6 +173,12 @@ internal sealed class SkillStore
             FOR key IN SELECT OLD.evidence_key UNION SELECT evidence_key FROM skill_revisions WHERE skill_id=OLD.id ORDER BY 1 LOOP
                 PERFORM pg_advisory_xact_lock(hashtextextended(OLD.owner_user_id::text || ':' || key, 0));
             END LOOP;
+            -- The diagnostic record of what was sent keeps no copy of a removed or withdrawn procedure.
+            -- Ordinary retirement keeps delivered bytes, so it keeps this record of them too.
+            IF TG_OP='DELETE' OR NEW.retirement_reason IN ('source_corrected','privacy') THEN
+                DELETE FROM context_injections WHERE owner_user_id=OLD.owner_user_id
+                    AND kind IN ('skill','guidance','tool_result') AND content LIKE '%' || OLD.id::text || '%';
+            END IF;
             INSERT INTO skill_source_tombstones(owner_user_id,agent_id,evidence_key)
                 SELECT OLD.owner_user_id,OLD.agent_id,evidence_key FROM (
                     SELECT OLD.evidence_key AS evidence_key UNION SELECT evidence_key FROM skill_revisions WHERE skill_id=OLD.id) evidence
@@ -664,6 +670,10 @@ internal sealed class SkillStore
                     WHERE t.owner_user_id=o.owner_user_id
                       AND t.provider_result_content LIKE '%' || o.skill_id::text || '%')
                 RETURNING t.id
+            )
+            , recorded AS (
+                DELETE FROM context_injections c USING obsolete o WHERE c.owner_user_id=o.owner_user_id
+                    AND c.kind IN ('skill','guidance','tool_result') AND c.content LIKE '%' || o.skill_id::text || ' revision ' || o.revision::text || ';%'
             )
             UPDATE skill_revisions r SET body=NULL,document=NULL,search_vector=NULL FROM obsolete o WHERE r.skill_id=o.skill_id AND r.revision=o.revision;
             """, connection, transaction))

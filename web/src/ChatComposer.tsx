@@ -49,11 +49,13 @@ type ChatComposerProps = {
   activeRun: Run | null
   pendingCompaction: boolean
   expandReasoningBlocks: boolean
+  showInjections: boolean
   clearingContext: boolean
   manualCompacting: boolean
   setComposerDrafts: Dispatch<SetStateAction<Record<string, string>>>
   setResumeRuns: Dispatch<SetStateAction<Record<string, string>>>
   setExpandReasoningBlocks: (value: boolean) => void
+  setShowInjections: (value: boolean) => void
   postMessage: (event: FormEvent) => void
   cancelQueuedTurnEdit: () => void
   uploadAttachments: (files: Iterable<File> | null) => void
@@ -72,8 +74,8 @@ export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, commandCatalog, messageLabel, messageContent, executionScopes, executionScopesReady, resumeRuns, editedQueuedTurn,
   editedTurn, sendingTurnEdit, cancelTurnEdit, queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
   attachmentError, attachmentInputRef, mcpSelection, stageMcpAttachments, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
-  expandReasoningBlocks, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
-  setExpandReasoningBlocks, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
+  expandReasoningBlocks, showInjections, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
+  setExpandReasoningBlocks, setShowInjections, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
   compactConversation,
 }: ChatComposerProps) {
@@ -305,14 +307,24 @@ export const ChatComposer = memo(function ChatComposer({
         </ol>
       )}
       <div className="composer-actions">
-        <label className="reasoning-expand-toggle">
-          <input
-            checked={expandReasoningBlocks}
-            onChange={(event) => setExpandReasoningBlocks(event.target.checked)}
-            type="checkbox"
-          />
-          Expand Reasoning Blocks
-        </label>
+        <div className="composer-view-toggles">
+          <label className="reasoning-expand-toggle">
+            <input
+              checked={expandReasoningBlocks}
+              onChange={(event) => setExpandReasoningBlocks(event.target.checked)}
+              type="checkbox"
+            />
+            Expand Reasoning
+          </label>
+          <label className="reasoning-expand-toggle" title="Show everything Harness adds to the model's input, where and when it was added.">
+            <input
+              checked={showInjections}
+              onChange={(event) => setShowInjections(event.target.checked)}
+              type="checkbox"
+            />
+            Show Injections
+          </label>
+        </div>
         <ConfirmButton
           key={selectedConversationId}
           className="manual-compaction"

@@ -28,6 +28,7 @@ import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutp
 import { hasRunDiagnostic } from './transcript.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { useChatHistory } from './useChatHistory.ts'
+import { useContextInjections } from './contextInjections.ts'
 import { isMcpToolProgress, type McpElicitation } from './mcp.ts'
 import { McpLiveContext, createMcpLiveStore, hostedToolExecutionIds } from './mcpLiveActivity.ts'
 
@@ -144,7 +145,7 @@ const HISTORY_PROBLEM = 'The subagent’s full history could not be loaded'
  * window comes from the child's conversation stream; the full history is read only when that window is partial,
  * after a reconnect, or when the server invalidates it.
  */
-export function SubagentTranscript({ conversationId, details, coding, back, assistantName, expandReasoningBlocks, active }: {
+export function SubagentTranscript({ showInjections, conversationId, details, coding, back, assistantName, expandReasoningBlocks, active }: {
   conversationId: string
   /** From the parent's list or a lookup; a status of null is read from the child's own run. */
   details: { title: string; status: SubagentStatus | null; error: string | null }
@@ -152,6 +153,7 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
   back: () => void
   assistantName: string | null
   expandReasoningBlocks: boolean
+  showInjections: boolean
   active: boolean
 }) {
   const [child, setChild] = useState<ChildState>(emptyChild)
@@ -328,6 +330,7 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
   const { questionByTerminalMessageId, deferredQuestionIds } = useMemo(() => questionCards(toolExecutions,
     questionTerminalMessageIds(toolExecutions, presentedQuestionIds, messages)), [messages, presentedQuestionIds, toolExecutions])
   const activeRun = runs.find(run => run.status === 'queued' || run.status === 'running') ?? null
+  const injections = useContextInjections(conversationId, showInjections && active, `${rows.length}:${runs.length}:${activeRun?.id ?? ''}`, activeRun !== null)
   const reasoningRuns = useMemo(() => reasoningMessages.map(row => ({ role: 'assistant' as const, runId: row.runId })), [reasoningMessages])
   const assistantText = visiblePartialText(partialAssistant, messages, runs)
   const reasoningText = visiblePartialText(partialReasoning, reasoningRuns, runs)
@@ -373,6 +376,7 @@ export function SubagentTranscript({ conversationId, details, coding, back, assi
           dismissQuestion={ignore}
           editTurn={null}
           expandReasoningBlocks={expandReasoningBlocks}
+          injections={showInjections ? injections : null}
           mcpResourceLinks={null}
           presentedQuestionIds={presentedQuestionIds}
           questionAction={null}

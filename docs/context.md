@@ -155,6 +155,16 @@ In Chat, **Edit** appears on each visible turn-opening user message while the co
 
 `/btw` ([Commands](commands.md#side-questions)) sends the projection the context estimate measures, the next turn's request with the question as its input, and stores nothing in the transcript.
 
+## Seeing what was injected
+
+**Show Injections**, beside **Expand Reasoning** under the composer, shows what Harness added to the model's input that the transcript does not show, at the place it went. Each card names the block, how it travelled (system prompt, added before this message, inside this tool result, and so on), its size, the provider request that first carried it and the time. Text Harness wrote into a user message (a wake notice, a steering label) is marked "In this message", because the bubble shows it as if you typed it. Anything not attached to a loaded message is listed together at the top.
+
+Before each provider request the run compares what it is about to send with what the transcript has for each message and records the difference, so a new kind of injection appears without being listed anywhere. Identical replays are not recorded again, so a card marks when text first went out, not every request that repeated it, and the same text sent twice at one place has one card. The system prompt and the tool list get a card only when they change. A notice delivered during a run has its own card where it went, and is also marked "In this message" on the run's input, where later requests carry it. Recording cannot change a request or fail a run. It is a best-effort diagnostic: when the database does not answer within two seconds that request's cards are retried with the next request.
+
+Not shown: separate model calls (compaction, goal analysis, memory curation, Dreaming, skill learning, side questions), which are not this conversation's context; base prompts inside native Codex and Claude Code; and anything from before this feature was deployed. Cards hold text as it left the conversation: the last transport step can still escape model control tokens or remove reasoning markup in it.
+
+Each card holds up to 256 KiB, and a conversation keeps its newest 2,000. Cards are removed with their conversation; a skill's are removed when it is deleted or withdrawn, and a run's when its channel message is deleted.
+
 ## Implementation reference
 
 [`TranscriptVisibility.cs`](../src/Harness.Server/TranscriptVisibility.cs); [`ConversationTurnEdit.cs`](../src/Harness.Server/ConversationTurnEdit.cs); [`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`SideQuestions.cs`](../src/Harness.Server/SideQuestions.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs); [`RuntimeStatusFrames.cs`](../src/Harness.Server/RuntimeStatusFrames.cs); [`ProjectInstructions.cs`](../src/Harness.Server/ProjectInstructions.cs).

@@ -36,6 +36,8 @@ internal sealed class RunSteeringService(
     GoalLedgerObserver? goalLedgerObserver = null)
 {
     private const int MaxTranscriptBytes = 1_048_576;
+    private const string NativeSteeringPreface = "The user sent an additional instruction while this run was in progress. "
+        + "Incorporate it into the current work:\n\n";
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -214,8 +216,7 @@ internal sealed class RunSteeringService(
             {
                 accepted = await steeringCoordinator.TrySteerAsync(
                     runId, requestId,
-                    "The user sent an additional instruction while this run was in progress. " +
-                    "Incorporate it into the current work:\n\n" + content,
+                    NativeSteeringPreface + content,
                     delivery.Token);
             }
             catch (Exception)
@@ -242,6 +243,8 @@ internal sealed class RunSteeringService(
         goalLedgerObserver?.NotifyEvidence(ownerUserId, conversationId);
         if (clearedPendingQuestion)
             notificationBroadcaster.NotifyAttentionChanged(ownerUserId);
+        new ContextInjectionRecorder(_connectionString, ownerUserId, conversationId, runId, null).CaptureWireText(
+            new("steering", "Native steering preface", "native_steer", NativeSteeringPreface.TrimEnd(), "after"));
         return new(RunSteeringRequestStatus.Steered, conversationId);
     }
 

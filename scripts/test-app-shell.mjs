@@ -310,6 +310,12 @@ try {
         if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: uuid(400) })
         if (tail === 'turns') return json({ error: 'Turn fixture rejects' }, 503)
         if (tail === 'context-reset') return json({ status: 'reset' })
+        if (tail === 'context-injections') {
+          if (state.contextInjectionsFail) return json({ error: 'Controlled injection failure' }, 503)
+          const page = state.contextInjections ?? { injections: [], inputSpans: [], nextSequence: null }
+          const after = Number(url.searchParams.get('after') ?? 0)
+          return json({ ...page, injections: page.injections.filter((row) => row.sequence > after) })
+        }
         return json({ error: 'Unexpected conversation route ' + tail }, 404)
       }
       if (p === '/api/agents' && request.method() === 'GET') return json(agents)
@@ -568,11 +574,11 @@ try {
       assert.deepEqual(requested(/reasoning-messages\/content/).slice(1).map((request) => request.search), [`?ids=${uuid(603)}`, `?ids=${uuid(603)}`])
     })
 
-    await check('Expand Reasoning Blocks reads the unread visible rows in one batch; absent rows say so', async () => {
+    await check('Expand Reasoning reads the unread visible rows in one batch; absent rows say so', async () => {
       const rows = page.locator('[data-transcript-history] .reasoning-bubble')
       const before = requested(/reasoning-messages\/content/).length
       const renders = await counts()
-      await page.getByRole('checkbox', { name: 'Expand Reasoning Blocks' }).check()
+      await page.getByRole('checkbox', { name: 'Expand Reasoning' }).check()
       await rows.nth(1).locator('.plain-message-body').filter({ hasText: 'Compare caf\u00e9 \u2192 r\u00e9sum\u00e9 \u{1F600}' }).waitFor()
       await rows.nth(2).getByText('This reasoning is no longer available.').waitFor()
       const reads = requested(/reasoning-messages\/content/).slice(before)
@@ -584,7 +590,7 @@ try {
       for (const name of ['ToolGroupBubble', 'ToolBubble', 'TranscriptMessage', 'Markdown', 'ConversationRail'])
         assert.equal(rendered[name] ?? 0, 0, `${name} rendered on reasoning expansion: ${JSON.stringify(rendered)}`)
       assert.ok(rendered.TranscriptReasoning >= 4, JSON.stringify(rendered))
-      await page.getByRole('checkbox', { name: 'Expand Reasoning Blocks' }).uncheck()
+      await page.getByRole('checkbox', { name: 'Expand Reasoning' }).uncheck()
       await page.waitForFunction(() => document.querySelectorAll('[data-transcript-history] .reasoning-bubble details[open]').length === 0)
     })
 
@@ -920,6 +926,58 @@ try {
       await confirm.click()
       await page.waitForFunction(() => document.querySelector('.manual-compaction')?.textContent === 'Clear Ctx')
       assert.equal(writes('POST', /context-reset$/).length, 1)
+    })
+
+    await check('Show Injections reads nothing until on, then shows each injection at its message and everything else separately', async () => {
+      const toggle = page.getByRole('checkbox', { name: 'Show Injections', exact: true })
+      assert.equal(await toggle.isChecked(), false)
+      assert.equal(requested(/\/context-injections/).length, 0, 'the record is read only while shown')
+      assert.equal(await page.locator('.context-injection').count(), 0)
+      const anchor = await page.locator('[data-transcript-key^="message:"]').first().getAttribute('data-transcript-key')
+      const anchorId = anchor.slice('message:'.length)
+      const row = (id, sequence, label, position, extra = {}) => ({ id, sequence, runId: null, providerRequest: 2, kind: 'prefix', label, carrier: 'user_prefix',
+        anchorKind: 'message', anchorId, position, content: `${label} body`, contentChars: label.length + 5, createdAt: '2026-01-01T00:00:00Z', ...extra })
+      state.contextInjections = { nextSequence: null, inputSpans: [{ messageId: anchorId, origin: 'internal_wake', content: 'Wake text' }], injections: [
+        row('ci-1', 1, 'Harness context status', 'before'),
+        row('ci-2', 2, 'Harness attachments', 'after', { carrier: 'user_suffix' }),
+        row('ci-3', 3, 'Older notice', 'after', { anchorId: uuid(990) }),
+      ] }
+      await toggle.check()
+      await page.waitForFunction(() => document.querySelector('.context-injection'))
+      assert.ok(requested(/\/context-injections/).length >= 1)
+      const placed = page.locator(`[data-transcript-key="${anchor}"]`)
+      await placed.locator('.context-injection', { hasText: 'Harness context status' }).waitFor()
+      assert.match(await placed.locator('.context-injection').first().textContent(), /Injected.*Harness context status.*added before this message.*request 2/)
+      assert.ok(await placed.evaluate((element) => {
+        const before = element.querySelector('.context-injection'), bubble = element.querySelector('article')
+        return before.compareDocumentPosition(bubble) & Node.DOCUMENT_POSITION_FOLLOWING
+      }), 'a prefix renders before its message')
+      await placed.locator('.context-injection', { hasText: 'Harness attachments' }).waitFor()
+      await placed.locator('.context-injection', { hasText: 'Added to this message by Harness' }).waitFor()
+      const outside = page.locator('.context-injection-outside')
+      await outside.getByText('1 injection from earlier history or outside any loaded message').waitFor()
+      await placed.locator('.context-injection summary').first().click()
+      await placed.getByText('Harness context status body', { exact: true }).waitFor()
+      await toggle.uncheck()
+      await page.waitForFunction(() => !document.querySelector('.context-injection'))
+      assert.equal(await page.locator('.context-injection-outside').count(), 0)
+      assert.equal(await page.getByRole('checkbox', { name: 'Expand Reasoning', exact: true }).count(), 1)
+      // A failed read says so; it never shows the previous conversation's injections as this one's.
+      await toggle.check()
+      await placed.locator('.context-injection').first().waitFor()
+      state.contextInjectionsFail = true
+      await page.locator('.workspace-list').getByRole('button', { name: /Empty conversation/ }).click()
+      await page.getByRole('heading', { name: 'Empty conversation', exact: true }).waitFor()
+      await page.locator('.context-injection-outside').getByRole('alert').filter({ hasText: 'Controlled injection failure' }).waitFor()
+      assert.equal(await page.locator('.context-injection').count(), 0)
+      state.contextInjectionsFail = false
+      await page.locator('.workspace-list').getByRole('button', { name: /Alpha conversation/ }).click()
+      await page.getByRole('heading', { name: 'Alpha conversation', exact: true }).waitFor()
+      await placed.locator('.context-injection').first().waitFor()
+      await toggle.uncheck()
+      await page.waitForFunction(() => !document.querySelector('.context-injection'))
+      assert.deepEqual(state.errors, [])
+      state.contextInjections = null
     })
 
     await check('an armed confirmation cancels by Escape, by Cancel or by pressing elsewhere, and a double-click never confirms', async () => {

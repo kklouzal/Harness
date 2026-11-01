@@ -75,6 +75,10 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
   renderCompaction: (compaction: Compaction) => ReactNode = () => null,
   elements?: TranscriptElementCache,
   isRewound: (row: TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction>) => boolean = () => false,
+  /** Extra content shown with a row and part of it (a caller changing this replaces `elements`). */
+  decorate?: (key: string) => { before: ReactNode; after: ReactNode } | null,
+  /** Rendered first in the history, with its own transcript key. */
+  leading?: ReactElement | null,
 ): ReactNode {
   const rendered = rows.map((row) => {
     const item = row.kind === 'message' ? row.message : row.kind === 'tool-group' ? row.tools
@@ -82,18 +86,21 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
     const cached = elements?.get(row.key)
     if (cached && (row.kind === 'tool-group' ? sameTools(cached.item, row.tools) : cached.item === item))
       return cached.element
+    const decoration = decorate?.(row.key)
     const element = createElement(
       'div',
       { key: row.key, 'data-transcript-key': row.key },
+      decoration?.before,
       row.kind === 'message' ? renderMessage(row.message)
         : row.kind === 'tool-group' ? renderToolGroup(row.tools)
           : row.kind === 'reasoning' ? renderReasoning(row.reasoning)
             : row.kind === 'failure' ? renderFailure(row.run) : renderCompaction(row.compaction),
+      decoration?.after,
     )
     elements?.set(row.key, { item, element })
     return element
   })
-  const history: ReactElement[] = []
+  const history: ReactElement[] = leading ? [leading] : []
   for (let index = 0; index < rows.length;) {
     if (!isRewound(rows[index]!)) {
       history.push(rendered[index]!)

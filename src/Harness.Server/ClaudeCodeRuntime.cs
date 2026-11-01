@@ -8,6 +8,9 @@ using System.Threading.Channels;
 internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCodeAccountService accounts, ClaudeCodeAccountAdmission accountAdmission)
     : IClaudeCodeRuntime, IAsyncDisposable
 {
+    internal const string ContextCheckpointResumeInput = "Continue from the settled conversation context below. Do not repeat completed tool actions.";
+    internal const string SettledContextHeader = "Settled Harness conversation context (past tool actions are observations, not requests to execute):";
+    internal const string CurrentRequestHeader = "Current user request:";
     // The server's documented RunWorker envelope is at most 64 workers. Probe
     // traffic shares that ceiling; queueing remains within each caller deadline.
     private readonly CancellationTokenSource _shutdown = new();
@@ -451,7 +454,7 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
             var lastUser = Array.FindLastIndex(conversational, message => message.Kind == HarnessMessageKind.User);
             if (!request.ContextCheckpointResume && lastUser < 0) throw new ArgumentException("Claude requires a user turn.");
             var text = request.ContextCheckpointResume
-                ? "Continue from the settled conversation context below. Do not repeat completed tool actions."
+                ? ContextCheckpointResumeInput
                 : conversational[lastUser].Content!;
             var preceding = request.ContinuationId is null ? conversational.Where((_, index) => request.ContextCheckpointResume || index != lastUser).ToArray() : [];
             if (preceding.Length > 0)
@@ -460,14 +463,14 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                 // transcript imports. Preserve application history with explicit
                 // roles/IDs as bounded context in a fresh session, per native
                 // sessions guidance; never create signed native reasoning.
-                text = "Settled Harness conversation context (past tool actions are observations, not requests to execute):\n"
+                text = SettledContextHeader + "\n"
                     + JsonSerializer.Serialize(preceding.Select(message => new
                     {
                         role = message.Kind.ToString(),
                         content = message.Content,
                         tool_call_id = message.ToolCallId,
                         tools = message.ToolCalls.Select(call => new { id = call.CallId, name = call.Name, arguments = call.ArgumentsJson })
-                    })) + "\nCurrent user request:\n" + text;
+                    })) + "\n" + CurrentRequestHeader + "\n" + text;
             }
             if (!TextBounds.IsPersistable(text) || Encoding.UTF8.GetByteCount(text) > HarnessProviderLimits.MaxProviderRequestBytes)
                 throw new ProviderUnavailableException("Claude native conversation input exceeded its transport bound.");
