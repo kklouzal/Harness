@@ -195,7 +195,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             }, timeout.Token);
             return OpenAiNonStreamingCompletionParser.Parse(
                 document.RootElement, providerLabel, function, additionalFunction,
-                normalizeMarkup: jsonSchema is null);
+                normalizeMarkup: jsonSchema is null && provider.Type != ProviderTypes.TensorFold);
         }
         catch (JsonException exception)
         {
@@ -211,7 +211,7 @@ internal static class OpenAiNonStreamingCompletionParser
 {
     // normalizeMarkup: plain-text replies get the same leaked-markup normalization
     // as streamed turns (content only; this result has no reasoning). JSON-schema
-    // replies are data, so their text is never rewritten.
+    // replies are data, and TensorFold returns clean text, so neither is rewritten.
     internal static HarnessTextCompletion Parse(
         JsonElement root, string providerLabel, HarnessFunctionDefinition? function = null,
         HarnessFunctionDefinition? additionalFunction = null, bool normalizeMarkup = false)

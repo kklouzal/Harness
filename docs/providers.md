@@ -41,7 +41,7 @@ Every tool Harness defines stays within 640 tokens of tool advertisement: its na
 
 ### Leaked reasoning and control-token markup
 
-Some Gemma 4 fine-tunes write their reasoning markup as text: a wrong or empty channel name, an unclosed channel, or Qwen's `</think>`. A server that splits reasoning only on the exact text `<|channel>thought` then returns the raw markup as the reply, and a server that tokenizes message text with special-token parsing turns literal control-token text in later requests back into real control tokens. Harness works around both at the llama.cpp, vLLM and TensorFold boundary ([`ReasoningMarkup.cs`](../src/Harness.Server/ReasoningMarkup.cs)). Every rule acts only on these exact signatures, so clean provider output and a server that later fixes its own parsing or escaping see no change. Native Codex and Claude Code never pass through this boundary.
+Some Gemma 4 fine-tunes write their reasoning markup as text: a wrong or empty channel name, an unclosed channel, or Qwen's `</think>`. A server that splits reasoning only on the exact text `<|channel>thought` then returns the raw markup as the reply, and a server that tokenizes message text with special-token parsing turns literal control-token text in later requests back into real control tokens. Harness works around both at the llama.cpp and vLLM boundary ([`ReasoningMarkup.cs`](../src/Harness.Server/ReasoningMarkup.cs)). Every rule acts only on these exact signatures, so clean provider output and a server that later fixes its own parsing or escaping see no change. TensorFold handles both itself ([its contract](#tensorfold)), and native Codex and Claude Code never pass through this boundary.
 
 The signatures are Gemma's channel, turn and think tokens: `<|channel>`, `<channel|>`, `<|turn>`, `<turn|>` and `<|think|>`. Gemma's tool-call tokens (`<|tool_call>`, `<|tool>`, `<|tool_response>`, `<|"|>` and their closers) are left alone: they bracket call payloads, and removing them would turn a call the server failed to parse into garbled prose. Harness's own [textual tool-call detection](development.md#tool-calls-returned-as-text) reads Qwen/JSON `<tool_call>` envelopes, which none of these rules touch.
 
@@ -101,65 +101,51 @@ without an output schema retain their existing path.
 ## TensorFold
 
 Select **TensorFold** in Settings and enter the server root or OpenAI API base, for example
-`http://192.168.1.50:8888/v1`. Discover models and select the served model name; this deployment
-serves `Qwen3.8-Flash-Next`. TensorFold is a separate provider type (`tensorfold`), with its own
-server contract. It can be selected independently for chat, Goal Ledger, skill learning,
-compaction, and memory curation. Embeddings, speech, and image generation use their own providers.
+`http://192.168.1.50:8888/v1`. Discover models and select the served model name. TensorFold is a
+separate provider type (`tensorfold`), with its own server contract. It can be selected
+independently for chat, Goal Ledger, skill learning, compaction, and memory curation. Embeddings,
+speech, and image generation use their own providers.
 
-The installed server audited for this integration is TensorFold **0.6.1**, commit
-`17c73e189f5e6a5304cda7ea37f086f9c49b4788`. It supplies OpenAI chat/tool and structured-output
-APIs and supports image and video data URLs when launched with `--vision` and a suitable model. The current
-deployment already enables `--vision --vision-max-images 50 --thinking` and uses
-`--context 1048576` (its `/health` reports `context_length` 1,048,576). Optional `--vision-urls` permits server-side retrieval of public HTTP(S)
-image URLs; Harness's data URL input does not require it. Model/API support still governs the
-available input modalities. The audited Flash-Next CUDA frontend accepts at most two video clips,
-64 MiB per clip and 96 MiB total, sampling at 2 fps up to 256 frames. Video decoding requires
-PyAV. These native limits apply during both exact counting and generation.
-Harness also applies its 60 MiB serialized visual-request limit (the 32 MiB conversation request limit plus
-28 MiB of encoded media, including data URL encoding), below the handler's 96 MiB request-body limit.
+TensorFold supplies OpenAI chat/tool and structured-output APIs and supports image and video data
+URLs when launched with `--vision` and a suitable model. Optional `--vision-urls` permits
+server-side retrieval of public HTTP(S) image URLs; Harness's data URL input does not require it.
+Model/API support still governs the available input modalities, and native clip, frame and size
+limits apply during both exact counting and generation. Harness also applies its 60 MiB serialized
+visual-request limit (the 32 MiB conversation request limit plus 28 MiB of encoded media, including
+data URL encoding), below the handler's 96 MiB request-body limit.
 
-Stock TensorFold 0.6.1 has **no tool-aware tokenization or template API**: `/tokenize` and
-`/v1/tokenize` are absent. No launch flag adds exact prompt counting. Harness supplies a
-project-owned [compatibility launcher](../scripts/tensorfold_harness.py) that adds generation-free
-`POST /v1/tokenize` using TensorFold's native preparation of the loaded model, tool definitions,
-chat template, request options, and image/video expansion. It leaves installed TensorFold dependencies
-unchanged and requires TensorFold 0.6.1 with the CUDA backend. Counting oversized history is
-permitted so compaction can reduce it; image safety limits still apply. Missing required counting
-is reported explicitly; an estimated count is not a substitute.
+TensorFold finds the chat template and other metadata stored with the model, and
+`--chat-template` is only an optional override. Thinking and related launch flags are defaults that
+a request can override.
 
-Install the launcher at `/opt/harness/tensorfold_harness.py` in a derivative container image.
-Replace the `tensorfold` executable with `python3 /opt/harness/tensorfold_harness.py`, keeping the
-existing `serve MODEL` arguments, mounted model path, and launch flags. The launcher requires
-`--thinking-budget 0` (the existing server default) so each request can choose its own budget.
-For example, replace `MODEL` below with the existing container's model path:
+Harness relies on TensorFold for the following. The launcher lives with the server, in
+`deploy/gb10/tensorfold_harness.py` of the TensorFold fork.
 
-```bash
-python3 /opt/harness/tensorfold_harness.py serve MODEL \
-  --host 0.0.0.0 --port 8888 --name Qwen3.8-Flash-Next \
-  --parallel 4 --context 1048576 --kv-dtype int8 \
-  --mtp-drafts 4 --mtp-confidence .50 \
-  --temperature 1 --top-p .95 --top-k 20 --max-tokens 32768 \
-  --decode-share .5 --ple-on-ssd \
-  --vision --vision-max-images 50 --thinking --thinking-budget 0
-```
+- **Exact counting.** `POST /v1/tokenize` counts a native chat request without generating, using the
+  loaded model, tool definitions, chat template, request options and media expansion. Oversized
+  history can be counted so compaction can reduce it. The response must carry
+  `harness_tokenizer_version: 1`, the model name, `context_length` and `count`. Missing required
+  counting is reported explicitly; an estimated count is not a substitute.
+- **Thinking facts for any template.** Discovery reads `capabilities.thinking_control`,
+  `preserve_reasoning` and `reasoning_replay_field`, then checks them with its own render probes. A
+  template Harness has pinned must not contradict its pin. Without these facts and without a pin,
+  explicit thinking requests fail before generation and reasoning is not replayed.
+- **Clean replies.** Reasoning is separated however the model writes it, and `content` and
+  `reasoning_content` carry no literal Gemma channel, turn or think tokens. Harness does not
+  normalize TensorFold's output.
+- **Inert request text.** Control-token text in messages, tool arguments, tool results and replayed
+  reasoning is ordinary text to the server. Harness does not escape it for TensorFold.
+- **Schema decoding with thinking.** `response_format` applies after reasoning closes, including
+  when `thinking_budget` closes it.
 
-The audited container also lacks the optional `xgrammar` dependency needed to enforce JSON-schema
-responses, including Memory Wiki curation. The [derivative Dockerfile](../deploy/tensorfold/Dockerfile)
-installs supported pinned
-grammar dependencies (`xgrammar==0.2.8`, within TensorFold's `>=0.2.8,<0.3` requirement), preserving
-the TensorFold version/source and the existing CUDA stack, and installs the launcher as its entrypoint.
-Build and verify that image before replacing a running container. No launch flag installs this dependency.
-Required private-function submissions and ordinary tools use the native tool API and do not
-depend on JSON-schema grammar support.
-
-The launcher advertises the loaded template fingerprint, native thinking controls, canonical
+The launcher advertises the loaded template fingerprint, thinking control, canonical
 efforts, and reasoning replay facts. Harness validates those model-specific capabilities
 rather than treating arbitrary distinct template output as proof of a supported effort.
 For the pinned Qwen3.8 Flash-Next contract, earlier `minimal`, `high`, and `max` values map to
 canonical `low`, `xhigh`, and `xhigh`; the dropdown lists the canonical choices. Counting and
 generation apply the same selected mode. Harness sends positive budgets as native
-`thinking_budget`, maps its unrestricted `-1` to native `0`, and disables thinking when
-Harness requests a zero budget.
+`thinking_budget`, sends no budget for its provider default `-1` so the launch value applies, and
+sends only `enable_thinking: false` when Harness requests a zero budget.
 
 TensorFold's prefix cache is engine-owned. Its API has no per-request reuse toggle, so Harness's
 background reuse switches do not disable it. Native
@@ -211,8 +197,6 @@ match is non-greedy, so a repeated opener (`<tool_call>\n<tool_call>\n<function=
 in production with Qwen3.8 Flash on 2026-10-10) leaves a payload that no longer starts with
 `<function=` and the whole call arrives as text. Harness does not execute such text; it applies
 the bounded correction in [tool calls returned as text](development.md#tool-calls-returned-as-text).
-Tolerating repeated openers belongs in TensorFold's parser (an upstream or maintained-fork change),
-not in an in-place edit of the installed server.
 
 Optional statistics with explicit provenance are kept separate from native fields:
 
@@ -258,7 +242,7 @@ Additional supported launch controls are:
 |---|---|
 | `--thinking` / `--no-thinking` | Enable or disable the server's reasoning default. |
 | `--reasoning-effort low\|medium\|high\|xhigh` | Set the default reasoning effort. |
-| `--thinking-budget 0` | Required by the Harness launcher: native `0` is unlimited, and Harness selects the per-request budget. |
+| `--thinking-budget N` | Default reasoning budget, which a request can override; `0` means no limit. Harness sends a budget only for its bounded background work, and none for ordinary turns, so this value applies to them. |
 | `--prompt-cache-gib GiB` | MLX retained-prefix memory budget; not used by Flash Next CUDA 0.6.1. |
 | `--checkpoint-slots N` | MLX checkpoint capacity and supported CUDA families such as Qwen3.8-27B; not wired into Flash Next CUDA 0.6.1's fixed eight-checkpoint cache. |
 | `--snapshot-dir path\|none`, `--max-snapshots N` | MLX disk-snapshot persistence/startup loading; not available on Flash Next CUDA 0.6.1. |

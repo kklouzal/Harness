@@ -141,6 +141,35 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.Equal("xhigh", ((JsonElement)payload["reasoning_effort"]!).GetString());
     }
 
+    // The launcher's declared facts for a template Harness has no pin for, through the real
+    // metadata and render probes against the /v1/tokenize response shape.
+    [Fact]
+    public async Task TensorFoldLauncherFactsForAnUnpinnedTemplateBecomeUsableSelections()
+    {
+        const string capabilities = """{"structured_output":true,"vision":true,"video":true,"reasoning_efforts":[],"thinking_control":{"keyword":"enable_thinking","on_value":true,"off_value":false,"top_level":false},"preserve_reasoning":false,"reasoning_replay_field":"reasoning_content"}""";
+        var rendered = new List<bool?>();
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            Assert.Equal("/v1/tokenize", request.RequestUri!.AbsolutePath);
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            Assert.True(body.RootElement.GetProperty("return_tokens").GetBoolean());
+            bool? enabled = body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
+                ? kwargs.GetProperty("enable_thinking").GetBoolean() : null;
+            rendered.Add(enabled);
+            return $$"""{"count":1,"model":"model","context_length":8192,"harness_tokenizer_version":1,"tokens":[{{(enabled == true ? 1 : 0)}}],"capabilities":{{capabilities}},"chat_template_sha256":"24d32be0f96bbea1b9e1afd89e19bd4a632ab567c90555c7284be65f5e7f7609"}""";
+        }));
+
+        var profile = await discovery.ResolveProfileAsync(Provider(ProviderTypes.TensorFold), CancellationToken.None);
+
+        Assert.Equal(new bool?[] { null, false, false, true, true }, rendered);
+        Assert.Equal(["off", "on"], profile.SupportedSelections);
+        Assert.Equal("enable_thinking", profile.Toggle.Keyword);
+        Assert.Same(profile.Toggle, profile.Toggle.ForRequest(false));
+        Assert.Equal(ProviderReasoningReplayPolicy.CurrentUserTurn, profile.ReplayPolicy);
+        Assert.Equal("reasoning_content", profile.ReasoningReplayField);
+        Assert.True(profile.SupportsStructuredOutput);
+    }
+
     [Fact]
     public async Task AuthoritativeCanonicalTiersAreNotDeduplicatedByRendering()
     {

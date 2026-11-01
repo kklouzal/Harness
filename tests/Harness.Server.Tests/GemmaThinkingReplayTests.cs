@@ -38,6 +38,65 @@ public sealed class GemmaThinkingReplayTests
         Assert.Empty(namedUnknown.SupportedSelections);
     }
 
+    // The running model's own template (2026-11-01) matches no pin, so the launcher's facts decide.
+    private const string UnpinnedTemplate = "24d32be0f96bbea1b9e1afd89e19bd4a632ab567c90555c7284be65f5e7f7609";
+
+    private static ProviderThinkingProfile Unpinned(string capabilities)
+    {
+        using var metadata = JsonDocument.Parse(
+            $$"""{"count":17,"model":"selected-model","context_length":131072,"harness_tokenizer_version":1,"capabilities":{{capabilities}},"chat_template_sha256":"{{UnpinnedTemplate}}"}""");
+        return ProviderThinkingProfiles.FromMetadata(ProviderTypes.TensorFold, metadata.RootElement);
+    }
+
+    [Fact]
+    public void UnpinnedTemplateWithDeclaredFactsHasThinkingControlAndCurrentTurnReplay()
+    {
+        var profile = Unpinned("""{"structured_output":true,"vision":true,"video":true,"reasoning_efforts":[],"thinking_control":{"keyword":"enable_thinking","on_value":true,"off_value":false,"top_level":false},"preserve_reasoning":false,"reasoning_replay_field":"reasoning_content"}""");
+
+        Assert.Equal(["off", "on"], profile.SupportedSelections);
+        Assert.Equal("enable_thinking", profile.Toggle.Keyword);
+        Assert.Same(profile.Toggle, profile.Toggle.ForRequest(true));
+        Assert.Same(profile.Toggle, profile.Toggle.ForRequest(false));
+        Assert.Equal(ProviderReasoningReplayPolicy.CurrentUserTurn, profile.ReplayPolicy);
+        Assert.Equal("reasoning_content", profile.ReasoningReplayField);
+
+        // Requests then carry only the template switch, and only a positive budget.
+        using var off = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest("selected-model",
+            [HarnessMessage.User("x")], 32, enableThinking: false, thinkingControl: profile.Toggle, thinkingTokenBudget: 0,
+            thinkingTokenBudgetFieldName: "thinking_budget", thinkingProfile: profile, providerType: ProviderTypes.TensorFold));
+        Assert.False(off.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+        Assert.False(off.RootElement.TryGetProperty("thinking_budget", out _));
+    }
+
+    [Fact]
+    public void PinnedTemplateKeepsItsReplayPolicyOverADeclaredPreserveFact()
+    {
+        foreach (var (hash, policy) in new[]
+        {
+            (Fingerprint, ProviderReasoningReplayPolicy.CurrentUserTurn),
+            ("0a2c8073c878ab1da004bee933a998606537bbb62016310352c7285c3f01c5b5", ProviderReasoningReplayPolicy.ToolTurns),
+            ("c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041", ProviderReasoningReplayPolicy.Preserve)
+        })
+            foreach (var declared in new[] { "true", "false" })
+            {
+                using var metadata = JsonDocument.Parse(
+                    $$"""{"count":1,"model":"m","context_length":8,"harness_tokenizer_version":1,"capabilities":{"preserve_reasoning":{{declared}}},"chat_template_sha256":"{{hash}}"}""");
+                Assert.Equal(policy, ProviderThinkingProfiles.FromMetadata(ProviderTypes.TensorFold, metadata.RootElement).ReplayPolicy);
+            }
+    }
+
+    [Fact]
+    public void UnpinnedTemplateWithoutDeclaredFactsRefusesExplicitThinking()
+    {
+        // What the server reports until the launcher declares them: chat still works, explicit control doesn't.
+        var profile = Unpinned("""{"structured_output":true,"vision":true,"video":true,"reasoning_efforts":[]}""");
+
+        Assert.Empty(profile.SupportedSelections);
+        Assert.Equal(ProviderReasoningReplayPolicy.Unknown, profile.ReplayPolicy);
+        Assert.Same(profile.Toggle, profile.Toggle.ForRequest(null));
+        Assert.Throws<ProviderUnavailableException>(() => profile.Toggle.ForRequest(false));
+    }
+
     [Fact]
     public void NativeMetadataNeedNotRepeatQualifiedTemplateReplayFacts()
     {
@@ -72,12 +131,12 @@ public sealed class GemmaThinkingReplayTests
     }
 
     [Theory]
-    [InlineData(null, -1, 0, null)]
-    [InlineData("on", -1, 0, true)]
+    [InlineData(null, -1, null, null)]
+    [InlineData("on", -1, null, true)]
     [InlineData("on", 32, 32, true)]
-    [InlineData("off", 0, 0, false)]
+    [InlineData("off", 0, null, false)]
     public async Task ActualCountAndGenerationPathsPreserveToolThoughtsAndSelectedBudget(
-        string? selection, int budget, int nativeBudget, bool? enabled)
+        string? selection, int budget, int? nativeBudget, bool? enabled)
     {
         var factory = new TensorFoldTestHttpClientFactory(async (request, token) =>
         {
@@ -127,7 +186,7 @@ public sealed class GemmaThinkingReplayTests
             Assert.Equal("tool", wire[5].GetProperty("role").GetString());
             Assert.Equal("current_call", wire[5].GetProperty("tool_call_id").GetString());
             Assert.Equal("{\"status\":\"attached\"}", wire[5].GetProperty("content").GetString());
-            Assert.Equal(nativeBudget, payload.GetProperty("thinking_budget").GetInt32());
+            Assert.Equal(nativeBudget, payload.TryGetProperty("thinking_budget", out var sent) ? sent.GetInt32() : null);
             if (enabled is bool flag)
                 Assert.Equal(flag, payload.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
             else Assert.False(payload.TryGetProperty("chat_template_kwargs", out _));

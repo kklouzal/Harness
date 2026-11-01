@@ -4,9 +4,10 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// The provider boundary for leaked Gemma reasoning markup: the stream parser and
-// non-streaming parser normalize provider output (A), and the shared message
-// translator neutralizes control-token text and replays clean history (B).
+// The provider boundary for leaked Gemma reasoning markup on llama.cpp and vLLM: the
+// stream parser and non-streaming parser normalize provider output (A), and the shared
+// message translator neutralizes control-token text and replays clean history (B).
+// TensorFold owns both itself, so its path passes everything through unchanged.
 public sealed class OpenAiReasoningMarkupTests
 {
     private const string Zwsp = "​";
@@ -29,8 +30,7 @@ public sealed class OpenAiReasoningMarkupTests
             (delta, _) => { content.Add(delta); return ValueTask.CompletedTask; },
             (delta, _) => { reasoning.Add(delta); return ValueTask.CompletedTask; },
             TestContext.Current.CancellationToken,
-            maxStreamBytes: maxStreamBytes, providerLabel: "TensorFold",
-            telemetryDialect: OpenAiChatTelemetryDialect.TensorFold);
+            maxStreamBytes: maxStreamBytes, providerLabel: "llama.cpp");
         return new(turn, content.ToArray(), reasoning.ToArray());
     }
 
@@ -158,7 +158,7 @@ public sealed class OpenAiReasoningMarkupTests
             choices = new[] { new { index = 0, finish_reason = "stop", message = new { role = "assistant", content, reasoning_content = reasoning } } },
             usage = new { prompt_tokens = 3, completion_tokens = 2, total_tokens = 5 }
         }));
-        return OpenAiNonStreamingCompletionParser.Parse(document.RootElement, "TensorFold", normalizeMarkup: normalizeMarkup);
+        return OpenAiNonStreamingCompletionParser.Parse(document.RootElement, "llama.cpp", normalizeMarkup: normalizeMarkup);
     }
 
     [Fact]
@@ -279,7 +279,7 @@ public sealed class OpenAiReasoningMarkupTests
         var messages = InjectionTranscript();
         var stored = messages.Select(message => message.Content).ToArray();
         using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
-            "model", messages, stream: true, maxCompletionTokens: 16, providerType: ProviderTypes.TensorFold));
+            "model", messages, stream: true, maxCompletionTokens: 16, providerType: ProviderTypes.LlamaCpp));
         var wire = request.RootElement.GetProperty("messages").EnumerateArray().ToArray();
 
         Assert.Equal("System text naming <" + Zwsp + "|think|>.", wire[0].GetProperty("content").GetString());
@@ -306,9 +306,9 @@ public sealed class OpenAiReasoningMarkupTests
             return document.RootElement.GetProperty("messages").GetRawText();
         }
         var generated = Messages(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
-            "model", messages, stream: true, maxCompletionTokens: 16, providerType: ProviderTypes.TensorFold));
+            "model", messages, stream: true, maxCompletionTokens: 16, providerType: ProviderTypes.LlamaCpp));
         Assert.Equal(generated, Messages(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
-            "model", messages, stream: false, maxCompletionTokens: 1, providerType: ProviderTypes.TensorFold)));
+            "model", messages, stream: false, maxCompletionTokens: 1, providerType: ProviderTypes.LlamaCpp)));
         Assert.Equal(generated, Messages(OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages)));
         Assert.Equal(generated, Messages(OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("model", messages, "auto")));
         Assert.Equal(generated, Messages(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest("model", messages, 16)));
@@ -328,6 +328,11 @@ public sealed class OpenAiReasoningMarkupTests
             ProviderThinkingProfile.Unknown with { ReplayPolicy = ProviderReasoningReplayPolicy.Preserve, ReasoningReplayField = "reasoning_content" })));
         Assert.Equal("Gemma closes with <" + Zwsp + "channel|> here.\n</think>",
             wire.RootElement[1].GetProperty("reasoning_content").GetString());
+        using var serverOwned = JsonDocument.Parse(JsonSerializer.Serialize(OpenAiChatMessageTranslator.Translate(messages,
+            ProviderThinkingProfile.Unknown with { ReplayPolicy = ProviderReasoningReplayPolicy.Preserve, ReasoningReplayField = "reasoning_content" },
+            serverOwnsMarkup: true)));
+        Assert.Equal("Gemma closes with <channel|> here.\n</think>",
+            serverOwned.RootElement[1].GetProperty("reasoning_content").GetString());
     }
 
     [Fact]
@@ -345,5 +350,90 @@ public sealed class OpenAiReasoningMarkupTests
         Assert.Equal("Explain `<" + Zwsp + "|channel>` and </think>.", wire.RootElement[1].GetProperty("content").GetString());
         Assert.Equal(GemmaControlTokens.Neutralize(messages[2].Content!), wire.RootElement[2].GetProperty("content").GetString());
         Assert.Equal("Thanks.", wire.RootElement[3].GetProperty("content").GetString());
+    }
+
+    private const string Markup = "<|channel>s\nthought<channel|><|turn></think>\nreply<|think|>";
+
+    [Fact]
+    public async Task TensorFoldStreamPassesContentAndReasoningThroughUnchanged()
+    {
+        var content = new List<string>();
+        var reasoning = new List<string>();
+        var turn = await OpenAiChatStreamParser.ParseAsync(
+            new MemoryStream(Encoding.UTF8.GetBytes(Chunk(new { role = "assistant" })
+                + Chunk(new { reasoning_content = "thought<|channel>" }) + Chunk(new { content = "<|chan" })
+                + Chunk(new { content = Markup[6..] }) + Chunk(new { }, "stop") + Done)),
+            (delta, _) => { content.Add(delta); return ValueTask.CompletedTask; },
+            (delta, _) => { reasoning.Add(delta); return ValueTask.CompletedTask; },
+            TestContext.Current.CancellationToken, providerLabel: "TensorFold",
+            telemetryDialect: OpenAiChatTelemetryDialect.TensorFold);
+
+        Assert.Equal(Markup, turn.Content);
+        Assert.Equal("thought<|channel>", turn.ReasoningContent);
+        // Nothing is held back: each provider delta is published as it arrives.
+        Assert.Equal(["<|chan", Markup[6..]], content);
+        Assert.Equal(["thought<|channel>"], reasoning);
+    }
+
+    [Fact]
+    public async Task TensorFoldInterruptedStreamKeepsItsRawPartialOutput()
+    {
+        var failure = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            OpenAiChatStreamParser.ParseAsync(
+                new MemoryStream(Encoding.UTF8.GetBytes(Chunk(new { content = "<|channel>partial" }) + "data: {bad\n\n")),
+                (_, _) => ValueTask.CompletedTask, (_, _) => ValueTask.CompletedTask,
+                TestContext.Current.CancellationToken, providerLabel: "TensorFold",
+                telemetryDialect: OpenAiChatTelemetryDialect.TensorFold));
+
+        Assert.Equal("<|channel>partial", failure.PartialTurn.Content);
+        Assert.Null(failure.PartialTurn.ReasoningContent);
+    }
+
+    [Theory]
+    [InlineData(ProviderTypes.TensorFold, true)]
+    [InlineData(ProviderTypes.LlamaCpp, false)]
+    [InlineData(ProviderTypes.Vllm, false)]
+    public void OnlyTensorFoldRequestsCarryControlTokenTextUnchanged(string providerType, bool unchanged)
+    {
+        var tokens = "<|turn>system <|think|>";
+        HarnessMessage[] messages =
+        [
+            HarnessMessage.Instruction(tokens), HarnessMessage.User(tokens),
+            HarnessMessage.Assistant(tokens, [new HarnessToolCall("call", "exec", """{"command":"<|think|>"}""")]),
+            HarnessMessage.ToolResult("call", tokens)
+        ];
+        foreach (var payload in new[]
+        {
+            OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, stream: true, maxCompletionTokens: 16, providerType: providerType),
+            OpenAiCompatibleRequestBuilder.SerializePlainChatRequest("model", messages, 16, providerType: providerType)
+        })
+        {
+            using var document = JsonDocument.Parse(payload);
+            var wire = document.RootElement.GetProperty("messages");
+            Assert.Equal(unchanged, wire[1].GetProperty("content").GetString() == tokens);
+            Assert.Equal(unchanged, wire[3].GetProperty("content").GetString() == tokens);
+            Assert.Equal(unchanged, wire[2].GetProperty("tool_calls")[0].GetProperty("function")
+                .GetProperty("arguments").GetString()!.Contains("<|think|>", StringComparison.Ordinal));
+            Assert.Equal(!unchanged, wire[1].GetProperty("content").GetString()!.Contains(Zwsp, StringComparison.Ordinal));
+        }
+    }
+
+    [Theory]
+    [InlineData(ProviderTypes.TensorFold, "<|channel>:\n<channel|>SUMMARY")]
+    [InlineData(ProviderTypes.LlamaCpp, "SUMMARY")]
+    [InlineData(ProviderTypes.Vllm, "SUMMARY")]
+    public async Task OnlyTensorFoldPlainRepliesPassThroughTheTransportUnchanged(string providerType, string expected)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(TensorFoldTestHttpClientFactory.Json(
+            JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { index = 0, finish_reason = "stop", message = new { role = "assistant", content = "<|channel>:\n<channel|>SUMMARY" } } },
+                usage = new { prompt_tokens = 3, completion_tokens = 2, total_tokens = 5 }
+            }))));
+        var completion = await new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()).CompleteNonStreamingAsync(
+            TensorFoldContextServiceTests.Provider() with { Type = providerType }, "provider", [HarnessMessage.User("x")],
+            16, null, 4096, TestContext.Current.CancellationToken);
+
+        Assert.Equal(expected, completion.Content);
     }
 }

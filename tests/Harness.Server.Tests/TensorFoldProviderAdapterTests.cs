@@ -242,11 +242,11 @@ public sealed class TensorFoldProviderAdapterTests
         new(TensorFoldContextServiceTests.CreateService(factory, discovery), new(factory), new(factory, discovery));
 
     [Theory]
-    [InlineData(-1, 0, true)]
-    [InlineData(0, 0, false)]
+    [InlineData(-1, null, true)]
+    [InlineData(0, null, false)]
     [InlineData(32, 32, true)]
     public async Task NativeThinkingBudgetsPreservePromptCountingAndGenerationPolicy(
-        int budget, int nativeBudget, bool thinkingEnabled)
+        int budget, int? nativeBudget, bool thinkingEnabled)
     {
         var factory = new TensorFoldTestHttpClientFactory((request, _) => Task.FromResult(
             request.RequestUri!.AbsolutePath == "/prefix/v1/tokenize"
@@ -271,7 +271,8 @@ public sealed class TensorFoldProviderAdapterTests
         foreach (var request in factory.Requests)
         {
             using var payload = JsonDocument.Parse(request.Body!);
-            Assert.Equal(nativeBudget, payload.RootElement.GetProperty("thinking_budget").GetInt32());
+            // Only a positive budget is sent: a launch value is the default, and a request's 0 would mean no limit.
+            Assert.Equal(nativeBudget, payload.RootElement.TryGetProperty("thinking_budget", out var sent) ? sent.GetInt32() : null);
             Assert.Equal(thinkingEnabled, payload.RootElement.GetProperty("chat_template_kwargs")
                 .GetProperty("enable_thinking").GetBoolean());
             Assert.False(payload.RootElement.TryGetProperty("thinking_token_budget", out _));

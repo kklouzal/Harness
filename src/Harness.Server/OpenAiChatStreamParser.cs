@@ -36,7 +36,8 @@ internal static class OpenAiChatStreamParser
         // Content and reasoning accumulate in the markup normalizer, so the live
         // deltas, the turn and every partial turn derive from the same normalized text.
         var text = new ReasoningMarkupNormalizer(HarnessProviderLimits.MaxReasoningContentBytes,
-            () => Protocol(providerLabel, $"reasoning content exceeded the {HarnessProviderLimits.MaxReasoningContentBytes}-byte UTF-8 limit."));
+            () => Protocol(providerLabel, $"reasoning content exceeded the {HarnessProviderLimits.MaxReasoningContentBytes}-byte UTF-8 limit."),
+            serverOwnsMarkup: telemetryDialect == OpenAiChatTelemetryDialect.TensorFold);
         var calls = new List<ToolCallBuilder>();
         var frame = new StringBuilder();
         var lineBytes = new List<byte>(1024);

@@ -263,10 +263,10 @@ public sealed partial class MemoryRemediationLiveTests(ITestOutputHelper output)
             Assert.InRange(new FileInfo(feedbackPath).Length, 1, MemoryCuratorWorker.MaxResponseBytes * 2L);
             using var feedback = JsonDocument.Parse(await File.ReadAllTextAsync(feedbackPath, token));
             var rejected = feedback.RootElement.TryGetProperty("response", out var response)
-                ? MemoryMaintenanceCoordinator.UnfenceJson(MemoryCuratorWorker.ReadCompletionContent(
+                ? MemoryCuratorWorker.ReadCompletionContent(
                     ProviderResultContract.ValidateTextCompletion(
-                        OpenAiNonStreamingCompletionParser.Parse(response, "TensorFold", normalizeMarkup: true),
-                        MemoryMaintenanceCoordinator.MaxResponseBytes)))
+                        OpenAiNonStreamingCompletionParser.Parse(response, "TensorFold"),
+                        MemoryMaintenanceCoordinator.MaxResponseBytes))
                 : feedback.RootElement.GetProperty("content").GetString()!;
             prompt = [.. prompt, HarnessMessage.Assistant(rejected),
                 HarnessMessage.User(JsonSerializer.Serialize(new
@@ -286,7 +286,7 @@ public sealed partial class MemoryRemediationLiveTests(ITestOutputHelper output)
             HarnessProviderLimits.MaxProviderResponseBytes, HarnessPromptCaching.NoReuse, options, token);
         ProviderResultContract.ValidateTextCompletion(completion, MemoryMaintenanceCoordinator.MaxResponseBytes);
         var content = MemoryCuratorWorker.ReadCompletionContent(completion);
-        var edits = MemoryMaintenanceCoordinator.ParseDreamDecision(schema ? content : MemoryMaintenanceCoordinator.UnfenceJson(content), messages);
+        var edits = MemoryMaintenanceCoordinator.ParseDreamDecision(content, messages);
         return new
         {
             stage,

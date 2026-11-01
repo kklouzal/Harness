@@ -25,14 +25,13 @@ const llamaCore = `--jinja
 --reasoning-format deepseek
 --metrics`
 
-const tensorFoldCore = `python3 /opt/harness/tensorfold_harness.py serve <existing-model-path>
+const tensorFoldCore = `python3 /opt/harness/tensorfold_harness.py serve <model-path>
 --host 0.0.0.0
 --port 8888
 --context <actual-context-window>
 --vision
 --vision-max-images 50
---thinking
---thinking-budget 0`
+--thinking`
 
 function HelpNavigation() {
   return (
@@ -99,12 +98,12 @@ export function HelpView() {
             <KeyboardScrollable as="pre" label="TensorFold launch command"><code>{tensorFoldCore}</code></KeyboardScrollable>
             <dl className="help-flag-list">
               <div><dt><code>--context</code></dt><dd>Sets the context capacity the server serves; Harness reads that configured value from the server. Reserve memory for the actual workload and concurrency.</dd></div>
-              <div><dt><code>--thinking</code>, <code>--reasoning-effort</code>, and <code>--thinking-budget 0</code></dt><dd>Set the server's reasoning defaults. Effort accepts low, medium, high, and xhigh. The Harness launcher requires the server budget to be 0, meaning unlimited, so Harness can select each request's budget. Harness disables thinking for its zero budget and maps unrestricted reasoning to TensorFold's native 0.</dd></div>
+              <div><dt><code>--thinking</code>, <code>--reasoning-effort</code>, and <code>--thinking-budget</code></dt><dd>Set the server's reasoning defaults, which a request can override. Effort accepts low, medium, high, and xhigh. Harness sends no budget for unrestricted reasoning, so the launch value applies, and disables thinking for its zero budget.</dd></div>
               <div><dt><code>--vision</code> and <code>--vision-max-images</code></dt><dd>Enable visual input for a supported model and set its image limit. The audited Flash-Next CUDA frontend supports image and video data URLs; video requires PyAV and retains native clip/frame limits. Optional <code>--vision-urls</code> enables public HTTP(S) media retrieval.</dd></div>
-              <div><dt>Flash-Next CUDA prefix reuse</dt><dd>TensorFold 0.6.1 keeps eight shared checkpoints keyed by exact token prefixes. Eviction, available memory, media input, and draft behavior constrain reuse. Foreground and background work share this cache.</dd></div>
-              <div><dt>Backend-specific cache flags</dt><dd><code>--prompt-cache-gib</code>, <code>--spill-gib</code>, <code>--snapshot-dir</code>, and <code>--max-snapshots</code> configure MLX only. <code>--checkpoint-slots</code> does not configure the Flash-Next CUDA 0.6.1 checkpoint cache.</dd></div>
+              <div><dt>Flash-Next CUDA prefix reuse</dt><dd>TensorFold keeps shared checkpoints keyed by exact token prefixes. Eviction, available memory, media input, and draft behavior constrain reuse. Foreground and background work share this cache.</dd></div>
+              <div><dt>Backend-specific cache flags</dt><dd><code>--prompt-cache-gib</code>, <code>--spill-gib</code>, <code>--snapshot-dir</code>, and <code>--max-snapshots</code> configure MLX only. <code>--checkpoint-slots</code> does not configure the Flash-Next CUDA checkpoint cache.</dd></div>
             </dl>
-            <p>Stock TensorFold 0.6.1 has no tool-aware tokenize/template endpoint. Install the project-owned <code>scripts/tensorfold_harness.py</code> launcher in the CUDA container and use it in place of the <code>tensorfold</code> executable, keeping the existing <code>serve</code> arguments. It adds generation-free <code>/v1/tokenize</code> using native model, tool, template, and image/video preparation. The launcher requires TensorFold 0.6.1 and the CUDA backend.</p>
+            <p>Harness needs exact prompt counting and the template's thinking facts from <code>/v1/tokenize</code>, which the launcher in the TensorFold fork (<code>deploy/gb10/tensorfold_harness.py</code>) adds using native model, tool, template, and image/video preparation. TensorFold finds the chat template and other metadata stored with the model; <code>--chat-template</code> is only an override.</p>
             <p>JSON-schema output, including Memory Wiki curation, requires the optional grammar dependency in the server image. No launch flag enables the tokenizer or installs grammar support. Tool calling and required private-function submissions use the native API.</p>
             <p>TensorFold reports cached input tokens and native prefill/decode timings after each call; servers with stats v2 also report time to first token, queue time and request preparation. Those final metrics are separate from live progress, which foreground turns request with <code>return_progress</code> and which a server without it ignores. Its prompt cache is controlled by the engine; Harness's background reuse switches do not disable it per request. vLLM's auto-tool-choice, parser, and token-metrics launch flags do not apply.</p>
             <p>Harness marks goal, compaction, memory, skill-learning, private-submission and subagent requests <code>priority: "background"</code>, so TensorFold serves foreground conversation turns first. Background replies stay identical, but can take longer while foreground work runs. When TensorFold reports statistics, skill learning, idle goal observation and memory work also wait while it is busy, for at most ten minutes per job type before one job is sent anyway.</p>

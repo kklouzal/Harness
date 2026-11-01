@@ -109,7 +109,7 @@ internal static class OpenAiCompatibleRequestBuilder
             ["stream"] = stream,
             ["max_tokens"] = maxCompletionTokens,
             ["stream_options"] = stream ? new { include_usage = true } : null,
-            ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile)
+            ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile, providerType == ProviderTypes.TensorFold)
         };
         AddForegroundTools(payload, tools ?? HarnessToolCatalog.All, toolChoice, providerType: providerType);
         if (thinkingProfile?.SupportsParallelToolCalls == false && payload.ContainsKey("tools")) payload["parallel_tool_calls"] = false;
@@ -207,7 +207,7 @@ internal static class OpenAiCompatibleRequestBuilder
             ["model"] = model,
             ["stream"] = false,
             ["max_tokens"] = maxCompletionTokens,
-            ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile)
+            ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile, providerType == ProviderTypes.TensorFold)
         };
         if (temperature is not null) payload["temperature"] = temperature.Value;
         if (requestOptions.CachePrompt is bool cachePrompt)
@@ -251,19 +251,20 @@ internal static class OpenAiCompatibleRequestBuilder
             throw new ArgumentOutOfRangeException(nameof(budget), "Thinking token budget must be -1 or non-negative.");
         if (budget is not null)
         {
-            // TensorFold's native zero means unlimited, while Harness zero
-            // forbids thinking. The launcher requires a zero global budget.
-            var nativeBudget = fieldName == "thinking_budget" && budget == -1 ? 0 : budget.Value;
+            // A launch budget is only TensorFold's default and a request's value wins, with
+            // native zero meaning no limit. Harness's provider default (-1) therefore sends
+            // no field, so the launch value applies. Harness zero forbids thinking, which
+            // the template switch below does; a budget would have nothing to bound.
             if (payload.TryGetValue(fieldName, out var selected))
             {
                 // -1 is the provider-default policy, so an explicit selected
                 // control wins. A conflicting hard budget has no valid merge.
                 if (budget == -1) return;
                 if (!JsonElement.DeepEquals(JsonSerializer.SerializeToElement(selected),
-                    JsonSerializer.SerializeToElement(nativeBudget)))
+                    JsonSerializer.SerializeToElement(budget.Value)))
                     throw new ArgumentException("Thinking selection conflicts with the explicit thinking token budget.", nameof(budget));
             }
-            else payload[fieldName] = nativeBudget;
+            else if (fieldName != "thinking_budget" || budget > 0) payload[fieldName] = budget.Value;
             if (fieldName == "thinking_budget" && budget == 0)
             {
                 if (!payload.TryGetValue("chat_template_kwargs", out var kwargs))
@@ -362,6 +363,7 @@ internal static class OpenAiCompatibleRequestBuilder
 // Message text passes through GemmaControlTokens.Neutralize (B1) and assistant
 // history through ReasoningMarkupNormalizer.ForReplay (B2): both are pure functions
 // of the stored message, so the projected prefix stays stable across requests.
+// serverOwnsMarkup (TensorFold) skips both: that server treats request text as ordinary text.
 internal static class OpenAiChatMessageTranslator
 {
     private static string ImageEvidenceText(HarnessMessage message) =>
@@ -379,7 +381,8 @@ internal static class OpenAiChatMessageTranslator
         if (message.Audio is not null) yield return AudioEvidenceText(message);
     }
 
-    internal static object[] Translate(IReadOnlyList<HarnessMessage> messages, ProviderThinkingProfile? thinkingProfile = null)
+    internal static object[] Translate(IReadOnlyList<HarnessMessage> messages, ProviderThinkingProfile? thinkingProfile = null,
+        bool serverOwnsMarkup = false)
     {
         ArgumentNullException.ThrowIfNull(messages);
         HarnessTranscript.Validate(messages);
@@ -395,13 +398,13 @@ internal static class OpenAiChatMessageTranslator
                 && message.Kind == HarnessMessageKind.Assistant
                 && (message.ToolCalls.Count > 1 || message.ToolCalls.Count > 0 && !string.IsNullOrEmpty(message.Content)))
                 throw new ProviderProtocolException("The native Harmony template cannot preserve grouped tool calls or visible commentary with tool calls through this chat replay interface; a native replay adapter is required.");
-            var translated = Translate(message);
+            var translated = Translate(message, serverOwnsMarkup);
             if (message.Kind == HarnessMessageKind.Assistant && thinkingProfile?.ReasoningReplayField is { } field
                 && HarnessReasoningReplay.Includes(messages, index, thinkingProfile.ReplayPolicy, lastUser))
             {
                 if (message.ReasoningSource is not null && message.ReasoningContent is null)
                     throw new ProviderProtocolException("The provider transcript contains an unprepared reasoning reference.");
-                if (message.ReasoningContent is { } reasoning) translated[field] = GemmaControlTokens.Neutralize(reasoning);
+                if (message.ReasoningContent is { } reasoning) translated[field] = Inert(reasoning, serverOwnsMarkup);
             }
             result.Add(translated);
             if (message.Image is { } image)
@@ -430,31 +433,34 @@ internal static class OpenAiChatMessageTranslator
         return result.ToArray();
     }
 
-    internal static Dictionary<string, object?> Translate(HarnessMessage message)
+    internal static Dictionary<string, object?> Translate(HarnessMessage message, bool serverOwnsMarkup = false)
     {
         ArgumentNullException.ThrowIfNull(message);
         return message.Kind switch
         {
-            HarnessMessageKind.Instruction => Text("system", message.Content!),
-            HarnessMessageKind.RuntimeInstruction => Text("system", message.Content!),
-            HarnessMessageKind.GoalGuidance => Text(message.GoalSystemRole ? "system" : "user", message.Content!),
-            HarnessMessageKind.User => Text("user", message.Content!),
-            HarnessMessageKind.Assistant => Assistant(message),
+            HarnessMessageKind.Instruction => Text("system", message.Content!, serverOwnsMarkup),
+            HarnessMessageKind.RuntimeInstruction => Text("system", message.Content!, serverOwnsMarkup),
+            HarnessMessageKind.GoalGuidance => Text(message.GoalSystemRole ? "system" : "user", message.Content!, serverOwnsMarkup),
+            HarnessMessageKind.User => Text("user", message.Content!, serverOwnsMarkup),
+            HarnessMessageKind.Assistant => Assistant(message, serverOwnsMarkup),
             HarnessMessageKind.ToolResult => new Dictionary<string, object?>
             {
                 ["role"] = "tool",
                 ["tool_call_id"] = message.ToolCallId,
-                ["content"] = message.Content is { } result ? GemmaControlTokens.Neutralize(result) : null
+                ["content"] = message.Content is { } result ? Inert(result, serverOwnsMarkup) : null
             },
             _ => throw new InvalidOperationException(
                 $"Unsupported Harness message kind '{message.Kind}'.")
         };
     }
 
-    private static Dictionary<string, object?> Assistant(HarnessMessage message)
+    private static string Inert(string text, bool serverOwnsMarkup) =>
+        serverOwnsMarkup ? text : GemmaControlTokens.Neutralize(text);
+
+    private static Dictionary<string, object?> Assistant(HarnessMessage message, bool serverOwnsMarkup)
     {
         var content = message.Content;
-        if (content is not null)
+        if (content is not null && !serverOwnsMarkup)
         {
             var visible = ReasoningMarkupNormalizer.ForReplay(content);
             // Markup-only commentary beside tool calls replays as absent, as the
@@ -474,7 +480,7 @@ internal static class OpenAiChatMessageTranslator
                 id = call.CallId,
                 type = "function",
                 // The server decodes these before templating, so escaped tokens count.
-                function = new { name = call.Name, arguments = GemmaControlTokens.NeutralizeJson(call.ArgumentsJson) }
+                function = new { name = call.Name, arguments = serverOwnsMarkup ? call.ArgumentsJson : GemmaControlTokens.NeutralizeJson(call.ArgumentsJson) }
             }).ToArray();
         }
         return result;
@@ -483,9 +489,9 @@ internal static class OpenAiChatMessageTranslator
     // System and runtime text is included: it carries project instructions,
     // memory, goal and skill text that Harness does not author, and Harness never
     // relies on literal control tokens (thinking is switched by template kwargs).
-    private static Dictionary<string, object?> Text(string role, string content) => new()
+    private static Dictionary<string, object?> Text(string role, string content, bool serverOwnsMarkup) => new()
     {
         ["role"] = role,
-        ["content"] = GemmaControlTokens.Neutralize(content)
+        ["content"] = Inert(content, serverOwnsMarkup)
     };
 }

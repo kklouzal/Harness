@@ -419,22 +419,6 @@ public sealed class MemoryMaintenanceCoordinatorTests
             ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 0));
     }
 
-    [Theory]
-    [InlineData("```\n{\"edits\":[]}\n```", "{\"edits\":[]}")]
-    [InlineData("  ```json\n{\"edits\":[]}\n```  ", "{\"edits\":[]}")]
-    [InlineData("```JSON\n{\"edits\":[]}\n```", "{\"edits\":[]}")]
-    [InlineData("{\"edits\":[]}", "{\"edits\":[]}")]
-    [InlineData("```json\n{\"content\":\"```inner```\"}\n```", "```json\n{\"content\":\"```inner```\"}\n```")]
-    [InlineData("Here it is:\n```json\n{\"edits\":[]}\n```", "Here it is:\n```json\n{\"edits\":[]}\n```")]
-    [InlineData("```python\n{\"edits\":[]}\n```", "```python\n{\"edits\":[]}\n```")]
-    [InlineData("```{\"edits\":[]}```", "```{\"edits\":[]}```")]
-    public void UnfenceJsonRemovesOnlyOneWholeReplyJsonFence(string content, string expected)
-    {
-        // Only a reply that is entirely one plain or json fence is unwrapped; anything
-        // else reaches the strict parser unchanged and is rejected there.
-        Assert.Equal(expected, MemoryMaintenanceCoordinator.UnfenceJson(content));
-    }
-
     private static MemoryMaintenanceStore.DreamMessage Message(string role, string content) =>
         new(Guid.NewGuid(), Guid.NewGuid(), role, content, DateTime.UtcNow);
 

@@ -115,15 +115,15 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             var prompt = Assert.Single(observedPrompts);
             using (prompt)
             {
-                // Dream reasons, then answers within its own completion allowance. A response
-                // schema is not sent: constrained decoding stalled reasoning (live replay); the
-                // prompt states the schema and Core validates the reply.
+                // Dream reasons, then answers within its own completion allowance. Its schema
+                // decodes the reply after reasoning, and Core validates the reply.
                 Assert.Equal(MemoryMaintenanceCoordinator.MaxDreamCompletionTokens
                         + ReasoningBudgetPolicy.For(HarnessReasoningWorkload.MemoryMaintenance, 32768),
                     prompt.RootElement.GetProperty("max_tokens").GetInt32());
                 Assert.True(prompt.RootElement.GetProperty("chat_template_kwargs")
                     .GetProperty("enable_thinking").GetBoolean());
-                Assert.False(prompt.RootElement.TryGetProperty("response_format", out _));
+                Assert.Equal(MemoryCompletionSchemas.Dream.Name, prompt.RootElement.GetProperty("response_format")
+                    .GetProperty("json_schema").GetProperty("name").GetString());
                 var requestMessages = prompt.RootElement.GetProperty("messages");
                 Assert.Equal(MemoryMaintenanceCoordinator.DreamSystemPrompt,
                     requestMessages[0].GetProperty("content").GetString());

@@ -343,7 +343,8 @@ internal static class ProviderThinkingProfiles
         if (root.TryGetProperty("reasoning_replay_field", out var field) && ConfigurationJson.TryReadString(field, out var replayField)
             && replayField is "reasoning_content" or "reasoning")
             profile = profile with { ReasoningReplayField = replayField };
-        if (ReadBoolean(root, "preserve_reasoning") is { } preserve)
+        // A pinned template's replay policy is proved, and this boolean can't express all of them.
+        if (profile.TemplateSha256 is null && ReadBoolean(root, "preserve_reasoning") is { } preserve)
             profile = profile with
             {
                 ReplayPolicy = preserve ? ProviderReasoningReplayPolicy.Preserve

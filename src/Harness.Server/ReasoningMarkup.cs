@@ -2,7 +2,9 @@ using System.Buffers;
 using System.Text;
 using System.Text.Json;
 
-// Gemma 4 control-token text. Some fine-tunes write these tokens as plain
+// Gemma 4 control-token text, handled for llama.cpp and vLLM. TensorFold owns this
+// itself: it returns clean replies and treats request text as ordinary text, so its
+// requests and replies skip all of this. Some fine-tunes write these tokens as plain
 // content (wrong or empty channel names, unclosed channels), and a server that
 // splits reasoning on the literal text "<|channel>thought" then returns the raw
 // markup as the reply. Harness acts only on these exact strings, so clean
@@ -224,9 +226,14 @@ internal sealed class ReasoningMarkupNormalizer
     private readonly StringBuilder segment = new();
     private bool segmentReasoning;
     private Result? result;
+    // The server already separated reasoning and removed markup: text passes through
+    // unchanged, and only the reasoning limit and whitespace-only reasoning rule apply.
+    private readonly bool serverOwnsMarkup;
 
-    internal ReasoningMarkupNormalizer(int maxReasoningBytes, Func<Exception> reasoningLimitExceeded)
+    internal ReasoningMarkupNormalizer(int maxReasoningBytes, Func<Exception> reasoningLimitExceeded,
+        bool serverOwnsMarkup = false)
     {
+        this.serverOwnsMarkup = serverOwnsMarkup;
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxReasoningBytes);
         this.maxReasoningBytes = maxReasoningBytes;
         this.reasoningLimitExceeded = reasoningLimitExceeded;
@@ -268,6 +275,13 @@ internal sealed class ReasoningMarkupNormalizer
         var bytes = Encoding.UTF8.GetByteCount(value);
         if (bytes > maxReasoningBytes - reasoningBytes) throw reasoningLimitExceeded();
         reasoningBytes += bytes;
+        if (serverOwnsMarkup)
+        {
+            reasoning.Append(value);
+            Emit(true, value);
+            End();
+            return;
+        }
         var text = GemmaControlTokens.Remove(reasoningPending + value);
         var held = GemmaControlTokens.PartialSuffixLength(text);
         reasoningPending = text[^held..];
@@ -295,6 +309,13 @@ internal sealed class ReasoningMarkupNormalizer
         if (value.Length == 0) return;
         ReceivedOutput = true;
         Begin(emissions);
+        if (serverOwnsMarkup)
+        {
+            content.Append(value);
+            Emit(false, value);
+            End();
+            return;
+        }
         foreach (var character in value)
         {
             if (inChannel) FeedChannel(character);
@@ -346,7 +367,7 @@ internal sealed class ReasoningMarkupNormalizer
     private Result Finish(bool reasoningPresent)
     {
         var text = content.ToString();
-        if ((reasoningPresent || providerReasoning || reasoning.Length != 0)
+        if (!serverOwnsMarkup && (reasoningPresent || providerReasoning || reasoning.Length != 0)
             && TrySplitThinkEnd(text, out var before, out var after)
             && Encoding.UTF8.GetByteCount(before) + 2 <= maxReasoningBytes - reasoningBytes)
         {

@@ -5,7 +5,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-// Leaked Gemma channel markup from TensorFold, end to end through the real adapter:
+// Leaked Gemma channel markup on llama.cpp, end to end through the real adapter:
 // the stored reply and reasoning rows (which channel delivery projects), the live
 // deltas and the replayed history all see normalized text, while stored history
 // with an earlier leak is left as it is.
@@ -59,8 +59,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 requests.Add(body.RootElement.Clone());
                 return Sse(HttpStatusCode.OK, MarkupStream("<|chan", "nel>s\nthou", "ght\nREASON", "ING<chan", "nel|>REP", "LY"));
             }));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.TensorFold, client);
-            var claim = await ClaimForProviderAsync(fixture, ProviderTypes.TensorFold);
+            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+            var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
             using var broadcaster = new AssistantDeltaBroadcaster();
             Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
             using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
@@ -99,8 +99,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             using var client = new HttpClient(new StubHandler(_ =>
                 Task.FromResult(Sse(HttpStatusCode.OK, MarkupStream("<|channel>:\n", "<channel|>")))));
-            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.TensorFold, client);
-            var claim = await ClaimForProviderAsync(fixture, ProviderTypes.TensorFold);
+            var (executor, metrics, label) = TextualCallProvider(ProviderTypes.LlamaCpp, client);
+            var claim = await ClaimForProviderAsync(fixture, ProviderTypes.LlamaCpp);
 
             var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => ExecuteClaimedRunAsync(
                 fixture.ConnectionString, null, Workspace(fixture), client, claim,

@@ -678,9 +678,9 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
             {
                 using var body = JsonDocument.Parse(bytes);
                 Assert.Equal(snapshot.Chat.Model, body.RootElement.GetProperty("model").GetString());
-                // RunWorker's internal unlimited budget -1 is translated by the
-                // TensorFold builder to native0; this does not disable thinking.
-                Assert.Equal(0, body.RootElement.GetProperty("thinking_budget").GetInt32());
+                // RunWorker's provider default -1 sends no budget, so the launch value applies;
+                // this does not disable thinking.
+                Assert.False(body.RootElement.TryGetProperty("thinking_budget", out _));
                 if (body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
                     && kwargs.TryGetProperty("enable_thinking", out var enabled)) Assert.True(enabled.GetBoolean());
                 if (!continuationAudited && body.RootElement.GetProperty("messages").EnumerateArray().Any(message => message.GetProperty("role").GetString() == "tool"))
