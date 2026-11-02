@@ -63,6 +63,18 @@
              Link="CloakAdapter/voice-music.mjs"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../Harness.CloakAdapter/voice-turn.mjs"
+             Link="CloakAdapter/voice-turn.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../Harness.CloakAdapter/voice-turn-features.mjs"
+             Link="CloakAdapter/voice-turn-features.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../Harness.CloakAdapter/voice-turn-worker.mjs"
+             Link="CloakAdapter/voice-turn-worker.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
 
   <!--

@@ -20,6 +20,9 @@ COPY src/Harness.CloakAdapter/visible-names.mjs src/Harness.CloakAdapter/visible
 COPY src/Harness.CloakAdapter/media-capture.mjs src/Harness.CloakAdapter/media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs src/Harness.CloakAdapter/keystore.mjs
 COPY src/Harness.CloakAdapter/voice-music.mjs src/Harness.CloakAdapter/voice-music.mjs
+COPY src/Harness.CloakAdapter/voice-turn.mjs src/Harness.CloakAdapter/voice-turn.mjs
+COPY src/Harness.CloakAdapter/voice-turn-features.mjs src/Harness.CloakAdapter/voice-turn-features.mjs
+COPY src/Harness.CloakAdapter/voice-turn-worker.mjs src/Harness.CloakAdapter/voice-turn-worker.mjs
 # libharness_bash.so comes from the glibc-matched bash-parser stage below.
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore \
     -p:HarnessBuildBashParser=false
@@ -63,6 +66,23 @@ COPY src/Harness.CloakAdapter/visible-names.mjs ./visible-names.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs ./media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs ./keystore.mjs
 COPY src/Harness.CloakAdapter/voice-music.mjs ./voice-music.mjs
+COPY src/Harness.CloakAdapter/voice-turn.mjs ./voice-turn.mjs
+COPY src/Harness.CloakAdapter/voice-turn-features.mjs ./voice-turn-features.mjs
+COPY src/Harness.CloakAdapter/voice-turn-worker.mjs ./voice-turn-worker.mjs
+COPY src/Harness.CloakAdapter/voice-turn-selftest.mjs ./voice-turn-selftest.mjs
+COPY src/Harness.CloakAdapter/voice-turn-models/NOTICE.md ./voice-turn-models/NOTICE.md
+# Pinned by revision and digest. Scores depend on these exact files and this exact runtime, so the
+# build fails here if either moved; voice-turn-worker.mjs checks the same digests when it loads.
+ADD --checksum=sha256:ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be \
+    https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx \
+    ./voice-turn-models/smart-turn-v3.2-gpu.onnx
+ADD --checksum=sha256:1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3 \
+    https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.3/src/silero_vad/data/silero_vad.onnx \
+    ./voice-turn-models/silero_vad.onnx
+# Only this image's platform: the package ships every platform's native libraries (about 250 MB).
+RUN find node_modules/onnxruntime-node/bin -mindepth 3 -maxdepth 3 -type d ! -path '*/linux/x64' -exec rm -rf {} + \
+    && find node_modules/onnxruntime-node/bin -mindepth 2 -maxdepth 2 -type d ! -name linux -exec rm -rf {} + \
+    && node voice-turn-selftest.mjs
 
 FROM node:24.22.1-bookworm-slim AS cloak-supervisor
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages

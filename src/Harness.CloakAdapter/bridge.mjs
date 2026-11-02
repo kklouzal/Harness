@@ -12,6 +12,8 @@ import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
 import { createThreadRecoveryRuntime } from './thread-recovery.mjs'
 import { VisibleNameCache, cleanName, createNamedLane, createVisibleNameResolver, visibleName } from './visible-names.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
+import { TURN_MAXIMUM_SILENCE_MS, TURN_MINIMUM_SILENCE_MS, TURN_RETAINED_SILENCE_MS, VOICE_TURN_MODES, VoiceTurnModels } from './voice-turn.mjs'
+import { TURN_WINDOW_SAMPLES } from './voice-turn-features.mjs'
 import { MUSIC_QUEUE_MAX, createMusicDecoder, createMusicPlayer, createMusicVolumes, createOEmbedDescriber, createYtDlpDownloader, createYtDlpPlaylistReader, createYtDlpSearch, firstPlayable, formatMusicTime, formatNowPlaying, formatQueue, musicPlaylistUrl, musicWatchUrl, youtubeLink, parseMusicCommand, prepareMusicDirectory } from './voice-music.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
@@ -54,6 +56,9 @@ const VOICE_PRE_ROLL_MS = 250
 const VOICE_MIN_SPEECH_MS = 200
 const VOICE_TRAILING_SILENCE_MS = 750
 const VOICE_MAX_UTTERANCE_MS = 60_000
+const MAX_VOICE_TURN_RECORD_CHARS = 2_048
+const VOICE_TURN_WINDOW_BYTES = TURN_WINDOW_SAMPLES * 2
+const HOST_IS_LITTLE_ENDIAN = new Uint8Array(new Uint16Array([1]).buffer)[0] === 1
 const MAX_RECENT_MESSAGES = 1_000
 const FORUM_POLL_INTERVAL_MS = 2_000
 const FORUM_POLL_OVERLAP_MS = 60_000
@@ -123,6 +128,9 @@ let inboundAttachmentMaxBytes = null
 // One account/startup owns this bridge process. Set before any voice action;
 // the endpoint policy stays fixed until that process and its media owners exit.
 let voiceAllowInsecure = false
+let voiceTurnMode = 'off'
+let voiceTurnModels = null
+const voiceTurnDirectory = fileURLToPath(new URL('./voice-turn-models/', import.meta.url))
 let voiceMedia = null
 // Music in the bot's voice channel (voice-music.mjs); runtime mode only.
 let voiceMusic = null
@@ -708,6 +716,9 @@ export function parseStartup(value) {
   if (value.nativeObservedAtFloor === MAX_NATIVE_OBSERVED_AT)
     throw new Error('Cloak native observation clock is exhausted.')
   const allowInsecure = value.allowInsecure === true
+  const voiceTurnDetection = value.voiceTurnDetection ?? 'off'
+  if (!VOICE_TURN_MODES.includes(voiceTurnDetection))
+    throw new Error('Invalid Cloak voice turn detection mode.')
   const gatewayUrl = endpoint(value.gatewayUrl, 'gateway', 'wss:', 'ws:',
     () => allowInsecure)
   const restUrl = endpoint(value.restUrl, 'REST', 'https:', 'http:',
@@ -728,6 +739,7 @@ export function parseStartup(value) {
     restUrl,
     livekitUrl,
     allowInsecure,
+    voiceTurnDetection,
     commands: nativeCommandTable(value.commands),
     inboundAttachmentMaxBytes: value.inboundAttachmentMaxBytes,
     outboundAttachmentLimits: Object.freeze({
@@ -2138,6 +2150,9 @@ async function detachVoiceMedia() {
   const frameCloseFailure = await framesClosed
   if (frameCloseFailure) failures.push(frameCloseFailure)
   try { await voiceReceiveTask } catch (reason) { failures.push(reason) }
+  // The models exist only while attached: no voice room, no worker and no model memory.
+  try { await voiceTurnModels?.close() } catch (reason) { failures.push(reason) }
+  voiceTurnModels = null
   try { await voiceInputOwner?.cleanup() }
   catch (reason) {
     voiceReceiveError = reason
@@ -2267,6 +2282,11 @@ async function attachVoiceMedia(connection) {
       catch (cleanup) { throw new AggregateError([reason, cleanup], 'Cloak voice subscription and media cleanup failed.') }
       throw reason
     }
+    voiceTurnModels = new VoiceTurnModels({ mode: voiceTurnMode, directory: voiceTurnDirectory,
+      onUnavailable: reason => {
+        countVoiceDiagnostic('turn-models-unavailable')
+        emit({ type: 'diagnostic', message: `voice turn models unavailable, using the fixed silence rule: ${safeError(reason)}`.slice(0, 4_000) })
+      } })
     voiceReceiveTask = consumeVoiceFrames(observeVoiceInputFailure(receiver, inputOwner.failure), speakerAllowed,
       (identity, pcm, timing) => spoolVoiceUtterance(session, connection, identity, pcm, bufferBudget, timing),
       { bufferBudget, inputOwner, speakerVersion: () => voiceRuntime?.speakerVersion,
@@ -2275,7 +2295,8 @@ async function attachVoiceMedia(connection) {
         enqueueControl: event => receiver.control(event),
         muteObservedAt: sourceId => receiver.muteObservedAt(sourceId),
         streamVersion: () => voiceContextEpoch,
-        registerInvalidation: callback => { voiceSpeakerInvalidation = callback } })
+        registerInvalidation: callback => { voiceSpeakerInvalidation = callback },
+        turnModels: voiceTurnModels })
       .catch((reason) => {
         voiceReceiveError = reason
         invalidateVoiceContext()
@@ -2368,7 +2389,8 @@ export function voiceUtteranceEnvelope(input) {
       || !validString(input.audioPath, 4_096)
       || !validString(input.mediaType, 100) || !input.mediaType.startsWith('audio/')
       || input.occurredAt != null && (!validString(input.occurredAt, 100)
-          || !Number.isFinite(Date.parse(input.occurredAt))))
+          || !Number.isFinite(Date.parse(input.occurredAt)))
+      || input.turn != null && (typeof input.turn !== 'object' || JSON.stringify(input.turn).length > MAX_VOICE_TURN_RECORD_CHARS))
     throw new Error('Invalid Cloak voice utterance.')
   return { ...input, type: 'voice_utterance' }
 }
@@ -2461,19 +2483,39 @@ class PcmByteAccumulator {
     }
   }
 
-  toBuffer() {
-    this.#budget?.reserve(this.#length)
+  // Copies the first `length` bytes, which is all of them unless a caller trims trailing silence.
+  toBuffer(length = this.#length) {
+    if (!Number.isSafeInteger(length) || length < 0 || length > this.#length)
+      throw new Error('Invalid Cloak PCM read length.')
+    this.#budget?.reserve(length)
     let result
-    try { result = Buffer.allocUnsafe(this.#length) }
-    catch (error) { this.#budget?.release(this.#length); throw error }
+    try { result = Buffer.allocUnsafe(length) }
+    catch (error) { this.#budget?.release(length); throw error }
     let offset = 0
-    for (let index = 0; index < this.#chunks.length; index++) {
+    for (let index = 0; index < this.#chunks.length && offset < length; index++) {
       const chunk = this.#chunks[index]
-      const end = index === this.#chunks.length - 1 ? this.#tailLength : chunk.length
+      const end = Math.min(index === this.#chunks.length - 1 ? this.#tailLength : chunk.length, length - offset)
       chunk.copy(result, offset, 0, end)
       offset += end
     }
     return result
+  }
+
+  // An owned copy of the newest bytes as samples, for transfer to the model worker. Its size is
+  // capped by the caller and one is in flight per speaker, so the total stays small and bounded.
+  tailSamples(maximumBytes) {
+    const length = Math.min(maximumBytes, this.#length)
+    const bytes = Buffer.from(new ArrayBuffer(length))
+    let remaining = length
+    for (let index = this.#chunks.length - 1; index >= 0 && remaining > 0; index--) {
+      const chunk = this.#chunks[index]
+      const end = index === this.#chunks.length - 1 ? this.#tailLength : chunk.length
+      const count = Math.min(remaining, end)
+      chunk.copy(bytes, remaining - count, end - count, end)
+      remaining -= count
+    }
+    if (!HOST_IS_LITTLE_ENDIAN) bytes.swap16()
+    return new Int16Array(bytes.buffer, bytes.byteOffset, length / 2)
   }
   dispose() {
     for (const chunk of this.#chunks) this.#budget?.release(chunk.length)
@@ -2594,6 +2636,7 @@ export class PcmUtteranceSegmenter {
     bufferBudget = null,
     sourceFramesReserved = false,
     onSpeechStarted = null,
+    turn = null,
   } = {}) {
     if (!Number.isSafeInteger(sampleRate) || sampleRate < 8_000 || sampleRate > 192_000
         || !Number.isSafeInteger(channels) || channels < 1 || channels > 8
@@ -2603,7 +2646,8 @@ export class PcmUtteranceSegmenter {
         || maximumUtteranceMs <= 0
         || bufferBudget !== null && !(bufferBudget instanceof PcmBufferBudget)
         || typeof sourceFramesReserved !== 'boolean'
-        || onSpeechStarted !== null && typeof onSpeechStarted !== 'function') {
+        || onSpeechStarted !== null && typeof onSpeechStarted !== 'function'
+        || turn !== null && channels !== 1) {
       throw new Error('Invalid Cloak voice segmentation settings.')
     }
     const preRollSamples = millisecondsToSamples(preRollMs, sampleRate)
@@ -2631,6 +2675,11 @@ export class PcmUtteranceSegmenter {
     this.bufferBudget = bufferBudget
     this.sourceFramesReserved = sourceFramesReserved
     this.onSpeechStarted = onSpeechStarted
+    this.turn = turn
+    this.turnHoldSamples = millisecondsToSamples(TURN_MAXIMUM_SILENCE_MS, sampleRate)
+    this.turnMinimumSilenceSamples = millisecondsToSamples(TURN_MINIMUM_SILENCE_MS, sampleRate)
+    this.turnRetainedSilenceSamples = millisecondsToSamples(TURN_RETAINED_SILENCE_MS, sampleRate)
+    this.completedTurn = null
     this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes, bufferBudget)
     this.active = null
     this.continuingSpeech = false
@@ -2658,7 +2707,13 @@ export class PcmUtteranceSegmenter {
     this.bufferBudget?.reserve(borrowedBytes)
     try {
     const bytes = pcmFrameBytes(frame)
-    const speech = frameIsSpeech(frame, this.threshold)
+    const loud = frameIsSpeech(frame, this.threshold)
+    const turn = this.turn
+    turn?.observe(frame.data, loud, this.active !== null)
+    // Without working models, loudness and a fixed silence decide; with them, these are unused.
+    const decides = turn?.decides === true
+    const speech = decides ? turn.speaking : loud
+    const silenceLimit = decides ? this.turnHoldSamples : this.trailingSilenceSamples
     let sampleOffset = 0
     while (sampleOffset < frame.samplesPerChannel) {
       const remainingSamples = frame.samplesPerChannel - sampleOffset
@@ -2699,9 +2754,9 @@ export class PcmUtteranceSegmenter {
           remainingSamples, this.maximumUtteranceSamples - this.active.totalSamples)
         if (!speech)
           acceptedSamples = Math.min(acceptedSamples,
-            Math.max(0, this.trailingSilenceSamples - this.active.silenceSamples))
+            Math.max(0, silenceLimit - this.active.silenceSamples))
         if (acceptedSamples === 0) {
-          const completed = this.finish()
+          const completed = this.finish(decides ? 'hold_cap' : 'fixed_silence')
           if (completed) yield completed
           continue
         }
@@ -2716,9 +2771,13 @@ export class PcmUtteranceSegmenter {
       }
       sampleOffset += acceptedSamples
       const reachedMaximum = this.active.totalSamples >= this.maximumUtteranceSamples
-      if (reachedMaximum
-          || this.active.silenceSamples >= this.trailingSilenceSamples) {
-        const completed = this.finish()
+      const reachedSilence = this.active.silenceSamples >= silenceLimit
+      turn?.maybeScore(() => this.active.pcm.tailSamples(VOICE_TURN_WINDOW_BYTES))
+      const called = decides && turn.done && !speech
+        && this.active.silenceSamples >= this.turnMinimumSilenceSamples
+      if (reachedMaximum || reachedSilence || called) {
+        const completed = this.finish(reachedMaximum ? 'max_length' : called ? 'smart_turn'
+          : decides ? 'hold_cap' : 'fixed_silence')
         if (reachedMaximum && speech) this.continuingSpeech = true
         if (completed) yield completed
       }
@@ -2726,17 +2785,27 @@ export class PcmUtteranceSegmenter {
     } finally { this.bufferBudget?.release(borrowedBytes) }
   }
 
-  finish() {
+  // `end` says why, for the record: a model's call, a limit, or the source going away.
+  finish(end = 'source_end') {
     const completed = this.active
     try {
       if (!completed || !completed.admitted
-          && completed.speechSamples < this.minimumSpeechSamples) return null
+          && completed.speechSamples < this.minimumSpeechSamples) {
+        if (completed) this.turn?.noteDropped(completed.totalSamples)
+        return null
+      }
+      this.completedTurn = this.turn?.summarize({ end, speechSamples: completed.speechSamples,
+        silenceSamples: completed.silenceSamples }) ?? null
+      // A wait for the speaker ends in silence that speech-to-text need not read.
+      const excess = end === 'hold_cap' || end === 'smart_turn'
+        ? Math.max(0, completed.silenceSamples - this.turnRetainedSilenceSamples) : 0
       // The accumulator's append already bounds it by MAX_VOICE_PCM_BYTES.
-      return completed.pcm.toBuffer()
+      return completed.pcm.toBuffer((completed.totalSamples - excess) * this.bytesPerSample)
     } finally { this.discard() }
   }
 
   discard() {
+    this.turn?.reset()
     this.active?.pcm.dispose()
     this.preRoll.dispose()
     this.active = null
@@ -2783,6 +2852,7 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
   enqueueControl = null,
   setTimer = (operation, delay) => globalThis.setTimeout(operation, delay),
   clearTimer = timer => globalThis.clearTimeout(timer),
+  turnModels = null,
 } = {}) {
   if (!frames || typeof frames[Symbol.asyncIterator] !== 'function'
       || typeof speakerAllowed !== 'function' || typeof onUtterance !== 'function'
@@ -2806,7 +2876,7 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
     state.stopDrain = null
     state.muteVersion = {}
   }
-  const discard = state => { clearMute(state); state.segmenter.discard() }
+  const discard = state => { clearMute(state); state.segmenter.discard(); state.segmenter.turn?.forget() }
   const prune = () => {
     for (const [identity, state] of segmenters) {
       if (!state.invalid && speakerAllowed(identity)) continue
@@ -2824,9 +2894,16 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
   const consume = async (identity, state, pcm) => {
     try {
       if (receivedAt < state.startedAt) throw new Error('Cloak voice receiver clock moved backwards.')
+      const turn = state.segmenter.completedTurn
+      if (turn) {
+        // Whether another allowed speaker was talking as this one ended, for later analysis.
+        turn.othersSpeaking = [...segmenters.values()].some(other =>
+          other !== state && other.segmenter.turn?.speaking === true)
+      }
       await onUtterance(identity, pcm, {
         startedAt: new Date(state.startedAt).toISOString(),
         endedAt: new Date(receivedAt).toISOString(), timingSource: 'receiver',
+        ...(turn ? { turn } : {}),
       })
     }
     finally { bufferBudget.release(pcm.byteLength) }
@@ -2870,7 +2947,7 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
         } else {
           clearMute(state)
           receivedAt = now()
-          const pcm = state.segmenter.finish()
+          const pcm = state.segmenter.finish('mute')
           if (pcm) await consume(identity, state, pcm)
         }
       }
@@ -2885,6 +2962,7 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
         receivedAt = item.receivedAt
         const pcm = state.segmenter.finish()
         if (pcm) await consume(identity, state, pcm)
+        state.segmenter.turn?.forget()
       } else discard(state)
       continue
     }
@@ -2927,6 +3005,7 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
       state.segmenter = new PcmUtteranceSegmenter({ bufferBudget,
         sourceFramesReserved: inputOwner !== null,
         onSpeechStarted: () => { state.startedAt = receivedAt },
+        turn: turnModels?.speaker(identity, VOICE_RECEIVE_SAMPLE_RATE) ?? null,
       })
       segmenters.set(identity, state)
     }
@@ -5874,6 +5953,7 @@ async function start(raw) {
     },
   })
   voiceAllowInsecure = config.allowInsecure
+  voiceTurnMode = config.voiceTurnDetection
   activityReactionIds = null
   const keystore = createCheckedKeystore(createDurableFileKeystore(config.keystorePath),
     config.token.split('.')[0], config.requireExistingIdentity, () => {

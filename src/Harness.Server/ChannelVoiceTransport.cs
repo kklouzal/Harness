@@ -15,8 +15,16 @@ internal sealed record CloakVoiceUtterance(
     Guid SessionId = default,
     DateTime? StartedAt = null,
     DateTime? EndedAt = null,
-    string? NativeUserName = null)
+    string? NativeUserName = null,
+    JsonElement? Turn = null)
 {
+    // What the voice models saw, kept only for the activity log's analysis. Diagnostics must never
+    // fail an utterance, so anything malformed or oversized is left out.
+    private const int MaximumTurnCharacters = 2_048;
+    private static JsonElement? ReadTurn(JsonElement value) =>
+        value.TryGetProperty("turn", out var turn) && turn.ValueKind == JsonValueKind.Object
+            && turn.GetRawText().Length <= MaximumTurnCharacters ? turn.Clone() : null;
+
     internal static CloakVoiceUtterance Parse(JsonElement value)
     {
         static string Required(JsonElement item, string name, int maximum = 500)
@@ -85,7 +93,8 @@ internal sealed record CloakVoiceUtterance(
         return new(Required(value, "eventKey"), Required(value, "messageId"),
             Required(value, "scopeId"), Required(value, "conversationId"),
             Required(value, "userId"), displayName,
-            Required(value, "audioPath", 4_096), mediaType, occurredAt, sessionId, startedAt, endedAt, userName);
+            Required(value, "audioPath", 4_096), mediaType, occurredAt, sessionId, startedAt, endedAt, userName,
+            ReadTurn(value));
     }
 }
 
@@ -273,7 +282,7 @@ internal sealed class ChannelVoiceIngressWorker(
             item.Utterance.StartedAt ?? item.Utterance.OccurredAt ?? DateTime.UtcNow,
             item.Utterance.ScopeId, item.Utterance.ConversationId, item.Utterance.NativeUserId,
             item.Utterance.EndedAt ?? item.Utterance.OccurredAt, item.Utterance.NativeMessageId,
-            Detail: new { outcome, sttMs, characters }), CancellationToken.None)
+            Detail: new { outcome, sttMs, characters, turn = item.Utterance.Turn }), CancellationToken.None)
         ?? Task.CompletedTask;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)

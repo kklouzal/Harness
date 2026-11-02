@@ -346,6 +346,12 @@ public sealed class DeploymentConfigurationTests
         Assert.Contains("npm ci --ignore-scripts", dockerfile, StringComparison.Ordinal);
         Assert.Contains("voice-engine.mjs", dockerfile, StringComparison.Ordinal);
         Assert.DoesNotContain("patch-package", package, StringComparison.Ordinal);
+        // Scores depend on these exact files: the image pins them and fails its build on drift.
+        var worker = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.CloakAdapter/voice-turn-worker.mjs"));
+        foreach (Match pin in Regex.Matches(worker, @"sha256: '([0-9a-f]{64})'"))
+            Assert.Contains("--checksum=sha256:" + pin.Groups[1].Value, dockerfile, StringComparison.Ordinal);
+        Assert.Contains("node voice-turn-selftest.mjs", dockerfile, StringComparison.Ordinal);
+        Assert.Matches(@"(?s)name: Channels__Cloak__VoiceTurnDetection\s+value: (live|shadow|off)", kubernetes);
         Assert.Contains("channel-data:/var/lib/harness/channels", compose,
             StringComparison.Ordinal);
         Assert.Contains("Channels__Cloak__StatePath: /var/lib/harness/channels/cloak",

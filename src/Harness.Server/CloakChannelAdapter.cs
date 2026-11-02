@@ -108,6 +108,8 @@ internal sealed class CloakAdapterSettings
     internal string BridgeScriptPath { get; }
     internal string MediaRootPath { get; }
     internal TimeSpan AuthenticationTimeout { get; }
+    // How voice decides a speaker has finished; docs/channels.md, "Voice turn detection".
+    internal string VoiceTurnDetection { get; }
     // Resolve stable lifetime capability once. No configuration/test override:
     // namespace-init death, not an arbitrary host exit, fences prior owners.
     internal bool ManagedProcessLifetimeSupported { get; } = OperatingSystem.IsLinux() && Environment.ProcessId == 1;
@@ -132,6 +134,9 @@ internal sealed class CloakAdapterSettings
                                  ?? "/tmp/harness-cloak-voice", "media root path");
         AuthenticationTimeout = TimeSpan.FromSeconds(ReadInt(
             configuration["Channels:Cloak:AuthenticationTimeoutSeconds"], 45, 5, 300));
+        VoiceTurnDetection = configuration["Channels:Cloak:VoiceTurnDetection"] ?? "live";
+        if (VoiceTurnDetection is not ("live" or "shadow" or "off"))
+            throw new InvalidOperationException("Channels:Cloak:VoiceTurnDetection must be live, shadow or off.");
     }
 
     private static string FullPath(string value, string label)
@@ -1068,6 +1073,7 @@ internal sealed class CloakBridgeLauncher(
                 restUrl = configuration.RestUrl,
                 livekitUrl = configuration.LivekitUrl,
                 allowInsecure = configuration.AllowInsecure,
+                voiceTurnDetection = settings.VoiceTurnDetection,
                 // Native registration is global per bot client, so only registry
                 // built-ins are registered; templates arrive as "/name args" text.
                 commands = nativeCommands.Value.Commands.Select(command => new

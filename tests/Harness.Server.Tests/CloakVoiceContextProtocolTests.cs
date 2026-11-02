@@ -1,4 +1,5 @@
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -29,6 +30,37 @@ public sealed class CloakVoiceContextProtocolTests
         Assert.Equal((Guid)input["sessionId"]!, parsed.SessionId);
         Assert.Equal(new DateTime(2026, 10, 24, 12, 0, 0, DateTimeKind.Utc), parsed.StartedAt);
         Assert.Equal(parsed.OccurredAt, parsed.EndedAt);
+    }
+
+    [Fact]
+    public void TheModelRecordIsKeptOnlyWhenItIsABoundedObject()
+    {
+        var input = Envelope();
+        Assert.Null(CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)).Turn);
+        input["turn"] = new { end = "smart_turn", scores = new[] { new[] { 300, 0.9 } } };
+        var kept = CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)).Turn;
+        Assert.Equal("smart_turn", kept!.Value.GetProperty("end").GetString());
+        // Diagnostics never fail an utterance: a bad record is left out, the speech stands.
+        input["turn"] = "not an object";
+        Assert.Null(CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)).Turn);
+        input["turn"] = new { padding = new string('x', 4_000) };
+        Assert.Null(CloakVoiceUtterance.Parse(JsonSerializer.SerializeToElement(input)).Turn);
+    }
+
+    [Theory]
+    [InlineData("live")]
+    [InlineData("shadow")]
+    [InlineData("off")]
+    public void VoiceTurnDetectionAcceptsItsModes(string mode) =>
+        Assert.Equal(mode, new CloakAdapterSettings(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Channels:Cloak:VoiceTurnDetection"] = mode }).Build()).VoiceTurnDetection);
+
+    [Fact]
+    public void VoiceTurnDetectionDefaultsToLiveAndRejectsAnythingElse()
+    {
+        Assert.Equal("live", new CloakAdapterSettings(new ConfigurationBuilder().Build()).VoiceTurnDetection);
+        Assert.Throws<InvalidOperationException>(() => new CloakAdapterSettings(new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?> { ["Channels:Cloak:VoiceTurnDetection"] = "sometimes" }).Build()));
     }
 
     [Theory]

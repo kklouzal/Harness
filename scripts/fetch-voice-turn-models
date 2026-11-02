@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Downloads the pinned voice models for local tests. The image build does this itself (src/Harness.Server/Dockerfile).
+set -euo pipefail
+directory="$(cd "$(dirname "$0")/.." && pwd)/src/Harness.CloakAdapter/voice-turn-models"
+fetch() {
+  local url=$1 file=$2 sha256=$3 temporary
+  if [[ -f "$directory/$file" ]] && echo "$sha256  $directory/$file" | sha256sum --check --status; then return; fi
+  temporary=$(mktemp "$directory/.$file.XXXXXX")
+  trap 'rm -f "$temporary"' RETURN
+  curl --fail --location --silent --show-error --output "$temporary" "$url"
+  echo "$sha256  $temporary" | sha256sum --check --status || { echo "$file does not match its pinned hash" >&2; return 1; }
+  chmod 0644 "$temporary"
+  mv "$temporary" "$directory/$file"
+}
+fetch https://huggingface.co/pipecat-ai/smart-turn-v3/resolve/f766f81d3cfdf7737ac64aad813d91bbfd56bf93/smart-turn-v3.2-gpu.onnx \
+  smart-turn-v3.2-gpu.onnx ab8dc64b88713f90b571c15b714bd1330e6c883cad8763dacf65c9376dc539be
+fetch https://raw.githubusercontent.com/snakers4/silero-vad/v6.2.3/src/silero_vad/data/silero_vad.onnx \
+  silero_vad.onnx 1a153a22f4509e292a94e67d6f9b85e8deb25b4988682b7e174c65279d8788e3

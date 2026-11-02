@@ -719,7 +719,7 @@ internal sealed class CloakRuntimeHost(
         string outcome) =>
         new(account.OwnerUserId, account.Id, "utterance", utterance.StartedAt ?? utterance.OccurredAt ?? DateTime.UtcNow,
             utterance.ScopeId, utterance.ConversationId, utterance.NativeUserId, utterance.EndedAt,
-            utterance.NativeMessageId, Detail: new { outcome });
+            utterance.NativeMessageId, Detail: new { outcome, turn = utterance.Turn });
 
     // A bridge voice_event (bot_attached, bot_detached, receive_repair, key_update). Diagnostics only:
     // anything malformed is dropped.

@@ -5,6 +5,7 @@
 # Frontend
 web/node_modules/
 src/Harness.CloakAdapter/node_modules/
+src/Harness.CloakAdapter/voice-turn-models/*.onnx
 src/Harness.BrowserRuntime/node_modules/
 .playwright-cli/
 web/dist/

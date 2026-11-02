@@ -123,6 +123,7 @@ Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and require
 | `Channels:Cloak:SupervisorExecutablePath` | `/usr/local/bin/harness-cloak-supervisor` | static supervisor that starts each bridge process |
 | `Channels:Cloak:MediaRootPath` | `/tmp/harness-cloak-voice` | volatile per-account voice media spool |
 | `Channels:Cloak:AuthenticationTimeoutSeconds` | `45` | deadline for verifying a submitted bot token, integer 5–300 |
+| `Channels:Cloak:VoiceTurnDetection` | `live` | how voice decides a speaker has finished: `live`, `shadow` or `off` ([voice turn detection](channels.md#voice-turn-detection)) |
 | `Channels:Activity:ProviderDelaySeconds` | `20` | how long a channel turn may wait on a silent provider before its activity indicator reports the delay, integer 5–300 |
 
 `HARNESS_PORT` controls the external web port and `HARNESS_BIND_ADDRESS` (default `127.0.0.1`) the host address it is published on; neither is a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.

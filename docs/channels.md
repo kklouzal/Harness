@@ -263,7 +263,7 @@ SDK 0.7.1 selects the room's regional signaling URL from the server's join reply
 
 The SDK leaves and rejoins the bot's voice channel itself after a transport reconnect, a backend drain hop, or a region move (op-801), and announces the outcome. That leave removes the bot from the old LiveKit room, so its media session ends. After a successful rejoin Harness attaches media again with the new membership's fresh credential, but only while that membership is still current. When the SDK's rejoin fails, it does not retry. Harness then reports the error and releases the media; the bot is no longer in voice. Voice-follow may join again later, because this is not a moderator removal. When the LiveKit room drops while the bot is still seated (an SFU loss or a failed resume), the SDK ends that media session. Harness releases it and reports media as unavailable. Voice-follow repair, or the next voice status request, then attaches again with the current membership. Harness does not leave and rejoin voice on its own for this case.
 
-Current room membership and listening authorization are checked **before** pre-roll/VAD buffering or spool writes. Core independently rechecks account, binding and live-session authorization before STT. The bounded segmenter uses 16 kHz mono PCM, 250 ms pre-roll, 200 ms minimum speech, 750 ms trailing silence and a 60-second maximum. Participant-scoped media can remain publish-only; it must not claim listening support.
+Current room membership and listening authorization are checked **before** pre-roll/VAD buffering or spool writes. Core independently rechecks account, binding and live-session authorization before STT. The bounded segmenter uses 16 kHz mono PCM, 250 ms pre-roll, 200 ms minimum speech and a 60-second maximum; [voice turn detection](#voice-turn-detection) decides where speech starts and ends. Participant-scoped media can remain publish-only; it must not claim listening support.
 
 A successful transcription can be empty when no speech is recognized. Voice ingress then retires its WAV without adding a transcript or triggering a turn; missing or malformed transcription fields remain failures.
 
@@ -283,6 +283,27 @@ capture and playback unavailable immediately; recovery requires the current
 room's actual connected state.
 
 Each voice binding has an optional **Only respond when agent name is spoken** checkbox. It is off by default. When enabled, speech is still transcribed for live context, but Harness starts an agent turn only when an allowed user's transcript contains the attached agent's configured name. Matching ignores case and requires the complete name at word boundaries: “Hey, Nova!” matches Nova, while “renovation” does not. The name can appear anywhere in the utterance and remains in the transcript. Harness uses the current agent name, so renaming the agent changes what activates it. Unmatched speech remains available in live context without creating a conversation turn or spoken response.
+
+### Voice turn detection
+
+Harness decides when someone has finished speaking with two local CPU models, one speaker at a time: [Silero VAD](https://github.com/snakers4/silero-vad) says whether a sound is speech, and [Smart Turn](https://github.com/pipecat-ai/smart-turn) says whether the speaker sounds finished. Neither is a provider and neither sends audio anywhere. They run on a worker thread of the Cloak bridge that exists only while the bot is attached to a voice room, so a Harness with no bot in voice carries no model memory or work.
+
+`Channels:Cloak:VoiceTurnDetection` selects the behaviour (default `live`):
+
+| Value | Behaviour |
+| --- | --- |
+| `live` | The models decide, as described below. |
+| `shadow` | Loudness and 750 ms of silence decide; the models run and their opinions are only recorded. |
+| `off` | Loudness and 750 ms of silence decide, with no models loaded. |
+
+In `live` mode:
+
+- **Starting.** Loudness (frame RMS of at least 500) only wakes Silero. Speech starts when Silero hears speech, with the 250 ms pre-roll kept, so keyboard noise, coughs and breathing that pass a microphone gate make no utterance and never reach speech-to-text. A clip with under 200 ms of speech is dropped.
+- **A pause.** Smart Turn scores the last 8 seconds of the speaker's audio at 300 ms, 750 ms, 1.5 s and 3 s of silence, and the newest score stands. New speech cancels the pause and continues the same utterance.
+- **Ending.** A score above 0.5 ends the utterance once the silence has reached **1 second**, the minimum wait. Otherwise Harness waits up to **4 seconds** of silence. Silence beyond 500 ms is trimmed from the audio sent to speech-to-text.
+- **Other endings.** The 60-second maximum still applies. A mute finishes after the remaining fixed interval, and a source ending finishes immediately.
+
+If the models cannot load, fail or fall behind, the bridge reports a diagnostic and voice continues on the loudness and 750 ms rule until the next attach. The image pins the model files and ONNX Runtime by version and hash, and its build fails if a known signal no longer gets its expected score, because every threshold and logged score depends on those exact files. The runtime's telemetry to Microsoft is disabled before it loads.
 
 ### Voice turn coalescing
 
@@ -308,7 +329,7 @@ A reply does not talk over people. The bridge holds a reply's first audio chunk 
 
 | Kind | When | Fields |
 |---|---|---|
-| `utterance` | every utterance the bot captured, from any participant | speaker, `occurred_at`/`ended_at` = speech start and end; `detail`: `outcome` (`sent_to_agent`, `room_context`, `no_speech`, `dropped_not_collected`, `dropped_session_ended`, `dropped_no_voice_context`, `dropped_admission_full`, `failed`), `sttMs`, `characters` |
+| `utterance` | every utterance the bot captured, from any participant | speaker, `occurred_at`/`ended_at` = speech start and end; `detail`: `outcome` (`sent_to_agent`, `room_context`, `no_speech`, `dropped_not_collected`, `dropped_session_ended`, `dropped_no_voice_context`, `dropped_admission_full`, `failed`), `sttMs`, `characters`, `turn` (below) |
 | `agent_speech` | every reply delivery | `occurred_at`/`ended_at` = when the agent really started and stopped speaking; `detail`: `outcome` (`played`, `skipped_*`, `failed`), `chunks`, `chunksPlayed`, `characters`, `synthesisMs`, `deadAirWaitMs`, `deadAirOutcome` (`quiet`, `waited`, `timeout`, `interrupted`), `attempt` |
 | `supersede` | a rollback-and-combine | `run_id` = the combined turn; `detail`: `supersededRunId`, `generation`, `utterances`, `cancelledWhileRunning` |
 | `bot_attached`, `bot_detached` | the bot's audio joins or leaves a room | `detail.participants` on attach |
@@ -316,6 +337,8 @@ A reply does not talk over people. The bridge holds a reply's first audio chunk 
 | `key_update` | the server's voice key changed | |
 
 For example, the delay from someone finishing a request to the agent starting its answer is the `agent_speech` row's `occurred_at` minus the `ended_at` of the `utterance` rows whose inbound event's run produced that delivery.
+
+An utterance's `turn` records what [voice turn detection](#voice-turn-detection) saw, so its thresholds can be reviewed from real use: `mode` (`live`, `shadow`, or `fixed` when the models were unavailable); `end` (`smart_turn`, `hold_cap`, `fixed_silence`, `max_length`, `mute`, `source_end`); `speechMs`; `silenceMs`, the silence before it ended, so `ended_at` minus `silenceMs` is when speech stopped; `vadSpeechMs`; `scores`, the newest 16 as `[silence in ms, probability, pause number]`, where a pause followed by another pause number was resumed, so a high score there was wrong; `scoreCount`; `longestScoreMs`; `noiseBursts` and `noiseMs`, loud sounds rejected since this speaker's previous utterance; and `othersSpeaking`, whether another allowed speaker was talking as it ended. No audio or text is kept.
 
 ### Voice receive repair
 
