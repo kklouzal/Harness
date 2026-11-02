@@ -1707,7 +1707,7 @@ Use real OS integration tests for capture/input, key stores, installers, and bro
 | A43 | Server and proxy Pod replacement, including a release | Same registry, consumed setup and revocations; device work reported interrupted; devices reconnect |
 | A44 | Database restored from a stale backup, then the runbook | Registrations and unused setup credentials invalid; re-enrollment works; a leaf newer than the database is refused |
 | A45 | Tampered manifest trailer; substituted installer | Corruption detected; a digest comparison on the page reveals substitution. The test records that an unverified substitute is *not* detected, as section 6.2 states |
-| A46 | No tray host, missing permission, lock/unlock, second graphical session | Reachable Settings/Exit; accurate online/readiness; no concurrent reuse of identity |
+| A46 | No tray host, missing permission, lock/unlock, second graphical session | All tray actions reachable; accurate online/readiness; no concurrent reuse of identity |
 | A47 | Unsupported protocol/oversized or malformed messages | Bounded rejection; no tool side effect or uncontrolled allocation |
 | A48 | Uninstall while offline | Local removal completes; server record remains manageable; user projects preserved |
 | A49 | Forged identity headers from the LAN, directly to the companion proxy, through the plain web proxy (including mixed-case and percent-encoded `/api/Companion/connect`), and from an agent command in the server Pod | Replaced at the companion proxy; 404 on the web proxy; no route from the Pod; the companion key absent at the server |
