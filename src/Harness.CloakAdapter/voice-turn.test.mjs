@@ -517,6 +517,113 @@ test('lost models come back after a backoff, and events from the old worker are 
   assert.equal(workers.length, 3, 'closing cancels the retry')
 })
 
+test('the backoff starts afresh after a healthy worker, and a worker that cannot be created is retried', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const workers = []
+  let time = 1, refuse = false
+  const models = new VoiceTurnModels({ mode: 'live', directory: '', clock: () => time, createWorker: () => {
+    if (refuse) throw new Error('no thread')
+    const worker = new FakeWorker()
+    workers.push(worker)
+    return worker
+  } })
+  await Promise.resolve()
+  workers[0].emit('error', new Error('native failure'))
+  t.mock.timers.tick(30_000)
+  await Promise.resolve()
+  assert.equal(models.available, true)
+  time += 5 * 60_000
+  workers[1].emit('error', new Error('after five good minutes'))
+  t.mock.timers.tick(29_999)
+  assert.equal(workers.length, 2, 'still waiting')
+  refuse = true
+  t.mock.timers.tick(1)
+  assert.equal(models.failed, true, 'back to 30 s, and this attempt could not start')
+  refuse = false
+  t.mock.timers.tick(59_999)
+  assert.equal(workers.length, 2, 'that failure doubled the wait')
+  t.mock.timers.tick(1)
+  assert.equal(workers.length, 3)
+  await Promise.resolve()
+  assert.equal(models.available, true)
+  await models.close()
+})
+
+test('a worker that returns during an utterance counts the pause afresh', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  const workers = []
+  const models = new VoiceTurnModels({ mode: 'live', directory: '', createWorker: () => {
+    const worker = new FakeWorker()
+    worker.scoreProbability = 0.1
+    workers.push(worker)
+    return worker
+  } })
+  await Promise.resolve()
+  const segmenter = new PcmUtteranceSegmenter({ turn: models.speaker('speaker', 16_000) })
+  const play = (milliseconds, level, vad) => {
+    workers.at(-1).vadProbability = vad
+    for (let elapsed = 0; elapsed < milliseconds; elapsed += FRAME_MS)
+      assert.equal([...segmenter.push({ data: new Int16Array(FRAME).fill(level), sampleRate: 16_000, channels: 1, samplesPerChannel: FRAME })].length, 0)
+  }
+  play(500, 4_000, 0.9)
+  play(620, 0, 0.05)
+  assert.equal(workers[0].scoreRequests.length, 1)
+  workers[0].emit('error', new Error('native failure'))
+  // On the fixed rule the speaker talks on, past the backoff, so the utterance stays open.
+  play(200, 4_000, 0.9)
+  t.mock.timers.tick(30_000)
+  await Promise.resolve()
+  assert.equal(models.available, true)
+  // The new worker has no verdict yet. The 620 ms from before the outage is not a pause now.
+  play(60, 4_000, 0.05)
+  assert.equal(workers[1].scoreRequests.length, 0)
+  play(260, 0, 0.05)
+  assert.equal(workers[1].scoreRequests.length, 1)
+  assert.equal(segmenter.turn.scores.at(-1)[0], 300)
+  await models.close()
+})
+
+test('quietMs is the time since the last loud frame, whatever decided the ending', async () => {
+  const { worker, results, play } = await rig()
+  worker.scoreProbability = 0.9
+  play(1_000)
+  // Silero hears the tail of the word after the loudness has fallen.
+  play(200, { level: 0, vad: 0.9 })
+  play(1_000, { level: 0 })
+  assert.equal(results.length, 1)
+  assert.equal(results[0].turn.silenceMs, TURN_MINIMUM_SILENCE_MS)
+  assert.equal(results[0].turn.quietMs, TURN_MINIMUM_SILENCE_MS + 200)
+  // The quiet between utterances belongs to neither.
+  play(2_000, { level: 0 })
+  play(500)
+  play(1_000, { level: 0 })
+  assert.equal(results.length, 2)
+  assert.equal(results[1].turn.quietMs, TURN_MINIMUM_SILENCE_MS)
+  // A loud sound Silero rejects does not break the pause, but it is loud.
+  play(500)
+  play(400, { level: 0 })
+  play(20, { vad: 0.02 })
+  play(1_000, { level: 0 })
+  assert.equal(results.length, 3)
+  assert.equal(results[2].turn.silenceMs, TURN_MINIMUM_SILENCE_MS)
+  assert.equal(results[2].turn.quietMs, TURN_MINIMUM_SILENCE_MS - 420)
+  // Losing the models does not stop the count. The fixed rule ends partway through a frame.
+  play(500)
+  worker.emit('error', new Error('native failure'))
+  play(800, { level: 0 })
+  assert.equal(results.length, 4)
+  assert.equal(results[3].turn.end, 'fixed_silence')
+  assert.equal(results[3].turn.silenceMs, 750)
+  assert.equal(results[3].turn.quietMs, 760)
+})
+
+// Loading no longer hashes the files, and a small change to them passes every other test here.
+test('the local models and runtime pass the self-test the image build runs', needsModels, () => {
+  const child = spawnSync(process.execPath, [fileURLToPath(new URL('./voice-turn-selftest.mjs', import.meta.url))],
+    { encoding: 'utf8', timeout: 60_000 })
+  assert.equal(child.status, 0, child.stderr)
+})
+
 test('off runs no worker and leaves segmentation as it was', async () => {
   let created = false
   const models = new VoiceTurnModels({ mode: 'off', directory: '', createWorker: () => { created = true } })

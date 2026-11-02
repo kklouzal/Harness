@@ -221,9 +221,9 @@ class VoiceTurnSpeaker {
     this.speaking = false
     this.silenceSamples = 0
     this.done = false
+    this.quietSamples = 0
     this.#clearUtterance()
     this.#clearNoise()
-    this.#clearQuiet()
   }
 
   // Live: the models decide. Shadow or unavailable: loudness decides, and the models only record.
@@ -237,8 +237,6 @@ class VoiceTurnSpeaker {
     this.scoreCount = 0
     this.longestScoreMs = 0
   }
-
-  #clearQuiet() { this.quietSamples = 0 }
 
   #clearNoise() {
     this.noiseBursts = 0
@@ -330,12 +328,17 @@ class VoiceTurnSpeaker {
     if (flight.pause === this.#pause) this.done = probability > TURN_DONE_PROBABILITY
   }
 
-  modelsLost() {
+  // Nothing known about the current pause or feed holds any more.
+  #endPause() {
     this.#inFlight = null
+    this.#scoreIndex = 0
     this.done = false
-    this.speaking = false
-    this.#feeding = false
+    this.#endFeed()
   }
+
+  // The speaker outlives the worker. A new worker starts on this speaker's next audio, with no pause
+  // counted, and the utterance's scores so far stay on its record.
+  modelsLost() { this.#endPause() }
 
   // What this utterance looked like to the models, kept for later analysis; see docs/channels.md.
   summarize({ end, speechSamples, silenceSamples }) {
@@ -365,10 +368,7 @@ class VoiceTurnSpeaker {
   // The utterance is gone; noise counts carry over to the next utterance that is kept.
   reset() {
     this.#clearUtterance()
-    this.#inFlight = null
-    this.#scoreIndex = 0
-    this.done = false
-    this.#endFeed()
+    this.#endPause()
     this.#lingerUntil = 0
   }
 
