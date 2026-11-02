@@ -1,5 +1,6 @@
 //! Linux backends, selected from the running session at startup.
 pub(crate) mod lock;
+pub mod wayland;
 pub mod x11;
 
 use crate::{DesktopBackend, DesktopError};
@@ -12,7 +13,7 @@ pub(crate) fn open_backend() -> Result<Box<dyn DesktopBackend>, DesktopError> {
     // An X11 session can leave WAYLAND_DISPLAY unset only; a Wayland session often also has DISPLAY
     // for XWayland, which cannot see or drive native windows, so Wayland comes first.
     if session != "x11" && (session == "wayland" || wayland_display) {
-        return Ok(Box::new(x11::X11Backend::open("")?));
+        return Ok(Box::new(wayland::WaylandBackend::open()?));
     }
     if let Some(display) = x_display {
         return Ok(Box::new(x11::X11Backend::open(&display)?));

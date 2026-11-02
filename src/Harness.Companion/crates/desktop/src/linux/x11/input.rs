@@ -1,7 +1,7 @@
 //! XTEST injection with keysym lookup, and spare-keycode remapping for characters the keymap lacks.
 //! Remapped keys stay mapped until their slot is needed again, because a client translates a key
 //! press when it reads it, which can be after this process has moved on.
-use super::{Shared, TYPING_RATE, clipboard, unavailable};
+use super::{Shared, clipboard, unavailable};
 use crate::keys::{self, keysym_of_char};
 use crate::{Button, DesktopError, Input, ScrollUnit};
 use harness_companion_protocol::errors;
@@ -56,11 +56,7 @@ pub(crate) struct X11Input {
 }
 
 impl X11Input {
-    pub fn open(shared: Arc<Shared>) -> Result<Self, DesktopError> {
-        Self::open_at_rate(shared, TYPING_RATE)
-    }
-
-    pub fn open_at_rate(shared: Arc<Shared>, rate: u32) -> Result<Self, DesktopError> {
+    pub fn open(shared: Arc<Shared>, rate: u32) -> Result<Self, DesktopError> {
         let (conn, screen_number) = RustConnection::connect(Some(&shared.display)).map_err(unavailable)?;
         let setup = conn.setup();
         let root = setup.roots[screen_number].root;

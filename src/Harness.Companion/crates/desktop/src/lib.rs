@@ -7,6 +7,8 @@ mod keys;
 #[cfg(target_os = "linux")]
 pub mod linux;
 mod recording;
+#[cfg(any(windows, test))]
+pub mod windows_backend;
 
 #[derive(Debug, thiserror::Error)]
 pub enum DesktopError {
@@ -99,13 +101,21 @@ pub trait DesktopBackend: Send + Sync {
     fn readiness(&self) -> Readiness;
     fn layout(&self) -> Result<Layout, DesktopError>;
     fn capture(&self, region: &CaptureRegion) -> Result<RawFrame, DesktopError>;
-    fn input(&self) -> Result<Box<dyn Input>, DesktopError>;
+    fn input(&self) -> Result<Box<dyn Input>, DesktopError> {
+        self.input_at_rate(self.typing_rate_per_second())
+    }
+    /// An `Input` that types at `rate` characters per second instead of the measured rate, for
+    /// measuring what real clients keep up with.
+    fn input_at_rate(&self, rate: u32) -> Result<Box<dyn Input>, DesktopError>;
     fn key_names(&self) -> &'static [&'static str];
     fn scroll_units(&self) -> &'static [ScrollUnit];
     /// Keystrokes per second to assume when prevalidating a typed-text duration.
     fn typing_rate_per_second(&self) -> u32;
     /// Starts a bounded recording. Frames are acquired and encoded off the caller's thread.
     fn start_recording(&self, request: RecordingRequest) -> Result<Box<dyn RecordingSession>, DesktopError>;
+    /// Asks the desktop for access now, for a person's explicit action in Settings. Only backends
+    /// that have a permission dialog do anything; the answer arrives in `readiness`.
+    fn request_permission(&self) {}
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +149,38 @@ pub trait RecordingSession: Send {
     fn stop(&mut self, deadline: Duration) -> RecordingOutcome;
 }
 
+/// The display a capture refers to: the named one, or the primary.
+pub(crate) fn select_display<'a>(layout: &'a Layout, id: Option<&str>) -> Result<&'a DisplayInfo, DesktopError> {
+    let found = match id {
+        Some(id) => layout.displays.iter().find(|display| display.id == id),
+        None => layout.displays.iter().find(|display| display.primary).or(layout.displays.first()),
+    };
+    found.ok_or_else(|| DesktopError::Failed {
+        code: harness_companion_protocol::errors::DISPLAY_CHANGED,
+        message: id.map_or_else(|| "no display is active".to_owned(), |id| format!("display {id:?} is not present")),
+    })
+}
+
+/// Validates a display-relative crop; never clamps. Returns virtual-desktop coordinates.
+pub(crate) fn crop_rect(display: &DisplayInfo, crop: Option<(i32, i32, u32, u32)>) -> Result<(i32, i32, u32, u32), DesktopError> {
+    let Some((x, y, width, height)) = crop else {
+        return Ok((display.x, display.y, display.width, display.height));
+    };
+    let fits = x >= 0
+        && y >= 0
+        && width > 0
+        && height > 0
+        && i64::from(x) + i64::from(width) <= i64::from(display.width)
+        && i64::from(y) + i64::from(height) <= i64::from(display.height);
+    if !fits {
+        return Err(DesktopError::Failed {
+            code: harness_companion_protocol::errors::COORDINATES_INVALID,
+            message: format!("crop {width}x{height}+{x}+{y} is outside display {} ({}x{})", display.id, display.width, display.height),
+        });
+    }
+    Ok((display.x + x, display.y + y, width, height))
+}
+
 /// Selects the backend from the running session: Win32 on Windows; Wayland portal or X11 on Linux.
 pub fn open_backend() -> Result<Box<dyn DesktopBackend>, DesktopError> {
     #[cfg(target_os = "linux")]
@@ -150,4 +192,22 @@ pub fn open_backend() -> Result<Box<dyn DesktopBackend>, DesktopError> {
         code: harness_companion_protocol::errors::CAPABILITY_MISSING,
         message: "this platform has no desktop backend".into(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_companion_protocol::errors;
+
+    #[test]
+    fn a_crop_is_display_relative_and_never_clamped() {
+        let display = DisplayInfo { id: "d".into(), x: 100, y: 50, width: 800, height: 600, scale: 1.0, rotation: 0, primary: true };
+        assert_eq!(crop_rect(&display, None).unwrap(), (100, 50, 800, 600));
+        assert_eq!(crop_rect(&display, Some((10, 20, 30, 40))).unwrap(), (110, 70, 30, 40));
+        assert_eq!(crop_rect(&display, Some((770, 560, 30, 40))).unwrap(), (870, 610, 30, 40));
+        for bad in [(-1, 0, 10, 10), (0, -1, 10, 10), (0, 0, 801, 10), (0, 0, 10, 601), (795, 0, 10, 10), (0, 0, 0, 10)] {
+            let error = crop_rect(&display, Some(bad)).unwrap_err();
+            assert!(error.to_string().starts_with(errors::COORDINATES_INVALID), "{bad:?}");
+        }
+    }
 }

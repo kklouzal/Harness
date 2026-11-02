@@ -1,6 +1,6 @@
 //! Layout tracking and pixel acquisition on one connection, guarded by the backend's mutex.
 use super::unavailable;
-use crate::{CaptureRegion, DesktopError, DisplayInfo, Layout, RawFrame};
+use crate::{CaptureRegion, DesktopError, DisplayInfo, Layout, RawFrame, crop_rect, select_display};
 use harness_companion_protocol::errors;
 use x11rb::connection::Connection;
 use x11rb::protocol::randr::{self, ConnectionExt as _};
@@ -170,38 +170,6 @@ impl CaptureState {
     }
 }
 
-/// The display a capture refers to: the named one, or the primary.
-pub(crate) fn select_display<'a>(layout: &'a Layout, id: Option<&str>) -> Result<&'a DisplayInfo, DesktopError> {
-    let found = match id {
-        Some(id) => layout.displays.iter().find(|display| display.id == id),
-        None => layout.displays.iter().find(|display| display.primary).or(layout.displays.first()),
-    };
-    found.ok_or_else(|| DesktopError::Failed {
-        code: errors::DISPLAY_CHANGED,
-        message: id.map_or_else(|| "no display is active".to_owned(), |id| format!("display {id:?} is not present")),
-    })
-}
-
-/// Validates a display-relative crop; never clamps. Returns virtual-desktop coordinates.
-pub(crate) fn crop_rect(display: &DisplayInfo, crop: Option<(i32, i32, u32, u32)>) -> Result<(i32, i32, u32, u32), DesktopError> {
-    let Some((x, y, width, height)) = crop else {
-        return Ok((display.x, display.y, display.width, display.height));
-    };
-    let fits = x >= 0
-        && y >= 0
-        && width > 0
-        && height > 0
-        && i64::from(x) + i64::from(width) <= i64::from(display.width)
-        && i64::from(y) + i64::from(height) <= i64::from(display.height);
-    if !fits {
-        return Err(DesktopError::Failed {
-            code: errors::COORDINATES_INVALID,
-            message: format!("crop {width}x{height}+{x}+{y} is outside display {} ({}x{})", display.id, display.width, display.height),
-        });
-    }
-    Ok((display.x + x, display.y + y, width, height))
-}
-
 impl Connected {
     fn query_displays(&mut self) -> Result<(Vec<DisplayInfo>, u32, u32), DesktopError> {
         // The root size is in the setup block only at connect time; ask for the current one.
@@ -244,6 +212,10 @@ impl Connected {
                 });
             }
         }
+        // RandR older than 1.5 has no monitors: `xorgxrdp` reports 1.3, with one CRTC per RDP monitor.
+        if displays.is_empty() {
+            displays = self.crtc_displays(&resources, scale);
+        }
         if displays.is_empty() {
             displays.push(DisplayInfo { scale, ..whole_screen() });
         }
@@ -257,6 +229,27 @@ impl Connected {
         Ok((displays, timestamp, config_timestamp))
     }
 
+    fn crtc_displays(&self, resources: &randr::GetScreenResourcesCurrentReply, scale: f64) -> Vec<DisplayInfo> {
+        let primary_output = self.conn.randr_get_output_primary(self.root).ok().and_then(|cookie| cookie.reply().ok()).map(|reply| reply.output);
+        let mut displays = Vec::new();
+        for &crtc in &resources.crtcs {
+            let Some(info) = self.conn.randr_get_crtc_info(crtc, resources.config_timestamp).ok().and_then(|cookie| cookie.reply().ok()) else { continue };
+            let Some(&output) = info.outputs.first().filter(|_| info.mode != 0) else { continue };
+            let Some(output_info) = self.conn.randr_get_output_info(output, resources.config_timestamp).ok().and_then(|cookie| cookie.reply().ok()) else { continue };
+            displays.push(DisplayInfo {
+                id: String::from_utf8_lossy(&output_info.name).into_owned(),
+                x: i32::from(info.x),
+                y: i32::from(info.y),
+                width: u32::from(info.width),
+                height: u32::from(info.height),
+                scale,
+                rotation: rotation_degrees(u16::from(info.rotation)),
+                primary: info.outputs.contains(&primary_output.unwrap_or(0)),
+            });
+        }
+        displays
+    }
+
     fn output_rotation(&self, output: randr::Output, config_timestamp: u32) -> u32 {
         let crtc = self
             .conn
@@ -267,12 +260,7 @@ impl Connected {
             .filter(|&crtc| crtc != 0);
         let Some(crtc) = crtc else { return 0 };
         let rotation = self.conn.randr_get_crtc_info(crtc, config_timestamp).ok().and_then(|cookie| cookie.reply().ok()).map(|info| info.rotation);
-        match rotation.map(u16::from) {
-            Some(0x2) => 90,
-            Some(0x4) => 180,
-            Some(0x8) => 270,
-            _ => 0,
-        }
+        rotation.map_or(0, |rotation| rotation_degrees(u16::from(rotation)))
     }
 
     /// `Xft.dpi` from the root window's resources, the single scale an X11 desktop has. Pixels stay
@@ -396,6 +384,15 @@ impl Connected {
     }
 }
 
+fn rotation_degrees(rotation: u16) -> u32 {
+    match rotation {
+        0x2 => 90,
+        0x4 => 180,
+        0x8 => 270,
+        _ => 0,
+    }
+}
+
 fn attach_segment(conn: &RustConnection, size: usize) -> Option<ShmSegment> {
     // SAFETY: plain System V calls; every result is checked before use.
     unsafe {
@@ -470,17 +467,5 @@ mod tests {
         assert_eq!(out, [255, 0, 0, 255]);
         convert_to_rgba(&[0xff, 0xff, 0, 0], 4, format(16, 0xf800, 0x7e0, 0x1f, false), 1, &mut out);
         assert_eq!(out, [255, 255, 255, 255]);
-    }
-
-    #[test]
-    fn a_crop_is_display_relative_and_never_clamped() {
-        let display = DisplayInfo { id: "d".into(), x: 100, y: 50, width: 800, height: 600, scale: 1.0, rotation: 0, primary: true };
-        assert_eq!(crop_rect(&display, None).unwrap(), (100, 50, 800, 600));
-        assert_eq!(crop_rect(&display, Some((10, 20, 30, 40))).unwrap(), (110, 70, 30, 40));
-        assert_eq!(crop_rect(&display, Some((770, 560, 30, 40))).unwrap(), (870, 610, 30, 40));
-        for bad in [(-1, 0, 10, 10), (0, -1, 10, 10), (0, 0, 801, 10), (0, 0, 10, 601), (795, 0, 10, 10), (0, 0, 0, 10)] {
-            let error = crop_rect(&display, Some(bad)).unwrap_err();
-            assert!(error.to_string().starts_with(errors::COORDINATES_INVALID), "{bad:?}");
-        }
     }
 }

@@ -7,7 +7,7 @@ pub fn fit_even(width: u32, height: u32, max_width: u32, max_height: u32) -> (u3
     (even(f64::from(width) * scale), even(f64::from(height) * scale))
 }
 
-/// Area-averaged resize of tightly packed RGBA8. `to` must not exceed `from` on either axis.
+/// Area-averaged resize of tightly packed RGBA8; an axis that grows repeats source pixels.
 pub fn downscale_rgba(source: &[u8], from: (u32, u32), to: (u32, u32)) -> Vec<u8> {
     let (from_width, from_height) = (from.0 as usize, from.1 as usize);
     let (to_width, to_height) = (to.0 as usize, to.1 as usize);

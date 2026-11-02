@@ -238,6 +238,53 @@ fn capture_reads_a_known_window_through_shm_and_through_getimage() {
     }
 }
 
+/// The path `xorgxrdp` needs: it reports RandR 1.3, so a layout comes from CRTCs, and a changed mode
+/// must change the generation and the frame size.
+#[test]
+fn changing_a_crtc_mode_changes_the_layout_and_generation() {
+    let xvfb = Xvfb::start(1280, 720, &[]);
+    let backend = X11Backend::open_unwatched(&xvfb.display).unwrap();
+    let before = backend.layout().unwrap();
+    let (conn, screen_number) = RustConnection::connect(Some(&xvfb.display)).unwrap();
+    let root = conn.setup().roots[screen_number].root;
+    let resources = conn.randr_get_screen_resources_current(root).unwrap().reply().unwrap();
+    let crtc = resources.crtcs.iter().copied().find(|&crtc| conn.randr_get_crtc_info(crtc, resources.config_timestamp).unwrap().reply().unwrap().mode != 0).expect("an active CRTC");
+    let info = conn.randr_get_crtc_info(crtc, resources.config_timestamp).unwrap().reply().unwrap();
+    let output = info.outputs[0];
+    let output_info = conn.randr_get_output_info(output, resources.config_timestamp).unwrap().reply().unwrap();
+    assert!(before.displays.iter().any(|display| display.id == String::from_utf8_lossy(&output_info.name)), "{:?}", before.displays);
+    let (width, height) = (info.width / 2, info.height / 2);
+    let name = format!("{width}x{height}");
+    let mode_info = randr::ModeInfo {
+        id: 0,
+        width,
+        height,
+        dot_clock: 25_000_000,
+        hsync_start: width + 8,
+        hsync_end: width + 16,
+        htotal: width + 24,
+        hskew: 0,
+        vsync_start: height + 1,
+        vsync_end: height + 2,
+        vtotal: height + 3,
+        name_len: name.len() as u16,
+        mode_flags: 0u32.into(),
+    };
+    let mode = conn.randr_create_mode(root, mode_info, name.as_bytes()).unwrap().reply().unwrap().mode;
+    conn.randr_add_output_mode(output, mode).unwrap().check().unwrap();
+    let reply = conn.randr_set_crtc_config(crtc, resources.timestamp, resources.config_timestamp, info.x, info.y, mode, info.rotation, &info.outputs).unwrap().reply().unwrap();
+    assert_eq!(reply.status, randr::SetConfig::SUCCESS);
+    let after = backend.layout().unwrap();
+    assert!(after.generation > before.generation);
+    let frame = backend.capture(&CaptureRegion::default()).unwrap();
+    let primary = after.displays.iter().find(|display| display.primary).unwrap();
+    assert_eq!((frame.width, frame.height), (primary.width, primary.height), "a frame always matches the reported layout");
+    // `xorgxrdp` accepts the request but its size follows the RDP client, so only Xvfb changes size.
+    if std::env::var_os("HARNESS_TEST_XSERVER").is_none() {
+        assert_eq!((frame.width, frame.height), (u32::from(width), u32::from(height)));
+    }
+}
+
 #[test]
 fn the_generation_follows_randr_layout_changes() {
     let xvfb = Xvfb::start(1000, 600, &["+extension", "RANDR"]);
@@ -657,4 +704,24 @@ fn a_recording_of_the_display_passes_ffprobe() {
     assert!(probe.status.success() && probe.stderr.is_empty(), "{}", String::from_utf8_lossy(&probe.stderr));
     assert!(text.contains("codec_type=video") && text.contains("codec_name=h264") && text.contains(&format!("width={}", outcome.width)), "{text}");
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Read-only evidence on a live session named by `HARNESS_TEST_LIVE_DISPLAY`, with its `XAUTHORITY`:
+/// capture and layout only, no input and no windows.
+#[test]
+fn live_display_capture_is_read_only_evidence() {
+    let Some(display) = std::env::var_os("HARNESS_TEST_LIVE_DISPLAY") else { return };
+    let backend = X11Backend::open_unwatched(display.to_str().unwrap()).unwrap();
+    let layout = backend.layout().unwrap();
+    assert!(!layout.displays.is_empty());
+    let mut times = Vec::new();
+    for _ in 0..40 {
+        let started = Instant::now();
+        let frame = backend.capture(&CaptureRegion::default()).unwrap();
+        times.push(started.elapsed());
+        assert!(frame.rgba.chunks_exact(4).any(|pixel| pixel[..3] != [0, 0, 0]), "the frame is not blank");
+    }
+    times.sort();
+    println!("{:?}; shared memory {}; median {:?} max {:?}", layout.displays, backend.uses_shared_memory(), times[20], times[39]);
+    assert!(backend.uses_shared_memory());
 }

@@ -55,12 +55,6 @@ impl X11Backend {
         })
     }
 
-    /// An `Input` that types at `rate` characters per second, for measuring what clients keep up with.
-    pub fn input_at_rate(&self, rate: u32) -> Result<Box<dyn Input>, DesktopError> {
-        self.shared.check_unlocked()?;
-        Ok(Box::new(input::X11Input::open_at_rate(self.shared.clone(), rate)?))
-    }
-
     /// True when capture currently uses shared memory; false after falling back to `GetImage`.
     pub fn uses_shared_memory(&self) -> bool {
         self.shared.capture.lock().unwrap().uses_shared_memory()
@@ -115,9 +109,9 @@ impl DesktopBackend for X11Backend {
         self.shared.grab(region)
     }
 
-    fn input(&self) -> Result<Box<dyn Input>, DesktopError> {
+    fn input_at_rate(&self, rate: u32) -> Result<Box<dyn Input>, DesktopError> {
         self.shared.check_unlocked()?;
-        Ok(Box::new(input::X11Input::open(self.shared.clone())?))
+        Ok(Box::new(input::X11Input::open(self.shared.clone(), rate)?))
     }
 
     fn key_names(&self) -> &'static [&'static str] {
