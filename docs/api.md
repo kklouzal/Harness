@@ -40,10 +40,10 @@ Each entry links the concrete registration. Request/response descriptions summar
 |---|---|---|---|
 | `GET /api/health/live` | — | Server liveness and runtime identity; no model generation. | [handler](../src/Harness.Server/Program.cs) |
 | `GET /api/health/ready` | — | Database readiness; does not certify provider/execution success. | [handler](../src/Harness.Server/Program.cs) |
-| `GET /api/https` | — | managed HTTPS support, hostname, certificate readiness/validity, renewal time, and public-CA availability | [handler](../src/Harness.Server/HttpsAutomation.cs) |
-| `PUT /api/https` | `{ hostname }` | normalizes one DNS hostname and reconciles the fixed-name cert-manager private CA, 825-day leaf certificate, and ingress route | [handler](../src/Harness.Server/HttpsAutomation.cs) |
-| `DELETE /api/https` | — | removes the managed route and leaf Certificate while retaining the private CA for trust continuity | [handler](../src/Harness.Server/HttpsAutomation.cs) |
-| `GET /api/https/ca-certificate` | — | downloads only the public Harness CA certificate; `409` while issuance is pending | [handler](../src/Harness.Server/HttpsAutomation.cs) |
+| `GET /api/https` | — | managed HTTPS support, hostname, certificate readiness/validity, renewal time, public-CA availability, the address the hostname's DNS record must point to, plus `companion` (`hostname`, `previousHostname`, `url`, `state`, `message`, `externalAddress`, `notAfter`, `deviceCaReady`, `deviceCaNotAfter`, `proxyCertificateStale`) and `trust` (`generation`, `phase`, `transitionGeneration`, `transitionStartedAt`, `transitionCutoverAt`, `failure`, `rotatorFailure`, `rotatorLastRunAt`, `rootNotAfter`, `rootExpiryWarning`, `downloadableGenerations`) | [handler](../src/Harness.Server/HttpsAutomation.cs) |
+| `PUT /api/https` | `{ hostname, companionHostname? }` | normalizes the DNS hostnames and reconciles the fixed-name cert-manager private CA, device CA, 825-day leaf certificates, and ingress route on the active trust generation. `companionHostname` omitted keeps it, so an older page cannot remove it; `null` clears it; a change puts both names on the leaf until devices have moved ([Hostnames](companion.md#hostnames)) | [handler](../src/Harness.Server/HttpsAutomation.cs) |
+| `DELETE /api/https` | — | removes the managed route and both leaf Certificates while retaining the roots and the device CA for trust continuity | [handler](../src/Harness.Server/HttpsAutomation.cs) |
+| `GET /api/https/ca-certificate` | `?generation=` optional | downloads only a public Harness root certificate, by default the active one; `409` while issuance is pending or for an unknown generation | [handler](../src/Harness.Server/HttpsAutomation.cs) |
 | `GET /api/me` | — | `{ id, displayName }` | [handler](../src/Harness.Server/Program.cs) |
 | `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs) |
 | `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, `goalLedgerMode`, `goalLedgerEnableThinking` and `compactionEnableThinking`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs) |
@@ -412,6 +412,21 @@ Semantics, credentials and the network-git boundary are in [GitHub upstream and 
 | `GET /api/push/configuration` | — | non-secret Web Push availability, VAPID public key, and reminder interval | [handler](../src/Harness.Server/UserNotifications.cs) |
 | `POST /api/push/subscriptions` | browser subscription plus preferences | upserts one validated owned browser endpoint; Web Push must be configured | [handler](../src/Harness.Server/UserNotifications.cs) |
 | `DELETE /api/push/subscriptions/{subscriptionId}` | — | removes one exact owned browser subscription | [handler](../src/Harness.Server/UserNotifications.cs) |
+
+## Devices
+
+Owner routes for [native companions](companion.md), called by the Devices page. They pass the proxy key and the [origin gate](architecture.md#trust-boundaries), which also refuses cross-site *reads* here because setup downloads carry a secret. Routes marked HTTPS answer `403 { error, code: "https_required", httpsUrl }` on anything but HTTPS. Errors are `{ error, code }`.
+
+| Method and path | Input | Behavior |
+|---|---|---|
+| `GET /api/devices` | `?includeRevoked=true` optional | `{ devices, pending }`. A device: `id`, `state` (`active` or `revoked`), `name`, `nodeLabel`, `platform`, `osVersion`, `architecture`, `version`, `offeredVersion`, `online`, `lastSeenAt`, `registeredAt`, `revokedAt`, `agentStopped`, `desktop`, `capabilities`, `certificate { serial, notAfter, generation }`, `trust { generation, successorRootInstalled, successorCredentialInUse, error }`, `serverCertificate { serial, notAfter }`, `companionUrlAcknowledged`, `companionUrlError`, `update { state, version, error }`. Pending setup: `enrollmentId`, `deviceId`, `platform`, `architecture`, `delivery`, `state` (`pending`, `redeeming` or `expired`), `createdAt`, `expiresAt`, `setupSha256`, `setupFileName`, `setupDownloadedAt`, `bound`. |
+| `GET /api/devices/support` | — | `available`, `code` and `reason` when not (`kubernetes_required`, `hostname_missing`, `companion_hostname_missing`, `device_ca_pending`), `https` (whether this request counts as HTTPS), `httpsUrl`, `companionUrl`, `payloadProblem`, `version`, `unsigned`, `targets [{ platform, architecture, format, fileName, size, sha256, osMinimum, desktopBackends, browsers }]`, `roots [{ generation, sha256 }]`. |
+| `POST /api/devices/enrollments` (HTTPS) | `{ platform, architecture, delivery }`, `delivery` `installer` or `registration` | `201 { enrollmentId, deviceId, platform, architecture, delivery, expiresAt, setupPath, registrationPath, fileName, unsigned }`. Allocates pending UUIDs; registers nothing. `400 setup_invalid` for a target with no payload; `409 setup_unavailable` until the feature is available. |
+| `GET /api/devices/enrollments/{id}/setup` (HTTPS) | — | The personalized binary, streamed with `Content-Disposition`, `X-Harness-Setup-Sha256` and `no-store`. Each download carries a fresh secret and replaces the last one. `409 enrollment_conflict` once bound, `410 setup_expired`, `403 enrollment_revoked`, `503 payload_missing`. |
+| `GET /api/devices/enrollments/{id}/registration` (HTTPS) | — | The same setup as the registration JSON, with the same rules. |
+| `DELETE /api/devices/{id}` | — | `204`. Removes a registration or a pending setup: commits the tombstone, refuses renewal, recovery and old setup material, and closes the live session. A new enrollment gets a new UUID. `404` for an unknown device. |
+
+The `/api/companion/*` routes belong to the device, not the owner: they admit only the companion proxy's key and their wire shapes are [`http-contract.md`](../src/Harness.Companion/docs/http-contract.md).
 
 ## Steering an active run
 

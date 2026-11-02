@@ -1,0 +1,116 @@
+# Native desktop companion: server side
+
+A companion is a native program on the owner's Windows or Linux desktop that connects outbound to its parent Harness over WSS, so tools can run on that computer. This guide covers what the server provides: device identity, certificates, the reverse proxy, the device router, updates and root lifecycle. The authoritative design is [the implementation specification](design/companion-implementation.md); the wire shapes are [`src/Harness.Companion/docs/http-contract.md`](../src/Harness.Companion/docs/http-contract.md) and [`protocol.json`](../src/Harness.Companion/protocol/protocol.json). Node routing, tools and the Devices page build on this.
+
+**Web UI access means command execution on every enrolled computer**, as the enrolling user. [Trust boundaries](architecture.md#trust-boundaries) states this and its other consequences plainly.
+
+The first release supports the Kubernetes deployment only, because device issuance needs cert-manager. Elsewhere `GET /api/devices/support` reports the feature unavailable with the reason.
+
+## Topology
+
+```text
+Companion ──TLS 1.3, optional client certificate──▶ harness-companion-proxy (NGINX, 172.16.8.19 here)
+          ──plain HTTP + identity headers + companion key──▶ server:8080 /api/companion/*
+
+Browser ──HTTP or HTTPS──▶ harness-web (NGINX) ──owner key──▶ server:8080 /api/*
+```
+
+## The companion proxy
+
+`harness-companion-proxy` runs the `harness-web` image with its own main configuration, [`deploy/nginx-companion.conf`](../deploy/nginx-companion.conf). It holds only `harness-companion-proxy-key` and the `harness-companion-tls` leaf, never the owner key. NGINX terminates the TLS, so it sets `X-Harness-Client-Verify` and `X-Harness-Client-Cert` from the real session on every request, replacing anything the client sent: there is no forwarding hop to protect. Verification is optional at the proxy, because enrollment and expired-device recovery must work with no client certificate. Session resumption is off, so every connection performs full verification.
+
+The server's [gate](../src/Harness.Server/ApiProxyKeyGate.cs) has exclusive families: `/api/companion` and everything under it, matched on the decoded path without regard to case, needs the companion key and nothing else admits it; every other route needs the owner key. Only the companion family reads the identity headers ([`CompanionClientAuthenticator`](../src/Harness.Server/Companion/CompanionClientAuthenticator.cs)). The forwarded leaf is public data, so these rules are the entire defense against impersonating a device without its key.
+
+The web proxy answers `~* ^/api/companion(/|$)` with 404 in any case or percent-encoding, and clears both identity headers on every `/api/` request.
+
+### Certificate pickup
+
+[`deploy/nginx-tls-watcher.sh`](../deploy/nginx-tls-watcher.sh) starts from the image's entrypoint. It renders `/run/harness-tls/tls-active.conf` before NGINX starts, checks the kubelet-refreshed Secret and trust bundle every 60 seconds, runs `nginx -t`, and reloads on a change. Before a certificate exists the TLS port uses `ssl_reject_handshake`, and the Pod stays healthy. A bad bundle fails `nginx -t`: the previous files return, the old configuration keeps serving, and the failure is logged. Readiness does not depend on the watcher. A reload leaves established WebSockets on old workers, so no worker shutdown timeout is set: one would drop sockets and cancel device jobs. The served chain is the leaf followed by any cross-certificates, and the same script serves the browser listener on `harness-web`.
+
+`scripts/test-companion-proxy.mjs` runs the real configuration and scripts in the pinned NGINX image.
+
+## Persistent records
+
+All are additive in [`CompanionSchema`](../src/Harness.Server/Companion/CompanionSchema.cs) and carry `owner_user_id`:
+
+| Table | Holds |
+|---|---|
+| `companion_instances` | Stable instance UUID, managed and companion hostnames (and the previous companion name during a change), active trust generation, transition state, the last good trust document |
+| `companion_devices` | One row per identity: state `pending`, `active` or `revoked`; reported host facts; registered key; credential, trust and server-certificate evidence; update and stop state; cached capability summary. Revoked rows are tombstones |
+| `companion_enrollments` | One setup: hash of its secret, expiry, digest of the last download, and the bound operation, key and exact CSR |
+| `companion_issuances` | One result per operation, unique across devices: the CSR, issuer generation, serial, chain, validity, and whether its CertificateRequest was deleted |
+| `companion_renewal_challenges` | One-time proofs, bound to device, key, operation, audience and CSR digest; at most 16 outstanding per device |
+| `conversation_node_state`, and `conversations.default_node_id`, `channel_bindings.node_id`, `cron_jobs.node_id`, `runs.default_node_id`, `runs.node_scope`, `exec_jobs.device_id`, `exec_jobs.device_job_id` | Node selection, for node routing |
+
+## Enrollment and issuance
+
+`POST /api/devices/enrollments` allocates pending UUIDs; nothing is registered by generating a package. `GET .../setup` streams the prebuilt binary followed by the trailer of the contract, stored nowhere. Because only a hash is stored, each download generates a fresh secret and replaces the hash, in the transaction that records the SHA-256 of exactly those bytes, so the digest can be compared from another computer; it refuses once an operation is bound. The registration file route is the same JSON without a binary. Setup material needs HTTPS: while the Ingress terminates TLS, NGINX's `$scheme` is `http` for HTTPS browsers, so the managed hostname in `Host` is the check; a TLS listener on Harness's own NGINX makes `$scheme` truthful, and after the [Ingress removal](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress) only `$scheme` counts.
+
+cert-manager copies a CSR's subject, SANs and extensions into its template, so the CSR is the identity request. [`ValidateDeviceCsr`](../src/Harness.Server/Companion/CompanionCertificates.cs) requires exactly: subject `CN=harness-device-<uuid>`, one extension holding exactly one URI SAN `urn:uuid:<uuid>`, no other attribute, P-256, ECDSA with SHA-256, and a valid signature, with no trailing bytes.
+
+[`CompanionEnrollmentService`](../src/Harness.Server/Companion/CompanionEnrollmentService.cs) binds the enrollment and operation in one transaction, then creates or reads the CertificateRequest named `harness-device-<operation>`. `AlreadyExists` means an earlier attempt got that far, so a crash anywhere resumes. It polls for up to 8 seconds, otherwise answering a retryable `issuance_pending`, and validates what came back before committing. The commit rechecks revocation under the device lock, so a device removed while cert-manager was signing cannot return. A bound operation may finish after the secret's deadline; another key, CSR or operation under that enrollment is `enrollment_conflict`. Issuance is limited to 12 new operations per device per day.
+
+## Renewal proof
+
+One protocol covers routine renewal and expired-certificate recovery, keeping the registered key. `Microsoft.IdentityModel.JsonWebTokens` verifies the compact JWS (ES256, `typ` `harness-device-renewal+jwt`): the key comes only from the device row, `jwk`, `jku`, `x5c`, `x5u`, `x5t`, `crit` and `b64` headers are refused before verification, and every claim is compared with the stored challenge after it. The digest of the submitted CSR bytes must equal both the stored and signed digests, the CSR must pass the exact profile, and its key must be the registered one. Consuming the challenge and creating the issuance row are one transaction that rechecks active registration. A fresh challenge for an existing operation retrieves its immutable result; a changed CSR under it is `renewal_conflict`. Lost keys require new enrollment.
+
+The library was selected because it is Microsoft's maintained JOSE implementation, handles the raw R‖S encoding, and validates `typ` and `alg` against explicit lists. Its signature provider cache is disabled for these keys: a cached provider would keep a disposed `ECDsa`.
+
+## Device authentication
+
+Before an upgrade or update download, on every request: the companion key; `X-Harness-Client-Verify: SUCCESS` and exactly one forwarded leaf; the leaf's signature against an accepted device-CA *public key* (which survives that CA's renewal, and refuses a foreign CA or a leaf issued directly by a root); validity against server time; `clientAuth` and not a CA; exactly one device URI SAN; an active registration with that exact key; and the serial in the issuance records, which catches a device newer than a restored database.
+
+## The device router
+
+[`ICompanionDeviceRouter`](../src/Harness.Server/Companion/CompanionDeviceRouter.cs) is the internal service for reaching devices:
+
+| Member | Use |
+|---|---|
+| `IsOnline`, `GetPresence`, `ListOnline`, `HasCapability` | Online state and capabilities, from the live session |
+| `CallAsync(deviceId, new CompanionCall(method, params, timeout, runId, origin, callId), token)` | Sends a call with a deadline and awaits its terminal outcome. Cancelling the token sends `cancel` and waits briefly for the device's own result |
+| `InspectCallAsync(deviceId, callId, token)` | `call.inspect`, for a call with no terminal result after a reconnect |
+| `ReadArtifactRangeAsync`, `DownloadArtifactAsync` | Device to server: one acknowledged range, or the whole artifact with its digest verified. An acknowledgment follows the write to the destination, so a slow consumer slows the device |
+| `UploadArtifactAsync` | Server to device: `artifact.write_begin`, chunks under the connection's 4 MiB credit, `artifact.write_end` |
+| `SubscribeEvents(capacity)` | `CompanionDeviceConnected`, `CompanionDeviceDisconnected`, `CompanionDevicePresenceChanged`, `CompanionJobStateChanged`, `CompanionDesktopLost`. Bounded: the oldest drop and are counted; `process.inspect` stays authoritative |
+| `CloseDevice` | Refuses and closes a session (revocation) |
+
+`CompanionCallOutcome.Status` is the wire's `ok`, `error`, `cancelled` or `unknown`. The router adds `device_offline` (never sent), `overload` and `request_too_large` (refused before any effect; size is checked on the encoded frame) and `outcome_unknown` (sent, with no terminal result). `Error.MayHaveExecuted` is true for an effectful method in that last case. Nothing here repeats a call.
+
+Each [session](../src/Harness.Server/Companion/CompanionDeviceSession.cs) has one reader that never waits on a consumer or the database, and one writer that always sends control frames before artifact chunks, one chunk at a time. Frames are validated against their limits and a violation ends the connection. At most one session exists per device: a new connection pings the old one with a 5-second deadline. A reply refuses the newcomer with temporary `identity_conflict`; silence retires the old generation, whose delayed close cannot touch its successor. Heartbeats run every 10 seconds with a 30-second liveness deadline, and a session ends when its certificate expires. `device_state` frames update presence and persist through a small bounded queue, so a database outage cannot stall heartbeats.
+
+## Payloads
+
+The image's stages `companion-linux` and `companion-windows` build the pinned toolchain's payloads; `scripts/build-companion-payload-manifest` lays them out under `/opt/harness/companion/<version>/` with `manifest.json`. The version is the semantic version plus a hash of the source tree including the lockfile, so a Harness release that does not touch the companion causes no updates. [`CompanionPayloadStore`](../src/Harness.Server/Companion/CompanionPayloadStore.cs) carries exactly one version, the one offered, and missing payloads are a reported state. Packages are unsigned, and first-install authenticity is the trusted LAN; [the specification](design/companion-implementation.md#62-establishing-initial-trust) says what that does and does not establish.
+
+## Hostnames
+
+`PUT /api/https` takes `companionHostname`: omitted keeps it, `null` clears it. A change puts both names on `harness-companion-tls` and publishes the new URL. Each companion verifies and moves on its own, then acknowledges; the old name leaves when every active device has acknowledged, or after 30 days. A device offline past that uses a registration file. The name lives only in the certificate, so no proxy change is needed.
+
+## Trust lifecycle
+
+`harness-trust-bundle` is a ConfigMap of public data: `trust.json`, `client-roots.pem` and `cross-certificates.pem`, always rendered together. [`CompanionLifecycleWorker`](../src/Harness.Server/Companion/CompanionLifecycleWorker.cs) creates generation 1 from the two public certificates projected into the Pod, follows the bundle into memory and PostgreSQL, so a restart during an API outage keeps its trust state, and runs cutover at its scheduled date. At cutover it records the new generation first, moves both leaf Certificates, and waits for each to report a new revision and Ready. It then publishes: only the new device CA authenticates, the proxy's client roots hold only the new root, and the served chain gains the cross-certificate. If a leaf cannot be issued within 15 minutes, the issuer and generation return, the phase is `blocked`, the current chain keeps serving, nothing is removed, and it retries hourly. The HTTPS builders read the persisted generation, so a `PUT /api/https` after a cutover cannot recreate a superseded root.
+
+During staging, a device that has acknowledged the successor root gets its next leaf from the staged device CA; every other device keeps renewing normally.
+
+## Root rotator
+
+[`RootRotator`](../src/Harness.Server/Companion/RootRotator.cs) runs as the daily CronJob `harness-root-rotator`, in a mode of the server image that returns before the web host reads any configuration. It has its own ServiceAccount, can `get` only `harness-local-ca-g2` to `g9`, its [admission policy](../deploy/kubernetes/root-rotator.yaml) pins each object it may create, and its network reaches only the Kubernetes API. It reads the active root's `notAfter` from the public bundle and starts 730 days before it, or when `HARNESS_ROTATE_NOW=true` on a one-off Job. Everything has a fixed name, so a failed run resumes on the next:
+
+1. Creates the new self-signed root `harness-local-ca-g<n>` and its Issuer.
+2. Reads the new key in memory only, builds a CSR with `.NET`'s `CertificateRequest` carrying `urn:harness:root:<instance>:<n>`, and has the current root sign it through `harness-cross-g<n>`, checking the same subject and key and a direct signature.
+3. Creates `harness-device-ca-g<n>` and `harness-device-issuer-g<n>`.
+4. Writes the generation and the schedule to the bundle, which starts staging.
+
+After cutover, at `cleanup_at`, it issues the signed retirement `urn:harness:retire:<instance>:<sha256-of-old-root>` from the new root, with a throwaway key, and deletes the old generation's Certificates and Issuers. A step stops being published only when its old root has expired. It cannot delete Secrets, so a retired root's Secret stays until an administrator removes it. Failures appear in the bundle's `rotator` field and in `GET /api/https`.
+
+Limits to state plainly: a root change caused by a leaked root key is not protected by this, because whoever holds that key can sign cross-certificates too. Browsers and phones without a companion cannot be reached: they keep working through the cross-certificate until the old root expires and need the new root by hand before then. The rotator is the one automated process that can obtain a new root's key.
+
+## Errors
+
+Companion routes answer the contract's error body, `{ "code", "message", "retryable", "retry_after_seconds" }`. Owner routes add `code` to the usual `{ "error" }`: `https_required`, `setup_invalid`, `setup_expired`, `setup_unavailable`, `enrollment_conflict`, `enrollment_revoked`, `payload_missing`, and the origin gate's `host_refused`, `cross_origin_refused` and `host_check_unavailable`.
+
+## Verification
+
+See [Development](development.md#verification). The admission and rotator proofs against a real cluster are in [`review/companion-20261102`](../review/companion-20261102/ledger.md).
+
+[Documentation index](README.md)

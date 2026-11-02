@@ -76,7 +76,7 @@ internal sealed record CompanionChallenge(
 
 internal enum SetupSecretResult { Replaced, NotFound, Bound, Expired, Revoked }
 
-internal enum EnrollmentBindStatus { Bound, Existing, NotFound, BadSecret, Revoked, Expired, Conflict, RateLimited }
+internal enum EnrollmentBindStatus { Bound, Existing, NotFound, BadSecret, Revoked, Expired, Conflict }
 
 internal enum IssuanceCommitStatus { Committed, AlreadyCommitted, Revoked, NotFound }
 

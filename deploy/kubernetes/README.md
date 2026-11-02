@@ -2,7 +2,7 @@
 
 > **Site-specific runbook.** Addresses, namespace, PVC/node choices, secret names and image tags below describe this checked-in deployment configuration. Confirm them against the intended environment before applying changes; this document is not a live rollout record. For portable setup and current feature contracts, start with the [documentation index](../../docs/README.md). Historical records are in the [documentation archive](../../review/documentation-history/README.md).
 
-The manifests define one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. Their recorded image tag is `65bcd87dc6dc` for web, server, exec-runtime and the storage-mount helper (each manifest's `harness.openclaw.dev/source-commit` annotation names the source); verify the intended source/image identity before deployment. The default kustomization intentionally does not deploy PostgreSQL, DNS, cert-manager, ingress-nginx, or secret values. Harness creates its fixed-name private-CA, leaf Certificate, and Ingress resources only after a hostname is saved in Settings.
+The manifests define one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. Their recorded image tag is `65bcd87dc6dc` for web, server, exec-runtime and the storage-mount helper (each manifest's `harness.openclaw.dev/source-commit` annotation names the source); verify the intended source/image identity before deployment. The default kustomization intentionally does not deploy PostgreSQL, DNS, cert-manager, ingress-nginx, or secret values. Harness creates its fixed-name private-CA, device-CA, leaf Certificate, and Ingress resources only after a hostname is saved in Settings. It also deploys `harness-companion-proxy` and the daily `harness-root-rotator` CronJob, the admission policies that limit what the server and the rotator can get signed, and the Service address below.
 
 ## Assumptions
 
@@ -18,6 +18,8 @@ The manifests define one Harness server Pod with its execution sidecar and one w
 - `172.16.8.18` is either free in the Cilium LB pool or already assigned only to the canonical `harness/harness-web-lan` Service immediately before apply. The deployment requests it with `io.cilium/lb-ipam-ips`.
 - The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
 - The cluster CNI is Cilium (1.19 here: kube-proxy replacement with per-packet load balancing, `enable-non-default-deny-policies: "true"`), which enforces the deny-only `harness-server-egress` CiliumNetworkPolicy (`network-policy.yaml`). It keeps the server Pod, and so the agent commands that share its network namespace, from reaching the web proxy: the `harness-web` Pods, the `ingress-nginx` controller Pods (labels `app.kubernetes.io/name: ingress-nginx`, `app.kubernetes.io/component: controller`), the LoadBalancer addresses `172.16.8.17` and `172.16.8.18`, and the NodePort range on every node. The server needs none of them today (no MCP server, channel or provider endpoint is published through that ingress controller); all its other egress is unaffected. A service published only through this ingress controller is unreachable from Harness, so publish an MCP server or other dependency another way. Update the policy when either address, the ingress controller's labels or the NodePort range changes ([Trust boundaries](../../docs/architecture.md#trust-boundaries)).
+- `172.16.8.19` is free in the Cilium LB pool or assigned only to `harness/harness-companion-proxy`, and that address and `172.16.8.18` are on the `harness-server-egress` deny lists ([Native companion](../../docs/companion.md)).
+- Kubernetes provides `ValidatingAdmissionPolicy` (v1.36.6 here). The policies are cluster-scoped objects, each bound to namespace `harness` and matching one ServiceAccount.
 - Web Push is optional and disabled when the `harness-web-push` Secret is absent. Native browser notifications require a secure origin; the retained plain-HTTP LoadBalancer remains useful for health/recovery but does not satisfy that browser requirement.
 - cert-manager and the `nginx` IngressClass must already exist. Only the server container receives a short-lived projected service-account token. Its namespaced Role can create Issuer, Certificate, and Ingress objects because Kubernetes cannot name-scope `create`; all reads, patches, and deletions are restricted to Harness's fixed resource names. The execution sidecar receives neither that token nor any Kubernetes API permission.
 - This site's manifest explicitly selects the current administrative API origin, `https://172.16.0.10:6443/`, for managed HTTPS. The October 6 audit verified that the server Pod could make a CA-verified, service-account-authorized Certificate read there, while `kubernetes.default.svc` / `10.96.0.1:443` timed out even without a proxy. This is an explicit existing configuration setting, not an automatic fallback or disabled TLS check. Other deployments retain the generic in-cluster default unless they configure their own verified HTTPS API origin. Update the site value if the administrative endpoint changes; the underlying service-VIP routing issue still requires cluster-network investigation. Historical October 6 evidence is in the [release report](../../review/end-to-end-release-20261006/REPORT.md). Current rollout receipts are in the [subscription release receipt](../../review/subscription-provider-auth-20261011/release-receipt.json).
@@ -235,6 +237,58 @@ granted and an activated service worker when Windows notifications are disabled.
 Check Windows notification settings and any controlling organizational policy;
 Harness cannot override a GPO. Setup errors identify the failing stage so a
 browser push-registration rejection is not mistaken for a Harness server failure.
+
+## Native companion
+
+See [Native companion](../../docs/companion.md) for how this fits together, and [Trust boundaries](../../docs/architecture.md#trust-boundaries) for what it means: **web UI access means command execution on every enrolled computer.**
+
+Before the first release containing it, create the companion proxy's key. The server reads it from this Secret and the proxy adds it to every request; no other Pod receives it:
+
+```bash
+kubectl -n harness create secret generic harness-companion-proxy-key \
+  --from-literal=proxy-key="$(openssl rand -hex 32)"
+```
+
+Apply the additions in this order: the Secret, then the kustomization's `tls-automation-rbac.yaml`, `admission-policy.yaml`, `ingress-automation.yaml`, `root-rotator.yaml`, `network-policy.yaml`, then the server and web images, then `companion-proxy.yaml`. Everything is additive, and rolling server and web images back leaves it in place: companions see their routes unavailable and retry with backoff. Then:
+
+1. Create an A record for the companion hostname, here `harness-companion.ad.kklouzal.com`, pointing at `172.16.8.19`.
+2. Save it as **Companion hostname** in Settings → HTTPS, or `PUT /api/https` with `companionHostname`. Harness creates `harness-device-ca`, `harness-device-issuer` and `harness-companion-tls`. Within a minute or two the kubelet projects the device CA, the server creates `harness-trust-bundle`, and the proxy's watcher loads both.
+3. `GET /api/devices/support` reports `available` once that is done.
+
+The proxy starts cleanly before any of this: its TLS port rejects handshakes and its probes stay green. A wrong bundle or certificate appears only in its log, as `harness-tls-watcher` failures, while the old configuration keeps serving. Settings warns when online devices report an older certificate than the Certificate's status.
+
+**Root rotation** needs no action and no root is due for decades. To rotate after a suspected problem, an administrator runs a Job from the CronJob with the flag set, since Settings has no such button by design:
+
+```bash
+kubectl -n harness create job --from=cronjob/harness-root-rotator harness-rotate-now --dry-run=client -o json \
+  | jq '.spec.template.spec.containers[0].env += [{"name":"HARNESS_ROTATE_NOW","value":"true"}]' \
+  | kubectl apply -f -
+```
+
+A leaked root key is not protected by this: whoever holds it can sign cross-certificates too, and every computer then needs a freshly downloaded installer. After a transition's cleanup, the retired generation's Secrets stay until an administrator deletes them, because the rotator has no right to delete Secrets. See [Restoring a database](../../docs/setup.md#restoring-a-database) for the restore runbook.
+
+## Moving browser HTTPS off the Ingress
+
+`harness-web` serves the `harness-tls` certificate itself on `harness-web-lan`'s port 443, reloading on renewal, with port 80 kept for LAN recovery. During a root transition it adds the cross-certificate to the chain. The Ingress keeps working meanwhile, and both paths serve the same certificate, because the owner must move DNS first and the browser path must never be without a route.
+
+1. Check `https://172.16.8.18` presents the certificate for the browser hostname: `openssl s_client -connect 172.16.8.18:443 -servername harness.ad.kklouzal.com </dev/null`.
+2. Move the DNS record of `harness.ad.kklouzal.com` from `172.16.8.17` to `172.16.8.18`, and wait out its TTL. **This is the owner's step.**
+3. Confirm a browser on the new address sees the same certificate. Rollback until here is restoring the DNS record.
+4. Apply the one reviewed change, which stops Harness managing the Ingress, removes its Role and admission policy from the kustomization, reports the proxy's address, and makes the HTTPS rule read only NGINX's truthful `$scheme`:
+
+   ```bash
+   git apply deploy/kubernetes/remove-ingress.patch
+   ```
+
+5. Roll the server, then remove what the kustomization no longer manages:
+
+   ```bash
+   kubectl -n harness delete ingress harness
+   kubectl -n harness delete rolebinding,role harness-ingress-automation
+   kubectl delete validatingadmissionpolicybinding,validatingadmissionpolicy harness-server-ingress
+   ```
+
+Rollback after step 5 is `git apply -R` of the same patch, the kustomization, a `PUT /api/https` to recreate the Ingress, and restoring DNS. `proxy-body-size` is NGINX's own setting after this. ingress-nginx itself stays for Matrix.
 
 ## Build, distribute, and deploy
 

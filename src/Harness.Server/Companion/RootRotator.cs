@@ -14,7 +14,16 @@ internal static class RootRotatorHost
 
     internal static async Task<int> RunAsync()
     {
-        var options = RootRotatorOptions.FromEnvironment();
+        RootRotatorOptions options;
+        try
+        {
+            options = RootRotatorOptions.FromEnvironment();
+        }
+        catch (Exception exception) when (RootRotator.IsExpectedFailure(exception) || exception is OverflowException or UriFormatException)
+        {
+            Console.Error.WriteLine($"root rotator: invalid environment: {exception.GetType().Name}: {exception.Message}");
+            return 1;
+        }
         using var client = new KubernetesApiClient(options.ApiBaseUrl, options.TokenPath, options.CaCertificatePath, "harness-root-rotator");
         var rotator = new RootRotator(client, options, TimeProvider.System, Console.Out);
         try

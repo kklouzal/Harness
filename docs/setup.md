@@ -8,6 +8,10 @@ The configured identity key maps requests to one stable local user; it is not a 
 
 The server requires the web proxy key `HARNESS_PROXY_KEY` (Compose) or the `harness-proxy-key` Secret (Kubernetes); without it neither the server nor the web container starts. Generate it once with `openssl rand -hex 32` and keep it with your other deployment secrets; replacing it needs only a restart of both containers. See [Trust boundaries](architecture.md#trust-boundaries).
 
+### Owner API hostnames
+
+The owner API refuses any `Host` it does not know ([Trust boundaries](architecture.md#trust-boundaries)), which stops DNS rebinding. Loopback names always work. Binding Compose to a LAN address needs that address or name in `HARNESS_ALLOWED_HOSTS`, for example `HARNESS_BIND_ADDRESS=192.168.1.10 HARNESS_ALLOWED_HOSTS=192.168.1.10`.
+
 ### Compose network isolation
 
 The `exec-runtime` service, where agent commands run, is on its own `execution` network: it has outbound access but no route to the `server`, `web` or `postgres` containers, by name or address (it reaches the server only through the shared control socket). This matters beyond the API: the Compose database password is a public default. The init container has no network. What Compose cannot isolate is the host itself: a port published on every interface (`HARNESS_BIND_ADDRESS=0.0.0.0`) is reachable from the execution network through its gateway address, and through it the web proxy and the owner API. Publish on loopback (the default) and reach it through a trusted reverse proxy or SSH forward, or add a host firewall rule (for example in Docker's `DOCKER-USER` chain) that drops traffic from the execution network to the published port. Services on the host or LAN, such as model endpoints, stay reachable from commands.
@@ -83,6 +87,16 @@ Interrupted tools may have performed side effects. On restart, inspect durable o
 
 A server restart ends process-local browser and PTY handles. Durable background queues and eligible wake receipts have their own recovery rules. See [Execution](execution.md#restarts-and-settlement).
 
+### Restoring a database
+
+A database cannot detect wholesale rollback using only state rolled back with it, and Harness keeps no external revocation evidence, so a restored device registration is trusted again only through fresh enrollment. Copying a stale backup into place does not preserve revocation. With companions enrolled:
+
+1. Stop application writes (`kubectl -n harness scale deployment harness-server --replicas=0`, or stop the Compose `server` service) and restore the database.
+2. Run the reset, which revokes all active devices and invalidates all unused setup credentials. It is idempotent and keeps revoked rows as tombstones: `psql "$CONNECTION_STRING" -v ON_ERROR_STOP=1 -f scripts/companion-restore-reset.sql`
+3. Start Harness and re-enroll each computer from the Devices page. Each gets a new device UUID.
+
+As an independent check, the connection route refuses a leaf whose serial is absent from the issuance records, which catches a device newer than the restored database, and reports `registration_required`. See [Native companion](companion.md).
+
 ## Retention and deletion
 
 Storage governance enforces bounded cleanup with a 120-day age floor for eligible classes; it does not mean all data older than 120 days disappears. Canonical knowledge, source availability, published skills, temporary staged data and retired payloads have distinct rules.
@@ -90,6 +104,8 @@ Storage governance enforces bounded cleanup with a 120-day age floor for eligibl
 Reviewed generic skills can survive routine cleanup of their original conversation; actual qualifying foreground use renews their inactivity clock. Browsing or maintenance does not. Explicit privacy deletion/correction can withdraw affected derivatives regardless of age. See [Memory](memory.md#retention-and-forgetting) and [Goals and skills](goals-and-skills.md#retention-and-withdrawal) before interpreting cleanup counts or deletion outcomes.
 
 ## Kubernetes and HTTPS
+
+Native companions need this deployment, because cert-manager issues their certificates. **Web UI access means command execution on every enrolled computer, as the enrolling user**, and a command running on a device can reach the owner API over the LAN; read [Trust boundaries](architecture.md#trust-boundaries) before adding a device. Browser HTTPS is available both through the Ingress and on `harness-web`'s own TLS listener; the [runbook](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress) moves it.
 
 The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs, ingress and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
 

@@ -3,7 +3,8 @@
 // the image's entrypoint runs them, read-only and unprivileged like the Deployment. Verifies the
 // reverse proxy contract (docs/companion.md#the-companion-proxy): rejected handshakes before a
 // certificate exists, optional client verification, replaced identity headers, and a real WebSocket
-// staying open and exchanging frames across nginx -s reload, certificate renewal and a bad bundle.
+// staying open and exchanging frames across nginx -s reload, certificate renewal and a bad bundle. Then
+// the web configuration's browser TLS listener: no client certificates, and a truthful $scheme.
 // Uses only an ephemeral container, loopback ports and an owned temporary directory.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
@@ -355,6 +356,82 @@ try {
   assert.equal((proxyConfig.match(/worker_shutdown_timeout/g) ?? []).length, 0);
   webSocket.socket.destroy();
   second.socket.destroy();
+  docker('rm', '-f', container);
+  containerStarted = false;
+
+  // Milestone G: the browser listener on the web configuration, in the same image.
+  const webRoot = path.join(temporary, 'web-root');
+  await mkdir(webRoot);
+  await writeFile(path.join(webRoot, 'index.html'), '<!doctype html>');
+  await chmod(webRoot, 0o755);
+  await chmod(path.join(webRoot, 'index.html'), 0o644);
+  const browserSource = path.join(temporary, 'browser-source');
+  await mkdir(browserSource);
+  await chmod(browserSource, 0o755);
+  await signed('browser', '/CN=browser', 'root', `subjectAltName=DNS:${hostname}\nextendedKeyUsage=serverAuth\nkeyUsage=critical,digitalSignature\nbasicConstraints=critical,CA:FALSE\n`);
+  const webMain = execFileSync('docker', ['run', '--rm', image, 'cat', '/etc/nginx/nginx.conf'], { encoding: 'utf8' }).replace(/^user .*$/m, '');
+  await writeFile(path.join(temporary, 'nginx-web.conf'), webMain);
+  await chmod(path.join(temporary, 'nginx-web.conf'), 0o644);
+  await writeFile(path.join(temporary, 'default.conf'), (await readFile(path.join(repository, 'deploy/nginx.conf'), 'utf8'))
+    .replace('http://server:8080', `http://host.docker.internal:${upstreamPort}`));
+  const web = docker('run', '-d', '--name', container, '--read-only', '--user', '101:101', '--add-host', 'host.docker.internal:host-gateway',
+    '--tmpfs', '/run:rw,uid=101,gid=101,mode=0770', '--tmpfs', '/var/cache/nginx:rw,uid=101,gid=101,mode=0770',
+    '-e', `HARNESS_PROXY_KEY=${'o'.repeat(40)}`, '-e', 'HARNESS_TLS_WATCH_SECONDS=1',
+    '-v', `${browserSource}:/var/run/harness-tls-source:ro`,
+    '-v', `${bundleDir}:/var/run/harness-trust-bundle:ro`,
+    '-v', `${path.join(temporary, 'nginx-web.conf')}:/etc/nginx/nginx.conf:ro`,
+    '-v', `${path.join(temporary, 'default.conf')}:/etc/nginx/conf.d/default.conf:ro`,
+    '-v', `${path.join(repository, 'deploy/nginx-security-headers.conf')}:/etc/nginx/snippets/harness-security-headers.conf:ro`,
+    '-v', `${webRoot}:/usr/share/nginx/html:ro`,
+    '-v', `${path.join(temporary, 'entrypoint/15-harness-proxy-key.sh')}:/docker-entrypoint.d/15-harness-proxy-key.sh:ro`,
+    '-v', `${path.join(temporary, 'entrypoint/16-harness-tls-watcher.sh')}:/docker-entrypoint.d/16-harness-tls-watcher.sh:ro`,
+    '-p', '127.0.0.1::8443', '-p', '127.0.0.1::80',
+    image);
+  assert.equal(web.status, 0, web.stderr);
+  containerStarted = true;
+  await delay(500);
+  const webTls = port(8443);
+  const webPlain = port(80);
+  let up = false;
+  for (let attempt = 0; attempt < 100 && !up; attempt++) {
+    up = (await fetch(`http://127.0.0.1:${webPlain}/index.html`).catch(() => null))?.status === 200;
+    if (!up) await delay(100);
+  }
+  assert.ok(up, `the web proxy did not start: ${logs()}`);
+  await assert.rejects(connect(webTls, { ca: trust, minVersion: 'TLSv1.2' }));
+  check('the browser listener rejects handshakes until a certificate exists, while plain HTTP serves');
+  await installBrowser();
+  async function installBrowser() {
+    await cp(path.join(pki, 'browser.pem'), path.join(browserSource, 'tls.crt'));
+    await cp(path.join(pki, 'browser.key'), path.join(browserSource, 'tls.key'));
+    await chmod(path.join(browserSource, 'tls.key'), 0o644);
+  }
+  const browserSerial = execFileSync('openssl', ['x509', '-in', path.join(pki, 'browser.pem'), '-noout', '-serial'], { encoding: 'utf8' }).trim().split('=')[1];
+  let browserLoaded = false;
+  for (let attempt = 0; attempt < 100 && !browserLoaded; attempt++) {
+    try { browserLoaded = await serverSerial(webTls, trust) === browserSerial; }
+    catch { await delay(100); }
+  }
+  assert.ok(browserLoaded, `the browser certificate was not loaded: ${logs()}`);
+  check('the browser listener serves the certificate after the watcher loads it');
+  const handshake = spawnSync('openssl', ['s_client', '-connect', `127.0.0.1:${webTls}`, '-servername', hostname, '-showcerts'], { input: '', encoding: 'utf8', timeout: 10_000 });
+  assert.match(handshake.stdout, /No client certificate CA names sent/);
+  assert.equal((handshake.stdout.match(/BEGIN CERTIFICATE/g) ?? []).length, 2, 'the leaf and the cross-certificate');
+  check('the browser listener requests no client certificate and adds the cross-certificate to its chain');
+  const viaTls = await request(webTls, trust, 'GET', '/api/settings', ['X-Forwarded-Proto: forged', 'X-Harness-Client-Verify: SUCCESS', 'X-Harness-Client-Cert: forged']);
+  assert.equal(viaTls, 200);
+  last = seen.at(-1);
+  assert.equal(last.headers['x-forwarded-proto'], 'https');
+  assert.equal(last.headers['x-harness-proxy-key'], 'o'.repeat(40));
+  assert.equal(last.headers['x-harness-client-verify'], undefined);
+  const viaPlain = await fetch(`http://127.0.0.1:${webPlain}/api/settings`, { headers: { 'X-Forwarded-Proto': 'https' } });
+  assert.equal(viaPlain.status, 200);
+  assert.equal(seen.at(-1).headers['x-forwarded-proto'], 'http');
+  check('$scheme is truthful: https on the TLS listener, http on port 80, whatever the client claims');
+  for (const target of ['/api/Companion/connect', '/api/companion/connect', '/api/%43ompanion/connect'])
+    assert.equal(await request(webTls, trust, 'GET', target, ['X-Harness-Client-Verify: SUCCESS']), 404, target);
+  check('the companion family is 404 on the browser listener too');
+
   for (const line of results) console.log(`ok - ${line}`);
   console.log(`Companion proxy: ${results.length} checks passed against ${image}.`);
 } catch (failure) {

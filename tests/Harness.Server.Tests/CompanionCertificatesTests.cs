@@ -20,6 +20,27 @@ public sealed class CompanionCertificatesTests
         Assert.Equal(64, validated.KeyId.Length);
     }
 
+    // Interoperability: a request exactly as the companion builds it, with rcgen 0.14 (crates/app/src/csr.rs).
+    [Fact]
+    public void ARequestBuiltByTheCompanionsLibraryIsAccepted()
+    {
+        const string Pem = """
+            -----BEGIN CERTIFICATE REQUEST-----
+            MIIBRTCB6wIBADA+MTwwOgYDVQQDDDNoYXJuZXNzLWRldmljZS0yZjFjZjliOC0x
+            ZDE1LTRlZjEtYjViYi00ZDFmNmUxYTNhMWMwWTATBgcqhkjOPQIBBggqhkjOPQMB
+            BwNCAARPJvTcHqXuHFYaazwGJ7ymaZHRLVVHBjwPsSziRTXn47e1jFJ55xu/Q7e0
+            LV9+sykJVb+hHiOFZLZ0ZyUwwmdjoEswSQYJKoZIhvcNAQkOMTwwOjA4BgNVHREE
+            MTAvhi11cm46dXVpZDoyZjFjZjliOC0xZDE1LTRlZjEtYjViYi00ZDFmNmUxYTNh
+            MWMwCgYIKoZIzj0EAwIDSQAwRgIhAMxsaoa0Vw3a9I6d7utp/IDiy5SyF7C1Ghj7
+            KGrEP7vTAiEAjHBZAsKNl8afpD7jqovzk1ZWKtQHNx06dH7zKwotnaQ=
+            -----END CERTIFICATE REQUEST-----
+            """;
+        var fields = PemEncoding.Find(Pem);
+        var der = Convert.FromBase64String(Pem[fields.Base64Data]);
+        Assert.Equal(SHA256.HashData(der), CompanionCertificates.ValidateDeviceCsr(der, Device).CsrSha256);
+        Assert.Equal(DeviceCsrRefusal.WrongSubject, Assert.Throws<DeviceCsrException>(() => CompanionCertificates.ValidateDeviceCsr(der, Guid.NewGuid())).Refusal);
+    }
+
     // A18: everything else is refused before a CertificateRequest can exist.
     [Fact]
     public void AnExtraSanIsRefused()

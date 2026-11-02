@@ -246,13 +246,14 @@ RUN --mount=type=cache,id=harness-yt-dlp,target=/var/cache/harness-yt-dlp,sharin
     && rm -rf /var/lib/apt/lists/*
 
 # Native companion payloads (docs/companion.md#payloads), baked into the image so Harness serves its
-# own companions with no packaging host. The toolchain matches src/Harness.Companion/rust-toolchain.toml;
-# Windows is cross-compiled. The installed Rust is the base image's, so no separate download happens.
+# own companions with no packaging host. The toolchain matches src/Harness.Companion/rust-toolchain.toml.
+# Windows is cross-compiled. Linux builds on the one distribution it supports, against that
+# distribution's PipeWire, with the same Rust copied in, so no separate download happens.
 FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS companion-toolchain
 ARG COMPANION_RUST_VERSION=1.97.1
 ENV CARGO_HOME=/usr/local/cargo CARGO_NET_RETRY=5 RUSTUP_TOOLCHAIN=1.97.1
 RUN apt-get -o APT::Update::Error-Mode=any update \
-    && apt-get install -y --no-install-recommends gcc libc6-dev gcc-mingw-w64-x86-64 pkg-config \
+    && apt-get install -y --no-install-recommends gcc libc6-dev nasm gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64 \
     && rustup target add x86_64-pc-windows-gnu \
     && test "$(rustc --version | cut -d' ' -f2)" = "${COMPANION_RUST_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
@@ -262,7 +263,15 @@ COPY src/Harness.Companion/crates ./crates
 COPY src/Harness.Companion/protocol ./protocol
 RUN grep -Fqx "channel = \"${COMPANION_RUST_VERSION}\"" rust-toolchain.toml
 
-FROM companion-toolchain AS companion-linux
+FROM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS companion-linux
+ENV CARGO_HOME=/usr/local/cargo CARGO_NET_RETRY=5 RUSTUP_HOME=/usr/local/rustup RUSTUP_TOOLCHAIN=1.97.1 PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN apt-get -o APT::Update::Error-Mode=any update \
+    && apt-get install -y --no-install-recommends ca-certificates gcc g++ libc6-dev nasm pkg-config clang libclang-dev libpipewire-0.3-dev libspa-0.2-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=companion-toolchain /usr/local/rustup /usr/local/rustup
+COPY --from=companion-toolchain /usr/local/cargo /usr/local/cargo
+COPY --from=companion-toolchain /src/Harness.Companion /src/Harness.Companion
+WORKDIR /src/Harness.Companion
 RUN --mount=type=cache,id=harness-companion-cargo,target=/usr/local/cargo/registry,sharing=locked \
     cargo build --release --locked --target x86_64-unknown-linux-gnu -p harness-companion \
     && install -D -m 0755 target/x86_64-unknown-linux-gnu/release/harness-companion /out/harness-companion

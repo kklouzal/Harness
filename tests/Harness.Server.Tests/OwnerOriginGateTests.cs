@@ -198,4 +198,38 @@ public sealed class OwnerOriginGateTests
         using var ok = await client.GetAsync("/api/me");
         Assert.Equal(HttpStatusCode.OK, ok.StatusCode);
     }
+
+    private static CompanionInstance InstanceWithHostname(string? hostname) => new(
+        Guid.NewGuid(), hostname, null, null, null, 1, "stable", null, null, null, null, null, null, null, null, null);
+
+    private static HttpRequest Forwarded(string host, string? proto)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Host = new HostString(host);
+        if (proto is not null) context.Request.Headers["X-Forwarded-Proto"] = proto;
+        return context.Request;
+    }
+
+    private static HttpsAutomationSettings Settings(bool manageIngress) => new(
+        true, new Uri("https://kubernetes.invalid/"), "harness", "/token", "/ca.crt", "/public-ca.crt", "nginx", "", ManageIngress: manageIngress);
+
+    // Section 8.5: the HTTPS rule before and after the Ingress leaves.
+    [Theory]
+    [InlineData(true, "harness.example.test", "http", true)] // Through the Ingress, $scheme is http.
+    [InlineData(true, "172.16.8.18", "http", false)] // The plain-HTTP address.
+    [InlineData(true, "172.16.8.18", "https", true)] // Harness's own TLS listener.
+    [InlineData(true, "harness.example.test", "https", true)]
+    [InlineData(false, "harness.example.test", "http", false)] // http://<hostname> on port 80 after the move.
+    [InlineData(false, "harness.example.test", "https", true)]
+    [InlineData(false, "harness.example.test", null, false)]
+    public void TheHttpsRuleFollowsTheIngress(bool manageIngress, string host, string? proto, bool expected) =>
+        Assert.Equal(expected, new CompanionHttpsRule(Settings(manageIngress)).IsHttps(Forwarded(host, proto), InstanceWithHostname("harness.example.test")));
+
+    [Fact]
+    public void WithNoManagedHostnameOnlyATruthfulSchemeCounts()
+    {
+        var rule = new CompanionHttpsRule(Settings(true));
+        Assert.False(rule.IsHttps(Forwarded("localhost", "http"), InstanceWithHostname(null)));
+        Assert.True(rule.IsHttps(Forwarded("localhost", "https"), InstanceWithHostname(null)));
+    }
 }

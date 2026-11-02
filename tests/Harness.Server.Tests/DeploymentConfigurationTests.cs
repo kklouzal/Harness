@@ -723,6 +723,7 @@ public sealed class DeploymentConfigurationTests
         var channel = Regex.Match(toolchain, "channel = \"([^\"]+)\"").Groups[1].Value;
         Assert.Matches($@"FROM rust:{Regex.Escape(channel)}-slim-bookworm@sha256:[0-9a-f]{{64}} AS companion-toolchain", server);
         Assert.Contains($"ARG COMPANION_RUST_VERSION={channel}", server, StringComparison.Ordinal);
+        Assert.Matches(@"FROM ubuntu:26\.04@sha256:[0-9a-f]{64} AS companion-linux", server);
         Assert.Contains("--target x86_64-unknown-linux-gnu", server, StringComparison.Ordinal);
         Assert.Contains("--target x86_64-pc-windows-gnu", server, StringComparison.Ordinal);
         Assert.Contains("cargo build --release --locked", server, StringComparison.Ordinal);

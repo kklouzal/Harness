@@ -1,8 +1,9 @@
 #!/bin/sh
 # Lays out one companion release under /opt/harness/companion/<version>/ with its manifest
-# (docs/companion.md#payloads). The version is the semantic version plus a hash of the source tree
-# including the lockfile, so a Harness release that does not touch the companion carries the same
-# version and no computer updates because of it.
+# (docs/companion.md#payloads). The version is the one compiled into the binaries: the semantic
+# version plus a hash of the source tree including the lockfile, computed once by the app crate's
+# build.rs, so a Harness release that does not touch the companion carries the same version and no
+# computer updates because of it. Both binaries must report the same one.
 #
 # Usage: build-companion-payload-manifest SOURCE_DIR LINUX_BINARY WINDOWS_BINARY OUTPUT_ROOT
 set -eu
@@ -13,11 +14,13 @@ output_root=$4
 
 semver=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p}' "$source_dir/Cargo.toml")
 [ -n "$semver" ] || { echo "$0: no workspace version in $source_dir/Cargo.toml" >&2; exit 1; }
-# The path and content of every source file, in a fixed order; target directories are not source.
-source_hash=$(cd "$source_dir" \
-  && find Cargo.toml Cargo.lock rust-toolchain.toml crates protocol -type f | LC_ALL=C sort \
-  | xargs sha256sum | sha256sum | cut -c1-12)
-version="$semver+$source_hash"
+built_version() {
+  LC_ALL=C grep -aoE "$(printf '%s' "$semver" | sed 's/\./\\./g')\+[0-9a-f]{12}" "$1" | sort -u
+}
+version=$(built_version "$linux_binary")
+windows_version=$(built_version "$windows_binary")
+case $version in '' | *[!0-9a-z.+-]*) echo "$0: expected exactly one built version in $linux_binary, got: $version" >&2; exit 1 ;; esac
+[ "$version" = "$windows_version" ] || { echo "$0: the binaries report different versions: $version and $windows_version" >&2; exit 1; }
 directory="$output_root/$version"
 protocol_min=$(sed -n 's/^  "minimum_revision": \([0-9]*\),$/\1/p' "$source_dir/protocol/protocol.json")
 protocol_max=$(sed -n 's/^  "revision": \([0-9]*\),$/\1/p' "$source_dir/protocol/protocol.json")

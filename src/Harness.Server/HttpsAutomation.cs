@@ -213,7 +213,8 @@ internal sealed class KubernetesHttpsAutomation(
             return ReadStatus(
                 certificate.RootElement,
                 rootCertificate?.RootElement,
-                ingress?.RootElement) with { Companion = companion, Trust = trustStatus };
+                ingress?.RootElement) with
+            { Companion = companion, Trust = trustStatus };
         }
         catch (Exception exception) when (IsExpectedFailure(exception, cancellationToken))
         {

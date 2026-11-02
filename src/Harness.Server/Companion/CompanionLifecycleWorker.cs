@@ -28,11 +28,8 @@ internal sealed class CompanionLifecycleWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await readiness.WaitAsync(stoppingToken);
-        if (!settings.Enabled)
-        {
-            // No cluster to reconcile, but expiry and cleanup still run for a database with rows.
-            return;
-        }
+        // Without cert-manager there is no device to manage (specification section 1.3).
+        if (!settings.Enabled) return;
         using var timer = new PeriodicTimer(TickInterval, time);
         do
         {

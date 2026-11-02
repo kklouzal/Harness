@@ -79,14 +79,14 @@ public sealed class CompanionPostgreSqlTests
 
         internal Fixture() => Signer = new FakeSigner(Pki);
 
-        internal static async Task<Fixture> CreateAsync(bool withPayloads = true)
+        internal static async Task<Fixture> CreateAsync(bool withPayloads = true, bool kestrel = false)
         {
             var fixture = new Fixture();
-            await fixture.InitializeAsync(withPayloads);
+            await fixture.InitializeAsync(withPayloads, kestrel);
             return fixture;
         }
 
-        private async Task InitializeAsync(bool withPayloads)
+        private async Task InitializeAsync(bool withPayloads, bool kestrel)
         {
             Owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
                 ConnectionString, $"companion-{Guid.NewGuid():N}", "Companion test"));
@@ -107,8 +107,9 @@ public sealed class CompanionPostgreSqlTests
                         [new KeyValuePair<string, string?>(CompanionPayloadStore.RootConfigurationKey, PayloadRoot)]).Build(),
                     sp.GetRequiredService<ILogger<CompanionPayloadStore>>()));
             });
+            if (kestrel) Factory.UseKestrel(0);
             Owners = Factory.CreateClient();
-            Devices = Factory.Server.CreateClient();
+            Devices = kestrel ? new HttpClient { BaseAddress = Factory.ClientOptions.BaseAddress } : Factory.Server.CreateClient();
             Devices.DefaultRequestHeaders.Add(ApiProxyKeyGate.CompanionHeaderName, HarnessWebApplicationFactory.CompanionProxyKey);
             Router = Factory.Services.GetRequiredService<CompanionDeviceRouter>();
             var instances = Factory.Services.GetRequiredService<CompanionInstanceStore>();
@@ -871,6 +872,48 @@ public sealed class CompanionPostgreSqlTests
                 code = document.RootElement.GetProperty("code").GetString();
         }
         Assert.Equal("registration_removed", code);
+    }
+
+    // On Kestrel rather than TestServer's own WebSocket feature, so the scoped UseWebSockets is what upgrades.
+    [PostgreSqlFact]
+    public async Task ARealHttpConnectionUpgradesThroughTheScopedMiddlewareAndOwnerRoutesDoNot()
+    {
+        await using var fixture = await Fixture.CreateAsync(kestrel: true);
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var baseAddress = fixture.Factory.ClientOptions.BaseAddress;
+        var target = new UriBuilder(baseAddress) { Scheme = "ws", Path = "/api/companion/connect" }.Uri;
+        using var socket = new ClientWebSocket();
+        socket.Options.SetRequestHeader(ApiProxyKeyGate.CompanionHeaderName, HarnessWebApplicationFactory.CompanionProxyKey);
+        socket.Options.SetRequestHeader(CompanionClientAuthenticator.VerifyHeader, "SUCCESS");
+        socket.Options.SetRequestHeader(CompanionClientAuthenticator.CertificateHeader, Uri.EscapeDataString(enrolled.LeafPem));
+        await socket.ConnectAsync(target, TestContext.Current.CancellationToken);
+        var hello = JsonSerializer.SerializeToNode(new CompanionHelloFrame(
+            1, 1, "dev-01", "linux", "Ubuntu 26.04", "x86_64", "0.1.0+abcdef012345", [],
+            new CompanionDesktopReadiness(false, null, "no session"), [], enrolled.Serial,
+            new CompanionTrustState(1, null, null, null), new CompanionServerCertSeen("ab", "2027-01-01T00:00:00Z"), false,
+            new CompanionUpdateState("current", null, null), "/home/u", "https://harness-companion.example.test"), CompanionFrames.ReadOptions)!.AsObject();
+        hello["type"] = "hello";
+        await socket.SendAsync(Encoding.UTF8.GetBytes(hello.ToJsonString()), WebSocketMessageType.Text, true, TestContext.Current.CancellationToken);
+        var buffer = new byte[64 * 1024];
+        var received = await socket.ReceiveAsync(buffer.AsMemory(), TestContext.Current.CancellationToken);
+        using var welcome = JsonDocument.Parse(buffer.AsMemory(0, received.Count));
+        Assert.Equal("welcome", welcome.RootElement.GetProperty("type").GetString());
+        // The device is current, so nothing is offered.
+        Assert.False(welcome.RootElement.TryGetProperty("update", out _));
+
+        // A forged identity without the proxy's key never reaches the route.
+        using var forged = new ClientWebSocket();
+        forged.Options.SetRequestHeader(CompanionClientAuthenticator.VerifyHeader, "SUCCESS");
+        forged.Options.SetRequestHeader(CompanionClientAuthenticator.CertificateHeader, Uri.EscapeDataString(enrolled.LeafPem));
+        var refused = await Assert.ThrowsAnyAsync<WebSocketException>(() => forged.ConnectAsync(target, TestContext.Current.CancellationToken));
+        Assert.Contains("403", refused.Message, StringComparison.Ordinal);
+        // The owner key does not admit the family either.
+        using var withOwnerKey = new ClientWebSocket();
+        withOwnerKey.Options.SetRequestHeader(ApiProxyKeyGate.HeaderName, HarnessWebApplicationFactory.ProxyKey);
+        withOwnerKey.Options.SetRequestHeader(CompanionClientAuthenticator.VerifyHeader, "SUCCESS");
+        withOwnerKey.Options.SetRequestHeader(CompanionClientAuthenticator.CertificateHeader, Uri.EscapeDataString(enrolled.LeafPem));
+        await Assert.ThrowsAnyAsync<WebSocketException>(() => withOwnerKey.ConnectAsync(target, TestContext.Current.CancellationToken));
     }
 
     [PostgreSqlFact]

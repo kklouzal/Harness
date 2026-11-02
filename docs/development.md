@@ -5,6 +5,8 @@
 | Path | Responsibility |
 |---|---|
 | `src/Harness.Server/` | Core/API, concrete stores and readers, provider/channel adapters, hosted work and execution control. |
+| `src/Harness.Server/Companion/` | Device identity, certificates, the device router and trust lifecycle ([Native companion](companion.md)). |
+| `src/Harness.Companion/` | The native companion's Rust workspace and the wire protocol source. |
 | `src/Harness.ExecLauncher/` | Native command and PTY supervision/confinement. |
 | `src/Harness.BashParser/` | Native tree-sitter-bash shim for shell deny rules (built by `scripts/build-bash-parser`). |
 | `src/Harness.CloakAdapter/` | SDK messaging and voice bridge with pinned dependencies. |
@@ -88,6 +90,8 @@ node scripts/test-fetch-pinned-archive.mjs
 node scripts/test-upload-proxy.mjs
 node scripts/test-web-compression.mjs
 node scripts/test-web-proxy-key.mjs
+node scripts/test-companion-proxy.mjs
+node scripts/generate-companion-protocol.mjs --check
 (cd web && npm ci && npm test && npm run build)
 (cd src/Harness.CloakAdapter && npm ci && npm test)
 HARNESS_PROXY_KEY=$(openssl rand -hex 32) docker compose config --quiet
@@ -108,6 +112,10 @@ proxied `/api` request reaches the upstream with exactly that key whatever copie
 and NGINX does not start without the rendered file. The upload and compression checks render a
 fixture key with the same script. Compose validation needs `HARNESS_PROXY_KEY` set, because the
 stack refuses to start without it.
+
+`scripts/test-companion-proxy.mjs` needs a local Docker engine and OpenSSL. It runs the checked-in companion proxy configuration, key script and certificate watcher in the pinned `nginx:1.31.8-alpine` image, read-only and unprivileged like the Deployment, and the web configuration's TLS listener beside it. It verifies rejected handshakes before a certificate exists, optional client verification, replaced identity headers, a real WebSocket exchanging frames across `nginx -s reload`, a certificate renewal and a bad bundle, and the cross-certificate in the served chain. Missing Docker is a failed prerequisite.
+
+The server's companion stages build with `docker build --target companion-payloads -f src/Harness.Server/Dockerfile .`.
 
 `scripts/test-web-compression.mjs` uses the same isolated NGINX fixture to verify the web proxy's
 compression contract: build-time precompressed hashed assets (`gzip_static`), gzip for proxied API

@@ -14,6 +14,12 @@
 | --- | --- | --- |
 | `ConnectionStrings:Postgres` | fixed to the Compose PostgreSQL service | PostgreSQL connection string |
 | `ApiAccess:ProxyKey` | `HARNESS_PROXY_KEY` (required; also given to the web container) | web proxy key: every API request except the health probes must carry it as `X-Harness-Proxy-Key`; required, 32–512 characters of `A-Z a-z 0-9 + / = _ -` ([Trust boundaries](architecture.md#trust-boundaries)) |
+| `ApiAccess:AllowedHosts` | `HARNESS_ALLOWED_HOSTS` (optional) | further hostnames the owner API accepts in `Host`, as a comma-, semicolon- or space-separated list or a configuration array. Loopback names and the managed HTTPS hostname are always accepted; add the address or name you use when binding Compose to a LAN address ([Trust boundaries](architecture.md#trust-boundaries)) |
+| `ApiAccess:CompanionProxyKey` | direct backend key only | companion proxy key: the only key that admits `/api/companion/*`, sent as `X-Harness-Companion-Proxy-Key`, same alphabet as the web proxy key, and it must differ from it. Without it those routes refuse everything, which is every deployment without a companion proxy ([Native companion](companion.md#the-companion-proxy)) |
+| `HttpsAutomation:CompanionExternalAddress` | direct backend key only | the address the companion hostname's DNS record must point to, reported by `GET /api/https` |
+| `HttpsAutomation:PublicDeviceCaCertificatePath` | direct backend key only | projected public device-CA certificate, default `/var/run/harness-device-ca/ca.crt`; read once, to create the trust bundle |
+| `HttpsAutomation:ManageIngress` | direct backend key only | default `true`: Harness manages the `harness` Ingress and the managed hostname in `Host` satisfies the HTTPS rule. `false` after [moving browser HTTPS off the Ingress](../deploy/kubernetes/README.md#moving-browser-https-off-the-ingress): only NGINX's `$scheme` does |
+| `Companion:PayloadRoot` | direct backend key only | where companion payloads are baked, default `/opt/harness/companion` |
 | `TrustedLan:IdentityKey` | `HARNESS_TRUSTED_LAN_IDENTITY_KEY` | stable trusted-LAN identity key |
 | `TrustedLan:DisplayName` | `HARNESS_TRUSTED_LAN_DISPLAY_NAME` | current display name for that identity |
 | `RunWorker:MaxConcurrency` | `HARNESS_RUN_WORKER_MAX_CONCURRENCY` | concurrent conversation-run workers, integer 1–64 (default 4); the database still enforces one active run per conversation |
