@@ -23,9 +23,14 @@ RUN apk update \
 COPY deploy/nginx.conf /etc/nginx/conf.d/default.conf
 COPY deploy/nginx-security-headers.conf /etc/nginx/snippets/harness-security-headers.conf
 COPY --chmod=0755 deploy/nginx-proxy-key.sh /docker-entrypoint.d/15-harness-proxy-key.sh
+COPY --chmod=0755 deploy/nginx-tls-watcher.sh /docker-entrypoint.d/16-harness-tls-watcher.sh
+# harness-companion-proxy runs this same image with its own main configuration.
+COPY deploy/nginx-companion.conf /etc/nginx/companion/default.conf
 COPY --from=build /web/dist /usr/share/nginx/html
 COPY --from=build /usr/share/harness/package-audit /usr/share/harness/package-audit/stages/web-build
 RUN sed -i '/^user /d' /etc/nginx/nginx.conf \
+    && sed 's#/etc/nginx/conf.d/\*.conf#/etc/nginx/companion/*.conf#' /etc/nginx/nginx.conf > /etc/nginx/nginx-companion.conf \
+    && grep -q '/etc/nginx/companion/\*.conf' /etc/nginx/nginx-companion.conf \
     && chown -R nginx:nginx /var/cache/nginx /run
 USER nginx
-EXPOSE 80
+EXPOSE 80 8443

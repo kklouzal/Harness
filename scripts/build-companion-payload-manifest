@@ -1,0 +1,70 @@
+#!/bin/sh
+# Lays out one companion release under /opt/harness/companion/<version>/ with its manifest
+# (docs/companion.md#payloads). The version is the semantic version plus a hash of the source tree
+# including the lockfile, so a Harness release that does not touch the companion carries the same
+# version and no computer updates because of it.
+#
+# Usage: build-companion-payload-manifest SOURCE_DIR LINUX_BINARY WINDOWS_BINARY OUTPUT_ROOT
+set -eu
+source_dir=$1
+linux_binary=$2
+windows_binary=$3
+output_root=$4
+
+semver=$(sed -n '/^\[workspace.package\]/,/^\[/{s/^version = "\(.*\)"$/\1/p}' "$source_dir/Cargo.toml")
+[ -n "$semver" ] || { echo "$0: no workspace version in $source_dir/Cargo.toml" >&2; exit 1; }
+# The path and content of every source file, in a fixed order; target directories are not source.
+source_hash=$(cd "$source_dir" \
+  && find Cargo.toml Cargo.lock rust-toolchain.toml crates protocol -type f | LC_ALL=C sort \
+  | xargs sha256sum | sha256sum | cut -c1-12)
+version="$semver+$source_hash"
+directory="$output_root/$version"
+protocol_min=$(sed -n 's/^  "minimum_revision": \([0-9]*\),$/\1/p' "$source_dir/protocol/protocol.json")
+protocol_max=$(sed -n 's/^  "revision": \([0-9]*\),$/\1/p' "$source_dir/protocol/protocol.json")
+# Changes only if the launcher must be replaced with the slot (section 18.1).
+launcher_contract=1
+[ -n "$protocol_min" ] && [ -n "$protocol_max" ] \
+  || { echo "$0: could not read the protocol range" >&2; exit 1; }
+
+mkdir -p "$directory"
+linux_file="harness-companion-linux-x86_64"
+windows_file="harness-companion-windows-x86_64.exe"
+install -m 0644 "$linux_binary" "$directory/$linux_file"
+install -m 0644 "$windows_binary" "$directory/$windows_file"
+digest() { sha256sum "$directory/$1" | cut -d' ' -f1; }
+size() { wc -c < "$directory/$1" | tr -d ' '; }
+cat > "$directory/manifest.json" <<JSON
+{
+  "schema": 1,
+  "version": "$version",
+  "protocol_min": $protocol_min,
+  "protocol_max": $protocol_max,
+  "launcher_contract": $launcher_contract,
+  "payloads": [
+    {
+      "platform": "linux",
+      "arch": "x86_64",
+      "file": "$linux_file",
+      "setup_file_name": "harness-companion-setup-$version-x86_64",
+      "format": "executable",
+      "sha256": "$(digest "$linux_file")",
+      "size": $(size "$linux_file"),
+      "os_minimum": "Ubuntu 26.04",
+      "desktop_backends": ["kde-plasma-x11", "kde-plasma-wayland"],
+      "browsers": ["chrome"]
+    },
+    {
+      "platform": "windows",
+      "arch": "x86_64",
+      "file": "$windows_file",
+      "setup_file_name": "HarnessCompanionSetup-$version-x64.exe",
+      "format": "executable",
+      "sha256": "$(digest "$windows_file")",
+      "size": $(size "$windows_file"),
+      "os_minimum": "Windows 11",
+      "desktop_backends": ["windows-interactive"],
+      "browsers": ["edge", "chrome"]
+    }
+  ]
+}
+JSON

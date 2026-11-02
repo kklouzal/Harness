@@ -245,6 +245,39 @@ RUN --mount=type=cache,id=harness-yt-dlp,target=/var/cache/harness-yt-dlp,sharin
     && test "$(/opt/yt-dlp/yt-dlp_linux --version)" = "${YT_DLP_VERSION}" \
     && rm -rf /var/lib/apt/lists/*
 
+# Native companion payloads (docs/companion.md#payloads), baked into the image so Harness serves its
+# own companions with no packaging host. The toolchain matches src/Harness.Companion/rust-toolchain.toml;
+# Windows is cross-compiled. The installed Rust is the base image's, so no separate download happens.
+FROM rust:1.97.1-slim-bookworm@sha256:2775a09d208ff0d7c1f50490c45b62db929e87ba1dcbc3f2132ac71a704bcdd3 AS companion-toolchain
+ARG COMPANION_RUST_VERSION=1.97.1
+ENV CARGO_HOME=/usr/local/cargo CARGO_NET_RETRY=5 RUSTUP_TOOLCHAIN=1.97.1
+RUN apt-get -o APT::Update::Error-Mode=any update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev gcc-mingw-w64-x86-64 pkg-config \
+    && rustup target add x86_64-pc-windows-gnu \
+    && test "$(rustc --version | cut -d' ' -f2)" = "${COMPANION_RUST_VERSION}" \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src/Harness.Companion
+COPY src/Harness.Companion/rust-toolchain.toml src/Harness.Companion/Cargo.toml src/Harness.Companion/Cargo.lock ./
+COPY src/Harness.Companion/crates ./crates
+COPY src/Harness.Companion/protocol ./protocol
+RUN grep -Fqx "channel = \"${COMPANION_RUST_VERSION}\"" rust-toolchain.toml
+
+FROM companion-toolchain AS companion-linux
+RUN --mount=type=cache,id=harness-companion-cargo,target=/usr/local/cargo/registry,sharing=locked \
+    cargo build --release --locked --target x86_64-unknown-linux-gnu -p harness-companion \
+    && install -D -m 0755 target/x86_64-unknown-linux-gnu/release/harness-companion /out/harness-companion
+
+FROM companion-toolchain AS companion-windows
+RUN --mount=type=cache,id=harness-companion-cargo,target=/usr/local/cargo/registry,sharing=locked \
+    cargo build --release --locked --target x86_64-pc-windows-gnu -p harness-companion \
+    && install -D -m 0755 target/x86_64-pc-windows-gnu/release/harness-companion.exe /out/harness-companion.exe
+
+FROM companion-toolchain AS companion-payloads
+COPY --from=companion-linux /out/harness-companion /tmp/harness-companion
+COPY --from=companion-windows /out/harness-companion.exe /tmp/harness-companion.exe
+COPY --chmod=0755 scripts/build-companion-payload-manifest /usr/local/bin/build-companion-payload-manifest
+RUN build-companion-payload-manifest /src/Harness.Companion /tmp/harness-companion /tmp/harness-companion.exe /opt/harness/companion
+
 FROM mcr.microsoft.com/dotnet/aspnet:10.0.14 AS exec-runtime
 COPY --chmod=0755 scripts/record-container-packages /usr/local/bin/harness-record-container-packages
 WORKDIR /app
@@ -391,6 +424,7 @@ COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
 COPY --from=cloak-adapter /cloak /app/CloakAdapter
 COPY --from=cloak-supervisor /usr/local/bin/harness-cloak-supervisor /usr/local/bin/harness-cloak-supervisor
 COPY --from=yt-dlp /opt/yt-dlp /opt/yt-dlp
+COPY --from=companion-payloads /opt/harness/companion /opt/harness/companion
 RUN ln -s /opt/yt-dlp/yt-dlp_linux /usr/local/bin/yt-dlp \
     && mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/claude /var/lib/harness/channels/cloak /var/lib/harness/web-search \
     && touch /var/lib/harness/web-search/.harness-volume \

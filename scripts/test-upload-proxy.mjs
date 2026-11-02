@@ -52,6 +52,7 @@ try {
     { env: { PATH: process.env.PATH, HARNESS_PROXY_KEY: 'k'.repeat(64) }, encoding: 'utf8' });
   assert.equal(rendered.status, 0, rendered.stderr);
   const configuration = source
+    .replace(/^\s*(listen 8443 ssl|http2 on|ssl_protocols [^;]+|include \/run\/harness-tls\/tls-active\.conf);$/gm, '')
     .replace('listen 80;', `listen 127.0.0.1:${port};`)
     .replace('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
     .replace('/run/harness-proxy-key.conf', proxyKeyConfiguration)

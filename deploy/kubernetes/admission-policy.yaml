@@ -1,0 +1,130 @@
+# Limits what the server's ServiceAccount can get signed (companion specification section 5.2).
+# Without this a compromised server could put any HTTPS name in a CSR and read the certificate from
+# the request status, holding the key itself, and every enrolled computer would trust it. The Role
+# grants create on these kinds because Kubernetes cannot scope create by name; this pins each to its
+# exact form. It applies to this ServiceAccount only; cert-manager's own requests are unaffected.
+#
+# What remains: a compromised server can still point a leaf at one attacker-chosen hostname, because
+# choosing the hostname is what PUT /api/https does. The key stays in a Secret it cannot read.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: harness-server-certificates
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - cert-manager.io
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - certificaterequests
+          - certificates
+          - issuers
+      - apiGroups:
+          - ""
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - configmaps
+  matchConditions:
+    - name: harness-server-only
+      expression: request.userInfo.username == 'system:serviceaccount:harness:harness-server'
+  variables:
+    - name: kind
+      expression: request.resource.resource
+    - name: name
+      expression: object.metadata.name
+    - name: noExtraNames
+      expression: >-
+        !has(object.spec.ipAddresses) && !has(object.spec.uris) && !has(object.spec.emailAddresses) && !has(object.spec.otherNames)
+        && !has(object.spec.subject) && !has(object.spec.literalSubject) && !has(object.spec.nameConstraints)
+    - name: localIssuerRef
+      expression: >-
+        has(object.spec.issuerRef) && object.spec.issuerRef.kind == 'Issuer' && object.spec.issuerRef.group == 'cert-manager.io'
+    - name: caUsages
+      expression: >-
+        has(object.spec.usages) && object.spec.usages.size() == 3
+        && object.spec.usages.all(u, u in ['cert sign', 'crl sign', 'digital signature'])
+    - name: leafUsages
+      expression: >-
+        has(object.spec.usages) && object.spec.usages.size() == 2
+        && object.spec.usages.all(u, u in ['server auth', 'digital signature'])
+    - name: leafIssuer
+      expression: >-
+        variables.localIssuerRef && object.spec.issuerRef.name.matches('^harness-local-ca(-g[2-9])?$')
+  validations:
+    - expression: >-
+        variables.kind != 'certificaterequests' || (
+        variables.localIssuerRef && object.spec.issuerRef.name.matches('^harness-device-issuer(-g[2-9])?$')
+        && (!has(object.spec.isCA) || object.spec.isCA == false)
+        && has(object.spec.usages) && object.spec.usages.size() == 2
+        && object.spec.usages.all(u, u in ['digital signature', 'client auth'])
+        && has(object.spec.duration) && duration(object.spec.duration) <= duration('2160h'))
+      message: A CertificateRequest from this account must be a device client certificate from a device issuer, at most 2160h.
+    - expression: >-
+        variables.kind != 'certificates'
+        || variables.name in ['harness-local-ca', 'harness-device-ca', 'harness-tls', 'harness-companion-tls']
+      message: This account may manage only generation 1's fixed Certificates and the two leaves.
+    - expression: >-
+        variables.kind != 'certificates' || variables.name != 'harness-local-ca' || (
+        object.spec.isCA == true && object.spec.commonName == 'Harness Local CA' && object.spec.secretName == 'harness-local-ca'
+        && duration(object.spec.duration) == duration('175200h') && object.spec.privateKey.rotationPolicy == 'Never'
+        && variables.caUsages && variables.noExtraNames && !has(object.spec.dnsNames)
+        && variables.localIssuerRef && object.spec.issuerRef.name == 'harness-selfsigned-bootstrap')
+      message: harness-local-ca must keep its exact generation-1 profile.
+    - expression: >-
+        variables.kind != 'certificates' || variables.name != 'harness-device-ca' || (
+        object.spec.isCA == true && object.spec.commonName == 'Harness Device CA' && object.spec.secretName == 'harness-device-ca'
+        && duration(object.spec.duration) == duration('8760h') && duration(object.spec.renewBefore) == duration('2160h')
+        && object.spec.privateKey.rotationPolicy == 'Never' && variables.caUsages && variables.noExtraNames && !has(object.spec.dnsNames)
+        && variables.localIssuerRef && object.spec.issuerRef.name == 'harness-local-ca')
+      message: harness-device-ca must keep its exact generation-1 profile.
+    - expression: >-
+        variables.kind != 'certificates' || !(variables.name in ['harness-tls', 'harness-companion-tls']) || (
+        (!has(object.spec.isCA) || object.spec.isCA == false) && !has(object.spec.commonName)
+        && object.spec.secretName == variables.name
+        && duration(object.spec.duration) == duration('19800h') && duration(object.spec.renewBefore) == duration('2280h')
+        && object.spec.privateKey.rotationPolicy == 'Always'
+        && variables.leafUsages && variables.noExtraNames && variables.leafIssuer
+        && has(object.spec.dnsNames)
+        && object.spec.dnsNames.size() >= 1
+        && object.spec.dnsNames.size() <= (variables.name == 'harness-companion-tls' ? 2 : 1))
+      message: A leaf must keep its exact profile, with DNS names only (one, or two on the companion leaf during a hostname change), from a generation of harness-local-ca.
+    - expression: >-
+        variables.kind != 'issuers' || (
+        (variables.name == 'harness-selfsigned-bootstrap' && has(object.spec.selfSigned) && !has(object.spec.ca))
+        || (variables.name == 'harness-local-ca' && has(object.spec.ca) && object.spec.ca.secretName == 'harness-local-ca' && !has(object.spec.selfSigned))
+        || (variables.name == 'harness-device-issuer' && has(object.spec.ca) && object.spec.ca.secretName == 'harness-device-ca' && !has(object.spec.selfSigned)))
+        && !has(object.spec.acme) && !has(object.spec.vault) && !has(object.spec.venafi)
+      message: This account may manage only the fixed Issuers, each with its fixed Secret or self-signed spec.
+    - expression: variables.kind != 'configmaps' || variables.name == 'harness-trust-bundle'
+      message: The only ConfigMap this account may write is harness-trust-bundle.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: harness-server-certificates
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+spec:
+  policyName: harness-server-certificates
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: harness

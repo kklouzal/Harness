@@ -130,6 +130,12 @@ spec:
               value: nginx
             - name: HttpsAutomation__ExternalAddress
               value: 172.16.8.17
+            - name: HttpsAutomation__CompanionExternalAddress
+              value: 172.16.8.19
+            # Owner routes refuse any other Host (docs/architecture.md#trust-boundaries). The plain-HTTP
+            # address stays allowed, so it always remains a way in to repair a wrong hostname.
+            - name: ApiAccess__AllowedHosts
+              value: 172.16.8.18
             # Web proxy key (docs/architecture.md#trust-boundaries): every API request except
             # the probes must carry it. Only this container and the web container receive it.
             - name: ApiAccess__ProxyKey
@@ -137,6 +143,14 @@ spec:
                 secretKeyRef:
                   name: harness-proxy-key
                   key: proxy-key
+            # Companion proxy key: admits only /api/companion/*, which the owner key cannot reach.
+            # Optional so a release predating the Secret still starts, with those routes refused.
+            - name: ApiAccess__CompanionProxyKey
+              valueFrom:
+                secretKeyRef:
+                  name: harness-companion-proxy-key
+                  key: proxy-key
+                  optional: true
             - name: TrustedLan__IdentityKey
               valueFrom:
                 secretKeyRef:
@@ -355,6 +369,9 @@ spec:
             - name: harness-public-ca
               mountPath: /var/run/harness-ca
               readOnly: true
+            - name: harness-public-device-ca
+              mountPath: /var/run/harness-device-ca
+              readOnly: true
         - name: exec-runtime
           image: harness-exec-runtime:65bcd87dc6dc
           imagePullPolicy: IfNotPresent
@@ -501,6 +518,15 @@ spec:
         - name: harness-public-ca
           secret:
             secretName: harness-local-ca
+            optional: true
+            items:
+              - key: tls.crt
+                path: ca.crt
+        # Only the public certificate. The server copies it and the root into harness-trust-bundle
+        # as generation 1, and reads every root and device CA from that bundle from then on.
+        - name: harness-public-device-ca
+          secret:
+            secretName: harness-device-ca
             optional: true
             items:
               - key: tls.crt

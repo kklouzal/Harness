@@ -6107,7 +6107,7 @@ internal sealed class DatabaseInitializer(
             await visibility.ExecuteNonQueryAsync(cancellationToken);
         await PersistentGoalStore.MigrateAsync(connection, transaction, cancellationToken);
         await DenyRuleStore.MigrateAsync(connection, transaction, cancellationToken);
-        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CommandTemplateStore.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql })
+        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, RuntimeStatusFrames.SchemaSql, ProjectInstructions.SchemaSql, SkillLearningStore.SchemaSql, GoalGuidanceStore.SchemaSql, MemoryWikiEnhancements.SchemaSql, CommandTemplateStore.SchemaSql, CodingSchema.SchemaSql, UpstreamStore.SchemaSql, CodingSchema.UpstreamForeignKeysSql, SideQuestionService.SchemaSql, LanguagePackStore.SchemaSql, McpSchema.SchemaSql, ChannelVoiceCoalescing.SchemaSql, ProjectDiagnosticsStore.SchemaSql, CompactedHistoryPayload.SchemaSql, ChannelVoiceActivityLog.SchemaSql, ChannelKnownNames.SchemaSql, CompanionSchema.SchemaSql })
         {
             await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);
             await skillSchema.ExecuteNonQueryAsync(cancellationToken);

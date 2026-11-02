@@ -42,14 +42,14 @@ public sealed class HttpsAutomationTests
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
         using var api = new PausedKubernetesApi();
-        using var automation = Automation(tokenPath, api);
+        var automation = Automation(tokenPath, api);
         try
         {
-            var first = automation.ConfigureAsync("first.example.test", TestContext.Current.CancellationToken);
+            var first = automation.ConfigureAsync("first.example.test", CompanionHostnameUpdate.Unchanged, TestContext.Current.CancellationToken);
             await api.CertificateWritten.Task.WaitAsync(TestContext.Current.CancellationToken);
             var second = disable
                 ? automation.DisableAsync(TestContext.Current.CancellationToken)
-                : automation.ConfigureAsync("second.example.test", TestContext.Current.CancellationToken);
+                : automation.ConfigureAsync("second.example.test", CompanionHostnameUpdate.Unchanged, TestContext.Current.CancellationToken);
             try
             {
                 var status = await automation.GetStatusAsync(TestContext.Current.CancellationToken);
@@ -80,10 +80,10 @@ public sealed class HttpsAutomationTests
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
         using var api = new PausedKubernetesApi();
-        using var automation = Automation(tokenPath, api);
+        var automation = Automation(tokenPath, api);
         try
         {
-            var first = automation.ConfigureAsync("first.example.test", TestContext.Current.CancellationToken);
+            var first = automation.ConfigureAsync("first.example.test", CompanionHostnameUpdate.Unchanged, TestContext.Current.CancellationToken);
             await api.CertificateWritten.Task.WaitAsync(TestContext.Current.CancellationToken);
             using var cancellation = new CancellationTokenSource();
             var cancelled = automation.DisableAsync(cancellation.Token);
@@ -126,7 +126,7 @@ public sealed class HttpsAutomationTests
     [Fact]
     public void KubernetesResourcesUseStableNamesDurationsAndTrustChain()
     {
-        using var automation = Automation();
+        var automation = Automation();
         using var bootstrap = Json(automation.BootstrapIssuer());
         Assert.Equal(JsonValueKind.Object,
             bootstrap.RootElement.GetProperty("spec").GetProperty("selfSigned").ValueKind);
@@ -291,18 +291,18 @@ public sealed class HttpsAutomationTests
     public async Task KubernetesApiDocumentsRejectDeclaredAndStreamingOverflow()
     {
         using var declared = new ByteArrayContent(
-            new byte[KubernetesHttpsAutomation.MaxApiResponseBytes + 1]);
+            new byte[KubernetesApiClient.MaxApiResponseBytes + 1]);
         var declaredFailure = await Assert.ThrowsAsync<InvalidDataException>(() =>
-            KubernetesHttpsAutomation.ReadApiDocumentAsync(
+            KubernetesApiClient.ReadApiDocumentAsync(
                 declared, TestContext.Current.CancellationToken));
         Assert.Contains("response exceeded", declaredFailure.Message,
             StringComparison.Ordinal);
 
         using var streaming = new StreamContent(new MemoryStream(
-            new byte[KubernetesHttpsAutomation.MaxApiResponseBytes + 1]));
+            new byte[KubernetesApiClient.MaxApiResponseBytes + 1]));
         streaming.Headers.ContentLength = null;
         var streamingFailure = await Assert.ThrowsAsync<InvalidDataException>(() =>
-            KubernetesHttpsAutomation.ReadApiDocumentAsync(
+            KubernetesApiClient.ReadApiDocumentAsync(
                 streaming, TestContext.Current.CancellationToken));
         Assert.Contains("response exceeded", streamingFailure.Message,
             StringComparison.Ordinal);
@@ -353,7 +353,7 @@ public sealed class HttpsAutomationTests
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
         using var handler = new MetadataKubernetesApi(certificate, ingress);
-        using var automation = Automation(tokenPath, handler);
+        var automation = Automation(tokenPath, handler);
         try
         {
             var failure = await Assert.ThrowsAsync<HttpsAutomationUnavailableException>(() =>
@@ -376,7 +376,7 @@ public sealed class HttpsAutomationTests
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
         using var handler = new MetadataKubernetesApi("[]", MatchingIngress);
-        using var automation = Automation(tokenPath, handler);
+        var automation = Automation(tokenPath, handler);
         try
         {
             await using var factory = new HttpsFactory(automation);
@@ -403,7 +403,7 @@ public sealed class HttpsAutomationTests
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
         using var handler = new MetadataKubernetesApi(body, "{}", readStatus: HttpStatusCode.Forbidden);
-        using var automation = Automation(tokenPath, handler);
+        var automation = Automation(tokenPath, handler);
         try
         {
             var failure = await Assert.ThrowsAsync<HttpsAutomationUnavailableException>(() =>
@@ -433,7 +433,7 @@ public sealed class HttpsAutomationTests
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
         using var handler = new MetadataKubernetesApi(certificate, MatchingIngress);
-        using var automation = Automation(tokenPath, handler);
+        var automation = Automation(tokenPath, handler);
         try
         {
             var status = await automation.GetStatusAsync(TestContext.Current.CancellationToken);
@@ -455,7 +455,7 @@ public sealed class HttpsAutomationTests
         var tokenPath = Path.GetTempFileName();
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
         using var handler = new MetadataKubernetesApi(GenerationCertificate(generation, observedGeneration), MatchingIngress);
-        using var automation = Automation(tokenPath, handler);
+        var automation = Automation(tokenPath, handler);
         try
         {
             var status = await automation.GetStatusAsync(TestContext.Current.CancellationToken);
@@ -472,7 +472,7 @@ public sealed class HttpsAutomationTests
         await File.WriteAllTextAsync(tokenPath, new string('t', 32));
         using var handler = new MetadataKubernetesApi(GenerationCertificate("1", "1"), MatchingIngress,
             advanceCertificateGeneration: true);
-        using var automation = Automation(tokenPath, handler);
+        var automation = Automation(tokenPath, handler);
         try
         {
             Assert.Equal("ready", (await automation.GetStatusAsync(TestContext.Current.CancellationToken)).State);
@@ -503,23 +503,33 @@ public sealed class HttpsAutomationTests
         + "\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\""
         + (observedGeneration is null ? "" : ",\"observedGeneration\":" + observedGeneration) + "}]}}";
 
-    private static KubernetesHttpsAutomation Automation() => new(
-        new HttpsAutomationSettings(
-            true,
-            new Uri("https://kubernetes.invalid/"),
-            "harness",
-            "/token",
-            "/ca.crt",
-            "/public-ca.crt",
-            "nginx",
-            "172.16.8.17"),
+    internal static KubernetesHttpsAutomation Automation() => Automation(new HttpsAutomationSettings(
+        true,
+        new Uri("https://kubernetes.invalid/"),
+        "harness",
+        "/token",
+        "/ca.crt",
+        "/public-ca.crt",
+        "nginx",
+        "172.16.8.17"));
+
+    internal static KubernetesHttpsAutomation Automation(HttpsAutomationSettings settings) => new(
+        settings, settings.CreateApiClient(), new MemoryHttpsAutomationState(), new CompanionTrustView(), TimeProvider.System,
         NullLogger<KubernetesHttpsAutomation>.Instance);
 
-    private static KubernetesHttpsAutomation Automation(string tokenPath, HttpMessageHandler handler) => new(
-        new HttpsAutomationSettings(true, new Uri("https://kubernetes.invalid/"), "harness",
-            tokenPath, "/ca.crt", "/public-ca.crt", "nginx", ""),
-        NullLogger<KubernetesHttpsAutomation>.Instance,
-        new HttpClient(handler, disposeHandler: false) { BaseAddress = new Uri("https://kubernetes.invalid/") });
+    private static KubernetesHttpsAutomation Automation(string tokenPath, HttpMessageHandler handler) =>
+        Automation(tokenPath, handler, new MemoryHttpsAutomationState());
+
+    internal static KubernetesHttpsAutomation Automation(string tokenPath, HttpMessageHandler handler, IHttpsAutomationState state, CompanionTrustView? trust = null, TimeProvider? time = null)
+    {
+        var settings = new HttpsAutomationSettings(true, new Uri("https://kubernetes.invalid/"), "harness",
+            tokenPath, "/ca.crt", "/public-ca.crt", "nginx", "", "172.16.8.19");
+        return new KubernetesHttpsAutomation(
+            settings,
+            settings.CreateApiClient(new HttpClient(handler, disposeHandler: false) { BaseAddress = new Uri("https://kubernetes.invalid/") }),
+            state, trust ?? new CompanionTrustView(), time ?? TimeProvider.System,
+            NullLogger<KubernetesHttpsAutomation>.Instance);
+    }
 
     private sealed class PausedKubernetesApi : HttpMessageHandler
     {
@@ -643,6 +653,7 @@ public sealed class HttpsAutomationTests
 
         public Task<HttpsAutomationStatus> ConfigureAsync(
             string hostname,
+            CompanionHostnameUpdate companion,
             CancellationToken cancellationToken = default)
         {
             ConfigureCalls++;
@@ -657,7 +668,7 @@ public sealed class HttpsAutomationTests
             return Task.FromResult(Status(null));
         }
 
-        public Task<byte[]?> GetCaCertificateAsync(CancellationToken cancellationToken = default) =>
+        public Task<byte[]?> GetCaCertificateAsync(int? generation = null, CancellationToken cancellationToken = default) =>
             Task.FromResult(CertificateBytes);
 
         private static HttpsAutomationStatus Status(string? hostname) => new(
@@ -678,4 +689,29 @@ public sealed class HttpsAutomationTests
     }
 
     private sealed record ErrorResponse(string Error);
+}
+
+// The persisted instance record, in memory, for tests that need no database.
+internal sealed class MemoryHttpsAutomationState : IHttpsAutomationState
+{
+    internal CompanionInstance Instance { get; set; } = new(
+        Guid.Parse("11111111-1111-4111-8111-111111111111"),
+        null, null, null, null, 1, "stable", null, null, null, null, null, null, null, null, null);
+
+    public Task<CompanionInstance> GetInstanceAsync(CancellationToken cancellationToken) => Task.FromResult(Instance);
+
+    public Task SetManagedHostnameAsync(string? hostname, CancellationToken cancellationToken)
+    {
+        Instance = Instance with { ManagedHostname = hostname };
+        return Task.CompletedTask;
+    }
+
+    public Task SetCompanionHostnameAsync(string? hostname, string? previous, DateTimeOffset? changedAt, CancellationToken cancellationToken)
+    {
+        Instance = Instance with { CompanionHostname = hostname, CompanionPreviousHostname = previous, CompanionHostnameChangedAt = changedAt };
+        return Task.CompletedTask;
+    }
+
+    public Task<int> CountDevicesBehindCompanionCertificateAsync(DateTimeOffset certificateNotAfter, CancellationToken cancellationToken) =>
+        Task.FromResult(0);
 }

@@ -1,0 +1,365 @@
+# The root rotator (docs/companion.md#root-rotator): a daily CronJob running a mode of the server
+# image with its own identity, none of the server's configuration, secrets or volumes, and network
+# access to the Kubernetes API only. The server's Role cannot create Pods, Jobs or tokens, so it
+# cannot become this. Out-of-schedule rotation after a suspected problem is an administrator's,
+# through a Job made from this CronJob with HARNESS_ROTATE_NOW=true (see the README).
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: harness-root-rotator
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: harness-root-rotator
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+rules:
+  # Only future roots' keys, never a current root's: the current root signs through cert-manager.
+  - apiGroups:
+      - ""
+    resources:
+      - secrets
+    resourceNames:
+      - harness-local-ca-g2
+      - harness-local-ca-g3
+      - harness-local-ca-g4
+      - harness-local-ca-g5
+      - harness-local-ca-g6
+      - harness-local-ca-g7
+      - harness-local-ca-g8
+      - harness-local-ca-g9
+    verbs:
+      - get
+  # Kubernetes cannot scope create by name; the policy below pins every object to its exact form.
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - certificates
+      - issuers
+      - certificaterequests
+    verbs:
+      - create
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - certificates
+    resourceNames:
+      - harness-local-ca
+      - harness-device-ca
+      - harness-local-ca-g2
+      - harness-local-ca-g3
+      - harness-local-ca-g4
+      - harness-local-ca-g5
+      - harness-local-ca-g6
+      - harness-local-ca-g7
+      - harness-local-ca-g8
+      - harness-local-ca-g9
+      - harness-device-ca-g2
+      - harness-device-ca-g3
+      - harness-device-ca-g4
+      - harness-device-ca-g5
+      - harness-device-ca-g6
+      - harness-device-ca-g7
+      - harness-device-ca-g8
+      - harness-device-ca-g9
+    verbs:
+      - get
+      - delete
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - issuers
+    resourceNames:
+      - harness-local-ca
+      - harness-device-issuer
+      - harness-local-ca-g2
+      - harness-local-ca-g3
+      - harness-local-ca-g4
+      - harness-local-ca-g5
+      - harness-local-ca-g6
+      - harness-local-ca-g7
+      - harness-local-ca-g8
+      - harness-local-ca-g9
+      - harness-device-issuer-g2
+      - harness-device-issuer-g3
+      - harness-device-issuer-g4
+      - harness-device-issuer-g5
+      - harness-device-issuer-g6
+      - harness-device-issuer-g7
+      - harness-device-issuer-g8
+      - harness-device-issuer-g9
+    verbs:
+      - get
+      - delete
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - certificaterequests
+    resourceNames:
+      - harness-cross-g2
+      - harness-cross-g3
+      - harness-cross-g4
+      - harness-cross-g5
+      - harness-cross-g6
+      - harness-cross-g7
+      - harness-cross-g8
+      - harness-cross-g9
+      - harness-retire-g1
+      - harness-retire-g2
+      - harness-retire-g3
+      - harness-retire-g4
+      - harness-retire-g5
+      - harness-retire-g6
+      - harness-retire-g7
+      - harness-retire-g8
+    verbs:
+      - get
+      - delete
+  # The public half of a new device CA, from cert-manager's own first request for it.
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - certificaterequests
+    resourceNames:
+      - harness-device-ca-g2-1
+      - harness-device-ca-g3-1
+      - harness-device-ca-g4-1
+      - harness-device-ca-g5-1
+      - harness-device-ca-g6-1
+      - harness-device-ca-g7-1
+      - harness-device-ca-g8-1
+      - harness-device-ca-g9-1
+    verbs:
+      - get
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - harness-trust-bundle
+    verbs:
+      - get
+      - patch
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: harness-root-rotator
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+subjects:
+  - kind: ServiceAccount
+    name: harness-root-rotator
+    namespace: harness
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: harness-root-rotator
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: harness-root-rotator
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - cert-manager.io
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - certificaterequests
+          - certificates
+          - issuers
+      - apiGroups:
+          - ""
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - configmaps
+  matchConditions:
+    - name: harness-root-rotator-only
+      expression: request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'
+  variables:
+    - name: kind
+      expression: request.resource.resource
+    - name: name
+      expression: object.metadata.name
+    - name: generation
+      expression: "variables.name.matches('^harness-[a-z-]+-g[1-9]$') ? int(variables.name.substring(variables.name.size() - 1)) : 0"
+    - name: localIssuerRef
+      expression: >-
+        has(object.spec.issuerRef) && object.spec.issuerRef.kind == 'Issuer' && object.spec.issuerRef.group == 'cert-manager.io'
+    - name: caProfile
+      expression: >-
+        has(object.spec.isCA) && object.spec.isCA == true && object.spec.secretName == variables.name
+        && object.spec.privateKey.rotationPolicy == 'Never'
+        && object.spec.usages.size() == 3 && object.spec.usages.all(u, u in ['cert sign', 'crl sign', 'digital signature'])
+        && !has(object.spec.dnsNames) && !has(object.spec.ipAddresses) && !has(object.spec.uris)
+        && !has(object.spec.emailAddresses) && !has(object.spec.otherNames) && !has(object.spec.subject) && !has(object.spec.literalSubject)
+  validations:
+    - expression: >-
+        variables.kind != 'certificates' || (
+        variables.name.matches('^harness-local-ca-g[2-9]$') && variables.caProfile
+        && object.spec.commonName == 'Harness Local CA G' + string(variables.generation)
+        && duration(object.spec.duration) <= duration('175200h')
+        && variables.localIssuerRef && object.spec.issuerRef.name == 'harness-selfsigned-bootstrap')
+        || (
+        variables.name.matches('^harness-device-ca-g[2-9]$') && variables.caProfile
+        && object.spec.commonName == 'Harness Device CA G' + string(variables.generation)
+        && duration(object.spec.duration) == duration('8760h') && duration(object.spec.renewBefore) == duration('2160h')
+        && variables.localIssuerRef && object.spec.issuerRef.name == 'harness-local-ca-g' + string(variables.generation))
+      message: This account may create only a future generation's root and device CA, each in its exact form.
+    - expression: >-
+        variables.kind != 'issuers' || (
+        (variables.name.matches('^harness-local-ca-g[2-9]$') && has(object.spec.ca) && object.spec.ca.secretName == variables.name)
+        || (variables.name.matches('^harness-device-issuer-g[2-9]$') && has(object.spec.ca)
+        && object.spec.ca.secretName == 'harness-device-ca-g' + string(variables.generation)))
+        && !has(object.spec.selfSigned) && !has(object.spec.acme) && !has(object.spec.vault) && !has(object.spec.venafi)
+      message: This account may create only a future generation's Issuers, each with its fixed Secret.
+    - expression: >-
+        variables.kind != 'certificaterequests' || (
+        variables.name.matches('^harness-cross-g[2-9]$') && variables.localIssuerRef
+        && object.spec.isCA == true
+        && object.spec.issuerRef.name == (variables.generation == 2 ? 'harness-local-ca' : 'harness-local-ca-g' + string(variables.generation - 1))
+        && object.spec.usages.size() == 3 && object.spec.usages.all(u, u in ['cert sign', 'crl sign', 'digital signature'])
+        && duration(object.spec.duration) <= duration('175200h'))
+        || (
+        variables.name.matches('^harness-retire-g[1-8]$') && variables.localIssuerRef
+        && (!has(object.spec.isCA) || object.spec.isCA == false)
+        && object.spec.issuerRef.name.matches('^harness-local-ca-g[2-9]$')
+        && object.spec.usages.size() == 1 && object.spec.usages[0] == 'digital signature'
+        && duration(object.spec.duration) <= duration('8760h'))
+      message: This account may request only a generation's cross-certificate and a signed retirement, each in its exact form.
+    - expression: >-
+        variables.kind != 'configmaps' || (request.operation == 'UPDATE' && variables.name == 'harness-trust-bundle')
+      message: The only ConfigMap this account may change is the existing harness-trust-bundle.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: harness-root-rotator
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+spec:
+  policyName: harness-root-rotator
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: harness
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: harness-root-rotator
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+spec:
+  schedule: "23 4 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: harness
+            app.kubernetes.io/component: root-rotator
+            app.kubernetes.io/part-of: harness
+        spec:
+          restartPolicy: Never
+          serviceAccountName: harness-root-rotator
+          # The token exists only in this short-lived Pod. Agent commands never see it.
+          automountServiceAccountToken: true
+          enableServiceLinks: false
+          containers:
+            - name: rotator
+              image: harness-server:65bcd87dc6dc
+              imagePullPolicy: IfNotPresent
+              args:
+                - --harness-root-rotator
+              env:
+                - name: HARNESS_ROTATOR_API_BASE_URL
+                  value: https://172.16.0.10:6443/
+                - name: DOTNET_EnableDiagnostics
+                  value: "0"
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 64Mi
+                limits:
+                  cpu: 250m
+                  memory: 192Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop:
+                    - ALL
+                readOnlyRootFilesystem: true
+                runAsGroup: 1654
+                runAsNonRoot: true
+                runAsUser: 1654
+                seccompProfile:
+                  type: RuntimeDefault
+---
+# Network access limited to the Kubernetes API, and nothing reaches this Pod.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: harness-root-rotator
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: root-rotator
+    app.kubernetes.io/part-of: harness
+spec:
+  description: The root rotator may reach the Kubernetes API and nothing else, and nothing may reach it.
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: harness
+      app.kubernetes.io/component: root-rotator
+  ingress:
+    - {}
+  egress:
+    - toEntities:
+        - kube-apiserver
+    - toCIDR:
+        - 172.16.0.10/32
+      toPorts:
+        - ports:
+            - port: "6443"
+              protocol: TCP

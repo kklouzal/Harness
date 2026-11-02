@@ -45,6 +45,9 @@ spec:
             - name: http
               containerPort: 80
               protocol: TCP
+            - name: https
+              containerPort: 8443
+              protocol: TCP
           readinessProbe:
             httpGet:
               path: /api/health/ready
@@ -88,6 +91,12 @@ spec:
               mountPath: /var/cache/nginx
             - name: nginx-run
               mountPath: /run
+            - name: browser-tls
+              mountPath: /var/run/harness-tls-source
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /var/run/harness-trust-bundle
+              readOnly: true
       securityContext:
         fsGroup: 101
         fsGroupChangePolicy: OnRootMismatch
@@ -95,11 +104,23 @@ spec:
         - name: nginx-cache
           emptyDir:
             sizeLimit: 32Mi
-        # Holds the rendered proxy-key directive: memory-backed so the key is never on node disk.
+        # Holds the rendered proxy-key directive and TLS files: memory-backed, never on node disk.
         - name: nginx-run
           emptyDir:
             medium: Memory
             sizeLimit: 1Mi
+        # Optional: the TLS listener rejects handshakes until a hostname is saved. The bundle adds
+        # any cross-certificate to the chain during a root transition; the kubelet refreshes both
+        # and deploy/nginx-tls-watcher.sh reloads NGINX.
+        - name: browser-tls
+          secret:
+            secretName: harness-tls
+            optional: true
+            defaultMode: 288
+        - name: trust-bundle
+          configMap:
+            name: harness-trust-bundle
+            optional: true
 ---
 apiVersion: v1
 kind: Service
@@ -147,4 +168,8 @@ spec:
     - name: http
       port: 80
       targetPort: http
+      protocol: TCP
+    - name: https
+      port: 443
+      targetPort: https
       protocol: TCP

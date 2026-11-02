@@ -14,6 +14,7 @@ src/Harness.BrowserRuntime/node_modules
 **/.playwright-cli
 web/dist
 web/*.tsbuildinfo
+src/Harness.Companion/target
 *.zip
 *.tar
 *.tar.gz

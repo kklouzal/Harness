@@ -72,8 +72,7 @@ public sealed class DeploymentConfigurationTests
 
         var settings = HttpsAutomationSettings.FromConfiguration(
             new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
-        using var automation = new KubernetesHttpsAutomation(settings,
-            Microsoft.Extensions.Logging.Abstractions.NullLogger<KubernetesHttpsAutomation>.Instance);
+        var automation = HttpsAutomationTests.Automation(settings);
         using var ingress = JsonDocument.Parse(JsonSerializer.Serialize(automation.Ingress("harness.example.test")));
         var annotations = ingress.RootElement.GetProperty("metadata").GetProperty("annotations");
         Assert.Equal(AttachmentLimits.MaxMultipartBytes.ToString(System.Globalization.CultureInfo.InvariantCulture),

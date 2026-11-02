@@ -3,9 +3,13 @@ kind: Kustomization
 resources:
   - namespace.yaml
   - tls-automation-rbac.yaml
+  - admission-policy.yaml
+  - ingress-automation.yaml
+  - root-rotator.yaml
   - workspace-storage.yaml
   - storage-credentials.yaml
   - server.yaml
   - network-policy.yaml
   - web.yaml
+  - companion-proxy.yaml
   - storage-helper.yaml

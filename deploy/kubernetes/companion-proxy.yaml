@@ -1,0 +1,148 @@
+# NGINX terminating the companion's TLS on its own address (docs/companion.md#the-companion-proxy).
+# It holds the companion key and the companion leaf, never the owner key, and is not restarted by
+# web-only releases.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: harness-companion-proxy
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: companion-proxy
+    app.kubernetes.io/part-of: harness
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: harness
+      app.kubernetes.io/component: companion-proxy
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: harness
+        app.kubernetes.io/component: companion-proxy
+        app.kubernetes.io/part-of: harness
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      containers:
+        - name: proxy
+          image: harness-web:65bcd87dc6dc
+          imagePullPolicy: IfNotPresent
+          args:
+            - nginx
+            - -c
+            - /etc/nginx/nginx-companion.conf
+            - -g
+            - daemon off;
+          env:
+            - name: HARNESS_COMPANION_PROXY_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: harness-companion-proxy-key
+                  key: proxy-key
+            - name: HARNESS_PROXY_KEY_VARIABLE
+              value: HARNESS_COMPANION_PROXY_KEY
+            - name: HARNESS_PROXY_KEY_HEADER
+              value: X-Harness-Companion-Proxy-Key
+            - name: HARNESS_PROXY_KEY_OUTPUT
+              value: /run/harness-companion-key.conf
+            - name: HARNESS_NGINX_CONF
+              value: /etc/nginx/nginx-companion.conf
+            - name: HARNESS_TLS_CLIENT_AUTH
+              value: "1"
+          ports:
+            - name: https
+              containerPort: 8443
+              protocol: TCP
+            - name: health
+              containerPort: 8081
+              protocol: TCP
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 10
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 15
+            periodSeconds: 20
+            timeoutSeconds: 3
+            failureThreshold: 3
+          resources:
+            requests:
+              cpu: 25m
+              memory: 32Mi
+            limits:
+              cpu: 500m
+              memory: 128Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+            readOnlyRootFilesystem: true
+            runAsGroup: 101
+            runAsNonRoot: true
+            runAsUser: 101
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: nginx-cache
+              mountPath: /var/cache/nginx
+            - name: nginx-run
+              mountPath: /run
+            - name: companion-tls
+              mountPath: /var/run/harness-tls-source
+              readOnly: true
+            - name: trust-bundle
+              mountPath: /var/run/harness-trust-bundle
+              readOnly: true
+      securityContext:
+        fsGroup: 101
+        fsGroupChangePolicy: OnRootMismatch
+      volumes:
+        - name: nginx-cache
+          emptyDir:
+            sizeLimit: 32Mi
+        # Rendered key, leaf and client roots: memory-backed, never on node disk.
+        - name: nginx-run
+          emptyDir:
+            medium: Memory
+            sizeLimit: 1Mi
+        # Optional: neither exists until a hostname is saved, and the kubelet refreshes both.
+        - name: companion-tls
+          secret:
+            secretName: harness-companion-tls
+            optional: true
+            defaultMode: 288
+        - name: trust-bundle
+          configMap:
+            name: harness-trust-bundle
+            optional: true
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: harness-companion-proxy
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: companion-proxy
+    app.kubernetes.io/part-of: harness
+  annotations:
+    io.cilium/lb-ipam-ips: 172.16.8.19
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Local
+  selector:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: companion-proxy
+  ports:
+    - name: https
+      port: 443
+      targetPort: https
+      protocol: TCP

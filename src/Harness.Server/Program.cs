@@ -12,6 +12,13 @@ if (args.Length > 0 && args[0] == ExecRuntimeHost.InvocationArgument)
     await ExecRuntimeHost.RunAsync(args);
     return;
 }
+// The root rotator's CronJob (docs/companion.md#root-rotator): holds none of the server's
+// configuration, so this returns before the web host reads any of it.
+if (args.Length > 0 && args[0] == RootRotatorHost.InvocationArgument)
+{
+    Environment.ExitCode = await RootRotatorHost.RunAsync();
+    return;
+}
 
 var builder = WebApplication.CreateBuilder(args);
 builder.Services.ConfigureHttpJsonOptions(options =>
@@ -226,9 +233,33 @@ builder.Services.AddSingleton(sp => WebPushSettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => HttpsAutomationSettings.FromConfiguration(
     sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton(sp => sp.GetRequiredService<HttpsAutomationSettings>().CreateApiClient());
+builder.Services.AddSingleton<CompanionInstanceStore>();
+builder.Services.AddSingleton<IHttpsAutomationState>(sp => sp.GetRequiredService<CompanionInstanceStore>());
+builder.Services.AddSingleton<IManagedHostnameSource>(sp => sp.GetRequiredService<CompanionInstanceStore>());
+builder.Services.AddSingleton<CompanionTrustView>();
 builder.Services.AddSingleton<KubernetesHttpsAutomation>();
 builder.Services.AddSingleton<IHttpsAutomation>(sp =>
     sp.GetRequiredService<KubernetesHttpsAutomation>());
+// Native desktop companions (docs/companion.md): device registry, issuance through cert-manager,
+// the device router, and the trust lifecycle. The router is the interface node routing calls.
+builder.Services.AddSingleton<CompanionDeviceStore>();
+builder.Services.AddSingleton<CompanionPayloadStore>();
+builder.Services.AddSingleton<CompanionClientAuthenticator>();
+builder.Services.AddSingleton<ICompanionHttpsRule, CompanionHttpsRule>();
+builder.Services.AddSingleton<ICompanionCertificateSigner>(sp =>
+    new KubernetesCertificateSigner(sp.GetRequiredService<HttpsAutomationSettings>(), sp.GetRequiredService<KubernetesApiClient>()));
+builder.Services.AddSingleton<CompanionEnrollmentService>();
+builder.Services.AddSingleton<ICompanionRouterPersistence, CompanionRouterPersistence>();
+builder.Services.AddSingleton(sp => new CompanionDeviceRouter(
+    sp.GetRequiredService<ICompanionRouterPersistence>(),
+    sp.GetRequiredService<TimeProvider>(),
+    sp.GetRequiredService<ILogger<CompanionDeviceRouter>>()));
+builder.Services.AddSingleton<ICompanionDeviceRouter>(sp => sp.GetRequiredService<CompanionDeviceRouter>());
+builder.Services.AddSingleton<CompanionDeviceManagement>();
+builder.Services.AddSingleton(sp => new CompanionTrustBundleClient(
+    sp.GetRequiredService<HttpsAutomationSettings>().Namespace, sp.GetRequiredService<KubernetesApiClient>()));
+builder.Services.AddHostedService<CompanionLifecycleWorker>();
 builder.Services.AddSingleton(_ => new SseBaselineIdGenerator());
 builder.Services.AddSingleton<RunWorkerWakeSignal>();
 builder.Services.AddSingleton<RunExecutionSettlement>();
@@ -337,7 +368,15 @@ app.Use((context, next) =>
 // startup fails when the key is not configured.
 app.Use(ApiProxyKeyGate.FromConfiguration(app.Configuration,
     app.Services.GetRequiredService<ILogger<ApiProxyKeyGate>>()).InvokeAsync);
+// DNS-rebinding and cross-site refusal for every owner route (OwnerOriginGate.cs).
+app.Use(OwnerOriginGate.FromConfiguration(app.Configuration,
+    app.Services.GetRequiredService<IManagedHostnameSource>(),
+    app.Services.GetRequiredService<ILogger<OwnerOriginGate>>()).InvokeAsync);
 app.UseApiErrors();
+// WebSockets exist for one route only: a device's control connection.
+app.UseWhen(
+    context => string.Equals(context.Request.Path.Value, "/api/companion/connect", StringComparison.OrdinalIgnoreCase),
+    branch => branch.UseWebSockets());
 
 app.MapGet("/api/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current }));
 app.MapGet("/api/runtime", async (IExecRuntime execution, CancellationToken cancellationToken) =>
@@ -604,6 +643,8 @@ app.MapCodexAuthenticationDiagnostics();
 app.MapChannelManagement();
 app.MapUserNotifications();
 app.MapHttpsAutomation();
+app.MapCompanion();
+app.MapCompanionOwner();
 app.MapLanguagePacks();
 app.MapMcp();
 

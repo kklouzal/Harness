@@ -1,7 +1,4 @@
 using System.Globalization;
-using System.Net;
-using System.Net.Http.Headers;
-using System.Net.Security;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
@@ -16,7 +13,10 @@ internal sealed record HttpsAutomationSettings(
     string CaCertificatePath,
     string PublicCaCertificatePath,
     string IngressClassName,
-    string ExternalAddress)
+    string ExternalAddress,
+    string CompanionExternalAddress = "",
+    string PublicDeviceCaCertificatePath = "/var/run/harness-device-ca/ca.crt",
+    bool ManageIngress = true)
 {
     internal const int CertificateDurationDays = 825;
     internal const int CertificateRenewBeforeDays = 95;
@@ -27,6 +27,15 @@ internal sealed record HttpsAutomationSettings(
     internal const string CertificateName = "harness-tls";
     internal const string CertificateSecretName = "harness-tls";
     internal const string IngressName = "harness";
+    internal const string DeviceCaName = "harness-device-ca";
+    internal const string DeviceCaSecretName = "harness-device-ca";
+    internal const string DeviceIssuerName = "harness-device-issuer";
+    internal const string CompanionCertificateName = "harness-companion-tls";
+    internal const string CompanionCertificateSecretName = "harness-companion-tls";
+    internal const string DeviceCaDuration = "8760h";
+    internal const string DeviceCaRenewBefore = "2160h";
+    // How long a changed companion hostname keeps the old name on the leaf (section 8.2).
+    internal static readonly TimeSpan CompanionHostnameOverlap = TimeSpan.FromDays(30);
 
     internal static HttpsAutomationSettings FromConfiguration(IConfiguration configuration)
     {
@@ -65,6 +74,13 @@ internal sealed record HttpsAutomationSettings(
         var externalAddress = configuration["HttpsAutomation:ExternalAddress"] ?? string.Empty;
         if (externalAddress.Length > 253 || externalAddress.Any(char.IsControl))
             throw new InvalidOperationException("Configuration 'HttpsAutomation:ExternalAddress' is invalid.");
+        var companionExternalAddress = configuration["HttpsAutomation:CompanionExternalAddress"] ?? string.Empty;
+        if (companionExternalAddress.Length > 253 || companionExternalAddress.Any(char.IsControl))
+            throw new InvalidOperationException("Configuration 'HttpsAutomation:CompanionExternalAddress' is invalid.");
+        var publicDeviceCaCertificatePath = configuration["HttpsAutomation:PublicDeviceCaCertificatePath"]
+            ?? "/var/run/harness-device-ca/ca.crt";
+        if (!Path.IsPathFullyQualified(publicDeviceCaCertificatePath))
+            throw new InvalidOperationException("HTTPS automation credential paths must be absolute.");
 
         return new HttpsAutomationSettings(
             enabled,
@@ -74,8 +90,14 @@ internal sealed record HttpsAutomationSettings(
             caCertificatePath,
             publicCaCertificatePath,
             ingressClassName,
-            externalAddress);
+            externalAddress,
+            companionExternalAddress,
+            publicDeviceCaCertificatePath,
+            configuration.GetValue("HttpsAutomation:ManageIngress", true));
     }
+
+    internal KubernetesApiClient CreateApiClient(HttpClient? client = null) =>
+        new(ApiBaseUrl, TokenPath, CaCertificatePath, "harness-server", client);
 
     private static bool IsDnsLabel(string value) =>
         value.Length is >= 1 and <= 63
@@ -100,16 +122,55 @@ internal sealed record HttpsAutomationStatus(
     bool CaCertificateAvailable,
     DateTimeOffset? CaNotAfter,
     int CertificateDurationDays,
-    int CertificateRenewBeforeDays);
+    int CertificateRenewBeforeDays,
+    HttpsCompanionStatus? Companion = null,
+    HttpsTrustStatus? Trust = null);
+
+// The companion endpoint: its DNS name, the address that name's record must point to, and whether
+// the proxy has visibly loaded the current certificate.
+internal sealed record HttpsCompanionStatus(
+    string? Hostname,
+    string? PreviousHostname,
+    string? Url,
+    string State,
+    string? Message,
+    string? ExternalAddress,
+    DateTimeOffset? NotAfter,
+    bool DeviceCaReady,
+    DateTimeOffset? DeviceCaNotAfter,
+    bool ProxyCertificateStale);
+
+internal sealed record HttpsTrustStatus(
+    int Generation,
+    string Phase,
+    int? TransitionGeneration,
+    DateTimeOffset? TransitionStartedAt,
+    DateTimeOffset? TransitionCutoverAt,
+    string? Failure,
+    string? RotatorFailure,
+    DateTimeOffset? RotatorLastRunAt,
+    DateTimeOffset? RootNotAfter,
+    bool RootExpiryWarning,
+    IReadOnlyList<int> DownloadableGenerations);
+
+// PUT /api/https's companion field: omitted keeps it, so an older page saving only the browser
+// hostname cannot remove it; explicit null clears it.
+internal readonly record struct CompanionHostnameUpdate(bool Specified, string? Hostname)
+{
+    internal static CompanionHostnameUpdate Unchanged => default;
+    internal static CompanionHostnameUpdate Clear => new(true, null);
+    internal static CompanionHostnameUpdate Set(string hostname) => new(true, hostname);
+}
 
 internal interface IHttpsAutomation
 {
     Task<HttpsAutomationStatus> GetStatusAsync(CancellationToken cancellationToken = default);
     Task<HttpsAutomationStatus> ConfigureAsync(
         string hostname,
+        CompanionHostnameUpdate companion,
         CancellationToken cancellationToken = default);
     Task<HttpsAutomationStatus> DisableAsync(CancellationToken cancellationToken = default);
-    Task<byte[]?> GetCaCertificateAsync(CancellationToken cancellationToken = default);
+    Task<byte[]?> GetCaCertificateAsync(int? generation = null, CancellationToken cancellationToken = default);
 }
 
 internal sealed class HttpsAutomationUnavailableException(string message, Exception? innerException = null)
@@ -117,20 +178,17 @@ internal sealed class HttpsAutomationUnavailableException(string message, Except
 
 internal sealed class KubernetesHttpsAutomation(
     HttpsAutomationSettings settings,
-    ILogger<KubernetesHttpsAutomation> logger) : IHttpsAutomation, IDisposable
+    KubernetesApiClient api,
+    IHttpsAutomationState state,
+    CompanionTrustView trust,
+    TimeProvider time,
+    ILogger<KubernetesHttpsAutomation> logger) : IHttpsAutomation
 {
-    internal const int MaxApiResponseBytes = 4 * 1024 * 1024;
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
-    private readonly object _clientLock = new();
+    internal static readonly TimeSpan RootExpiryWarningWindow = TimeSpan.FromDays(730);
+    private static readonly TimeSpan ProxyReloadGrace = TimeSpan.FromMinutes(10);
     // This singleton owns the multi-resource configuration sequence in the
     // supported single-server deployment. Status reads remain independent.
     private readonly SemaphoreSlim _mutationGate = new(1, 1);
-    private HttpClient? _client;
-
-    internal KubernetesHttpsAutomation(
-        HttpsAutomationSettings settings,
-        ILogger<KubernetesHttpsAutomation> logger,
-        HttpClient client) : this(settings, logger) => _client = client;
 
     public async Task<HttpsAutomationStatus> GetStatusAsync(
         CancellationToken cancellationToken = default)
@@ -139,19 +197,23 @@ internal sealed class KubernetesHttpsAutomation(
 
         try
         {
-            using var certificate = await GetAsync(
+            var instance = await state.GetInstanceAsync(cancellationToken);
+            using var certificate = await api.GetAsync(
                 CertificatePath(HttpsAutomationSettings.CertificateName), cancellationToken);
-            using var rootCertificate = await GetAsync(
-                CertificatePath(HttpsAutomationSettings.CertificateAuthorityName), cancellationToken);
+            using var rootCertificate = await api.GetAsync(
+                CertificatePath(ActiveRootCertificateName(instance.TrustGeneration)), cancellationToken);
+            var companion = await ReadCompanionStatusAsync(instance, cancellationToken);
+            var trustStatus = ReadTrustStatus(instance, rootCertificate?.RootElement);
             if (certificate is null)
-                return DisabledStatus(supported: true, rootCertificate?.RootElement);
+                return DisabledStatus(supported: true, rootCertificate?.RootElement) with { Companion = companion, Trust = trustStatus };
 
-            using var ingress = await GetAsync(
-                IngressPath(HttpsAutomationSettings.IngressName), cancellationToken);
+            using var ingress = settings.ManageIngress
+                ? await api.GetAsync(IngressPath(HttpsAutomationSettings.IngressName), cancellationToken)
+                : null;
             return ReadStatus(
                 certificate.RootElement,
                 rootCertificate?.RootElement,
-                ingress?.RootElement);
+                ingress?.RootElement) with { Companion = companion, Trust = trustStatus };
         }
         catch (Exception exception) when (IsExpectedFailure(exception, cancellationToken))
         {
@@ -163,28 +225,48 @@ internal sealed class KubernetesHttpsAutomation(
 
     public async Task<HttpsAutomationStatus> ConfigureAsync(
         string hostname,
+        CompanionHostnameUpdate companion,
         CancellationToken cancellationToken = default)
     {
         EnsureEnabled();
         var normalizedHostname = NormalizeHostname(hostname);
+        var normalizedCompanion = companion.Hostname is null ? companion : CompanionHostnameUpdate.Set(NormalizeHostname(companion.Hostname));
+        if (normalizedCompanion.Hostname == normalizedHostname)
+            throw new ArgumentException("The companion hostname must differ from the browser hostname: only the proxy behind its address has a client-certificate listener.", nameof(companion));
         await _mutationGate.WaitAsync(cancellationToken);
         try
         {
-            await ApplyAsync(
-                IssuerPath(HttpsAutomationSettings.BootstrapIssuerName),
-                BootstrapIssuer(), cancellationToken);
-            await ApplyAsync(
-                CertificatePath(HttpsAutomationSettings.CertificateAuthorityName),
-                CertificateAuthority(), cancellationToken);
-            await ApplyAsync(
-                IssuerPath(HttpsAutomationSettings.CertificateAuthorityIssuerName),
-                CertificateAuthorityIssuer(), cancellationToken);
-            await ApplyAsync(
+            var instance = await state.GetInstanceAsync(cancellationToken);
+            var generation = instance.TrustGeneration;
+            // Generation 1 is the only one the server may create. After a cutover a PUT must not
+            // recreate a superseded root, and the admission policy would refuse any later one.
+            if (generation == 1)
+            {
+                await api.ApplyAsync(
+                    IssuerPath(HttpsAutomationSettings.BootstrapIssuerName),
+                    BootstrapIssuer(), cancellationToken);
+                await api.ApplyAsync(
+                    CertificatePath(HttpsAutomationSettings.CertificateAuthorityName),
+                    CertificateAuthority(), cancellationToken);
+                await api.ApplyAsync(
+                    IssuerPath(HttpsAutomationSettings.CertificateAuthorityIssuerName),
+                    CertificateAuthorityIssuer(), cancellationToken);
+                await api.ApplyAsync(
+                    CertificatePath(HttpsAutomationSettings.DeviceCaName),
+                    DeviceCertificateAuthority(), cancellationToken);
+                await api.ApplyAsync(
+                    IssuerPath(HttpsAutomationSettings.DeviceIssuerName),
+                    DeviceIssuer(), cancellationToken);
+            }
+            await api.ApplyAsync(
                 CertificatePath(HttpsAutomationSettings.CertificateName),
-                ServerCertificate(normalizedHostname), cancellationToken);
-            await ApplyAsync(
-                IngressPath(HttpsAutomationSettings.IngressName),
-                Ingress(normalizedHostname), cancellationToken);
+                ServerCertificate(normalizedHostname, generation), cancellationToken);
+            await ApplyCompanionHostnameAsync(instance, normalizedCompanion, generation, cancellationToken);
+            if (settings.ManageIngress)
+                await api.ApplyAsync(
+                    IngressPath(HttpsAutomationSettings.IngressName),
+                    Ingress(normalizedHostname), cancellationToken);
+            await state.SetManagedHostnameAsync(normalizedHostname, cancellationToken);
             return await GetStatusAsync(cancellationToken);
         }
         catch (Exception exception) when (IsExpectedFailure(exception, cancellationToken))
@@ -200,6 +282,47 @@ internal sealed class KubernetesHttpsAutomation(
         }
     }
 
+    // Omitted keeps the name and refreshes the leaf's issuer; a change puts both names on the leaf
+    // until every active device has moved or the overlap ends (section 8.2).
+    private async Task ApplyCompanionHostnameAsync(
+        CompanionInstance instance, CompanionHostnameUpdate update, int generation, CancellationToken cancellationToken)
+    {
+        var current = instance.CompanionHostname;
+        var previous = instance.CompanionPreviousHostname;
+        var changedAt = instance.CompanionHostnameChangedAt;
+        if (update.Specified)
+        {
+            if (update.Hostname is null)
+            {
+                await api.DeleteAsync(CertificatePath(HttpsAutomationSettings.CompanionCertificateName), cancellationToken);
+                await state.SetCompanionHostnameAsync(null, null, null, cancellationToken);
+                return;
+            }
+            if (update.Hostname == previous)
+            {
+                // Moving back onto the name devices are still acknowledged on.
+                previous = current;
+                changedAt = time.GetUtcNow();
+                current = update.Hostname;
+            }
+            else if (update.Hostname != current)
+            {
+                previous = current;
+                changedAt = current is null ? null : time.GetUtcNow();
+                current = update.Hostname;
+            }
+        }
+        if (current is null) return;
+        await api.ApplyAsync(
+            CertificatePath(HttpsAutomationSettings.CompanionCertificateName),
+            CompanionCertificate(CompanionLeafNames(current, previous), generation), cancellationToken);
+        if (current != instance.CompanionHostname || previous != instance.CompanionPreviousHostname)
+            await state.SetCompanionHostnameAsync(current, previous, changedAt, cancellationToken);
+    }
+
+    private static string[] CompanionLeafNames(string current, string? previous) =>
+        previous is null ? [current] : [current, previous];
+
     public async Task<HttpsAutomationStatus> DisableAsync(
         CancellationToken cancellationToken = default)
     {
@@ -207,8 +330,13 @@ internal sealed class KubernetesHttpsAutomation(
         await _mutationGate.WaitAsync(cancellationToken);
         try
         {
-            await DeleteAsync(IngressPath(HttpsAutomationSettings.IngressName), cancellationToken);
-            await DeleteAsync(CertificatePath(HttpsAutomationSettings.CertificateName), cancellationToken);
+            // The roots and the device CA stay, for trust continuity.
+            if (settings.ManageIngress)
+                await api.DeleteAsync(IngressPath(HttpsAutomationSettings.IngressName), cancellationToken);
+            await api.DeleteAsync(CertificatePath(HttpsAutomationSettings.CertificateName), cancellationToken);
+            await api.DeleteAsync(CertificatePath(HttpsAutomationSettings.CompanionCertificateName), cancellationToken);
+            await state.SetManagedHostnameAsync(null, cancellationToken);
+            await state.SetCompanionHostnameAsync(null, null, null, cancellationToken);
             return await GetStatusAsync(cancellationToken);
         }
         catch (Exception exception) when (IsExpectedFailure(exception, cancellationToken))
@@ -223,10 +351,21 @@ internal sealed class KubernetesHttpsAutomation(
         }
     }
 
+    // Serves the bundle's roots once it exists; the projected root covers the time before that.
     public async Task<byte[]?> GetCaCertificateAsync(
+        int? generation = null,
         CancellationToken cancellationToken = default)
     {
         EnsureEnabled();
+        if (trust.Document is { } document)
+        {
+            var selected = document.Generation(generation ?? document.ActiveGeneration);
+            if (selected is null) return null;
+            var bytes = Encoding.ASCII.GetBytes(selected.RootPem);
+            ValidatePublicCaCertificate(bytes);
+            return bytes;
+        }
+        if (generation is not (null or 1)) return null;
         try
         {
             if (!File.Exists(settings.PublicCaCertificatePath)) return null;
@@ -250,6 +389,99 @@ internal sealed class KubernetesHttpsAutomation(
             throw new HttpsAutomationUnavailableException(
                 "The Harness certificate authority is temporarily unavailable.", exception);
         }
+    }
+
+    // The leaf Certificates' cert-manager revision and Ready state, for the cutover reconciler.
+    internal async Task<(long? Revision, bool Ready, bool Exists)> ReadLeafAsync(string certificateName, CancellationToken cancellationToken)
+    {
+        using var certificate = await api.GetAsync(CertificatePath(certificateName), cancellationToken);
+        if (certificate is null) return (null, false, false);
+        long? revision = TryGet(certificate.RootElement, out var value, "status", "revision")
+            && value.ValueKind == JsonValueKind.Number && value.TryGetInt64(out var number) ? number : null;
+        return (revision, ReadReadyCondition(certificate.RootElement, out _), true);
+    }
+
+    // Moves both existing leaf Certificates onto a root generation; the Secrets keep their names, so
+    // serving software only reloads. Used for cutover and for restoring after a blocked one.
+    internal async Task ApplyLeafIssuersAsync(int generation, CancellationToken cancellationToken)
+    {
+        await _mutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            var instance = await state.GetInstanceAsync(cancellationToken);
+            if (instance.ManagedHostname is { } hostname)
+                await api.ApplyAsync(CertificatePath(HttpsAutomationSettings.CertificateName),
+                    ServerCertificate(hostname, generation), cancellationToken);
+            if (instance.CompanionHostname is { } companion)
+                await api.ApplyAsync(CertificatePath(HttpsAutomationSettings.CompanionCertificateName),
+                    CompanionCertificate(CompanionLeafNames(companion, instance.CompanionPreviousHostname), generation), cancellationToken);
+        }
+        finally
+        {
+            _mutationGate.Release();
+        }
+    }
+
+    // Section 8.2 step 3: the old name leaves the certificate once nothing needs it.
+    internal async Task RemovePreviousCompanionHostnameAsync(CancellationToken cancellationToken)
+    {
+        await _mutationGate.WaitAsync(cancellationToken);
+        try
+        {
+            var instance = await state.GetInstanceAsync(cancellationToken);
+            if (instance.CompanionHostname is not { } current || instance.CompanionPreviousHostname is null) return;
+            await api.ApplyAsync(CertificatePath(HttpsAutomationSettings.CompanionCertificateName),
+                CompanionCertificate([current], instance.TrustGeneration), cancellationToken);
+            await state.SetCompanionHostnameAsync(current, null, null, cancellationToken);
+        }
+        finally
+        {
+            _mutationGate.Release();
+        }
+    }
+
+    private static string ActiveRootCertificateName(int generation) => CompanionTrustView.RootIssuerName(generation);
+
+    private async Task<HttpsCompanionStatus> ReadCompanionStatusAsync(CompanionInstance instance, CancellationToken cancellationToken)
+    {
+        using var deviceCa = await api.GetAsync(CertificatePath(
+            instance.TrustGeneration == 1 ? HttpsAutomationSettings.DeviceCaName : $"{HttpsAutomationSettings.DeviceCaName}-g{instance.TrustGeneration}"), cancellationToken);
+        var deviceCaReady = deviceCa is not null && ReadReadyCondition(deviceCa.RootElement, out _);
+        var deviceCaNotAfter = deviceCa is null ? null : ReadTimestamp(deviceCa.RootElement, "status", "notAfter");
+        var externalAddress = EmptyToNull(settings.CompanionExternalAddress);
+        if (instance.CompanionHostname is null)
+            return new HttpsCompanionStatus(null, null, null, "disabled", null, externalAddress, null, deviceCaReady, deviceCaNotAfter, false);
+        using var certificate = await api.GetAsync(CertificatePath(HttpsAutomationSettings.CompanionCertificateName), cancellationToken);
+        string? message = null;
+        var ready = certificate is not null && ReadReadyCondition(certificate.RootElement, out message);
+        var notAfter = certificate is null ? null : ReadTimestamp(certificate.RootElement, "status", "notAfter");
+        var notBefore = certificate is null ? null : ReadTimestamp(certificate.RootElement, "status", "notBefore");
+        var stale = false;
+        if (notAfter is { } expected && notBefore is { } issued && time.GetUtcNow() - issued > ProxyReloadGrace)
+            stale = await state.CountDevicesBehindCompanionCertificateAsync(expected, cancellationToken) > 0;
+        return new HttpsCompanionStatus(
+            instance.CompanionHostname, instance.CompanionPreviousHostname, instance.CompanionUrl,
+            ready ? "ready" : "provisioning", message, externalAddress, notAfter, deviceCaReady, deviceCaNotAfter, stale);
+    }
+
+    private HttpsTrustStatus ReadTrustStatus(CompanionInstance instance, JsonElement? rootCertificate)
+    {
+        var document = trust.Document;
+        var rootNotAfter = rootCertificate is JsonElement root ? ReadTimestamp(root, "status", "notAfter") : null;
+        var phase = document?.Phase ?? instance.TransitionPhase;
+        var warning = phase == "stable" && rootNotAfter is { } notAfter && notAfter - time.GetUtcNow() <= RootExpiryWarningWindow;
+        return new HttpsTrustStatus(
+            document?.ActiveGeneration ?? instance.TrustGeneration,
+            phase,
+            document?.TransitionGeneration ?? instance.TransitionGeneration,
+            document?.StartedAt ?? instance.TransitionStartedAt,
+            document?.CutoverAt ?? instance.TransitionCutoverAt,
+            document?.Failure ?? instance.TransitionFailure,
+            document?.Rotator?.Failure,
+            document?.Rotator?.LastRunAt,
+            rootNotAfter,
+            warning,
+            document?.Generations.Select(item => item.Generation).ToArray() ?? []);
     }
 
     internal static string NormalizeHostname(string hostname)
@@ -350,23 +582,62 @@ internal sealed class KubernetesHttpsAutomation(
         spec = new { ca = new { secretName = HttpsAutomationSettings.CertificateAuthoritySecretName } }
     };
 
-    internal object ServerCertificate(string hostname) => new
+    internal object DeviceCertificateAuthority() => new
     {
         apiVersion = "cert-manager.io/v1",
         kind = "Certificate",
-        metadata = Metadata(HttpsAutomationSettings.CertificateName),
+        metadata = Metadata(HttpsAutomationSettings.DeviceCaName),
         spec = new
         {
-            secretName = HttpsAutomationSettings.CertificateSecretName,
+            isCA = true,
+            commonName = "Harness Device CA",
+            secretName = HttpsAutomationSettings.DeviceCaSecretName,
+            duration = HttpsAutomationSettings.DeviceCaDuration,
+            renewBefore = HttpsAutomationSettings.DeviceCaRenewBefore,
+            revisionHistoryLimit = 1,
+            privateKey = new { algorithm = "ECDSA", size = 256, rotationPolicy = "Never" },
+            usages = new[] { "cert sign", "crl sign", "digital signature" },
+            issuerRef = new
+            {
+                name = HttpsAutomationSettings.CertificateAuthorityIssuerName,
+                kind = "Issuer",
+                group = "cert-manager.io"
+            }
+        }
+    };
+
+    internal object DeviceIssuer() => new
+    {
+        apiVersion = "cert-manager.io/v1",
+        kind = "Issuer",
+        metadata = Metadata(HttpsAutomationSettings.DeviceIssuerName),
+        spec = new { ca = new { secretName = HttpsAutomationSettings.DeviceCaSecretName } }
+    };
+
+    internal object ServerCertificate(string hostname, int generation = 1) => LeafCertificate(
+        HttpsAutomationSettings.CertificateName, HttpsAutomationSettings.CertificateSecretName, [hostname], generation);
+
+    // Same lifecycle as harness-tls. Its Secret is mounted only by harness-companion-proxy.
+    internal object CompanionCertificate(string[] hostnames, int generation = 1) => LeafCertificate(
+        HttpsAutomationSettings.CompanionCertificateName, HttpsAutomationSettings.CompanionCertificateSecretName, hostnames, generation);
+
+    private object LeafCertificate(string name, string secretName, string[] hostnames, int generation) => new
+    {
+        apiVersion = "cert-manager.io/v1",
+        kind = "Certificate",
+        metadata = Metadata(name),
+        spec = new
+        {
+            secretName,
             duration = $"{HttpsAutomationSettings.CertificateDurationDays * 24}h",
             renewBefore = $"{HttpsAutomationSettings.CertificateRenewBeforeDays * 24}h",
             revisionHistoryLimit = 1,
-            dnsNames = new[] { hostname },
+            dnsNames = hostnames,
             privateKey = new { algorithm = "ECDSA", size = 256, rotationPolicy = "Always" },
             usages = new[] { "server auth", "digital signature" },
             issuerRef = new
             {
-                name = HttpsAutomationSettings.CertificateAuthorityIssuerName,
+                name = CompanionTrustView.RootIssuerName(generation),
                 kind = "Issuer",
                 group = "cert-manager.io"
             }
@@ -457,8 +728,8 @@ internal sealed class KubernetesHttpsAutomation(
         var ready = ReadReadyCondition(certificate, out var message);
         var caReady = rootCertificate is JsonElement root && ReadReadyCondition(root, out _);
         var routeReady = hostname is not null
-            && ingress is JsonElement ingressValue
-            && IngressMatchesHostname(ingressValue, hostname);
+            && (!settings.ManageIngress
+                || (ingress is JsonElement ingressValue && IngressMatchesHostname(ingressValue, hostname)));
         if (ready && !routeReady) message = "The certificate is ready; the HTTPS route is reconciling.";
         return new HttpsAutomationStatus(
             Supported: true,
@@ -604,157 +875,6 @@ internal sealed class KubernetesHttpsAutomation(
         return true;
     }
 
-    private async Task ApplyAsync(string path, object resource, CancellationToken cancellationToken)
-    {
-        var body = JsonSerializer.Serialize(resource, JsonOptions);
-        using var request = await CreateRequestAsync(
-            HttpMethod.Patch,
-            $"{path}?fieldManager=harness-server&force=true",
-            cancellationToken);
-        request.Content = new ByteArrayContent(Encoding.UTF8.GetBytes(body));
-        request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/apply-patch+yaml");
-        using var response = await SendAsync(request, cancellationToken);
-        if (!response.IsSuccessStatusCode) await ThrowApiFailureAsync(response, cancellationToken);
-    }
-
-    private async Task<JsonDocument?> GetAsync(string path, CancellationToken cancellationToken)
-    {
-        using var request = await CreateRequestAsync(HttpMethod.Get, path, cancellationToken);
-        using var response = await SendAsync(request, cancellationToken);
-        if (response.StatusCode == HttpStatusCode.NotFound) return null;
-        if (!response.IsSuccessStatusCode) await ThrowApiFailureAsync(response, cancellationToken);
-        return await ReadApiDocumentAsync(response.Content, cancellationToken);
-    }
-
-    private async Task DeleteAsync(string path, CancellationToken cancellationToken)
-    {
-        using var request = await CreateRequestAsync(HttpMethod.Delete, path, cancellationToken);
-        using var response = await SendAsync(request, cancellationToken);
-        if (response.StatusCode == HttpStatusCode.NotFound) return;
-        if (!response.IsSuccessStatusCode) await ThrowApiFailureAsync(response, cancellationToken);
-    }
-
-    private async Task<HttpRequestMessage> CreateRequestAsync(
-        HttpMethod method,
-        string path,
-        CancellationToken cancellationToken)
-    {
-        var token = (await File.ReadAllTextAsync(settings.TokenPath, cancellationToken)).Trim();
-        if (token.Length is < 20 or > 32_768 || token.Any(char.IsControl))
-            throw new InvalidDataException("The Kubernetes service-account token is invalid.");
-        var request = new HttpRequestMessage(method, path);
-        request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
-        request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-        return request;
-    }
-
-    private async Task<HttpResponseMessage> SendAsync(
-        HttpRequestMessage request,
-        CancellationToken cancellationToken)
-    {
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        timeout.CancelAfter(TimeSpan.FromSeconds(15));
-        return await Client.SendAsync(request, timeout.Token);
-    }
-
-    private static async Task ThrowApiFailureAsync(
-        HttpResponseMessage response,
-        CancellationToken cancellationToken)
-    {
-        var detail = string.Empty;
-        try
-        {
-            using var document = await ReadApiDocumentAsync(
-                response.Content, cancellationToken);
-            if (TryGet(document.RootElement, out var message, "message")
-                && message.ValueKind == JsonValueKind.String)
-                detail = Bound(ReadMetadataString(message), 500) ?? string.Empty;
-        }
-        catch (Exception exception) when (
-            exception is JsonException or InvalidOperationException or InvalidDataException or IOException)
-        {
-            // Kubernetes status details are optional diagnostics.
-        }
-        throw new HttpRequestException(
-            $"Kubernetes API returned HTTP {(int)response.StatusCode}" +
-            (detail.Length > 0 ? $": {detail}" : "."),
-            null,
-            response.StatusCode);
-    }
-
-    internal static async Task<JsonDocument> ReadApiDocumentAsync(
-        HttpContent content,
-        CancellationToken cancellationToken)
-    {
-        ArgumentNullException.ThrowIfNull(content);
-        if (content.Headers.ContentLength is long length
-            && length > MaxApiResponseBytes)
-            throw new InvalidDataException(
-                $"Kubernetes API response exceeded the {MaxApiResponseBytes}-byte limit.");
-
-        await using var stream = await content.ReadAsStreamAsync(cancellationToken);
-        await using var bounded = new BoundedReadStream(
-            stream,
-            MaxApiResponseBytes,
-            static () => new InvalidDataException(
-                $"Kubernetes API response exceeded the {MaxApiResponseBytes}-byte limit."));
-        var document = await JsonDocument.ParseAsync(
-            bounded,
-            new JsonDocumentOptions
-            {
-                AllowTrailingCommas = false,
-                CommentHandling = JsonCommentHandling.Disallow,
-                MaxDepth = 64
-            },
-            cancellationToken);
-        if (document.RootElement.ValueKind != JsonValueKind.Object)
-        {
-            document.Dispose();
-            throw new InvalidDataException("Kubernetes API response must be a JSON object.");
-        }
-        return document;
-    }
-
-    private HttpClient Client
-    {
-        get
-        {
-            if (_client is not null) return _client;
-            lock (_clientLock)
-            {
-                return _client ??= CreateClient();
-            }
-        }
-    }
-
-    private HttpClient CreateClient()
-    {
-        var trustedCa = X509Certificate2.CreateFromPem(
-            File.ReadAllText(settings.CaCertificatePath));
-        var handler = new SocketsHttpHandler();
-        handler.SslOptions.RemoteCertificateValidationCallback = (_, certificate, _, errors) =>
-        {
-            if (certificate is null
-                || errors.HasFlag(SslPolicyErrors.RemoteCertificateNameMismatch)
-                || errors.HasFlag(SslPolicyErrors.RemoteCertificateNotAvailable)) return false;
-            using var presented = new X509Certificate2(certificate);
-            using var chain = new X509Chain();
-            chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
-            chain.ChainPolicy.CustomTrustStore.Add(trustedCa);
-            chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
-            return chain.Build(presented);
-        };
-        return new HttpClient(handler, disposeHandler: true)
-        {
-            BaseAddress = settings.ApiBaseUrl,
-            Timeout = Timeout.InfiniteTimeSpan,
-            // SendAsync intentionally uses ResponseContentRead so its 15-second token
-            // covers both headers and body. Bound that buffering before parsing, then keep
-            // the stream wrapper as defense against alternate/internal content sources.
-            MaxResponseContentBufferSize = MaxApiResponseBytes
-        };
-    }
-
     private string IssuerPath(string name) =>
         $"apis/cert-manager.io/v1/namespaces/{Uri.EscapeDataString(settings.Namespace)}/issuers/{Uri.EscapeDataString(name)}";
 
@@ -780,15 +900,6 @@ internal sealed class KubernetesHttpsAutomation(
         : TextBounds.Truncate(value, maximumLength);
 
     private static string? EmptyToNull(string value) => value.Length == 0 ? null : value;
-
-    public void Dispose()
-    {
-        lock (_clientLock)
-        {
-            _client?.Dispose();
-            _client = null;
-        }
-    }
 }
 
 internal static class HttpsAutomationEndpoints
@@ -821,9 +932,20 @@ internal static class HttpsAutomationEndpoints
         CancellationToken cancellationToken)
     {
         string hostname;
+        CompanionHostnameUpdate companion;
         try
         {
             hostname = KubernetesHttpsAutomation.NormalizeHostname(request.Hostname);
+            companion = request.CompanionHostname.ValueKind switch
+            {
+                JsonValueKind.Undefined => CompanionHostnameUpdate.Unchanged,
+                JsonValueKind.Null => CompanionHostnameUpdate.Clear,
+                JsonValueKind.String => CompanionHostnameUpdate.Set(
+                    KubernetesHttpsAutomation.NormalizeHostname(request.CompanionHostname.GetString()!)),
+                _ => throw new ArgumentException("The companion hostname must be a DNS hostname or null.")
+            };
+            if (companion.Hostname == hostname)
+                throw new ArgumentException("The companion hostname must differ from the browser hostname.");
         }
         catch (ArgumentException exception)
         {
@@ -832,7 +954,7 @@ internal static class HttpsAutomationEndpoints
 
         try
         {
-            return Results.Ok(await automation.ConfigureAsync(hostname, cancellationToken));
+            return Results.Ok(await automation.ConfigureAsync(hostname, companion, cancellationToken));
         }
         catch (HttpsAutomationUnavailableException exception)
         {
@@ -855,18 +977,21 @@ internal static class HttpsAutomationEndpoints
     }
 
     private static async Task<IResult> GetCaCertificateAsync(
+        int? generation,
         IHttpsAutomation automation,
         CancellationToken cancellationToken)
     {
+        if (generation is < TrustBundleDocument.MinimumGeneration or > TrustBundleDocument.MaximumGeneration)
+            return Results.BadRequest(new { error = "Unknown certificate authority generation." });
         try
         {
-            var certificate = await automation.GetCaCertificateAsync(cancellationToken);
+            var certificate = await automation.GetCaCertificateAsync(generation, cancellationToken);
             return certificate is null
                 ? Results.Conflict(new { error = "The Harness certificate authority is not ready yet." })
                 : Results.File(
                     certificate,
                     "application/x-pem-file",
-                    "harness-local-ca.crt",
+                    generation is null or 1 ? "harness-local-ca.crt" : $"harness-local-ca-g{generation}.crt",
                     enableRangeProcessing: false);
         }
         catch (HttpsAutomationUnavailableException exception)
@@ -876,4 +1001,5 @@ internal static class HttpsAutomationEndpoints
     }
 }
 
-internal sealed record UpdateHttpsAutomationRequest(string Hostname);
+// CompanionHostname stays a JsonElement so that omitted (Undefined) and null remain distinct.
+internal sealed record UpdateHttpsAutomationRequest(string Hostname, JsonElement CompanionHostname = default);

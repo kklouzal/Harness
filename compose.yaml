@@ -32,6 +32,9 @@ services:
     # Listens on 8080 through the base image's ASPNETCORE_HTTP_PORTS.
     environment:
       ApiAccess__ProxyKey: ${HARNESS_PROXY_KEY:?Set HARNESS_PROXY_KEY to a random key, for example openssl rand -hex 32}
+      # Owner routes refuse any other Host, which stops DNS rebinding. Loopback names are always
+      # allowed; add the address or name you use when binding to a LAN address.
+      ApiAccess__AllowedHosts: ${HARNESS_ALLOWED_HOSTS:-}
       TrustedLan__IdentityKey: ${HARNESS_TRUSTED_LAN_IDENTITY_KEY:-local-user}
       TrustedLan__DisplayName: ${HARNESS_TRUSTED_LAN_DISPLAY_NAME:-Local User}
       WebPush__PublicKey: ${HARNESS_WEB_PUSH_PUBLIC_KEY:-}

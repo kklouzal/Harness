@@ -1,0 +1,98 @@
+# Everything that exists only for the Harness-managed Ingress, kept together so its removal is one
+# reviewed change: deploy/kubernetes/remove-ingress.patch, after the owner has moved DNS
+# (deploy/kubernetes/README.md#moving-browser-https-off-the-ingress).
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: harness-ingress-automation
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+rules:
+  # Server-side apply requires create in addition to patch. Kubernetes cannot resourceName-scope
+  # create; the policy below pins it.
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - ingresses
+    verbs:
+      - create
+  - apiGroups:
+      - networking.k8s.io
+    resources:
+      - ingresses
+    resourceNames:
+      - harness
+    verbs:
+      - get
+      - patch
+      - delete
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: harness-ingress-automation
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+subjects:
+  - kind: ServiceAccount
+    name: harness-server
+    namespace: harness
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: harness-ingress-automation
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: harness-server-ingress
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups:
+          - networking.k8s.io
+        apiVersions:
+          - "*"
+        operations:
+          - CREATE
+          - UPDATE
+        resources:
+          - ingresses
+  matchConditions:
+    - name: harness-server-only
+      expression: request.userInfo.username == 'system:serviceaccount:harness:harness-server'
+  validations:
+    - expression: >-
+        object.metadata.name == 'harness' && object.spec.tls.size() == 1 && object.spec.tls[0].secretName == 'harness-tls'
+        && object.spec.rules.size() == 1 && object.spec.rules[0].http.paths.size() == 1
+        && object.spec.rules[0].http.paths[0].backend.service.name == 'harness-web'
+        && object.spec.rules[0].http.paths[0].backend.service.port.number == 80
+      message: This account may manage only the harness Ingress, with its fixed backend and TLS Secret.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: harness-server-ingress
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+spec:
+  policyName: harness-server-ingress
+  validationActions:
+    - Deny
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: harness

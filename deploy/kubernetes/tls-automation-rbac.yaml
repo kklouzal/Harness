@@ -26,19 +26,22 @@ metadata:
     harness.openclaw.dev/source-commit: f1f2b22bbe8a829ba1a6dba792b88d4aa67ae08f
 rules:
   # Server-side apply requires create in addition to patch. Kubernetes cannot
-  # resourceName-scope create, so this is the narrowest namespace-local grant;
-  # every read, mutation, and deletion remains fixed-name scoped below.
+  # resourceName-scope create, so this is the narrowest namespace-local grant; the
+  # harness-server-certificates admission policy pins what each may contain, and every
+  # read, mutation, and deletion remains fixed-name scoped below. This Role has no
+  # Secret access: CA keys stay with cert-manager.
   - apiGroups:
       - cert-manager.io
     resources:
       - issuers
       - certificates
+      - certificaterequests
     verbs:
       - create
   - apiGroups:
-      - networking.k8s.io
+      - ""
     resources:
-      - ingresses
+      - configmaps
     verbs:
       - create
   - apiGroups:
@@ -48,6 +51,7 @@ rules:
     resourceNames:
       - harness-selfsigned-bootstrap
       - harness-local-ca
+      - harness-device-issuer
     verbs:
       - patch
   - apiGroups:
@@ -57,6 +61,8 @@ rules:
     resourceNames:
       - harness-local-ca
       - harness-tls
+      - harness-device-ca
+      - harness-companion-tls
     verbs:
       - get
       - patch
@@ -66,18 +72,50 @@ rules:
       - certificates
     resourceNames:
       - harness-tls
+      - harness-companion-tls
     verbs:
       - delete
+  # Status of later generations, which only the root rotator can create.
   - apiGroups:
-      - networking.k8s.io
+      - cert-manager.io
     resources:
-      - ingresses
+      - certificates
     resourceNames:
-      - harness
+      - harness-local-ca-g2
+      - harness-local-ca-g3
+      - harness-local-ca-g4
+      - harness-local-ca-g5
+      - harness-local-ca-g6
+      - harness-local-ca-g7
+      - harness-local-ca-g8
+      - harness-local-ca-g9
+      - harness-device-ca-g2
+      - harness-device-ca-g3
+      - harness-device-ca-g4
+      - harness-device-ca-g5
+      - harness-device-ca-g6
+      - harness-device-ca-g7
+      - harness-device-ca-g8
+      - harness-device-ca-g9
+    verbs:
+      - get
+  # Device CertificateRequests have operation-derived names, which a Role cannot list.
+  - apiGroups:
+      - cert-manager.io
+    resources:
+      - certificaterequests
+    verbs:
+      - get
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - configmaps
+    resourceNames:
+      - harness-trust-bundle
     verbs:
       - get
       - patch
-      - delete
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

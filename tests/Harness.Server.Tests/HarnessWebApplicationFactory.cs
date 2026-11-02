@@ -11,11 +11,15 @@ namespace Harness.Server.Tests;
 public abstract class HarnessWebApplicationFactory : WebApplicationFactory<Program>
 {
     internal const string ProxyKey = "test-proxy-key-0123456789abcdefghijklmnopqrstuvwxyz";
+    internal const string CompanionProxyKey = "test-companion-key-0123456789abcdefghijklmnopqrstuvwxyz";
 
     protected override IHost CreateHost(IHostBuilder builder)
     {
         builder.ConfigureHostConfiguration(configuration => configuration.AddInMemoryCollection(
-            [new KeyValuePair<string, string?>(ApiProxyKeyGate.ConfigurationKey, ProxyKey)]));
+            [
+                new KeyValuePair<string, string?>(ApiProxyKeyGate.ConfigurationKey, ProxyKey),
+                new KeyValuePair<string, string?>(ApiProxyKeyGate.CompanionConfigurationKey, CompanionProxyKey)
+            ]));
         return base.CreateHost(builder);
     }
 
