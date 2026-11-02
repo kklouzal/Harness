@@ -57,7 +57,7 @@ pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
     }
     let paths = Paths::for_user()?;
     let machine = MachinePaths::system();
-    let (registration, from_trailer) = load_registration(&executable, options)?;
+    let (registration, registration_file) = load_registration(&executable, options)?;
     let store = ConfigStore::load(&paths)?;
     let existing = store.get();
     let now = harness_companion_trust::now_unix();
@@ -85,9 +85,11 @@ pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
 
     // Local files first: if installation is offline, enrollment resumes later (spec 3.2).
     stop_running_instance(&paths);
+    // The instance may have written its state on the way out; decisions above do not depend on that.
+    let store = ConfigStore::load(&paths)?;
     install_files(&paths, &executable)?;
 
-    let trust_note = ensure_trust(&executable, options, &registration, from_trailer, repair, &machine)?;
+    let trust_note = ensure_trust(&executable, options, &registration, registration_file.as_deref(), repair, &machine)?;
 
     if repair {
         credentials::apply_repair(&store, &registration)?;
@@ -108,15 +110,17 @@ pub fn run_setup(options: &SetupOptions) -> Result<String, Failure> {
     Ok(format!("Harness Companion {verb}. {trust_note}"))
 }
 
-fn load_registration(executable: &Path, options: &SetupOptions) -> Result<(Registration, bool), Failure> {
+/// The registration, and the file it came from when this binary has no trailer.
+fn load_registration(executable: &Path, options: &SetupOptions) -> Result<(Registration, Option<PathBuf>), Failure> {
     if let Some(registration) = read_trailer(executable)? {
-        return Ok((registration, true));
+        return Ok((registration, None));
     }
     let path = match &options.registration {
         Some(path) => path.clone(),
         None => platform::pick_registration_file().ok_or_else(|| Failure::new(codes::SETUP_INVALID, "This is the generic installer: choose a registration file, or pass --registration <file>."))?,
     };
-    Ok((read_registration_file(&path)?, false))
+    let registration = read_registration_file(&path)?;
+    Ok((registration, Some(path)))
 }
 
 pub fn read_registration_file(path: &Path) -> Result<Registration, Failure> {
@@ -187,7 +191,7 @@ fn write_payload(source: &Path, length: u64, target: &Path) -> Result<(), Failur
 
 /// Skips the prompt when the ledger already shows this root installed (spec 6.3). A declined prompt
 /// finishes the local install; the connection stays blocked with `trust_approval_required`.
-fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Registration, from_trailer: bool, repair: bool, machine: &MachinePaths) -> Result<String, Failure> {
+fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Registration, registration_file: Option<&Path>, repair: bool, machine: &MachinePaths) -> Result<String, Failure> {
     let roots = registration.roots()?;
     let ledger = Ledger::load(&machine.ledger).ok().flatten();
     let up_to_date = ledger.as_ref().is_some_and(|l| {
@@ -200,10 +204,11 @@ fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Regist
         return Ok(format!("The root certificate was not installed, so the connection stays blocked ({}). Run this setup file again to approve it.", codes::TRUST_APPROVAL_REQUIRED));
     }
     let mut args: Vec<String> = vec!["trust-apply".to_string()];
-    if !from_trailer {
-        let path = options.registration.as_ref().map(|p| p.display().to_string()).ok_or_else(|| Failure::new(codes::SETUP_INVALID, "A registration file must be named on the command line for the elevated step."))?;
+    if let Some(file) = registration_file {
+        // Absolute, because the elevated process does not share this working directory.
+        let absolute = std::path::absolute(file).map_err(|e| Failure::io("registration file", e))?;
         args.push("--registration".to_string());
-        args.push(path);
+        args.push(absolute.display().to_string());
     }
     if repair {
         args.push("--confirm".to_string());
@@ -222,6 +227,12 @@ fn ensure_trust(executable: &Path, options: &SetupOptions, registration: &Regist
 /// The elevated step: this one binary, from its own trailer or a file the person confirms. It changes
 /// only those certificates and owned policy, installs the helper, updates the ledger and exits.
 pub fn trust_apply(args: &[String]) -> Result<(), Failure> {
+    // The elevated environment's umask must not make machine files unreadable to other users.
+    #[cfg(unix)]
+    // SAFETY: umask has no memory preconditions and this process is single-threaded here.
+    unsafe {
+        libc::umask(0o022);
+    }
     let executable = current_exe()?;
     if is_installed_layout(&executable) {
         return Err(Failure::new(codes::TRUST_APPROVAL_REQUIRED, "Only a setup file a person just ran may install trust."));

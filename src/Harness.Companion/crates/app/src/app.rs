@@ -9,7 +9,7 @@ use crate::failure::{Failure, codes};
 use crate::http::HttpClient;
 use crate::jobs::JobManager;
 use crate::journal::Journal;
-use crate::keystore::{DeviceKey, KeyStore};
+use crate::keystore::KeyStore;
 use crate::machine_trust::{self, TrustDocument};
 use crate::paths::Paths;
 use crate::platform;
@@ -305,6 +305,11 @@ impl App {
             self.apply_terminal_state(&failure);
             let policy = policy_for(&failure.code, failure.retryable);
             self.report_failure_health(&failure);
+            if failure.code == codes::PROTOCOL_UNSUPPORTED {
+                // Outside the protocol window, the frozen update routes are the way back (spec 18.1).
+                self.check_updates().await;
+                self.plan_update();
+            }
             match policy {
                 RetryPolicy::Backoff => {
                     self.set_reconnecting();
@@ -416,7 +421,7 @@ impl App {
         let identity = credentials::identity_of(&credential, key.clone())?;
         let (socket, server_cert) = session::connect_socket(&config.control_url, &self.options.trust, &identity).await?;
         let hello = self.build_hello(&credential.serial, server_cert.as_ref());
-        let established = session::handshake(socket, hello, server_cert.clone()).await?;
+        let established = session::handshake(socket, hello).await?;
         let welcome = established.welcome.clone();
         let channels = session::channels(&welcome.session_id);
         *self.link.lock().expect("link lock") = Some(channels.link.control.clone());
@@ -491,12 +496,8 @@ impl App {
         }
     }
 
-    /// The trust state as Harness would be told it.
-    pub fn trust_state_for_test(&self) -> TrustState {
-        self.trust_state()
-    }
-
-    fn trust_state(&self) -> TrustState {
+    /// The trust state as Harness is told it.
+    pub fn trust_state(&self) -> TrustState {
         let config = self.config.get();
         let view = machine_trust::read_machine_view(&self.options.machine, &config.instance_id);
         let document = self.trust_document.lock().expect("trust lock").clone();
@@ -534,7 +535,8 @@ impl App {
         if welcome.trust_generation > config.trust_generation {
             *self.trust_refresh_at.lock().expect("trust lock") = 0;
         }
-        if welcome.update.is_some() {
+        // Check at every connect (spec 18.1), unless failed checks are backing off.
+        if welcome.update.is_some() || *self.update_interval.lock().expect("update lock") >= wire::UPDATE_CHECK_SECONDS {
             *self.update_check_at.lock().expect("update lock") = 0;
         }
     }
@@ -624,9 +626,8 @@ impl App {
     }
 
     pub async fn maintenance_pass(self: &Arc<Self>) {
-        if self.maintaining.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        // A session's end aborts this task mid-pass, so the flag is cleared by a guard.
+        let Some(_running) = SingleFlight::try_enter(&self.maintaining) else { return };
         let time = now();
         let due = |slot: &Mutex<i64>, every: i64| {
             let mut at = slot.lock().expect("timer lock");
@@ -651,7 +652,6 @@ impl App {
             self.check_updates().await;
         }
         self.plan_update();
-        self.maintaining.store(false, Ordering::SeqCst);
     }
 
     async fn renew_if_due(&self) {
@@ -743,11 +743,8 @@ impl App {
 
     /// Checks the frozen manifest route and stages an offered version (spec 18.1).
     pub async fn check_updates(self: &Arc<Self>) {
-        if self.update_checking.swap(true, Ordering::SeqCst) {
-            return;
-        }
+        let Some(_running) = SingleFlight::try_enter(&self.update_checking) else { return };
         self.check_updates_once().await;
-        self.update_checking.store(false, Ordering::SeqCst);
     }
 
     async fn check_updates_once(self: &Arc<Self>) {
@@ -1207,6 +1204,12 @@ impl App {
         }
     }
 
+    /// Settings' request for the desktop's permission dialog, off the UI thread.
+    pub fn request_desktop_permission(&self) {
+        let desktop = self.desktop.clone();
+        let _ = std::thread::Builder::new().name("desktop-permission".into()).spawn(move || desktop.request_permission());
+    }
+
     pub fn request_show_settings(&self) {
         self.show_settings.store(true, Ordering::SeqCst);
     }
@@ -1214,9 +1217,20 @@ impl App {
     pub fn wake_supervisor(&self) {
         self.wake.notify_one();
     }
+}
 
-    pub fn device_key(&self) -> Result<Arc<dyn DeviceKey>, Failure> {
-        self.options.keys.open_or_create()
+/// One holder of a flag at a time. Dropping the holder clears it, even when its task is aborted.
+struct SingleFlight<'a>(&'a AtomicBool);
+
+impl<'a> SingleFlight<'a> {
+    fn try_enter(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then_some(Self(flag))
+    }
+}
+
+impl Drop for SingleFlight<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 

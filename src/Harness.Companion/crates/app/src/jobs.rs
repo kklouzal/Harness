@@ -316,8 +316,8 @@ impl JobManager {
         if data.len() as i64 > PROCESS_CHUNK_BYTES {
             return Err(invalid(format!("One call carries at most {PROCESS_CHUNK_BYTES} bytes of input.")));
         }
-        let mut guard = job.stdin.lock().expect("stdin lock");
-        let Some(sender) = guard.as_ref() else { return Err(CallError::new(codes::INPUT_FAILED, "This job's input is closed.")) };
+        // A clone, so a child that is not reading cannot hold up the job's own end of life.
+        let sender = job.stdin.lock().expect("stdin lock").clone().ok_or_else(|| CallError::new(codes::INPUT_FAILED, "This job's input is closed."))?;
         if !data.is_empty() {
             let mut pending = data;
             loop {
@@ -338,8 +338,11 @@ impl JobManager {
             if job.pty.lock().expect("pty lock").is_some() {
                 // On a terminal, EOF is the line discipline's end-of-file character.
                 let _ = sender.try_send(vec![0x04]);
+            } else {
+                // Closing the pipe is EOF. The writer ends when the last sender drops.
+                drop(sender);
             }
-            *guard = None;
+            job.stdin.lock().expect("stdin lock").take();
         }
         Ok(())
     }

@@ -1026,8 +1026,12 @@ async fn a55_a_refused_protocol_is_shown_and_the_frozen_routes_still_work() {
         s.payload = payload.clone();
         s.manifest = Some(serde_json::json!({ "version": "5.0.0", "sha256": digest, "size": payload.len(), "format": "executable" }));
     });
-    app.check_updates().await;
-    assert!(bed.paths.slot("5.0.0").exists(), "an old companion can still update itself");
+    let until = Instant::now() + Duration::from_secs(20);
+    while !bed.paths.slot("5.0.0").exists() {
+        assert!(Instant::now() < until, "an old companion can still update itself");
+        app.check_updates().await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
     app.begin_exit();
 }
 
@@ -1102,7 +1106,7 @@ async fn a72_a_published_step_reaches_the_spool_and_is_acknowledged_after_the_le
     app.refresh_trust().await;
     let spooled = bed.machine.spool.join(format!("{DEVICE}.json"));
     assert!(spooled.exists(), "the document waits for the helper as this user's own file");
-    assert_eq!(app.trust_state_for_test().successor_root_installed, None);
+    assert_eq!(app.trust_state().successor_root_installed, None);
     assert!(app.config.get().renew_for_device_ca.is_none(), "no credential move before the root is installed");
 
     // The helper applied it; the next refresh acknowledges, removes its file and moves the credential.

@@ -115,7 +115,6 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> Result<T, CallError>
 
 pub struct Admitted {
     pub deadline: Instant,
-    pub timeout: Duration,
 }
 
 /// Validates session, identifiers, method and time (spec 13.2). Wall clock admits; the monotonic
@@ -145,7 +144,7 @@ pub fn admit(call: &CallFrame, session_id: &str, now_unix: i64, received: Instan
         return Err(CallError::new(codes::REQUEST_EXPIRED, "This call's deadline is inconsistent with its timeout. The Harness and device clocks disagree; check this computer's clock."));
     }
     let until_expiry = Duration::from_secs((expires - now_unix) as u64).min(timeout);
-    Ok(Admitted { deadline: received + until_expiry, timeout })
+    Ok(Admitted { deadline: received + until_expiry })
 }
 
 /// What a duplicate of an earlier call gets: its record, never a re-execution (spec 13.3).

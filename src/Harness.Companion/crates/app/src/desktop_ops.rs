@@ -403,6 +403,13 @@ impl DesktopManager {
         }
     }
 
+    /// A person's explicit request, from Settings, to be asked for desktop access now.
+    pub fn request_permission(&self) {
+        if let Some(backend) = &self.backend {
+            backend.request_permission();
+        }
+    }
+
     pub fn describe(&self) -> Result<DescribeResult, CallError> {
         let backend = self.backend()?;
         let readiness = backend.readiness();

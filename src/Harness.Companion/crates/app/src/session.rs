@@ -31,7 +31,6 @@ pub type Stream = WebSocketStream<tls::TlsStream>;
 pub struct Established {
     pub socket: Stream,
     pub welcome: WelcomeFrame,
-    pub server_cert: Option<PresentedCert>,
 }
 
 /// Why a session ended, for the supervisor.
@@ -73,7 +72,7 @@ pub async fn connect_socket(control_url: &str, trust: &TrustSource, identity: &C
 }
 
 /// Sends `hello` and waits for `welcome` or `refused` (spec 8.6).
-pub async fn handshake(mut socket: Stream, hello: HelloFrame, server_cert: Option<PresentedCert>) -> Result<Established, Failure> {
+pub async fn handshake(mut socket: Stream, hello: HelloFrame) -> Result<Established, Failure> {
     let text = serde_json::to_string(&Frame::Hello(hello)).map_err(|e| Failure::new(codes::INVALID_PARAMS, e.to_string()))?;
     tokio::time::timeout(WRITE_TIMEOUT, socket.send(Message::text(text)))
         .await
@@ -100,7 +99,7 @@ pub async fn handshake(mut socket: Stream, hello: HelloFrame, server_cert: Optio
                 if welcome.session_id.is_empty() {
                     return Err(Failure::new(codes::PROTOCOL_UNSUPPORTED, "Harness's welcome has no session."));
                 }
-                return Ok(Established { socket, welcome, server_cert });
+                return Ok(Established { socket, welcome });
             }
             Ok(Frame::Refused(RefusedFrame { code, message, retryable })) => return Err(Failure { code, message, retryable }),
             Ok(_) => continue,
@@ -133,7 +132,7 @@ pub fn channels(session_id: &str) -> SessionChannels {
 /// Runs the established session until it ends. `shutdown` ends it for Exit, and `planned` for a
 /// scheduled reconnect. Reader and writer share this task, but neither can block the other.
 pub async fn run(established: Established, channels: SessionChannels, dispatcher: Arc<Dispatcher>, shutdown: Arc<Notify>, planned: Arc<Notify>) -> SessionEnd {
-    let Established { socket, welcome, .. } = established;
+    let Established { socket, welcome } = established;
     let (mut sink, mut stream) = socket.split();
     let SessionChannels { link, mut control_rx, mut binary_rx } = channels;
     let heartbeat = Duration::from_secs(u64::from(welcome.heartbeat_seconds.clamp(1, 60) as u32));

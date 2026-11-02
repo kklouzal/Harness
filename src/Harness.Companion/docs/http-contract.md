@@ -155,6 +155,10 @@ Client certificate required. Refusal before upgrade uses the error body. After u
 frame is `hello`, answered by `welcome` or `refused`. `identity_conflict` and `protocol_unsupported`
 may come either way; the client handles both.
 
+A `refused` frame during a session states why Harness is ending it, for instance `registration_removed`
+on revocation, and is how a live device learns that. Any other closure is treated as connection loss.
+A frame the device cannot parse ends the connection with no effect, and it reconnects with backoff.
+
 ## GET /api/companion/updates/manifest?platform=&arch=
 
 Client certificate required. Shape frozen permanently (spec 18.1).
@@ -179,6 +183,30 @@ ranged request restarts the download from zero. `{version}` is percent-encoded (
 
 Client certificate required. Body `{}`. Best-effort uninstall revocation (spec 18.3); the device is
 revoked as in section 18.2. 204 on success. Local uninstall ignores any failure.
+
+## Device method conventions
+
+String values the schema leaves open, as the companion produces or accepts them:
+
+| Field | Values |
+| --- | --- |
+| `InspectResult.state`, `job_state.state` | `running`, `exited`, `timed_out`, `cancelled`, `failed` (could not be terminated or observed), `unknown` (the companion restarted). A spawn that fails returns an error from `process.start` with no job. |
+| `CallInspectResult.state` | `accepted`, `started`, `completed`, `error`, `cancelled`, `unknown`, `not_found` (with `result_expired`) |
+| `RecordingResult.state` | `recording`, `complete`, `capped`, `partial`, `failed` |
+| `UpdateState.state` | `current`, `downloading`, `ready`, `draining`, `applying`, `update_failed`, `update_blocked` |
+| `Action.op` | `move`, `click`, `pointer_down`, `pointer_up`, `drag`, `scroll`, `text`, `key_chord`, `key_down`, `key_up`, `hold`, `wait` |
+| `Action.button` | `left`, `right`, `middle` (default `left`) |
+| `Action.unit` | `pixels`, `wheel_ticks`, as advertised by `desktop.describe` |
+| `Action.method` | `auto`, `type`, `paste` (default `auto`) |
+| `hello.capabilities` | `process`, `pty`, `file`, `artifact`, plus `desktop` and `recording` when a backend opened |
+
+`file.read` returns at most 128 KiB per call, and its `sha256` covers the whole file, empty above
+64 MiB. `file.write` carries at most 180 KiB of raw data per call; larger files use
+`artifact.write_begin`, binary chunks, then `artifact.write_end`. `artifact.read` is one range of at
+most one chunk: the device sends one binary frame, Harness answers `artifact_ack` with
+`next_offset`, and only then does the call's `result` arrive. A zero-length range (at the end of the
+artifact) sends no frame. For `artifact.write_*`, the device answers each binary frame with
+`artifact_ack`. `desktop.acquire` from the same session and run returns the same `desktop_session_id`.
 
 ## Setup artifact trailer
 
