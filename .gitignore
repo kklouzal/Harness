@@ -28,3 +28,6 @@ __pycache__/
 /review/tensorfold-20261005/*.log
 /review/tensorfold-20261005/*-test-results/
 /review/tensorfold-20261005/live-stream-raw.txt
+
+# Companion Rust build output
+/src/Harness.Companion/target/

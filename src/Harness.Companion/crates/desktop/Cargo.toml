@@ -1,0 +1,10 @@
+[package]
+name = "harness-companion-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+harness-companion-protocol = { path = "../protocol" }
+thiserror.workspace = true

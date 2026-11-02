@@ -1,0 +1,11 @@
+[package]
+name = "harness-companion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+harness-companion-protocol = { path = "../protocol" }
+harness-companion-desktop = { path = "../desktop" }
+harness-companion-ui = { path = "../ui" }

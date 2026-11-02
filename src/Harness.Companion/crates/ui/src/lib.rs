@@ -1,0 +1,80 @@
+//! Tray, Activity and Settings (spec section 3.3). The app crate owns all state and passes snapshots;
+//! the UI owns no protocol, key or job logic and takes the main thread.
+use std::sync::Arc;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayState {
+    Idle,
+    Working,
+    Controlling,
+    Stopped,
+    Disconnected,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActivityEvent {
+    pub at: String,
+    pub agent: Option<String>,
+    pub conversation: Option<String>,
+    pub summary: String,
+    /// `running`, `ok`, `error`, `cancelled` or `unknown`.
+    pub status: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ActivitySnapshot {
+    pub current: Vec<ActivityEvent>,
+    pub recent: Vec<ActivityEvent>,
+    /// Live output of running jobs: (label, last bytes as lossy text).
+    pub outputs: Vec<(String, String)>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SettingsSnapshot {
+    pub computer_name: String,
+    pub harness_url: String,
+    pub instance_id: String,
+    pub registration: String,
+    pub connection: String,
+    pub last_error: Option<String>,
+    pub certificate_expiry: Option<String>,
+    pub trust: String,
+    pub start_at_sign_in: bool,
+    pub desktop_readiness: String,
+    pub version: String,
+    pub update_state: String,
+    pub agent_stopped: bool,
+    pub tooltip: String,
+}
+
+/// What the UI asks of the app. All calls return quickly; the app does the work elsewhere.
+pub trait UiHost: Send + Sync {
+    fn tray_state(&self) -> TrayState;
+    fn activity(&self) -> ActivitySnapshot;
+    fn settings(&self) -> SettingsSnapshot;
+    fn stop_agent(&self);
+    fn resume_agent(&self);
+    fn exit(&self);
+    fn retry_connection(&self);
+    fn set_start_at_sign_in(&self, enabled: bool);
+    /// Validates and applies a registration file; the result text is shown to the user.
+    fn import_registration(&self, path: &std::path::Path) -> Result<String, String>;
+    /// Secret-free diagnostics text.
+    fn diagnostics(&self) -> String;
+    /// True once the UI should close because the app is exiting.
+    fn should_exit(&self) -> bool;
+    /// True when another launch asked to show Settings; clears the request.
+    fn take_show_settings_request(&self) -> bool;
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum UiError {
+    #[error("{0}")]
+    Unavailable(String),
+}
+
+/// Runs until `host.should_exit()`. Falls back to an always-visible window when no tray host exists.
+pub fn run(host: Arc<dyn UiHost>) -> Result<(), UiError> {
+    let _ = host;
+    Err(UiError::Unavailable("UI not implemented yet".into()))
+}
