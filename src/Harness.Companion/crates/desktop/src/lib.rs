@@ -3,6 +3,11 @@
 //! performs the operations and reports what actually happened.
 use std::time::Duration;
 
+mod keys;
+#[cfg(target_os = "linux")]
+pub mod linux;
+mod recording;
+
 #[derive(Debug, thiserror::Error)]
 pub enum DesktopError {
     /// `code` is a value of `harness_companion_protocol::errors`.
@@ -52,6 +57,9 @@ pub struct RawFrame {
     pub generation: u64,
 }
 
+/// What to capture. `display_id` of `None` means the primary display. `crop` is `(x, y, width,
+/// height)` in OS units relative to that display's top-left; a crop outside it is
+/// `coordinates_invalid`, never clamped.
 #[derive(Debug, Clone, Default)]
 pub struct CaptureRegion {
     pub display_id: Option<String>,
@@ -133,8 +141,13 @@ pub trait RecordingSession: Send {
 
 /// Selects the backend from the running session: Win32 on Windows; Wayland portal or X11 on Linux.
 pub fn open_backend() -> Result<Box<dyn DesktopBackend>, DesktopError> {
+    #[cfg(target_os = "linux")]
+    return linux::open_backend();
+    #[cfg(windows)]
+    return windows_backend::open_backend();
+    #[allow(unreachable_code)]
     Err(DesktopError::Failed {
         code: harness_companion_protocol::errors::CAPABILITY_MISSING,
-        message: "desktop backends are not implemented yet".into(),
+        message: "this platform has no desktop backend".into(),
     })
 }
