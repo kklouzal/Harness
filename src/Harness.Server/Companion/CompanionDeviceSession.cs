@@ -6,15 +6,30 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.Json.Serialization.Metadata;
 using System.Threading.Channels;
 
 internal static class CompanionFrames
 {
+    // Absent and null both mean "none" for an optional field, as the Rust side omits them. Every
+    // field the wire types declare non-nullable must be present: a frame missing one is rejected
+    // rather than silently misread (specification section 13.1).
     internal static readonly JsonSerializerOptions ReadOptions = new()
     {
         RespectNullableAnnotations = true,
-        RespectRequiredConstructorParameters = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        TypeInfoResolver = new DefaultJsonTypeInfoResolver
+        {
+            Modifiers =
+            {
+                static info =>
+                {
+                    if (info.Kind != JsonTypeInfoKind.Object) return;
+                    foreach (var property in info.Properties)
+                        if (!property.IsSetNullable) property.IsRequired = true;
+                }
+            }
+        }
     };
 
     internal static readonly JsonDocumentOptions DocumentOptions = new()
@@ -672,9 +687,9 @@ internal sealed class CompanionDeviceSession
             }
             await WaitForAcknowledgmentAsync(transfer, size, cancellationToken);
         }
-        catch (Exception exception) when (exception is ChannelClosedException or WebSocketException or TaskCanceledException or TimeoutException)
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested
+            && exception is ChannelClosedException or WebSocketException or OperationCanceledException or TimeoutException or IOException)
         {
-            if (cancellationToken.IsCancellationRequested) throw;
             return Unknown(transferId, true, "The connection ended during the artifact transfer.");
         }
         finally

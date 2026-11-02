@@ -503,4 +503,261 @@ public sealed class DeploymentConfigurationTests
         Assert.True(kubernetes.IndexOf("- name: upstream-credential-key\n              mountPath", StringComparison.Ordinal)
             < kubernetes.IndexOf("- name: exec-runtime", StringComparison.Ordinal));
     }
+
+    private static string Deploy(string file) => File.ReadAllText(Path.Combine(RepositoryRoot, "deploy", file));
+
+    private static string[] Documents(string yaml) => Regex.Split(yaml, @"(?m)^---\s*$");
+
+    private static string Kind(string yaml, string kind, string name) => Assert.Single(Documents(yaml), document =>
+        Regex.IsMatch(document, $@"(?m)^kind: {Regex.Escape(kind)}\s*$") && Regex.IsMatch(document, $@"(?m)^  name: {Regex.Escape(name)}\s*$"));
+
+    // The boundary of companion specification sections 5.2 and 8.2, locked in.
+    [Fact]
+    public void TheCompanionProxyHoldsOnlyItsOwnKeyAndNeverTheOwnerKey()
+    {
+        var proxy = Deploy("kubernetes/companion-proxy.yaml");
+        var deployment = Kind(proxy, "Deployment", "harness-companion-proxy");
+        Assert.Contains("name: harness-companion-proxy-key", deployment, StringComparison.Ordinal);
+        Assert.DoesNotContain("harness-proxy-key", deployment, StringComparison.Ordinal);
+        Assert.DoesNotContain("name: HARNESS_PROXY_KEY\n", deployment, StringComparison.Ordinal);
+        Assert.Contains("automountServiceAccountToken: false", deployment, StringComparison.Ordinal);
+        Assert.Matches(@"(?s)name: companion-tls\s+secret:\s+secretName: harness-companion-tls\s+optional: true", deployment);
+        Assert.Matches(@"(?s)name: trust-bundle\s+configMap:\s+name: harness-trust-bundle\s+optional: true", deployment);
+        Assert.Matches(@"(?s)name: nginx-run\s+emptyDir:\s+medium: Memory", deployment);
+        Assert.Contains("readOnlyRootFilesystem: true", deployment, StringComparison.Ordinal);
+        // The same image as web, running its own configuration.
+        var web = Deploy("kubernetes/web.yaml");
+        var tag = Regex.Match(web, @"image: harness-web:(\S+)").Groups[1].Value;
+        Assert.Contains($"image: harness-web:{tag}", deployment, StringComparison.Ordinal);
+        Assert.Contains("/etc/nginx/nginx-companion.conf", deployment, StringComparison.Ordinal);
+        // Readiness is the plain health port and never depends on the watcher or the server.
+        Assert.Matches(@"(?s)readinessProbe:\s+httpGet:\s+path: /healthz\s+port: health", deployment);
+        Assert.DoesNotContain("exec:", deployment, StringComparison.Ordinal);
+
+        var service = Kind(proxy, "Service", "harness-companion-proxy");
+        Assert.Contains("type: LoadBalancer", service, StringComparison.Ordinal);
+        Assert.Contains("io.cilium/lb-ipam-ips: 172.16.8.19", service, StringComparison.Ordinal);
+        Assert.Matches(@"(?s)port: 443\s+targetPort: https", service);
+
+        // The web and execution containers never see the companion key; only the server's gate does.
+        Assert.DoesNotContain("harness-companion-proxy-key", web, StringComparison.Ordinal);
+        var server = Deploy("kubernetes/server.yaml");
+        var core = server[server.IndexOf("        - name: server\n", StringComparison.Ordinal)..server.IndexOf("        - name: exec-runtime", StringComparison.Ordinal)];
+        var execution = server[server.IndexOf("        - name: exec-runtime", StringComparison.Ordinal)..];
+        Assert.Matches(@"(?s)name: ApiAccess__CompanionProxyKey\s+valueFrom:\s+secretKeyRef:\s+name: harness-companion-proxy-key", core);
+        Assert.DoesNotContain("harness-companion-proxy-key", execution, StringComparison.Ordinal);
+        Assert.DoesNotContain("companion-tls", server, StringComparison.Ordinal);
+        Assert.Matches(@"(?s)name: ApiAccess__AllowedHosts\s+value: 172\.16\.8\.18", core);
+        Assert.Matches(@"(?s)name: HttpsAutomation__CompanionExternalAddress\s+value: 172\.16\.8\.19", core);
+    }
+
+    [Fact]
+    public void TheServerHasNoSecretAccessAndOnlyPublicCertificatesAreProjected()
+    {
+        var rbac = Deploy("kubernetes/tls-automation-rbac.yaml") + Deploy("kubernetes/ingress-automation.yaml");
+        Assert.DoesNotContain("secrets", rbac, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("pods", rbac, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("jobs", rbac, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("serviceaccounts", rbac, StringComparison.OrdinalIgnoreCase);
+        var server = Deploy("kubernetes/server.yaml");
+        Assert.Matches(@"(?s)name: harness-public-ca\s+secret:\s+secretName: harness-local-ca\s+optional: true\s+items:\s+- key: tls\.crt\s+path: ca\.crt", server);
+        Assert.Matches(@"(?s)name: harness-public-device-ca\s+secret:\s+secretName: harness-device-ca\s+optional: true\s+items:\s+- key: tls\.crt\s+path: ca\.crt", server);
+        Assert.DoesNotContain("tls.key", server, StringComparison.Ordinal);
+        // Later generations are read-only for the server.
+        var role = Kind(Deploy("kubernetes/tls-automation-rbac.yaml"), "Role", "harness-tls-automation");
+        var patchable = role[..role.IndexOf("Status of later generations", StringComparison.Ordinal)];
+        Assert.DoesNotContain("-g2", patchable, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheServerAdmissionPolicyPinsEveryKindItCanCreate()
+    {
+        var policy = Deploy("kubernetes/admission-policy.yaml");
+        var binding = Kind(policy, "ValidatingAdmissionPolicyBinding", "harness-server-certificates");
+        Assert.Matches(@"validationActions:\s+- Deny", binding);
+        Assert.Contains("kubernetes.io/metadata.name: harness", binding, StringComparison.Ordinal);
+        Assert.Contains("failurePolicy: Fail", policy, StringComparison.Ordinal);
+        Assert.Contains("request.userInfo.username == 'system:serviceaccount:harness:harness-server'", policy, StringComparison.Ordinal);
+        foreach (var required in new[]
+        {
+            "^harness-device-issuer(-g[2-9])?$",
+            "['digital signature', 'client auth']",
+            "duration(object.spec.duration) <= duration('2160h')",
+            "!has(object.spec.isCA) || object.spec.isCA == false",
+            "['harness-local-ca', 'harness-device-ca', 'harness-tls', 'harness-companion-tls']",
+            "'Harness Local CA'",
+            "'Harness Device CA'",
+            "^harness-local-ca(-g[2-9])?$",
+            "!has(object.spec.uris)",
+            "!has(object.spec.ipAddresses)",
+            "variables.name == 'harness-companion-tls' ? 2 : 1",
+            "harness-selfsigned-bootstrap",
+            "harness-device-issuer",
+            "variables.name == 'harness-trust-bundle'"
+        })
+            Assert.Contains(required, policy, StringComparison.Ordinal);
+        var ingress = Deploy("kubernetes/ingress-automation.yaml");
+        Assert.Contains("object.metadata.name == 'harness'", ingress, StringComparison.Ordinal);
+        Assert.Contains("backend.service.name == 'harness-web'", ingress, StringComparison.Ordinal);
+        Assert.Contains("secretName == 'harness-tls'", ingress, StringComparison.Ordinal);
+        Assert.Contains("validationActions:", ingress, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheRootRotatorHasItsOwnNarrowIdentityAndNothingOfTheServers()
+    {
+        var rotator = Deploy("kubernetes/root-rotator.yaml");
+        var role = Kind(rotator, "Role", "harness-root-rotator");
+        var secrets = Regex.Match(role, @"(?s)resources:\s+- secrets\s+resourceNames:\s+(?<names>(?:- \S+\s+)+)verbs:\s+- get\s").Groups["names"].Value;
+        Assert.Equal(Enumerable.Range(2, 8).Select(generation => $"harness-local-ca-g{generation}").ToArray(),
+            Regex.Matches(secrets, @"- (\S+)").Select(match => match.Groups[1].Value).ToArray());
+        Assert.Single(Regex.Matches(role, @"- secrets\b"));
+        Assert.DoesNotContain("harness-local-ca\n    verbs:\n      - get\n  # Kubernetes", role, StringComparison.Ordinal);
+
+        var cronJob = Kind(rotator, "CronJob", "harness-root-rotator");
+        Assert.Contains("concurrencyPolicy: Forbid", cronJob, StringComparison.Ordinal);
+        Assert.Contains("serviceAccountName: harness-root-rotator", cronJob, StringComparison.Ordinal);
+        Assert.Contains("- --harness-root-rotator", cronJob, StringComparison.Ordinal);
+        Assert.Contains("readOnlyRootFilesystem: true", cronJob, StringComparison.Ordinal);
+        Assert.DoesNotContain("secretKeyRef", cronJob, StringComparison.Ordinal);
+        Assert.DoesNotContain("volumeMounts", cronJob, StringComparison.Ordinal);
+        Assert.DoesNotContain("HARNESS_ROTATE_NOW", cronJob, StringComparison.Ordinal);
+        Assert.DoesNotContain("ConnectionStrings", cronJob, StringComparison.Ordinal);
+        Assert.DoesNotContain("ApiAccess", cronJob, StringComparison.Ordinal);
+        var server = Deploy("kubernetes/server.yaml");
+        var image = Regex.Match(server, @"image: harness-server:(\S+)").Groups[1].Value;
+        Assert.Contains($"image: harness-server:{image}", cronJob, StringComparison.Ordinal);
+
+        var policy = Kind(rotator, "ValidatingAdmissionPolicy", "harness-root-rotator");
+        Assert.Contains("request.userInfo.username == 'system:serviceaccount:harness:harness-root-rotator'", policy, StringComparison.Ordinal);
+        Assert.Contains("failurePolicy: Fail", policy, StringComparison.Ordinal);
+        foreach (var required in new[] { "^harness-local-ca-g[2-9]$", "^harness-device-ca-g[2-9]$", "^harness-cross-g[2-9]$", "^harness-retire-g[1-8]$", "harness-selfsigned-bootstrap" })
+            Assert.Contains(required, policy, StringComparison.Ordinal);
+        Assert.Contains("request.operation == 'UPDATE' && variables.name == 'harness-trust-bundle'", policy, StringComparison.Ordinal);
+
+        var network = Kind(rotator, "CiliumNetworkPolicy", "harness-root-rotator");
+        Assert.Contains("kube-apiserver", network, StringComparison.Ordinal);
+        Assert.DoesNotContain("egressDeny", network, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NetworkPolicyKeepsTheServerPodFromTheCompanionProxyToo()
+    {
+        var policy = Deploy("kubernetes/network-policy.yaml");
+        Assert.Matches(@"(?s)app\.kubernetes\.io/component: companion-proxy", policy);
+        Assert.Contains("172.16.8.19/32", policy, StringComparison.Ordinal);
+        Assert.Contains("172.16.8.17/32", policy, StringComparison.Ordinal);
+        Assert.Contains("172.16.8.18/32", policy, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheKustomizationDeploysTheWholeBoundary()
+    {
+        var kustomization = Deploy("kubernetes/kustomization.yaml");
+        foreach (var resource in new[] { "admission-policy.yaml", "ingress-automation.yaml", "root-rotator.yaml", "companion-proxy.yaml", "tls-automation-rbac.yaml", "network-policy.yaml" })
+            Assert.Contains($"- {resource}", kustomization, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheWebProxyRefusesTheCompanionFamilyAndServesNoClientCertificates()
+    {
+        var config = Deploy("nginx.conf");
+        // Regex, so case and percent-encoding variants of the path are caught before the /api/ prefix.
+        Assert.Contains("location ~* ^/api/companion(/|$) {", config, StringComparison.Ordinal);
+        var family = config[config.IndexOf("location ~* ^/api/companion", StringComparison.Ordinal)..];
+        Assert.Contains("return 404;", family[..family.IndexOf('}')], StringComparison.Ordinal);
+        Assert.DoesNotContain("ssl_verify_client", config, StringComparison.Ordinal);
+        Assert.DoesNotContain("ssl_client_certificate", config, StringComparison.Ordinal);
+        var api = config[config.IndexOf("location /api/ {", StringComparison.Ordinal)..];
+        api = api[..api.IndexOf('}')];
+        foreach (var header in new[] { "X-Harness-Client-Verify", "X-Harness-Client-Cert", "X-Harness-Companion-Proxy-Key" })
+            Assert.Contains($"proxy_set_header {header} \"\";", api, StringComparison.Ordinal);
+        // $scheme is what the HTTPS rule reads once NGINX terminates TLS.
+        Assert.Contains("proxy_set_header X-Forwarded-Proto $scheme;", api, StringComparison.Ordinal);
+        Assert.Contains("listen 8443 ssl;", config, StringComparison.Ordinal);
+        Assert.Contains("include /run/harness-tls/tls-active.conf;", config, StringComparison.Ordinal);
+
+        var web = Deploy("kubernetes/web.yaml");
+        Assert.Matches(@"(?s)name: browser-tls\s+secret:\s+secretName: harness-tls\s+optional: true", web);
+        Assert.Matches(@"(?s)name: https\s+port: 443\s+targetPort: https", web);
+        // Port 80 stays for LAN recovery.
+        Assert.Matches(@"(?s)name: harness-web-lan.*name: http\s+port: 80", web);
+        Assert.DoesNotContain("harness-companion-tls", web, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheCompanionProxyConfigurationMatchesTheContract()
+    {
+        var config = Deploy("nginx-companion.conf");
+        foreach (var required in new[]
+        {
+            "ssl_protocols TLSv1.3;", "ssl_session_tickets off;", "ssl_session_cache off;", "client_max_body_size 256k;",
+            "location /api/companion/ {", "proxy_set_header X-Harness-Client-Verify $ssl_client_verify;",
+            "proxy_set_header X-Harness-Client-Cert $ssl_client_escaped_cert;", "include /run/harness-companion-key.conf;",
+            "proxy_set_header X-Harness-Proxy-Key \"\";", "proxy_buffering off;", "proxy_read_timeout 60s;",
+            "include /run/harness-tls/tls-active.conf;", "location = /healthz {", "listen 8081;"
+        })
+            Assert.Contains(required, config, StringComparison.Ordinal);
+        // The hostname is named only by the certificate, and sockets must survive a reload.
+        foreach (var path in new[] { "nginx-companion.conf", "nginx.conf", "nginx-tls-watcher.sh" })
+        {
+            var text = Deploy(path).Split('\n').Where(line => !line.TrimStart().StartsWith('#'));
+            Assert.DoesNotContain(text, line => line.Contains("worker_shutdown_timeout", StringComparison.Ordinal));
+        }
+        Assert.DoesNotContain("server_name harness", config, StringComparison.Ordinal);
+        var watcher = Deploy("nginx-tls-watcher.sh");
+        Assert.Contains("ssl_reject_handshake on;", watcher, StringComparison.Ordinal);
+        Assert.Contains("ssl_verify_client optional;", watcher, StringComparison.Ordinal);
+        Assert.Contains("ssl_verify_depth 2;", watcher, StringComparison.Ordinal);
+        Assert.Contains(@"cross-certificates.pem", watcher, StringComparison.Ordinal);
+        var key = Deploy("nginx-proxy-key.sh");
+        Assert.Contains("HARNESS_PROXY_KEY_VARIABLE", key, StringComparison.Ordinal);
+        Assert.Contains("HARNESS_PROXY_KEY_HEADER", key, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheImagesBakeThePinnedPayloadsAndTheProxyRoles()
+    {
+        var server = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        var toolchain = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Companion/rust-toolchain.toml"));
+        var channel = Regex.Match(toolchain, "channel = \"([^\"]+)\"").Groups[1].Value;
+        Assert.Matches($@"FROM rust:{Regex.Escape(channel)}-slim-bookworm@sha256:[0-9a-f]{{64}} AS companion-toolchain", server);
+        Assert.Contains($"ARG COMPANION_RUST_VERSION={channel}", server, StringComparison.Ordinal);
+        Assert.Contains("--target x86_64-unknown-linux-gnu", server, StringComparison.Ordinal);
+        Assert.Contains("--target x86_64-pc-windows-gnu", server, StringComparison.Ordinal);
+        Assert.Contains("cargo build --release --locked", server, StringComparison.Ordinal);
+        Assert.Contains("COPY --from=companion-payloads /opt/harness/companion /opt/harness/companion", server, StringComparison.Ordinal);
+        var ignore = File.ReadAllLines(Path.Combine(RepositoryRoot, ".dockerignore"));
+        Assert.Contains("src/Harness.Companion/target", ignore);
+
+        var web = File.ReadAllText(Path.Combine(RepositoryRoot, "web/Dockerfile"));
+        Assert.Contains("/docker-entrypoint.d/16-harness-tls-watcher.sh", web, StringComparison.Ordinal);
+        Assert.Contains("deploy/nginx-companion.conf /etc/nginx/companion/default.conf", web, StringComparison.Ordinal);
+        Assert.Contains("/etc/nginx/nginx-companion.conf", web, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void TheIngressRemovalIsOneReviewedChange()
+    {
+        var patch = Deploy("kubernetes/remove-ingress.patch");
+        Assert.Contains("-  - ingress-automation.yaml", patch, StringComparison.Ordinal);
+        Assert.Contains("HttpsAutomation__ManageIngress", patch, StringComparison.Ordinal);
+        Assert.Contains("+              value: 172.16.8.18", patch, StringComparison.Ordinal);
+        var readme = Deploy("kubernetes/README.md");
+        Assert.Contains("remove-ingress.patch", readme, StringComparison.Ordinal);
+        var check = new ProcessStartInfo("git") { RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = RepositoryRoot };
+        foreach (var argument in new[] { "apply", "--check", "deploy/kubernetes/remove-ingress.patch" }) check.ArgumentList.Add(argument);
+        using var process = Process.Start(check)!;
+        var error = process.StandardError.ReadToEnd();
+        process.WaitForExit();
+        Assert.True(process.ExitCode == 0, error);
+    }
+
+    [Fact]
+    public void ComposeExposesTheAllowedHostsAndCarriesNoCompanionProxy()
+    {
+        var compose = File.ReadAllText(Path.Combine(RepositoryRoot, "compose.yaml"));
+        Assert.Contains("ApiAccess__AllowedHosts: ${HARNESS_ALLOWED_HOSTS:-}", compose, StringComparison.Ordinal);
+        Assert.DoesNotContain("CompanionProxyKey", compose, StringComparison.Ordinal);
+    }
 }

@@ -1,0 +1,31 @@
+Milestone G's last step, as one reviewed change. Apply it only after the owner has moved the
+browser hostname's DNS record to 172.16.8.18 (deploy/kubernetes/README.md#moving-browser-https-off-the-ingress).
+It stops Harness managing the Ingress, removes the Role and admission policy that existed only for it,
+reports the proxy's address, and makes the HTTPS rule read only NGINX's truthful $scheme.
+
+diff --git a/deploy/kubernetes/kustomization.yaml b/deploy/kubernetes/kustomization.yaml
+--- a/deploy/kubernetes/kustomization.yaml
++++ b/deploy/kubernetes/kustomization.yaml
+@@ -4,7 +4,6 @@ resources:
+   - namespace.yaml
+   - tls-automation-rbac.yaml
+   - admission-policy.yaml
+-  - ingress-automation.yaml
+   - root-rotator.yaml
+   - workspace-storage.yaml
+   - storage-credentials.yaml
+diff --git a/deploy/kubernetes/server.yaml b/deploy/kubernetes/server.yaml
+--- a/deploy/kubernetes/server.yaml
++++ b/deploy/kubernetes/server.yaml
+@@ -128,8 +128,10 @@ spec:
+               value: harness
+             - name: HttpsAutomation__IngressClassName
+               value: nginx
++            - name: HttpsAutomation__ManageIngress
++              value: "false"
+             - name: HttpsAutomation__ExternalAddress
+-              value: 172.16.8.17
++              value: 172.16.8.18
+             - name: HttpsAutomation__CompanionExternalAddress
+               value: 172.16.8.19
+             # Owner routes refuse any other Host (docs/architecture.md#trust-boundaries). The plain-HTTP

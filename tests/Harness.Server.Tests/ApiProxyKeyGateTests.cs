@@ -27,6 +27,78 @@ public sealed class ApiProxyKeyGateTests : IClassFixture<TestApplicationFactory>
             [new KeyValuePair<string, string?>(ApiProxyKeyGate.ConfigurationKey, key)]).Build(),
         NullLogger.Instance);
 
+    private const string CompanionKey = HarnessWebApplicationFactory.CompanionProxyKey;
+
+    private static ApiProxyKeyGate BothKeysGate(string? companionKey = CompanionKey) => ApiProxyKeyGate.FromConfiguration(
+        new ConfigurationBuilder().AddInMemoryCollection(
+        [
+            new KeyValuePair<string, string?>(ApiProxyKeyGate.ConfigurationKey, Key),
+            new KeyValuePair<string, string?>(ApiProxyKeyGate.CompanionConfigurationKey, companionKey)
+        ]).Build(),
+        NullLogger.Instance);
+
+    private static HttpRequest CompanionRequest(string path, params string[] keys)
+    {
+        var context = new DefaultHttpContext();
+        context.Request.Path = path;
+        if (keys.Length > 0) context.Request.Headers[ApiProxyKeyGate.CompanionHeaderName] = keys;
+        return context.Request;
+    }
+
+    // A50: neither key admits the other's routes, whichever spelling of the path is used.
+    [Theory]
+    [InlineData("/api/companion/connect")]
+    [InlineData("/api/Companion/connect")]
+    [InlineData("/API/COMPANION/CONNECT")]
+    [InlineData("/api/companion")]
+    [InlineData("/api/COMPANION")]
+    [InlineData("/api/companion/")]
+    public void TheCompanionFamilyAdmitsOnlyTheCompanionKey(string path)
+    {
+        var gate = BothKeysGate();
+        Assert.True(ApiProxyKeyGate.IsCompanionRoute(new PathString(path)));
+        Assert.True(gate.Admits(CompanionRequest(path, CompanionKey)));
+        Assert.False(gate.Admits(Request(path, Key)));
+        Assert.False(gate.Admits(Request(path)));
+        Assert.False(gate.Admits(CompanionRequest(path, Key)));
+        Assert.False(gate.Admits(CompanionRequest(path, CompanionKey, CompanionKey)));
+        Assert.False(BothKeysGate(null).Admits(CompanionRequest(path, CompanionKey)));
+    }
+
+    [Theory]
+    [InlineData("/api/me")]
+    [InlineData("/api/companionx")]
+    [InlineData("/api/companion-settings")]
+    [InlineData("/api/devices")]
+    [InlineData("/")]
+    public void OwnerRoutesAdmitOnlyTheOwnerKey(string path)
+    {
+        var gate = BothKeysGate();
+        Assert.False(ApiProxyKeyGate.IsCompanionRoute(new PathString(path)));
+        Assert.True(gate.Admits(Request(path, Key)));
+        Assert.False(gate.Admits(CompanionRequest(path, CompanionKey)));
+    }
+
+    [Fact]
+    public void TheTwoKeysMustDifferAndTheCompanionKeyObeysTheSameAlphabet()
+    {
+        Assert.Throws<InvalidOperationException>(() => BothKeysGate(Key));
+        Assert.Throws<InvalidOperationException>(() => BothKeysGate("short"));
+        Assert.Throws<InvalidOperationException>(() => BothKeysGate(CompanionKey + "\""));
+    }
+
+    [Fact]
+    public async Task TheServerRefusesEachKeyOnTheOtherFamily()
+    {
+        using var direct = _factory.Server.CreateClient();
+        using var owner = new HttpRequestMessage(HttpMethod.Get, "/api/Companion/trust") { Headers = { { ApiProxyKeyGate.HeaderName, Key } } };
+        using var refused = await direct.SendAsync(owner);
+        Assert.Equal(HttpStatusCode.Forbidden, refused.StatusCode);
+        using var companion = new HttpRequestMessage(HttpMethod.Get, "/api/me") { Headers = { { ApiProxyKeyGate.CompanionHeaderName, CompanionKey } } };
+        using var refusedOwner = await direct.SendAsync(companion);
+        Assert.Equal(HttpStatusCode.Forbidden, refusedOwner.StatusCode);
+    }
+
     private static HttpRequest Request(string path, params string[] keys)
     {
         var context = new DefaultHttpContext();

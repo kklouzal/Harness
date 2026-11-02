@@ -1,0 +1,1084 @@
+using System.Net;
+using System.Net.Http.Json;
+using System.Net.WebSockets;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
+using Microsoft.Extensions.Logging;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Enrollment, renewal, device authentication and removal through the real routes and PostgreSQL. The
+// signer stands in for cert-manager and signs for real, so everything downstream sees true certificates.
+public sealed class CompanionPostgreSqlTests
+{
+    private sealed class FakeSigner(CompanionTestPki pki) : ICompanionCertificateSigner
+    {
+        internal readonly object Gate = new();
+        internal readonly List<string> Submissions = [];
+        internal readonly List<string> Deleted = [];
+        internal readonly Dictionary<string, string> Issued = new();
+        internal bool Unavailable { get; set; }
+        internal bool Hold { get; set; }
+        internal TimeSpan? LeafLifetime { get; set; }
+        internal DateTimeOffset? LeafNotBefore { get; set; }
+        internal Func<Task>? BeforeIssue { get; set; }
+        internal Func<byte[], string>? ChainOverride { get; set; }
+        internal string? LastIssuer { get; private set; }
+
+        public async Task<CompanionSigningResult> SubmitAsync(string requestName, byte[] csrDer, string issuerName, CancellationToken cancellationToken)
+        {
+            if (Unavailable) throw new HttpRequestException("cert-manager is down");
+            lock (Gate)
+            {
+                Submissions.Add(requestName);
+                LastIssuer = issuerName;
+            }
+            if (Hold) return new(CompanionSigningState.Pending, null, null);
+            if (BeforeIssue is { } before) await before();
+            lock (Gate)
+            {
+                if (!Issued.TryGetValue(requestName, out var chain))
+                    Issued[requestName] = chain = ChainOverride?.Invoke(csrDer) ?? pki.SignChain(csrDer, LeafLifetime, LeafNotBefore);
+                return new(CompanionSigningState.Issued, chain, null);
+            }
+        }
+
+        public Task DeleteAsync(string requestName, CancellationToken cancellationToken)
+        {
+            lock (Gate) Deleted.Add(requestName);
+            return Task.CompletedTask;
+        }
+    }
+
+    private sealed class AdjustableTime : TimeProvider
+    {
+        internal TimeSpan Offset { get; set; }
+        public override DateTimeOffset GetUtcNow() => base.GetUtcNow() + Offset;
+    }
+
+    private sealed class Fixture : IAsyncDisposable
+    {
+        internal readonly string ConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        internal readonly AdjustableTime Time = new();
+        internal readonly CompanionTestPki Pki = new();
+        internal readonly FakeSigner Signer;
+        internal CurrentUser Owner = null!;
+        internal DatabaseApplicationFactory Factory = null!;
+        internal HttpClient Owners = null!;
+        internal HttpClient Devices = null!;
+        internal Guid InstanceId;
+        internal CompanionDeviceRouter Router = null!;
+        internal string PayloadRoot = null!;
+
+        internal Fixture() => Signer = new FakeSigner(Pki);
+
+        internal static async Task<Fixture> CreateAsync(bool withPayloads = true)
+        {
+            var fixture = new Fixture();
+            await fixture.InitializeAsync(withPayloads);
+            return fixture;
+        }
+
+        private async Task InitializeAsync(bool withPayloads)
+        {
+            Owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+                ConnectionString, $"companion-{Guid.NewGuid():N}", "Companion test"));
+            PayloadRoot = Path.Combine(Path.GetTempPath(), "harness-companion-tests-" + Guid.NewGuid().ToString("N"));
+            if (withPayloads) WritePayloads();
+            Factory = new DatabaseApplicationFactory(ConnectionString, Owner, configureServices: services =>
+            {
+                services.RemoveAll<TimeProvider>();
+                services.AddSingleton<TimeProvider>(Time);
+                services.RemoveAll<ICompanionCertificateSigner>();
+                services.AddSingleton<ICompanionCertificateSigner>(Signer);
+                services.RemoveAll<HttpsAutomationSettings>();
+                services.AddSingleton(new HttpsAutomationSettings(
+                    true, new Uri("https://kubernetes.invalid/"), "harness", "/token", "/ca.crt", "/public-ca.crt", "nginx", "172.16.8.17", "172.16.8.19"));
+                services.RemoveAll<CompanionPayloadStore>();
+                services.AddSingleton(sp => new CompanionPayloadStore(
+                    new ConfigurationBuilder().AddInMemoryCollection(
+                        [new KeyValuePair<string, string?>(CompanionPayloadStore.RootConfigurationKey, PayloadRoot)]).Build(),
+                    sp.GetRequiredService<ILogger<CompanionPayloadStore>>()));
+            });
+            Owners = Factory.CreateClient();
+            Devices = Factory.Server.CreateClient();
+            Devices.DefaultRequestHeaders.Add(ApiProxyKeyGate.CompanionHeaderName, HarnessWebApplicationFactory.CompanionProxyKey);
+            Router = Factory.Services.GetRequiredService<CompanionDeviceRouter>();
+            var instances = Factory.Services.GetRequiredService<CompanionInstanceStore>();
+            InstanceId = (await instances.GetInstanceAsync(CancellationToken.None)).InstanceId;
+            await instances.SetManagedHostnameAsync("harness.example.test", CancellationToken.None);
+            await instances.SetCompanionHostnameAsync("harness-companion.example.test", null, null, CancellationToken.None);
+            Factory.Services.GetRequiredService<CompanionTrustView>().Publish(Pki.Bundle(InstanceId));
+        }
+
+        private void WritePayloads()
+        {
+            var directory = Path.Combine(PayloadRoot, "0.1.0+abcdef012345");
+            Directory.CreateDirectory(directory);
+            var payload = Encoding.ASCII.GetBytes("PREBUILT-COMPANION-BINARY" + new string('x', 1000));
+            File.WriteAllBytes(Path.Combine(directory, "harness-companion-linux-x86_64"), payload);
+            File.WriteAllText(Path.Combine(directory, "manifest.json"), JsonSerializer.Serialize(new
+            {
+                schema = 1,
+                version = "0.1.0+abcdef012345",
+                protocol_min = 1,
+                protocol_max = 1,
+                launcher_contract = 1,
+                payloads = new[]
+                {
+                    new
+                    {
+                        platform = "linux", arch = "x86_64", file = "harness-companion-linux-x86_64",
+                        setup_file_name = "harness-companion-setup-0.1.0+abcdef012345-x86_64", format = "executable",
+                        sha256 = Convert.ToHexStringLower(SHA256.HashData(payload)), size = (long)payload.Length,
+                        os_minimum = "Ubuntu 26.04", desktop_backends = new[] { "kde-plasma-x11" }, browsers = new[] { "chrome" }
+                    }
+                }
+            }));
+        }
+
+        internal HttpRequestMessage HttpsOwner(HttpMethod method, string path) => new(method, path)
+        {
+            Headers = { { "X-Forwarded-Proto", "https" } }
+        };
+
+        internal async Task<(Guid EnrollmentId, Guid DeviceId)> CreateEnrollmentAsync(string platform = "linux")
+        {
+            using var request = HttpsOwner(HttpMethod.Post, "/api/devices/enrollments");
+            request.Content = JsonContent.Create(new { platform, architecture = "x86_64", delivery = "installer" });
+            using var response = await Owners.SendAsync(request);
+            Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+            var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+            return (json.GetProperty("enrollmentId").GetGuid(), json.GetProperty("deviceId").GetGuid());
+        }
+
+        internal async Task<string> DownloadRegistrationAsync(Guid enrollmentId)
+        {
+            using var request = HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{enrollmentId}/registration");
+            using var response = await Owners.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+            return json.GetProperty("enrollment_secret").GetString()!;
+        }
+
+        internal sealed record Enrolled(Guid DeviceId, ECDsa Key, string LeafPem, string Serial);
+
+        internal object EnrollBody(Guid enrollmentId, Guid deviceId, Guid operationId, string secret, byte[] csr, Guid? instance = null) => new
+        {
+            instance_id = instance ?? InstanceId,
+            device_id = deviceId,
+            enrollment_id = enrollmentId,
+            operation_id = operationId,
+            enrollment_secret = secret,
+            csr_der = CompanionCertificates.Base64Url(csr),
+            hostname = "dev-01",
+            platform = "linux",
+            arch = "x86_64",
+            os_version = "Ubuntu 26.04",
+            version = "0.1.0+abcdef012345"
+        };
+
+        internal async Task<Enrolled> EnrollAsync()
+        {
+            var (enrollmentId, deviceId) = await CreateEnrollmentAsync();
+            var secret = await DownloadRegistrationAsync(enrollmentId);
+            var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+            var csr = CompanionTestPki.DeviceCsr(key, deviceId);
+            using var response = await Devices.PostAsJsonAsync("/api/companion/enroll", EnrollBody(enrollmentId, deviceId, Guid.NewGuid(), secret, csr));
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            var json = await response.Content.ReadFromJsonAsync<JsonElement>();
+            return new Enrolled(deviceId, key, json.GetProperty("certificate_chain_pem")[0].GetString()!, json.GetProperty("serial").GetString()!);
+        }
+
+        internal static void AddIdentity(HttpRequestMessage request, string leafPem, string verify = "SUCCESS")
+        {
+            request.Headers.Add(CompanionClientAuthenticator.VerifyHeader, verify);
+            request.Headers.Add(CompanionClientAuthenticator.CertificateHeader, Uri.EscapeDataString(leafPem));
+        }
+
+        internal async Task<HttpResponseMessage> GetAuthenticatedAsync(string path, string leafPem, string verify = "SUCCESS")
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, path);
+            AddIdentity(request, leafPem, verify);
+            return await Devices.SendAsync(request);
+        }
+
+        internal async Task<JsonElement> ChallengeAsync(Guid deviceId, Guid operationId, byte[] csr)
+        {
+            using var response = await Devices.PostAsJsonAsync("/api/companion/certificate-challenges", new
+            {
+                instance_id = InstanceId,
+                device_id = deviceId,
+                operation_id = operationId,
+                csr_sha256 = CompanionCertificates.Hex(SHA256.HashData(csr))
+            });
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            return await response.Content.ReadFromJsonAsync<JsonElement>();
+        }
+
+        internal static string SignProof(ECDsa key, JsonElement challenge, Dictionary<string, object?>? claimOverrides = null, Dictionary<string, object>? headerExtras = null)
+        {
+            var claims = new Dictionary<string, object?>
+            {
+                ["challenge_id"] = challenge.GetProperty("challenge_id").GetString(),
+                ["nonce"] = challenge.GetProperty("nonce").GetString(),
+                ["instance_id"] = challenge.GetProperty("instance_id").GetString(),
+                ["device_id"] = challenge.GetProperty("device_id").GetString(),
+                ["operation_id"] = challenge.GetProperty("operation_id").GetString(),
+                ["aud"] = challenge.GetProperty("audience").GetString(),
+                ["purpose"] = challenge.GetProperty("purpose").GetString(),
+                ["csr_sha256"] = challenge.GetProperty("csr_sha256").GetString(),
+                ["exp"] = challenge.GetProperty("expires_at").GetDateTimeOffset().ToUnixTimeSeconds()
+            };
+            foreach (var (name, value) in claimOverrides ?? []) claims[name] = value;
+            var header = new Dictionary<string, object> { ["alg"] = "ES256", ["typ"] = "harness-device-renewal+jwt", ["kid"] = challenge.GetProperty("key_id").GetString()! };
+            foreach (var (name, value) in headerExtras ?? []) header[name] = value;
+            var signing = CompanionCertificates.Base64Url(JsonSerializer.SerializeToUtf8Bytes(header)) + "." + CompanionCertificates.Base64Url(JsonSerializer.SerializeToUtf8Bytes(claims));
+            return signing + "." + CompanionCertificates.Base64Url(key.SignData(Encoding.ASCII.GetBytes(signing), HashAlgorithmName.SHA256));
+        }
+
+        internal Task<HttpResponseMessage> RenewAsync(Guid deviceId, Guid operationId, byte[] csr, string proof) =>
+            Devices.PostAsJsonAsync("/api/companion/certificate-renewals", new
+            {
+                device_id = deviceId,
+                operation_id = operationId,
+                csr_der = CompanionCertificates.Base64Url(csr),
+                proof
+            });
+
+        public async ValueTask DisposeAsync()
+        {
+            Owners?.Dispose();
+            Devices?.Dispose();
+            if (Factory is not null) await Factory.DisposeAsync();
+            if (Directory.Exists(PayloadRoot)) Directory.Delete(PayloadRoot, recursive: true);
+            await PostgresTestSupport.DeleteUsers(ConnectionString, Owner.Id);
+            Pki.Dispose();
+        }
+    }
+
+    private static async Task AssertRefusedAsync(HttpResponseMessage response, HttpStatusCode status, string code)
+    {
+        var body = await response.Content.ReadAsStringAsync();
+        Assert.True(response.StatusCode == status, $"{response.StatusCode}: {body}");
+        using var document = JsonDocument.Parse(body);
+        Assert.Equal(code, document.RootElement.GetProperty("code").GetString());
+        Assert.True(document.RootElement.TryGetProperty("message", out _));
+        Assert.True(document.RootElement.TryGetProperty("retryable", out _));
+    }
+
+    private static async Task<T> Scalar<T>(Fixture fixture, string sql, params (string Name, object Value)[] parameters)
+    {
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        foreach (var (name, value) in parameters) command.Parameters.AddWithValue(name, value);
+        return (T)(await command.ExecuteScalarAsync())!;
+    }
+
+    [PostgreSqlFact]
+    public async Task SupportReportsTheFeatureAndMissingPayloadsCleanly()
+    {
+        await using var fixture = await Fixture.CreateAsync(withPayloads: false);
+        var json = await fixture.Owners.GetFromJsonAsync<JsonElement>("/api/devices/support", TestContext.Current.CancellationToken);
+        Assert.True(json.GetProperty("available").GetBoolean());
+        Assert.False(json.GetProperty("https").GetBoolean());
+        Assert.Equal("https://harness.example.test/", json.GetProperty("httpsUrl").GetString());
+        Assert.Equal(0, json.GetProperty("targets").GetArrayLength());
+        Assert.Equal("This Harness image carries no companion payloads.", json.GetProperty("payloadProblem").GetString());
+        Assert.True(json.GetProperty("unsigned").GetBoolean());
+        Assert.Equal(1, json.GetProperty("roots").GetArrayLength());
+        using var request = fixture.HttpsOwner(HttpMethod.Post, "/api/devices/enrollments");
+        request.Content = JsonContent.Create(new { platform = "linux", architecture = "x86_64", delivery = "installer" });
+        using var response = await fixture.Owners.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    // A51's setup-download case.
+    [PostgreSqlFact]
+    public async Task SetupMaterialIsRefusedOverPlainHttp()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var (enrollmentId, _) = await fixture.CreateEnrollmentAsync();
+        var plain = fixture.Factory.CreateClient();
+        foreach (var path in new[] { $"/api/devices/enrollments/{enrollmentId}/setup", $"/api/devices/enrollments/{enrollmentId}/registration" })
+        {
+            using var response = await plain.GetAsync(path, TestContext.Current.CancellationToken);
+            var body = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+            Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
+            Assert.Contains("https_required", body, StringComparison.Ordinal);
+        }
+        using var create = await plain.PostAsJsonAsync("/api/devices/enrollments", new { platform = "linux", architecture = "x86_64", delivery = "installer" }, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Forbidden, create.StatusCode);
+    }
+
+    // While the Ingress terminates TLS, the managed hostname in Host is the check.
+    [PostgreSqlFact]
+    public async Task TheManagedHostnameSatisfiesTheHttpsRuleWhileTheIngressExists()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        using var request = new HttpRequestMessage(HttpMethod.Post, "/api/devices/enrollments")
+        {
+            Content = JsonContent.Create(new { platform = "linux", architecture = "x86_64", delivery = "installer" })
+        };
+        request.Headers.Host = "harness.example.test";
+        using var response = await fixture.Owners.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Created, response.StatusCode);
+    }
+
+    [PostgreSqlFact]
+    public async Task EachSetupDownloadCarriesAFreshSecretAndRecordsTheDigestOfItsBytes()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var (enrollmentId, deviceId) = await fixture.CreateEnrollmentAsync();
+        async Task<(byte[] Bytes, string Digest)> DownloadAsync()
+        {
+            using var request = fixture.HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{enrollmentId}/setup");
+            using var response = await fixture.Owners.SendAsync(request);
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Contains("no-store", response.Headers.CacheControl?.ToString(), StringComparison.Ordinal);
+            Assert.Equal("harness-companion-setup-0.1.0+abcdef012345-x86_64", response.Content.Headers.ContentDisposition?.FileName?.Trim('"'));
+            var bytes = await response.Content.ReadAsByteArrayAsync();
+            Assert.Equal(bytes.Length, response.Content.Headers.ContentLength);
+            return (bytes, response.Headers.GetValues("X-Harness-Setup-Sha256").Single());
+        }
+        var first = await DownloadAsync();
+        var second = await DownloadAsync();
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(first.Bytes)), first.Digest);
+        Assert.Equal(Convert.ToHexStringLower(SHA256.HashData(second.Bytes)), second.Digest);
+        Assert.NotEqual(first.Digest, second.Digest);
+
+        // Binary, JSON, big-endian length, JSON digest, magic.
+        Assert.StartsWith("PREBUILT-COMPANION-BINARY", Encoding.ASCII.GetString(second.Bytes[..25]), StringComparison.Ordinal);
+        Assert.Equal("HARNESS-SETUP-v1"u8.ToArray(), second.Bytes[^16..]);
+        var length = (int)System.Buffers.Binary.BinaryPrimitives.ReadUInt64BigEndian(second.Bytes.AsSpan(second.Bytes.Length - 56, 8));
+        var jsonBytes = second.Bytes[(second.Bytes.Length - 56 - length)..(second.Bytes.Length - 56)];
+        Assert.Equal(SHA256.HashData(jsonBytes), second.Bytes[(second.Bytes.Length - 48)..(second.Bytes.Length - 16)]);
+        var registration = JsonDocument.Parse(jsonBytes).RootElement;
+        Assert.Equal(1, registration.GetProperty("schema").GetInt32());
+        Assert.Equal(fixture.InstanceId, registration.GetProperty("instance_id").GetGuid());
+        Assert.Equal(deviceId, registration.GetProperty("device_id").GetGuid());
+        Assert.Equal(enrollmentId, registration.GetProperty("enrollment_id").GetGuid());
+        Assert.Equal("https://harness.example.test", registration.GetProperty("harness_url").GetString());
+        Assert.Equal("https://harness-companion.example.test", registration.GetProperty("companion_url").GetString());
+        Assert.Equal("wss://harness-companion.example.test/api/companion/connect", registration.GetProperty("control_url").GetString());
+        Assert.Equal(fixture.Pki.RootPem, registration.GetProperty("root_certificates_pem")[0].GetString());
+        Assert.Equal(32, Convert.FromBase64String(registration.GetProperty("enrollment_secret").GetString()!.Replace('-', '+').Replace('_', '/') + "=").Length);
+
+        // The stored form is a hash, and the digest is visible from any browser.
+        Assert.Equal(second.Digest, await Scalar<string>(fixture, "SELECT setup_sha256 FROM companion_enrollments WHERE id=@id", ("id", enrollmentId)));
+        var list = await fixture.Owners.GetFromJsonAsync<JsonElement>("/api/devices", TestContext.Current.CancellationToken);
+        Assert.Equal(second.Digest, list.GetProperty("pending")[0].GetProperty("setupSha256").GetString());
+        Assert.Equal(0, list.GetProperty("devices").GetArrayLength());
+    }
+
+    [PostgreSqlFact]
+    public async Task EnrollmentRegistersOneDeviceAndTheSameOperationReturnsTheSameResult()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var (enrollmentId, deviceId) = await fixture.CreateEnrollmentAsync();
+        var secret = await fixture.DownloadRegistrationAsync(enrollmentId);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var csr = CompanionTestPki.DeviceCsr(key, deviceId);
+        var operation = Guid.NewGuid();
+        var body = fixture.EnrollBody(enrollmentId, deviceId, operation, secret, csr);
+        using var first = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll", body, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        var firstJson = await first.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken);
+        Assert.Equal(2, firstJson.GetProperty("certificate_chain_pem").GetArrayLength());
+        Assert.Equal(fixture.InstanceId, firstJson.GetProperty("instance_id").GetGuid());
+        Assert.Equal(1, firstJson.GetProperty("trust_generation").GetInt32());
+        Assert.Equal(1, firstJson.GetProperty("device_ca_generation").GetInt32());
+        Assert.Equal("wss://harness-companion.example.test/api/companion/connect", firstJson.GetProperty("control_url").GetString());
+
+        // A05/A04: a lost response is retried exactly, with no second issuance.
+        using var retry = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll", body, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, retry.StatusCode);
+        var retryJson = await retry.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken);
+        Assert.Equal(firstJson.GetProperty("serial").GetString(), retryJson.GetProperty("serial").GetString());
+        Assert.Single(fixture.Signer.Issued);
+        Assert.Contains(CompanionEnrollmentService.RequestName(operation), fixture.Signer.Deleted);
+        Assert.Equal(1, await Scalar<long>(fixture, "SELECT count(*) FROM companion_issuances WHERE device_id=@id", ("id", deviceId)));
+
+        // A06: another key under the same enrollment, or another operation, is a conflict.
+        using var otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using var cloned = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll",
+            fixture.EnrollBody(enrollmentId, deviceId, operation, secret, CompanionTestPki.DeviceCsr(otherKey, deviceId)), TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(cloned, HttpStatusCode.Conflict, "enrollment_conflict");
+        using var otherOperation = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll",
+            fixture.EnrollBody(enrollmentId, deviceId, Guid.NewGuid(), secret, csr), TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(otherOperation, HttpStatusCode.Conflict, "enrollment_conflict");
+
+        // Setup material is refused once bound.
+        using var redownload = fixture.HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{enrollmentId}/registration");
+        using var refused = await fixture.Owners.SendAsync(redownload, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Conflict, refused.StatusCode);
+
+        var list = await fixture.Owners.GetFromJsonAsync<JsonElement>("/api/devices", TestContext.Current.CancellationToken);
+        var device = list.GetProperty("devices")[0];
+        Assert.Equal(deviceId, device.GetProperty("id").GetGuid());
+        Assert.Equal("active", device.GetProperty("state").GetString());
+        Assert.Equal("dev-01", device.GetProperty("name").GetString());
+        Assert.Equal("dev-01", device.GetProperty("nodeLabel").GetString());
+        Assert.False(device.GetProperty("online").GetBoolean());
+        Assert.Equal(firstJson.GetProperty("serial").GetString(), device.GetProperty("certificate").GetProperty("serial").GetString());
+    }
+
+    [PostgreSqlFact]
+    public async Task EnrollmentRefusals()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var (enrollmentId, deviceId) = await fixture.CreateEnrollmentAsync();
+        var secret = await fixture.DownloadRegistrationAsync(enrollmentId);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var csr = CompanionTestPki.DeviceCsr(key, deviceId);
+        async Task Refused(object body, HttpStatusCode status, string code)
+        {
+            using var response = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll", body);
+            await AssertRefusedAsync(response, status, code);
+        }
+        await Refused(fixture.EnrollBody(enrollmentId, deviceId, Guid.NewGuid(), secret, csr, Guid.NewGuid()), HttpStatusCode.BadRequest, "wrong_instance");
+        await Refused(fixture.EnrollBody(Guid.NewGuid(), deviceId, Guid.NewGuid(), secret, csr), HttpStatusCode.BadRequest, "setup_invalid");
+        var wrongSecret = CompanionCertificates.Base64Url(RandomNumberGenerator.GetBytes(32));
+        await Refused(fixture.EnrollBody(enrollmentId, deviceId, Guid.NewGuid(), wrongSecret, csr), HttpStatusCode.Conflict, "enrollment_conflict");
+        await Refused(fixture.EnrollBody(enrollmentId, deviceId, Guid.NewGuid(), "short", csr), HttpStatusCode.BadRequest, "setup_invalid");
+        // A18 through the route: refused before the signer ever sees it.
+        var extraSan = CompanionTestPki.Csr(key, $"CN=harness-device-{deviceId:D}", request =>
+            request.CertificateExtensions.Add(CompanionTestPki.UriSan($"urn:uuid:{deviceId:D}", "urn:uuid:" + Guid.NewGuid())));
+        await Refused(fixture.EnrollBody(enrollmentId, deviceId, Guid.NewGuid(), secret, extraSan), HttpStatusCode.BadRequest, "setup_invalid");
+        Assert.Empty(fixture.Signer.Submissions);
+        using var missingField = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll", new { instance_id = fixture.InstanceId }, TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(missingField, HttpStatusCode.BadRequest, "setup_invalid");
+        Assert.Equal(0L, await Scalar<long>(fixture, "SELECT count(*) FROM companion_issuances WHERE device_id=@id", ("id", deviceId)));
+    }
+
+    // A05: expiry before binding refuses; expiry during a bound operation does not strand it.
+    [PostgreSqlFact]
+    public async Task AnExpiredUnboundSecretIsRefusedButABoundOperationFinishesAfterExpiry()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var (unboundId, unboundDevice) = await fixture.CreateEnrollmentAsync();
+        var unboundSecret = await fixture.DownloadRegistrationAsync(unboundId);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        await Scalar<object>(fixture, "UPDATE companion_enrollments SET expires_at = clock_timestamp() - interval '1 hour' WHERE id=@id RETURNING 1", ("id", unboundId));
+        using var expired = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll",
+            fixture.EnrollBody(unboundId, unboundDevice, Guid.NewGuid(), unboundSecret, CompanionTestPki.DeviceCsr(key, unboundDevice)), TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(expired, HttpStatusCode.Gone, "setup_expired");
+        using var download = fixture.HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{unboundId}/registration");
+        using var refusedDownload = await fixture.Owners.SendAsync(download, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Gone, refusedDownload.StatusCode);
+
+        var (boundId, boundDevice) = await fixture.CreateEnrollmentAsync();
+        var boundSecret = await fixture.DownloadRegistrationAsync(boundId);
+        using var boundKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        var csr = CompanionTestPki.DeviceCsr(boundKey, boundDevice);
+        var operation = Guid.NewGuid();
+        var body = fixture.EnrollBody(boundId, boundDevice, operation, boundSecret, csr);
+        // A crash after binding: cert-manager never answered, and the deadline then passed.
+        fixture.Signer.Unavailable = true;
+        using var pending = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll", body, TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(pending, HttpStatusCode.ServiceUnavailable, "issuance_pending");
+        await Scalar<object>(fixture, "UPDATE companion_enrollments SET expires_at = clock_timestamp() - interval '1 hour' WHERE id=@id RETURNING 1", ("id", boundId));
+        fixture.Signer.Unavailable = false;
+        using var finished = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll", body, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, finished.StatusCode);
+    }
+
+    // A21: cert-manager unavailable: issuance_pending is retried, then completes after return.
+    [PostgreSqlFact]
+    public async Task IssuancePendingIsRetryableAndLeavesTheOperationOpen()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
+        var operation = Guid.NewGuid();
+        var challenge = await fixture.ChallengeAsync(enrolled.DeviceId, operation, csr);
+
+        fixture.Signer.Unavailable = true;
+        using var pending = await fixture.RenewAsync(enrolled.DeviceId, operation, csr, Fixture.SignProof(key, challenge));
+        await AssertRefusedAsync(pending, HttpStatusCode.ServiceUnavailable, "issuance_pending");
+        var body = await pending.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken);
+        Assert.True(body.GetProperty("retryable").GetBoolean());
+        Assert.Equal(5, body.GetProperty("retry_after_seconds").GetInt32());
+        // An existing connection's identity is unaffected.
+        using var authenticated = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", enrolled.LeafPem);
+        Assert.Equal(HttpStatusCode.OK, authenticated.StatusCode);
+
+        fixture.Signer.Unavailable = false;
+        // A fresh challenge for the same operation retrieves the result: the old one was consumed.
+        var fresh = await fixture.ChallengeAsync(enrolled.DeviceId, operation, csr);
+        using var renewed = await fixture.RenewAsync(enrolled.DeviceId, operation, csr, Fixture.SignProof(key, fresh));
+        Assert.True(renewed.StatusCode == HttpStatusCode.OK, await renewed.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+    }
+
+    [PostgreSqlFact]
+    public async Task RenewalIssuesFromTheRegisteredKeyAndALostResponseRetrievesTheSameResult()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
+        var operation = Guid.NewGuid();
+        var challenge = await fixture.ChallengeAsync(enrolled.DeviceId, operation, csr);
+        Assert.Equal("renew-device-certificate", challenge.GetProperty("purpose").GetString());
+        Assert.Equal("https://harness-companion.example.test/api/companion/certificate-renewals", challenge.GetProperty("audience").GetString());
+        Assert.Equal(CompanionCertificates.KeyId(SHA256.HashData(key.ExportSubjectPublicKeyInfo())), challenge.GetProperty("key_id").GetString());
+        var expires = challenge.GetProperty("expires_at").GetDateTimeOffset();
+        Assert.InRange(expires, DateTimeOffset.UtcNow.AddSeconds(100), DateTimeOffset.UtcNow.AddSeconds(121));
+
+        using var renewed = await fixture.RenewAsync(enrolled.DeviceId, operation, csr, Fixture.SignProof(key, challenge));
+        Assert.True(renewed.StatusCode == HttpStatusCode.OK, await renewed.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        var json = await renewed.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken);
+        var serial = json.GetProperty("serial").GetString()!;
+        Assert.NotEqual(enrolled.Serial, serial);
+
+        var fresh = await fixture.ChallengeAsync(enrolled.DeviceId, operation, csr);
+        using var retrieved = await fixture.RenewAsync(enrolled.DeviceId, operation, csr, Fixture.SignProof(key, fresh));
+        Assert.True(retrieved.StatusCode == HttpStatusCode.OK, await retrieved.Content.ReadAsStringAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(serial, (await retrieved.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken)).GetProperty("serial").GetString());
+
+        // Both leaves still connect: renewal does not invalidate the previous one before it expires.
+        using var oldLeaf = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", enrolled.LeafPem);
+        Assert.Equal(HttpStatusCode.OK, oldLeaf.StatusCode);
+        using var newLeaf = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", json.GetProperty("certificate_chain_pem")[0].GetString()!);
+        Assert.Equal(HttpStatusCode.OK, newLeaf.StatusCode);
+    }
+
+    // A16: every proof substitution, and replay.
+    [PostgreSqlFact]
+    public async Task RenewalProofRefusals()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
+        var operation = Guid.NewGuid();
+
+        async Task Refused(Func<JsonElement, string> proof, string code, byte[]? submittedCsr = null, Guid? submittedOperation = null)
+        {
+            var challenge = await fixture.ChallengeAsync(enrolled.DeviceId, operation, csr);
+            using var response = await fixture.RenewAsync(enrolled.DeviceId, submittedOperation ?? operation, submittedCsr ?? csr, proof(challenge));
+            await AssertRefusedAsync(response, HttpStatusCode.BadRequest, code);
+            // Refused proofs consume nothing; these outstanding challenges would reach the bound.
+            await Scalar<object>(fixture, "DELETE FROM companion_renewal_challenges WHERE device_id=@id RETURNING 1", ("id", enrolled.DeviceId));
+        }
+        string Tampered(JsonElement challenge, string claim, object? value) =>
+            Fixture.SignProof(key, challenge, new Dictionary<string, object?> { [claim] = value });
+
+        await Refused(c => Tampered(c, "nonce", CompanionCertificates.Base64Url(RandomNumberGenerator.GetBytes(32))), "proof_invalid");
+        await Refused(c => Tampered(c, "aud", "https://attacker.example/api/companion/certificate-renewals"), "proof_invalid");
+        await Refused(c => Tampered(c, "purpose", "something-else"), "proof_invalid");
+        await Refused(c => Tampered(c, "csr_sha256", new string('0', 64)), "proof_invalid");
+        await Refused(c => Tampered(c, "instance_id", Guid.NewGuid().ToString("D")), "proof_invalid");
+        await Refused(c => Tampered(c, "device_id", Guid.NewGuid().ToString("D")), "proof_invalid");
+        await Refused(c => Tampered(c, "operation_id", Guid.NewGuid().ToString("D")), "proof_invalid");
+        await Refused(c => Tampered(c, "exp", 4102444800L), "proof_invalid");
+        await Refused(c => Tampered(c, "challenge_id", Guid.NewGuid().ToString("D")), "proof_invalid");
+
+        // A wrong key cannot sign, even with a matching kid.
+        using var attacker = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        await Refused(c => Fixture.SignProof(attacker, c), "proof_invalid");
+        // Caller-supplied key material and other forbidden headers.
+        await Refused(c => Fixture.SignProof(key, c, headerExtras: new() { ["jku"] = "https://attacker.example/keys" }), "proof_invalid");
+        await Refused(c => Fixture.SignProof(key, c, headerExtras: new() { ["x5c"] = new[] { "AAAA" } }), "proof_invalid");
+        await Refused(c => Fixture.SignProof(key, c, headerExtras: new() { ["jwk"] = new { kty = "EC" } }), "proof_invalid");
+        await Refused(c => Fixture.SignProof(key, c, headerExtras: new() { ["crit"] = new[] { "x" } }), "proof_invalid");
+        // A wrong typ, alg none, garbage and an oversized proof.
+        await Refused(c => Fixture.SignProof(key, c, headerExtras: new() { ["typ"] = "JWT" }), "proof_invalid");
+        await Refused(c => Fixture.SignProof(key, c, headerExtras: new() { ["kid"] = new string('0', 64) }), "proof_invalid");
+        await Refused(_ =>
+        {
+            var header = CompanionCertificates.Base64Url("{\"alg\":\"none\",\"typ\":\"harness-device-renewal+jwt\"}"u8);
+            return header + "." + CompanionCertificates.Base64Url("{}"u8) + ".";
+        }, "proof_invalid");
+        await Refused(_ => "not.a.jws", "proof_invalid");
+        await Refused(_ => new string('a', 9000), "proof_invalid");
+
+        // Substituted CSR bytes under a valid proof for another digest.
+        using var other = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        await Refused(c => Fixture.SignProof(key, c), "certificate_invalid", submittedCsr: CompanionTestPki.DeviceCsr(other, enrolled.DeviceId));
+        // The proof for one operation submitted under another.
+        await Refused(c => Fixture.SignProof(key, c), "proof_invalid", submittedOperation: Guid.NewGuid());
+
+        // A correctly proven CSR whose key is not the registered one.
+        var stranger = CompanionTestPki.DeviceCsr(other, enrolled.DeviceId);
+        var strangerOperation = Guid.NewGuid();
+        var strangerChallenge = await fixture.ChallengeAsync(enrolled.DeviceId, strangerOperation, stranger);
+        using var keySwap = await fixture.RenewAsync(enrolled.DeviceId, strangerOperation, stranger, Fixture.SignProof(key, strangerChallenge));
+        await AssertRefusedAsync(keySwap, HttpStatusCode.BadRequest, "certificate_invalid");
+
+        // Replay: the same proof twice.
+        var valid = await fixture.ChallengeAsync(enrolled.DeviceId, operation, csr);
+        var proofText = Fixture.SignProof(key, valid);
+        using var first = await fixture.RenewAsync(enrolled.DeviceId, operation, csr, proofText);
+        Assert.Equal(HttpStatusCode.OK, first.StatusCode);
+        using var replay = await fixture.RenewAsync(enrolled.DeviceId, operation, csr, proofText);
+        await AssertRefusedAsync(replay, HttpStatusCode.BadRequest, "proof_invalid");
+
+        // A changed CSR under the same operation is a conflict at the challenge already.
+        var changed = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
+        using var conflict = await fixture.Devices.PostAsJsonAsync("/api/companion/certificate-challenges", new
+        {
+            instance_id = fixture.InstanceId,
+            device_id = enrolled.DeviceId,
+            operation_id = operation,
+            csr_sha256 = CompanionCertificates.Hex(SHA256.HashData(changed))
+        }, TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(conflict, HttpStatusCode.Conflict, "renewal_conflict");
+    }
+
+    [PostgreSqlFact]
+    public async Task AnExpiredChallengeIsRefusedWithItsOwnCode()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
+        var operation = Guid.NewGuid();
+        var challenge = await fixture.ChallengeAsync(enrolled.DeviceId, operation, csr);
+        var proof = Fixture.SignProof(key, challenge);
+        fixture.Time.Offset = CompanionEnrollmentService.ChallengeLifetime + TimeSpan.FromSeconds(1);
+        using var response = await fixture.RenewAsync(enrolled.DeviceId, operation, csr, proof);
+        await AssertRefusedAsync(response, HttpStatusCode.BadRequest, "challenge_expired");
+        Assert.Equal(0L, await Scalar<long>(fixture, "SELECT count(*) FROM companion_issuances WHERE operation_id=@id", ("id", operation)));
+    }
+
+    [PostgreSqlFact]
+    public async Task ChallengesAreBoundedPerDeviceAndAcceptOnlyAKnownInstance()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
+        for (var index = 0; index < CompanionDeviceStore.MaxOutstandingChallengesPerDevice; index++)
+            await fixture.ChallengeAsync(enrolled.DeviceId, Guid.NewGuid(), csr);
+        var body = new
+        {
+            instance_id = fixture.InstanceId,
+            device_id = enrolled.DeviceId,
+            operation_id = Guid.NewGuid(),
+            csr_sha256 = CompanionCertificates.Hex(SHA256.HashData(csr))
+        };
+        using var limited = await fixture.Devices.PostAsJsonAsync("/api/companion/certificate-challenges", body, TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(limited, HttpStatusCode.TooManyRequests, "overload");
+        using var foreign = await fixture.Devices.PostAsJsonAsync("/api/companion/certificate-challenges", new
+        {
+            instance_id = Guid.NewGuid(),
+            device_id = enrolled.DeviceId,
+            operation_id = Guid.NewGuid(),
+            csr_sha256 = CompanionCertificates.Hex(SHA256.HashData(csr))
+        }, TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(foreign, HttpStatusCode.BadRequest, "wrong_instance");
+        using var unknown = await fixture.Devices.PostAsJsonAsync("/api/companion/certificate-challenges", new
+        {
+            instance_id = fixture.InstanceId,
+            device_id = Guid.NewGuid(),
+            operation_id = Guid.NewGuid(),
+            csr_sha256 = CompanionCertificates.Hex(SHA256.HashData(csr))
+        }, TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(unknown, HttpStatusCode.NotFound, "registration_required");
+    }
+
+    // A17: a removal racing an issuance cannot revive the device.
+    [PostgreSqlFact]
+    public async Task RevocationDuringEnrollmentAndRenewalPreventsRevival()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var (enrollmentId, deviceId) = await fixture.CreateEnrollmentAsync();
+        var secret = await fixture.DownloadRegistrationAsync(enrollmentId);
+        using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        fixture.Signer.BeforeIssue = async () =>
+        {
+            using var removed = await fixture.Owners.DeleteAsync($"/api/devices/{deviceId}");
+            Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
+        };
+        using var racing = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll",
+            fixture.EnrollBody(enrollmentId, deviceId, Guid.NewGuid(), secret, CompanionTestPki.DeviceCsr(key, deviceId)), TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(racing, HttpStatusCode.Forbidden, "registration_removed");
+        fixture.Signer.BeforeIssue = null;
+        Assert.Equal("revoked", await Scalar<string>(fixture, "SELECT state FROM companion_devices WHERE id=@id", ("id", deviceId)));
+
+        var enrolled = await fixture.EnrollAsync();
+        using var enrolledKey = enrolled.Key;
+        var csr = CompanionTestPki.DeviceCsr(enrolledKey, enrolled.DeviceId);
+        var operation = Guid.NewGuid();
+        var challenge = await fixture.ChallengeAsync(enrolled.DeviceId, operation, csr);
+        fixture.Signer.BeforeIssue = async () =>
+        {
+            using var removed = await fixture.Owners.DeleteAsync($"/api/devices/{enrolled.DeviceId}");
+            Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
+        };
+        using var renew = await fixture.RenewAsync(enrolled.DeviceId, operation, csr, Fixture.SignProof(enrolledKey, challenge));
+        await AssertRefusedAsync(renew, HttpStatusCode.Forbidden, "registration_removed");
+        fixture.Signer.BeforeIssue = null;
+        using var after = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", enrolled.LeafPem);
+        await AssertRefusedAsync(after, HttpStatusCode.Forbidden, "registration_removed");
+    }
+
+    // Section 18.2, every step that does not need a live socket.
+    [PostgreSqlFact]
+    public async Task RemovalLeavesATombstoneAndDeniesEverything()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var (pendingEnrollment, pendingDevice) = await fixture.CreateEnrollmentAsync();
+        var pendingSecret = await fixture.DownloadRegistrationAsync(pendingEnrollment);
+
+        using var removed = await fixture.Owners.DeleteAsync($"/api/devices/{enrolled.DeviceId}", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
+        using var removedPending = await fixture.Owners.DeleteAsync($"/api/devices/{pendingDevice}", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.NoContent, removedPending.StatusCode);
+        using var missing = await fixture.Owners.DeleteAsync($"/api/devices/{Guid.NewGuid()}", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+
+        // Tombstones are kept, and hidden unless asked for.
+        var visible = await fixture.Owners.GetFromJsonAsync<JsonElement>("/api/devices", TestContext.Current.CancellationToken);
+        Assert.Equal(0, visible.GetProperty("devices").GetArrayLength());
+        var all = await fixture.Owners.GetFromJsonAsync<JsonElement>("/api/devices?includeRevoked=true", TestContext.Current.CancellationToken);
+        Assert.Equal("revoked", Assert.Single(all.GetProperty("devices").EnumerateArray(), d => d.GetProperty("id").GetGuid() == enrolled.DeviceId).GetProperty("state").GetString());
+
+        // Reconnect, updates and trust repair under the old certificate.
+        using var connect = await fixture.GetAuthenticatedAsync("/api/companion/connect", enrolled.LeafPem);
+        await AssertRefusedAsync(connect, HttpStatusCode.Forbidden, "registration_removed");
+        using var manifest = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", enrolled.LeafPem);
+        await AssertRefusedAsync(manifest, HttpStatusCode.Forbidden, "registration_removed");
+        // Renewal and recovery.
+        var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
+        using var challenge = await fixture.Devices.PostAsJsonAsync("/api/companion/certificate-challenges", new
+        {
+            instance_id = fixture.InstanceId,
+            device_id = enrolled.DeviceId,
+            operation_id = Guid.NewGuid(),
+            csr_sha256 = CompanionCertificates.Hex(SHA256.HashData(csr))
+        }, TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(challenge, HttpStatusCode.Forbidden, "registration_removed");
+        // Unused setup material for that identity.
+        using var enrollRetry = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll",
+            fixture.EnrollBody(pendingEnrollment, pendingDevice, Guid.NewGuid(), pendingSecret, CompanionTestPki.DeviceCsr(key, pendingDevice)), TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(enrollRetry, HttpStatusCode.Forbidden, "enrollment_revoked");
+        using var request = fixture.HttpsOwner(HttpMethod.Get, $"/api/devices/enrollments/{pendingEnrollment}/registration");
+        using var download = await fixture.Owners.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Forbidden, download.StatusCode);
+    }
+
+    // A09: every leaf that must not pass, before any upgrade.
+    [PostgreSqlFact]
+    public async Task DeviceAuthenticationRefusals()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        const string Route = "/api/companion/connect";
+
+        // Proxy's verdict, and what it forwards.
+        using (var none = await fixture.GetAuthenticatedAsync(Route, enrolled.LeafPem, "NONE"))
+            await AssertRefusedAsync(none, HttpStatusCode.BadRequest, "certificate_invalid");
+        using (var failed = await fixture.GetAuthenticatedAsync(Route, enrolled.LeafPem, "FAILED:certificate has expired"))
+            await AssertRefusedAsync(failed, HttpStatusCode.BadRequest, "certificate_invalid");
+        using (var absent = await fixture.Devices.GetAsync(Route, TestContext.Current.CancellationToken))
+            await AssertRefusedAsync(absent, HttpStatusCode.BadRequest, "certificate_invalid");
+        using (var garbage = await fixture.GetAuthenticatedAsync(Route, "not a certificate"))
+            await AssertRefusedAsync(garbage, HttpStatusCode.BadRequest, "certificate_invalid");
+
+        string Leaf(string chain) => chain[..(chain.IndexOf("-----END CERTIFICATE-----", StringComparison.Ordinal) + 25)] + "\n";
+        var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
+
+        // A foreign CA.
+        using var foreign = new CompanionTestPki("CN=Foreign Root", "CN=Foreign Device CA");
+        using (var response = await fixture.GetAuthenticatedAsync(Route, Leaf(foreign.SignChain(csr))))
+            await AssertRefusedAsync(response, HttpStatusCode.BadRequest, "certificate_invalid");
+        // A leaf issued directly by the accepted root.
+        using (var response = await fixture.GetAuthenticatedAsync(Route, Leaf(fixture.Pki.SignChain(csr, issuer: fixture.Pki.Root, issuerKey: fixture.Pki.RootKey))))
+            await AssertRefusedAsync(response, HttpStatusCode.BadRequest, "certificate_invalid");
+        // Expired, and not yet valid.
+        var expired = Leaf(fixture.Pki.SignChain(csr, TimeSpan.FromMinutes(1), DateTimeOffset.UtcNow.AddHours(-2)));
+        using (var response = await fixture.GetAuthenticatedAsync(Route, expired))
+            await AssertRefusedAsync(response, HttpStatusCode.Unauthorized, "certificate_expired");
+        // Correct issuer and key, but the serial is not in the issuance records: newer than a restored database.
+        using (var response = await fixture.GetAuthenticatedAsync(Route, Leaf(fixture.Pki.SignChain(csr))))
+            await AssertRefusedAsync(response, HttpStatusCode.NotFound, "registration_required");
+        // A key that is not the registered one, on an otherwise valid leaf.
+        using var otherKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
+        using (var response = await fixture.GetAuthenticatedAsync(Route, Leaf(fixture.Pki.SignChain(CompanionTestPki.DeviceCsr(otherKey, enrolled.DeviceId)))))
+            await AssertRefusedAsync(response, HttpStatusCode.BadRequest, "certificate_invalid");
+        // An unknown device, and an ambiguous device SAN.
+        using (var response = await fixture.GetAuthenticatedAsync(Route, Leaf(fixture.Pki.SignChain(CompanionTestPki.DeviceCsr(otherKey, Guid.NewGuid())))))
+            await AssertRefusedAsync(response, HttpStatusCode.NotFound, "registration_required");
+        var ambiguous = CompanionTestPki.Csr(key, "CN=x", request => request.CertificateExtensions.Add(
+            CompanionTestPki.UriSan($"urn:uuid:{enrolled.DeviceId:D}", $"urn:uuid:{Guid.NewGuid():D}")));
+        using (var response = await fixture.GetAuthenticatedAsync(Route, Leaf(fixture.Pki.SignChain(ambiguous))))
+            await AssertRefusedAsync(response, HttpStatusCode.BadRequest, "certificate_invalid");
+        // The right leaf, but no WebSocket upgrade.
+        using (var response = await fixture.GetAuthenticatedAsync(Route, enrolled.LeafPem))
+            Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+    }
+
+    [PostgreSqlFact]
+    public async Task TheRealConnectRouteAdmitsAVerifiedDeviceAndAWelcomeFollowsHello()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var client = fixture.Factory.Server.CreateWebSocketClient();
+        client.ConfigureRequest = request =>
+        {
+            request.Headers[ApiProxyKeyGate.CompanionHeaderName] = HarnessWebApplicationFactory.CompanionProxyKey;
+            request.Headers[CompanionClientAuthenticator.VerifyHeader] = "SUCCESS";
+            request.Headers[CompanionClientAuthenticator.CertificateHeader] = Uri.EscapeDataString(enrolled.LeafPem);
+        };
+        using var socket = await client.ConnectAsync(new Uri("ws://localhost/api/Companion/connect"), TestContext.Current.CancellationToken);
+        var hello = JsonSerializer.SerializeToNode(new CompanionHelloFrame(
+            1, 1, "dev-01-renamed", "linux", "Ubuntu 26.04", "x86_64", "0.0.9+old", ["process.start"],
+            new CompanionDesktopReadiness(true, "x11", null), [new CompanionShell("bash", "/bin/bash")], enrolled.Serial,
+            new CompanionTrustState(1, null, null, null), new CompanionServerCertSeen("abcd", "2027-01-01T00:00:00Z"), false,
+            new CompanionUpdateState("idle", null, null), "/home/u", "https://harness-companion.example.test"), CompanionFrames.ReadOptions)!.AsObject();
+        hello["type"] = "hello";
+        await socket.SendAsync(Encoding.UTF8.GetBytes(hello.ToJsonString()), WebSocketMessageType.Text, true, TestContext.Current.CancellationToken);
+        var buffer = new byte[64 * 1024];
+        var received = await socket.ReceiveAsync(buffer.AsMemory(), TestContext.Current.CancellationToken);
+        using var welcome = JsonDocument.Parse(buffer.AsMemory(0, received.Count));
+        Assert.Equal("welcome", welcome.RootElement.GetProperty("type").GetString());
+        Assert.Equal("https://harness-companion.example.test", welcome.RootElement.GetProperty("companion_url").GetString());
+        // A new version is offered because the device reported a different one.
+        Assert.Equal("0.1.0+abcdef012345", welcome.RootElement.GetProperty("update").GetProperty("version").GetString());
+        Assert.True(fixture.Router.IsOnline(enrolled.DeviceId));
+
+        var row = await fixture.Factory.Services.GetRequiredService<CompanionDeviceStore>().GetDeviceAsync(enrolled.DeviceId, TestContext.Current.CancellationToken);
+        Assert.Equal("dev-01-renamed", row!.Hostname);
+        Assert.Equal("https://harness-companion.example.test", row.CompanionUrlAck);
+        Assert.Equal("abcd", row.ServerCertSerial);
+        Assert.NotNull(row.LastSeenAt);
+
+        // Removal closes the live session from the owner side.
+        using var removed = await fixture.Owners.DeleteAsync($"/api/devices/{enrolled.DeviceId}", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.NoContent, removed.StatusCode);
+        string? code = null;
+        while (socket.State == WebSocketState.Open)
+        {
+            var frame = await socket.ReceiveAsync(buffer.AsMemory(), TestContext.Current.CancellationToken);
+            if (frame.MessageType != WebSocketMessageType.Text) break;
+            using var document = JsonDocument.Parse(buffer.AsMemory(0, frame.Count));
+            if (document.RootElement.GetProperty("type").GetString() == "refused")
+                code = document.RootElement.GetProperty("code").GetString();
+        }
+        Assert.Equal("registration_removed", code);
+    }
+
+    [PostgreSqlFact]
+    public async Task UpdateRoutesServeTheCarriedVersionWithRanges()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        using var manifest = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", enrolled.LeafPem);
+        Assert.Equal(HttpStatusCode.OK, manifest.StatusCode);
+        var json = await manifest.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken);
+        Assert.Equal("0.1.0+abcdef012345", json.GetProperty("version").GetString());
+        Assert.Equal("executable", json.GetProperty("format").GetString());
+        Assert.Equal(1, json.GetProperty("protocol_min").GetInt32());
+        Assert.Equal(1, json.GetProperty("launcher_contract").GetInt32());
+        Assert.Equal("Ubuntu 26.04", json.GetProperty("os_minimum").GetString());
+        var size = json.GetProperty("size").GetInt64();
+
+        using var request = new HttpRequestMessage(HttpMethod.Get, "/api/companion/updates/0.1.0%2Babcdef012345/linux/x86_64");
+        Fixture.AddIdentity(request, enrolled.LeafPem);
+        request.Headers.Range = new System.Net.Http.Headers.RangeHeaderValue(10, null);
+        using var ranged = await fixture.Devices.SendAsync(request, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.PartialContent, ranged.StatusCode);
+        Assert.Equal(10, ranged.Content.Headers.ContentRange!.From);
+        Assert.Equal(size, ranged.Content.Headers.ContentRange.Length);
+        Assert.Equal(size - 10, (await ranged.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken)).Length);
+
+        using var absent = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=windows&arch=x86_64", enrolled.LeafPem);
+        await AssertRefusedAsync(absent, HttpStatusCode.NotFound, "update_unavailable");
+        using var old = await fixture.GetAuthenticatedAsync("/api/companion/updates/0.0.1/linux/x86_64", enrolled.LeafPem);
+        await AssertRefusedAsync(old, HttpStatusCode.NotFound, "update_unavailable");
+        using var unauthenticated = await fixture.Devices.GetAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(unauthenticated, HttpStatusCode.BadRequest, "certificate_invalid");
+    }
+
+    [PostgreSqlFact]
+    public async Task TheTrustRoutePublishesTheContractsDocument()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var json = await fixture.Devices.GetFromJsonAsync<JsonElement>("/api/companion/trust", TestContext.Current.CancellationToken);
+        Assert.Equal(1, json.GetProperty("schema").GetInt32());
+        Assert.Equal(fixture.InstanceId, json.GetProperty("instance_id").GetGuid());
+        Assert.Equal(1, json.GetProperty("trust_generation").GetInt32());
+        Assert.Equal("stable", json.GetProperty("phase").GetString());
+        Assert.Equal("https://harness-companion.example.test", json.GetProperty("companion_url").GetString());
+        var root = json.GetProperty("roots")[0];
+        Assert.Equal(fixture.Pki.RootPem, root.GetProperty("certificate_pem").GetString());
+        Assert.Equal(Convert.ToHexStringLower(fixture.Pki.Root.GetCertHash(HashAlgorithmName.SHA256)), root.GetProperty("fingerprint_sha256").GetString());
+        Assert.Equal(0, json.GetProperty("steps").GetArrayLength());
+        Assert.Equal(0, json.GetProperty("retirements").GetArrayLength());
+        Assert.Equal(1, json.GetProperty("device_ca").GetProperty("active_generation").GetInt32());
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("device_ca").GetProperty("staged_generation").ValueKind);
+        Assert.Equal(JsonValueKind.Null, json.GetProperty("transition").ValueKind);
+        Assert.Equal(0, json.GetProperty("roots_to_retire").GetArrayLength());
+    }
+
+    // A44: a stale backup, the runbook, then re-enrollment. A leaf newer than the database is refused.
+    [PostgreSqlFact]
+    public async Task TheRestoreResetRevokesRegistrationsAndUnusedSetupsAndReenrollmentWorks()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var (pendingEnrollment, pendingDevice) = await fixture.CreateEnrollmentAsync();
+        var pendingSecret = await fixture.DownloadRegistrationAsync(pendingEnrollment);
+
+        var sql = await File.ReadAllTextAsync(Path.Combine(
+            AppContext.BaseDirectory, "../../../../../scripts/companion-restore-reset.sql"), TestContext.Current.CancellationToken);
+        await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+        {
+            await connection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var command = new NpgsqlCommand(sql, connection);
+            await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            await using var again = new NpgsqlCommand(sql, connection);
+            await again.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        }
+
+        using var connect = await fixture.GetAuthenticatedAsync("/api/companion/connect", enrolled.LeafPem);
+        await AssertRefusedAsync(connect, HttpStatusCode.Forbidden, "registration_removed");
+        using var oldSetup = await fixture.Devices.PostAsJsonAsync("/api/companion/enroll",
+            fixture.EnrollBody(pendingEnrollment, pendingDevice, Guid.NewGuid(), pendingSecret, CompanionTestPki.DeviceCsr(key, pendingDevice)), TestContext.Current.CancellationToken);
+        await AssertRefusedAsync(oldSetup, HttpStatusCode.Forbidden, "enrollment_revoked");
+
+        // A fresh enrollment works; its UUID is new, because a removed identity stays removed.
+        var again2 = await fixture.EnrollAsync();
+        using var newKey = again2.Key;
+        Assert.NotEqual(enrolled.DeviceId, again2.DeviceId);
+        using var fresh = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", again2.LeafPem);
+        Assert.Equal(HttpStatusCode.OK, fresh.StatusCode);
+    }
+
+    [PostgreSqlFact]
+    public async Task IssuanceUsesTheStagedDeviceCaOnlyForDevicesThatInstalledItsRoot()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        using var staged = new CompanionTestPki("CN=Test Harness Root G2", "CN=Test Device CA G2");
+        var trust = fixture.Factory.Services.GetRequiredService<CompanionTrustView>();
+        var bundle = fixture.Pki.Bundle(fixture.InstanceId);
+        trust.Publish(bundle with
+        {
+            Phase = "staging",
+            TransitionGeneration = 2,
+            StartedAt = DateTimeOffset.UtcNow,
+            CutoverAt = DateTimeOffset.UtcNow.AddDays(30),
+            Generations = [.. bundle.Generations, new TrustBundleGeneration(2, staged.RootPem, staged.DeviceCaPem, staged.RootPem, null)]
+        });
+        var csr = CompanionTestPki.DeviceCsr(key, enrolled.DeviceId);
+        var operation = Guid.NewGuid();
+        var challenge = await fixture.ChallengeAsync(enrolled.DeviceId, operation, csr);
+        using (var renewed = await fixture.RenewAsync(enrolled.DeviceId, operation, csr, Fixture.SignProof(key, challenge)))
+            Assert.Equal(HttpStatusCode.OK, renewed.StatusCode);
+        Assert.Equal("harness-device-issuer", fixture.Signer.LastIssuer);
+
+        var store = fixture.Factory.Services.GetRequiredService<CompanionDeviceStore>();
+        await store.ApplyDeviceStateAsync(enrolled.DeviceId, new DeviceStateUpdate(null, null, null, null, null, 1, 2, null, null, null, null, null, null, null),
+            DateTimeOffset.UtcNow, TestContext.Current.CancellationToken);
+        fixture.Signer.ChainOverride = der => staged.SignChain(der);
+        var operation2 = Guid.NewGuid();
+        var challenge2 = await fixture.ChallengeAsync(enrolled.DeviceId, operation2, csr);
+        using var renewed2 = await fixture.RenewAsync(enrolled.DeviceId, operation2, csr, Fixture.SignProof(key, challenge2));
+        Assert.Equal(HttpStatusCode.OK, renewed2.StatusCode);
+        Assert.Equal("harness-device-issuer-g2", fixture.Signer.LastIssuer);
+        var body = await renewed2.Content.ReadFromJsonAsync<JsonElement>(TestContext.Current.CancellationToken);
+        Assert.Equal(2, body.GetProperty("device_ca_generation").GetInt32());
+        Assert.Equal(2, body.GetProperty("trust_generation").GetInt32());
+        // During staging both generations authenticate; the staged leaf connects too (A19's sibling).
+        using var both = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", body.GetProperty("certificate_chain_pem")[0].GetString()!);
+        Assert.Equal(HttpStatusCode.OK, both.StatusCode);
+        using var old = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", enrolled.LeafPem);
+        Assert.Equal(HttpStatusCode.OK, old.StatusCode);
+
+        // At cutover, old device-CA leaves stop being accepted; removal stays independent of this.
+        trust.Publish(trust.Document! with { ActiveGeneration = 2, Phase = "cutover" });
+        using var rejected = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", enrolled.LeafPem);
+        await AssertRefusedAsync(rejected, HttpStatusCode.BadRequest, "certificate_invalid");
+        using var accepted = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", body.GetProperty("certificate_chain_pem")[0].GetString()!);
+        Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+    }
+
+    // A19: the device CA renews with the same key: old and new leaves both connect, identified by key.
+    [PostgreSqlFact]
+    public async Task ARenewedDeviceCaWithTheSameKeyStillAuthenticatesOldLeaves()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var enrolled = await fixture.EnrollAsync();
+        using var key = enrolled.Key;
+        var now = DateTimeOffset.UtcNow;
+        var renewedCa = new CertificateRequestFactory(fixture.Pki).RenewDeviceCa(now);
+        var bundle = fixture.Pki.Bundle(fixture.InstanceId);
+        fixture.Factory.Services.GetRequiredService<CompanionTrustView>().Publish(bundle with
+        {
+            Generations = [bundle.Generations[0] with { DeviceCaPem = renewedCa.ExportCertificatePem() + "\n" }]
+        });
+        using var response = await fixture.GetAuthenticatedAsync("/api/companion/updates/manifest?platform=linux&arch=x86_64", enrolled.LeafPem);
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+    }
+
+    private sealed class CertificateRequestFactory(CompanionTestPki pki)
+    {
+        internal System.Security.Cryptography.X509Certificates.X509Certificate2 RenewDeviceCa(DateTimeOffset now)
+        {
+            var request = new System.Security.Cryptography.X509Certificates.CertificateRequest(
+                pki.DeviceCa.SubjectName, pki.DeviceCaKey, HashAlgorithmName.SHA256);
+            request.CertificateExtensions.Add(new System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension(true, false, 0, true));
+            return request.Create(pki.Root, now.AddDays(-1), now.AddYears(1), [9, 9, 9, 9]);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task TheSchemaIsAdditiveAndIdempotentWithNodeSelectionColumns()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        foreach (var (table, column) in new[]
+        {
+            ("conversations", "default_node_id"), ("channel_bindings", "node_id"), ("cron_jobs", "node_id"),
+            ("runs", "default_node_id"), ("runs", "node_scope"), ("exec_jobs", "device_id"), ("exec_jobs", "device_job_id"),
+            ("conversation_node_state", "working_directory"), ("companion_devices", "owner_user_id"), ("companion_enrollments", "owner_user_id"),
+            ("companion_issuances", "owner_user_id"), ("companion_renewal_challenges", "owner_user_id"), ("companion_instances", "owner_user_id")
+        })
+            Assert.True(await Scalar<bool>(fixture,
+                "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_name=@table AND column_name=@column)",
+                ("table", table), ("column", column)), $"{table}.{column}");
+        // Running initialization again changes nothing and fails on nothing.
+        await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            fixture.ConnectionString, $"companion-repeat-{Guid.NewGuid():N}", "Repeat"));
+    }
+
+    // The hostname the origin gate needs comes from PostgreSQL: a Kubernetes outage cannot refuse it.
+    [PostgreSqlFact]
+    public async Task TheManagedHostnameIsAdmittedFromPersistedStateAloneAndFollowsMutations()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        async Task<HttpStatusCode> WithHostAsync(string host)
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/api/me");
+            request.Headers.Host = host;
+            using var response = await fixture.Owners.SendAsync(request);
+            return response.StatusCode;
+        }
+        Assert.Equal(HttpStatusCode.OK, await WithHostAsync("harness.example.test"));
+        Assert.Equal(HttpStatusCode.Forbidden, await WithHostAsync("other.example.test"));
+        var instances = fixture.Factory.Services.GetRequiredService<CompanionInstanceStore>();
+        await instances.SetManagedHostnameAsync("other.example.test", TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.OK, await WithHostAsync("other.example.test"));
+        Assert.Equal(HttpStatusCode.Forbidden, await WithHostAsync("harness.example.test"));
+        await instances.SetManagedHostnameAsync(null, TestContext.Current.CancellationToken);
+        Assert.Equal(HttpStatusCode.Forbidden, await WithHostAsync("other.example.test"));
+    }
+}

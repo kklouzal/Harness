@@ -231,7 +231,12 @@ internal sealed class CompanionEnrollmentService(
         publicKey.ImportSubjectPublicKeyInfo(device.PublicKeySpki, out _);
         var validation = await new JsonWebTokenHandler { MapInboundClaims = false }.ValidateTokenAsync(request.Proof, new TokenValidationParameters
         {
-            IssuerSigningKey = new ECDsaSecurityKey(publicKey),
+            // The library caches signature providers per key thumbprint; a cached one would hold
+            // this request's ECDsa after it is disposed, and every later proof would then fail.
+            IssuerSigningKey = new ECDsaSecurityKey(publicKey)
+            {
+                CryptoProviderFactory = new CryptoProviderFactory { CacheSignatureProviders = false }
+            },
             TryAllIssuerSigningKeys = true,
             ValidAlgorithms = [SecurityAlgorithms.EcdsaSha256],
             ValidTypes = [RenewalTokenType],

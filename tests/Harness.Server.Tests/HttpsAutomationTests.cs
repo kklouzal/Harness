@@ -389,7 +389,7 @@ public sealed class HttpsAutomationTests
                 }, TestContext.Current.CancellationToken);
                 Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
             }
-            Assert.Equal(10, handler.Patches);
+            Assert.Equal(14, handler.Patches);
         }
         finally { File.Delete(tokenPath); }
     }

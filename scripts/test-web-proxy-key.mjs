@@ -10,6 +10,7 @@ import { chmod, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
+import tls from 'node:tls';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -27,8 +28,8 @@ const key = 'Kx9_-+/=' + 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQR
 const temporary = await mkdtemp(path.join(tmpdir(), 'harness-proxy-key-'));
 await chmod(temporary, 0o700);
 
-function render(value, output) {
-  const environment = { PATH: process.env.PATH };
+function render(value, output, extra = {}) {
+  const environment = { PATH: process.env.PATH, ...extra };
   if (value !== undefined) environment.HARNESS_PROXY_KEY = value;
   return spawnSync('sh', [script, output], { env: environment, encoding: 'utf8' });
 }
@@ -37,13 +38,16 @@ const seen = [];
 const upstream = http.createServer((request, response) => {
   const names = [];
   const values = [];
+  const identity = [];
   for (let index = 0; index < request.rawHeaders.length; index += 2) {
     if (/^x[-_]harness[-_]proxy[-_]key$/i.test(request.rawHeaders[index])) {
       names.push(request.rawHeaders[index]);
       values.push(request.rawHeaders[index + 1]);
     }
+    if (/^x-harness-(client-verify|client-cert|companion-proxy-key)$/i.test(request.rawHeaders[index]))
+      identity.push(request.rawHeaders[index]);
   }
-  seen.push({ url: request.url, names, values });
+  seen.push({ url: request.url, names, values, identity });
   request.resume();
   request.once('end', () => {
     response.writeHead(200, { 'Content-Type': 'application/json' });
@@ -88,6 +92,22 @@ try {
     assert.equal(await readFile(output, 'utf8'), `proxy_set_header X-Harness-Proxy-Key "${valid}";\n`);
     assert.equal((await stat(output)).mode & 0o777, 0o600);
   }
+  // The companion proxy holds its own key under its own variable and header.
+  {
+    const output = path.join(temporary, 'companion.conf');
+    const parameters = { HARNESS_PROXY_KEY_VARIABLE: 'HARNESS_COMPANION_PROXY_KEY', HARNESS_PROXY_KEY_HEADER: 'X-Harness-Companion-Proxy-Key' };
+    assert.notEqual(render(key, output, parameters).status, 0, 'the owner key must not satisfy the companion variable');
+    assert.ok(!existsSync(output));
+    const missing = render(undefined, output, parameters);
+    assert.match(missing.stderr, /HARNESS_COMPANION_PROXY_KEY must be 32-512 characters/);
+    assert.equal(render(undefined, output, { ...parameters, HARNESS_COMPANION_PROXY_KEY: key }).status, 0);
+    assert.equal(await readFile(output, 'utf8'), `proxy_set_header X-Harness-Companion-Proxy-Key "${key}";\n`);
+    for (const unsafe of [{ HARNESS_PROXY_KEY_VARIABLE: 'x; rm -rf /' }, { HARNESS_PROXY_KEY_VARIABLE: '1abc' }, { HARNESS_PROXY_KEY_HEADER: 'X: y;' }]) {
+      const refused = render(key, path.join(temporary, 'unsafe.conf'), unsafe);
+      assert.notEqual(refused.status, 0, JSON.stringify(unsafe));
+      assert.ok(!existsSync(path.join(temporary, 'unsafe.conf')));
+    }
+  }
   const rendered = path.join(temporary, 'harness-proxy-key.conf');
   assert.equal(render(key, rendered).status, 0);
 
@@ -98,8 +118,18 @@ try {
   await once(reservation, 'listening', { signal: deadline });
   const port = reservation.address().port;
   await new Promise((resolve, reject) => reservation.close(error => error ? reject(error) : resolve()));
+  // Before a certificate exists the TLS listener rejects handshakes (deploy/nginx-tls-watcher.sh).
+  const tlsReservation = net.createServer();
+  tlsReservation.listen(0, '127.0.0.1');
+  await once(tlsReservation, 'listening', { signal: deadline });
+  const tlsPort = tlsReservation.address().port;
+  await new Promise((resolve, reject) => tlsReservation.close(error => error ? reject(error) : resolve()));
+  const rejectHandshake = path.join(temporary, 'tls-active.conf');
+  await writeFile(rejectHandshake, 'ssl_reject_handshake on;\n');
   const configuration = include => source
     .replace('listen 80;', `listen 127.0.0.1:${port};`)
+    .replace('listen 8443 ssl;', `listen 127.0.0.1:${tlsPort} ssl;`)
+    .replace('/run/harness-tls/tls-active.conf', rejectHandshake)
     .replace('http://server:8080', `http://127.0.0.1:${upstream.address().port}`)
     .replace(includePath, include)
     .replaceAll('/etc/nginx/snippets/harness-security-headers.conf', path.join(repository, 'deploy/nginx-security-headers.conf'))
@@ -150,13 +180,28 @@ try {
     assert.deepEqual(values, [key], `${name}: the upstream must receive exactly the configured key`);
     assert.deepEqual(names.map(value => value.toLowerCase()), ['x-harness-proxy-key'], name);
   }
+  // A49 through the web proxy: the companion family answers 404 in every spelling, and a client's
+  // copy of the identity headers never reaches the owner routes.
+  const forged = ['X-Harness-Client-Verify: SUCCESS', 'X-Harness-Client-Cert: forged', 'X-Harness-Companion-Proxy-Key: forged'];
+  const beforeFamily = seen.length;
+  for (const target of ['/api/companion', '/api/companion/', '/api/companion/connect', '/api/Companion/connect', '/API/COMPANION/connect',
+    '/api/%43ompanion/connect', '/api/compan%69on/enroll', '/api/./companion/connect'])
+    assert.equal(await raw(port, target, forged), 404, target);
+  assert.equal(seen.length, beforeFamily, 'a companion route reached the server through the web proxy');
+  assert.equal(await raw(port, '/api/companions', forged), 200, 'only the exact family is refused');
+  assert.deepEqual(seen.at(-1).identity, [], 'identity headers must never be forwarded to owner routes');
+  await assert.rejects(new Promise((resolve, reject) => {
+    const socket = tls.connect({ host: '127.0.0.1', port: tlsPort, rejectUnauthorized: false });
+    socket.once('secureConnect', () => { socket.destroy(); resolve(); });
+    socket.once('error', reject);
+  }), 'the TLS listener must reject handshakes before a certificate exists');
   // Static paths are not proxied, so the key goes nowhere else.
   const before = seen.length;
   assert.equal(await raw(port, '/index.html', []), 404);
   assert.equal(seen.length, before, 'a non-API path reached the upstream');
   assert.equal(exited, undefined, 'NGINX exited during the test');
   console.log(`Web proxy key: ${cases.length} client header variants each reached the upstream as exactly the configured key; ` +
-    'invalid keys and a missing rendered file fail closed.');
+    'invalid keys and a missing rendered file fail closed; the companion family is 404 in every spelling.');
 } catch (failure) { primaryFailure = failure; }
 finally {
   const failures = primaryFailure ? [primaryFailure] : [];
