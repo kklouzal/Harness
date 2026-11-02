@@ -60,6 +60,8 @@ mod linux {
         policy_dir: PathBuf,
         update_tool: Option<PathBuf>,
         dirty: bool,
+        /// A removal needs `--fresh`; without it the tool leaves dangling links in /etc/ssl/certs.
+        removed: bool,
     }
 
     impl SystemStore {
@@ -70,18 +72,23 @@ mod linux {
                 policy_dir: CHROME_POLICY_DIR.into(),
                 update_tool: Some(UPDATE_TOOL.into()),
                 dirty: false,
+                removed: false,
             }
         }
 
         /// A store rooted in test directories, with no update tool.
         pub fn at(ca_dir: &Path, bundle: &Path, policy_dir: &Path) -> Self {
-            Self { ca_dir: ca_dir.into(), bundle: bundle.into(), policy_dir: policy_dir.into(), update_tool: None, dirty: false }
+            Self { ca_dir: ca_dir.into(), bundle: bundle.into(), policy_dir: policy_dir.into(), update_tool: None, dirty: false, removed: false }
         }
 
         fn run_update_tool(&self) -> Result<(), String> {
             let Some(tool) = &self.update_tool else { return Ok(()) };
             // Absolute path, clean environment, no shell of our own (spec 10.3).
-            let output = std::process::Command::new(tool)
+            let mut command = std::process::Command::new(tool);
+            if self.removed {
+                command.arg("--fresh");
+            }
+            let output = command
                 .env_clear()
                 .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
                 .env("LC_ALL", "C")
@@ -147,6 +154,7 @@ mod linux {
                 Err(e) => return Err(format!("{entry}: {e}")),
             }
             self.dirty = true;
+            self.removed = true;
             Ok(())
         }
 
@@ -154,6 +162,7 @@ mod linux {
             if self.dirty {
                 self.run_update_tool()?;
                 self.dirty = false;
+                self.removed = false;
             }
             let path = self.policy_dir.join(POLICY_FILE);
             let conflicts = foreign_policy_files(&self.policy_dir, POLICY_FILE, "CACertificates");

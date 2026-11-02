@@ -240,8 +240,11 @@ mod platform {
     const TIMER: &str = "/etc/systemd/system/harness-companion-trust.timer";
     const SYSTEMCTL: &str = "/usr/bin/systemctl";
 
-    /// Writable paths are what update-ca-certificates and its hooks touch on Ubuntu 26.04, plus the
-    /// ledger and browser policy. Listed from an strace run: review/companion-20261102/core-notes.md.
+    /// Writable paths are what update-ca-certificates needs on Ubuntu 26.04, plus the ledger and
+    /// browser policy, from an strace run (review/companion-20261102/core-notes.md). /var/lib/dpkg
+    /// stays read-only on purpose: the Java hook's `dpkg --triggers-only` could run any package's
+    /// maintainer scripts, which do not belong in this sandbox. That hook then fails harmlessly after
+    /// recording its pending list, which the next package trigger applies.
     pub fn service_unit(helper: &Path) -> String {
         format!(
             "[Unit]\n\
@@ -275,7 +278,7 @@ mod platform {
              SystemCallArchitectures=native\n\
              CapabilityBoundingSet=CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_CHOWN\n\
              ReadOnlyPaths=/var/spool/harness-companion\n\
-             ReadWritePaths=/var/lib/harness-companion /usr/local/share/ca-certificates /etc/ssl/certs -/etc/ca-certificates -/etc/opt/chrome/policies/managed\n\
+             ReadWritePaths=/var/lib/harness-companion /usr/local/share/ca-certificates /etc/ssl/certs -/etc/ca-certificates -/etc/opt/chrome/policies/managed -/var/lib/ca-certificates-java\n\
              TimeoutStartSec=120\n",
             helper.display()
         )
