@@ -226,3 +226,55 @@ async fn a48_uninstall_works_offline_and_preserves_user_files() {
     assert!(!env.root.join("config/autostart/harness-companion.desktop").exists());
     assert_eq!(std::fs::read(&project).unwrap(), b"mine");
 }
+
+#[tokio::test]
+async fn a46_a_second_launch_opens_the_running_instances_settings() {
+    let env = Env::new();
+    let paths = harness_companion::paths::Paths {
+        install_root: env.install_root(),
+        data: env.install_root().join("state"),
+        runtime: env.root.join("run/harness-companion"),
+        autostart: env.root.join("config/autostart"),
+    };
+    let _instance = harness_companion::ipc::try_acquire(&paths).unwrap().expect("the instance lock");
+    let (seen, verbs) = std::sync::mpsc::channel();
+    let seen = std::sync::Mutex::new(seen);
+    harness_companion::ipc::serve(&paths, std::sync::Arc::new(move |verb| seen.lock().unwrap().send(verb).unwrap())).unwrap();
+    // This process's session is the instance's.
+    let session = harness_companion::platform::session_id();
+    let output = env.command(Path::new(BIN)).arg("launcher").env("XDG_SESSION_ID", &session).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(verbs.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), harness_companion::ipc::Verb::ShowSettings);
+    // The app role sees the same instance and does not start a second one.
+    let output = env.command(Path::new(BIN)).arg("app").env("XDG_SESSION_ID", &session).output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(verbs.recv_timeout(std::time::Duration::from_secs(5)).unwrap(), harness_companion::ipc::Verb::ShowSettings);
+    // Without a session in common, the instance says so and shows nothing here.
+    let output = env.command(Path::new(BIN)).arg("launcher").env("XDG_SESSION_ID", "another-session").output().unwrap();
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(stderr(&output).contains("another session"), "{}", stderr(&output));
+    assert!(verbs.recv_timeout(std::time::Duration::from_millis(200)).is_err());
+}
+
+#[tokio::test]
+async fn a46_with_no_way_to_show_a_window_the_app_exits_rather_than_run_invisibly() {
+    let harness = FakeHarness::start().await;
+    let env = Env::new();
+    let setup = env.setup_file("setup", &serde_json::to_vec(&harness.registration(now() + 3600)).unwrap());
+    assert!(env.run_setup(&setup, &[]).status.success());
+    let slot = env.install_root().join("versions").join(env.version()).join("harness-companion");
+    let started = std::time::Instant::now();
+    let output = env.command(&slot).arg("app").output().unwrap();
+    assert!(!output.status.success());
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "bounded exit");
+    let message = stderr(&output);
+    assert!(message.contains("window") || message.contains("no_interactive_desktop"), "{message}");
+    // The instance lock went with it.
+    let paths = harness_companion::paths::Paths {
+        install_root: env.install_root(),
+        data: env.install_root().join("state"),
+        runtime: env.root.join("run/harness-companion"),
+        autostart: env.root.join("config/autostart"),
+    };
+    assert!(!harness_companion::ipc::instance_running(&paths));
+}

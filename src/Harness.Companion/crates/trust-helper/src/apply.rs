@@ -362,6 +362,9 @@ mod platform {
     /// SYSTEM and Administrators full control; Users may create files and traverse; CREATOR OWNER
     /// gets full control over what they created, so each user removes only their own (spec 10.3).
     const SPOOL_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;;0x1000A2;;;BU)(A;OIIO;FA;;;CO)";
+    /// The ledger's directory. ProgramData lets Users create files by default, and the ledger must
+    /// be written only by the trust step and helper (spec 4.2).
+    const DATA_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;GR;;;BU)";
 
     fn wide(text: &std::ffi::OsStr) -> Vec<u16> {
         text.encode_wide().chain(Some(0)).collect()
@@ -374,19 +377,26 @@ mod platform {
 
     pub fn prepare_spool(spool: &Path) -> Result<(), String> {
         std::fs::create_dir_all(spool).map_err(|e| format!("{}: {e}", spool.display()))?;
-        let sddl = wide(std::ffi::OsStr::new(SPOOL_SDDL));
-        let path = wide(spool.as_os_str());
+        if let Some(data) = spool.parent() {
+            set_dacl(data, DATA_SDDL)?;
+        }
+        set_dacl(spool, SPOOL_SDDL)
+    }
+
+    fn set_dacl(target: &Path, descriptor_text: &str) -> Result<(), String> {
+        let sddl = wide(std::ffi::OsStr::new(descriptor_text));
+        let path = wide(target.as_os_str());
         let mut descriptor: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
         // SAFETY: both strings are NUL-terminated; `descriptor` receives a LocalAlloc'ed block that
         // lives for the rest of this short-lived elevated process.
         let converted = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut descriptor, std::ptr::null_mut()) };
         if converted == 0 {
-            return Err(format!("spool descriptor: {}", std::io::Error::last_os_error()));
+            return Err(format!("security descriptor: {}", std::io::Error::last_os_error()));
         }
         // SAFETY: `path` is NUL-terminated and `descriptor` is valid.
         let set = unsafe { SetFileSecurityW(path.as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, descriptor) };
         if set == 0 {
-            return Err(format!("spool permissions: {}", std::io::Error::last_os_error()));
+            return Err(format!("permissions of {}: {}", target.display(), std::io::Error::last_os_error()));
         }
         Ok(())
     }
