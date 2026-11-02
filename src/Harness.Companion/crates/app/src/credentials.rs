@@ -86,7 +86,9 @@ pub fn validate_response(response: &CertificateResponse, instance_id: &str, devi
     if facts.san_count != 1 || facts.uris.first().map(String::as_str) != Some(format!("urn:uuid:{device_id}").as_str()) {
         return Err(bad("The returned certificate does not name exactly this device.".into()));
     }
-    if facts.serial != response.serial {
+    // The credential always uses the certificate's own serial; this only catches a mismatched reply.
+    let normalized = |serial: &str| serial.trim_start_matches('0').to_ascii_lowercase();
+    if normalized(&facts.serial) != normalized(&response.serial) {
         return Err(bad("The returned serial does not match its certificate.".into()));
     }
     let leaf = Cert::parse(&leaf_der).map_err(&bad)?;

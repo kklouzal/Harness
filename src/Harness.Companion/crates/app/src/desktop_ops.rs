@@ -894,7 +894,7 @@ impl DesktopManager {
             return Err(CallError::temporary(codes::RECORDING_BUSY, "A recording is already running."));
         }
         let reservation = self.artifacts.reserve(params.byte_cap as u64)?;
-        let output = self.artifacts.temp_path("mkv");
+        let output = self.artifacts.temp_path("mp4");
         let session = backend
             .start_recording(RecordingRequest {
                 region: CaptureRegion { display_id: params.display_id.clone(), crop },

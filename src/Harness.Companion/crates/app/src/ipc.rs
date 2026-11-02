@@ -236,7 +236,11 @@ mod tests {
         assert_eq!(send(&paths, Verb::ShowSettings).unwrap(), Reply::Done);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
         drop(guard);
-        assert!(!instance_running(&paths));
+        // Another test's fork can briefly share the descriptor until its exec closes it.
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while instance_running(&paths) && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(try_acquire(&paths).unwrap().is_some(), "free again after the holder exits");
         let _ = std::fs::remove_dir_all(&root);
     }

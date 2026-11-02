@@ -1,0 +1,1118 @@
+//! Whole flows against a fake Harness over real TLS: enrollment, renewal, connection, execution,
+//! artifacts, desktop ownership, Stop Agent, Exit, hostname moves and updates.
+mod common;
+
+use common::*;
+use harness_companion::app::Connection;
+use harness_companion::credentials;
+use harness_companion::failure::codes;
+use harness_companion::keystore::{FileKeyStore, KeyStore};
+use harness_companion::state::{ConfigStore, RegistrationState};
+use harness_companion_desktop::Button;
+use harness_companion_protocol::{self as wire, ArtifactChunkHeader, Frame};
+use std::time::{Duration, Instant};
+use tokio_tungstenite::tungstenite::protocol::Message;
+
+async fn enrolled_bed(harness: &FakeHarness) -> Bed {
+    let bed = Bed::new();
+    let store = ConfigStore::load(&bed.paths).unwrap();
+    credentials::begin_enrollment(&store, &harness.registration(now() + 3600), "owner-only file", now()).unwrap();
+    bed
+}
+
+/// Enrolls and connects a fresh app.
+async fn connected(harness: &FakeHarness) -> (Bed, FakeDesktop, std::sync::Arc<harness_companion::app::App>, Session) {
+    let bed = enrolled_bed(harness).await;
+    let fake = FakeDesktop::default();
+    let app = bed.app(harness.trust(), &fake);
+    app.start();
+    let session = harness.next_session().await;
+    (bed, fake, app, session)
+}
+
+/// Connecting checks for updates once; arrange an offer only after that check has passed.
+async fn settle_first_update_check(harness: &FakeHarness) {
+    wait_for("the check at connect", || harness.observed(|o| o.manifest_requests >= 1)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+}
+
+fn sh(script: &str) -> serde_json::Value {
+    serde_json::json!({ "executable": "/bin/sh", "args": ["-c", script], "runtime_timeout_ms": 60_000, "output_limit_bytes": 1_048_576 })
+}
+
+async fn job_finished(session: &mut Session, job_id: &str) -> serde_json::Value {
+    let until = Instant::now() + Duration::from_secs(30);
+    loop {
+        let inspect = session.call_ok("process.inspect", serde_json::json!({ "job_id": job_id }), None).await;
+        if inspect["state"] != "running" {
+            return inspect;
+        }
+        assert!(Instant::now() < until, "job did not finish");
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+}
+
+fn b64(value: &serde_json::Value) -> Vec<u8> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.decode(value.as_str().unwrap()).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a01_enrolls_connects_and_reports_what_it_saw() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, session) = connected(&harness).await;
+    assert_eq!(session.hello.server_cert.serial, "5e", "hello reports the certificate actually presented");
+    assert!(!session.hello.server_cert.not_after.is_empty());
+    assert_eq!(session.hello.protocol_max, wire::REVISION);
+    assert!(!session.hello.credential_serial.is_empty());
+    assert!(session.hello.capabilities.iter().any(|c| c == "process"));
+    wait_for("Connected", || app.connection() == Connection::Connected).await;
+
+    let config = app.config.get();
+    assert_eq!(config.state, RegistrationState::Active);
+    assert!(config.enrollment.is_none(), "the consumed secret is cleared");
+    let saved = std::fs::read_to_string(bed.paths.config()).unwrap();
+    assert!(!saved.contains(&secret()), "the secret is not on disk after enrollment");
+    assert_eq!(config.credential.as_ref().unwrap().chain_pem.len(), 2, "leaf plus device CA");
+    let requests = harness.observed(|o| o.enroll_requests.len());
+    assert_eq!(requests, 1);
+    assert!(!harness.observed(|o| o.no_cert_routes_saw_cert), "enroll, trust and renewal present no client certificate");
+    assert_eq!(harness.observed(|o| o.connect_client_cert.clone()), vec![true]);
+    let diagnostics = app.diagnostics_text();
+    assert!(!diagnostics.contains(&secret()));
+    assert!(diagnostics.contains("key_store: owner-only file"));
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a04_a05_a_lost_response_replays_the_exact_operation_and_issues_once() {
+    let harness = FakeHarness::start().await;
+    harness.script(|s| {
+        s.lose_responses = 1;
+        s.issuance_pending = 1;
+    });
+    let (_bed, _fake, app, _session) = connected(&harness).await;
+    let requests = harness.observed(|o| o.enroll_requests.clone());
+    assert!(requests.len() >= 3, "pending, lost, then answered: {}", requests.len());
+    for request in &requests {
+        assert_eq!(request["operation_id"], requests[0]["operation_id"], "the same operation");
+        assert_eq!(request["csr_der"], requests[0]["csr_der"], "the exact persisted CSR");
+    }
+    assert_eq!(harness.observed(|o| o.issuances), 1, "no repeated issuance");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a05_expiry_blocks_only_an_unbound_credential() {
+    let harness = FakeHarness::start().await;
+    let bed = Bed::new();
+    let store = ConfigStore::load(&bed.paths).unwrap();
+    let keys = FileKeyStore { path: bed.paths.key_file() };
+    let http = harness_companion::http::HttpClient { trust: harness.trust() };
+    let facts = credentials::DeviceFacts { hostname: "h".into(), platform: "linux".into(), arch: "x86_64".into(), os_version: "t".into(), version: "1".into() };
+
+    // An expired file cannot start anything.
+    let expired = harness.registration(now() - 10);
+    assert_eq!(credentials::begin_enrollment(&store, &expired, "file", now()).unwrap_err().code, codes::SETUP_EXPIRED);
+
+    // Started in time but not bound before the deadline: refused locally, nothing sent.
+    credentials::begin_enrollment(&store, &harness.registration(now() + 3600), "file", now()).unwrap();
+    let late = now() + 7200;
+    assert_eq!(credentials::run_enrollment(&http, &store, &keys, &facts, late).await.unwrap_err().code, codes::SETUP_EXPIRED);
+    assert_eq!(harness.observed(|o| o.enroll_requests.len()), 0);
+
+    // Bound while valid: a retry after the deadline still finishes. Crash before the response.
+    harness.script(|s| s.lose_responses = 1);
+    assert!(credentials::run_enrollment(&http, &store, &keys, &facts, now()).await.is_err());
+    let bound = store.get().enrollment.unwrap();
+    assert!(bound.operation_id.is_some() && bound.csr_der_b64.is_some(), "durable before the request");
+    store.update(|c| c.enrollment.as_mut().unwrap().expires_at = harness_companion::registration::format_time(now() - 100)).unwrap();
+    credentials::run_enrollment(&http, &store, &keys, &facts, now()).await.unwrap();
+    assert_eq!(store.get().state, RegistrationState::Active);
+    assert_eq!(harness.observed(|o| o.issuances), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a06_a_consumed_setup_with_another_key_is_a_conflict_that_stops() {
+    let harness = FakeHarness::start().await;
+    let first = Bed::new();
+    let store = ConfigStore::load(&first.paths).unwrap();
+    let keys = FileKeyStore { path: first.paths.key_file() };
+    let http = harness_companion::http::HttpClient { trust: harness.trust() };
+    let facts = credentials::DeviceFacts { hostname: "h".into(), platform: "linux".into(), arch: "x86_64".into(), os_version: "t".into(), version: "1".into() };
+    credentials::begin_enrollment(&store, &harness.registration(now() + 3600), "file", now()).unwrap();
+    credentials::run_enrollment(&http, &store, &keys, &facts, now()).await.unwrap();
+
+    // The same setup on another computer: another key, another operation.
+    let second = Bed::new();
+    let other_store = ConfigStore::load(&second.paths).unwrap();
+    let other_keys = FileKeyStore { path: second.paths.key_file() };
+    credentials::begin_enrollment(&other_store, &harness.registration(now() + 3600), "file", now()).unwrap();
+    let failure = credentials::run_enrollment(&http, &other_store, &other_keys, &facts, now()).await.unwrap_err();
+    assert_eq!(failure.code, codes::ENROLLMENT_CONFLICT);
+    assert_eq!(harness_companion::session::policy_for(&failure.code, failure.retryable), harness_companion::session::RetryPolicy::Stop);
+    assert!(other_store.get().credential.is_none(), "no cloned identity");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a15_renewal_recovers_an_expired_leaf_with_the_same_key_and_a_verified_proof() {
+    let harness = FakeHarness::start().await;
+    let bed = Bed::new();
+    let store = ConfigStore::load(&bed.paths).unwrap();
+    let keys = FileKeyStore { path: bed.paths.key_file() };
+    let http = harness_companion::http::HttpClient { trust: harness.trust() };
+    let facts = credentials::DeviceFacts { hostname: "h".into(), platform: "linux".into(), arch: "x86_64".into(), os_version: "t".into(), version: "1".into() };
+    credentials::begin_enrollment(&store, &harness.registration(now() + 3600), "file", now()).unwrap();
+    credentials::run_enrollment(&http, &store, &keys, &facts, now()).await.unwrap();
+    let first = store.get().credential.unwrap();
+    assert!(!credentials::renewal_due(Some(&first), now()));
+    assert!(credentials::renewal_due(Some(&first), first.not_after - 86_400), "due with 30 days left");
+
+    // The clock moves past the leaf: only the proof protocol gets a new one, with no client certificate.
+    let key = keys.open().unwrap().unwrap();
+    credentials::run_renewal(&http, &store, &key, now()).await.unwrap();
+    let second = store.get().credential.unwrap();
+    assert_ne!(first.serial, second.serial);
+    assert_eq!(harness.observed(|o| o.renewals), 1);
+    assert!(store.get().renewal.is_none());
+    assert!(!harness.observed(|o| o.no_cert_routes_saw_cert));
+
+    // A lost response keeps the transaction: the retry finds the same immutable result.
+    harness.script(|s| s.lose_responses = 1);
+    assert!(credentials::run_renewal(&http, &store, &key, now()).await.is_err());
+    let pending = store.get().renewal.expect("the operation is durable across the failure");
+    credentials::run_renewal(&http, &store, &key, now()).await.unwrap();
+    assert_eq!(harness.observed(|o| o.renewals), 2, "one issuance per operation");
+    assert!(store.get().renewal.is_none());
+    assert_ne!(pending.operation_id, "");
+
+    // Revocation denies recovery, and the supervisor's policy stops on it.
+    harness.script(|s| s.revoked = true);
+    let failure = credentials::run_renewal(&http, &store, &key, now()).await.unwrap_err();
+    assert_eq!(failure.code, codes::REGISTRATION_REMOVED);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a04_an_expired_cached_result_starts_a_fresh_operation() {
+    let harness = FakeHarness::start().await;
+    let bed = Bed::new();
+    let store = ConfigStore::load(&bed.paths).unwrap();
+    let keys = FileKeyStore { path: bed.paths.key_file() };
+    let http = harness_companion::http::HttpClient { trust: harness.trust() };
+    let facts = credentials::DeviceFacts { hostname: "h".into(), platform: "linux".into(), arch: "x86_64".into(), os_version: "t".into(), version: "1".into() };
+    credentials::begin_enrollment(&store, &harness.registration(now() + 3600), "file", now()).unwrap();
+    // Enrollment's result expired during a long offline period.
+    harness.script(|s| s.leaf_seconds = -10);
+    credentials::run_enrollment(&http, &store, &keys, &facts, now()).await.unwrap();
+    assert_eq!(store.get().state, RegistrationState::Active, "reconciled, identity preserved");
+    assert!(store.get().credential.is_none(), "an expired leaf is not installed");
+    harness.script(|s| s.leaf_seconds = 86_400 * 90);
+    let key = keys.open().unwrap().unwrap();
+    credentials::run_renewal(&http, &store, &key, now()).await.unwrap();
+    assert!(store.get().credential.unwrap().not_after > now());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a10_wrong_name_or_unknown_root_is_denied_with_no_insecure_retry() {
+    // The certificate does not name the host in the URL.
+    let wrong_name = FakeHarness::start_with_names(vec!["other.example.com".to_string()]).await;
+    let http = harness_companion::http::HttpClient { trust: wrong_name.trust() };
+    let failure = http.get_bytes(&wrong_name.url, "/api/companion/trust", 65536).await.unwrap_err();
+    assert_eq!(failure.code, codes::HOSTNAME_MISMATCH);
+    assert!(!failure.retryable);
+
+    // A root this computer does not trust.
+    let harness = FakeHarness::start().await;
+    let stranger = FakeHarness::start().await;
+    let http = harness_companion::http::HttpClient { trust: stranger.trust() };
+    let failure = http.get_bytes(&harness.url, "/api/companion/trust", 65536).await.unwrap_err();
+    assert_eq!(failure.code, codes::SERVER_UNTRUSTED);
+    assert_eq!(harness_companion::session::policy_for(&failure.code, failure.retryable), harness_companion::session::RetryPolicy::Slow);
+
+    // Nothing connects: enrollment needs the trusted root first.
+    let bed = enrolled_bed(&harness).await;
+    let fake = FakeDesktop::default();
+    let app = bed.app(stranger.trust(), &fake);
+    app.start();
+    wait_for("the trust state", || app.connection() == Connection::TrustPending).await;
+    assert_eq!(app.last_error().unwrap().code, codes::TRUST_APPROVAL_REQUIRED);
+    assert_eq!(harness.observed(|o| o.enroll_requests.len()), 0);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a14_identity_conflict_is_temporary_and_retried() {
+    let harness = FakeHarness::start().await;
+    harness.script(|s| {
+        s.refuse_hello.push(wire::RefusedFrame { code: codes::IDENTITY_CONFLICT.into(), message: "in use".into(), retryable: true });
+        s.refuse_upgrade.push((409, serde_json::json!({ "code": codes::IDENTITY_CONFLICT, "message": "in use", "retryable": true })));
+    });
+    let (_bed, _fake, app, _session) = connected(&harness).await;
+    wait_for("Connected", || app.connection() == Connection::Connected).await;
+    assert!(harness.observed(|o| o.connect_client_cert.len()) >= 3, "two refusals, then a session");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a09_revocation_at_upgrade_stops_and_is_shown() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, session) = connected(&harness).await;
+    harness.script(|s| s.revoked = true);
+    drop(session);
+    wait_for("registration removed", || app.connection() == Connection::RegistrationRemoved).await;
+    let connects = harness.observed(|o| o.connect_client_cert.len());
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(harness.observed(|o| o.connect_client_cert.len()), connects, "no silent retry loop after removal");
+    assert_eq!(app.config.get().state, RegistrationState::Removed);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a47_a_malformed_frame_ends_the_session_with_no_effect() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, session) = connected(&harness).await;
+    let _ = session.to_device.send(Message::text("{ not json"));
+    let again = harness.next_session().await;
+    assert_ne!(again.session_id, session.session_id);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admission_rejects_what_it_should_before_anything_runs() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let marker = std::env::temp_dir().join(format!("hc-admit-{}", uuid::Uuid::new_v4()));
+    let touch = sh(&format!("touch {}", marker.display()));
+
+    // Unknown method.
+    assert_eq!(session.call_err("process.teleport", serde_json::json!({}), None).await.error.unwrap().code, codes::UNKNOWN_METHOD);
+    // Malformed parameters.
+    assert_eq!(session.call_err("process.start", serde_json::json!({"nope": 1}), None).await.error.unwrap().code, codes::INVALID_PARAMS);
+    // Another session's call.
+    let id = uuid::Uuid::new_v4().to_string();
+    session.send(&Frame::Call(wire::CallFrame { protocol: wire::REVISION, session_id: "other".into(), call_id: id.clone(), run_id: None, origin: None, method: "process.start".into(), expires_at: harness_companion::registration::format_time(now() + 30), timeout_ms: 15000, params: touch.clone() }));
+    assert_eq!(session.result_of(&id).await.error.unwrap().code, codes::INVALID_PARAMS);
+    // Expired.
+    let id = uuid::Uuid::new_v4().to_string();
+    session.send(&Frame::Call(wire::CallFrame { protocol: wire::REVISION, session_id: session.session_id.clone(), call_id: id.clone(), run_id: None, origin: None, method: "process.start".into(), expires_at: harness_companion::registration::format_time(now() - 5), timeout_ms: 15000, params: touch.clone() }));
+    assert_eq!(session.result_of(&id).await.error.unwrap().code, codes::REQUEST_EXPIRED);
+    // A deadline wildly past its timeout means the clocks disagree.
+    let id = uuid::Uuid::new_v4().to_string();
+    session.send(&Frame::Call(wire::CallFrame { protocol: wire::REVISION, session_id: session.session_id.clone(), call_id: id.clone(), run_id: None, origin: None, method: "process.start".into(), expires_at: harness_companion::registration::format_time(now() + 86_400), timeout_ms: 15000, params: touch.clone() }));
+    let refused = session.result_of(&id).await.error.unwrap();
+    assert_eq!(refused.code, codes::REQUEST_EXPIRED);
+    assert!(refused.message.contains("clock"));
+    // Timeout out of range.
+    let id = uuid::Uuid::new_v4().to_string();
+    session.call_full(&id, "process.start", touch, None, wire::RPC_TIMEOUT_MAX_MS + 1);
+    assert_eq!(session.result_of(&id).await.error.unwrap().code, codes::INVALID_PARAMS);
+    assert!(!marker.exists(), "no effect from any refused call");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a35_a36_duplicates_run_once_and_conflicts_are_explicit() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let counter = std::env::temp_dir().join(format!("hc-dup-{}", uuid::Uuid::new_v4()));
+    let params = sh(&format!("echo x >> {}", counter.display()));
+    let id = uuid::Uuid::new_v4().to_string();
+    session.call_with_id(&id, "process.start", params.clone(), Some("run-1"));
+    let first = session.result_of(&id).await;
+    assert_eq!(first.status, "ok");
+    let job = first.result.as_ref().unwrap()["job_id"].as_str().unwrap().to_string();
+    job_finished(&mut session, &job).await;
+
+    // The same request returns the same recorded result, and the process did not run again.
+    session.call_with_id(&id, "process.start", params.clone(), Some("run-1"));
+    let again = session.result_of(&id).await;
+    assert_eq!(again.result, first.result);
+    assert_eq!(std::fs::read_to_string(&counter).unwrap().lines().count(), 1);
+
+    // The same ID with a changed request.
+    session.call_with_id(&id, "process.start", sh("true"), Some("run-1"));
+    assert_eq!(session.result_of(&id).await.error.unwrap().code, codes::DUPLICATE_ID_CONFLICT);
+    session.call_with_id(&id, "process.start", params, Some("run-2"));
+    assert_eq!(session.result_of(&id).await.error.unwrap().code, codes::DUPLICATE_ID_CONFLICT);
+
+    // Reconciliation by inspection.
+    let inspected = session.call_ok("call.inspect", serde_json::json!({ "call_id": id }), None).await;
+    assert_eq!(inspected["state"], "completed");
+    assert_eq!(inspected["job_id"], job.as_str());
+    let unknown = session.call_ok("call.inspect", serde_json::json!({ "call_id": uuid::Uuid::new_v4().to_string() }), None).await;
+    assert_eq!(unknown["state"], "not_found");
+    assert_eq!(unknown["error"]["code"], codes::RESULT_EXPIRED);
+    let _ = std::fs::remove_file(&counter);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a33_a34_processes_report_output_by_offset_and_correct_diagnostics() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    assert!(session.hello.shells.iter().any(|s| s.name == "sh"), "shells are discovered");
+
+    // Output on both streams with a real exit code.
+    let result = session.call_ok("process.start", sh("printf out; printf err >&2; exit 7"), None).await;
+    let finished = job_finished(&mut session, result["job_id"].as_str().unwrap()).await;
+    assert_eq!(finished["state"], "exited");
+    assert_eq!(finished["exit_code"], 7);
+    assert_eq!(b64(&finished["stdout"]["data_b64"]), b"out");
+    assert_eq!(b64(&finished["stderr"]["data_b64"]), b"err");
+    assert_eq!(finished["stdout"]["next_offset"], 3);
+
+    // Missing executable and working directory get their own codes, and nothing substitutes.
+    let missing = session.call_err("process.start", serde_json::json!({"executable": "/no/such/program", "args": [], "runtime_timeout_ms": 1000, "output_limit_bytes": 1000}), None).await;
+    assert_eq!(missing.error.unwrap().code, codes::EXECUTABLE_MISSING);
+    let missing = session.call_err("process.start", serde_json::json!({"executable": "no-such-program-anywhere", "args": [], "runtime_timeout_ms": 1000, "output_limit_bytes": 1000}), None).await;
+    assert_eq!(missing.error.unwrap().code, codes::EXECUTABLE_MISSING);
+    let bad_cwd = session.call_err("process.start", serde_json::json!({"executable": "/bin/sh", "args": [], "cwd": "/no/such/dir", "runtime_timeout_ms": 1000, "output_limit_bytes": 1000}), None).await;
+    assert_eq!(bad_cwd.error.unwrap().code, codes::CWD_INVALID);
+
+    // A child writing far past the cap keeps running to its end, and truncation is explicit.
+    let params = serde_json::json!({ "executable": "/bin/sh", "args": ["-c", "head -c 2000000 /dev/zero; echo done"], "runtime_timeout_ms": 60_000, "output_limit_bytes": 65536 });
+    let result = session.call_ok("process.start", params, None).await;
+    let finished = job_finished(&mut session, result["job_id"].as_str().unwrap()).await;
+    assert_eq!(finished["state"], "exited");
+    assert_eq!(finished["exit_code"], 0);
+    assert_eq!(finished["stdout"]["truncated"], true);
+    let earliest = finished["stdout"]["earliest_offset"].as_i64().unwrap();
+    assert!(earliest > 1_900_000, "only the newest bytes are retained: {earliest}");
+    let tail = session.call_ok("process.inspect", serde_json::json!({ "job_id": result["job_id"], "stdout_offset": 2_000_000 }), None).await;
+    assert_eq!(b64(&tail["stdout"]["data_b64"]), b"done\n", "retained bytes by absolute offset");
+    assert_eq!(tail["stdout"]["next_offset"], 2_000_005);
+
+    // Bounds are enforced, never silently raised.
+    let too_big = session.call_err("process.inspect", serde_json::json!({ "job_id": result["job_id"], "max_bytes": wire::PROCESS_CHUNK_BYTES + 1 }), None).await;
+    assert_eq!(too_big.error.unwrap().code, codes::INVALID_PARAMS);
+    let too_long = session.call_err("process.start", serde_json::json!({"executable": "/bin/sh", "args": [], "runtime_timeout_ms": wire::JOB_RUNTIME_MAX_MS + 1, "output_limit_bytes": 1000}), None).await;
+    assert_eq!(too_long.error.unwrap().code, codes::INVALID_PARAMS);
+    let huge = "x".repeat(wire::PROCESS_SPAWN_ARGS_BYTES as usize);
+    let too_large = session.call_err("process.start", serde_json::json!({"executable": "/bin/sh", "args": [huge], "runtime_timeout_ms": 1000, "output_limit_bytes": 1000}), None).await;
+    assert_eq!(too_large.error.unwrap().code, codes::REQUEST_TOO_LARGE);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn jobs_take_input_time_out_cancel_their_tree_and_respect_the_limit() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+
+    // stdin and EOF.
+    let result = session.call_ok("process.start", sh("cat"), None).await;
+    let job = result["job_id"].as_str().unwrap().to_string();
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(b"piped\n");
+    session.call_ok("process.stdin", serde_json::json!({ "job_id": job, "data_b64": data, "eof": true }), None).await;
+    let finished = job_finished(&mut session, &job).await;
+    assert_eq!(b64(&finished["stdout"]["data_b64"]), b"piped\n");
+
+    // Runtime limit: reported as timed_out, not as a generic failure.
+    let params = serde_json::json!({ "executable": "/bin/sh", "args": ["-c", "sleep 60"], "runtime_timeout_ms": 200, "output_limit_bytes": 1000 });
+    let result = session.call_ok("process.start", params, None).await;
+    let finished = job_finished(&mut session, result["job_id"].as_str().unwrap()).await;
+    assert_eq!(finished["state"], "timed_out");
+
+    // Cancel takes the whole group, including a grandchild ignoring nothing in particular.
+    let pidfile = std::env::temp_dir().join(format!("hc-grand-{}", uuid::Uuid::new_v4()));
+    let script = format!("sleep 300 & echo $! > {}; wait", pidfile.display());
+    let result = session.call_ok("process.start", sh(&script), None).await;
+    let job = result["job_id"].as_str().unwrap().to_string();
+    wait_for("the grandchild's PID", || std::fs::read_to_string(&pidfile).is_ok_and(|t| t.ends_with('\n'))).await;
+    let grandchild: i32 = std::fs::read_to_string(&pidfile).unwrap().trim().parse().unwrap();
+    session.call_ok("process.cancel", serde_json::json!({ "job_id": job }), None).await;
+    let finished = job_finished(&mut session, &job).await;
+    assert_eq!(finished["state"], "cancelled");
+    assert!(finished["signal"].is_i64() || finished["exit_code"].is_i64());
+    // SAFETY: signal 0 only checks existence.
+    wait_for("the grandchild to end", || unsafe { libc::kill(grandchild, 0) } != 0).await;
+    let _ = std::fs::remove_file(&pidfile);
+
+    // Four at once, and a fifth is refused.
+    let mut running = Vec::new();
+    for _ in 0..wire::MANAGED_JOBS {
+        let result = session.call_ok("process.start", sh("sleep 300"), None).await;
+        running.push(result["job_id"].as_str().unwrap().to_string());
+    }
+    let over = session.call_err("process.start", sh("true"), None).await;
+    let over = over.error.unwrap();
+    assert_eq!(over.code, codes::JOB_LIMIT);
+    assert!(over.retryable);
+    for job in &running {
+        session.call_ok("process.cancel", serde_json::json!({ "job_id": job }), None).await;
+    }
+    assert_eq!(session.call_err("process.inspect", serde_json::json!({ "job_id": "nope" }), None).await.error.unwrap().code, codes::JOB_UNKNOWN);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_terminal_job_echoes_resizes_and_ends() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let params = serde_json::json!({ "executable": "/bin/sh", "args": ["-c", "stty size; read line; echo got-$line; exit 3"], "runtime_timeout_ms": 30_000, "output_limit_bytes": 65536, "pty_rows": 30, "pty_columns": 90 });
+    let result = session.call_ok("process.start", params, None).await;
+    let job = result["job_id"].as_str().unwrap().to_string();
+    let until = Instant::now() + Duration::from_secs(10);
+    loop {
+        let inspect = session.call_ok("process.inspect", serde_json::json!({ "job_id": job }), None).await;
+        if String::from_utf8_lossy(&b64(&inspect["stdout"]["data_b64"])).contains("30 90") {
+            break;
+        }
+        assert!(Instant::now() < until, "stty did not report the size");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    session.call_ok("process.resize", serde_json::json!({ "job_id": job, "rows": 40, "columns": 100 }), None).await;
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(b"hello\n");
+    session.call_ok("process.stdin", serde_json::json!({ "job_id": job, "data_b64": data }), None).await;
+    let finished = job_finished(&mut session, &job).await;
+    assert_eq!(finished["state"], "exited");
+    assert_eq!(finished["exit_code"], 3);
+    assert!(String::from_utf8_lossy(&b64(&finished["stdout"]["data_b64"])).contains("got-hello"));
+    // Resize on a pipe job is refused.
+    let result = session.call_ok("process.start", sh("sleep 5"), None).await;
+    let refused = session.call_err("process.resize", serde_json::json!({ "job_id": result["job_id"], "rows": 40, "columns": 100 }), None).await;
+    assert_eq!(refused.error.unwrap().code, codes::INVALID_PARAMS);
+    session.call_ok("process.cancel", serde_json::json!({ "job_id": result["job_id"] }), None).await;
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn device_files_round_trip_through_the_wire() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, mut session) = connected(&harness).await;
+    let path = bed.root.join("note.txt").display().to_string();
+    use base64::Engine;
+    let data = base64::engine::general_purpose::STANDARD.encode(b"line one\nline two\n");
+    let written = session.call_ok("file.write", serde_json::json!({ "path": path, "data_b64": data }), None).await;
+    let digest = written["sha256"].as_str().unwrap().to_string();
+    let read = session.call_ok("file.read", serde_json::json!({ "path": path, "offset": 5, "max_bytes": 3 }), None).await;
+    assert_eq!(b64(&read["data_b64"]), b"one");
+    assert_eq!(read["sha256"], digest.as_str());
+    let found = session.call_ok("file.search", serde_json::json!({ "path": bed.root.display().to_string(), "pattern": "line two", "glob": "*.txt" }), None).await;
+    assert_eq!(found["matches"][0]["line"], 2);
+    let stale = session.call_err("file.write", serde_json::json!({ "path": path, "data_b64": data, "expected_sha256": "0".repeat(64) }), None).await;
+    assert_eq!(stale.error.unwrap().code, codes::FILE_CHANGED);
+    assert_eq!(session.call_err("file.stat", serde_json::json!({ "path": bed.root.join("absent").display().to_string() }), None).await.error.unwrap().code, codes::PATH_NOT_FOUND);
+    assert_eq!(session.call_err("file.read", serde_json::json!({ "path": "relative/path" }), None).await.error.unwrap().code, codes::PATH_INVALID);
+    app.begin_exit();
+}
+
+fn transfer_id() -> (String, [u8; 16]) {
+    let id = uuid::Uuid::new_v4();
+    (id.to_string(), *id.as_bytes())
+}
+
+/// Reads one range the way Harness does: a call, one framed chunk, an acknowledgment, then the result.
+async fn read_range(session: &mut Session, artifact: &str, offset: u64, length: u64) -> (Vec<u8>, serde_json::Value) {
+    let (text, id) = transfer_id();
+    let call = session.call("artifact.read", serde_json::json!({ "artifact_id": artifact, "offset": offset, "length": length, "transfer_id": text }), None);
+    let mut payload = Vec::new();
+    loop {
+        match session.next_message().await {
+            Message::Binary(bytes) => {
+                let (header, body) = ArtifactChunkHeader::parse(&bytes).unwrap();
+                assert_eq!(header.transfer_id, id);
+                assert_eq!(header.offset, offset);
+                assert!(i64::from(header.length) <= wire::ARTIFACT_CHUNK_BYTES);
+                payload.extend_from_slice(body);
+                let next = (header.offset + u64::from(header.length)) as i64;
+                session.send(&Frame::ArtifactAck(wire::ArtifactAckFrame { transfer_id: text.clone(), next_offset: next }));
+            }
+            Message::Text(message) => {
+                if let Ok(Frame::Result(result)) = serde_json::from_str::<Frame>(message.as_str())
+                    && result.call_id == call
+                {
+                    assert_eq!(result.status, "ok", "{:?}", result.error);
+                    return (payload, result.result.unwrap());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn captures_map_coordinates_and_artifacts_transfer_with_acknowledgment() {
+    let harness = FakeHarness::start().await;
+    let (_bed, fake, app, mut session) = connected(&harness).await;
+    fake.0.lock().unwrap().origin = (-100, -50);
+
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    let owner = acquired["desktop_session_id"].as_str().unwrap().to_string();
+    // Fit to half size: screenshot pixels, not OS units.
+    let frame = session.call_ok("desktop.capture", serde_json::json!({ "desktop_session_id": owner, "max_width": 32 }), Some("run-1")).await;
+    assert_eq!((frame["width"].as_i64(), frame["height"].as_i64()), (Some(32), Some(16)));
+    assert_eq!(frame["mime_type"], "image/png");
+
+    // The artifact's bytes come back exactly, in ranges, with the whole file's digest.
+    let artifact = frame["artifact_id"].as_str().unwrap().to_string();
+    let total = frame["size"].as_u64().unwrap();
+    let (first, meta) = read_range(&mut session, &artifact, 0, 20).await;
+    assert_eq!(first.len(), 20);
+    assert_eq!(meta["total"].as_u64(), Some(total));
+    assert_eq!(&first[..4], b"\x89PNG");
+    let (rest, _) = read_range(&mut session, &artifact, 20, total).await;
+    let whole = [first, rest].concat();
+    assert_eq!(harness_companion_trust::sha256_hex(&whole), frame["sha256"].as_str().unwrap());
+    // Over one chunk is refused before any allocation or send.
+    let (text, _) = transfer_id();
+    let over = session.call_err("artifact.read", serde_json::json!({ "artifact_id": artifact, "offset": 0, "length": wire::ARTIFACT_CHUNK_BYTES + 1, "transfer_id": text }), None).await;
+    assert_eq!(over.error.unwrap().code, codes::INVALID_PARAMS);
+
+    // A click in screenshot coordinates lands at the right OS position, center of the pixel.
+    let batch = serde_json::json!({ "desktop_session_id": owner, "frame_id": frame["frame_id"], "actions": [
+        { "op": "click", "x": 10, "y": 5, "button": "left", "count": 2 },
+        { "op": "text", "text": "CTRL+A" },
+        { "op": "key_chord", "keys": ["CTRL", "A"] },
+        { "op": "scroll", "dy": 3, "unit": "wheel_ticks" }
+    ]});
+    let done = session.call_ok("desktop.perform", batch, Some("run-1")).await;
+    assert_eq!(done["completed"], 4);
+    let events = fake.0.lock().unwrap().events.clone();
+    assert_eq!(events[0], InputEvent::Move(-100 + 21, -50 + 11));
+    assert_eq!(events[1], InputEvent::Button(Button::Left, true));
+    assert_eq!(events[2], InputEvent::Button(Button::Left, false));
+    assert_eq!(events[3], InputEvent::Button(Button::Left, true));
+    assert_eq!(events[5], InputEvent::Type("CTRL+A".into()), "a literal string stays text");
+    assert_eq!(events[6], InputEvent::Key("CTRL".into(), true));
+    assert_eq!(events[7], InputEvent::Key("A".into(), true));
+    assert_eq!(events[8], InputEvent::Key("A".into(), false));
+    assert_eq!(events[9], InputEvent::Key("CTRL".into(), false));
+    assert_eq!(events[10], InputEvent::Scroll(0, 3));
+
+    // Paste is its own path, and its note reaches the result.
+    let pasted = session.call_ok("desktop.perform", serde_json::json!({ "desktop_session_id": owner, "actions": [{ "op": "text", "text": "x", "method": "paste" }] }), Some("run-1")).await;
+    assert_eq!(pasted["notes"][0], "The clipboard could not be restored.");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a29_geometry_changes_stop_the_batch_with_partial_progress() {
+    let harness = FakeHarness::start().await;
+    let (_bed, fake, app, mut session) = connected(&harness).await;
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    let owner = acquired["desktop_session_id"].as_str().unwrap().to_string();
+    let frame = session.call_ok("desktop.capture", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+
+    // Stale before the batch: nothing runs.
+    fake.0.lock().unwrap().generation = 1;
+    let refused = session.call_err("desktop.perform", serde_json::json!({ "desktop_session_id": owner, "frame_id": frame["frame_id"], "actions": [{ "op": "move", "x": 1, "y": 1 }] }), Some("run-1")).await;
+    let error = refused.error.unwrap();
+    assert_eq!(error.code, codes::DISPLAY_CHANGED);
+    assert!(!error.may_have_executed);
+    assert!(fake.0.lock().unwrap().events.is_empty());
+
+    // Changes between two actions: the first stands, the rest stop, progress is reported.
+    let frame = session.call_ok("desktop.capture", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+    let flipper = fake.clone();
+    let batch = serde_json::json!({ "desktop_session_id": owner, "frame_id": frame["frame_id"], "actions": [
+        { "op": "move", "x": 1, "y": 1 },
+        { "op": "wait", "duration_ms": 400 },
+        { "op": "move", "x": 2, "y": 2 },
+        { "op": "move", "x": 3, "y": 3 }
+    ]});
+    let call = session.call("desktop.perform", batch, Some("run-1"));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    flipper.0.lock().unwrap().generation = 2;
+    let result = session.result_of(&call).await;
+    assert_eq!(result.status, "error");
+    let error = result.error.unwrap();
+    assert_eq!(error.code, codes::DISPLAY_CHANGED);
+    assert!(error.may_have_executed);
+    let progress = result.result.unwrap();
+    assert_eq!(progress["completed"], 2);
+    assert_eq!(progress["failed_index"], 2);
+    assert_eq!(fake.0.lock().unwrap().events.len(), 1, "no action used the stale mapping");
+
+    // Out of range is refused, never clamped.
+    let frame = session.call_ok("desktop.capture", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+    let refused = session.call_err("desktop.perform", serde_json::json!({ "desktop_session_id": owner, "frame_id": frame["frame_id"], "actions": [{ "op": "move", "x": 64, "y": 0 }] }), Some("run-1")).await;
+    assert_eq!(refused.error.unwrap().code, codes::COORDINATES_INVALID);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a27_ownership_spans_reasoning_and_excludes_others_immediately() {
+    let harness = FakeHarness::start().await;
+    let (_bed, fake, app, mut session) = connected(&harness).await;
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    let owner = acquired["desktop_session_id"].as_str().unwrap().to_string();
+
+    // A second run: immediately busy, naming the holder, retryable.
+    let busy = session.call_err("desktop.acquire", serde_json::Value::Null, Some("run-2")).await.error.unwrap();
+    assert_eq!(busy.code, codes::DESKTOP_BUSY);
+    assert!(busy.retryable);
+    assert!(busy.message.contains("Fix the build"));
+    // Another run cannot use, keep alive or release this ownership.
+    let wrong = session.call_err("desktop.capture", serde_json::json!({ "desktop_session_id": owner }), Some("run-2")).await.error.unwrap();
+    assert_eq!(wrong.code, codes::DESKTOP_SESSION_INVALID);
+    let wrong = session.call_err("desktop.keepalive", serde_json::json!({ "desktop_session_id": owner }), Some("run-2")).await.error.unwrap();
+    assert_eq!(wrong.code, codes::DESKTOP_SESSION_INVALID);
+    session.call_ok("desktop.keepalive", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+
+    // Recording stops before anyone else can own the desktop; its artifact stays readable.
+    let recording = session.call_ok("recording.start", serde_json::json!({ "desktop_session_id": owner, "seconds": 5, "fps": 5, "byte_cap": 1_000_000 }), Some("run-1")).await;
+    let recording_id = recording["recording_id"].as_str().unwrap().to_string();
+    let busy = session.call_err("recording.start", serde_json::json!({ "desktop_session_id": owner, "seconds": 5, "fps": 5, "byte_cap": 1_000_000 }), Some("run-1")).await.error.unwrap();
+    assert_eq!(busy.code, codes::RECORDING_BUSY);
+    let inspected = session.call_ok("recording.inspect", serde_json::json!({ "recording_id": recording_id }), None).await;
+    assert_eq!(inspected["state"], "recording");
+    let frame = session.call_ok("desktop.capture", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+    session.call_ok("desktop.perform", serde_json::json!({ "desktop_session_id": owner, "actions": [{ "op": "key_down", "keys": ["SHIFT"] }] }), Some("run-1")).await;
+    session.call_ok("desktop.release", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+    assert!(fake.0.lock().unwrap().recording_stopped);
+    assert!(fake.0.lock().unwrap().events.contains(&InputEvent::Key("SHIFT".into(), false)), "held input released");
+    let finished = session.call_ok("recording.inspect", serde_json::json!({ "recording_id": recording_id }), None).await;
+    assert_eq!(finished["state"], "complete");
+    let artifact = finished["artifact_id"].as_str().unwrap().to_string();
+    let (bytes, _) = read_range(&mut session, &artifact, 0, 64).await;
+    assert_eq!(bytes, b"matroska-bytes");
+
+    // The old ownership and its frames are gone; a new owner must take a new screenshot.
+    let stale = session.call_err("desktop.perform", serde_json::json!({ "desktop_session_id": owner, "frame_id": frame["frame_id"], "actions": [{ "op": "move", "x": 1, "y": 1 }] }), Some("run-1")).await.error.unwrap();
+    assert_eq!(stale.code, codes::DESKTOP_SESSION_INVALID);
+    let next = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-2")).await;
+    let refused = session.call_err("desktop.perform", serde_json::json!({ "desktop_session_id": next["desktop_session_id"], "frame_id": frame["frame_id"], "actions": [{ "op": "move", "x": 1, "y": 1 }] }), Some("run-2")).await.error.unwrap();
+    assert_eq!(refused.code, codes::FRAME_UNKNOWN, "frames belong to their ownership");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a31_cancel_stops_a_batch_and_releases_tracked_input() {
+    let harness = FakeHarness::start().await;
+    let (_bed, fake, app, mut session) = connected(&harness).await;
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    let owner = acquired["desktop_session_id"].as_str().unwrap().to_string();
+    let batch = serde_json::json!({ "desktop_session_id": owner, "actions": [{ "op": "hold", "keys": ["SHIFT"], "duration_ms": 5000 }, { "op": "wait", "duration_ms": 10 }] });
+    let call = session.call("desktop.perform", batch, Some("run-1"));
+    wait_for("the key to go down", || fake.0.lock().unwrap().events.contains(&InputEvent::Key("SHIFT".into(), true))).await;
+    let started = Instant::now();
+    session.send(&Frame::Cancel(wire::CancelFrame { call_id: call.clone() }));
+    let result = session.result_of(&call).await;
+    assert_eq!(result.status, "cancelled");
+    assert!(started.elapsed() < Duration::from_secs(2), "the hold did not run its course");
+    assert_eq!(result.result.unwrap()["completed"], 0);
+    assert_eq!(fake.0.lock().unwrap().events.last(), Some(&InputEvent::Key("SHIFT".into(), false)), "released on cancel");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_hold_limit_releases_input_on_its_own_and_reports_it() {
+    let harness = FakeHarness::start().await;
+    let (_bed, fake, app, mut session) = connected(&harness).await;
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    let owner = acquired["desktop_session_id"].as_str().unwrap().to_string();
+    session.call_ok("desktop.perform", serde_json::json!({ "desktop_session_id": owner, "actions": [{ "op": "pointer_down", "button": "left" }] }), Some("run-1")).await;
+    let started = Instant::now();
+    let until = started + Duration::from_secs(wire::HOLD_MS_MAX as u64 / 1000 + 5);
+    while !fake.0.lock().unwrap().events.contains(&InputEvent::Button(Button::Left, false)) {
+        assert!(Instant::now() < until, "the button was never released");
+        session.call_ok("desktop.keepalive", serde_json::json!({ "desktop_session_id": owner }), Some("run-1")).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let held = started.elapsed();
+    assert!(held >= Duration::from_millis(wire::HOLD_MS_MAX as u64 - 1000), "released after the limit, not early: {held:?}");
+    let report = session.call_ok("desktop.perform", serde_json::json!({ "desktop_session_id": owner, "actions": [{ "op": "wait", "duration_ms": 1 }] }), Some("run-1")).await;
+    assert!(report["notes"][0].as_str().unwrap().contains("released automatically"));
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a12_a_lost_connection_cancels_owned_work_and_a_new_session_reconciles() {
+    let harness = FakeHarness::start().await;
+    let (_bed, fake, app, mut session) = connected(&harness).await;
+    let result = session.call_ok("process.start", sh("echo partial; sleep 300"), None).await;
+    let job = result["job_id"].as_str().unwrap().to_string();
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    session.call_ok("desktop.perform", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"], "actions": [{ "op": "key_down", "keys": ["CTRL"] }] }), Some("run-1")).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    drop(session);
+    let mut next = harness.next_session().await;
+    let finished = job_finished(&mut next, &job).await;
+    assert_eq!(finished["state"], "cancelled", "disconnect cancels managed jobs");
+    assert!(String::from_utf8_lossy(&b64(&finished["stdout"]["data_b64"])).contains("partial"), "partial output survives by offset");
+    assert!(fake.0.lock().unwrap().events.contains(&InputEvent::Key("CTRL".into(), false)), "held input released");
+    // Ownership ended with the connection; anyone can take it now.
+    next.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-9")).await;
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a77_stop_agent_ends_work_refuses_new_work_survives_restart_and_only_resume_ends_it() {
+    let harness = FakeHarness::start().await;
+    let (bed, fake, app, mut session) = connected(&harness).await;
+    let result = session.call_ok("process.start", sh("sleep 300"), None).await;
+    let job = result["job_id"].as_str().unwrap().to_string();
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    session.call_ok("desktop.perform", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"], "actions": [{ "op": "key_down", "keys": ["SHIFT"] }] }), Some("run-1")).await;
+
+    let started = Instant::now();
+    app.stop_agent();
+    let state = session.device_state(|s| s.agent_stopped.is_some()).await;
+    assert_eq!(state.agent_stopped, Some(true));
+    let stopped = session.call_err("process.start", sh("true"), None).await.error.unwrap();
+    assert_eq!(stopped.code, codes::DEVICE_STOPPED_BY_USER);
+    assert!(!stopped.retryable);
+    assert_eq!(session.call_err("desktop.acquire", serde_json::Value::Null, Some("run-1")).await.error.unwrap().code, codes::DEVICE_STOPPED_BY_USER);
+    assert_eq!(session.call_err("file.stat", serde_json::json!({ "path": "/" }), None).await.error.unwrap().code, codes::DEVICE_STOPPED_BY_USER);
+    let finished = job_finished(&mut session, &job).await;
+    assert_eq!(finished["state"], "cancelled");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(fake.0.lock().unwrap().events.contains(&InputEvent::Key("SHIFT".into(), false)), "held input released");
+    assert_eq!(app.tray_state(), harness_companion_ui::TrayState::Stopped);
+    assert!(app.connection() == Connection::Connected, "stays connected");
+
+    // Restart keeps it stopped: hello says so, and new work stays refused.
+    app.begin_exit();
+    wait_for("exit", || app.exit_finished()).await;
+    drop(session);
+    let app = bed.app(harness.trust(), &fake);
+    app.start();
+    let mut session = harness.next_session().await;
+    assert!(session.hello.agent_stopped);
+    assert_eq!(session.call_err("process.start", sh("true"), None).await.error.unwrap().code, codes::DEVICE_STOPPED_BY_USER);
+
+    app.resume_agent();
+    assert_eq!(session.device_state(|s| s.agent_stopped.is_some()).await.agent_stopped, Some(false));
+    session.call_ok("process.start", sh("true"), None).await;
+    assert_ne!(app.tray_state(), harness_companion_ui::TrayState::Stopped);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a38_a41_exit_ends_stubborn_jobs_within_the_shared_deadline() {
+    let harness = FakeHarness::start().await;
+    let (_bed, fake, app, mut session) = connected(&harness).await;
+    let mut jobs = Vec::new();
+    for _ in 0..wire::MANAGED_JOBS {
+        // Ignores the graceful signal, so only the forced phase can end it.
+        let result = session.call_ok("process.start", sh("trap '' TERM; while :; do sleep 1; done"), None).await;
+        jobs.push(result["job_id"].as_str().unwrap().to_string());
+    }
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("run-1")).await;
+    session.call_ok("recording.start", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"], "seconds": 5, "fps": 5, "byte_cap": 1_000_000 }), Some("run-1")).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let started = Instant::now();
+    app.begin_exit();
+    wait_for("exit", || app.exit_finished()).await;
+    let took = started.elapsed();
+    assert!(took >= Duration::from_secs(wire::CANCEL_GRACE_SECONDS as u64 - 1), "the graceful phase was given: {took:?}");
+    assert!(took <= Duration::from_secs(wire::SHUTDOWN_DEADLINE_SECONDS as u64 + 1), "the shared deadline held: {took:?}");
+    assert!(fake.0.lock().unwrap().recording_stopped);
+    assert!(app.gate.exiting.load(std::sync::atomic::Ordering::SeqCst));
+    // The connection closes without waiting for any acknowledgment.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async { while session.from_device.recv().await.is_some() {} }).await;
+    assert!(closed.is_ok(), "Exit closes the session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a37_a_restart_marks_jobs_unknown_and_keeps_their_output() {
+    let harness = FakeHarness::start().await;
+    let bed = enrolled_bed(&harness).await;
+    let fake = FakeDesktop::default();
+    let app = bed.app(harness.trust(), &fake);
+    app.start();
+    let mut session = harness.next_session().await;
+    let params = sh("echo kept");
+    let result = session.call_ok("process.start", params, None).await;
+    let finished_job = result["job_id"].as_str().unwrap().to_string();
+    job_finished(&mut session, &finished_job).await;
+    app.begin_exit();
+    wait_for("exit", || app.exit_finished()).await;
+    drop(session);
+
+    // A record left running by a crash, for a recycled PID: reported unknown, and nothing is killed.
+    let crashed = bed.paths.jobs().join("crashed-job");
+    std::fs::create_dir_all(&crashed).unwrap();
+    std::fs::write(crashed.join("stdout.0"), b"before the crash").unwrap();
+    std::fs::write(crashed.join("job.json"), serde_json::json!({ "job_id": "crashed-job", "pid": std::process::id(), "pid_start": 1, "output_limit": 1000, "started_at": now() - 5, "state": "running", "exit_code": null, "signal": null, "reason": null, "finished_at": null }).to_string()).unwrap();
+
+    let app = bed.app(harness.trust(), &fake);
+    app.start();
+    let mut session = harness.next_session().await;
+    let inspect = session.call_ok("process.inspect", serde_json::json!({ "job_id": "crashed-job" }), None).await;
+    assert_eq!(inspect["state"], "unknown");
+    assert_eq!(b64(&inspect["stdout"]["data_b64"]), b"before the crash");
+    let inspect = session.call_ok("process.inspect", serde_json::json!({ "job_id": finished_job }), None).await;
+    assert_eq!(inspect["state"], "exited");
+    assert_eq!(b64(&inspect["stdout"]["data_b64"]), b"kept\n");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn artifact_write_flows_to_disk_with_acks_and_digest_checks() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, mut session) = connected(&harness).await;
+    let target = bed.root.join("pushed.bin");
+    let body: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let (text, id) = transfer_id();
+    session.call_ok("artifact.write_begin", serde_json::json!({ "transfer_id": text, "path": target.display().to_string(), "size": body.len(), "sha256": harness_companion_trust::sha256_hex(&body) }), None).await;
+    let mut offset = 0u64;
+    for chunk in body.chunks(wire::ARTIFACT_CHUNK_BYTES as usize) {
+        let header = ArtifactChunkHeader { version: wire::REVISION as u8, transfer_id: id, offset, length: chunk.len() as u32 };
+        let mut message = header.encode().to_vec();
+        message.extend_from_slice(chunk);
+        let _ = session.to_device.send(Message::binary(message));
+        offset += chunk.len() as u64;
+    }
+    loop {
+        if let Message::Text(message) = session.next_message().await
+            && let Ok(Frame::ArtifactAck(ack)) = serde_json::from_str::<Frame>(message.as_str())
+            && ack.next_offset as u64 == offset
+        {
+            break;
+        }
+    }
+    assert!(!target.exists(), "nothing is visible before the end");
+    let written = session.call_ok("artifact.write_end", serde_json::json!({ "transfer_id": text }), None).await;
+    assert_eq!(written["sha256"], harness_companion_trust::sha256_hex(&body));
+    assert_eq!(std::fs::read(&target).unwrap(), body);
+
+    // Making an artifact from a device file, the other half of node_copy.
+    let info = session.call_ok("artifact.from_path", serde_json::json!({ "path": target.display().to_string() }), None).await;
+    assert_eq!(info["sha256"], written["sha256"]);
+    let (bytes, _) = read_range(&mut session, info["artifact_id"].as_str().unwrap(), 299_990, 64).await;
+    assert_eq!(bytes, body[299_990..]);
+    session.call_ok("artifact.delete", serde_json::json!({ "artifact_id": info["artifact_id"] }), None).await;
+    let gone = session.call_err("artifact.delete", serde_json::json!({ "artifact_id": info["artifact_id"] }), None).await.error.unwrap();
+    assert_eq!(gone.code, codes::ARTIFACT_UNKNOWN);
+
+    // A chunk for no open transfer is a protocol violation that ends the connection, not a stall.
+    let (_, stray) = transfer_id();
+    let header = ArtifactChunkHeader { version: wire::REVISION as u8, transfer_id: stray, offset: 0, length: 1 };
+    let mut message = header.encode().to_vec();
+    message.push(0);
+    let _ = session.to_device.send(Message::binary(message));
+    let again = harness.next_session().await;
+    assert_ne!(again.session_id, session.session_id);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acknowledging_bytes_never_sent_ends_the_connection() {
+    let harness = FakeHarness::start().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let acquired = session.call_ok("desktop.acquire", serde_json::Value::Null, Some("r")).await;
+    let frame = session.call_ok("desktop.capture", serde_json::json!({ "desktop_session_id": acquired["desktop_session_id"] }), Some("r")).await;
+    let (text, _) = transfer_id();
+    session.call("artifact.read", serde_json::json!({ "artifact_id": frame["artifact_id"], "offset": 0, "length": 16, "transfer_id": text }), None);
+    loop {
+        if let Message::Binary(_) = session.next_message().await {
+            break;
+        }
+    }
+    session.send(&Frame::ArtifactAck(wire::ArtifactAckFrame { transfer_id: text, next_offset: 1_000_000 }));
+    let again = harness.next_session().await;
+    assert_ne!(again.session_id, session.session_id);
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a57a_a_new_address_is_used_only_after_it_verifies() {
+    let harness = FakeHarness::start().await;
+    let moved = harness.second_listener().await;
+    let (_bed, _fake, app, mut session) = connected(&harness).await;
+    let original = app.config.get().companion_url;
+
+    // Without DNS (here, nothing listening), the old address keeps working and the failure shows.
+    let dead = {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("https://localhost:{port}")
+    };
+    harness.script(|s| s.announce_url = Some(dead.clone()));
+    drop(session);
+    session = harness.next_session().await;
+    let state = session.device_state(|s| s.companion_url_error.is_some()).await;
+    assert!(state.companion_url_error.unwrap().contains(&dead));
+    assert_eq!(app.config.get().companion_url, original);
+    assert!(app.settings_snapshot().last_error.unwrap().contains(&dead));
+
+    // With a working address: verified, persisted, reconnected through it and acknowledged.
+    harness.script(|s| s.announce_url = Some(moved.clone()));
+    drop(session);
+    let _old_address_session = harness.next_session().await;
+    wait_for("the move", || app.config.get().companion_url == moved).await;
+    let mut through_new = harness.next_session().await;
+    assert_eq!(through_new.hello.companion_url, moved);
+    let port = moved.rsplit(':').next().unwrap();
+    assert!(app.config.get().control_url.contains(port));
+    let ack = through_new.device_state(|s| s.companion_url_ack.is_some()).await;
+    assert_eq!(ack.companion_url_ack.as_deref(), Some(moved.as_str()));
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a42_an_offered_update_downloads_resumably_verifies_and_is_ready() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, _session) = connected(&harness).await;
+    settle_first_update_check(&harness).await;
+    let version = "2.0.0+abc";
+    let payload = format!("#!/bin/sh\necho {version}\n").into_bytes();
+    let digest = harness_companion_trust::sha256_hex(&payload);
+    harness.script(|s| {
+        s.payload = payload.clone();
+        s.truncate_next_payload = Some(10);
+        s.manifest = Some(serde_json::json!({ "version": version, "sha256": digest, "size": payload.len(), "format": "executable", "protocol_min": 1, "protocol_max": 1, "os_minimum": "26.04", "launcher_contract": 1 }));
+    });
+
+    // The first attempt stops part-way; the check reports and backs off rather than failing hard.
+    app.check_updates().await;
+    assert_eq!(std::fs::metadata(bed.paths.staging().join(format!("{version}.part"))).unwrap().len(), 10);
+    assert!(!bed.paths.slot(version).exists());
+
+    // The second resumes by range.
+    app.check_updates().await;
+    assert_eq!(harness.observed(|o| o.range_requests.clone()), vec![None, Some("bytes=10-".to_string())]);
+    assert!(bed.paths.slot(version).exists());
+    assert!(!bed.paths.staging().join(format!("{version}.part")).exists());
+    let record = harness_companion::update::UpdateRecord::load(&bed.paths).unwrap();
+    assert_eq!(record.ready.as_ref().unwrap().version, version);
+    // A later check of the same offer does nothing more.
+    let requests = harness.observed(|o| o.range_requests.len());
+    app.check_updates().await;
+    assert_eq!(harness.observed(|o| o.range_requests.len()), requests);
+    assert!(app.settings_snapshot().update_state.contains("ready"));
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_digest_mismatch_or_blocked_payload_keeps_the_current_version() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, _session) = connected(&harness).await;
+    settle_first_update_check(&harness).await;
+    let payload = b"#!/bin/sh\necho 3.0.0\n".to_vec();
+    harness.script(|s| {
+        s.payload = payload.clone();
+        s.manifest = Some(serde_json::json!({ "version": "3.0.0", "sha256": "0".repeat(64), "size": payload.len(), "format": "executable" }));
+    });
+    app.check_updates().await;
+    assert!(!bed.paths.slot("3.0.0").exists(), "a digest mismatch installs nothing");
+    assert!(!bed.paths.staging().join("3.0.0.part").exists());
+    assert!(app.settings_snapshot().update_state.starts_with(codes::UPDATE_FAILED));
+
+    // It verifies but cannot run: update_blocked, remembered so there is no retry loop.
+    let digest = harness_companion_trust::sha256_hex(b"#!/bin/sh\nexit 9\n");
+    harness.script(|s| {
+        s.payload = b"#!/bin/sh\nexit 9\n".to_vec();
+        s.manifest = Some(serde_json::json!({ "version": "4.0.0", "sha256": digest, "size": 17, "format": "executable" }));
+    });
+    app.check_updates().await;
+    assert!(app.settings_snapshot().update_state.starts_with(codes::UPDATE_BLOCKED), "{}", app.settings_snapshot().update_state);
+    assert!(!bed.paths.slot("4.0.0").exists());
+    let requests = harness.observed(|o| o.range_requests.len());
+    app.check_updates().await;
+    assert_eq!(harness.observed(|o| o.range_requests.len()), requests, "the blocked version is not tried again");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a55_a_refused_protocol_is_shown_and_the_frozen_routes_still_work() {
+    let harness = FakeHarness::start().await;
+    harness.script(|s| s.refuse_hello.push(wire::RefusedFrame { code: codes::PROTOCOL_UNSUPPORTED.into(), message: "too old".into(), retryable: false }));
+    let bed = enrolled_bed(&harness).await;
+    let fake = FakeDesktop::default();
+    let app = bed.app(harness.trust(), &fake);
+    app.start();
+    wait_for("the refusal", || app.last_error().is_some_and(|e| e.code == codes::PROTOCOL_UNSUPPORTED)).await;
+    assert!(app.settings_snapshot().last_error.unwrap().contains(codes::PROTOCOL_UNSUPPORTED));
+    let payload = b"#!/bin/sh\necho 5.0.0\n".to_vec();
+    let digest = harness_companion_trust::sha256_hex(&payload);
+    harness.script(|s| {
+        s.payload = payload.clone();
+        s.manifest = Some(serde_json::json!({ "version": "5.0.0", "sha256": digest, "size": payload.len(), "format": "executable" }));
+    });
+    app.check_updates().await;
+    assert!(bed.paths.slot("5.0.0").exists(), "an old companion can still update itself");
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a03_a07_settings_import_repairs_but_never_adds_a_root_or_redeems() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, _session) = connected(&harness).await;
+    let before = app.config.get();
+    let file = bed.root.join("registration.json");
+
+    // A root this computer does not trust: not applied, fingerprint named, identity intact.
+    let stranger = FakeHarness::start().await;
+    let mut foreign = stranger.registration(now() + 3600);
+    foreign.instance_id = common::INSTANCE.into();
+    std::fs::write(&file, serde_json::to_vec(&foreign).unwrap()).unwrap();
+    let refusal = app.import_registration(&file).unwrap_err();
+    assert!(refusal.contains(&stranger.root_ca().fingerprint()));
+    assert!(refusal.contains("setup file"));
+    assert_eq!(app.config.get(), before);
+
+    // Another instance's file, with a root we trust: refused without --replace.
+    let mut other = harness.registration(now() + 3600);
+    other.instance_id = "6f3e1a44-5c0e-4f6a-9d7e-999999999999".into();
+    std::fs::write(&file, serde_json::to_vec(&other).unwrap()).unwrap();
+    assert!(app.import_registration(&file).unwrap_err().contains("another Harness"));
+    assert_eq!(app.config.get(), before);
+
+    // Garbage.
+    std::fs::write(&file, b"{}").unwrap();
+    assert!(app.import_registration(&file).is_err());
+
+    // An expired same-instance file repairs without redeeming anything.
+    let enrolls = harness.observed(|o| o.enroll_requests.len());
+    std::fs::write(&file, serde_json::to_vec(&harness.registration(now() - 100)).unwrap()).unwrap();
+    assert!(app.import_registration(&file).unwrap().contains("identity is unchanged"));
+    let after = app.config.get();
+    assert_eq!(after.device_id, before.device_id);
+    assert_eq!(after.credential, before.credential);
+    assert!(after.enrollment.is_none(), "the file's unused credential is discarded");
+    assert_eq!(harness.observed(|o| o.enroll_requests.len()), enrolls);
+    let saved = std::fs::read_to_string(bed.paths.config()).unwrap();
+    assert!(!saved.contains(&secret()));
+    app.begin_exit();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a72_a_published_step_reaches_the_spool_and_is_acknowledged_after_the_ledger_shows_it() {
+    let harness = FakeHarness::start().await;
+    let (bed, _fake, app, mut session) = connected(&harness).await;
+    use harness_companion_trust::ledger::{InstanceEntry, Ledger};
+
+    // A successor signed by the installed root, as the rotator publishes it.
+    let root = harness.root_ca();
+    let successor = Ca::root("Harness Root 2");
+    let mut cross = rcgen::CertificateParams::default();
+    cross.distinguished_name = successor.params.distinguished_name.clone();
+    cross.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    cross.subject_alt_names = vec![rcgen::SanType::URI(format!("urn:harness:root:{INSTANCE}:2").try_into().unwrap())];
+    let cross = cross.signed_by(&successor.key, &root.issuer()).unwrap();
+    harness.script(|s| {
+        s.trust_document = Some(serde_json::json!({
+            "schema": 1, "instance_id": INSTANCE, "trust_generation": 1, "companion_url": harness.url, "phase": "staging",
+            "steps": [{ "root_pem": successor.cert.pem(), "cross_certificate_pem": cross.pem() }],
+            "retirements": [], "device_ca": { "active_generation": 1, "staged_generation": 2 }, "roots_to_retire": []
+        }));
+    });
+    // The ledger shows generation 1, as the trust step left it.
+    let mut ledger = Ledger::empty();
+    ledger.instances.push(InstanceEntry { instance_id: INSTANCE.into(), generation: 1, roots: Vec::new() });
+    ledger.save(&bed.machine.ledger).unwrap();
+
+    app.refresh_trust().await;
+    let spooled = bed.machine.spool.join(format!("{DEVICE}.json"));
+    assert!(spooled.exists(), "the document waits for the helper as this user's own file");
+    assert_eq!(app.trust_state_for_test().successor_root_installed, None);
+    assert!(app.config.get().renew_for_device_ca.is_none(), "no credential move before the root is installed");
+
+    // The helper applied it; the next refresh acknowledges, removes its file and moves the credential.
+    ledger.instance_mut(INSTANCE).unwrap().generation = 2;
+    ledger.save(&bed.machine.ledger).unwrap();
+    app.refresh_trust().await;
+    assert!(!spooled.exists());
+    let state = session.device_state(|s| s.trust.as_ref().is_some_and(|t| t.successor_root_installed == Some(2))).await;
+    assert_eq!(state.trust.unwrap().generation, 2);
+    assert_eq!(app.config.get().renew_for_device_ca, Some(2));
+    assert_eq!(app.config.get().trust_generation, 2);
+    app.begin_exit();
+}

@@ -192,7 +192,7 @@ pub async fn run(established: Established, channels: SessionChannels, dispatcher
             match message {
                 Message::Text(text) => {
                     if text.len() as i64 > CONTROL_MESSAGE_BYTES {
-                        return SessionEnd::Failure(Failure::new(codes::REQUEST_TOO_LARGE, "Harness sent an oversized control message."));
+                        return violation("Harness sent an oversized control message.");
                     }
                     match serde_json::from_str::<Frame>(text.as_str()) {
                         Ok(frame) => {
@@ -200,15 +200,15 @@ pub async fn run(established: Established, channels: SessionChannels, dispatcher
                                 return end;
                             }
                         }
-                        Err(e) => return SessionEnd::Failure(Failure::new(codes::PROTOCOL_UNSUPPORTED, format!("Harness sent an unreadable frame: {e}"))),
+                        Err(e) => return violation(&format!("Harness sent an unreadable frame: {e}")),
                     }
                 }
                 Message::Binary(bytes) => {
                     if bytes.len() as i64 > ARTIFACT_CHUNK_BYTES + ARTIFACT_HEADER_BYTES {
-                        return SessionEnd::Failure(Failure::new(codes::REQUEST_TOO_LARGE, "Harness sent an oversized artifact message."));
+                        return violation("Harness sent an oversized artifact message.");
                     }
                     if inbound_tx.try_send(bytes.to_vec()).is_err() {
-                        return SessionEnd::Failure(Failure::new(codes::OVERLOAD, "Harness exceeded the artifact credit window."));
+                        return violation("Harness exceeded the artifact credit window.");
                     }
                 }
                 Message::Close(_) => return SessionEnd::Failure(Failure::retryable(codes::SERVER_UNREACHABLE, "Harness closed the connection.")),
@@ -222,13 +222,18 @@ pub async fn run(established: Established, channels: SessionChannels, dispatcher
         _ = shutdown.notified() => SessionEnd::Shutdown,
         _ = planned.notified() => SessionEnd::Reconnect,
         _ = link.end_connection.notified() => SessionEnd::Failure(Failure::retryable(codes::SERVER_UNREACHABLE, "A transfer exceeded its deadline with unacknowledged data.")),
-        _ = violated.notified() => SessionEnd::Failure(Failure::new(codes::OVERLOAD, "Harness violated the artifact protocol.")),
+        _ = violated.notified() => violation("Harness violated the artifact protocol."),
         end = reader => end,
         end = writer => end,
     };
     inbound_worker.abort();
     link.inbound.abort_all();
     end
+}
+
+/// A bad frame ends this connection with no effect, and reconnecting with backoff is how to recover.
+fn violation(message: &str) -> SessionEnd {
+    SessionEnd::Failure(Failure::retryable(codes::SERVER_UNREACHABLE, message))
 }
 
 /// Handles one inbound control frame without blocking. `Some` ends the session.
@@ -250,18 +255,18 @@ fn handle_frame(frame: Frame, link: &Arc<SessionLink>, dispatcher: &Arc<Dispatch
         }
         Frame::ArtifactAck(ArtifactAckFrame { transfer_id, next_offset }) => {
             let Ok(transfer) = parse_transfer_id(&transfer_id) else {
-                return Some(SessionEnd::Failure(Failure::new(codes::INVALID_PARAMS, "An artifact acknowledgment names no valid transfer.")));
+                return Some(violation("An artifact acknowledgment names no valid transfer."));
             };
             match link.flow.acknowledge(&transfer, next_offset.max(0) as u64) {
                 // A late acknowledgment of a finished range is harmless and returns no credit.
                 Ok(()) | Err(AckError::UnknownTransfer) => None,
-                Err(AckError::BeyondSent) => Some(SessionEnd::Failure(Failure::new(codes::INVALID_PARAMS, "Harness acknowledged artifact bytes that were never sent."))),
+                Err(AckError::BeyondSent) => Some(violation("Harness acknowledged artifact bytes that were never sent.")),
             }
         }
         // A refusal mid-session is how Harness tells a live device why it is ending (spec 18.2).
         Frame::Refused(RefusedFrame { code, message, retryable }) => Some(SessionEnd::Failure(Failure { code, message, retryable })),
         Frame::Hello(_) | Frame::Result(_) | Frame::JobState(_) | Frame::DeviceState(_) | Frame::DesktopLost(_) => {
-            Some(SessionEnd::Failure(Failure::new(codes::PROTOCOL_UNSUPPORTED, "Harness sent a frame only a device sends.")))
+            Some(violation("Harness sent a frame only a device sends."))
         }
     }
 }

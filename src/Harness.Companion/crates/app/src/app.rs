@@ -125,6 +125,7 @@ pub struct App {
     update_check_at: Mutex<i64>,
     update_interval: Mutex<i64>,
     maintaining: AtomicBool,
+    update_checking: AtomicBool,
     health_reported: AtomicBool,
     started: Instant,
     trust_document: Mutex<Option<TrustDocument>>,
@@ -199,6 +200,7 @@ impl App {
             update_check_at: Mutex::new(0),
             update_interval: Mutex::new(wire::UPDATE_CHECK_SECONDS),
             maintaining: AtomicBool::new(false),
+            update_checking: AtomicBool::new(false),
             health_reported: AtomicBool::new(false),
             started: Instant::now(),
             trust_document: Mutex::new(None),
@@ -490,6 +492,11 @@ impl App {
         }
     }
 
+    /// The trust state as Harness would be told it.
+    pub fn trust_state_for_test(&self) -> TrustState {
+        self.trust_state()
+    }
+
     fn trust_state(&self) -> TrustState {
         let config = self.config.get();
         let view = machine_trust::read_machine_view(&self.options.machine, &config.instance_id);
@@ -737,6 +744,14 @@ impl App {
 
     /// Checks the frozen manifest route and stages an offered version (spec 18.1).
     pub async fn check_updates(self: &Arc<Self>) {
+        if self.update_checking.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        self.check_updates_once().await;
+        self.update_checking.store(false, Ordering::SeqCst);
+    }
+
+    async fn check_updates_once(self: &Arc<Self>) {
         let config = self.config.get();
         if config.state != RegistrationState::Active {
             return;
